@@ -399,7 +399,7 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
     }
     let mut name_r = Rect::new(cap.x + 28.0, r.y, cap.w - 28.0 - if e.is_dir { 20.0 } else { 6.0 }, r.h);
     if tags != 0 {
-        let w = crate::paint::tag_dots(c, tags, name_r.r() - 2.0, r.cy(), bg);
+        let w = crate::paint::tag_dots(c, tags, name_r.r() - 2.0, r.cy(), t.ring(bg));
         name_r = name_r.cut_right(w + 6.0);
     }
     c.text(e.shown(app.prefs.show_ext), name_r, Font::Body, Color { a: ink.a * dim, ..ink }, Align::Start);

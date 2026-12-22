@@ -36,7 +36,8 @@ reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
 reg delete "HKCU\Software\Classes\Drive\shell\open" /f
 reg delete "HKCU\Software\Classes\Drive\shell" /ve /f
 reg delete "HKCU\Software\Classes\Folder\shell\explore" /f
-reg delete "HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell" /f
+reg delete "HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow" /f
+reg delete "HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\open" /f
 reg delete "HKCU\Software\Classes\CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\shell\open" /f
 reg delete "HKCU\Software\Classes\CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\shell" /ve /f
 reg delete "HKCU\Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open" /f

@@ -859,6 +859,24 @@ impl Canvas<'_> {
         unsafe { self.dc.FillEllipse(&e, self.b(c)) };
     }
 
+    /// A circle without the part that another one, `dx` to the right with radius `bite`, covers.
+    pub fn moon(&mut self, cx: f32, cy: f32, radius: f32, dx: f32, bite: f32, c: Color) {
+        let a = (dx * dx + radius * radius - bite * bite) / (2.0 * dx);
+        let h = (radius * radius - a * a).max(0.0).sqrt();
+        let arc = |y: f32, r: f32, sweep, size| D2D1_ARC_SEGMENT { point: Vector2 { X: cx + a, Y: y }, size: D2D_SIZE_F { width: r, height: r }, rotationAngle: 0.0, sweepDirection: sweep, arcSize: size };
+        unsafe {
+            let Ok(geo) = self.g.d2d.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(Vector2 { X: cx + a, Y: cy - h }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddArc(&arc(cy + h, radius, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, if a > 0.0 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL }));
+            sink.AddArc(&arc(cy - h, bite, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.dc.FillGeometry(&geo, self.b(c), None);
+            }
+        }
+    }
+
     pub fn circle_stroke(&mut self, cx: f32, cy: f32, radius: f32, c: Color, width: f32) {
         let e = D2D1_ELLIPSE {
             point: Vector2 { X: cx, Y: cy },

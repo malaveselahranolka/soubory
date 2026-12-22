@@ -179,6 +179,12 @@ impl Theme {
         }
     }
 
+    /// The ring between overlapping tag dots on a surface painted `bg`: on glass there is no such
+    /// colour, so a real gap (transparent) stands for it.
+    pub fn ring(&self, bg: Color) -> Color {
+        if self.glass.is_some() { Color { a: 0.0, ..bg } } else { bg }
+    }
+
     /// Corner radius of a control that is `r` in the classic look and `h` high: a capsule in glass.
     pub fn round(&self, r: f32, h: f32) -> f32 {
         if self.glass.is_some() { h / 2.0 } else { r }
