@@ -940,17 +940,22 @@ impl App {
 
     /// A result worth a glance ("Cesta zkopírována").
     pub fn note(&mut self, s: &str) {
-        self.show_note(s, false);
+        self.show_note(s, false, 3500);
+    }
+
+    /// Once, in the first window of a new user: where the rest is found.
+    pub fn welcome(&mut self) {
+        self.show_note("Vítejte v Souborech.\nMezerník ukáže náhled souboru, Ctrl+K najde každý příkaz.\nVzhled a to, co otevírá složky, určíte v Nastavení (nabídka ⋯).", false, 30000);
     }
 
     /// Something did not work: stays longer, in the warning's colour.
     pub fn fail(&mut self, s: &str) {
-        self.show_note(s, true);
+        self.show_note(s, true, 9000);
     }
 
-    fn show_note(&mut self, s: &str, bad: bool) {
+    fn show_note(&mut self, s: &str, bad: bool, ms: u32) {
         self.status_note = (!s.is_empty()).then(|| Note { text: s.to_string(), bad, at: Instant::now() });
-        crate::win::arm_note_timer(self, if bad { 9000 } else { 3500 });
+        crate::win::arm_note_timer(self, ms);
         self.invalidate();
     }
 

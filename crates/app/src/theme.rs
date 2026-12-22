@@ -426,20 +426,6 @@ pub fn high_contrast() -> bool {
     }
 }
 
-/// Whether the user allows UI animations (Settings → Accessibility → Animation effects).
-pub fn animations_enabled() -> bool {
-    let mut on = windows::core::BOOL(1);
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&mut on as *mut windows::core::BOOL).cast()),
-            Default::default(),
-        );
-    }
-    on.as_bool()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

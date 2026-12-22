@@ -879,6 +879,9 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         }
         crate::win::trace("shown");
         crate::jumplist::refresh(app.prefs.favorites.clone());
+        if is_resident() && app.pick.is_none() && crate::prefs::first_run(app) || std::env::args().any(|a| a == "--dev-first-run") {
+            app.welcome();
+        }
         Some(hwnd)
     }
 }

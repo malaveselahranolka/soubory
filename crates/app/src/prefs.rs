@@ -53,6 +53,16 @@ fn read() -> String {
     String::new()
 }
 
+/// Whether this is a new user's first window. Settings are saved at once, so it is said only once;
+/// where they cannot be saved, never.
+pub fn first_run(app: &App) -> bool {
+    if !matches!(file().try_exists(), Ok(false)) {
+        return false;
+    }
+    save(app);
+    file().exists()
+}
+
 /// The saved start place (`start=`), read when a window opens without a given one.
 pub fn start() -> String {
     read().lines().find_map(|l| l.strip_prefix("start=")).unwrap_or_default().to_string()
