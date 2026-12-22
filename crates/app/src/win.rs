@@ -21,6 +21,7 @@ use windows::{
     core::*,
 };
 
+mod dev;
 mod edits;
 mod watch;
 pub use edits::*;
@@ -41,6 +42,8 @@ pub const WM_APP_DRIVES: u32 = WM_APP + 16;
 const WM_APP_OPS_IDLE: u32 = WM_APP + 17;
 /// Open the command lines other launches handed over (PENDING).
 const WM_APP_OPEN: u32 = WM_APP + 20;
+/// What a handed-over command line names has been found (hub): lparam = (window asked for, target).
+const WM_APP_FOUND: u32 = WM_APP + 55;
 /// `fm --quit` from another process (hub).
 const WM_APP_QUIT: u32 = WM_APP + 22;
 /// Open the pickers other apps' Open dialogs asked for (PICKS).
@@ -180,6 +183,8 @@ struct Edit {
     brush: HBRUSH,
     bg: COLORREF,
     fg: COLORREF,
+    /// The scale its font was made for.
+    scale: f32,
 }
 
 struct StopEvent(HANDLE);
@@ -534,7 +539,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         let first = match pick {
             Some(pipe) => crate::pick::start(pipe),
             None if background => None,
-            None => open_target(crate::target::parse(raw, cwd), None),
+            None => open_target(crate::target::parse_soon(raw, cwd), None),
         };
         if first.is_none() && !resident {
             return 1;
@@ -681,6 +686,17 @@ pub fn open_target(t: crate::target::Target, near: Option<HWND>) -> Option<HWND>
             None
         }
     }
+}
+
+/// Another program sends this window to a place (the shell's window list).
+pub fn navigate(app: &mut App, text: String) {
+    use crate::target::Target;
+    let cwd = app.tab().loc.folder().map(Path::to_path_buf).unwrap_or_default();
+    crate::bg::run(app, move || crate::target::parse_soon(&text, &cwd), |app, t| match t {
+        Target::Open { loc, select } => app.go_select(loc, select),
+        Target::Explorer(a) => launch_explorer(&a),
+        Target::Missing(m) => app.note(&m),
+    });
 }
 
 /// A folder another app opened, as a tab of `near` (the user's choice). False when it needs a
@@ -998,15 +1014,33 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 Some(LRESULT(0))
             }
             WM_APP_OPEN => {
+                let pending = PENDING.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+                // Looked up off this thread; the guard keeps a process without windows until the
+                // answer has been posted.
+                let guard = OpGuard::new();
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    let com = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).is_ok();
+                    for (cwd, raw) in pending {
+                        // Without a place (Win+E) a window is asked for.
+                        let found = Box::into_raw(Box::new((raw.trim().is_empty(), crate::target::parse_soon(&raw, &cwd))));
+                        let hub = HWND(HUB_ANY.load(std::sync::atomic::Ordering::SeqCst) as *mut c_void);
+                        if PostMessageW(Some(hub), WM_APP_FOUND, WPARAM(0), LPARAM(found as isize)).is_err() {
+                            drop(Box::from_raw(found));
+                        }
+                    }
+                    if com {
+                        windows::Win32::System::Com::CoUninitialize();
+                    }
+                });
+                Some(LRESULT(0))
+            }
+            WM_APP_FOUND => {
                 let near = GetForegroundWindow();
                 let near = if app_of(near).is_null() { windows().last().copied() } else { Some(near) };
-                let pending = PENDING.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
-                for (cwd, raw) in pending {
-                    let t = crate::target::parse(&raw, &cwd);
-                    // Without a place (Win+E) a window is asked for.
-                    if raw.trim().is_empty() || !open_as_tab(&t, near) {
-                        open_target(t, near);
-                    }
+                let (window, t) = *Box::from_raw(l.0 as *mut (bool, crate::target::Target));
+                if window || !open_as_tab(&t, near) {
+                    open_target(t, near);
                 }
                 Some(LRESULT(0))
             }
@@ -1229,6 +1263,13 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             None => ("", step),
         };
         let (ctrl, shift) = (mods.contains("ctrl"), mods.contains("shift"));
+        if dev::step(app, step, &mut log) {
+            if !pump(50) {
+                alive = false;
+                break;
+            }
+            continue;
+        }
         if let Some(n) = step.strip_prefix("sel:").and_then(|n| n.parse::<usize>().ok()) {
             if n < app.tab().entries.len() {
                 app.tab_mut().sel.select_only(n);
@@ -1891,8 +1932,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_SETFOCUS => {
-                if app.focus == Focus::Search {
-                    if let Some((h, _)) = edit_of(app.hwnd, EditKind::Search) {
+                let field = if path_editing(app) { EditKind::Path } else { EditKind::Search };
+                if app.focus == Focus::Search || field == EditKind::Path {
+                    if let Some((h, _)) = edit_of(app.hwnd, field) {
                         let _ = SetFocus(Some(h));
                     }
                 }
@@ -1917,7 +1959,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
                 app.down_on_row = matches!(app.hit(x, y), Hit::Row(_));
                 SetCapture(hwnd);
-                if !matches!(app.hit(x, y), Hit::Search)
+                if !matches!(app.hit(x, y), Hit::Search | Hit::Suggest(_)) && !(path_editing(app) && app.hit(x, y) == Hit::PathBar)
                     && GetFocus() != Some(hwnd).unwrap_or_default()
                 {
                     let _ = SetFocus(Some(hwnd));
@@ -2047,8 +2089,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 LRESULT(0)
             }
             WM_SYSCHAR => {
-                // Swallow Alt+letter beeps for our own shortcuts (Alt+D).
-                if wparam.0 as u8 as char == 'd' || wparam.0 as u8 as char == 'D' {
+                // No beeps for our own shortcuts (Alt+D, Alt+P); only Alt+Space is Windows'.
+                if wparam.0 != 32 {
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2071,6 +2113,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         let t = edit_text(h);
                         crate::palette::filter(app, &t);
                     }
+                }
+                if id == EDIT_PATH && code == EN_CHANGE && !app.address.filling {
+                    let t = field_text(app, crate::history::Kind::Address);
+                    crate::suggest::typed(app, &t);
                 }
                 if id == EDIT_SEARCH && code == EN_CHANGE {
                     if let Some((h, _)) = edit_of(app.hwnd, EditKind::Search) {
@@ -2121,6 +2167,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                     TIMER_PICK => crate::pick::tick(app),
                     crate::droptarget::TIMER => crate::droptarget::tick(app),
+                    crate::address::TIMER => crate::address::tick(app),
                     _ => crate::shell::timer(app, wparam.0),
                 }
                 LRESULT(0)

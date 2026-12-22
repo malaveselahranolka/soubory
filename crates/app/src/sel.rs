@@ -141,6 +141,10 @@ impl<T: Clone> History<T> {
         self.back.push(current);
         Some(t)
     }
+    /// Every place kept, oldest first.
+    pub fn entries(&self) -> impl DoubleEndedIterator<Item = &T> {
+        self.back.iter().chain(self.fwd.iter().rev())
+    }
     pub fn can_back(&self) -> bool {
         !self.back.is_empty()
     }

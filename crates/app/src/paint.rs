@@ -137,6 +137,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     drop_highlight(app, c, &t);
     status(app, c, &t);
     crate::pick::paint(app, c, &t);
+    crate::suggest::paint(app, c, &t);
     crate::batch::paint(app, c, &t);
     crate::palette::paint(app, c, &t);
     crate::settings::paint(app, c, &t);
@@ -1409,6 +1410,9 @@ pub fn slider_set(app: &mut App, x: f32) {
 }
 
 pub fn status_hit(app: &App, x: f32, y: f32) -> Hit {
+    if crate::win::path_editing(app) {
+        return Hit::PathBar;
+    }
     if app.tab().view == View::Icons && slider_rect(app).inset(-4.0, 0.0).contains(x, y) {
         return Hit::IconSlider;
     }
@@ -1418,7 +1422,7 @@ pub fn status_hit(app: &App, x: f32, y: f32) -> Hit {
     }
     (0..crumbs.len().saturating_sub(1))
         .find(|&k| chevron_rect(crumbs[k].0).contains(x, y))
-        .map_or(Hit::None, Hit::CrumbMenu)
+        .map_or(Hit::PathBar, Hit::CrumbMenu)
 }
 
 /// The chevron after a crumb; it opens the folder's subfolders.
@@ -1437,6 +1441,9 @@ pub fn chevron_anchor(app: &App, k: usize) -> Option<(f32, f32)> {
 fn status(app: &App, c: &mut Canvas, t: &Theme) {
     let s = app.lay.status;
     c.hline(s.x, s.r(), s.y, t.edge);
+    if crate::address::paint(app, c, t) {
+        return;
+    }
     let crumbs = crumb_layout(app);
     let last = crumbs.len().saturating_sub(1);
     for (k, (r, _, name)) in crumbs.iter().enumerate() {
@@ -1494,12 +1501,14 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     );
 }
 
-/// A note for three seconds after it is set, the item count otherwise.
+/// The message or the item count.
 fn status_line(app: &App) -> String {
-    match &app.status_note {
-        Some((note, at)) if at.elapsed().as_secs_f32() < 3.0 => note.clone(),
-        _ => status_text(app),
-    }
+    status_message(app).unwrap_or_else(|| status_text(app))
+}
+
+/// A slow lookup under way, or a note for three seconds after it is set.
+pub fn status_message(app: &App) -> Option<String> {
+    crate::address::waiting(app).or_else(|| app.status_note.as_ref().filter(|(_, at)| at.elapsed().as_secs_f32() < 3.0).map(|n| n.0.clone()))
 }
 
 pub fn status_text(app: &App) -> String {

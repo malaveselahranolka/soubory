@@ -6,10 +6,12 @@
 //! default for folders for the current user and undo it (`defaultfm.rs`; the installer runs them).
 //! `fm --pick <pipe>` is another app's Open dialog (`pick.rs`, started by fm_dialog_shim.dll).
 
+mod address;
 mod app;
 mod batch;
 mod bg;
 mod brand;
+mod commands;
 mod defaultfm;
 mod droptarget;
 mod fsys;
@@ -17,6 +19,7 @@ mod geom;
 mod gfx;
 mod glass;
 mod groups;
+mod history;
 mod fileicons;
 mod icons;
 mod layout;
@@ -34,6 +37,7 @@ mod shell;
 mod shellns;
 mod shellwin;
 mod sidebar;
+mod suggest;
 mod svgpath;
 mod tags;
 mod target;

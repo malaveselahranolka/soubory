@@ -64,6 +64,36 @@ fn tokens(s: &str) -> Vec<String> {
 /// Reads a command line tail. `cwd` resolves relative paths (a handed-over line carries the
 /// sender's). fm's own `--flags` before the target are skipped, and one after it ends it.
 pub fn parse(raw: &str, cwd: &Path) -> Target {
+    match item(raw) {
+        Ok((item, select)) => resolve(&item, cwd, select, raw),
+        Err(t) => t,
+    }
+}
+
+/// [`parse`] that does not wait for a disk or server that is slow to answer: the folder opens as
+/// it was named, and its listing (which has its own guard) shows "Načítání…" and then an error.
+pub fn parse_soon(raw: &str, cwd: &Path) -> Target {
+    let named = item(raw).ok().and_then(|(s, select)| {
+        let x = crate::win::expand_env(&s);
+        let p = if x.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("file:")) { from_url(&x)? } else { PathBuf::from(x) };
+        p.is_absolute().then(|| open_path(p.components().collect(), select))
+    });
+    let Some(named) = named else { return parse(raw, cwd) };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (raw, cwd) = (raw.to_string(), cwd.to_path_buf());
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let _ = tx.send(parse(&raw, &cwd));
+        if com {
+            CoUninitialize();
+        }
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(400)).unwrap_or(named)
+}
+
+/// The place a command line names and whether it is to be selected in its folder; Err: Explorer's.
+fn item(raw: &str) -> Result<(String, bool), Target> {
     let mut it = tokens(raw).into_iter().skip_while(|t| t.starts_with("--")).take_while(|t| !t.starts_with("--"));
     let (mut select, mut plain) = (None, Vec::new());
     while let Some(t) = it.next() {
@@ -71,14 +101,14 @@ pub fn parse(raw: &str, cwd: &Path) -> Target {
             "/select" => select = it.next(),
             "/root" => plain = it.next().into_iter().collect(),
             "/e" | "/n" | "/separate" | "/" | "" => {}
-            s if s.starts_with('/') => return Target::Explorer(raw.to_string()),
+            s if s.starts_with('/') => return Err(Target::Explorer(raw.to_string())),
             _ => plain.push(t.trim_start_matches(',').to_string()),
         }
     }
-    match select {
-        Some(item) => resolve(&item, cwd, true, raw),
-        None => resolve(&plain.join(" "), cwd, false, raw),
-    }
+    Ok(match select {
+        Some(item) => (item, true),
+        None => (plain.join(" "), false),
+    })
 }
 
 /// Where a window opens when nothing says where: the user's choice (Nastavení → Obecné), else home.
@@ -96,7 +126,7 @@ pub const STARTS: [(&str, &str); 6] = [
     ("downloads", "Stažené soubory"),
 ];
 
-fn start_loc(start: &str) -> Loc {
+pub fn start_loc(start: &str) -> Loc {
     let known = |id| crate::fsys::known_folder(id).map(Loc::Folder);
     let home = || known(&FOLDERID_Profile).unwrap_or(Loc::Computer);
     match start {
@@ -142,7 +172,7 @@ fn resolve(s: &str, cwd: &Path, select: bool, raw: &str) -> Target {
 }
 
 /// `s` as an existing file-system path (relative to `cwd`, a `file:` URL, a bare drive).
-fn existing(s: &str, cwd: &Path) -> Option<PathBuf> {
+pub fn existing(s: &str, cwd: &Path) -> Option<PathBuf> {
     // `\\server` alone: std sees no prefix and would put it on the cwd's drive (the shell's).
     let b = s.as_bytes();
     if b.len() > 2 && matches!(b[0], b'\\' | b'/') && matches!(b[1], b'\\' | b'/') && !matches!(Path::new(s).components().next(), Some(std::path::Component::Prefix(_))) {
@@ -162,7 +192,7 @@ fn existing(s: &str, cwd: &Path) -> Option<PathBuf> {
 }
 
 /// A file-system item: the folder itself, or its parent with it selected.
-fn open_path(p: PathBuf, select: bool) -> Target {
+pub fn open_path(p: PathBuf, select: bool) -> Target {
     match (select, p.parent(), p.file_name()) {
         (true, Some(parent), Some(name)) => Target::Open {
             loc: Loc::Folder(parent.to_path_buf()),
@@ -182,14 +212,18 @@ fn from_url(s: &str) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..n as usize])))
 }
 
-/// `::{CLSID}`, `shell:Name`, `\\server`: what the shell's own parser finds there.
-fn shell_place(s: &str, select: bool, raw: &str) -> Target {
+/// `::{CLSID}`, `shell:Name`, `\\server`: what the shell's own parser finds there. `raw`: what
+/// Explorer gets for a place only it shows ("": the name the shell reads the place back by).
+pub fn shell_place(s: &str, select: bool, raw: &str) -> Target {
     let Some(id) = parse_name(s) else {
         return Target::Missing(format!("Umístění „{s}“ neexistuje."));
     };
     if let Some(p) = fs_path(&id) {
-        return open_path(p, select);
+        let file = p.is_file();
+        return open_path(p, select || file);
     }
+    let named = crate::shellns::parsing_name(&id).filter(|_| raw.is_empty()).map(|n| format!("\"{n}\""));
+    let raw = named.as_deref().unwrap_or(raw);
     if select {
         return Target::Explorer(raw.to_string());
     }

@@ -216,6 +216,10 @@ pub enum Hit {
     /// The chevron after crumb k: a menu of that folder's subfolders (Explorer's address bar).
     CrumbMenu(usize),
     IconSlider,
+    /// The empty part of the path bar: a click edits the path as text.
+    PathBar,
+    /// Row k of the list under a text field (suggest.rs).
+    Suggest(usize),
     /// Column view: (column index, row) outside the active column.
     ColRow(usize, usize),
     /// Column view: empty space in a column.
@@ -366,6 +370,9 @@ pub struct App {
     pub offscreen: bool,
     /// This window picks files for another app's Open dialog (pick.rs).
     pub pick: Option<crate::pick::Picker>,
+    pub address: crate::address::State,
+    pub suggest: Option<crate::suggest::List>,
+    pub children: crate::suggest::Children,
 }
 
 pub const DEFAULT_SIDEBAR: f32 = 208.0;
@@ -417,6 +424,9 @@ impl App {
             last_click: None,
             offscreen: false,
             pick: None,
+            address: Default::default(),
+            suggest: None,
+            children: None,
         };
         app.reload(None);
         app.relayout();
@@ -653,6 +663,12 @@ impl App {
     pub fn go_select(&mut self, loc: Loc, select: Option<String>) {
         let t = self.tab_mut();
         if t.loc == loc {
+            // Already here: an item asked for by name is still brought up.
+            if select.is_some() {
+                self.reload(select.as_deref());
+                self.focus = Focus::Content;
+                self.invalidate();
+            }
             return;
         }
         let from = (t.loc.clone(), t.focused_name());

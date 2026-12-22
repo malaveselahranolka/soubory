@@ -1,0 +1,81 @@
+//! Steps of `--dev-keys` for the address, search and tabs (scripts/dev): keys and text go to the
+//! field that has the focus in this thread, clicks through the window's own mouse handlers.
+//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`.
+use super::*;
+
+fn key_named(k: &str) -> Option<VIRTUAL_KEY> {
+    Some(match k {
+        "del" => VK_DELETE,
+        "enter" => VK_RETURN,
+        "esc" => VK_ESCAPE,
+        "back" => VK_BACK,
+        "tab" => VK_TAB,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "space" => VK_SPACE,
+        "comma" => VK_OEM_COMMA,
+        k if k.len() > 1 && k.starts_with('f') => VIRTUAL_KEY(0x6F + k[1..].parse::<u16>().ok()?),
+        k if k.len() == 1 => VIRTUAL_KEY(k.to_ascii_uppercase().as_bytes()[0] as u16),
+        _ => return None,
+    })
+}
+
+/// True when the step was one of these.
+pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
+    // Negative: from the right or the bottom edge.
+    let (w, h) = (app.w, app.h);
+    let from = |v: f32, all: f32| if v < 0.0 { all + v } else { v };
+    let point = |s: &str| s.split_once(':').and_then(|(x, y)| Some((from(x.parse().ok()?, w), from(y.parse().ok()?, h))));
+    if let Some(combo) = step.strip_prefix("edit:") {
+        let (m, k) = combo.rsplit_once('+').unwrap_or(("", combo));
+        let Some(vk) = key_named(k) else { return true };
+        unsafe {
+            // This thread's own key state, read by mods(); nothing is synthesized globally.
+            let mut old = [0u8; 256];
+            let _ = GetKeyboardState(&mut old);
+            let mut now = old;
+            for (name, v) in [("ctrl", VK_CONTROL), ("shift", VK_SHIFT), ("alt", VK_MENU)] {
+                now[v.0 as usize] = if m.contains(name) { 0x80 } else { 0 };
+            }
+            let _ = SetKeyboardState(&now);
+            let msg = if m.contains("alt") { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+            SendMessageW(GetFocus(), msg, Some(WPARAM(vk.0 as usize)), Some(LPARAM(1)));
+            let _ = SetKeyboardState(&old);
+        }
+    } else if let Some(t) = step.strip_prefix("text:") {
+        let w = wide(t);
+        unsafe {
+            let _ = SetWindowTextW(GetFocus(), PCWSTR(w.as_ptr()));
+        }
+    } else if let Some((x, y)) = step.strip_prefix("click:").and_then(point) {
+        let l = LPARAM((((y * app.scale) as isize) << 16) | (x * app.scale) as isize);
+        unsafe {
+            SendMessageW(app.hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(l));
+            SendMessageW(app.hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(l));
+        }
+    } else if let Some((x, y)) = step.strip_prefix("mclick:").and_then(point) {
+        app.middle_click(x, y);
+    } else if step == "ui" {
+        let field = EDITS.with(|e| e.borrow().iter().filter(|x| x.owner == app.hwnd).map(|x| (x.kind as u8, x.hwnd)).collect::<Vec<_>>());
+        let focus = unsafe { GetFocus() };
+        let field: Vec<String> = field.into_iter().map(|(k, h)| format!("{k}{}={:?}", if h == focus { "*" } else { "" }, edit_text(h))).collect();
+        *log += &format!(
+            "ui tab {}/{} {:?} hist {}{} n={} fields [{}] note {:?}\n",
+            app.cur + 1,
+            app.tabs.len(),
+            app.tab().loc,
+            if app.tab().hist.can_back() { "<" } else { "" },
+            if app.tab().hist.can_forward() { ">" } else { "" },
+            app.tab().entries.len(),
+            field.join(" "),
+            crate::paint::status_message(app)
+        );
+    } else {
+        return false;
+    }
+    true
+}

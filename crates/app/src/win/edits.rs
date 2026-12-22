@@ -42,10 +42,7 @@ pub(super) fn edit_rect(app: &App, kind: EditKind, index: usize) -> crate::geom:
             .cut_left(30.0)
             .cut_right(8.0)
             .center(app.lay.search.w - 38.0, 18.0),
-        EditKind::Path => {
-            let t = app.lay.title;
-            Rect::new(t.x + 8.0, t.cy() - 9.0, t.w - 16.0, 18.0)
-        }
+        EditKind::Path => crate::address::edit_rect(app),
         EditKind::Rename => match app.tab().view {
             crate::app::View::Icons => {
                 let (_, name) = paint::tile_parts(app, index);
@@ -65,6 +62,22 @@ pub(super) fn edit_rect(app: &App, kind: EditKind, index: usize) -> crate::geom:
     }
 }
 
+/// A field's text box ground on the path bar: solid, for the text box cannot be see-through.
+pub fn address_ground(t: &crate::theme::Theme) -> crate::theme::Color {
+    paint::over(t.field, if t.glass.is_some() { t.chrome } else { t.card })
+}
+
+fn edit_colors(app: &App, kind: EditKind) -> (COLORREF, COLORREF) {
+    let t = &app.theme;
+    let bg = match kind {
+        EditKind::Search => paint::over(t.field, t.chrome),
+        EditKind::Path => address_ground(t),
+        EditKind::Rename | EditKind::Palette => t.card,
+        EditKind::BatchA | EditKind::BatchB => paint::over(t.field, t.card),
+    };
+    (colorref(bg), colorref(t.ink))
+}
+
 pub(super) fn create_edit(
     app: &mut App,
     kind: EditKind,
@@ -73,13 +86,7 @@ pub(super) fn create_edit(
     sel: (i32, i32),
 ) -> Option<HWND> {
     destroy_edit(app.hwnd, kind);
-    let t = &app.theme;
-    let (bg, fg) = match kind {
-        EditKind::Search | EditKind::Path => (paint::over(t.field, t.chrome), t.ink),
-        EditKind::Rename => (t.card, t.ink),
-        EditKind::BatchA | EditKind::BatchB => (paint::over(t.field, t.card), t.ink),
-        EditKind::Palette => (t.card, t.ink),
-    };
+    let (bgc, fgc) = edit_colors(app, kind);
     let r = edit_rect(app, kind, index);
     let id = match kind {
         EditKind::Search => EDIT_SEARCH,
@@ -121,10 +128,6 @@ pub(super) fn create_edit(
             Some(LPARAM(0)),
         );
         let _ = SetWindowSubclass(hwnd, Some(edit_proc), id, 0);
-        if kind == EditKind::Path {
-            let _ = SHAutoComplete(hwnd, SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON);
-        }
-        let bgc = colorref(bg);
         let brush = CreateSolidBrush(bgc);
         EDITS.with(|e| {
             e.borrow_mut().push(Edit {
@@ -136,7 +139,8 @@ pub(super) fn create_edit(
                 font,
                 brush,
                 bg: bgc,
-                fg: colorref(fg),
+                fg: fgc,
+                scale: app.scale,
             })
         });
         SendMessageW(
@@ -157,7 +161,8 @@ pub(super) fn destroy_edit(owner: HWND, kind: EditKind) {
     });
     if let Some(ed) = gone {
         unsafe {
-            let _ = RemoveWindowSubclass(ed.hwnd, Some(edit_proc), 0);
+            // Its focus loss is ours, not the user's: the field's own handler must not see it.
+            let _ = RemoveWindowSubclass(ed.hwnd, Some(edit_proc), GetDlgCtrlID(ed.hwnd) as usize);
             let _ = DestroyWindow(ed.hwnd);
             let _ = DeleteObject(ed.font.into());
             let _ = DeleteObject(ed.brush.into());
@@ -207,10 +212,15 @@ pub(super) fn position_edits(app: &App) {
     }
 }
 
-/// (Re)creates the batch rename sheet's fields for its current mode, or removes them.
-/// After a DPI or theme change: the fields are recreated on demand with the new font and
-/// colours; the palette's comes back at once with its query.
+/// After a DPI or theme change: the fields are recreated with the new font and colours, each
+/// with its text. Windows sends these broadcasts also when nothing here changed; then the
+/// fields stay as they are (a half-composed letter, their undo).
 pub(super) fn rebuild_edits(app: &mut App) {
+    let same = EDITS.with(|e| e.borrow().iter().filter(|x| x.owner == app.hwnd).all(|x| x.scale == app.scale && (x.bg, x.fg) == edit_colors(app, x.kind)));
+    if same {
+        position_edits(app);
+        return;
+    }
     // An open rename comes back with its text and selection: a system broadcast must neither
     // commit half a name nor drop it.
     let rename = rename_edit(app).and_then(|(h, row, _)| {
@@ -293,6 +303,7 @@ pub fn palette_field(app: &mut App, on: bool) {
     }
 }
 
+/// (Re)creates the batch rename sheet's fields for its current mode, or removes them.
 pub fn batch_fields(app: &mut App) {
     destroy_edit(app.hwnd, EditKind::BatchA);
     destroy_edit(app.hwnd, EditKind::BatchB);
@@ -455,51 +466,72 @@ pub fn sync_search_field(app: &mut App) {
     }
 }
 
+/// The path bar becomes a text field with the whole path selected (a click on its empty part,
+/// Ctrl+L, Alt+D, F4).
 pub fn go_to_folder(app: &mut App) {
-    let text = app
-        .tab()
-        .loc
-        .folder()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    if app.sheet_open() {
+        return;
+    }
+    let text = crate::address::text_of(app);
     let n = text.encode_utf16().count() as i32;
     create_edit(app, EditKind::Path, 0, &text, (0, n));
     app.invalidate();
 }
 
-pub(super) fn path_entered(app: &mut App, text: &str) {
-    destroy_edit(app.hwnd, EditKind::Path);
-    unsafe {
-        let _ = SetFocus(Some(app.hwnd));
-    }
-    let raw = text.trim().trim_matches('"');
-    if raw.is_empty() {
+/// The address that was not found, back in the field to be corrected; not when the user has
+/// started typing elsewhere meanwhile.
+pub fn edit_address_again(app: &mut App, text: &str) {
+    if app.offscreen || app.sheet_open() || unsafe { GetFocus() } != app.hwnd {
         return;
     }
-    let expanded = expand_env(raw);
-    let mut p = PathBuf::from(&expanded);
-    if expanded.starts_with('~') {
-        if let Some(home) = crate::fsys::known_folder(&FOLDERID_Profile) {
-            p = home.join(
-                expanded
-                    .trim_start_matches('~')
-                    .trim_start_matches(['\\', '/']),
-            );
-        }
-    } else if p.is_relative() {
-        if let Some(cur) = app.tab().loc.folder() {
-            p = cur.join(&p);
-        }
+    let n = text.encode_utf16().count() as i32;
+    create_edit(app, EditKind::Path, 0, text, (n, n));
+}
+
+pub(super) fn close_address(app: &mut App) {
+    crate::suggest::close(app);
+    app.children = None;
+    let had_focus = edit_of(app.hwnd, EditKind::Path).is_some_and(|(h, _)| unsafe { GetFocus() } == h);
+    destroy_edit(app.hwnd, EditKind::Path);
+    if had_focus {
+        focus_window(app);
     }
-    if p.is_dir() {
-        app.go(Loc::Folder(p));
-    } else if p.is_file() {
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
-        if let Some(parent) = p.parent() {
-            app.go_select(Loc::Folder(parent.to_path_buf()), name);
-        }
-    } else {
-        app.note(&format!("Složka „{raw}“ neexistuje."));
+    app.invalidate();
+}
+
+pub fn submit_address(app: &mut App, text: &str, how: crate::address::How) {
+    close_address(app);
+    crate::address::enter(app, text, how);
+}
+
+/// The text in the address or the search field ("" when it is not open).
+pub fn field_text(app: &App, of: crate::history::Kind) -> String {
+    let kind = if of == crate::history::Kind::Address { EditKind::Path } else { EditKind::Search };
+    edit_of(app.hwnd, kind).map(|(h, _)| edit_text(h)).unwrap_or_default()
+}
+
+fn set_text(h: HWND, text: &str) {
+    let w = wide(text);
+    let n = text.encode_utf16().count();
+    unsafe {
+        let _ = SetWindowTextW(h, PCWSTR(w.as_ptr()));
+        SendMessageW(h, EM_SETSEL, Some(WPARAM(n)), Some(LPARAM(n as isize)));
+    }
+}
+
+/// Puts a suggestion into the address field without asking for new ones.
+pub fn fill_address(app: &mut App, text: &str) {
+    if let Some((h, _)) = edit_of(app.hwnd, EditKind::Path) {
+        app.address.filling = true;
+        set_text(h, text);
+        app.address.filling = false;
+    }
+}
+
+/// A recent search picked from the list: the field gets it, and so the search runs.
+pub fn search_for(app: &mut App, text: &str) {
+    if let Some((h, _)) = edit_of(app.hwnd, EditKind::Search) {
+        set_text(h, text);
     }
 }
 
@@ -647,6 +679,22 @@ pub(super) unsafe fn edit_proc_inner(
         return unsafe { DefSubclassProc(h, m, w, l) };
     }
     let app = unsafe { &mut *app };
+    if matches!(m, WM_KEYDOWN | WM_SYSKEYDOWN) && matches!(id, EDIT_SEARCH | EDIT_PATH) {
+        if field_key(app, h, id, VIRTUAL_KEY(w.0 as u16)) {
+            return LRESULT(0);
+        }
+    }
+    if m == WM_KEYDOWN && w.0 as u16 == VK_BACK.0 && mods() == (true, false, false) {
+        delete_word(h);
+        return LRESULT(0);
+    }
+    // What those keys leave behind as characters would only beep.
+    if m == WM_CHAR && (w.0 == 0x7F || w.0 < 32 && !matches!(w.0, 3 | 8 | 9 | 13 | 22 | 24 | 26 | 27)) {
+        return LRESULT(0);
+    }
+    if m == WM_SYSCHAR && w.0 != 32 {
+        return LRESULT(0);
+    }
     match (m, id) {
         (WM_KEYDOWN, _) | (WM_CHAR, _) => {
             let vk = VIRTUAL_KEY(w.0 as u16);
@@ -666,22 +714,6 @@ pub(super) unsafe fn edit_proc_inner(
                     }
                 }
                 EDIT_SEARCH => {
-                    if !is_char && vk == VK_ESCAPE {
-                        clear_search(app);
-                        return LRESULT(0);
-                    }
-                    if !is_char && (vk == VK_RETURN || vk == VK_DOWN) {
-                        app.focus = Focus::Content;
-                        unsafe {
-                            let _ = SetFocus(Some(app.hwnd));
-                        }
-                        if app.tab().sel.count() == 0 && !app.tab().entries.is_empty() {
-                            app.tab_mut().sel.select_only(0);
-                        }
-                        app.kb = true;
-                        app.invalidate();
-                        return LRESULT(0);
-                    }
                     if is_char && (w.0 == 13 || w.0 == 27) {
                         return LRESULT(0);
                     }
@@ -719,19 +751,6 @@ pub(super) unsafe fn edit_proc_inner(
                     }
                 }
                 EDIT_PATH => {
-                    if !is_char && vk == VK_RETURN {
-                        let t = edit_text(h);
-                        path_entered(app, &t);
-                        return LRESULT(0);
-                    }
-                    if !is_char && vk == VK_ESCAPE {
-                        destroy_edit(app.hwnd, EditKind::Path);
-                        unsafe {
-                            let _ = SetFocus(Some(app.hwnd));
-                        }
-                        app.invalidate();
-                        return LRESULT(0);
-                    }
                     if is_char && (w.0 == 13 || w.0 == 27) {
                         return LRESULT(0);
                     }
@@ -741,9 +760,6 @@ pub(super) unsafe fn edit_proc_inner(
             // Ctrl+A selects all (single-line EDIT does not by default).
             if !is_char && vk == VK_A && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
                 unsafe { SendMessageW(h, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))) };
-                return LRESULT(0);
-            }
-            if is_char && w.0 == 1 {
                 return LRESULT(0);
             }
         }
@@ -762,11 +778,17 @@ pub(super) unsafe fn edit_proc_inner(
         }
         (WM_KILLFOCUS, EDIT_PATH) => {
             let r = unsafe { DefSubclassProc(h, m, w, l) };
-            destroy_edit(app.hwnd, EditKind::Path);
-            app.invalidate();
+            // Another app in front (to copy an address from it) leaves the field open.
+            let to = HWND(w.0 as *mut c_void);
+            if to == app.hwnd || unsafe { GetParent(to) } == Ok(app.hwnd) {
+                close_address(app);
+            } else if !dev_run() {
+                crate::suggest::close(app);
+            }
             return r;
         }
         (WM_KILLFOCUS, EDIT_SEARCH) => {
+            crate::suggest::close(app);
             if app.focus == Focus::Search {
                 app.focus = Focus::Content;
             }
@@ -781,4 +803,140 @@ pub(super) unsafe fn edit_proc_inner(
         _ => {}
     }
     unsafe { DefSubclassProc(h, m, w, l) }
+}
+
+/// Keys of the search and the address field that are not text editing: their own (Enter, Esc,
+/// the list below), then the window's shortcuts, which work from here too. True when taken.
+fn field_key(app: &mut App, h: HWND, id: usize, vk: VIRTUAL_KEY) -> bool {
+    use crate::address::How;
+    use crate::history::Kind;
+    let (ctrl, shift, alt) = mods();
+    let address = id == EDIT_PATH;
+    let of = if address { Kind::Address } else { Kind::Search };
+    if !ctrl && !alt && crate::suggest::key(app, of, vk) {
+        return true;
+    }
+    match (vk, ctrl, shift, alt) {
+        (VK_ESCAPE, false, false, false) if address => close_address(app),
+        (VK_ESCAPE, false, false, false) => clear_search(app),
+        (VK_RETURN, ..) if address => {
+            let how = match (ctrl, shift, alt) {
+                (true, true, false) => How::Admin,
+                (false, false, true) | (true, false, false) => How::NewTab,
+                _ => How::Here,
+            };
+            let text = edit_text(h);
+            submit_address(app, &text, how);
+        }
+        (VK_RETURN | VK_DOWN, false, false, false) => {
+            crate::history::add(Kind::Search, &app.search_text);
+            app.focus = Focus::Content;
+            unsafe {
+                let _ = SetFocus(Some(app.hwnd));
+            }
+            if app.tab().sel.count() == 0 && !app.tab().entries.is_empty() {
+                app.tab_mut().sel.select_only(0);
+            }
+            app.kb = true;
+            app.invalidate();
+        }
+        _ if window_key(vk, ctrl, shift, alt) => {
+            // The command may close this very field, its tab or open another field: from here on
+            // only what the window says is trusted.
+            let before = (app.cur, app.tabs.len(), app.tab().loc.clone());
+            if !app.key(vk, ctrl, shift, alt) {
+                return false;
+            }
+            if unsafe { GetFocus() } == h {
+                if address {
+                    close_address(app);
+                } else if before != (app.cur, app.tabs.len(), app.tab().loc.clone()) {
+                    app.focus = Focus::Content;
+                    focus_window(app);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// A key the field leaves to the window: not one that edits or walks text, nor one that types
+/// (AltGr arrives as Ctrl+Alt; a Czech keyboard writes @, \ and [ with it).
+fn window_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
+    match vk {
+        _ if ctrl && alt => false,
+        VK_F10 if shift => false,
+        VIRTUAL_KEY(0x70..=0x87) | VK_BROWSER_BACK | VK_BROWSER_FORWARD => true, // F1 to F24
+        // Alt+digits write a character by its number.
+        VIRTUAL_KEY(0x60..=0x69) | VK_BACK if alt => false,
+        VK_CONTROL | VK_SHIFT | VK_MENU | VK_SPACE => false,
+        _ if alt => true,
+        VK_BACK | VK_DELETE | VK_INSERT | VK_LEFT | VK_RIGHT | VK_HOME | VK_END => false,
+        VK_A | VK_X | VK_V | VK_Z | VK_Y => false,
+        VK_C if !shift => false,
+        _ => ctrl,
+    }
+}
+
+/// Ctrl+Backspace, which a plain text box does not know: the word before the caret goes.
+fn delete_word(h: HWND) {
+    unsafe {
+        let (mut a, mut b) = (0u32, 0u32);
+        SendMessageW(h, EM_GETSEL, Some(WPARAM(&mut a as *mut u32 as usize)), Some(LPARAM(&mut b as *mut u32 as isize)));
+        if a == b {
+            let text: Vec<u16> = edit_text(h).encode_utf16().collect();
+            let start = word_start(&text, a as usize);
+            SendMessageW(h, EM_SETSEL, Some(WPARAM(start)), Some(LPARAM(b as isize)));
+        }
+        let none = [0u16];
+        SendMessageW(h, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(none.as_ptr() as isize)));
+    }
+}
+
+/// Where the word that ends at `end` begins; path separators and dots end words too.
+fn word_start(t: &[u16], end: usize) -> usize {
+    let brk = |c: u16| c < 128 && matches!(c as u8, b' ' | b'\\' | b'/' | b'.' | b'-' | b'_' | b',');
+    let mut i = end.min(t.len());
+    while i > 0 && brk(t[i - 1]) {
+        i -= 1;
+    }
+    while i > 0 && !brk(t[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_keys_stay_with_the_field() {
+        let k = |vk, c, s, a| window_key(vk, c, s, a);
+        // AltGr on a Czech keyboard.
+        for vk in [VK_Q, VK_V, VK_F, VK_G, VK_OEM_5] {
+            assert!(!k(vk, true, false, true));
+        }
+        for vk in [VK_A, VK_C, VK_X, VK_V, VK_Z, VK_LEFT, VK_BACK, VK_HOME, VK_DELETE] {
+            assert!(!k(vk, true, false, false) && !k(vk, false, false, false));
+        }
+        assert!(!k(VK_T, false, false, false) && !k(VK_T, false, true, false));
+        assert!(!k(VK_NUMPAD6, false, false, true));
+        for (vk, c, s, a) in [(VK_T, true, false, false), (VK_W, true, false, false), (VK_TAB, true, false, false), (VK_1, true, false, false), (VK_C, true, true, false), (VK_LEFT, false, false, true), (VK_UP, false, false, true), (VK_F5, false, false, false), (VK_F11, false, false, false), (VK_K, true, false, false)] {
+            assert!(k(vk, c, s, a), "{vk:?}");
+        }
+    }
+
+    #[test]
+    fn deletes_one_word() {
+        let at = |s: &str| {
+            let v: Vec<u16> = s.encode_utf16().collect();
+            String::from_utf16_lossy(&v[..word_start(&v, v.len())])
+        };
+        assert_eq!(at(r"C:\Users\Jana"), r"C:\Users\");
+        assert_eq!(at(r"C:\Users\"), r"C:\");
+        assert_eq!(at("faktura leden  "), "faktura ");
+        assert_eq!(at("x"), "");
+    }
 }

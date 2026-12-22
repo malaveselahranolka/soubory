@@ -19,6 +19,9 @@ impl App {
             }
             return if l.toolbar.contains(x, y) { Hit::Drag } else { Hit::None };
         }
+        if let Some(h) = crate::suggest::hit(self, x, y) {
+            return h;
+        }
         if l.pick.is_some_and(|b| b.contains(x, y)) {
             return crate::pick::hit(self, x, y);
         }
@@ -365,6 +368,8 @@ impl App {
                 }
             }
             Hit::CrumbMenu(k) => crate::shell::crumb_menu(self, k),
+            Hit::PathBar => crate::win::go_to_folder(self),
+            Hit::Suggest(k) => crate::suggest::pick(self, k),
             Hit::Pick(k) => crate::pick::click(self, k),
             _ => {}
         }
@@ -415,6 +420,7 @@ impl App {
                 crate::shell::background_menu(self, screen);
             }
             Hit::SideRow(i) => crate::shell::sidebar_menu(self, i, screen),
+            h @ (Hit::Crumb(_) | Hit::CrumbMenu(_) | Hit::PathBar) => crate::address::menu(self, h, screen),
             _ => {}
         }
     }
