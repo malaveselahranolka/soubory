@@ -19,7 +19,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use crate::arena::Index;
-use crate::query::{CancelToken, SearchOptions, parse_query};
+use crate::query::{CancelToken, Order, SearchOptions, SortEntry, parse_query};
 use crate::win::walker::{
     DirSource, WalkBatch, WalkFolderRef, WalkFoldersReport, WalkOptions, Win32DirSource,
     drop_skipped_contents, merge_index_with_report, walk_with_source_streaming,
@@ -94,6 +94,17 @@ pub enum Event {
         /// Diagnostic error description.
         message: String,
     },
+}
+
+/// What [`Service::find`] found.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    /// The best hits, at most the limit asked for.
+    pub hits: Vec<Hit>,
+    /// Everything that matches.
+    pub total: usize,
+    /// The index knows the scope (always so without one). If not, the caller has to look itself.
+    pub covered: bool,
 }
 
 /// Ranked search result returned by [`Service::search`].
@@ -450,17 +461,26 @@ impl Service {
         limit: usize,
         cancel: &CancelToken,
     ) -> Option<Vec<Hit>> {
+        self.find(query, scope, include_hidden, limit, None, cancel).map(|f| f.hits)
+    }
+
+    /// [`Service::search`] that also says how many items match and whether the index knows
+    /// `scope`. With `order`, the hits kept are the first `limit` in that order (still returned
+    /// by relevance), so sorting them shows the true first ones.
+    #[must_use]
+    pub fn find(
+        &self,
+        query: &str,
+        scope: Option<&str>,
+        include_hidden: bool,
+        limit: usize,
+        order: Option<&Order<'_>>,
+        cancel: &CancelToken,
+    ) -> Option<Found> {
         if cancel.is_cancelled() {
             return None;
         }
-        if limit == 0 {
-            return Some(Vec::new());
-        }
         let parsed = parse_query(query);
-        if parsed.is_empty() || parsed.impossible {
-            return Some(Vec::new());
-        }
-
         let opts = SearchOptions {
             include_hidden,
             limit,
@@ -473,13 +493,16 @@ impl Service {
         }
 
         let mut merged: Vec<RankedHit> = Vec::new();
+        let (mut total, mut covered) = (0, false);
         for vol in &self.volumes {
             if cancel.is_cancelled() {
                 return None;
             }
             let guard = read_or_recover(&vol.index);
-            let scoped = guard.search_scoped(&parsed, scope, &opts, cancel)?;
-            for sh in scoped {
+            let scoped = guard.search_scoped(&parsed, scope, &opts, order, cancel)?;
+            total += scoped.total;
+            covered |= scoped.covered;
+            for sh in scoped.hits {
                 let meta = guard.meta(sh.id);
                 let name = guard.name(sh.id).to_owned();
                 let path = guard.path(sh.id);
@@ -511,6 +534,13 @@ impl Service {
                     .then_with(|| b.hit.mtime.cmp(&a.hit.mtime))
                     .then_with(|| a.hit.path.cmp(&b.hit.path))
             };
+            if let Some(order) = order.filter(|_| merged.len() > limit) {
+                fn key(r: &RankedHit) -> SortEntry<'_> {
+                    SortEntry { name: &r.hit.name, is_dir: r.hit.is_dir, size: r.hit.size, mtime: r.hit.mtime }
+                }
+                merged.select_nth_unstable_by(limit, |a, b| order(&key(a), &key(b)));
+                merged.truncate(limit);
+            }
             if merged.len() > limit {
                 merged.select_nth_unstable_by(limit, cmp);
                 merged.truncate(limit);
@@ -518,7 +548,7 @@ impl Service {
             merged.sort_unstable_by(cmp);
         }
 
-        Some(merged.into_iter().map(|r| r.hit).collect())
+        Some(Found { hits: merged.into_iter().map(|r| r.hit).collect(), total, covered })
     }
 
     /// Sizes of the folders at `paths`: bytes of every file below each, as far as the index has
@@ -1803,8 +1833,8 @@ mod tests {
             include_hidden: true,
             limit: 10,
         };
-        let hits = idx.search_scoped(&parse_query(q), None, &opts, &CancelToken::new());
-        hits.unwrap().into_iter().map(|h| idx.path(h.id)).collect()
+        let hits = idx.search_scoped(&parse_query(q), None, &opts, None, &CancelToken::new());
+        hits.unwrap().hits.into_iter().map(|h| idx.path(h.id)).collect()
     }
 
     fn listing(idx: &Index) -> Vec<(String, u32, u64, i64, u64)> {
