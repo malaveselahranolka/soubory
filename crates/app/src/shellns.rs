@@ -619,7 +619,10 @@ pub fn rename(app: &mut App, i: usize, name: &str) -> bool {
 
 /// The context menu of a place's empty space.
 pub fn background(owner: HWND, id: &ShellId) -> Option<IContextMenu> {
-    unsafe { folder(id)?.CreateViewObject(owner).ok() }
+    let f = folder(id)?;
+    let cm = unsafe { f.CreateViewObject(owner).ok()? };
+    crate::shell::site::set(&cm, &f);
+    Some(cm)
 }
 
 /// Starts listing the tab's shell location; results arrive as WM_APP_SHELLLIST.

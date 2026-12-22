@@ -33,6 +33,7 @@ mod host;
 pub(crate) mod menudev;
 mod menus;
 mod places;
+pub(crate) mod site;
 pub use fileops::*;
 pub use menus::*;
 pub use places::*;
@@ -159,7 +160,9 @@ fn folder_shellfolder(dir: &Path) -> Option<IShellFolder> {
 
 fn background_cm(hwnd: HWND, dir: &Path) -> Option<IContextMenu> {
     let f = folder_shellfolder(dir)?;
-    unsafe { f.CreateViewObject(hwnd).ok() }
+    let cm = unsafe { f.CreateViewObject(hwnd).ok()? };
+    site::set(&cm, &f);
+    Some(cm)
 }
 
 fn new_menu(dir: &Path) -> Option<IContextMenu> {
