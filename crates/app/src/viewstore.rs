@@ -1,6 +1,7 @@
 //! How each place was last shown: view, icon size, sorting, grouping and columns, in
 //! `%LOCALAPPDATA%\fm\views.txt`. A place without a line opens with the default: the user's own
-//! ("Použít pro všechny složky"), or fm's, where Stažené is by date and pictures are icons.
+//! ("Použít pro všechny složky"), or fm's: pictures are icons, and where the newest is what
+//! people come for (Stažené, screenshots, the camera, recordings, the Recycle Bin) it is on top.
 //! Pickers and test runs read but never write.
 use crate::app::{App, Loc, Tab, View};
 use crate::columns;
@@ -10,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Videos};
+use windows::Win32::UI::Shell::{FOLDERID_AppCaptures, FOLDERID_CameraRoll, FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Screenshots, FOLDERID_Videos};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 /// Places remembered; the ones not used for the longest time go first.
@@ -158,14 +159,19 @@ impl Store {
             return x.0.clone();
         }
         let base = self.all.clone().unwrap_or_else(|| self.base.clone());
+        let newest = |base: Look| Look { sort: SortKey::Modified, asc: false, group: GroupKey::None, group_asc: None, ..base };
+        let pictures = |base: Look| Look { view: View::Icons, icon: base.icon.max(128.0), ..base };
         match kind {
             // Relevance order; how one search was shown says nothing about folders.
             Kind::Search => Look { view: View::List, group: GroupKey::None, sort: SortKey::Name, asc: true, cols: Vec::new(), ..base },
             Kind::Computer => Look { view: View::Tiles, group: GroupKey::None, sort: SortKey::Name, asc: true, cols: Vec::new(), ..base },
             Kind::Recents => Look { sort: SortKey::Opened, asc: false, cols: Vec::new(), ..base },
             _ if self.all.is_some() => base,
-            Kind::Downloads => Look { sort: SortKey::Modified, asc: false, group: GroupKey::Modified, group_asc: None, ..base },
-            Kind::Pictures => Look { view: View::Icons, icon: base.icon.max(128.0), ..base },
+            Kind::Downloads => Look { group: GroupKey::Modified, ..newest(base) },
+            Kind::Shots => newest(pictures(base)),
+            // Its items' date is that of their deletion.
+            Kind::Bin => newest(base),
+            Kind::Pictures => pictures(base),
             Kind::Other => base,
         }
     }
@@ -174,21 +180,68 @@ impl Store {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Downloads,
-    /// The Pictures and Videos folders and everything in them.
+    /// Screenshots, the camera roll, recordings of games and of the screen. Not the folders in
+    /// them: people name those.
+    Shots,
+    /// The Pictures and Videos folders and everything else in them.
     Pictures,
+    Bin,
     Search,
     Computer,
     Recents,
     Other,
 }
 
+/// The folders fm has its own look for, in lower case as the keys are: a typed path counts too.
+struct Known {
+    downloads: Vec<PathBuf>,
+    shots: Vec<PathBuf>,
+    pictures: Vec<PathBuf>,
+}
+
+/// The Snipping Tool's folder in Videos, which Windows itself does not know: in English, and as
+/// its Czech texts call it.
+const RECORDINGS: [&str; 3] = ["screen recordings", "záznamy obrazovky", "nahrávky obrazovky"];
+
+impl Known {
+    fn new(place: impl Fn(&windows::core::GUID) -> Option<PathBuf>) -> Known {
+        let at = |ids: &[&windows::core::GUID]| -> Vec<PathBuf> { ids.iter().filter_map(|id| place(id)).map(|p| lower(&p)).collect() };
+        let mut shots = at(&[&FOLDERID_Screenshots, &FOLDERID_CameraRoll, &FOLDERID_AppCaptures]);
+        shots.extend(at(&[&FOLDERID_Videos]).iter().flat_map(|v| RECORDINGS.map(|r| v.join(r))));
+        Known { downloads: at(&[&FOLDERID_Downloads]), shots, pictures: at(&[&FOLDERID_Pictures, &FOLDERID_Videos]) }
+    }
+
+    fn kind(&self, p: &Path) -> Kind {
+        let p = lower(p);
+        if self.downloads.contains(&p) {
+            Kind::Downloads
+        } else if self.shots.contains(&p) {
+            Kind::Shots
+        } else if self.pictures.iter().any(|x| p.starts_with(x)) {
+            Kind::Pictures
+        } else {
+            Kind::Other
+        }
+    }
+}
+
+fn lower(p: &Path) -> PathBuf {
+    p.to_string_lossy().to_lowercase().into()
+}
+
+/// Debug builds: `FM_FAKE_PLACES=DIR` has these folders in DIR, so tests leave the real ones alone.
+fn place(id: &windows::core::GUID) -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(d) = std::env::var_os("FM_FAKE_PLACES").map(PathBuf::from) {
+        let names = [(FOLDERID_Downloads, "Downloads"), (FOLDERID_Pictures, "Pictures"), (FOLDERID_Videos, "Videos"), (FOLDERID_Screenshots, r"Pictures\Screenshots"), (FOLDERID_CameraRoll, r"Pictures\Camera Roll"), (FOLDERID_AppCaptures, r"Videos\Captures")];
+        return names.iter().find(|n| n.0 == *id).map(|n| d.join(n.1));
+    }
+    fsys::known_place(id)
+}
+
 thread_local! {
     static STORE: RefCell<Store> = RefCell::new(open(file()));
-    /// Downloads, then Pictures and Videos.
-    static KNOWN: (Option<PathBuf>, Vec<PathBuf>) = (
-        fsys::known_folder(&FOLDERID_Downloads),
-        [&FOLDERID_Pictures, &FOLDERID_Videos].into_iter().filter_map(|id| fsys::known_folder(id)).collect(),
-    );
+    static KNOWN: Known = Known::new(place);
 }
 
 /// Only the running app has a file; `--dev-views FILE` names one for a test run.
@@ -222,13 +275,13 @@ fn open(file: Option<PathBuf>) -> Store {
 
 fn key(loc: &Loc) -> (String, Kind) {
     match loc {
-        Loc::Folder(p) => (p.to_string_lossy().to_lowercase(), KNOWN.with(|(d, pics)| if d.as_ref() == Some(p) { Kind::Downloads } else if pics.iter().any(|x| p.starts_with(x)) { Kind::Pictures } else { Kind::Other })),
+        Loc::Folder(p) => (p.to_string_lossy().to_lowercase(), KNOWN.with(|k| k.kind(p))),
         Loc::Computer => (":computer".into(), Kind::Computer),
         Loc::Recents => (":recents".into(), Kind::Recents),
         Loc::Tag(i) => (format!(":tag{i}"), Kind::Other),
         Loc::Search { .. } => (":search".into(), Kind::Search),
         // The ID list itself may be long; a phone's folder is told apart by its hash.
-        Loc::Shell { id, .. } => (format!(":shell{:016x}", id.0.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))), Kind::Other),
+        Loc::Shell { id, .. } => (format!(":shell{:016x}", id.0.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))), if crate::shellns::is_recycle_bin(id) { Kind::Bin } else { Kind::Other }),
     }
 }
 
@@ -394,6 +447,59 @@ mod tests {
         r.parse(&text);
         assert_eq!((r.places.len(), r.all.as_ref().map(|l| l.view)), (MOST, Some(View::Gallery)));
         assert_eq!(r.text(), text, "the order of use survives");
+    }
+
+    #[test]
+    fn the_newest_is_on_top_where_people_look_for_it() {
+        let place = |id: &windows::core::GUID| {
+            let names = [(FOLDERID_Downloads, r"D:\Stažené"), (FOLDERID_Pictures, r"C:\Já\Obrázky"), (FOLDERID_Videos, r"C:\Já\Videa"), (FOLDERID_Screenshots, r"C:\Já\Obrázky\Screenshots"), (FOLDERID_CameraRoll, r"C:\Já\Obrázky\Camera Roll"), (FOLDERID_AppCaptures, r"E:\Hry\Captures")];
+            names.iter().find(|n| n.0 == *id).map(|n| PathBuf::from(n.1))
+        };
+        let known = Known::new(place);
+        for (p, kind) in [
+            (r"d:\stažené\", Kind::Downloads),
+            (r"D:\Stažené\faktury", Kind::Other),
+            (r"C:\JÁ\obrázky\SCREENSHOTS", Kind::Shots),
+            (r"C:\Já\Obrázky\Camera Roll", Kind::Shots),
+            (r"E:\Hry\Captures", Kind::Shots),
+            (r"C:\Já\Videa\Screen Recordings", Kind::Shots),
+            (r"C:\Já\Videa\Nahrávky obrazovky", Kind::Shots),
+            (r"C:\Já\Videa\Screen Recordings\2026", Kind::Pictures),
+            (r"C:\Já\Obrázky\Dovolená", Kind::Pictures),
+            (r"C:\Já\Videa", Kind::Pictures),
+            (r"C:\Já\Dokumenty", Kind::Other),
+            (r"C:\Já\Hudba", Kind::Other),
+            (r"C:\Já\projekty\Screenshots", Kind::Other),
+        ] {
+            assert_eq!(known.kind(Path::new(p)), kind, "{p}");
+        }
+        // Also over the one view an earlier version kept for everything.
+        let mut s = Store { base: Look { view: View::Tiles, icon: 96.0, group: GroupKey::Kind, ..Look::default() }, ..Store::default() };
+        let how = |l: Look| (l.view, l.icon, l.sort, l.asc, l.group);
+        assert_eq!(how(s.get("d", Kind::Downloads)), (View::Tiles, 96.0, SortKey::Modified, false, GroupKey::Modified));
+        assert_eq!(how(s.get("s", Kind::Shots)), (View::Icons, 128.0, SortKey::Modified, false, GroupKey::None));
+        assert_eq!(how(s.get("b", Kind::Bin)), (View::Tiles, 96.0, SortKey::Modified, false, GroupKey::None));
+        assert_eq!(how(s.get("p", Kind::Pictures)), (View::Icons, 128.0, SortKey::Name, true, GroupKey::Kind));
+        assert_eq!(how(s.get("o", Kind::Other)), (View::Tiles, 96.0, SortKey::Name, true, GroupKey::Kind));
+        // The user's own choice wins, for one folder and for all of them.
+        let own = Look { sort: SortKey::Size, ..Look::default() };
+        for (k, kind) in [("d", Kind::Downloads), ("s", Kind::Shots), ("b", Kind::Bin)] {
+            s.set(k.into(), own.clone());
+            assert_eq!(s.get(k, kind), own, "{kind:?}");
+        }
+        s.places.clear();
+        s.all = Some(own.clone());
+        for kind in [Kind::Downloads, Kind::Shots, Kind::Bin, Kind::Pictures] {
+            assert_eq!(s.get("x", kind), own, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_bin_is_by_the_date_of_deletion() {
+        let Some(bin) = crate::shellns::recycle_bin() else { return };
+        assert_eq!(key(&bin).1, Kind::Bin);
+        assert_eq!((columns::title(&bin, SortKey::Modified), columns::menu_title(&bin, SortKey::Modified)), ("Odstraněno", "Datum odstranění"));
+        assert_eq!(columns::title(&folder(r"C:\"), SortKey::Modified), "Změněno");
     }
 
     #[test]

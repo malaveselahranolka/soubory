@@ -1635,8 +1635,17 @@ fn disk_space_raw(p: &Path) -> std::io::Result<(u64, u64)> {
 }
 
 pub fn known_folder(id: &GUID) -> Option<PathBuf> {
+    known_path(id, KF_FLAG_DEFAULT)
+}
+
+/// Where a known folder is, or would be once something makes it; no disk is asked.
+pub fn known_place(id: &GUID) -> Option<PathBuf> {
+    known_path(id, KF_FLAG_DONT_VERIFY)
+}
+
+fn known_path(id: &GUID, flags: KNOWN_FOLDER_FLAG) -> Option<PathBuf> {
     unsafe {
-        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let p = SHGetKnownFolderPath(id, flags, None).ok()?;
         let s = p.to_string().ok();
         windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
         s.map(PathBuf::from)

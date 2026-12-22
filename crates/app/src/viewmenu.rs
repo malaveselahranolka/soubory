@@ -92,6 +92,8 @@ fn group_items(app: &App, g: HMENU) {
         if k == 1 {
             sep(g);
         }
+        // The date in the Recycle Bin is that of the deletion.
+        let name = if *key == crate::groups::GroupKey::Modified { columns::menu_title(&t.loc, SortKey::Modified) } else { name };
         append(g, C_GROUP0 + k as u32, name, t.group == *key, true);
     }
     let on = t.group != crate::groups::GroupKey::None;

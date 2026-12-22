@@ -19,6 +19,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Group by: name, kind, date modified/created, size, tags; Finder-style headers that stay on top while scrolling; a header click selects its group | `groups.rs`, View menus, palette | ✅ (geometry round-trip tests, harness hit-test over the real window, captures) |
 | Tiles view (Ctrl+5) | icon + name, kind, size in a grid; groups too | ✅ (harness hit-test, captures, UIA test) |
 | Sort by any column, folders first | header click, More menu | 🔶 |
+| Newest first where people come for the newest: Downloads (grouped by date), Screenshots, Camera Roll, game and screen recordings, the Recycle Bin (by deletion); the user's own choice for a folder or "Použít pro všechny složky" wins | `viewstore.rs` | ✅ (unit tests, harness in a window and in the picker) |
 | Full shell context menu (Open with, Send to, Compress to ZIP, Extract all, 7-Zip, Git…) | fm's own entries at once, `IContextMenu` on a thread of its own; items of several folders too | ✅ (harness: slow, crashing and several-folder menus) |
 | ZIP and other archives opened as folders; pack, unpack, copy out and paste in | the shell's archive folder, `archive.rs` | ✅ (end to end; unpacking not exercised) |
 | Phones, cameras, network locations, disconnected drives | `devices.rs`, `shellns.rs` | 🔶 (no phone tried) |

@@ -65,12 +65,25 @@ pub fn from_id(s: &str) -> Option<Col> {
 }
 
 pub fn title(loc: &Loc, col: Col) -> &'static str {
-    // A drive's size is what it can hold.
-    if col == Col::Size && *loc == Loc::Computer { "Celková velikost" } else { def_of(col).title }
+    match col {
+        // A drive's size is what it can hold.
+        Col::Size if *loc == Loc::Computer => "Celková velikost",
+        Col::Modified if in_bin(loc) => "Odstraněno",
+        _ => def_of(col).title,
+    }
+}
+
+/// What lies in the Recycle Bin has the time it was deleted at instead of its last change.
+fn in_bin(loc: &Loc) -> bool {
+    matches!(loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id))
 }
 
 pub fn menu_title(loc: &Loc, col: Col) -> &'static str {
-    if col == Col::Size && *loc == Loc::Computer { "Celková velikost" } else { def_of(col).menu }
+    match col {
+        Col::Size if *loc == Loc::Computer => "Celková velikost",
+        Col::Modified if in_bin(loc) => "Datum odstranění",
+        _ => def_of(col).menu,
+    }
 }
 
 /// Numbers stand at the right edge.
@@ -388,7 +401,6 @@ pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
         _ => {}
     }
 }
-
 
 #[cfg(test)]
 mod tests {
