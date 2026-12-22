@@ -148,6 +148,8 @@ const TIMER_RECENTS: usize = 0xE2;
 /// Hub: gives up thumbnails and icons that take too long (`watch_pools`).
 const TIMER_POOLS: usize = 0xF1;
 static POOLS_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Window: the next try to draw after a failure (`draw_failed`).
+const TIMER_DRAW: usize = 0xF2;
 const TIMER_FS: usize = 1;
 const TIMER_NOTE: usize = 2;
 /// A close that came during a menu, drag or shell dialog, tried again (nested()).
@@ -1510,13 +1512,17 @@ pub fn watch_pools() {
 
 /// Frees the window's device and what was made for it; the next paint attaches again.
 fn drop_device(app: &mut App) {
-    let Some(mut g) = app.gfx.take() else { return };
-    if let Some(dc) = g.dc() {
-        app.icons.forget_device(dc.as_raw() as usize);
-        crate::thumbs::forget_dc(dc.as_raw() as usize);
+    forget_bitmaps(app);
+    if let Some(g) = app.gfx.as_mut() {
+        g.drop_device();
     }
-    g.drop_device();
-    app.gfx = Some(g);
+}
+
+fn forget_bitmaps(app: &mut App) {
+    if let Some(dc) = app.gfx.as_ref().and_then(|g| g.dc()).map(|dc| dc.as_raw() as usize) {
+        app.icons.forget_device(dc);
+        crate::thumbs::forget_dc(dc);
+    }
 }
 
 fn setup_dwm(app: &mut App) {
@@ -1653,9 +1659,32 @@ pub fn new_window(app: &App) {
 
 // ---- painting ------------------------------------------------------------------------------------------
 
+/// A frame that could not be drawn: tried again after a pause that grows. Only a lost device is
+/// made anew; after any other error the bitmaps are, in case one of them was the cause.
+fn draw_failed(app: &mut App, e: &Error) {
+    if crate::gfx::device_lost(e) {
+        drop_device(app);
+    } else {
+        forget_bitmaps(app);
+    }
+    let Some(g) = app.gfx.as_mut() else { return };
+    let wait = g.trouble.failed(std::time::Instant::now());
+    if g.trouble.first() {
+        crate::prefs::log(&format!("drawing failed: {e}"));
+    }
+    unsafe {
+        SetTimer(Some(app.hwnd), TIMER_DRAW, wait.as_millis() as u32, None);
+    }
+}
+
 fn paint_now(app: &mut App) {
     let Some(mut g) = app.gfx.take() else { return };
     if !g.has_device() {
+        // Something else invalidated the window before the next try is due.
+        if g.trouble.waiting(std::time::Instant::now()) {
+            app.gfx = Some(g);
+            return;
+        }
         let (w, h) = (
             (app.w * app.scale).round() as u32,
             (app.h * app.scale).round() as u32,
@@ -1663,8 +1692,9 @@ fn paint_now(app: &mut App) {
         crate::win::trace("paint_begin");
         let attached = g.attach(app.hwnd, w, h, wants_backdrop(app));
         crate::win::trace("gfx_attach");
-        if attached.is_err() {
+        if let Err(e) = attached {
             app.gfx = Some(g);
+            draw_failed(app, &e);
             return;
         }
     }
@@ -1677,13 +1707,13 @@ fn paint_now(app: &mut App) {
     app.gfx_ref = None;
     app.gfx = Rc::try_unwrap(g).ok();
     match painted {
-        Ok(true) => startup_probe(),
-        Ok(false) => {
-            drop_device(app);
-            unsafe {
-                let _ = InvalidateRect(Some(app.hwnd), None, false);
+        Ok(Ok(())) => {
+            if let Some(g) = app.gfx.as_mut() {
+                g.trouble.over();
             }
+            startup_probe();
         }
+        Ok(Err(e)) => draw_failed(app, &e),
         Err(e) => {
             // Logged and left at that frame: painting again at once would only panic again.
             crate::prefs::log(&format!("panic in paint: {}", panic_text(&e)));
@@ -2138,6 +2168,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     TIMER_FS => {}
                     TIMER_NOTE => {
                         let _ = KillTimer(Some(hwnd), TIMER_NOTE);
+                        app.invalidate();
+                    }
+                    TIMER_DRAW => {
+                        let _ = KillTimer(Some(hwnd), TIMER_DRAW);
                         app.invalidate();
                     }
                     crate::shellwin::TIMER => crate::shellwin::replay(app),

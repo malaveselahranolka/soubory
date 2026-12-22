@@ -2,7 +2,11 @@
 //! a WIC bitmap for PNG output (`fm --render`).
 use crate::geom::Rect;
 use crate::theme::Color;
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::*,
@@ -72,6 +76,63 @@ pub struct Gfx {
     /// SVG path data (keyed by its static address) as geometry; factory resources, so they
     /// outlive a lost device.
     geos: RefCell<HashMap<usize, Option<ID2D1PathGeometry1>>>,
+    pub trouble: Trouble,
+}
+
+/// Frames that failed in a row, and when to try again: a broken driver must cost neither the
+/// processor nor a flashing window, and a window must not stay blank after one bad moment.
+#[derive(Default)]
+pub struct Trouble {
+    fails: usize,
+    until: Option<Instant>,
+}
+
+impl Trouble {
+    /// How long to wait before the next try.
+    pub fn failed(&mut self, now: Instant) -> Duration {
+        let wait = Duration::from_millis([10, 250, 1000, 5000][self.fails.min(3)]);
+        self.fails += 1;
+        self.until = Some(now + wait);
+        wait
+    }
+
+    pub fn over(&mut self) {
+        *self = Trouble::default();
+    }
+
+    pub fn waiting(&self, now: Instant) -> bool {
+        self.until.is_some_and(|t| now < t)
+    }
+
+    /// The graphics card failed over and over: draw without it.
+    fn software(&self) -> bool {
+        self.fails >= 3
+    }
+
+    /// Each failure is logged at its first try only.
+    pub fn first(&self) -> bool {
+        self.fails == 1
+    }
+}
+
+/// The device is gone and only a new one helps. Other errors (one bad bitmap) leave it usable.
+pub fn device_lost(e: &Error) -> bool {
+    [D2DERR_RECREATE_TARGET, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DRIVER_INTERNAL_ERROR].contains(&e.code())
+}
+
+/// Debug builds: `FM_FAKE_DRAW=attach:3` (or `lost`, `error`) makes the first three tries fail.
+fn fake_failure(kind: &str, code: HRESULT) -> Result<()> {
+    static LEFT: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+    let Some(v) = cfg!(debug_assertions).then(|| std::env::var("FM_FAKE_DRAW").ok()).flatten() else { return Ok(()) };
+    let Some((k, n)) = v.split_once(':').filter(|(k, _)| *k == kind) else { return Ok(()) };
+    let mut left = LEFT.lock().unwrap();
+    let left = left.get_or_insert(n.parse().unwrap_or(0));
+    if *left == 0 {
+        return Ok(());
+    }
+    *left -= 1;
+    crate::prefs::log(&format!("fake draw failure: {k}"));
+    Err(code.into())
 }
 
 struct Device {
@@ -127,6 +188,7 @@ impl Gfx {
                 ellipsis: RefCell::new(HashMap::new()),
                 dev: None,
                 geos: RefCell::new(HashMap::new()),
+                trouble: Trouble::default(),
             })
         }
     }
@@ -240,7 +302,9 @@ impl Gfx {
     /// and the caller paints an opaque background ([`Gfx::see_through`]).
     pub fn attach(&mut self, hwnd: HWND, w: u32, h: u32, glass: bool) -> Result<()> {
         unsafe {
-            let d3d = take_prewarmed().or_else(create_d3d).ok_or(Error::from(E_FAIL))?;
+            fake_failure("attach", E_FAIL)?;
+            let software = self.trouble.software();
+            let d3d = take_prewarmed().filter(|_| !software).or_else(|| create_d3d(software)).ok_or(Error::from(E_FAIL))?;
             crate::win::trace("d3d11_device");
             let dxgi: IDXGIDevice = d3d.cast()?;
             let d2d_dev = self.d2d.CreateDevice(&dxgi)?;
@@ -313,7 +377,7 @@ impl Gfx {
     pub fn frame_hwnd(&self, rt: &ID2D1HwndRenderTarget, scale: f32, paint: impl FnOnce(&mut Canvas)) -> bool {
         let Ok(dc) = rt.cast::<ID2D1DeviceContext>() else { return false };
         unsafe { dc.SetDpi(96.0 * scale, 96.0 * scale) };
-        draw_into(self, &dc, scale, paint)
+        draw_into(self, &dc, scale, paint).is_ok()
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -343,13 +407,13 @@ impl Gfx {
         self.dev.is_some()
     }
 
-    /// Draws one frame into the window. Returns false when the device was lost (caller re-attaches).
-    pub fn frame(&self, scale: f32, paint: impl FnOnce(&mut Canvas)) -> bool {
-        let Some(d) = &self.dev else { return false };
+    /// Draws one frame into the window. The caller decides by the error (`device_lost`).
+    pub fn frame(&self, scale: f32, paint: impl FnOnce(&mut Canvas)) -> Result<()> {
+        let Some(d) = &self.dev else { return Err(E_FAIL.into()) };
         unsafe {
-            let Ok(surface) = d.swap.GetBuffer::<IDXGISurface>(0) else {
-                return false;
-            };
+            fake_failure("lost", DXGI_ERROR_DEVICE_REMOVED)?;
+            fake_failure("error", E_INVALIDARG)?;
+            let surface = d.swap.GetBuffer::<IDXGISurface>(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -360,14 +424,13 @@ impl Gfx {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
-            let Ok(bmp) = d.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props)) else {
-                return false;
-            };
+            let bmp = d.dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
             d.dc.SetTarget(&bmp);
             d.dc.SetDpi(96.0 * scale, 96.0 * scale);
-            let ok = draw_into(self, &d.dc, scale, paint);
+            let drawn = draw_into(self, &d.dc, scale, paint);
             d.dc.SetTarget(None);
-            ok && d.swap.Present(1, DXGI_PRESENT(0)).is_ok()
+            drawn?;
+            d.swap.Present(1, DXGI_PRESENT(0)).ok()
         }
     }
 
@@ -412,9 +475,7 @@ impl Gfx {
             };
             let rt = self.d2d.CreateWicBitmapRenderTarget(&bmp, &props)?;
             let dc: ID2D1DeviceContext = rt.cast()?;
-            if !draw_into(self, &dc, scale, paint) {
-                return Err(Error::new(E_FAIL, "draw failed"));
-            }
+            draw_into(self, &dc, scale, paint)?;
             let w: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
             let stream = self.wic.CreateStream()?;
             stream.InitializeFromFilename(PCWSTR(w.as_ptr()), GENERIC_WRITE.0)?;
@@ -445,7 +506,7 @@ unsafe impl Send for SendDevice {}
 static PREWARM: std::sync::Mutex<Option<std::thread::JoinHandle<Option<SendDevice>>>> = std::sync::Mutex::new(None);
 
 pub fn prewarm() {
-    let h = std::thread::spawn(|| create_d3d().map(SendDevice));
+    let h = std::thread::spawn(|| create_d3d(false).map(SendDevice));
     *PREWARM.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
 }
 
@@ -455,8 +516,9 @@ fn take_prewarmed() -> Option<ID3D11Device> {
 }
 
 /// The power-saving GPU first: DWM composes there anyway, and waking a discrete GPU costs half
-/// a second at start and battery afterwards. Then any hardware adapter, then WARP.
-fn create_d3d() -> Option<ID3D11Device> {
+/// a second at start and battery afterwards. Then any hardware adapter, then WARP. `software`:
+/// WARP only.
+fn create_d3d(software: bool) -> Option<ID3D11Device> {
     unsafe {
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         let make = |a: Option<&IDXGIAdapter1>, kind| {
@@ -466,6 +528,9 @@ fn create_d3d() -> Option<ID3D11Device> {
                 .ok()
                 .and(d3d)
         };
+        if software {
+            return make(None, D3D_DRIVER_TYPE_WARP);
+        }
         let low: Option<IDXGIAdapter1> = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER))
             .ok();
@@ -481,9 +546,9 @@ fn draw_into(
     dc: &ID2D1DeviceContext,
     scale: f32,
     paint: impl FnOnce(&mut Canvas),
-) -> bool {
+) -> Result<()> {
     unsafe {
-        let Ok(brush) = dc.CreateSolidColorBrush(
+        let brush = dc.CreateSolidColorBrush(
             &Color {
                 r: 0.0,
                 g: 0.0,
@@ -491,9 +556,7 @@ fn draw_into(
                 a: 1.0,
             },
             None,
-        ) else {
-            return false;
-        };
+        )?;
         dc.BeginDraw();
         dc.SetTransform(&Matrix3x2::identity());
         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -514,7 +577,7 @@ fn draw_into(
         while c.clips > 0 {
             c.pop_clip();
         }
-        dc.EndDraw(None, None).is_ok()
+        dc.EndDraw(None, None)
     }
 }
 
@@ -1004,5 +1067,24 @@ impl Canvas<'_> {
     /// Pixel snap helper.
     pub fn px(&self, v: f32) -> f32 {
         (v * self.scale).round() / self.scale
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_back_off_and_only_a_lost_device_is_made_anew() {
+        let (mut t, now) = (Trouble::default(), Instant::now());
+        assert!(!t.waiting(now) && !t.software());
+        let waits: Vec<u128> = (0..6).map(|_| t.failed(now).as_millis()).collect();
+        assert_eq!(waits, [10, 250, 1000, 5000, 5000, 5000]);
+        assert!(t.waiting(now + Duration::from_secs(4)) && !t.waiting(now + Duration::from_secs(6)));
+        assert!(t.software(), "the card had its chances");
+        t.over();
+        assert!(!t.waiting(now) && !t.software());
+        assert!(device_lost(&DXGI_ERROR_DEVICE_REMOVED.into()) && device_lost(&D2DERR_RECREATE_TARGET.into()));
+        assert!(!device_lost(&E_INVALIDARG.into()) && !device_lost(&D2DERR_WRONG_RESOURCE_DOMAIN.into()));
     }
 }
