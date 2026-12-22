@@ -1880,8 +1880,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             WM_GETMINMAXINFO => {
                 let mi = &mut *(lparam.0 as *mut MINMAXINFO);
                 mi.ptMinTrackSize = POINT {
-                    x: (640.0 * app.scale) as i32,
-                    y: (420.0 * app.scale) as i32,
+                    x: (crate::layout::WIN_MIN.0 * app.scale) as i32,
+                    y: (crate::layout::WIN_MIN.1 * app.scale) as i32,
                 };
                 LRESULT(0)
             }

@@ -145,7 +145,7 @@ pub fn background_menu(app: &mut App, pt: POINT) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         // View and sort.
-        view_items(app, m);
+        crate::viewmenu::view_items(app, m);
         sep(m);
         append(m, C_REFRESH, "Aktualizovat\tF5", false, true);
         append(m, C_PASTE, "Vložit\tCtrl+V", false, can_paste());
@@ -298,53 +298,6 @@ pub(super) fn tidy_separators(m: HMENU) {
     }
 }
 
-pub(super) fn view_items(app: &App, m: HMENU) {
-    let v = submenu(m, "Zobrazení");
-    let cur = app.tab().view;
-    for (k, (name, view)) in [
-        ("Ikony\tCtrl+1", View::Icons),
-        ("Seznam\tCtrl+2", View::List),
-        ("Sloupce\tCtrl+3", View::Columns),
-        ("Galerie\tCtrl+4", View::Gallery),
-        ("Dlaždice\tCtrl+5", View::Tiles),
-    ]
-    .iter()
-    .enumerate()
-    {
-        append(v, C_VIEW0 + k as u32, name, cur == *view, true);
-    }
-    let s = submenu(m, "Řadit podle");
-    let t = app.tab();
-    for (k, (name, key)) in [
-        ("Název", fsys::SortKey::Name),
-        ("Datum změny", fsys::SortKey::Modified),
-        ("Datum vytvoření", fsys::SortKey::Created),
-        ("Velikost", fsys::SortKey::Size),
-        ("Druh", fsys::SortKey::Kind),
-    ]
-    .iter()
-    .enumerate()
-    {
-        append(s, C_SORT0 + k as u32, name, t.sort == *key, true);
-    }
-    sep(s);
-    append(
-        s,
-        C_FOLDERS_FIRST,
-        "Složky nahoře",
-        app.prefs.folders_first,
-        true,
-    );
-    let g = submenu(m, "Seskupit podle");
-    for (k, (key, name, ..)) in crate::groups::KEYS.iter().enumerate() {
-        if k == 1 {
-            sep(g);
-        }
-        append(g, C_GROUP0 + k as u32, name, t.group == *key, true);
-    }
-}
-
-/// Toolbar "⋯" menu.
 /// Explorer's address-bar chevron: the subfolders of crumb `k` (drives for "Tento počítač"),
 /// the one on the current path checked. Opens upward from the path bar.
 pub fn crumb_menu(app: &mut App, k: usize) {
@@ -416,7 +369,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         append(m, C_NEW_TAB, "Nová karta\tCtrl+T", false, true);
         append(m, C_NEW_WINDOW, "Nové okno\tCtrl+N", false, in_folder);
         sep(m);
-        view_items(app, m);
+        crate::viewmenu::view_items(app, m);
         append(
             m,
             C_HIDDEN,
@@ -497,11 +450,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
             app.relayout();
             app.invalidate();
         }
-        C_SIDEBAR => {
-            app.sidebar_on = !app.sidebar_on;
-            app.relayout();
-            app.invalidate();
-        }
+        C_SIDEBAR => app.toggle_sidebar(),
         C_GOTO => crate::win::go_to_folder(app),
         C_SETTINGS => crate::settings::open(app),
         C_SAVE_SEARCH => save_search(app),
@@ -520,23 +469,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
             app.tab_mut().sel.select_all();
             app.invalidate();
         }
-        c if (C_VIEW0..C_VIEW0 + 5).contains(&c) => app.set_view(
-            [View::Icons, View::List, View::Columns, View::Gallery, View::Tiles][(c - C_VIEW0) as usize],
-        ),
-        c if (C_GROUP0..C_GROUP0 + crate::groups::KEYS.len() as u32).contains(&c) => {
-            app.set_group(crate::groups::KEYS[(c - C_GROUP0) as usize].0);
-        }
-        c if (C_SORT0..C_SORT0 + 5).contains(&c) => {
-            let key = [
-                fsys::SortKey::Name,
-                fsys::SortKey::Modified,
-                fsys::SortKey::Created,
-                fsys::SortKey::Size,
-                fsys::SortKey::Kind,
-            ][(c - C_SORT0) as usize];
-            app.set_sort(key);
-        }
-        _ => {}
+        c => crate::viewmenu::command(app, c),
     }
 }
 

@@ -96,7 +96,7 @@ pub fn load(app: &mut App) {
                     .unwrap_or(crate::app::DEFAULT_SIDEBAR)
                     .clamp(crate::layout::SIDEBAR_MIN, crate::layout::SIDEBAR_MAX)
             }
-            "sidebar" => app.sidebar_on = v != "0",
+            "sidebar" => app.side_pref = v != "0",
             "preview" => app.preview_on = v == "1",
             "view" => {
                 let view = match v {
@@ -234,7 +234,7 @@ pub fn save(app: &App) {
         app.prefs.folders_first as u8,
         app.prefs.icon_size,
         app.sidebar_w,
-        app.sidebar_on as u8,
+        app.side_pref as u8,
         app.preview_on as u8,
         app.tab().group.pref()
     );

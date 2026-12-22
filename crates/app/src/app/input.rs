@@ -37,6 +37,9 @@ impl App {
                     return Hit::View(k);
                 }
             }
+            if l.view_btn.contains(x, y) {
+                return Hit::ViewMenu;
+            }
             if l.more.contains(x, y) {
                 return Hit::More;
             }
@@ -90,7 +93,7 @@ impl App {
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         match &mut self.drag {
             Drag::Sidebar { start_x, start_w } => {
-                let w = (*start_w + x - *start_x).clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX);
+                let w = (*start_w + x - *start_x).clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX.min((self.w - layout::CONTENT_MIN).max(layout::SIDEBAR_MIN)));
                 if (w - self.sidebar_w).abs() > 0.1 {
                     self.sidebar_w = w;
                     self.relayout();
@@ -186,7 +189,7 @@ impl App {
             Hit::SideResize => {
                 self.drag = Drag::Sidebar {
                     start_x: x,
-                    start_w: self.sidebar_w,
+                    start_w: self.side_w(),
                 }
             }
             Hit::Row(i) => {
@@ -310,15 +313,13 @@ impl App {
     /// What a click on `h` does (also UI Automation's Invoke).
     pub fn activate(&mut self, h: Hit) {
         match h {
-            Hit::SidebarBtn => {
-                self.sidebar_on = !self.sidebar_on;
-                self.relayout();
-            }
+            Hit::SidebarBtn => self.toggle_sidebar(),
             Hit::Back => self.back(),
             Hit::Fwd => self.forward(),
             Hit::View(k) => {
                 self.set_view([View::Icons, View::List, View::Columns, View::Gallery][k])
             }
+            Hit::ViewMenu => crate::viewmenu::view_menu(self),
             Hit::More => crate::shell::more_menu(self),
             Hit::SideRow(i) => {
                 self.focus = Focus::Sidebar;
@@ -621,9 +622,7 @@ impl App {
                 self.invalidate();
             }
             (VK_S, true, true, false) | (VK_OEM_2, true, false, false) => {
-                self.sidebar_on = !self.sidebar_on;
-                self.relayout();
-                self.invalidate();
+                self.toggle_sidebar();
             }
             (VK_OEM_PLUS, true, ..) | (VK_ADD, true, ..) => self.wheel(0.0, 0.0, 120.0, true),
             (VK_OEM_MINUS, true, ..) | (VK_SUBTRACT, true, ..) => {

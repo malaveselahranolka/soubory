@@ -202,13 +202,13 @@ pub(crate) fn append(m: HMENU, id: u32, text: &str, checked: bool, enabled: bool
     }
 }
 
-fn sep(m: HMENU) {
+pub(crate) fn sep(m: HMENU) {
     unsafe {
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
     }
 }
 
-fn submenu(m: HMENU, text: &str) -> HMENU {
+pub(crate) fn submenu(m: HMENU, text: &str) -> HMENU {
     unsafe {
         let s = CreatePopupMenu().unwrap_or_default();
         let w = wide(text);

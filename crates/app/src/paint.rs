@@ -177,7 +177,9 @@ pub fn lifted(t: &Theme) -> Color {
 fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
     let l = &app.lay;
     if let Some(g) = &t.glass {
-        for r in [l.back.union(&l.fwd), l.more] {
+        // A folded search sits right beside ⋯ and the view button: one capsule for them.
+        let right = if l.search_icon { if l.view_btn.w > 0.0 { l.view_btn } else { l.more }.union(&l.search) } else { l.more };
+        for r in [l.back.union(&l.fwd), right].into_iter().filter(|r| r.w > 0.0) {
             c.pane(r, r.h / 2.0, g.control, g);
         }
     }
@@ -193,90 +195,25 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
         Align::Start,
     );
 
-    // View switcher: one segmented control.
-    let seg = l.views[0].union(&l.views[3]);
-    match &t.glass {
-        Some(g) => c.pane(seg, seg.h / 2.0, g.control, g),
-        None => c.round(seg, 7.0, t.field),
-    }
-    let cur = match tab.view {
-        View::Icons => 0,
-        View::List => 1,
-        View::Columns => 2,
-        View::Gallery => 3,
-        // Tiles has no segment (Finder's four); it lives in the View menu and Ctrl+5.
-        View::Tiles => usize::MAX,
-    };
-    for (k, (r, gl)) in l
-        .views
-        .iter()
-        .zip([
-            g::VIEW_ICONS,
-            g::VIEW_LIST,
-            g::VIEW_COLUMNS,
-            g::VIEW_GALLERY,
-        ])
-        .enumerate()
-    {
-        let inner = r.inset(2.0, 2.0);
-        if let (true, Some(g)) = (k == cur, &t.glass) {
-            c.pane(inner, inner.h / 2.0, lifted(t), g);
-        } else if k == cur {
-            let fill = if t.is_dark() {
-                Color {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.12,
-                }
-            } else {
-                t.card
-            };
-            c.round(inner, 5.0, fill);
-            if !t.is_dark() {
-                c.round_stroke(inner, 5.0, t.edge, 0.0);
-            }
-        } else if app.hover == Hit::View(k) {
-            c.round(inner, t.round(5.0, inner.h), t.hover);
+    let glyphs = [g::VIEW_ICONS, g::VIEW_LIST, g::VIEW_COLUMNS, g::VIEW_GALLERY];
+    if l.view_btn.w > 0.0 {
+        let k = [View::Icons, View::List, View::Columns, View::Gallery].iter().position(|v| *v == tab.view);
+        if let (Some(g), false) = (&t.glass, l.search_icon) {
+            c.pane(l.view_btn, l.view_btn.h / 2.0, g.control, g);
         }
-        c.icon(gl, crate::phosphor::Weight::Bold, *r, 16.0, if k == cur { t.ink } else { t.ink2 });
+        // Tiles has no glyph of its own: the grid's.
+        button(app, c, t, l.view_btn, Hit::ViewMenu, glyphs[k.unwrap_or(0)], true);
     }
-    button(app, c, t, l.more, Hit::More, g::MORE, true);
-
-    // Search field.
-    let rad = t.round(6.0, l.search.h);
-    match &t.glass {
-        // An open field is as solid as the text box in it.
-        Some(g) if !crate::win::search_active(app) => c.pane(l.search, rad, g.control, g),
-        _ => c.round(l.search, rad, over(t.field, t.chrome)),
+    if l.views[0].w > 0.0 {
+        view_switcher(app, c, t, glyphs);
     }
-    let edge = if app.focus == Focus::Search {
-        t.focus
+    if l.more.w > 0.0 {
+        button(app, c, t, l.more, Hit::More, g::MORE, true);
+    }
+    if l.search_icon {
+        button(app, c, t, l.search, Hit::Search, g::SEARCH, true);
     } else {
-        t.edge
-    };
-    if t.glass.is_none() || app.focus == Focus::Search {
-        c.round_stroke(
-            l.search,
-            rad,
-            edge,
-            if app.focus == Focus::Search { 1.5 } else { 0.0 },
-        );
-    }
-    c.icon(g::SEARCH, crate::phosphor::Weight::Bold, l.search.left(30.0), 14.0, t.ink3);
-    if !crate::win::search_active(app) {
-        let (txt, ink) = if app.search_text.is_empty() {
-            ("Hledat", t.ink3)
-        } else {
-            (app.search_text.as_str(), t.ink)
-        };
-        c.text(
-            txt,
-            l.search.cut_left(30.0).cut_right(8.0),
-            Font::Body,
-            ink,
-            Align::Start,
-        );
+        search_field(app, c, t);
     }
 
     // Caption buttons: Windows draws its own (DwmDefWindowProc) under a window with Mica. A ground
@@ -310,6 +247,91 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
             Cap::Close => g::CLOSE,
         };
         c.glyph(gl, *r, 10, ink);
+    }
+}
+
+/// View switcher: one segmented control.
+fn view_switcher(app: &App, c: &mut Canvas, t: &Theme, glyphs: [crate::phosphor::Ico; 4]) {
+    let l = &app.lay;
+    let seg = l.views[0].union(&l.views[3]);
+    match &t.glass {
+        Some(g) => c.pane(seg, seg.h / 2.0, g.control, g),
+        None => c.round(seg, 7.0, t.field),
+    }
+    let cur = match app.tab().view {
+        View::Icons => 0,
+        View::List => 1,
+        View::Columns => 2,
+        View::Gallery => 3,
+        // Tiles has no segment (Finder's four); it lives in the View menu and Ctrl+5.
+        View::Tiles => usize::MAX,
+    };
+    for (k, (r, gl)) in l
+        .views
+        .iter()
+        .zip(glyphs)
+        .enumerate()
+    {
+        let inner = r.inset(2.0, 2.0);
+        if let (true, Some(g)) = (k == cur, &t.glass) {
+            c.pane(inner, inner.h / 2.0, lifted(t), g);
+        } else if k == cur {
+            let fill = if t.is_dark() {
+                Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.12,
+                }
+            } else {
+                t.card
+            };
+            c.round(inner, 5.0, fill);
+            if !t.is_dark() {
+                c.round_stroke(inner, 5.0, t.edge, 0.0);
+            }
+        } else if app.hover == Hit::View(k) {
+            c.round(inner, t.round(5.0, inner.h), t.hover);
+        }
+        c.icon(gl, crate::phosphor::Weight::Bold, *r, 16.0, if k == cur { t.ink } else { t.ink2 });
+    }
+}
+
+fn search_field(app: &App, c: &mut Canvas, t: &Theme) {
+    let l = &app.lay;
+    let rad = t.round(6.0, l.search.h);
+    match &t.glass {
+        // An open field is as solid as the text box in it.
+        Some(g) if !crate::win::search_active(app) => c.pane(l.search, rad, g.control, g),
+        _ => c.round(l.search, rad, over(t.field, t.chrome)),
+    }
+    let edge = if app.focus == Focus::Search {
+        t.focus
+    } else {
+        t.edge
+    };
+    if t.glass.is_none() || app.focus == Focus::Search {
+        c.round_stroke(
+            l.search,
+            rad,
+            edge,
+            if app.focus == Focus::Search { 1.5 } else { 0.0 },
+        );
+    }
+    c.icon(g::SEARCH, crate::phosphor::Weight::Bold, l.search.left(30.0), 14.0, t.ink3);
+    if !crate::win::search_active(app) {
+        let (txt, ink) = if app.search_text.is_empty() {
+            ("Hledat", t.ink3)
+        } else {
+            (app.search_text.as_str(), t.ink)
+        };
+        c.text(
+            txt,
+            l.search.cut_left(30.0).cut_right(8.0),
+            Font::Body,
+            ink,
+            Align::Start,
+        );
     }
 }
 

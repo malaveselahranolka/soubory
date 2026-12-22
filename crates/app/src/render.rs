@@ -85,7 +85,7 @@ pub fn cli(args: &[String]) -> i32 {
             _ => View::List,
         };
     }
-    app.sidebar_on = !args.iter().any(|a| a == "--nosidebar");
+    app.side_pref = !args.iter().any(|a| a == "--nosidebar");
     app.preview_on = args.iter().any(|a| a == "--preview");
     app.active = !args.iter().any(|a| a == "--inactive");
     app.kb = args.iter().any(|a| a == "--kb");
@@ -145,6 +145,7 @@ pub fn cli(args: &[String]) -> i32 {
     }
     if args.iter().any(|a| a == "--focus-search") {
         app.focus = Focus::Search;
+        app.relayout();
     }
     if let Some(n) = arg(args, "--note") {
         app.note(n);

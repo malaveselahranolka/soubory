@@ -41,6 +41,7 @@ mod uia;
 mod undo;
 mod theme;
 mod thumbs;
+mod viewmenu;
 mod views;
 mod win;
 

@@ -202,6 +202,8 @@ pub enum Hit {
     Back,
     Fwd,
     View(usize),
+    /// The folded view buttons: a menu of the views.
+    ViewMenu,
     More,
     Search,
     SideRow(usize),
@@ -331,7 +333,12 @@ pub struct App {
     pub caption_w: f32,
     /// Maximized: the window's top frame is off screen and the client area starts there.
     pub top_inset: f32,
+    /// The sidebar is shown now: `side_pref`, or `side_peek` in a window too narrow for both.
     pub sidebar_on: bool,
+    /// The user's choice (saved).
+    pub side_pref: bool,
+    /// Asked for while the window is too narrow; over when the window grows.
+    pub side_peek: bool,
     pub preview_on: bool,
     pub hover: Hit,
     /// Drop target under a drag: the rect, and whether it is the whole folder view.
@@ -392,6 +399,8 @@ impl App {
             caption_w: 3.0 * layout::CAPTION_W,
             top_inset: 0.0,
             sidebar_on: true,
+            side_pref: true,
+            side_peek: false,
             preview_on: false,
             hover: Hit::None,
             drop_hl: None,
@@ -431,11 +440,15 @@ impl App {
     }
 
     pub fn relayout(&mut self) {
+        let narrow = self.w < layout::SIDE_FITS;
+        self.side_peek &= narrow;
+        self.sidebar_on = if narrow { self.side_peek } else { self.side_pref };
         let t = self.tab();
         self.lay = layout::compute(&LayoutIn {
             w: self.w,
             h: self.h,
-            sidebar: self.sidebar_on.then_some(self.sidebar_w),
+            sidebar: self.sidebar_on.then(|| self.side_w()),
+            search_open: self.focus == Focus::Search || crate::win::search_active(self),
             caption_w: self.caption_w,
             top: self.top_inset,
             tabs: self.tabs.len() > 1,
@@ -449,6 +462,21 @@ impl App {
         self.clamp_scroll();
         // A taller window may fit the whole sidebar again; Koš then goes back to the bottom.
         self.side_scroll = self.side_scroll.clamp(0.0, (crate::paint::sidebar_height(self) - self.lay.sidebar.h).max(0.0));
+    }
+
+    /// The sidebar's width now: the content keeps its minimum in a narrow window.
+    pub fn side_w(&self) -> f32 {
+        self.sidebar_w.min((self.w - layout::CONTENT_MIN).max(layout::SIDEBAR_MIN))
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        if self.w < layout::SIDE_FITS {
+            self.side_peek = !self.sidebar_on;
+        } else {
+            self.side_pref = !self.sidebar_on;
+        }
+        self.relayout();
+        self.invalidate();
     }
 
     pub fn invalidate(&self) {

@@ -43,8 +43,10 @@ pub(super) fn edit_rect(app: &App, kind: EditKind, index: usize) -> crate::geom:
             .cut_right(8.0)
             .center(app.lay.search.w - 38.0, 18.0),
         EditKind::Path => {
-            let t = app.lay.title;
-            Rect::new(t.x + 8.0, t.cy() - 9.0, t.w - 16.0, 18.0)
+            // A path needs room: in a folded toolbar the field lies over the buttons beside it.
+            let (l, x) = (&app.lay, app.lay.fwd.r() + 10.0);
+            let w = if l.views[0].w > 0.0 { l.title.w } else { l.search.r() - x };
+            Rect::new(x + 8.0, l.fwd.cy() - 9.0, w - 16.0, 18.0)
         }
         EditKind::Rename => match app.tab().view {
             crate::app::View::Icons => {
@@ -373,6 +375,9 @@ pub fn focus_search(app: &mut App) {
     } else {
         let text = app.search_text.clone();
         let n = text.encode_utf16().count() as i32;
+        // A folded field opens first: the EDIT takes its place from the layout.
+        app.focus = Focus::Search;
+        app.relayout();
         create_edit(app, EditKind::Search, 0, &text, (0, n));
     }
     app.focus = Focus::Search;
@@ -393,6 +398,7 @@ pub fn clear_search(app: &mut App) {
         t.scroll = 0.0;
         app.reload(None);
     }
+    app.relayout();
     app.invalidate();
 }
 
@@ -773,6 +779,7 @@ pub(super) unsafe fn edit_proc_inner(
             if app.search_text.is_empty() {
                 let r = unsafe { DefSubclassProc(h, m, w, l) };
                 destroy_edit(app.hwnd, EditKind::Search);
+                app.relayout();
                 app.invalidate();
                 return r;
             }
