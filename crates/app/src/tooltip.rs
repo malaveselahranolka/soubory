@@ -37,7 +37,7 @@ thread_local! {
 }
 
 /// The pointer moved (App::mouse_move, after the hover is known).
-pub fn moved(app: &App, x: f32) {
+pub fn moved(app: &mut App, x: f32) {
     if app.hwnd.is_invalid() {
         return;
     }
@@ -51,6 +51,10 @@ pub fn moved(app: &App, x: f32) {
     }
     hide(app.hwnd);
     ST.with(|s| s.borrow_mut().on = on);
+    if let Hit::Row(i) = on.0 {
+        let (p, e) = (app.tab().path_of(i), app.tab().entries[i].clone());
+        crate::media::soon(app, &p, &e);
+    }
     // Nothing is asked for while a sheet is open or a file dragged; the timer checks again.
     let wait = unsafe { GetDoubleClickTime() };
     if on.0 != Hit::None {
@@ -259,20 +263,20 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
                 View::Columns => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0),
                 View::Gallery => Some(e.shown(app.prefs.show_ext).to_string()),
             };
-            about(e, whole)
+            about(&app.tab().path_of(i), e, whole)
         }
         Hit::ColRow(k, i) => {
             let t = app.tab();
             let p = if k < t.cols_left.len() { t.cols_left.get(k) } else { t.col_right.as_ref() }?;
             let e = p.entries.get(i)?;
-            about(e, cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0))
+            about(&e.path_in(&p.dir), e, cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0))
         }
         _ => return None,
     })
 }
 
 /// Explorer's info tip: the name when it is cut, then what the listing already knows.
-fn about(e: &Entry, name: Option<String>) -> String {
+fn about(p: &std::path::Path, e: &Entry, name: Option<String>) -> String {
     let mut v: Vec<String> = name.into_iter().collect();
     if let Some(d) = e.full.as_deref().and_then(crate::facts::drive_text) {
         v.push(d);
@@ -285,6 +289,7 @@ fn about(e: &Entry, name: Option<String>) -> String {
     if e.modified != 0 {
         v.push(format!("Změněno: {}", fsys::format_date(e.modified)));
     }
+    v.extend(crate::media::tip(p, e));
     if e.is_placeholder() {
         v.push("Jen online, stáhne se při otevření".into());
     }

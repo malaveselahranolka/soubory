@@ -117,6 +117,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
         View::Tiles => tiles_view(app, c, &t),
     }
     crate::overlay::ask(app);
+    crate::media::ask(app);
     band(app, c, &t);
     if let Some(r) = crate::win::rename_rect(app) {
         let f = r.inset(-5.0, -3.0);
@@ -876,6 +877,10 @@ fn sel_colors(app: &App, t: &Theme) -> (Color, Color) {
     }
 }
 
+fn cell_text(app: &App, path: &std::path::Path, e: &fsys::Entry, col: Col) -> String {
+    if let Col::Media(p) = col { crate::media::text(app, path, e, p) } else { columns::text(e, col) }
+}
+
 fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
     let b = app.lay.body;
     let n = app.tab().entries.len();
@@ -927,6 +932,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let ink2 = if selected { sel_ink } else { t.ink2 };
         let own = own_icon(app, &e);
         let on = if selected { sel_glyph(app, t) } else { None };
+        let path = app.tab().path_of(i);
         for (col, cx, cw) in &cols {
             let cell = Rect::new(*cx, r.y, *cw, r.h);
             match col {
@@ -939,7 +945,6 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                             app.icons.draw(c, idx, ir, dim);
                         }
                     }
-                    let path = app.tab().path_of(i);
                     crate::overlay::draw(app, c, &path, &e, ir, dim);
                     let mut nr = Rect::new(cell.x + 28.0, r.y, cell.w - 36.0, r.h);
                     let status = cloud_glyph(&e);
@@ -978,8 +983,8 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                     let loc = c.fit_path(&columns::location(&e), Font::Body, cell.w - 16.0);
                     c.text(&loc, cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start);
                 }
-                _ if columns::right_aligned(*col) => c.text(&columns::text(&e, *col), Rect::new(cell.x, r.y, (cell.w - 22.0).max(0.0), r.h), Font::Body, ink2, Align::End),
-                _ => c.text(&columns::text(&e, *col), cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start),
+                _ if columns::right_aligned(*col) => c.text(&cell_text(app, &path, &e, *col), Rect::new(cell.x, r.y, (cell.w - 22.0).max(0.0), r.h), Font::Body, ink2, Align::End),
+                _ => c.text(&cell_text(app, &path, &e, *col), cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start),
             }
         }
     }

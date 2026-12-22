@@ -60,6 +60,16 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             let _ = (GetCursorPos(&mut pt), GetWindowRect(app.hwnd, &mut r));
             let _ = SetWindowPos(app.hwnd, None, r.left + pt.x - at.x, r.top + pt.y - at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
         },
+        // Shows or hides the columns with these places in the header's menu, and sorts by the last.
+        ("cols", ks) => {
+            let all = crate::columns::choices(app);
+            for k in ks {
+                crate::columns::toggle(app, all[*k as usize]);
+            }
+            if let Some(k) = ks.last() {
+                app.set_sort(all[*k as usize]);
+            }
+        }
         ("fold", [g]) => app.fold(*g as usize),
         ("all", _) => {
             app.tab_mut().sel.select_all();

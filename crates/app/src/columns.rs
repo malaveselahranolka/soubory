@@ -5,6 +5,7 @@ use crate::app::{App, Drag, Hit, Loc};
 use crate::fsys::{self, Entry, SortKey as Col};
 use crate::gfx::Font;
 use crate::layout;
+use crate::media::Prop;
 use crate::shell::*;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -32,7 +33,7 @@ const fn def(col: Col, id: &'static str, title: &'static str, menu: &'static str
 }
 
 /// Menu order.
-const DEFS: [Def; 10] = [
+const DEFS: [Def; 16] = [
     def(Col::Name, "name", "Název", "Název", 0.0),
     def(Col::Modified, "modified", "Změněno", "Datum změny", 150.0),
     def(Col::Created, "created", "Vytvořeno", "Datum vytvoření", 150.0),
@@ -43,6 +44,12 @@ const DEFS: [Def; 10] = [
     def(Col::Location, "location", "Umístění", "Umístění", 220.0),
     def(Col::Opened, "opened", "Otevřeno", "Naposledy otevřeno", 150.0),
     def(Col::Free, "free", "Volné místo", "Volné místo", 110.0),
+    def(Col::Media(Prop::Dimensions), "dimensions", "Rozměry", "Rozměry", 110.0),
+    def(Col::Media(Prop::Taken), "taken", "Pořízeno", "Datum pořízení", 150.0),
+    def(Col::Media(Prop::Length), "length", "Délka", "Délka", 80.0),
+    def(Col::Media(Prop::Artist), "artist", "Interpret", "Interpret", 160.0),
+    def(Col::Media(Prop::Album), "album", "Album", "Album", 160.0),
+    def(Col::Media(Prop::Song), "song", "Skladba", "Název skladby", 180.0),
 ];
 
 fn def_of(col: Col) -> &'static Def {
@@ -68,12 +75,12 @@ pub fn menu_title(loc: &Loc, col: Col) -> &'static str {
 
 /// Numbers stand at the right edge.
 pub fn right_aligned(col: Col) -> bool {
-    matches!(col, Col::Size | Col::Free)
+    matches!(col, Col::Size | Col::Free | Col::Media(Prop::Length))
 }
 
 /// The direction a first click sorts in: dates and sizes newest and largest first.
 pub fn natural_asc(col: Col) -> bool {
-    !matches!(col, Col::Modified | Col::Created | Col::Size | Col::Opened | Col::Free)
+    !matches!(col, Col::Modified | Col::Created | Col::Size | Col::Opened | Col::Free | Col::Media(Prop::Taken))
 }
 
 /// The columns that mean something in this place, in menu order.
@@ -88,6 +95,8 @@ pub fn choices(app: &App) -> Vec<Col> {
                 Col::Location => listed,
                 Col::Opened => t.loc == Loc::Recents,
                 Col::Free => false,
+                // Items of a phone or the Recycle Bin are not files that could be read.
+                Col::Media(_) => !matches!(t.loc, Loc::Shell { .. }),
                 _ => true,
             },
         })
@@ -106,7 +115,7 @@ fn defaults(app: &App) -> Set {
         Loc::Recents => &[Col::Name, Col::Location, Col::Opened, Col::Size, Col::Kind],
         Loc::Search { .. } | Loc::Tag(_) => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
         _ if has_origin(app) => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
-        _ => &[Col::Name, Col::Modified, Col::Size, Col::Kind],
+        _ => crate::media::columns_of(&app.tab().loc).unwrap_or(&[Col::Name, Col::Modified, Col::Size, Col::Kind]),
     };
     cols.iter().map(|&c| (c, width(app, c))).collect()
 }
@@ -155,10 +164,10 @@ pub fn location(e: &Entry) -> String {
     e.origin.clone().unwrap_or_else(|| e.full.as_ref().and_then(|p| p.parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
 }
 
-/// A cell's text; the name and the tags are drawn by the list itself.
+/// A cell's text; the name, the tags and what comes from inside the file are the list's own.
 pub fn text(e: &Entry, col: Col) -> String {
     match col {
-        Col::Name | Col::Tags => String::new(),
+        Col::Name | Col::Tags | Col::Media(_) => String::new(),
         Col::Modified => fsys::format_date(e.modified),
         Col::Created => fsys::format_date(e.created),
         // Folders: their size from the index once it has reported it.
@@ -290,6 +299,7 @@ fn fitting(app: &App, col: Col) -> f32 {
                 g.measure(e.shown(app.prefs.show_ext), Font::Body) + 40.0 + mark + if tags > 0.0 { 16.0 + 6.0 * tags } else { 0.0 }
             }
             Col::Tags => 24.0 + 6.0 * crate::tags::mask(&e.path_in(&dir)).count_ones() as f32,
+            Col::Media(p) => g.measure(&crate::media::label(&e.path_in(&dir), e, p), Font::Body) + if right_aligned(col) { 30.0 } else { 20.0 },
             _ => g.measure(&text(e, col), Font::Body) + if right_aligned(col) { 30.0 } else { 20.0 },
         });
     }
@@ -346,6 +356,9 @@ pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
         append(m, FIT_ALL, "Přizpůsobit šířku všech sloupců", false, true);
         sep(m);
         for (k, c) in cols.iter().enumerate() {
+            if matches!(c, Col::Media(_)) && k > 0 && !matches!(cols[k - 1], Col::Media(_)) {
+                sep(m);
+            }
             append(m, COL0 + k as u32, title(&app.tab().loc, *c), set.iter().any(|s| s.0 == *c), *c != Col::Name);
         }
         sep(m);

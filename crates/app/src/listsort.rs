@@ -4,6 +4,7 @@
 use crate::app::{App, Tab};
 use crate::fsys::{self, Entry, SortKey};
 use crate::groups;
+use crate::media::Prop;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::Path;
@@ -98,6 +99,8 @@ pub fn collation_key(s: &str) -> Vec<u8> {
 /// What one entry sorts by: the column, then the name.
 struct Keyed {
     dir: bool,
+    /// Has none of what is sorted by: after the others in both directions.
+    none: bool,
     num: u64,
     text: Vec<u8>,
     name: Vec<u8>,
@@ -131,10 +134,16 @@ pub fn sort_in(entries: &mut [Entry], dir: &Path, key: SortKey, ascending: bool,
         // By the first tag; what has none comes after.
         SortKey::Tags => entries.iter().map(|e| crate::tags::mask(&e.path_in(dir))).map(|m| if m == 0 { 99 } else { m.trailing_zeros() as u64 }).collect(),
         SortKey::Opened => entries.iter().map(|e| crate::facts::opened(&e.path_in(dir))).collect(),
+        SortKey::Media(p @ (Prop::Dimensions | Prop::Taken | Prop::Length)) => entries.iter().map(|e| crate::media::number(&e.path_in(dir), e, p)).collect(),
+        SortKey::Media(p) => {
+            let l: Vec<String> = entries.iter().map(|e| crate::media::label(&e.path_in(dir), e, p)).collect();
+            ranks(&l).into_iter().zip(&l).map(|(r, l)| if l.is_empty() { 0 } else { r + 1 }).collect()
+        }
         SortKey::Free => entries.iter().map(|e| crate::facts::free(&e.path_in(dir)).unwrap_or(0)).collect(),
     };
     let make = |(i, e): (usize, &Entry)| Keyed {
         dir: folders_first && e.is_dir,
+        none: matches!(key, SortKey::Media(_)) && nums[i] == 0,
         num: nums.get(i).copied().unwrap_or(0),
         text: if key == SortKey::Location { collation_key(&crate::columns::location(e)) } else { Vec::new() },
         name: collation_key(&e.name),
@@ -144,6 +153,9 @@ pub fn sort_in(entries: &mut [Entry], dir: &Path, key: SortKey, ascending: bool,
     k.par_sort_by(|a, b| {
         if a.dir != b.dir {
             return b.dir.cmp(&a.dir);
+        }
+        if a.none != b.none {
+            return a.none.cmp(&b.none);
         }
         let ord = a.num.cmp(&b.num).then_with(|| a.text.cmp(&b.text)).then_with(|| a.name.cmp(&b.name)).then_with(|| entries[a.at].name.cmp(&entries[b.at].name));
         if ascending { ord } else { ord.reverse() }

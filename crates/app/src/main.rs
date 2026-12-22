@@ -27,6 +27,7 @@ mod listsort;
 mod paint;
 mod phosphor;
 mod pick;
+mod media;
 mod overlay;
 mod palette;
 mod prefs;

@@ -29,6 +29,8 @@ const C_SEL_NONE: u32 = OWN + 92;
 const C_SEL_KIND: u32 = OWN + 93;
 const C_FOLD_ALL: u32 = OWN + 94;
 const C_UNFOLD_ALL: u32 = OWN + 95;
+/// Sorting by a shown media column, by its place in the menu.
+const C_SORT_MEDIA: u32 = OWN + 96;
 
 /// Výběr: what the keyboard's Ctrl+A cannot do.
 pub fn selection_items(app: &App, m: HMENU) {
@@ -67,11 +69,19 @@ fn sort_items(app: &App, s: HMENU) {
     for (k, key) in SORTS.iter().enumerate().filter(|(_, k)| here.contains(k)) {
         append(s, C_SORT0 + k as u32, columns::menu_title(&t.loc, *key), !ranked && t.sort == *key, true);
     }
+    for (k, key) in media_shown(app).iter().enumerate() {
+        append(s, C_SORT_MEDIA + k as u32, columns::menu_title(&t.loc, *key), !ranked && t.sort == *key, true);
+    }
     sep(s);
     append(s, C_SORT_ASC, "Vzestupně", !ranked && t.asc, !ranked);
     append(s, C_SORT_DESC, "Sestupně", !ranked && !t.asc, !ranked);
     sep(s);
     append(s, C_FOLDERS_FIRST, "Složky nahoře", app.prefs.folders_first, true);
+}
+
+/// Six at most.
+fn media_shown(app: &App) -> Vec<SortKey> {
+    columns::shown(app).into_iter().map(|c| c.0).filter(|c| matches!(c, SortKey::Media(_))).collect()
 }
 
 fn group_items(app: &App, g: HMENU) {
@@ -125,6 +135,7 @@ pub fn command(app: &mut App, cmd: u32) {
         C_SEL_INVERT => app.invert_selection(),
         C_SEL_NONE => app.select_none(),
         C_SEL_KIND => app.select_same_kind(),
+        c if (C_SORT_MEDIA..C_SORT_MEDIA + 6).contains(&c) => media_shown(app).get((c - C_SORT_MEDIA) as usize).into_iter().for_each(|k| app.set_sort(*k)),
         C_FOLD_ALL | C_UNFOLD_ALL => app.fold_all(cmd == C_FOLD_ALL),
         C_GROUP_ASC | C_GROUP_DESC => app.set_group_asc(cmd == C_GROUP_ASC),
         C_VIEW_ALL => {

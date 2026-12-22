@@ -309,6 +309,8 @@ pub enum SortKey {
     Opened,
     /// A drive's free space.
     Free,
+    /// What a picture, a song or a video says about itself.
+    Media(crate::media::Prop),
 }
 
 /// Explorer's name order for the user's locale: case-insensitive, digits as numbers.
