@@ -19,10 +19,11 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Sort by any column, folders first | header click, More menu | 🔶 |
 | Full shell context menu (Open with, Send to, Compress to ZIP, Extract all, 7-Zip, Git…) | `IContextMenu` of the folder | 🔶 |
 | New folder / New ▸ any type | shell New menu (same as the dialog helper) | 🔶 |
-| Cut / Copy / Paste / Delete / Rename | shell verbs, `IFileOperation`, in-place rename | 🔶 |
-| Undo / Redo (Ctrl+Z / Ctrl+Y): rename, new folder, duplicate, paste, move, delete to Recycle Bin | own undo stack, bin restore via `$I` records | ✅ |
+| Cut / Copy / Paste / Delete / Rename; paste of items from archives and phones, of text and pictures as a file; cut items pale | own data objects, `IFileOperation` with per-item results, in-place rename | ✅ (unit tests, end to end on a private clipboard; the administrator prompt not exercised) |
+| Undo / Redo (Ctrl+Z / Ctrl+Y): rename, batch rename, new folder, duplicate, paste, drop, shortcuts, move, delete to Recycle Bin; says what cannot be taken back | undo stack built from the shell's own results per item | ✅ |
+| Which program uses an item, with an offer to end it | Restart Manager, item menu and failure messages | ✅ (naming tested, ending not) |
 | Native copy progress and conflict dialogs | `IFileOperation` | 🔶 |
-| Drag and drop into the window, tabs, path bar, sidebar; spring-loaded folders; drag out | target folder's own `IDropTarget`, `SHDoDragDrop` | ✅ in (harness), 🔶 out |
+| Drag and drop into the window, tabs, path bar, sidebar, Recycle Bin; right-button menu; spring-loaded folders; drag out | fm's own operation, the target's `IDropTarget` for programs, archives, phones and items without a path; `SHDoDragDrop` | ✅ in (harness), 🔶 out |
 | Properties (Alt+Enter) | `SHObjectProperties` | 🔶 |
 | Preview / details pane | inspector pane (Ctrl+Shift+P) | 🔶 |
 | Show hidden items, file name extensions | More menu, Ctrl+Shift+. | 🔶 |
@@ -51,7 +52,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Go to Folder (Ctrl+Shift+G) | 🔶 |
 | Spring-loaded folders while dragging | ✅ (harness) |
 | Type-to-select | 🔶 |
-| Rename multiple items: replace, add text, number | ✅ |
+| Rename multiple items: replace, add text, number; all or nothing, whole sheet by keyboard | ✅ |
 | Duplicate (Ctrl+D), New Folder with Selection | ✅ |
 | Search scope bar: whole computer / this folder | ✅ |
 | Smart folders: saved searches in the sidebar (More → Uložit hledání) | ✅ open (harness), 🔶 save |
