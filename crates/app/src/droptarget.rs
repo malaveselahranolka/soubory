@@ -466,7 +466,7 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
 }
 
 /// File paths in a data object (CF_HDROP); empty for virtual items such as a browser's image.
-fn hdrop_paths(d: &IDataObject) -> Vec<PathBuf> {
+pub fn hdrop_paths(d: &IDataObject) -> Vec<PathBuf> {
     let fmt = FORMATETC {
         cfFormat: 15, // CF_HDROP
         ptd: std::ptr::null_mut(),
@@ -483,7 +483,7 @@ fn hdrop_paths(d: &IDataObject) -> Vec<PathBuf> {
                 let len = DragQueryFileW(h, i, None) as usize;
                 let mut buf = vec![0u16; len + 1];
                 DragQueryFileW(h, i, Some(&mut buf));
-                PathBuf::from(OsString::from_wide(&buf[..len]))
+                crate::shell::long_form(std::path::Path::new(&OsString::from_wide(&buf[..len])))
             })
             .collect();
         ReleaseStgMedium(&mut m);

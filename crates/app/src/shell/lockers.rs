@@ -1,0 +1,161 @@
+//! Which program has a file open (Restart Manager), and asking such a program to close.
+use super::*;
+use std::time::Duration;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UniqueProcess {
+    pid: u32,
+    start: FILETIME,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessInfo {
+    process: UniqueProcess,
+    app: [u16; 256],
+    service: [u16; 64],
+    kind: u32,
+    status: u32,
+    session: u32,
+    restartable: BOOL,
+}
+
+windows_core::link!("rstrtmgr.dll" "system" fn RmStartSession(session: *mut u32, flags: u32, key: *mut u16) -> u32);
+windows_core::link!("rstrtmgr.dll" "system" fn RmEndSession(session: u32) -> u32);
+windows_core::link!("rstrtmgr.dll" "system" fn RmRegisterResources(session: u32, files: u32, names: *const PCWSTR, apps: u32, procs: *const UniqueProcess, services: u32, snames: *const PCWSTR) -> u32);
+windows_core::link!("rstrtmgr.dll" "system" fn RmGetList(session: u32, needed: *mut u32, count: *mut u32, info: *mut ProcessInfo, reasons: *mut u32) -> u32);
+windows_core::link!("rstrtmgr.dll" "system" fn RmShutdown(session: u32, flags: u32, status: *const c_void) -> u32);
+
+#[derive(Clone)]
+pub struct Locker {
+    pub name: String,
+    process: UniqueProcess,
+    /// A program with a window of its own: it can be asked to close and may still ask to save.
+    pub closable: bool,
+}
+
+struct Session(u32);
+impl Session {
+    fn new() -> Option<Session> {
+        let mut s = 0;
+        let mut key = [0u16; 33];
+        (unsafe { RmStartSession(&mut s, 0, key.as_mut_ptr()) } == 0).then_some(Session(s))
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        unsafe { RmEndSession(self.0) };
+    }
+}
+
+/// The longest the question may take (a server, a folder full of files).
+const LIMIT: Duration = Duration::from_secs(5);
+/// Files of a folder that are looked at.
+const FILES: usize = 500;
+
+/// Programs using `paths` or files inside them; empty when none is known within [`LIMIT`].
+pub fn who(paths: &[PathBuf]) -> Vec<Locker> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let paths = paths.to_vec();
+    std::thread::spawn(move || {
+        let _ = tx.send(find(&paths));
+    });
+    rx.recv_timeout(LIMIT).unwrap_or_default()
+}
+
+fn find(paths: &[PathBuf]) -> Vec<Locker> {
+    let mut files = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        if p.is_dir() { dirs.push(p.clone()) } else { files.push(p.clone()) }
+    }
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(e.path()),
+                Ok(t) if t.is_file() => files.push(e.path()),
+                _ => {}
+            }
+        }
+        if files.len() >= FILES {
+            break;
+        }
+    }
+    files.truncate(FILES);
+    let Some(s) = Session::new() else { return Vec::new() };
+    let names: Vec<Vec<u16>> = files.iter().map(|p| fsys::wide_path(p)).collect();
+    let list: Vec<PCWSTR> = names.iter().map(|n| PCWSTR(n.as_ptr())).collect();
+    unsafe {
+        if list.is_empty() || RmRegisterResources(s.0, list.len() as u32, list.as_ptr(), 0, std::ptr::null(), 0, std::ptr::null()) != 0 {
+            return Vec::new();
+        }
+        let (mut needed, mut count, mut reasons) = (0u32, 0u32, 0u32);
+        RmGetList(s.0, &mut needed, &mut count, std::ptr::null_mut(), &mut reasons);
+        // A few spare places: another program may open the file in between.
+        count = needed + 4;
+        let mut info: Vec<ProcessInfo> = vec![std::mem::zeroed(); count as usize];
+        if RmGetList(s.0, &mut needed, &mut count, info.as_mut_ptr(), &mut reasons) != 0 {
+            return Vec::new();
+        }
+        let me = std::process::id();
+        info[..count as usize]
+            .iter()
+            .map(|i| Locker {
+                name: String::from_utf16_lossy(&i.app[..i.app.iter().position(|&c| c == 0).unwrap_or(0)]),
+                process: i.process,
+                closable: matches!(i.kind, 1 | 2) && i.process.pid != me,
+            })
+            .collect()
+    }
+}
+
+/// Asks the programs that may be closed to close, as Windows does before a restart: each can
+/// still offer to save, or refuse. Nothing is ended by force.
+pub fn close(l: &[Locker]) -> bool {
+    let procs: Vec<UniqueProcess> = l.iter().filter(|l| l.closable).map(|l| l.process).collect();
+    let Some(s) = Session::new() else { return false };
+    unsafe {
+        !procs.is_empty()
+            && RmRegisterResources(s.0, 0, std::ptr::null(), procs.len() as u32, procs.as_ptr(), 0, std::ptr::null()) == 0
+            && RmShutdown(s.0, 0, std::ptr::null()) == 0
+    }
+}
+
+/// "Microsoft Word a Excel", for the texts about a file in use.
+pub fn list(l: &[Locker]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for x in l {
+        if !x.name.is_empty() && !names.contains(&x.name.as_str()) {
+            names.push(&x.name);
+        }
+    }
+    match &names[..] {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [a @ .., b] => format!("{} a {b}", a.join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_the_program_that_has_a_file_open() {
+        let d = std::env::temp_dir().join(format!("fm-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.txt");
+        std::fs::write(&f, "x").unwrap();
+        assert!(who(&[f.clone()]).is_empty());
+        let held = std::fs::File::open(&f).unwrap();
+        for p in [&f, &d] {
+            let l = who(std::slice::from_ref(p));
+            assert_eq!(l.len(), 1);
+            assert!(!l[0].closable); // this very process
+            assert!(!list(&l).is_empty());
+        }
+        drop(held);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

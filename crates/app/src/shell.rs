@@ -20,7 +20,7 @@ use windows::{
         },
         UI::{
             Input::KeyboardAndMouse::GetKeyState,
-            Shell::{Common::ITEMIDLIST, *},
+            Shell::*,
             WindowsAndMessaging::*,
         },
     },
@@ -28,8 +28,12 @@ use windows::{
 };
 
 mod fileops;
+mod ids;
+mod lockers;
 mod menus;
+pub mod ops;
 pub use fileops::*;
+pub use ids::*;
 pub use menus::*;
 
 const CLSID_NEW_MENU: GUID = GUID::from_u128(0xD969A300_E7FF_11d0_A93B_00A0C90F2719);
@@ -114,55 +118,6 @@ pub fn menu_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
             None
         }
     })
-}
-
-struct Pidl(*mut ITEMIDLIST);
-impl Drop for Pidl {
-    fn drop(&mut self) {
-        unsafe { CoTaskMemFree(Some(self.0 as *const c_void)) };
-    }
-}
-
-fn pidl(p: &Path) -> Option<Pidl> {
-    let w = wide(&p.to_string_lossy());
-    let mut out: *mut ITEMIDLIST = std::ptr::null_mut();
-    unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut out, 0, None).ok()? };
-    Some(Pidl(out))
-}
-
-/// Parent IShellFolder plus child ids for items that share the first item's parent.
-fn parent_and_children(
-    paths: &[PathBuf],
-) -> Option<(IShellFolder, Vec<Pidl>, Vec<*const ITEMIDLIST>)> {
-    let mut owned = Vec::new();
-    let mut children = Vec::new();
-    let mut folder: Option<IShellFolder> = None;
-    let first_parent = paths.first()?.parent().map(Path::to_path_buf);
-    for p in paths {
-        if p.parent().map(Path::to_path_buf) != first_parent {
-            continue;
-        }
-        let full = pidl(p)?;
-        unsafe {
-            let mut child: *mut ITEMIDLIST = std::ptr::null_mut();
-            let f: IShellFolder = SHBindToParent(
-                full.0,
-                Some(&mut child as *mut *mut ITEMIDLIST as *mut *mut ITEMIDLIST),
-            )
-            .ok()?;
-            children.push(child as *const ITEMIDLIST);
-            if folder.is_none() {
-                folder = Some(f);
-            }
-        }
-        owned.push(full); // child points inside `full`
-    }
-    Some((folder?, owned, children))
-}
-
-fn item_cm(hwnd: HWND, paths: &[PathBuf]) -> Option<IContextMenu> {
-    let (folder, _owned, children) = parent_and_children(paths)?;
-    unsafe { folder.GetUIObjectOf(hwnd, &children, None).ok() }
 }
 
 fn folder_shellfolder(dir: &Path) -> Option<IShellFolder> {
@@ -356,14 +311,24 @@ pub fn properties(app: &mut App) {
             }
         }
         1 => show_properties(app.hwnd, &paths[0]),
-        _ => unsafe {
-            if let Some((folder, _o, children)) = parent_and_children(&paths) {
-                if let Ok(dobj) = folder.GetUIObjectOf::<IDataObject>(app.hwnd, &children, None) {
-                    let _ = SHMultiFileProperties(&dobj, 0);
-                }
+        n => {
+            let found = ids(&paths);
+            if let Some(d) = found.data_object(app.hwnd) {
+                let _ = unsafe { SHMultiFileProperties(&d, 0) };
             }
-        },
+            note_missing(app, &found, n);
+        }
     }
+}
+
+/// Says when some of the selected items are gone (the rest was used). False when all are.
+fn note_missing(app: &mut App, found: &Ids, asked: usize) -> bool {
+    if found.count() == 0 {
+        app.note("Vybrané položky tu už nejsou.");
+    } else if !found.missing.is_empty() {
+        app.note(&format!("Použito {} z {asked}, ostatní tu už nejsou.", ops::items(found.count())));
+    }
+    found.count() > 0
 }
 
 fn show_properties(hwnd: HWND, p: &Path) {
@@ -378,24 +343,64 @@ fn show_properties(hwnd: HWND, p: &Path) {
     }
 }
 
+/// Copy ("copy") or cut ("cut") the selection, wherever its items live.
 pub fn verb_on_selection(app: &mut App, verb: &str) {
     let paths = app.tab().selected_paths();
-    if paths.is_empty() {
+    if paths.is_empty() || app.offscreen {
         return;
     }
-    if let Some(cm) = item_cm(app.hwnd, &paths) {
-        unsafe {
-            if let Ok(m) = CreatePopupMenu() {
-                let _ = cm.QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, CMF_NORMAL);
-                invoke_verb(&cm, app.hwnd, verb);
-                let _ = DestroyMenu(m);
-            }
+    let found = ids(&paths);
+    let cut = verb == "cut";
+    let ok = found.data_object(app.hwnd).is_some_and(|d| {
+        let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY | DROPEFFECT_LINK };
+        set_effect(&d, CFSTR_PREFERREDDROPEFFECT, effect) && unsafe { OleSetClipboard(&d) }.is_ok()
+    });
+    if ok {
+        app.note(if cut { "Vyjmuto — vložte klávesami Ctrl+V" } else { "Zkopírováno do schránky" });
+    } else if found.count() > 0 {
+        app.note("Schránku teď používá jiný program. Zkuste to znovu.");
+    }
+    if !ok || !found.missing.is_empty() {
+        note_missing(app, &found, paths.len());
+    }
+}
+
+/// Puts one of the shell's drop effect formats (preferred, performed…) into a data object.
+pub(crate) fn set_effect(d: &IDataObject, format: PCWSTR, effect: DROPEFFECT) -> bool {
+    unsafe {
+        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, 4) else { return false };
+        let p = GlobalLock(h) as *mut u32;
+        *p = effect.0;
+        let _ = GlobalUnlock(h);
+        let f = effect_format(format);
+        let m = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: h }, ..Default::default() };
+        if d.SetData(&f, &m, true).is_err() {
+            let _ = GlobalFree(Some(h));
+            return false;
         }
-        app.note(match verb {
-            "copy" => "Zkopírováno do schránky",
-            "cut" => "Vyjmuto — vložte klávesami Ctrl+V",
-            _ => "",
-        });
+        true
+    }
+}
+
+pub(crate) fn effect_format(format: PCWSTR) -> FORMATETC {
+    FORMATETC {
+        cfFormat: unsafe { RegisterClipboardFormatW(format) } as u16,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    }
+}
+
+/// The value of one of the shell's drop effect formats in a data object.
+pub(crate) fn effect_of(d: &IDataObject, format: PCWSTR) -> Option<DROPEFFECT> {
+    unsafe {
+        let mut m = d.GetData(&effect_format(format)).ok()?;
+        let p = GlobalLock(m.u.hGlobal) as *const u32;
+        let v = (!p.is_null()).then(|| DROPEFFECT(*p));
+        let _ = GlobalUnlock(m.u.hGlobal);
+        ReleaseStgMedium(&mut m);
+        v
     }
 }
 
@@ -414,7 +419,6 @@ pub fn open_terminal(app: &mut App) {
     }
 }
 
-/// Drag the selection out (to Explorer, a browser, the desktop…) with the shell's own data object.
 /// A tag location lists what carries the tag, so it reloads; elsewhere only the dots change.
 /// Tags live in one store for all windows: every window showing a tag place or grouped by tags
 /// lists again (background tabs do it when shown).
@@ -436,30 +440,21 @@ pub fn tags_changed(app: &mut App) {
     crate::win::for_each_other_app(app.hwnd, refresh);
 }
 
-/// The shell's drop target for dropping onto `path` (into a folder or drive, onto an app or a .zip).
-pub fn drop_target(hwnd: HWND, path: &Path) -> Option<IDropTarget> {
-    let (folder, _owned, children) = parent_and_children(&[path.to_path_buf()])?;
-    unsafe { folder.GetUIObjectOf::<IDropTarget>(hwnd, &children, None).ok() }
-}
-
-/// The shell's data object for `paths` (what a drag out of the window carries).
-pub fn data_object(hwnd: HWND, paths: &[PathBuf]) -> Option<IDataObject> {
-    let (folder, _owned, children) = parent_and_children(paths)?;
-    unsafe { folder.GetUIObjectOf::<IDataObject>(hwnd, &children, None).ok() }
-}
-
+/// Drag the selection out (to Explorer, a browser, the desktop…) with the shell's own data object.
 pub fn drag_out(app: &mut App, i: usize) {
     if !app.tab().sel.is(i) {
         app.tab_mut().sel.select_only(i);
     }
     let paths = app.tab().selected_paths();
-    let Some((folder, _o, children)) = parent_and_children(&paths) else {
+    let found = ids(&paths);
+    if !found.missing.is_empty() {
+        note_missing(app, &found, paths.len());
+    }
+    let Some(dobj) = found.data_object(app.hwnd) else {
+        app.pressed = crate::app::Hit::None;
         return;
     };
     unsafe {
-        let Ok(dobj) = folder.GetUIObjectOf::<IDataObject>(app.hwnd, &children, None) else {
-            return;
-        };
         app.drag = crate::app::Drag::Out;
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         let _ = SHDoDragDrop(

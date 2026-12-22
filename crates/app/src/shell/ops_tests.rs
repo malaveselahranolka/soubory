@@ -1,0 +1,174 @@
+use super::*;
+
+struct Dir(PathBuf);
+impl Dir {
+    fn new(tag: &str) -> Dir {
+        let _ = unsafe { OleInitialize(None) };
+        let d = std::env::temp_dir().join(format!("fm-ops-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // The temp folder itself may be spelled with a short name.
+        Dir(long_form(&d))
+    }
+    fn p(&self, s: &str) -> PathBuf {
+        self.0.join(s.replace('/', r"\"))
+    }
+    fn w(&self, s: &str, text: &str) -> PathBuf {
+        let p = self.p(s);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+    fn r(&self, s: &str) -> String {
+        std::fs::read_to_string(self.p(s)).unwrap_or_else(|_| "-".into())
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(format!(r"\\?\{}", self.0.display()));
+    }
+}
+
+const KEEP: u32 = FOF_RENAMEONCOLLISION.0 as u32;
+const REPLACE: u32 = FOF_NOCONFIRMATION.0 as u32;
+
+fn go(kind: Kind, items: &[Item], flags: u32) -> Report {
+    pass(HWND::default(), kind, items, Ask::Silent(flags), true)
+}
+
+fn into(d: &Dir, names: &[&str], dir: &str) -> Vec<Item> {
+    names.iter().map(|n| Item::into(d.p(n), &d.p(dir))).collect()
+}
+
+#[test]
+fn keep_both_records_the_new_name() {
+    let d = Dir::new("keep");
+    for f in ["src/a.txt", "src/c.txt", "src/X/n.txt"] {
+        d.w(f, "new");
+    }
+    d.w("dst/a.txt", "old");
+    d.w("dst/X/old.txt", "old");
+    let r = go(Kind::Move, &into(&d, &["src/a.txt", "src/c.txt", "src/X"], "dst"), KEEP);
+    assert_eq!(r.replaced, 0);
+    assert_eq!(r.facts.len(), 3);
+    for f in &r.facts {
+        let Fact::Moved(a, b) = f else { panic!("{f:?}") };
+        assert!(!there(a) && there(b));
+        assert!(!same(b, &d.p("dst/a.txt")) && !same(b, &d.p("dst/X")));
+    }
+    assert_eq!(d.r("dst/a.txt"), "old");
+    assert!(d.p("dst/X/old.txt").exists());
+}
+
+#[test]
+fn a_merge_records_each_item_and_a_replaced_copy_is_not_called_new() {
+    let d = Dir::new("merge");
+    for f in ["src/X/new.txt", "src/X/same.txt", "src/X/sub/s.txt", "src/X/sub2/deep/s.txt", "src/a.txt"] {
+        d.w(f, "new");
+    }
+    for f in ["dst/X/same.txt", "dst/X/keep.txt", "dst/X/sub/other.txt", "dst/a.txt"] {
+        d.w(f, "old");
+    }
+    let r = go(Kind::Copy, &into(&d, &["src/X", "src/a.txt"], "dst"), REPLACE);
+    assert_eq!(r.replaced, 2);
+    let mut made = r.facts.clone();
+    made.sort_by_key(|f| format!("{f:?}"));
+    // sub2 is new as a whole, its items are not listed again.
+    assert_eq!(made, ["dst/X/new.txt", "dst/X/sub2", "dst/X/sub/s.txt"].map(|p| Fact::Created(d.p(p))));
+
+    for p in ["dst/X/new.txt", "dst/X/sub/s.txt"] {
+        std::fs::remove_file(d.p(p)).unwrap();
+    }
+    std::fs::remove_dir_all(d.p("dst/X/sub2")).unwrap();
+    let r = go(Kind::Move, &into(&d, &["src/X"], "dst"), REPLACE);
+    assert_eq!(r.replaced, 1);
+    assert!(!d.p("src/X").exists());
+    assert_eq!(r.facts.iter().filter(|f| matches!(f, Fact::Moved(..))).count(), 4);
+    assert_eq!(r.facts[4..], [Fact::DirGone(d.p("src/X/sub")), Fact::DirGone(d.p("src/X"))]);
+    assert!(d.p("dst/X/keep.txt").exists());
+}
+
+#[test]
+fn a_missing_or_locked_item_does_not_stop_the_others() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = Dir::new("miss");
+    for f in ["src/a.txt", "src/lock.txt", "src/z.txt"] {
+        d.w(f, "x");
+    }
+    std::fs::create_dir_all(d.p("dst")).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(d.p("src/lock.txt")).unwrap();
+    let r = go(Kind::Move, &into(&d, &["src/neni.txt", "src/a.txt", "src/lock.txt", "src/z.txt"], "dst"), 0);
+    assert_eq!(r.facts.len(), 2);
+    let mut why: Vec<(String, String)> = r.failed.iter().map(|f| (name(&f.src), reason(HRESULT(f.hr)))).collect();
+    why.sort();
+    assert_eq!(why, [("lock.txt".into(), "používá ji jiný program".into()), ("neni.txt".into(), "položka tu už není".into())]);
+    let (head, text) = failure_text(Kind::Move, &r.failed, 4, "");
+    assert_eq!(head, "Nepodařilo se přesunout 2 položky z 4.");
+    assert!(text.contains("„neni.txt“: položka tu už není"));
+    drop(held);
+    let again = go(Kind::Move, &again(Kind::Move, &r.failed), 0);
+    assert_eq!(again.facts, [Fact::Moved(d.p("src/lock.txt"), d.p("dst/lock.txt"))]);
+}
+
+#[test]
+fn a_folder_into_itself_is_refused_with_a_reason() {
+    let d = Dir::new("self");
+    d.w("X/a.txt", "x");
+    std::fs::create_dir_all(d.p("X/in")).unwrap();
+    let r = go(Kind::Copy, &into(&d, &["X"], "X/in"), 0);
+    assert!(r.facts.is_empty());
+    assert_eq!(reason(HRESULT(r.failed[0].hr)), "cílová složka je uvnitř této složky");
+}
+
+#[test]
+fn rename_new_folder_and_long_paths() {
+    let d = Dir::new("ren");
+    let a = d.w("a.txt", "x");
+    let r = go(Kind::Rename, &[Item { src: a.clone(), name: Some("A.TXT".into()), dir: None }], 0);
+    assert_eq!((r.replaced, r.facts.len()), (0, 1));
+    let r = go(Kind::NewDir, &[Item::new(d.p("nová"))], 0);
+    assert_eq!(r.facts, [Fact::NewDir(d.p("nová"))]);
+    let mut deep = d.p("L");
+    while deep.as_os_str().len() < 300 {
+        deep.push("složka s dlouhým jménem 0123456789");
+    }
+    std::fs::create_dir_all(format!(r"\\?\{}", deep.display())).unwrap();
+    let r = go(Kind::Copy, &[Item::into(d.p("A.TXT"), &deep)], 0);
+    let made = deep.join("A.TXT");
+    assert_eq!(r.facts, [Fact::Created(made.clone())]);
+    let r = go(Kind::Move, &[Item::into(&made, &d.p("nová"))], 0);
+    assert_eq!(r.facts, [Fact::Moved(made, d.p("nová/A.TXT"))]);
+}
+
+#[test]
+fn the_bin_gives_back_exactly_that_file() {
+    let d = Dir::new("bin");
+    let a = d.w("a.txt", "first");
+    let one = go(Kind::Recycle, &[Item::new(&a)], 0);
+    d.w("a.txt", "second");
+    let two = go(Kind::Recycle, &[Item::new(&a)], 0);
+    let bin = |r: &Report| match &r.facts[..] {
+        [Fact::Recycled(_, b)] => b.clone(),
+        f => panic!("{f:?}"),
+    };
+    let (b1, b2) = (bin(&one), bin(&two));
+    assert_ne!(b1, b2);
+    let r = go(Kind::Move, &[Item::onto(&b1, &a)], KEEP);
+    assert_eq!(d.r("a.txt"), "first");
+    assert_eq!(r.facts, [Fact::Moved(b1, a.clone())]);
+    // The other one goes next to it, never over it.
+    let r = go(Kind::Move, &[Item::onto(&b2, &a)], KEEP);
+    assert_eq!(d.r("a.txt"), "first");
+    let [Fact::Moved(_, to)] = &r.facts[..] else { panic!() };
+    assert_eq!(std::fs::read_to_string(to).unwrap(), "second");
+}
+
+#[test]
+fn reasons_read_like_a_sentence_part() {
+    for (code, text) in [(5u32, "chybí oprávnění"), (112, "na disku není dost místa"), (19, "disk je chráněný proti zápisu")] {
+        assert_eq!(reason(HRESULT::from_win32(code)), text);
+    }
+    let other = reason(HRESULT::from_win32(1392));
+    assert!(!other.contains("os error") && !other.ends_with('.'), "{other}");
+    assert_eq!([1, 3, 5].map(items), ["1 položka", "3 položky", "5 položek"]);
+}

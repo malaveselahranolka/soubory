@@ -1,0 +1,759 @@
+//! File operations through the shell's copy engine, with what really happened to each item.
+//! The engine asks about conflicts and shows progress; a sink writes down every result, and
+//! undo, tags and messages work only from that record, never from guesses about paths.
+use super::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::time::Instant;
+use windows::Win32::UI::Controls::*;
+use windows_core::implement;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Recycle,
+    Delete,
+    Copy,
+    Move,
+    /// Within its folder; `name` is the new name.
+    Rename,
+    /// `src` is the folder to make.
+    NewDir,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Item {
+    pub src: PathBuf,
+    /// Copy and Move: the folder it goes to.
+    pub dir: Option<PathBuf>,
+    /// Its name there, when it changes.
+    pub name: Option<String>,
+}
+
+impl Item {
+    pub fn new(src: impl Into<PathBuf>) -> Item {
+        Item { src: src.into(), ..Default::default() }
+    }
+    pub fn into(src: impl Into<PathBuf>, dir: &Path) -> Item {
+        Item { src: src.into(), dir: Some(dir.to_path_buf()), name: None }
+    }
+    /// The exact path `src` should end up at.
+    pub fn onto(src: impl Into<PathBuf>, to: &Path) -> Item {
+        Item { src: src.into(), dir: to.parent().map(Path::to_path_buf), name: to.file_name().map(|n| n.to_string_lossy().into_owned()) }
+    }
+
+    fn target(&self, kind: Kind) -> Option<PathBuf> {
+        let name = self.name.clone().or_else(|| self.src.file_name().map(|n| n.to_string_lossy().into_owned()));
+        match kind {
+            Kind::Copy | Kind::Move => Some(self.dir.as_ref()?.join(name?)),
+            Kind::Rename => Some(self.src.parent()?.join(name?)),
+            Kind::NewDir => Some(self.src.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// One thing that changed on the disk, exact enough to be reversed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fact {
+    /// Moved or renamed.
+    Moved(PathBuf, PathBuf),
+    /// New here: a copy, a new file, an item brought back from the bin.
+    Created(PathBuf),
+    /// A folder made around other items; reversed only when it is empty again.
+    NewDir(PathBuf),
+    /// A folder that went away empty (its items were merged elsewhere).
+    DirGone(PathBuf),
+    /// In the bin as this very `$R…` file.
+    Recycled(PathBuf, PathBuf),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Failed {
+    pub src: PathBuf,
+    /// Where it was going (its folder and name there), so that a retry does just this item.
+    pub to: Option<PathBuf>,
+    pub hr: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Report {
+    pub facts: Vec<Fact>,
+    pub failed: Vec<Failed>,
+    /// Files that took the place of others; those are gone for good.
+    pub replaced: usize,
+    /// Deleted for good.
+    pub nuked: usize,
+    pub skipped: usize,
+    pub cancelled: bool,
+    /// Something happened that the engine did not report exactly.
+    pub unsure: bool,
+    /// Where the asked-for items ended up.
+    pub made: Vec<PathBuf>,
+    /// Items this place has no bin for; nothing was done with them.
+    no_bin: Vec<PathBuf>,
+    /// Source folders of a move that are still there with what stayed behind.
+    left: Vec<PathBuf>,
+}
+
+impl Report {
+    fn add(&mut self, r: Report) {
+        let covered: Vec<PathBuf> = self.facts.iter().filter_map(|f| if let Fact::Created(p) = f { Some(p.clone()) } else { None }).collect();
+        self.facts.extend(r.facts.into_iter().filter(|f| !matches!(f, Fact::Created(p) if covered.iter().any(|c| p != c && p.starts_with(c)))));
+        self.replaced += r.replaced;
+        self.nuked += r.nuked;
+        self.skipped += r.skipped;
+        self.cancelled |= r.cancelled;
+        self.unsure |= r.unsure;
+        self.made.extend(r.made);
+        self.left.extend(r.left);
+        self.failed.extend(r.failed);
+        self.no_bin.extend(r.no_bin);
+    }
+}
+
+pub fn attrs(p: &Path) -> Option<u32> {
+    let w = fsys::wide_path(p);
+    let a = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
+    (a != u32::MAX).then_some(a)
+}
+
+/// Whether anything is at `p`, asked by a path of any length and without following links.
+pub fn there(p: &Path) -> bool {
+    attrs(p).is_some()
+}
+
+fn is_dir(p: &Path) -> bool {
+    attrs(p).is_some_and(|a| a & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
+}
+
+// ---- what the engine reports ---------------------------------------------------------------------
+
+const PENDING: i32 = 0x0027_000B; // asked about later, reported again then
+const IGNORED: i32 = 0x0027_0005; // the user skipped it
+/// Said for an item this place has no bin for: the engine leaves it alone and goes on.
+const NO_BIN: i32 = 0x8027_0002_u32 as i32;
+const TO_BIN: u32 = 0x80; // TSF_DELETE_RECYCLE_IF_POSSIBLE
+
+fn is_cancel(hr: i32) -> bool {
+    matches!(hr as u32, 0x8027_0000 | 0x8027_0001 | 0x8007_04C7 | 0x8000_4004)
+}
+
+fn is_denied(hr: i32) -> bool {
+    matches!(hr as u32, 0x8007_0005 | 0x8027_0002 | 0x8027_0021 | 0x8027_0022)
+}
+
+fn is_locked(hr: i32) -> bool {
+    matches!(hr as u32, 0x8027_0027 | 0x8027_0028 | 0x8007_0020 | 0x8007_0021)
+}
+
+struct Event {
+    src: PathBuf,
+    /// The place it was sent to, and what was there before (attributes).
+    want: Option<PathBuf>,
+    before: Option<u32>,
+    to: Option<PathBuf>,
+    dir: bool,
+    hr: i32,
+}
+
+#[implement(IFileOperationProgressSink)]
+struct Sink {
+    kind: Kind,
+    /// Source as the engine writes it -> its real path, target, what the target was, folder.
+    open: RefCell<HashMap<PathBuf, (PathBuf, Option<PathBuf>, Option<u32>, bool)>>,
+    events: RefCell<Vec<Event>>,
+    bar: Option<(ITaskbarList3, HWND)>,
+    drawn: Cell<Option<Instant>>,
+}
+
+fn fs_path(i: &Ref<IShellItem>) -> Option<PathBuf> {
+    unsafe {
+        let p = i.as_ref()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s.map(PathBuf::from)
+    }
+}
+
+impl Sink {
+    fn pre(&self, i: &Ref<IShellItem>, dir: Option<PathBuf>, name: &PCWSTR) {
+        let Some(raw) = fs_path(i) else { return };
+        let src = long_form(&raw);
+        let name = if name.is_null() { String::new() } else { unsafe { name.to_string() }.unwrap_or_default() };
+        let want = dir.map(|d| {
+            let d = long_form(&d);
+            if name.is_empty() { d.join(src.file_name().unwrap_or_default()) } else { d.join(name) }
+        });
+        // Renaming a.txt to A.TXT finds itself.
+        let before = want.as_ref().filter(|w| !same(w, &src)).and_then(|w| attrs(w));
+        let dir = is_dir(&src);
+        self.open.borrow_mut().insert(raw, (src, want, before, dir));
+    }
+
+    fn post(&self, i: &Ref<IShellItem>, hr: HRESULT, made: &Ref<IShellItem>) {
+        let Some(raw) = fs_path(i) else { return };
+        let (src, want, before, dir) = self.open.borrow().get(&raw).cloned().unwrap_or((raw, None, None, false));
+        let to = fs_path(made).map(|p| long_form(&p));
+        self.events.borrow_mut().push(Event { src, want, before, to, dir, hr: hr.0 });
+    }
+}
+
+#[allow(non_snake_case)]
+impl IFileOperationProgressSink_Impl for Sink_Impl {
+    fn StartOperations(&self) -> Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _hr: HRESULT) -> Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _f: u32, i: Ref<IShellItem>, name: &PCWSTR) -> Result<()> {
+        let dir = fs_path(&i).and_then(|p| p.parent().map(Path::to_path_buf));
+        self.pre(&i, dir, name);
+        Ok(())
+    }
+    fn PostRenameItem(&self, _f: u32, i: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, made: Ref<IShellItem>) -> Result<()> {
+        self.post(&i, hr, &made);
+        Ok(())
+    }
+    fn PreMoveItem(&self, _f: u32, i: Ref<IShellItem>, d: Ref<IShellItem>, name: &PCWSTR) -> Result<()> {
+        self.pre(&i, fs_path(&d), name);
+        Ok(())
+    }
+    fn PostMoveItem(&self, _f: u32, i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, made: Ref<IShellItem>) -> Result<()> {
+        self.post(&i, hr, &made);
+        Ok(())
+    }
+    fn PreCopyItem(&self, _f: u32, i: Ref<IShellItem>, d: Ref<IShellItem>, name: &PCWSTR) -> Result<()> {
+        self.pre(&i, fs_path(&d), name);
+        Ok(())
+    }
+    fn PostCopyItem(&self, _f: u32, i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, made: Ref<IShellItem>) -> Result<()> {
+        self.post(&i, hr, &made);
+        Ok(())
+    }
+    fn PreDeleteItem(&self, f: u32, i: Ref<IShellItem>) -> Result<()> {
+        self.pre(&i, None, &PCWSTR::null());
+        if self.kind == Kind::Recycle && f & TO_BIN == 0 {
+            return Err(Error::from_hresult(HRESULT(NO_BIN)));
+        }
+        Ok(())
+    }
+    fn PostDeleteItem(&self, _f: u32, i: Ref<IShellItem>, hr: HRESULT, made: Ref<IShellItem>) -> Result<()> {
+        self.post(&i, hr, &made);
+        Ok(())
+    }
+    fn PreNewItem(&self, _f: u32, _d: Ref<IShellItem>, _n: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(&self, _f: u32, d: Ref<IShellItem>, n: &PCWSTR, _t: &PCWSTR, _a: u32, hr: HRESULT, made: Ref<IShellItem>) -> Result<()> {
+        let name = if n.is_null() { String::new() } else { unsafe { n.to_string() }.unwrap_or_default() };
+        let src = fs_path(&d).map(|d| long_form(&d).join(name)).unwrap_or_default();
+        let to = fs_path(&made).map(|p| long_form(&p));
+        self.events.borrow_mut().push(Event { src, want: None, before: None, to, dir: true, hr: hr.0 });
+        Ok(())
+    }
+    /// The window's taskbar button fills up with the operation.
+    fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
+        if let Some((bar, hwnd)) = &self.bar {
+            if self.drawn.get().is_none_or(|t| t.elapsed().as_millis() > 100) {
+                self.drawn.set(Some(Instant::now()));
+                let _ = unsafe { bar.SetProgressValue(*hwnd, done as u64, total.max(1) as u64) };
+            }
+        }
+        Ok(())
+    }
+    fn ResetTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub fn same(a: &Path, b: &Path) -> bool {
+    key(a) == key(b)
+}
+
+fn key(p: &Path) -> String {
+    p.to_string_lossy().trim_end_matches('\\').to_lowercase()
+}
+
+/// The engine's events as facts. Whole new folders stand for everything in them; a merged folder
+/// gives a fact per item.
+fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>, cancelled: bool) -> Report {
+    let mut r = Report { cancelled, ..Default::default() };
+    let mut last: HashMap<String, usize> = HashMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if e.hr != PENDING {
+            last.insert(key(&e.src), i);
+        }
+    }
+    let tops: HashMap<String, usize> = items.iter().enumerate().map(|(i, it)| (key(&it.src), i)).collect();
+    let mut fresh: HashSet<String> = HashSet::new();
+    let mut gone: Vec<PathBuf> = Vec::new();
+    for (i, e) in events.iter().enumerate() {
+        let k = key(&e.src);
+        if last.get(&k) != Some(&i) {
+            continue;
+        }
+        let top = tops.contains_key(&k);
+        if e.hr == IGNORED {
+            r.skipped += 1;
+            continue;
+        }
+        if e.hr == NO_BIN && kind == Kind::Recycle {
+            r.no_bin.push(e.src.clone());
+            continue;
+        }
+        if is_cancel(e.hr) {
+            r.cancelled = true;
+            continue;
+        }
+        if e.hr < 0 {
+            r.failed.push(Failed { src: e.src.clone(), to: e.want.clone(), hr: e.hr });
+            if e.dir && kind == Kind::Move {
+                r.left.push(e.src.clone());
+            }
+            continue;
+        }
+        match kind {
+            Kind::Recycle => match &e.to {
+                Some(bin) if top => r.facts.push(Fact::Recycled(e.src.clone(), bin.clone())),
+                _ if top => r.nuked += 1,
+                _ => {}
+            },
+            Kind::Delete => {
+                if top && !there(&e.src) {
+                    r.nuked += 1;
+                }
+            }
+            Kind::NewDir => {
+                if let Some(to) = &e.to {
+                    r.facts.push(Fact::NewDir(to.clone()));
+                    r.made.push(to.clone());
+                }
+            }
+            Kind::Copy | Kind::Move | Kind::Rename => {
+                let Some(to) = e.to.clone().or_else(|| e.want.clone().filter(|w| there(w))) else {
+                    r.unsure = true;
+                    continue;
+                };
+                if top {
+                    r.made.push(to.clone());
+                }
+                let covered = to.parent().is_some_and(|p| fresh.contains(&key(p)));
+                let met = e.before.filter(|_| e.want.as_ref().is_some_and(|w| same(w, &to)));
+                match met {
+                    Some(_) if e.dir => {
+                        // Merged: its items come one by one.
+                        if kind == Kind::Move {
+                            if there(&e.src) { r.left.push(e.src.clone()) } else { gone.push(e.src.clone()) }
+                        }
+                    }
+                    Some(_) => {
+                        r.replaced += 1;
+                        if kind != Kind::Copy {
+                            r.facts.push(Fact::Moved(e.src.clone(), to));
+                        }
+                    }
+                    None if kind == Kind::Copy => {
+                        if e.dir {
+                            fresh.insert(key(&to));
+                        }
+                        if !covered {
+                            r.facts.push(Fact::Created(to));
+                        }
+                    }
+                    None if e.dir && there(&e.src) && !same(&e.src, &to) => {
+                        // Another disk, and some of it could not be taken along.
+                        r.left.push(e.src.clone());
+                        r.facts.push(Fact::NewDir(to));
+                    }
+                    None => {
+                        if e.dir {
+                            fresh.insert(key(&to));
+                        }
+                        if !covered {
+                            r.facts.push(Fact::Moved(e.src.clone(), to));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Deepest first, so that the way back makes the outer folder before the inner one.
+    gone.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    r.facts.extend(gone.into_iter().map(Fact::DirGone));
+    // Items the engine never spoke about (it refused them outright, or an administrator's process
+    // did the work): only the disk can tell, and only where nothing was in the way before.
+    for (it, before) in items.iter().zip(before) {
+        if last.contains_key(&key(&it.src)) {
+            continue;
+        }
+        let to = it.target(kind);
+        let arrived = before.is_none() && to.as_ref().is_some_and(|t| there(t));
+        match kind {
+            Kind::Copy if arrived => r.facts.push(Fact::Created(to.clone().unwrap())),
+            Kind::Move | Kind::Rename if arrived && !there(&it.src) => r.facts.push(Fact::Moved(it.src.clone(), to.clone().unwrap())),
+            Kind::NewDir if arrived => r.facts.push(Fact::NewDir(it.src.clone())),
+            Kind::Recycle | Kind::Delete if !there(&it.src) => {
+                r.nuked += (kind == Kind::Delete) as usize;
+                r.unsure |= kind == Kind::Recycle;
+                continue;
+            }
+            _ => {
+                if !r.cancelled {
+                    let inside = to.as_ref().is_some_and(|t| t.starts_with(&it.src));
+                    r.failed.push(Failed { src: it.src.clone(), to, hr: if inside { SUBTREE } else { E_FAIL.0 } });
+                }
+                continue;
+            }
+        }
+        r.made.extend(to);
+    }
+    r
+}
+
+const SUBTREE: i32 = 0x8027_0009_u32 as i32;
+
+/// How much the engine may say and ask.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    /// Conflicts and progress; errors are told by us, all at once.
+    Conflicts,
+    /// Also the engine's own error dialogs, which carry the administrator's prompt.
+    All,
+    /// Never overwrites or merges: the item gets another name instead (undo).
+    KeepBoth,
+    #[cfg(test)]
+    Silent(u32),
+}
+
+fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report {
+    let mut flags = match kind {
+        Kind::Recycle => FOF_ALLOWUNDO.0 as u32 | FOFX_RECYCLEONDELETE.0,
+        Kind::Delete if sure => FOF_NOCONFIRMATION.0 as u32,
+        Kind::Delete => FOF_WANTNUKEWARNING.0 as u32,
+        _ => FOF_ALLOWUNDO.0 as u32 | FOF_NOCONFIRMMKDIR.0 as u32,
+    };
+    flags |= match ask {
+        Ask::Conflicts => FOF_NOERRORUI.0 as u32,
+        Ask::All => 0,
+        Ask::KeepBoth => (FOF_NOERRORUI.0 | FOF_RENAMEONCOLLISION.0) as u32,
+        #[cfg(test)]
+        Ask::Silent(f) => (FOF_NOERRORUI.0 | FOF_SILENT.0) as u32 | f,
+    };
+    let before: Vec<Option<u32>> = items.iter().map(|i| i.target(kind).and_then(|t| attrs(&t))).collect();
+    let mut failed = Vec::new();
+    let mut queued = Vec::new();
+    let run = |failed: &mut Vec<Failed>, queued: &mut Vec<usize>| -> Result<(Vec<Event>, bool)> {
+        unsafe {
+            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+            if !owner.is_invalid() && IsWindow(Some(owner)).as_bool() {
+                fo.SetOwnerWindow(owner)?;
+            }
+            fo.SetOperationFlags(FILEOPERATION_FLAGS(flags))?;
+            let mut dirs: HashMap<PathBuf, IShellItem> = HashMap::new();
+            for (n, it) in items.iter().enumerate() {
+                let dir = match kind {
+                    Kind::Copy | Kind::Move => it.dir.clone(),
+                    Kind::NewDir => it.src.parent().map(Path::to_path_buf),
+                    _ => None,
+                };
+                let one = || -> Result<()> {
+                    let dest = match &dir {
+                        Some(d) => Some(match dirs.get(d) {
+                            Some(i) => i.clone(),
+                            None => {
+                                let i = shell_item(d)?;
+                                dirs.insert(d.clone(), i.clone());
+                                i
+                            }
+                        }),
+                        None => None,
+                    };
+                    let name = it.name.as_ref().map(|n| wide(n));
+                    let name = name.as_ref().map(|n| PCWSTR(n.as_ptr())).unwrap_or(PCWSTR::null());
+                    match kind {
+                        Kind::Recycle | Kind::Delete => fo.DeleteItem(&shell_item(&it.src)?, None),
+                        Kind::Copy => fo.CopyItem(&shell_item(&it.src)?, dest.as_ref(), name, None),
+                        Kind::Move => fo.MoveItem(&shell_item(&it.src)?, dest.as_ref(), name, None),
+                        Kind::Rename => fo.RenameItem(&shell_item(&it.src)?, name, None),
+                        Kind::NewDir => {
+                            let n = wide(&it.src.file_name().unwrap_or_default().to_string_lossy());
+                            fo.NewItem(dest.as_ref(), FILE_ATTRIBUTE_DIRECTORY.0, PCWSTR(n.as_ptr()), None, None)
+                        }
+                    }
+                };
+                let mut one = one;
+                match one() {
+                    Ok(()) => queued.push(n),
+                    Err(e) => failed.push(Failed { src: it.src.clone(), to: it.target(kind), hr: e.code().0 }),
+                }
+            }
+            if queued.is_empty() {
+                return Ok((Vec::new(), false));
+            }
+            let bar = CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+                .ok()
+                .filter(|b| !owner.is_invalid() && b.HrInit().is_ok())
+                .map(|b| (b, owner));
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), bar, drawn: Default::default() });
+            let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
+            let res = fo.PerformOperations();
+            let _ = fo.Unadvise(cookie);
+            if let Some((b, h)) = &sink.bar {
+                let _ = b.SetProgressState(*h, TBPF_NOPROGRESS);
+            }
+            let cancelled = res.as_ref().err().is_some_and(|e| is_cancel(e.code().0));
+            if let (Err(e), false) = (&res, cancelled) {
+                crate::prefs::log(&format!("file operation: {e}"));
+            }
+            Ok((sink.events.take(), cancelled))
+        }
+    };
+    let (events, cancelled) = run(&mut failed, &mut queued).unwrap_or_else(|e| {
+        failed.extend(queued.drain(..).map(|n| Failed { src: items[n].src.clone(), to: items[n].target(kind), hr: e.code().0 }));
+        (Vec::new(), false)
+    });
+    let asked: Vec<Item> = queued.iter().map(|&n| items[n].clone()).collect();
+    let asked_before: Vec<Option<u32>> = queued.iter().map(|&n| before[n]).collect();
+    let mut r = reduce(kind, &asked, &asked_before, events, cancelled);
+    r.failed.extend(failed);
+    r
+}
+
+/// Runs the operation on the calling thread (a worker with COM set up) and stays until the user
+/// has settled what went wrong: no bin here, rights, a file in use, anything else.
+pub fn run(owner: HWND, kind: Kind, items: Vec<Item>) -> Report {
+    settle(owner, kind, items, Ask::Conflicts)
+}
+
+/// The same for undo and redo: a taken name never costs a file, the item gets a new one.
+pub fn run_back(owner: HWND, kind: Kind, items: Vec<Item>) -> Report {
+    settle(owner, kind, items, Ask::KeepBoth)
+}
+
+fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
+    let total = items.len();
+    let mut all = Report::default();
+    let mut todo = items;
+    let mut how = ask;
+    loop {
+        let mut r = pass(owner, kind, &todo, how, false);
+        let mut failed = std::mem::take(&mut r.failed);
+        let no_bin = std::mem::take(&mut r.no_bin);
+        all.add(r);
+        if !no_bin.is_empty() && confirm_nuke(owner, &no_bin) {
+            all.add(pass(owner, Kind::Delete, &no_bin.iter().map(Item::new).collect::<Vec<_>>(), Ask::All, true));
+        }
+        // Rights: the engine's own dialog offers the administrator's prompt. Once.
+        if how != Ask::All && !all.cancelled {
+            let (denied, other): (Vec<Failed>, Vec<Failed>) = failed.into_iter().partition(|f| is_denied(f.hr));
+            failed = other;
+            if !denied.is_empty() && !crate::win::dev_run() {
+                let mut r = pass(owner, kind, &again(kind, &denied), Ask::All, true);
+                failed.append(&mut r.failed);
+                all.add(r);
+            } else {
+                failed.extend(denied);
+            }
+        }
+        if failed.is_empty() || all.cancelled {
+            all.failed = failed;
+            break;
+        }
+        if tell(owner, kind, &failed, total) {
+            todo = again(kind, &failed);
+            how = ask;
+            continue;
+        }
+        all.failed = failed;
+        break;
+    }
+    // What a move had to leave behind may have followed on a later try.
+    if !all.cancelled && kind == Kind::Move {
+        let mut left = std::mem::take(&mut all.left);
+        left.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        left.dedup();
+        for d in left {
+            if remove_empty(&d).is_ok() {
+                all.facts.push(Fact::DirGone(d));
+            }
+        }
+    }
+    all
+}
+
+pub fn remove_empty(d: &Path) -> Result<()> {
+    let w = fsys::wide_path(d);
+    unsafe { RemoveDirectoryW(PCWSTR(w.as_ptr())) }
+}
+
+fn again(kind: Kind, failed: &[Failed]) -> Vec<Item> {
+    failed
+        .iter()
+        .map(|f| match (&f.to, kind) {
+            (Some(to), Kind::Copy | Kind::Move | Kind::Rename) => Item::onto(&f.src, to),
+            _ => Item::new(&f.src),
+        })
+        .collect()
+}
+
+// ---- texts and questions -------------------------------------------------------------------------
+
+/// "3 položky", "1 položka", "7 položek".
+pub fn items(n: usize) -> String {
+    match n {
+        1 => "1 položka".into(),
+        2..=4 => format!("{n} položky"),
+        _ => format!("{n} položek"),
+    }
+}
+
+pub fn name(p: &Path) -> String {
+    p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()
+}
+
+/// Why something failed, without saying what: goes after a colon.
+pub fn reason(hr: HRESULT) -> String {
+    let code = hr.0 as u32;
+    let win32 = match code {
+        0x8027_0021 | 0x8027_0022 | 0x8027_0002 => 5,
+        0x8027_0023 | 0x8027_0024 | 0x8027_0035 => 2,
+        0x8027_0027 | 0x8027_0028 => 32,
+        0x8027_001D | 0x8027_001E | 0x8027_0038 | 0x8027_003B | 0x8027_003C => 206,
+        0x8027_0032 | 0x8027_0033 | 0x8027_000E => 112,
+        0x8027_000D => 223,
+        0x8027_0025 | 0x8027_0026 => 64,
+        0x8027_0009 | 0x8027_000A => return "cílová složka je uvnitř této složky".into(),
+        0x8027_0042 => return "soubor je jen v cloudu a není teď dostupný".into(),
+        0x8027_001B | 0x8027_001C => 123,
+        0x8027_0029..=0x8027_002C => 183,
+        c if c & 0xFFFF_0000 == 0x8007_0000 => c & 0xFFFF,
+        _ => 0,
+    };
+    match win32 {
+        2 | 3 => "položka tu už není".into(),
+        5 => "chybí oprávnění".into(),
+        19 => "disk je chráněný proti zápisu".into(),
+        21 => "zařízení není připravené".into(),
+        32 | 33 => "používá ji jiný program".into(),
+        39 | 112 => "na disku není dost místa".into(),
+        53 | 67 | 1231 | 1232 => "síťové umístění není dostupné".into(),
+        59 | 64 => "spojení bylo přerušeno".into(),
+        80 | 183 => "položka s tímto názvem už existuje".into(),
+        123 | 161 => "název obsahuje nepovolené znaky".into(),
+        145 => "složka není prázdná".into(),
+        206 => "cesta je příliš dlouhá".into(),
+        223 => "soubor je pro tento disk příliš velký".into(),
+        362..=404 => "soubor je jen v cloudu a není teď dostupný".into(),
+        1219 | 1326 => "přihlášení k serveru se nezdařilo".into(),
+        1460 => "jednotka neodpovídá".into(),
+        _ => {
+            let m = hr.message().trim().trim_end_matches('.').to_string();
+            if m.is_empty() || hr == E_FAIL { "neznámá chyba".into() } else { m }
+        }
+    }
+}
+
+fn did_not(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Recycle => "přesunout do koše",
+        Kind::Delete => "odstranit",
+        Kind::Copy => "zkopírovat",
+        Kind::Move => "přesunout",
+        Kind::Rename => "přejmenovat",
+        Kind::NewDir => "vytvořit",
+    }
+}
+
+/// The heading and the list of a failure message.
+fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str) -> (String, String) {
+    let why = |f: &Failed| if is_locked(f.hr) && !users.is_empty() { format!("používá ji {users}") } else { reason(HRESULT(f.hr)) };
+    if let [f] = failed {
+        let w = why(f);
+        let mut c = w.chars();
+        let first = c.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+        return (format!("Položku „{}“ se nepodařilo {}.", name(&f.src), did_not(kind)), format!("{first}{}.", c.as_str()));
+    }
+    const SHOWN: usize = 8;
+    let mut list: Vec<String> = failed.iter().take(SHOWN).map(|f| format!("„{}“: {}", name(&f.src), why(f))).collect();
+    if failed.len() > SHOWN {
+        list.push(format!("a další ({})", failed.len() - SHOWN));
+    }
+    let n = failed.len();
+    let of = if total > n { format!("Nepodařilo se {} {} z {total}.", did_not(kind), items(n).replace("položka", "položku")) } else { format!("Nepodařilo se {} {}.", did_not(kind), items(n)) };
+    (of, list.join("\n"))
+}
+
+/// Tells what failed; true = try those items again.
+fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize) -> bool {
+    let locked: Vec<PathBuf> = failed.iter().filter(|f| is_locked(f.hr)).map(|f| f.src.clone()).collect();
+    let users = if locked.is_empty() { Vec::new() } else { lockers::who(&locked) };
+    let (head, text) = failure_text(kind, failed, total, &lockers::list(&users));
+    let gone = failed.iter().all(|f| !there(&f.src)) && kind != Kind::NewDir;
+    let closable = users.iter().any(|u| u.closable);
+    let mut buttons: Vec<(i32, &str)> = Vec::new();
+    if !gone {
+        buttons.push((100, "Zkusit znovu"));
+    }
+    if closable {
+        buttons.push((101, "Zavřít ten program"));
+    }
+    match task_dialog(owner, &head, &text, &buttons, TD_WARNING_ICON) {
+        100 => true,
+        101 => {
+            lockers::close(&users);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn confirm_nuke(owner: HWND, paths: &[PathBuf]) -> bool {
+    let (head, text) = match paths {
+        [p] => (format!("Odstranit „{}“ trvale?", name(p)), "Toto umístění nemá koš, vrátit to nepůjde."),
+        v => (format!("Odstranit trvale {}?", items(v.len()).replace("položka", "položku")), "Toto umístění nemá koš, vrátit to nepůjde."),
+    };
+    task_dialog(owner, &head, text, &[(100, "Odstranit trvale")], TD_WARNING_ICON) == 100
+}
+
+/// A message with our own buttons next to "Zavřít" (or "Zrušit"), which is the default. Dev runs
+/// only write it to the log.
+pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)], icon: PCWSTR) -> i32 {
+    if crate::win::dev_run() || cfg!(test) {
+        crate::prefs::log(&format!("dialog: {head} | {}", text.replace('\n', " | ")));
+        return 0;
+    }
+    let (h, t) = (wide(head), wide(text));
+    let labels: Vec<Vec<u16>> = buttons.iter().map(|b| wide(b.1)).collect();
+    let mut b: Vec<TASKDIALOG_BUTTON> = buttons.iter().zip(&labels).map(|(b, l)| TASKDIALOG_BUTTON { nButtonID: b.0, pszButtonText: PCWSTR(l.as_ptr()) }).collect();
+    let close = wide(if buttons.iter().any(|b| b.1.starts_with("Odstranit")) { "Zrušit" } else { "Zavřít" });
+    b.push(TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(close.as_ptr()) });
+    let mut c = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: if unsafe { IsWindow(Some(owner)) }.as_bool() { owner } else { HWND::default() },
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT,
+        pszWindowTitle: w!("Soubory"),
+        pszMainInstruction: PCWSTR(h.as_ptr()),
+        pszContent: PCWSTR(t.as_ptr()),
+        cButtons: b.len() as u32,
+        pButtons: b.as_ptr(),
+        nDefaultButton: IDCANCEL.0,
+        ..Default::default()
+    };
+    c.Anonymous1.pszMainIcon = icon;
+    let mut pressed = 0;
+    unsafe {
+        let _ = TaskDialogIndirect(&c, Some(&mut pressed), None, None);
+    }
+    pressed
+}
+
+#[cfg(test)]
+#[path = "ops_tests.rs"]
+mod tests;
