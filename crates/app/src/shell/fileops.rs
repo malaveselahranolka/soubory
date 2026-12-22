@@ -5,7 +5,7 @@ use super::*;
 use crate::undo::{After, run, run_quick};
 use std::time::Instant;
 
-fn nothing_after() -> After {
+pub fn nothing_after() -> After {
     Box::new(|_, _| {})
 }
 
@@ -53,7 +53,7 @@ fn copy_name(p: &Path, taken: &mut HashSet<String>) -> String {
 
 /// The window may show the new items: selects them there, unless they took so long that the
 /// user is doing something else.
-pub(super) fn select_made(dir: PathBuf, since: Instant) -> impl FnOnce(Option<&mut App>, &Report) + Send {
+pub fn select_made(dir: PathBuf, since: Instant) -> impl FnOnce(Option<&mut App>, &Report) + Send {
     move |app, r| {
         let Some(app) = app else { return };
         if app.tab().loc.folder() == Some(&dir) && !r.made.is_empty() && since.elapsed().as_secs() < 5 && !app.busy() {
@@ -75,11 +75,7 @@ pub fn delete(app: &mut App, permanent: bool) {
         return;
     }
     if !permanent && app.prefs.ask_delete {
-        let what = match &paths[..] {
-            [p] => format!("položku „{}“", p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()),
-            v => format!("vybrané položky ({})", v.len()),
-        };
-        if !crate::win::confirm(app, &format!("Přesunout {what} do koše?")) {
+        if !sure(app, &paths) {
             return;
         }
     }
@@ -88,7 +84,7 @@ pub fn delete(app: &mut App, permanent: bool) {
     let next_name = next
         .and_then(|i| app.tab().entries.get(i))
         .map(|e| e.name.clone());
-    discard(app.hwnd, paths, permanent);
+    discard(app.hwnd, paths, permanent, nothing_after());
     if let Some(n) = next_name {
         app.tab_mut().sel.clear();
         if let Some(i) = app.tab().entries.iter().position(|e| e.name == n) {
@@ -97,11 +93,20 @@ pub fn delete(app: &mut App, permanent: bool) {
     }
 }
 
+/// The question before moving to the bin (a setting).
+pub fn sure(app: &mut App, paths: &[PathBuf]) -> bool {
+    let what = match paths {
+        [p] => format!("položku „{}“", ops::name(p)),
+        v => format!("vybrané položky ({})", v.len()),
+    };
+    crate::win::confirm(app, &format!("Přesunout {what} do koše?"))
+}
+
 /// Moves `paths` to the Recycle Bin, or deletes them for good.
-pub fn discard(owner: HWND, paths: Vec<PathBuf>, permanent: bool) {
+pub fn discard(owner: HWND, paths: Vec<PathBuf>, permanent: bool, after: After) {
     let label = if permanent { what("trvalé odstranění", &paths) } else { what("přesun do koše", &paths) };
     let kind = if permanent { Kind::Delete } else { Kind::Recycle };
-    run(owner, label, move |h| ops::run(h, kind, paths.iter().map(Item::new).collect()), nothing_after());
+    run(owner, label, move |h| ops::run(h, kind, paths.iter().map(Item::new).collect()), after);
 }
 
 // ---- names ---------------------------------------------------------------------------------------
@@ -281,7 +286,9 @@ pub fn make_links(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, after: After) 
         let mut r = Report::default();
         let mut taken = names(&dir);
         let mut items = Vec::new();
-        if std::fs::create_dir_all(&aside).is_ok() {
+        if let Err(e) = std::fs::create_dir_all(&aside) {
+            r.failed.push(ops::Failed { src: paths[0].clone(), to: None, hr: HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32).0 });
+        } else {
             for p in &paths {
                 let stem = ops::name(p).trim_end_matches('\\').replace(':', "");
                 let name = fm_fs::unique_name(|n| taken.contains(&n.to_lowercase()), &format!("{stem} – zástupce"), "lnk");
@@ -299,7 +306,13 @@ pub fn make_links(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, after: After) 
         }
         let _ = std::fs::remove_dir_all(&aside);
         r
-    }, after);
+    }, Box::new(move |app, r| match (app, r.failed.first()) {
+        (Some(app), Some(f)) => {
+            app.note(&format!("Zástupce položky „{}“ nejde vytvořit: {}.", ops::name(&f.src), ops::reason(HRESULT(f.hr))));
+            after(Some(app), r);
+        }
+        (app, _) => after(app, r),
+    }));
 }
 
 fn write_link(target: &Path, lnk: &Path) -> Result<()> {

@@ -127,6 +127,11 @@ fn folder_shellfolder(dir: &Path) -> Option<IShellFolder> {
     unsafe { SHBindToObject(None, p.0, None).ok() }
 }
 
+/// The folder's own drop target.
+pub fn folder_target(hwnd: HWND, dir: &Path) -> Option<IDropTarget> {
+    unsafe { folder_shellfolder(dir)?.CreateViewObject(hwnd).ok() }
+}
+
 fn background_cm(hwnd: HWND, dir: &Path) -> Option<IContextMenu> {
     let f = folder_shellfolder(dir)?;
     unsafe { f.CreateViewObject(hwnd).ok() }
@@ -381,10 +386,18 @@ fn own_verb(app: &mut App, verb: &str, paths: &[PathBuf]) -> bool {
 
 /// Puts one of the shell's drop effect formats (preferred, performed…) into a data object.
 pub(crate) fn set_effect(d: &IDataObject, format: PCWSTR, effect: DROPEFFECT) -> bool {
+    set_data(d, format, &effect.0)
+}
+
+/// Puts a plain value into a data object under a registered format.
+pub(crate) fn set_data<T: Copy>(d: &IDataObject, format: PCWSTR, value: &T) -> bool {
     unsafe {
-        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, 4) else { return false };
-        let p = GlobalLock(h) as *mut u32;
-        *p = effect.0;
+        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<T>()) else { return false };
+        let p = GlobalLock(h) as *mut T;
+        if p.is_null() {
+            return false;
+        }
+        p.write_unaligned(*value);
         let _ = GlobalUnlock(h);
         let f = effect_format(format);
         let m = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: h }, ..Default::default() };

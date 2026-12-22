@@ -1,31 +1,41 @@
-//! Drops onto the window. The folder under the cursor hands us its own shell drop target, which does
-//! the real work (copy/move/link choice, name conflicts, progress, undo, files dragged out of a
-//! browser or a mail); we only pick the target, highlight it, autoscroll, and spring-load folders
-//! the way Finder does. Dropping onto a tag in the sidebar tags the items instead.
+//! Drops onto the window, and drags with the right button. Files dropped onto a folder go through
+//! fm's own operations, so they can be undone, and what the drop will do is worked out from the
+//! paths alone: hovering never asks a disk, which may be a dead network drive. Everything without
+//! a path (files from a mail or an archive, a link from a browser) and drops onto a program or an
+//! archive are done by the shell's own drop target. Folders spring open the way Finder's do.
+//! Dropping onto a tag in the sidebar tags the items, onto Koš it recycles them.
 use crate::app::{App, Hit, Loc, View};
 use crate::geom::Rect;
+use crate::shell::ops;
+use crate::shellns::ShellId;
 use crate::sidebar::Row;
 use std::{
     cell::RefCell,
     ffi::OsString,
     os::windows::ffi::OsStringExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{HWND, POINT, POINTL},
+    Foundation::{HWND, LPARAM, POINT, POINTL, WPARAM},
     Graphics::Gdi::ScreenToClient,
     System::{
         Com::*,
         Ole::*,
-        SystemServices::MODIFIERKEYS_FLAGS,
+        SystemServices::{MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS},
     },
     UI::{
-        Shell::{CLSID_DragDropHelper, DragQueryFileW, HDROP, IDropTargetHelper},
-        WindowsAndMessaging::{KillTimer, SetTimer},
+        Input::KeyboardAndMouse::{GetKeyState, VK_DOWN, VK_MENU, VK_RETURN},
+        Shell::*,
+        WindowsAndMessaging::*,
     },
 };
-use windows_core::{Ref, Result, implement};
+use windows_core::{Interface, PCWSTR, Ref, Result, implement};
 
 pub const TIMER: usize = 0xD0;
 /// Hover time before a folder opens under the dragged items (Finder's default is about this).
@@ -34,8 +44,13 @@ const SPRING: Duration = Duration::from_millis(750);
 #[derive(Clone, PartialEq, Debug)]
 enum Want {
     None,
-    /// Into this folder, or onto this item (an app, a .zip).
+    /// Into this folder.
     Path(PathBuf),
+    /// Onto this item (a program, a .zip): what happens is up to it.
+    Item(PathBuf),
+    Bin,
+    /// Into a place without a path (a phone): its own drop target does it.
+    Shell(ShellId),
     Tag(usize),
 }
 
@@ -50,6 +65,9 @@ struct Cur {
 #[derive(Default)]
 struct State {
     data: Option<IDataObject>,
+    what: What,
+    /// The tooltip next to the pointer, last set.
+    tip: (i32, String),
     cur: Option<Cur>,
     helper: Option<IDropTargetHelper>,
     /// Last cursor position (client DIPs), key state and allowed effects, for the spring timer.
@@ -58,8 +76,94 @@ struct State {
     allowed: u32,
 }
 
+/// What is being dragged.
+#[derive(Clone, Default)]
+struct What {
+    files: Rc<Vec<PathBuf>>,
+    /// Something without paths that the shell can turn into files.
+    other: bool,
+    /// The one effect the source asks for, when it asks for one.
+    wish: Option<u32>,
+}
+
+impl What {
+    fn of(d: &IDataObject) -> What {
+        let has = |f: PCWSTR| unsafe { d.QueryGetData(&any(crate::shell::effect_format(f))).is_ok() };
+        let files = hdrop_paths(d);
+        let other = files.is_empty() && (unsafe { d.QueryGetData(&HDROP_FORMAT) }.is_ok() || [CFSTR_SHELLIDLIST, CFSTR_FILEDESCRIPTORW, CFSTR_FILEDESCRIPTORA, CFSTR_INETURLW].into_iter().any(has));
+        let wish = crate::shell::effect_of(d, CFSTR_PREFERREDDROPEFFECT).map(|e| e.0).filter(|e| [COPY, MOVE, LINK].contains(e));
+        What { files: Rc::new(files), other, wish }
+    }
+}
+
+const COPY: u32 = DROPEFFECT_COPY.0;
+const MOVE: u32 = DROPEFFECT_MOVE.0;
+const LINK: u32 = DROPEFFECT_LINK.0;
+
+fn any(mut f: FORMATETC) -> FORMATETC {
+    f.tymed = u32::MAX;
+    f
+}
+
 thread_local! {
     static ST: RefCell<State> = RefCell::new(State::default());
+    /// Sources that wait for the end of our work on their files.
+    static WAITING: RefCell<Vec<(u64, IDataObjectAsyncCapability)>> = const { RefCell::new(Vec::new()) };
+    static RIGHT: RefCell<Right> = const { RefCell::new(Right::Up) };
+}
+
+/// Which of copy, move and link make sense for these files in `dir`. Only the paths are looked
+/// at. (A move to where everything already is, or into itself, is no option.)
+fn possible(files: &[PathBuf], dir: &Path, allowed: u32) -> u32 {
+    let d = ops::key(dir);
+    let into_itself = files.iter().any(|f| {
+        let f = ops::key(f);
+        d.strip_prefix(&f).is_some_and(|r| r.is_empty() || r.starts_with('\\') || f.ends_with('\\'))
+    });
+    let here = files.iter().all(|f| f.parent().is_some_and(|p| ops::same(p, dir)));
+    let root = files.iter().any(|f| f.parent().is_none());
+    let mut e = allowed & (COPY | MOVE | LINK);
+    if into_itself {
+        e &= LINK;
+    }
+    if here || root {
+        e &= !MOVE;
+    }
+    e
+}
+
+/// What the drop will do, by Explorer's rules: Ctrl copies, Shift moves, Alt or Ctrl+Shift makes
+/// a shortcut, otherwise a move within one drive and a copy to another one.
+fn effect_for(what: &What, dir: &Path, keys: u32, alt: bool, allowed: u32) -> u32 {
+    if what.files.is_empty() {
+        let e = if what.other { allowed } else { 0 };
+        return [COPY, MOVE, LINK].into_iter().find(|w| e & w != 0).unwrap_or(0);
+    }
+    let can = possible(&what.files, dir, allowed);
+    let (ctrl, shift) = (keys & MK_CONTROL.0 != 0, keys & MK_SHIFT.0 != 0);
+    if alt || ctrl && shift {
+        return can & LINK;
+    }
+    if ctrl {
+        return can & COPY;
+    }
+    if shift {
+        return can & MOVE;
+    }
+    if keys & MK_RBUTTON.0 != 0 {
+        // The menu asks, so anything possible is reason enough to take the drop.
+        return [COPY, MOVE, LINK].into_iter().find(|w| can & w != 0).unwrap_or(0);
+    }
+    let same = what.files.first().and_then(|f| crate::fsys::root_key(f)) == crate::fsys::root_key(dir);
+    let want = what.wish.unwrap_or(if same { MOVE } else { COPY });
+    if want == MOVE && what.files.iter().all(|f| f.parent().is_some_and(|p| ops::same(p, dir))) {
+        return 0; // Dropped where it already is.
+    }
+    [want, COPY, MOVE, LINK].into_iter().find(|w| can & w != 0).unwrap_or(0)
+}
+
+fn alt_down() -> bool {
+    unsafe { GetKeyState(VK_MENU.0 as i32) < 0 }
 }
 
 pub fn register(hwnd: HWND) {
@@ -112,9 +216,12 @@ impl IDropTarget_Impl for Target_Impl {
         let helper: Option<IDropTargetHelper> =
             unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
         let allowed = unsafe { effect.as_ref().map(|e| e.0).unwrap_or(0) };
+        let what = data.as_ref().map(What::of).unwrap_or_default();
         ST.with(|s| {
             let mut s = s.borrow_mut();
             s.data = data.clone();
+            s.what = what;
+            s.tip = Default::default();
             s.helper = helper.clone();
             s.cur = None;
             s.allowed = allowed;
@@ -153,9 +260,11 @@ impl IDropTarget_Impl for Target_Impl {
 
     fn DragLeave(&self) -> Result<()> {
         let _busy = crate::win::Busy::new();
+        tip(None, None, 0, &Want::None);
         let (cur, helper) = ST.with(|s| {
             let mut s = s.borrow_mut();
             s.data = None;
+            s.what = What::default();
             (s.cur.take(), s.helper.take())
         });
         unsafe {
@@ -182,58 +291,174 @@ impl IDropTarget_Impl for Target_Impl {
         let _busy = crate::win::Busy::new();
         let Some(app) = self.app() else { return Ok(()) };
         let allowed = unsafe { effect.as_ref().map(|e| e.0).unwrap_or(0) };
+        // The button is already up; which one it was is known from the last move. (The shell's
+        // targets open their menu for anything but the left one.)
+        let keys = keys.0 | ST.with(|s| s.borrow().keys) & (MK_LBUTTON.0 | MK_RBUTTON.0);
+        let data = data.cloned();
+        if let Some(d) = &data {
+            // Some programs (archivers) have the files ready only now.
+            let what = What::of(d);
+            ST.with(|s| s.borrow_mut().what = what);
+        }
         // Make sure the target matches the drop point, then take everything out of the state:
-        // the shell's Drop runs progress and conflict dialogs that pump messages.
-        over(app, keys.0, pt, allowed);
-        let (cur, helper) = ST.with(|s| {
+        // menus, dialogs and the shell's own Drop pump messages.
+        let effect_now = over(app, keys, pt, allowed);
+        let (cur, helper, what) = ST.with(|s| {
             let mut s = s.borrow_mut();
             s.data = None;
-            (s.cur.take(), s.helper.take())
+            s.tip = Default::default();
+            (s.cur.take(), s.helper.take(), std::mem::take(&mut s.what))
         });
         end(app);
-        let data = data.cloned();
-        let mut result = DROPEFFECT_NONE;
+        // The picture under the pointer goes away first: a menu or a question may follow.
+        if let (Some(h), Some(d)) = (helper, &data) {
+            let _ = unsafe { h.Drop(d, &POINT { x: pt.x, y: pt.y }, DROPEFFECT(effect_now)) };
+        }
+        let mut result = 0;
         if let (Some(cur), Some(d)) = (cur, &data) {
-            match (&cur.want, cur.inner) {
-                (Want::Tag(i), _) => {
-                    let paths = hdrop_paths(d);
-                    if !paths.is_empty() {
-                        crate::tags::add(&paths, *i);
-                        crate::shell::tags_changed(app);
-                        let name = crate::theme::TAGS[*i].0;
-                        app.note(&format!("Štítek {name}: {}", count(paths.len())));
-                        result = DROPEFFECT_LINK;
-                    }
-                }
-                (_, Some(t)) => {
-                    let mut e = DROPEFFECT(allowed);
-                    unsafe {
-                        if t.Drop(d, keys, *pt, &mut e).is_ok() {
-                            result = e;
-                        }
-                    }
-                }
-                _ => {}
+            if effect_now != 0 {
+                result = drop_here(app, cur, d, &what, keys, pt, effect_now, allowed);
+            } else if let Some(t) = cur.inner {
+                let _ = unsafe { t.DragLeave() };
             }
         }
         unsafe {
             if let Some(out) = effect.as_mut() {
-                *out = result;
-            }
-            if let (Some(h), Some(d)) = (helper, &data) {
-                let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, result);
+                *out = DROPEFFECT(result);
             }
         }
-        app.invalidate();
+        if let Some(app) = self.app() {
+            app.invalidate();
+        }
         Ok(())
     }
 }
 
-fn count(n: usize) -> String {
-    match n {
-        1 => "1 položka".into(),
-        2..=4 => format!("{n} položky"),
-        _ => format!("{n} položek"),
+/// Does the drop and returns what the source is told. A move is reported as done (the shell's
+/// "optimized move"), or the source would delete the files itself.
+#[allow(clippy::too_many_arguments)]
+fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, pt: &POINTL, effect: u32, allowed: u32) -> u32 {
+    let files = what.files.to_vec();
+    match (&cur.want, cur.inner) {
+        (Want::Tag(i), _) => {
+            crate::tags::add(&files, *i);
+            crate::shell::tags_changed(app);
+            let name = crate::theme::TAGS[*i].0;
+            if !crate::tags::failed() {
+                app.note(&format!("Štítek {name}: {}", ops::items(files.len())));
+            }
+            LINK & allowed
+        }
+        (Want::Bin, _) => {
+            if app.prefs.ask_delete && !crate::shell::sure(app, &files) {
+                return 0;
+            }
+            let owner = app.hwnd;
+            handed_over(d, MOVE, |after| crate::shell::discard(owner, files, false, after))
+        }
+        (Want::Path(dir), _) if !files.is_empty() => {
+            let mut e = effect;
+            if keys & MK_RBUTTON.0 != 0 {
+                let can = choices(possible(&files, dir, allowed));
+                let labels: Vec<_> = can.iter().map(|c| (c.1.to_string(), false)).collect();
+                match crate::shell::pick_menu(app, &labels, POINT { x: pt.x, y: pt.y }).map(|k| can[k].0) {
+                    Some(picked) if picked != 0 => e = picked,
+                    _ => return 0,
+                }
+            }
+            let (owner, dir) = (app.hwnd, dir.clone());
+            let select = crate::shell::select_made(dir.clone(), Instant::now());
+            handed_over(d, e, |after| {
+                let after: crate::undo::After = Box::new(move |app, r| {
+                    after(None, r);
+                    select(app, r);
+                });
+                match e {
+                    LINK => crate::shell::make_links(owner, files, dir, after),
+                    _ => crate::shell::transfer(owner, files, dir, e == MOVE, after),
+                }
+            })
+        }
+        (want, inner) => {
+            let place = match want {
+                Want::Path(p) => crate::shell::folder_target(app.hwnd, p),
+                _ => inner,
+            };
+            let Some(t) = place else { return 0 };
+            let mut e = DROPEFFECT(allowed);
+            let ok = unsafe {
+                if matches!(want, Want::Path(_)) {
+                    let _ = t.DragEnter(d, MODIFIERKEYS_FLAGS(keys), *pt, &mut e);
+                    e = DROPEFFECT(allowed);
+                }
+                t.Drop(d, MODIFIERKEYS_FLAGS(keys), *pt, &mut e).is_ok()
+            };
+            if !ok {
+                return 0;
+            }
+            // A program only opens what it was given; the others changed something.
+            let opens = matches!(want, Want::Item(p) if ["exe", "bat", "cmd"].contains(&ext(p).as_str()));
+            if !opens && e.0 != 0 {
+                crate::undo::barrier("přetažení");
+            }
+            e.0
+        }
+    }
+}
+
+/// The right button's menu, by what is possible.
+fn choices(can: u32) -> Vec<(u32, &'static str)> {
+    [(COPY, "Kopírovat sem"), (MOVE, "Přesunout sem"), (LINK, "Vytvořit zástupce"), (0, "Zrušit")].into_iter().filter(|c| c.0 == 0 || can & c.0 != 0).collect()
+}
+
+/// Starts an operation on files that belong to the drag's source. The source learns the result
+/// when the work ends; one that cannot wait for that (an archiver removes its temporary files as
+/// soon as the drop returns) is held until then.
+fn handed_over(d: &IDataObject, e: u32, start: impl FnOnce(crate::undo::After)) -> u32 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    // What the source may still do: nothing after a move, that one is complete.
+    let told = if e == MOVE { 0 } else { e };
+    let waits = d.cast::<IDataObjectAsyncCapability>().ok().filter(|a| unsafe { a.GetAsyncMode().is_ok_and(|y| y.as_bool()) && a.StartOperation(None).is_ok() });
+    crate::shell::set_effect(d, CFSTR_PERFORMEDDROPEFFECT, DROPEFFECT(told));
+    crate::shell::set_effect(d, CFSTR_LOGICALPERFORMEDDROPEFFECT, DROPEFFECT(e));
+    let own = crate::win::windows().iter().any(|h| unsafe { crate::win::app_of(*h).as_ref() }.is_some_and(|a| matches!(a.drag, crate::app::Drag::Out)));
+    let hold = waits.is_none() && !own;
+    if let Some(a) = waits {
+        WAITING.with(|w| w.borrow_mut().push((id, a)));
+    }
+    let over = Arc::new(AtomicBool::new(false));
+    let flag = over.clone();
+    start(Box::new(move |_, r| {
+        flag.store(true, Ordering::Relaxed);
+        let a = WAITING.with(|w| {
+            let mut w = w.borrow_mut();
+            w.iter().position(|x| x.0 == id).map(|i| w.remove(i).1)
+        });
+        if let Some(a) = a {
+            let hr = if r.facts.is_empty() { windows::Win32::Foundation::E_ABORT } else { windows::Win32::Foundation::S_OK };
+            let _ = unsafe { a.EndOperation(hr, None, told) };
+        }
+    }));
+    while hold && !over.load(Ordering::Relaxed) {
+        pump(50);
+    }
+    told
+}
+
+/// Lets the window live for up to `ms` while something is waited for.
+fn pump(ms: u32) {
+    unsafe {
+        MsgWaitForMultipleObjects(None, false, ms, QS_ALLINPUT);
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT {
+                PostQuitMessage(msg.wParam.0 as i32);
+                return;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 }
 
@@ -243,6 +468,46 @@ fn end(app: &mut App) {
     }
     app.drop_hl = None;
     app.invalidate();
+}
+
+/// The text next to the pointer ("Přesunout do Faktury"), as Explorer's own targets set it. An
+/// effect of 0 leaves the plain "no" sign.
+fn tip(app: Option<&App>, data: Option<&IDataObject>, e: u32, want: &Want) {
+    // The sidebar's own name for the place ("Dokumenty"), or simply the folder's.
+    let place = |p: &Path| {
+        let named = app.and_then(|a| {
+            a.side_rows.iter().find_map(|r| match r {
+                Row::Item { loc: Loc::Folder(d), label, .. } if d == p => Some(label.clone()),
+                _ => None,
+            })
+        });
+        named.unwrap_or_else(|| ops::name(p))
+    };
+    let (kind, text, arg) = match (want, e) {
+        (_, 0) => (DROPIMAGE_INVALID, "", String::new()),
+        (Want::Tag(i), _) => (DROPIMAGE_LABEL, "Přidat štítek %1", crate::theme::TAGS[*i].0.to_string()),
+        (Want::Bin, _) => (DROPIMAGE_MOVE, "Přesunout do koše", String::new()),
+        (Want::Path(p), COPY) => (DROPIMAGE_COPY, "Kopírovat do %1", place(p)),
+        (Want::Path(p), MOVE) => (DROPIMAGE_MOVE, "Přesunout do %1", place(p)),
+        (Want::Path(p), _) => (DROPIMAGE_LINK, "Vytvořit zástupce v %1", place(p)),
+        _ => return,
+    };
+    let now = (kind.0, format!("{text}{arg}"));
+    let data = data.cloned().or_else(|| ST.with(|s| s.borrow().data.clone()));
+    let (Some(d), true) = (data, ST.with(|s| std::mem::replace(&mut s.borrow_mut().tip, now.clone()) != now)) else { return };
+    let mut t = DROPDESCRIPTION { r#type: kind, ..Default::default() };
+    let mut m = [0u16; 260];
+    for (o, c) in m.iter_mut().zip(text.encode_utf16()) {
+        *o = c;
+    }
+    t.szMessage = m;
+    m = [0u16; 260];
+    // "%" starts a placeholder here too.
+    for (o, c) in m[..259].iter_mut().zip(arg.replace('%', "%%").encode_utf16()) {
+        *o = c;
+    }
+    t.szInsert = m;
+    crate::shell::set_data(&d, CFSTR_DROPDESCRIPTION, &t);
 }
 
 /// Resolves the target under the cursor, switches inner targets when it changed, and returns the
@@ -259,6 +524,7 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
         s.data.clone()
     });
     let same = ST.with(|s| s.borrow().cur.as_ref().is_some_and(|c| c.hit == hit && c.want == want));
+    let what = ST.with(|s| s.borrow().what.clone());
     let mut effect = DROPEFFECT(allowed);
     if same {
         let inner = ST.with(|s| s.borrow().cur.as_ref().and_then(|c| c.inner.clone()));
@@ -276,12 +542,12 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
                 let _ = t.DragLeave();
             }
         }
-        let inner = match (&want, &data) {
-            (Want::Path(p), Some(d)) => crate::shell::drop_target(app.hwnd, p).and_then(|t| unsafe {
-                t.DragEnter(d, MODIFIERKEYS_FLAGS(keys), *pt, &mut effect).ok().map(|_| t)
-            }),
+        let target = match &want {
+            Want::Item(p) => crate::shell::drop_target(app.hwnd, p),
+            Want::Shell(id) => crate::shellns::folder(id).and_then(|f| unsafe { f.CreateViewObject(app.hwnd).ok() }),
             _ => None,
         };
+        let inner = target.zip(data.as_ref()).and_then(|(t, d)| unsafe { t.DragEnter(d, MODIFIERKEYS_FLAGS(keys), *pt, &mut effect).ok().map(|_| t) });
         ST.with(|s| {
             s.borrow_mut().cur = Some(Cur {
                 hit,
@@ -294,9 +560,14 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
     }
     let e = match &want {
         Want::None => 0,
-        Want::Tag(_) if allowed & DROPEFFECT_LINK.0 != 0 => DROPEFFECT_LINK.0,
-        Want::Tag(_) => allowed & DROPEFFECT_COPY.0,
-        Want::Path(_) => {
+        Want::Tag(_) if what.files.is_empty() => 0,
+        Want::Tag(_) if allowed & LINK != 0 => LINK,
+        Want::Tag(_) => allowed & COPY,
+        Want::Bin if what.files.is_empty() || what.files.iter().any(|f| f.parent().is_none()) => 0,
+        Want::Bin => allowed & MOVE,
+        Want::Path(p) if crate::fsys::busy(p) => 0,
+        Want::Path(p) => effect_for(&what, p, keys, alt_down(), allowed),
+        Want::Item(_) | Want::Shell(_) => {
             if ST.with(|s| s.borrow().cur.as_ref().is_some_and(|c| c.inner.is_some())) {
                 effect.0
             } else {
@@ -304,6 +575,9 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
             }
         }
     };
+    if !matches!(want, Want::Item(_) | Want::Shell(_)) {
+        tip(Some(app), data.as_ref(), e, &want);
+    }
     let hl = if e != 0 { hl } else { None };
     if app.drop_hl != hl {
         app.drop_hl = hl;
@@ -314,16 +588,26 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
 
 /// Spring-loaded folders: called from the window's timer while a drag hovers over us.
 pub fn tick(app: &mut App) {
+    // The sidebar or the list may have changed under the pointer: only what is there now opens.
+    let at = ST.with(|s| s.borrow().at);
+    let (hit, want, _) = resolve(app, at.0, at.1);
     let due = ST.with(|s| {
         let mut s = s.borrow_mut();
         let Some(c) = s.cur.as_mut() else { return None };
-        if c.sprung || c.since.elapsed() < SPRING || !springs(app, c.hit) {
+        if c.hit != hit || c.want != want {
+            return Some(false);
+        }
+        if c.sprung || c.since.elapsed() < SPRING || !springs(app, hit) || matches!(&want, Want::Path(p) if crate::fsys::busy(p)) {
             return None;
         }
         c.sprung = true;
-        Some(c.hit)
+        Some(true)
     });
-    let Some(hit) = due else { return };
+    let Some(open) = due else { return };
+    if !open {
+        again(app);
+        return;
+    }
     match hit {
         Hit::Row(i) if app.tab().view == View::Columns => {
             app.tab_mut().sel.select_only(i);
@@ -335,7 +619,7 @@ pub fn tick(app: &mut App) {
         }
         Hit::ColRow(k, r) => crate::views::column_click(app, k, Some(r)),
         Hit::SideRow(k) => {
-            if let Row::Item { loc, .. } = &app.side_rows[k] {
+            if let Some(Row::Item { loc, .. }) = app.side_rows.get(k) {
                 let loc = loc.clone();
                 app.go(loc);
             }
@@ -349,7 +633,11 @@ pub fn tick(app: &mut App) {
         _ => {}
     }
     app.invalidate();
-    // Re-resolve right away so the highlight and the inner target follow the new contents.
+    again(app);
+}
+
+/// Resolves the last place again, so that the highlight and the target follow new contents.
+fn again(app: &mut App) {
     let (at, keys, allowed) = ST.with(|s| {
         let s = s.borrow();
         (s.at, s.keys, s.allowed)
@@ -369,7 +657,7 @@ fn springs(app: &App, hit: Hit) -> bool {
     match hit {
         Hit::Row(i) => app.tab().entries.get(i).is_some_and(|e| e.is_dir),
         Hit::ColRow(..) => true, // resolve() only keeps folder rows as ColRow targets
-        Hit::SideRow(k) => matches!(&app.side_rows[k], Row::Item { loc: Loc::Folder(_), .. }),
+        Hit::SideRow(k) => matches!(app.side_rows.get(k), Some(Row::Item { loc: Loc::Folder(_), .. })),
         Hit::Tab(k) => k != app.cur,
         Hit::Crumb(_) => true,
         _ => false,
@@ -399,10 +687,13 @@ fn autoscroll(app: &mut App, x: f32, y: f32) {
     }
 }
 
+fn ext(p: &Path) -> String {
+    p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
 /// Items that take drops themselves (Explorer: drop onto an app opens the files with it).
-fn takes_drops(p: &std::path::Path) -> bool {
-    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    matches!(ext.as_str(), "exe" | "zip" | "bat" | "cmd" | "lnk")
+fn takes_drops(p: &Path) -> bool {
+    matches!(ext(p).as_str(), "exe" | "zip" | "bat" | "cmd" | "lnk") && !crate::fsys::busy(p)
 }
 
 /// What is under (x, y): the hit, what a drop there does, and what to highlight (`true` = the
@@ -410,16 +701,28 @@ fn takes_drops(p: &std::path::Path) -> bool {
 fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
     let here = || match app.tab().loc.folder() {
         Some(p) => (Hit::Empty, Want::Path(p.to_path_buf()), Some((app.lay.body, true))),
-        None => (Hit::None, Want::None, None),
+        None => match &app.tab().loc {
+            Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id) => (Hit::Empty, Want::Bin, Some((app.lay.body, true))),
+            Loc::Shell { id, .. } => (Hit::Empty, Want::Shell(id.clone()), Some((app.lay.body, true))),
+            _ => (Hit::None, Want::None, None),
+        },
     };
+    // A sheet over the window has the mouse.
+    if app.sheet_open() {
+        return (Hit::None, Want::None, None);
+    }
     let h = app.hit(x, y);
     match h {
         Hit::Row(i) => {
             let t = app.tab();
             let Some(e) = t.entries.get(i) else { return here() };
+            if let Some(id) = &e.shell {
+                let bin = matches!(&t.loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id));
+                return if e.is_dir && !bin { (h, Want::Shell(id.clone()), Some((app.item_rect(i), false))) } else { here() };
+            }
             let p = t.path_of(i);
             if e.is_dir || takes_drops(&p) {
-                (h, Want::Path(p), Some((app.item_rect(i), false)))
+                (h, if e.is_dir { Want::Path(p) } else { Want::Item(p) }, Some((app.item_rect(i), false)))
             } else {
                 here()
             }
@@ -447,6 +750,7 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
             let r = crate::paint::side_row_rect(app, k);
             match &app.side_rows[k] {
                 Row::Item { loc: Loc::Folder(p), .. } => (h, Want::Path(p.clone()), Some((r, false))),
+                Row::Item { loc: Loc::Shell { id, .. }, .. } if crate::shellns::is_recycle_bin(id) => (h, Want::Bin, Some((r, false))),
                 Row::Tag(i) => (h, Want::Tag(*i), Some((r, false))),
                 _ => (Hit::None, Want::None, None),
             }
@@ -465,17 +769,18 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
     }
 }
 
+const HDROP_FORMAT: FORMATETC = FORMATETC {
+    cfFormat: CF_HDROP.0,
+    ptd: std::ptr::null_mut(),
+    dwAspect: DVASPECT_CONTENT.0,
+    lindex: -1,
+    tymed: TYMED_HGLOBAL.0 as u32,
+};
+
 /// File paths in a data object (CF_HDROP); empty for virtual items such as a browser's image.
 pub fn hdrop_paths(d: &IDataObject) -> Vec<PathBuf> {
-    let fmt = FORMATETC {
-        cfFormat: 15, // CF_HDROP
-        ptd: std::ptr::null_mut(),
-        dwAspect: DVASPECT_CONTENT.0,
-        lindex: -1,
-        tymed: TYMED_HGLOBAL.0 as u32,
-    };
     unsafe {
-        let Ok(mut m) = d.GetData(&fmt) else { return Vec::new() };
+        let Ok(mut m) = d.GetData(&HDROP_FORMAT) else { return Vec::new() };
         let out = drop_files(HDROP(m.u.hGlobal.0));
         ReleaseStgMedium(&mut m);
         out
@@ -496,11 +801,58 @@ pub fn drop_files(h: HDROP) -> Vec<PathBuf> {
     }
 }
 
+// ---- dragging with the right button ----------------------------------------------------------------
+
+enum Right {
+    Up,
+    /// Pressed on this item: a drag starts past 4 px, otherwise the menu opens on release.
+    Down((f32, f32), PathBuf),
+    /// It was a drag: a release that still arrives (Esc ended it) opens no menu.
+    Dragged,
+}
+
+/// The right button went down.
+pub fn right_down(app: &App, x: f32, y: f32) {
+    let now = match app.hit(x, y) {
+        Hit::Row(i) if !app.sheet_open() && !crate::win::renaming(app) => Right::Down((x, y), app.tab().path_of(i)),
+        _ => Right::Up,
+    };
+    RIGHT.with(|r| *r.borrow_mut() = now);
+}
+
+/// The pointer moved; `held`: with the right button down. True when that was a drag.
+pub fn right_move(app: &mut App, x: f32, y: f32, held: bool) -> bool {
+    let path = RIGHT.with(|r| {
+        let mut r = r.borrow_mut();
+        match &*r {
+            Right::Down(at, p) if held => ((x - at.0).powi(2) + (y - at.1).powi(2) > 16.0).then(|| p.clone()),
+            Right::Down(..) => {
+                *r = Right::Up;
+                None
+            }
+            _ => None,
+        }
+    });
+    let Some(path) = path else { return false };
+    RIGHT.with(|r| *r.borrow_mut() = Right::Dragged);
+    let t = app.tab();
+    let Some(i) = (0..t.entries.len()).find(|&i| t.path_of(i) == path) else { return false };
+    crate::shell::drag_out(app, i);
+    app.flush_deferred();
+    true
+}
+
+/// The right button went up: false when that ends a drag, so no menu opens.
+pub fn right_up() -> bool {
+    RIGHT.with(|r| !matches!(std::mem::replace(&mut *r.borrow_mut(), Right::Up), Right::Dragged))
+}
+
 /// `--dev-drop SRC WHERE HOLD_MS drop|leave [--dev-out FILE]`: drives this drop target the way
 /// OLE would (DragEnter, DragOver every 50 ms, Drop or DragLeave) without synthesizing input.
-/// WHERE is `row:N`, `tag:N` or `empty`. Results go to FILE.
+/// WHERE is `row:N`, `tag:N`, `bin` or `empty`; SRC may name more files, split by `|`, or be `clipboard`; `menu:N`
+/// instead of `drop` drops with the right button and picks the Nth choice. `--dev-mods N` holds
+/// MK_ keys. Results go to FILE.
 pub fn dev(app: &mut App, args: &[String]) {
-    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
     let val = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let Some(i) = args.iter().position(|a| a == "--dev-drop") else { return };
     let (Some(src), Some(at), Some(hold), Some(mode)) =
@@ -518,6 +870,10 @@ pub fn dev(app: &mut App, args: &[String]) {
         let k = app.side_rows.iter().position(|r| matches!(r, Row::Tag(t) if *t == n)).unwrap_or(0);
         let r = crate::paint::side_row_rect(app, k);
         (r.cx(), r.cy())
+    } else if at == "bin" {
+        let k = app.side_rows.iter().position(|r| matches!(r, Row::Item { loc: Loc::Shell { id, .. }, .. } if crate::shellns::is_recycle_bin(id))).unwrap_or(0);
+        let r = crate::paint::side_row_rect(app, k);
+        (r.cx(), r.cy())
     } else {
         let b = app.lay.body;
         (b.cx(), b.b() - 8.0)
@@ -527,16 +883,20 @@ pub fn dev(app: &mut App, args: &[String]) {
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(app.hwnd, &mut sp);
     }
     let pt = POINTL { x: sp.x, y: sp.y };
-    let Some(data) = crate::shell::data_object(app.hwnd, &[PathBuf::from(src)]) else {
+    let data = if src == "clipboard" { unsafe { OleGetClipboard() }.ok() } else { crate::shell::data_object(app.hwnd, &src.split('|').map(PathBuf::from).collect::<Vec<_>>()) };
+    let Some(data) = data else {
         log += "no data object\n";
         if let Some(o) = out { let _ = std::fs::write(o, log); }
         return;
     };
     let t: IDropTarget = Target { hwnd: app.hwnd.0 as isize }.into();
+    let menu = mode.strip_prefix("menu:").and_then(|n| n.parse::<usize>().ok());
+    let mods = val("--dev-mods").and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
+    let held = MODIFIERKEYS_FLAGS(mods | if menu.is_some() { MK_RBUTTON.0 } else { 1 });
     let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
     unsafe {
         let mut e = all;
-        let _ = t.DragEnter(&data, MODIFIERKEYS_FLAGS(1), pt, &mut e); // MK_LBUTTON, like a real drag
+        let _ = t.DragEnter(&data, held, pt, &mut e);
         log += &format!("enter effect={} hl={:?}\n", e.0, app.drop_hl.map(|h| h.1));
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(hold) {
@@ -547,12 +907,17 @@ pub fn dev(app: &mut App, args: &[String]) {
             }
             std::thread::sleep(Duration::from_millis(50));
             let mut e = all;
-            let _ = t.DragOver(MODIFIERKEYS_FLAGS(1), pt, &mut e);
+            let _ = t.DragOver(held, pt, &mut e);
         }
         log += &format!("loc after hold={:?}\n", app.tab().loc);
-        if mode == "drop" {
+        if mode == "drop" || menu.is_some() {
+            if let Some(n) = menu {
+                for k in std::iter::repeat_n(VK_DOWN, n).chain([VK_RETURN]) {
+                    let _ = PostMessageW(Some(app.hwnd), WM_KEYDOWN, WPARAM(k.0 as usize), LPARAM(0));
+                }
+            }
             let mut e = all;
-            let r = t.Drop(&data, MODIFIERKEYS_FLAGS(0), pt, &mut e);
+            let r = t.Drop(&data, MODIFIERKEYS_FLAGS(mods), pt, &mut e);
             log += &format!("drop {:?} effect={}\n", r.is_ok(), e.0);
         } else {
             let _ = t.DragLeave();
@@ -567,5 +932,66 @@ pub fn dev(app: &mut App, args: &[String]) {
     }
     if let Some(o) = out {
         let _ = std::fs::write(o, log);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn what(files: &[&str]) -> What {
+        What { files: Rc::new(files.iter().map(PathBuf::from).collect()), ..Default::default() }
+    }
+
+    #[test]
+    fn effects_follow_explorer_without_asking_the_disk() {
+        let all = COPY | MOVE | LINK;
+        let (ctrl, shift, right) = (MK_CONTROL.0, MK_SHIFT.0, MK_RBUTTON.0);
+        let f = what(&[r"Q:\a\x.txt"]);
+        let e = |w: &What, dir: &str, keys, allowed| effect_for(w, Path::new(dir), keys, false, allowed);
+        assert_eq!(e(&f, r"q:\b", 0, all), MOVE);
+        assert_eq!(e(&f, r"R:\b", 0, all), COPY);
+        assert_eq!(e(&f, r"Q:\b", ctrl, all), COPY);
+        assert_eq!(e(&f, r"R:\b", shift, all), MOVE);
+        assert_eq!(e(&f, r"Q:\b", ctrl | shift, all), LINK);
+        assert_eq!(effect_for(&f, Path::new(r"Q:\b"), 0, true, all), LINK);
+        // Where it already is: only a copy or a shortcut makes sense.
+        assert_eq!(e(&f, r"Q:\A", 0, all), 0);
+        assert_eq!(e(&f, r"Q:\a", ctrl, all), COPY);
+        assert_eq!(e(&f, r"Q:\a", right, all), COPY);
+        // A source that only lets its files be copied (an archiver).
+        assert_eq!(e(&f, r"Q:\b", 0, COPY), COPY);
+        assert_eq!(e(&f, r"Q:\b", shift, COPY), 0);
+        // A folder into itself or below; a name that only starts the same is another folder.
+        let d = what(&[r"Q:\a\dir"]);
+        for keys in [0, ctrl, shift] {
+            assert_eq!(e(&d, r"Q:\a\Dir", keys, COPY | MOVE), 0);
+            assert_eq!(e(&d, r"Q:\a\dir\in", keys, COPY | MOVE), 0);
+        }
+        assert_eq!(e(&d, r"Q:\a\dir 2", 0, all), MOVE);
+        // A whole drive is never moved, nor copied into itself.
+        assert_eq!(e(&what(&[r"Q:\"]), r"R:\b", shift, all), 0);
+        assert_eq!(e(&what(&[r"Q:\"]), r"Q:\b", 0, all), LINK);
+        let mail = What { other: true, ..Default::default() };
+        assert_eq!(e(&mail, r"Q:\b", 0, all), COPY);
+        assert_eq!(e(&What::default(), r"Q:\b", 0, all), 0);
+    }
+
+    #[test]
+    fn a_data_object_says_what_is_dragged_and_takes_the_tooltip() {
+        let _ = unsafe { OleInitialize(None) };
+        let d = crate::shell::data_object(HWND::default(), &[std::env::temp_dir()]).unwrap();
+        let w = What::of(&d);
+        assert_eq!((w.files.len(), w.other, w.wish), (1, false, None));
+        assert!(crate::shell::set_data(&d, CFSTR_DROPDESCRIPTION, &DROPDESCRIPTION::default()));
+    }
+
+    #[test]
+    fn the_right_button_offers_what_is_possible() {
+        let names = |f: &str, dir: &str, allowed| choices(possible(&[PathBuf::from(f)], Path::new(dir), allowed)).iter().map(|c| c.1).collect::<Vec<_>>();
+        let all = COPY | MOVE | LINK;
+        assert_eq!(names(r"Q:\a\x", r"Q:\b", all), ["Kopírovat sem", "Přesunout sem", "Vytvořit zástupce", "Zrušit"]);
+        assert_eq!(names(r"Q:\a\x", r"Q:\a", all), ["Kopírovat sem", "Vytvořit zástupce", "Zrušit"]);
+        assert_eq!(names(r"Q:\a\x", r"Q:\b", COPY), ["Kopírovat sem", "Zrušit"]);
     }
 }

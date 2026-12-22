@@ -1908,7 +1908,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             WM_MOUSEMOVE => {
                 track_leave(hwnd, false);
                 let (x, y) = xy(lparam, app.scale);
-                app.mouse_move(x, y);
+                if !crate::droptarget::right_move(app, x, y, wparam.0 & 2 != 0) {
+                    app.mouse_move(x, y);
+                }
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
@@ -1996,7 +1998,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
                 LRESULT(1)
             }
+            WM_RBUTTONDOWN => {
+                let (x, y) = xy(lparam, app.scale);
+                crate::droptarget::right_down(app, x, y);
+                LRESULT(0)
+            }
             WM_RBUTTONUP => {
+                if !crate::droptarget::right_up() {
+                    return LRESULT(0);
+                }
                 // A click that closes a rename does only that: the commit can move the rows
                 // (a re-sort by the new name), so the menu would open on another item.
                 if renaming(app) {

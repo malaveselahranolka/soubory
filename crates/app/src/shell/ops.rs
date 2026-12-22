@@ -277,7 +277,7 @@ pub fn same(a: &Path, b: &Path) -> bool {
     key(a) == key(b)
 }
 
-fn key(p: &Path) -> String {
+pub fn key(p: &Path) -> String {
     p.to_string_lossy().trim_end_matches('\\').to_lowercase()
 }
 

@@ -202,7 +202,7 @@ unsafe fn drop_on(t: &IDropTarget, d: &IDataObject) -> Option<()> {
     unsafe {
         let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
         let keys = windows::Win32::System::SystemServices::MK_LBUTTON;
-        let mut e = effect_of(d, CFSTR_PREFERREDDROPEFFECT).unwrap_or(all);
+        let mut e = effect_of(d, CFSTR_PREFERREDDROPEFFECT).filter(|e| *e != DROPEFFECT_NONE).unwrap_or(all);
         t.DragEnter(d, keys, POINTL::default(), &mut e).ok()?;
         if e == DROPEFFECT_NONE {
             let _ = t.DragLeave();
