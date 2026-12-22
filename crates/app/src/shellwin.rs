@@ -237,6 +237,8 @@ fn place(hwnd: HWND, loc: &Loc) {
 
 fn register(hwnd: HWND, at: ShellId, fresh: bool) {
     let Some(v) = variant(&at) else { return };
+    // Read first: Explorer may restart during the calls, and the entry is then an old one.
+    let list = LIST_GEN.load(Ordering::SeqCst);
     let Some(sw) = shell_windows(fresh) else { return };
     let obj = ComObject::new(Browser { hwnd, folder: RefCell::new(Some(at.clone())) });
     let Ok(disp) = obj.cast::<IDispatch>() else { return };
@@ -258,7 +260,6 @@ fn register(hwnd: HWND, at: ShellId, fresh: bool) {
             let _ = sw.Revoke(p);
         }
         let _ = sw.OnNavigate(cookie, &v);
-        let list = LIST_GEN.load(Ordering::SeqCst);
         REGS.with(|r| r.borrow_mut().insert(hwnd.0 as isize, Reg { obj, cookie, at, sw, list }));
     }
 }
