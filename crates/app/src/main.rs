@@ -21,6 +21,7 @@ mod guard;
 mod fileicons;
 mod icons;
 mod layout;
+mod open;
 mod paint;
 mod phosphor;
 mod pick;

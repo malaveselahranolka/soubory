@@ -503,7 +503,7 @@ impl App {
         if matches!(self.tab().loc, Loc::Shell { .. }) {
             let t = self.tab_mut();
             t.loaded_dir = None;
-            t.pending_select = None;
+            t.pending_select = select.map(str::to_string);
             t.pending_list = None;
             crate::shellns::start_list(self);
             return;
@@ -709,6 +709,10 @@ impl App {
                 let s = s.clone();
                 self.go(Loc::Folder(s));
             }
+            Loc::Shell { id, name } => {
+                let (loc, name) = (crate::shellns::up_of(id), name.clone());
+                self.go_select(loc, Some(name));
+            }
             _ => {}
         }
     }
@@ -718,19 +722,7 @@ impl App {
         if self.pick.is_some() && crate::pick::open(self, i).is_some() {
             return;
         }
-        if matches!(self.tab().loc, Loc::Shell { .. }) {
-            crate::shellns::open(self, i, new_tab);
-            return;
-        }
-        let t = self.tab();
-        let Some(e) = t.entries.get(i) else { return };
-        let path = t.path_of(i);
-        let dir = if e.is_dir { Some(path.clone()) } else { crate::shell::link_folder(&path) };
-        match dir {
-            Some(d) if new_tab => self.new_tab(Loc::Folder(d)),
-            Some(d) => self.go(Loc::Folder(d)),
-            None => crate::shell::open_path(self.hwnd, &path),
-        }
+        crate::open::items(self, &[i], new_tab);
     }
 
     pub fn open_selection(&mut self) {
@@ -739,26 +731,7 @@ impl App {
             return;
         }
         let idx = self.tab().sel.indices();
-        if idx.len() == 1 {
-            self.open(idx[0], false);
-        } else {
-            // The indices are this tab's: it is current again before each item, and the new tabs
-            // line up behind it in the items' order.
-            let src = self.cur;
-            let mut last = src;
-            for i in idx {
-                self.cur = src;
-                let n = self.tabs.len();
-                self.open(i, true);
-                if self.tabs.len() > n {
-                    last += 1;
-                    let t = self.tabs.remove(src + 1);
-                    self.tabs.insert(last, t);
-                }
-            }
-            self.cur = src;
-            self.switch_tab(last);
-        }
+        crate::open::items(self, &idx, false);
     }
 
     pub fn new_tab(&mut self, loc: Loc) {

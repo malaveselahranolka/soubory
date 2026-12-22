@@ -1286,6 +1286,18 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             for e in t.entries.iter().filter(|e| e.origin.as_deref().unwrap_or("").contains("scratchpad")) {
                 log += &format!("  {} | from {} | deleted>0={} | shell={}\n", e.name, e.origin.clone().unwrap_or_default(), e.modified > 0, e.shell.is_some());
             }
+        } else if step == "place" {
+            // Where the tab is, its path bar and what it shows.
+            let t = app.tab();
+            let path: Vec<String> = (0..20).map_while(|k| crate::paint::crumb_path(app, k)).map(|l| l.title()).collect();
+            let names: Vec<String> = t.entries.iter().take(12).map(|e| format!("{}{}", e.name, if e.is_dir { "/" } else { "" })).collect();
+            log += &format!("place {} | {} | {} položek: {} | sel {:?} | tabs {} | err {:?} | note {:?}\n", t.loc.title(), path.join(" > "), t.entries.len(), names.join(" ; "), t.focused_name(), app.tabs.len(), t.error, app.status_note.as_ref().map(|n| n.0.clone()));
+        } else if let Some(n) = step.strip_prefix("name:") {
+            if let Some(i) = app.tab().entries.iter().position(|e| e.name == n) {
+                app.tab_mut().sel.select_only(i);
+            }
+        } else if step == "up" {
+            app.up();
         } else if step == "groups" {
             // Labels and sizes, then a hit-test round trip over the real window geometry.
             let gs: Vec<String> = app.shown_groups().iter().map(|g| format!("{}:{}+{}", g.label, g.start, g.len)).collect();

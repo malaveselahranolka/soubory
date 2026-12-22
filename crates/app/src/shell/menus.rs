@@ -385,7 +385,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
     }
 }
 
-pub(super) fn items_text(n: usize) -> String {
+pub(crate) fn items_text(n: usize) -> String {
     match n {
         1 => "1 položka".into(),
         2..=4 => format!("{n} položky"),

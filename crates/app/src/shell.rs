@@ -350,6 +350,23 @@ pub fn open_path(hwnd: HWND, path: &Path) {
     });
 }
 
+/// Several files of one type at once, through the default command of their menu: a player gets
+/// them as one playlist.
+pub fn open_together(hwnd: HWND, paths: Vec<PathBuf>) {
+    let owner = hwnd.0 as isize;
+    host::run(move |own| unsafe {
+        let Some(cm) = item_cm(own, &paths) else { return };
+        let Ok(m) = CreatePopupMenu() else { return };
+        if cm.QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, CMF_DEFAULTONLY).is_ok() {
+            let id = GetMenuDefaultItem(m, 0, GMDI_USEDISABLED);
+            if (SHELL_FIRST..=SHELL_LAST).contains(&id) {
+                invoke_with(&cm, HWND(owner as *mut c_void), id - SHELL_FIRST, paths[0].parent(), None, (false, false));
+            }
+        }
+        let _ = DestroyMenu(m);
+    });
+}
+
 pub fn properties(app: &mut App) {
     let paths = app.tab().selected_paths();
     match paths.len() {
@@ -481,12 +498,18 @@ pub fn timer(_app: &mut App, _id: usize) {}
 
 /// The folder a shortcut points to: Explorer opens it in the same window (a folder verb would
 /// start a new one). Not resolved (no search for a moved target), only read.
+/// Whether it is a folder the shortcut itself says: a disconnected server is not waited for.
 pub fn link_folder(lnk: &Path) -> Option<PathBuf> {
-    link_target(lnk).filter(|p| p.is_dir())
+    link_data(lnk).filter(|(p, attrs)| if *attrs == 0 { !fsys::hung(p) && p.is_dir() } else { attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 }).map(|(p, _)| p)
 }
 
 /// The file system path a shortcut (`.lnk`) points to, read as link_folder reads it.
 pub fn link_target(lnk: &Path) -> Option<PathBuf> {
+    link_data(lnk).map(|(p, _)| p)
+}
+
+/// Target and its attributes as stored in the shortcut (0: not stored).
+fn link_data(lnk: &Path) -> Option<(PathBuf, u32)> {
     if !lnk.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
         return None;
     }
@@ -495,9 +518,10 @@ pub fn link_target(lnk: &Path) -> Option<PathBuf> {
         let w = wide(&lnk.to_string_lossy());
         sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
         let mut buf = [0u16; 1024];
-        sl.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let mut data = WIN32_FIND_DATAW::default();
+        sl.GetPath(&mut buf, &mut data, 0).ok()?;
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        (n > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+        (n > 0).then(|| (PathBuf::from(String::from_utf16_lossy(&buf[..n])), data.dwFileAttributes))
     }
 }
 

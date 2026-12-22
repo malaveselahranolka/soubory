@@ -1355,6 +1355,7 @@ fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
             );
             v
         }
+        Loc::Shell { id, name } => crate::shellns::crumbs(id, name),
         other => vec![(other.clone(), other.title())],
     };
     let Some(gfx) = app.gfx() else { return out };

@@ -104,6 +104,78 @@ pub fn fs_path(id: &ShellId) -> Option<PathBuf> {
     })
 }
 
+fn attributes(id: &ShellId, ask: SFGAO_FLAGS) -> SFGAO_FLAGS {
+    unsafe { SHCreateItemFromIDList::<IShellItem>(id.as_ptr()).and_then(|i| i.GetAttributes(ask)).unwrap_or_default() }
+}
+
+/// It can be entered: a folder, also an archive or a library.
+pub fn is_folder(id: &ShellId) -> bool {
+    attributes(id, SFGAO_FOLDER).contains(SFGAO_FOLDER)
+}
+
+/// The folder on a disk an ID stands for; None for an archive, whose insides have no path.
+fn disk_folder(id: &ShellId) -> Option<PathBuf> {
+    let a = attributes(id, SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_STREAM);
+    (a.contains(SFGAO_FOLDER | SFGAO_FILESYSTEM) && !a.contains(SFGAO_STREAM)).then(|| fs_path(id)).flatten()
+}
+
+/// The place an ID list stands for.
+pub fn loc(id: ShellId) -> Loc {
+    if ShellId::known(&FOLDERID_ComputerFolder).as_ref() == Some(&id) {
+        return Loc::Computer;
+    }
+    match disk_folder(&id) {
+        Some(p) => Loc::Folder(p),
+        None => Loc::Shell { name: id.name(), id },
+    }
+}
+
+/// The place above a shell place.
+pub fn up_of(id: &ShellId) -> Loc {
+    id.parent().map_or(Loc::Computer, loc)
+}
+
+thread_local! {
+    /// The path bar of the shell places shown last: finding out asks the shell for every name.
+    static CRUMBS: std::cell::RefCell<Vec<(ShellId, Vec<(Loc, String)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Path bar of a shell place: a phone under Tento počítač, a ZIP under its folder. Only the place
+/// itself until its listing has brought the rest.
+pub fn crumbs(id: &ShellId, name: &str) -> Vec<(Loc, String)> {
+    CRUMBS
+        .with(|c| c.borrow().iter().find(|c| c.0 == *id).map(|c| c.1.clone()))
+        .unwrap_or_else(|| vec![(Loc::Shell { id: id.clone(), name: name.into() }, name.into())])
+}
+
+/// Everything above `id` and itself, from the root. What hangs on the desktop (Koš, Síť) starts
+/// its path there. On a worker: a server may be asked.
+fn chain(id: &ShellId) -> Vec<(Loc, String)> {
+    let mut out = Vec::new();
+    let mut at = Some(id.clone());
+    while let Some(i) = at.filter(|i| i.0.len() > 2) {
+        let up = i.parent();
+        match loc(i) {
+            Loc::Computer => {
+                out.push((Loc::Computer, "Tento počítač".to_string()));
+                break;
+            }
+            Loc::Folder(p) => {
+                out.extend(crate::fsys::crumbs(&p).into_iter().rev().map(|(p, n)| (Loc::Folder(p), n)));
+                out.push((Loc::Computer, "Tento počítač".to_string()));
+                break;
+            }
+            l => {
+                let n = l.title();
+                out.push((l, n));
+            }
+        }
+        at = up;
+    }
+    out.reverse();
+    out
+}
+
 /// The desktop-absolute parsing name (`::{CLSID}`, `\server`), which Explorer accepts.
 pub fn parsing_name(id: &ShellId) -> Option<String> {
     unsafe {
@@ -254,6 +326,7 @@ pub fn list(owner: HWND, id: &ShellId, hidden: bool) -> std::result::Result<Vec<
 
 struct Listed {
     id: ShellId,
+    path: Vec<(Loc, String)>,
     result: std::result::Result<Vec<Entry>, String>,
 }
 
@@ -299,7 +372,8 @@ pub fn start_list(app: &mut App) {
     let hwnd = app.hwnd.0 as usize;
     if app.offscreen {
         let r = list(HWND::default(), &id, hidden);
-        finish(app, Listed { id, result: r });
+        let path = chain(&id);
+        finish(app, Listed { id, path, result: r });
         return;
     }
     // No window yet: open_window lists again once it exists.
@@ -310,7 +384,7 @@ pub fn start_list(app: &mut App) {
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let result = list(HWND(hwnd as *mut c_void), &id, hidden);
-        let b = Box::into_raw(Box::new(Listed { id, result }));
+        let b = Box::into_raw(Box::new(Listed { path: chain(&id), id, result }));
         if PostMessageW(Some(HWND(hwnd as *mut c_void)), crate::win::WM_APP_SHELLLIST, WPARAM(0), LPARAM(b as isize)).is_err() {
             drop(Box::from_raw(b));
         }
@@ -341,9 +415,20 @@ fn finish(app: &mut App, listed: Listed) {
         app.tab_mut().stale = true;
         return;
     }
+    CRUMBS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.retain(|c| c.0 != listed.id);
+        c.push((listed.id.clone(), listed.path));
+        // A few back and forth.
+        if c.len() > 30 {
+            c.remove(0);
+        }
+    });
     let folders_first = app.prefs.folders_first;
     let t = app.tab_mut();
     t.loading = false;
+    // Where the user came up from (App::up), by name.
+    let select = t.pending_select.take();
     // By shell ID: display names repeat (several deleted "report.docx" in the Bin).
     let keep: std::collections::HashSet<ShellId> = t.sel.indices().iter().filter_map(|&i| t.entries.get(i).and_then(|e| e.shell.clone())).collect();
     let focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.shell.clone());
@@ -369,6 +454,10 @@ fn finish(app: &mut App, listed: Listed) {
         t.sel.focus = Some(i);
         t.sel.anchor = Some(i);
     }
+    if let Some(i) = select.and_then(|n| t.entries.iter().position(|e| e.name == n)) {
+        t.sel.select_only(i);
+        t.reveal_on_load = true;
+    }
     app.clamp_scroll();
     // Only after a regroup or view change, not on every watcher refresh.
     if std::mem::take(&mut app.tab_mut().reveal_on_load) {
@@ -388,14 +477,9 @@ pub fn loc_of(app: &App, i: usize) -> Option<Loc> {
     }
 }
 
-/// Opens an item of a shell location: folders inside the app, anything else with its verb.
-pub fn open(app: &mut App, i: usize, new_tab: bool) {
-    if let Some(loc) = loc_of(app, i) {
-        if new_tab { app.new_tab(loc) } else { app.go(loc) }
-        return;
-    }
-    let Some(id) = app.tab().entries.get(i).and_then(|e| e.shell.clone()) else { return };
-    let (owner, op) = (app.hwnd.0 as isize, crate::win::OpGuard::new());
+/// Runs an item's default verb, on a thread of its own.
+pub fn launch(hwnd: HWND, id: ShellId) {
+    let (owner, op) = (hwnd.0 as isize, crate::win::OpGuard::new());
     std::thread::spawn(move || unsafe {
         let _op = op;
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
