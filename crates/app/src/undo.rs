@@ -470,7 +470,7 @@ fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, 
         }
     }
     if r.nuked > 0 {
-        why.push("odstraněno trvale, opakovat to nepůjde".into());
+        why.push("trvale odstraněno, opakovat to nepůjde".into());
     }
     out.nuked += r.nuked;
     out.cancelled |= r.cancelled;

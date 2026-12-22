@@ -213,7 +213,7 @@ fn cut(app: &App, whole: &str, font: Font, w: f32) -> Option<String> {
 pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
     let l = &app.lay;
     Some(match on {
-        Hit::SidebarBtn => format!("{} (Ctrl+/)", crate::uia::button_name(app, on)),
+        Hit::SidebarBtn => format!("{} (Ctrl+Shift+S)", crate::uia::button_name(app, on)),
         Hit::Back => "Zpět (Alt+←)".into(),
         Hit::Fwd => "Vpřed (Alt+→)".into(),
         Hit::View(k) => format!("{} (Ctrl+{})", crate::uia::button_name(app, on), k + 1),

@@ -53,6 +53,8 @@ jobs:
           "Soubory $ver ($num.0)"
 
       - name: Build
+        env:
+          FM_VERSION: ${{ steps.v.outputs.version }}
         run: scripts\build-release.ps1
 
       - name: Offscreen render

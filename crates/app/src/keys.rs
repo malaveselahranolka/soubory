@@ -64,6 +64,11 @@ pub fn search_other(app: &mut App) {
     }
 }
 
+/// Two or more folders, for a question.
+fn folders(n: usize) -> String {
+    format!("{n} {}", if n < 5 { "složky" } else { "složek" })
+}
+
 /// Ctrl+Enter: the picked folders in tabs of their own; Shift+Enter: in windows of their own.
 /// Files open as with Enter.
 pub fn open_apart(app: &mut App, window: bool) {
@@ -76,7 +81,7 @@ pub fn open_apart(app: &mut App, window: bool) {
     let picked = t.sel.indices();
     if window && !shell && picked.iter().all(|&i| t.entries.get(i).is_some_and(|e| e.is_dir)) {
         let dirs: Vec<_> = picked.iter().map(|&i| t.path_of(i)).collect();
-        if dirs.len() > 1 && !crate::win::confirm(app, &format!("Otevřít {} složek, každou v samostatném okně?", dirs.len())) {
+        if dirs.len() > 1 && !crate::win::confirm(app, &format!("Otevřít {}, každou v samostatném okně?", folders(dirs.len()))) {
             return;
         }
         for d in dirs {
@@ -159,6 +164,11 @@ mod tests {
         assert_eq!((a.tabs.len(), a.tab().loc != c), (1, true));
         key(&mut a, VK_T, true, true, false);
         assert_eq!((a.tabs.len(), &a.tab().loc), (2, &c), "the closed tab, not a new one");
+    }
+
+    #[test]
+    fn folders_are_counted_in_czech() {
+        assert_eq!([2, 4, 5, 22].map(folders), ["2 složky", "4 složky", "5 složek", "22 složek"]);
     }
 
     #[test]

@@ -100,9 +100,9 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
         2 => vec![
             row(Opt::Ext, "Zobrazovat přípony souborů", "Například .docx nebo .jpg na konci názvu.", Ctl::Toggle(p.show_ext)),
             row(Opt::Hidden, "Zobrazovat skryté soubory", "", Ctl::Toggle(p.show_hidden)),
-            row(Opt::Protected, "Zobrazovat i chráněné soubory systému", "Jen spolu se skrytými. Windows je potřebují ke své práci.", Ctl::Toggle(p.show_protected)),
+            row(Opt::Protected, "Zobrazovat i chráněné soubory systému", "Jen spolu se skrytými. Windows je potřebuje ke své práci.", Ctl::Toggle(p.show_protected)),
             row(Opt::FoldersFirst, "Složky vždy před soubory", "", Ctl::Toggle(p.folders_first)),
-            row(Opt::AskDelete, "Ptát se před přesunem do koše", "Trvalé smazání se ptá vždy.", Ctl::Toggle(p.ask_delete)),
+            row(Opt::AskDelete, "Ptát se před přesunem do koše", "Před trvalým odstraněním se program zeptá vždy.", Ctl::Toggle(p.ask_delete)),
         ],
         3 => crate::sidebar::OPTIONAL
             .iter()
@@ -110,7 +110,7 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
             .map(|(k, (key, name))| row(Opt::Side(k), name, "", Ctl::Toggle(!p.side_hidden.iter().any(|h| h == key))))
             .collect(),
         _ => vec![
-            row(Opt::Info, "Verze", "", Ctl::Text(env!("CARGO_PKG_VERSION").into())),
+            row(Opt::Info, "Verze", "", Ctl::Text(option_env!("FM_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into())),
             row(Opt::Releases, "Nové verze", "Soubory samy nic nezjišťují ani nestahují.", Ctl::Button("Zobrazit vydání")),
             row(Opt::Project, "Stránka projektu", "Zdrojový kód a místo, kde nahlásit chybu.", Ctl::Button("Otevřít v prohlížeči")),
             row(Opt::Info, "Licence", "Svobodný software: můžete ho používat, zkoumat, upravovat i šířit.", Ctl::Text("GNU GPL 3".into())),
@@ -195,7 +195,7 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
         Opt::Windows => crate::shell::open_path(app.hwnd, std::path::Path::new("ms-settings:colors")),
         Opt::Hidden => change(app, |p| p.show_hidden = !p.show_hidden),
         Opt::Protected => {
-            let ask = "Tyto soubory potřebují Windows ke své práci. Když je změníte nebo smažete, počítač se nemusí spustit.\n\nZobrazovat je i tak?";
+            let ask = "Windows tyto soubory potřebuje ke své práci. Když je změníte nebo smažete, počítač se nemusí spustit.\n\nZobrazovat je i tak?";
             if app.prefs.show_protected || crate::win::confirm(app, ask) {
                 change(app, |p| p.show_protected = !p.show_protected)
             }

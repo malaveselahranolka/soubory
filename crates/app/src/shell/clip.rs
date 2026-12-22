@@ -208,7 +208,7 @@ pub fn verb_on_selection(app: &mut App, verb: &'static str) {
         }
         let ok = put(app.hwnd, &found, cut);
         if ok {
-            app.note(if cut { "Vyjmuto — vložte klávesami Ctrl+V" } else { "Zkopírováno do schránky" });
+            app.note(if cut { "Vyjmuto – vložte klávesami Ctrl+V" } else { "Zkopírováno do schránky" });
         } else if found.count() > 0 {
             app.fail("Schránku teď používá jiný program. Zkuste to znovu.");
             return;

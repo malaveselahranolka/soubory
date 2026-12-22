@@ -1108,7 +1108,7 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
         (Some(err), _) => (
             g::WARN,
             err.clone(),
-            "Zkuste to znovu (F5), nebo se vraťte zpět.".to_string(),
+            crate::placebar::hint(app).unwrap_or_else(|| "Zkuste to znovu (F5), nebo se vraťte zpět.".into()),
         ),
         (None, Loc::Search { text, .. }) if text.is_empty() => (
             g::SEARCH,
@@ -1635,8 +1635,8 @@ pub fn status_text(app: &App) -> String {
     let tab = app.tab();
     let n = tab.entries.len();
     let sel = tab.sel.count();
-    // Nothing is known about a folder that is still being listed or failed: not even "0 položek".
-    if n == 0 && tab.loc.folder().is_some() && (tab.loading || tab.error.is_some()) {
+    // Nothing is known about a place that is still being listed or failed: not even "0 položek".
+    if n == 0 && (tab.loading || tab.error.is_some()) {
         return String::new();
     }
     let items = |n: usize| match n {

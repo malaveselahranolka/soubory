@@ -695,7 +695,7 @@ fn did_not(kind: Kind) -> &'static str {
 
 /// The heading and the list of a failure message.
 fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str) -> (String, String) {
-    let why = |f: &Failed| if is_locked(f.hr) && !users.is_empty() { format!("používá ji {users}") } else { reason(HRESULT(f.hr)) };
+    let why = |f: &Failed| if is_locked(f.hr) && !users.is_empty() { users.to_string() } else { reason(HRESULT(f.hr)) };
     if let [f] = failed {
         let w = why(f);
         let mut c = w.chars();
@@ -716,7 +716,7 @@ fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str) -> (St
 fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize) -> bool {
     let locked: Vec<PathBuf> = failed.iter().filter(|f| is_locked(f.hr)).map(|f| f.src.clone()).collect();
     let users = if locked.is_empty() { Vec::new() } else { lockers::who(&locked) };
-    let (head, text) = failure_text(kind, failed, total, &lockers::list(&users));
+    let (head, text) = failure_text(kind, failed, total, &lockers::using_it(&users));
     let gone = failed.iter().all(|f| !there(&f.src)) && kind != Kind::NewDir;
     let closable = users.iter().any(|u| u.closable);
     let mut buttons: Vec<(i32, &str)> = Vec::new();
@@ -724,7 +724,7 @@ fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize) -> bool {
         buttons.push((100, "Zkusit znovu"));
     }
     if closable {
-        buttons.push((101, "Ukončit ten program"));
+        buttons.push((101, lockers::end_it(&users)));
     }
     match task_dialog(owner, &head, &text, &buttons, TD_WARNING_ICON) {
         100 => true,
@@ -736,12 +736,15 @@ fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize) -> bool {
     }
 }
 
+/// What the menu calls it too.
+const NUKE: &str = "Trvale odstranit";
+
 fn confirm_nuke(owner: HWND, paths: &[PathBuf]) -> bool {
     let (head, text) = match paths {
-        [p] => (format!("Odstranit „{}“ trvale?", name(p)), "Toto umístění nemá koš, vrátit to nepůjde."),
-        v => (format!("Odstranit trvale {}?", items(v.len()).replace("položka", "položku")), "Toto umístění nemá koš, vrátit to nepůjde."),
+        [p] => (format!("Trvale odstranit „{}“?", name(p)), "Toto umístění nemá koš, vrátit to nepůjde."),
+        v => (format!("Trvale odstranit {}?", items(v.len()).replace("položka", "položku")), "Toto umístění nemá koš, vrátit to nepůjde."),
     };
-    task_dialog(owner, &head, text, &[(100, "Odstranit trvale")], TD_WARNING_ICON) == 100
+    task_dialog(owner, &head, text, &[(100, NUKE)], TD_WARNING_ICON) == 100
 }
 
 /// A message with our own buttons next to "Zavřít" (or "Zrušit"), which is the default. Dev runs
@@ -754,7 +757,7 @@ pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)],
     let (h, t) = (wide(head), wide(text));
     let labels: Vec<Vec<u16>> = buttons.iter().map(|b| wide(b.1)).collect();
     let mut b: Vec<TASKDIALOG_BUTTON> = buttons.iter().zip(&labels).map(|(b, l)| TASKDIALOG_BUTTON { nButtonID: b.0, pszButtonText: PCWSTR(l.as_ptr()) }).collect();
-    let close = wide(if buttons.iter().any(|b| b.1.starts_with("Odstranit")) { "Zrušit" } else { "Zavřít" });
+    let close = wide(if buttons.iter().any(|b| b.1 == NUKE) { "Zrušit" } else { "Zavřít" });
     b.push(TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(close.as_ptr()) });
     let mut c = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,

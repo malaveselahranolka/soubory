@@ -448,7 +448,7 @@ fn copy(app: &App, ids: Vec<ShellId>, cut: bool) {
         crate::shell::copy_ends(me);
         match (ok, cut) {
             (true, false) => app.note("Zkopírováno do schránky"),
-            (true, true) => app.note("Vyjmuto — vložte klávesami Ctrl+V"),
+            (true, true) => app.note("Vyjmuto – vložte klávesami Ctrl+V"),
             _ => app.fail("Tyto položky nelze zkopírovat."),
         }
     });

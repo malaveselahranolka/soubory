@@ -1676,17 +1676,23 @@ pub fn roots_answered(app: &mut App) {
     app.invalidate();
 }
 
+const SLOW: &str = "Síťová místa a zařízení mohou chvíli trvat.";
+
 /// What an empty view says while its listing runs: a disk that spins up or a server that does not
 /// answer is named once it takes long. (title, hint)
 pub fn waiting_text(t: &Tab) -> (&'static str, &'static str) {
-    let Some(p) = t.loc.folder() else { return ("Načítání…", "Síťová místa a zařízení mohou chvíli trvat.") };
+    let Some(p) = t.loc.folder() else {
+        let far = matches!(&t.loc, Loc::Shell { id, .. } if !crate::shellns::is_recycle_bin(id) && crate::shellns::archive_of(id).is_none());
+        return ("Načítání…", if far { SLOW } else { "" });
+    };
     let waited = t.since.map_or(Duration::ZERO, |s| s.elapsed()).max(if t.waiting { fsys::stuck_for(p) } else { Duration::ZERO });
     waiting_for(waited, fsys::is_remote(p))
 }
 
 pub fn waiting_for(waited: Duration, remote: bool) -> (&'static str, &'static str) {
     match (waited.as_secs(), remote) {
-        (0..3, _) => ("Načítání…", "Síťová místa a zařízení mohou chvíli trvat."),
+        (0..3, true) => ("Načítání…", SLOW),
+        (0..3, false) => ("Načítání…", ""),
         (3..20, false) => ("Disk se probouzí…", "Složka se zobrazí, jakmile odpoví. Můžete se také vrátit zpět."),
         (_, false) => ("Jednotka neodpovídá", "Odpojte ji a zkuste ji připojit znovu, nebo se vraťte zpět."),
         (3..20, true) => ("Čeká se na server…", "Složka se zobrazí, jakmile odpoví. Můžete se také vrátit zpět."),
@@ -1891,5 +1897,16 @@ pub(crate) mod tests {
         let t = |s, remote| waiting_for(Duration::from_secs(s), remote).0;
         assert_eq!([t(1, false), t(4, false), t(30, false)], ["Načítání…", "Disk se probouzí…", "Jednotka neodpovídá"]);
         assert_eq!([t(1, true), t(4, true), t(30, true)], ["Načítání…", "Čeká se na server…", "Server neodpovídá"]);
+        // The network is named only where it is waited for, and no count is claimed yet.
+        let mut app = App::new(Loc::Recents);
+        app.offscreen = true;
+        let bin = crate::shellns::recycle_bin().unwrap();
+        for (loc, hint) in [(Loc::Recents, ""), (bin, ""), (Loc::Folder(r"C:\x".into()), ""), (Loc::Folder(r"\\srv\share".into()), SLOW), (crate::shellns::network().unwrap(), SLOW)] {
+            let t = app.tab_mut();
+            (t.loc, t.loading, t.since, t.waiting) = (loc, true, None, false);
+            t.entries.clear();
+            assert_eq!(waiting_text(app.tab()), ("Načítání…", hint));
+            assert_eq!(crate::paint::status_text(&app), "");
+        }
     }
 }

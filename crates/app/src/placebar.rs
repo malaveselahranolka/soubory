@@ -59,6 +59,12 @@ fn acts(app: &App) -> Vec<(Act, &'static str)> {
     }
 }
 
+/// Under a folder that did not open: what the button above does about it.
+pub fn hint(app: &App) -> Option<String> {
+    let (_, label) = *acts(app).first()?;
+    error(app).map(|_| format!("Zkuste tlačítko „{label}“ nahoře."))
+}
+
 /// On a network drive Windows remembers but has not connected.
 fn gone(p: &Path) -> bool {
     p.ancestors().last().is_some_and(|root| crate::devices::gone(root).is_some())
@@ -299,6 +305,8 @@ mod tests {
         let mut with = |code: i32, p: &str| {
             app.tab_mut().loc = Loc::Folder(p.into());
             failed(&mut app, &std::io::Error::from_raw_os_error(code));
+            // The text under the error names the button, when there is one.
+            assert_eq!(hint(&app), acts(&app).first().map(|a| format!("Zkuste tlačítko „{}“ nahoře.", a.1)));
             acts(&app).first().map(|a| a.0)
         };
         assert_eq!(with(5, r"\\nas\data"), Some(Act::SignIn));
