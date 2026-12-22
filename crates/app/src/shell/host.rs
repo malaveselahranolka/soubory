@@ -481,7 +481,8 @@ mod tests {
     #[test]
     fn a_vanished_item_does_not_cost_the_menu() {
         let d = std::env::temp_dir().join(format!("fm-menu-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        std::fs::create_dir_all(d.join("jinde")).unwrap();
+        std::fs::write(d.join(r"jinde\b.txt"), "x").unwrap();
         std::fs::write(d.join("a.txt"), "x").unwrap();
         std::thread::spawn({
             let d = d.clone();
@@ -489,6 +490,10 @@ mod tests {
                 let _ = OleInitialize(None);
                 assert!(context_menu(&Src::Paths(vec![d.join("a.txt"), d.join("pryč.txt")])).is_some());
                 assert!(context_menu(&Src::Paths(vec![d.join("pryč.txt")])).is_none());
+                // Items found in several folders have a menu too, with verbs fm knows them by.
+                let f = fill(&Part { src: Src::Paths(vec![d.join("a.txt"), d.join(r"jinde\b.txt")]), first: SHELL_FIRST, last: SHELL_LAST, flags: CMF_NORMAL }, &mut Vec::new());
+                assert!(f.menu != 0 && f.verbs.iter().any(|v| v.1.eq_ignore_ascii_case("delete")), "{:?}", f.verbs);
+                destroy(f.menu);
             }
         })
         .join()

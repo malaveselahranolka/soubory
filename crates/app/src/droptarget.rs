@@ -1076,6 +1076,36 @@ mod tests {
         assert!(crate::shell::set_data(&d, CFSTR_DROPDESCRIPTION, &DROPDESCRIPTION::default()));
     }
 
+    /// Where a drop on a row goes, by the place and by what the row is.
+    #[test]
+    fn rows_of_shell_places_take_drops_by_their_kind() {
+        let dir = std::env::temp_dir().join(format!("fm-drop-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let mut app = App::new(Loc::Folder(dir.clone()));
+        app.offscreen = true;
+        app.reload(None);
+        app.tab_mut().view = View::List;
+        app.relayout();
+        let on_row = |app: &App| {
+            let r = app.item_rect(0);
+            resolve(app, r.x + 12.0, r.cy()).1
+        };
+        assert_eq!(on_row(&app), Want::Path(dir.join("in")));
+        let id = ShellId::parse(&dir.to_string_lossy()).unwrap();
+        // A share or a library's folder has a path, a phone's folder has none.
+        app.tab_mut().loc = Loc::Shell { id: id.clone(), name: "x".into() };
+        app.tab_mut().entries[0].shell = Some(id.clone());
+        app.tab_mut().entries[0].full = Some(dir.join("in"));
+        assert_eq!(on_row(&app), Want::Path(dir.join("in")));
+        app.tab_mut().entries[0].full = None;
+        assert_eq!(on_row(&app), Want::Shell(id));
+        // A deleted folder has the path of the Bin's own copy: nothing is ever put in there.
+        app.tab_mut().entries[0].full = Some(dir.join("in"));
+        app.tab_mut().loc = crate::shellns::recycle_bin().unwrap();
+        assert_eq!(on_row(&app), Want::Bin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_right_button_offers_what_is_possible() {
         let names = |f: &str, dir: &str, allowed| choices(possible(&[PathBuf::from(f)], Path::new(dir), allowed)).iter().map(|c| c.1).collect::<Vec<_>>();

@@ -17,7 +17,11 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Group by: name, kind, date modified/created, size, tags; Finder-style headers that stay on top while scrolling; a header click selects its group | `groups.rs`, View menus, palette | ✅ (geometry round-trip tests, harness hit-test over the real window, captures) |
 | Tiles view (Ctrl+5) | icon + name, kind, size in a grid; groups too | ✅ (harness hit-test, captures, UIA test) |
 | Sort by any column, folders first | header click, More menu | 🔶 |
-| Full shell context menu (Open with, Send to, Compress to ZIP, Extract all, 7-Zip, Git…) | `IContextMenu` of the folder | 🔶 |
+| Full shell context menu (Open with, Send to, Compress to ZIP, Extract all, 7-Zip, Git…) | fm's own entries at once, `IContextMenu` on a thread of its own; items of several folders too | ✅ (harness: slow, crashing and several-folder menus) |
+| ZIP and other archives opened as folders; pack, unpack, copy out and paste in | the shell's archive folder, `archive.rs` | ✅ (end to end) |
+| Phones, cameras, network locations, disconnected drives | `devices.rs`, `shellns.rs` | 🔶 (no phone tried) |
+| Sharing (Sdílet…) | Windows' share dialog, `share.rs` | 🔶 |
+| Favourites pinned and ordered by dragging in the sidebar | `sidebar.rs` | ✅ (harness) |
 | New folder / New ▸ any type | shell New menu (same as the dialog helper) | 🔶 |
 | Cut / Copy / Paste / Delete / Rename; paste of items from archives and phones, of text and pictures as a file; cut items pale | own data objects, `IFileOperation` with per-item results, in-place rename | ✅ (unit tests, end to end on a private clipboard; the administrator prompt not exercised) |
 | Undo / Redo (Ctrl+Z / Ctrl+Y): rename, batch rename, new folder, duplicate, paste, drop, shortcuts, move, delete to Recycle Bin; says what cannot be taken back | undo stack built from the shell's own results per item | ✅ |
