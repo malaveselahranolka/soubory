@@ -64,12 +64,15 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
                 append(m, C_GOTO, "Upravit cestu\tCtrl+L", false, true);
             }
             let fav = app.prefs.favorites.contains(&p.to_path_buf());
-            append(m, C_FAVORITE, if fav { "Odebrat z oblíbených" } else { "Přidat do oblíbených" }, false, own);
+            // Any other row of the sidebar is there already.
+            if fav || side.is_none() {
+                append(m, C_FAVORITE, if fav { "Odebrat z oblíbených" } else { "Přidat do oblíbených" }, false, own);
+            }
         }
         match &loc {
             Loc::Search { .. } => append(m, C_REMOVE_SEARCH, "Odebrat z postranního panelu", false, own),
             Loc::Recents => append(m, C_CLEAR_RECENT, "Vymazat historii…", false, own),
-            _ if bin => append(m, C_EMPTY_BIN, "Vysypat koš…", false, true),
+            _ if bin => append(m, C_EMPTY_BIN, "Vysypat koš…", false, own),
             _ => {}
         }
         if drive.is_some() {
@@ -78,7 +81,7 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
                 append(m, C_EJECT, "Vysunout", false, true);
             }
             if network {
-                append(m, C_DISCONNECT, "Odpojit síťovou jednotku", false, true);
+                append(m, C_DISCONNECT, "Odpojit síťovou jednotku", false, own);
             }
             append(m, C_RENAME, "Přejmenovat", false, own && !gone);
         }

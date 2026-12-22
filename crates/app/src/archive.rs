@@ -44,7 +44,13 @@ fn stem(p: &Path) -> String {
 
 /// Packs the selection into a new ZIP next to it; its rename starts when it is done.
 pub fn pack(app: &mut App) {
-    let paths = app.tab().selected_paths();
+    // The palette offers it everywhere.
+    let Some(paths) = shellns::selected_files(app).filter(|_| app.pick.is_none()) else {
+        return app.note("Nejdřív vyberte soubory nebo složky.");
+    };
+    if paths.iter().any(|p| crate::fsys::hung(p)) {
+        return app.note(crate::shell::HUNG);
+    }
     let Some(dir) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) else { return };
     let name = match &paths[..] {
         [p] if app.tab().sel.first().is_some_and(|i| app.tab().entries[i].is_dir) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -79,8 +85,13 @@ pub fn pack(app: &mut App) {
     );
 }
 
+/// Windows packs one archive at a time in a process and drops a second one without a word:
+/// they wait for each other.
+pub(crate) static PACKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The archive, or None when the user stopped it.
 fn pack_into(owner: HWND, dir: &Path, name: &str, paths: &[PathBuf]) -> Result<Option<PathBuf>, String> {
+    let _turn = PACKING.lock().unwrap_or_else(|e| e.into_inner());
     // The end record alone is an empty ZIP; the shell's folder takes the items in.
     let empty = [&b"PK\x05\x06"[..], &[0; 18]].concat();
     let zip = (1..1000)
@@ -102,16 +113,18 @@ fn pack_into(owner: HWND, dir: &Path, name: &str, paths: &[PathBuf]) -> Result<O
         unsafe { shellns::put(&target, &data, false).ok()? };
         // The packing goes on in a thread of the shell's, which holds the process until it ends.
         let packed = || std::fs::metadata(&zip).is_ok_and(|m| m.len() > empty.len() as u64);
-        let (started, mut seen, mut written) = (Instant::now(), false, 0);
+        let (started, mut seen, mut written, mut idle) = (Instant::now(), false, 0, 0);
         loop {
             pump(100);
             let runs = shell_threads() > before;
             seen |= runs;
-            // Another thread of the shell's (an open Vlastnosti) may hold it longer: a finished
-            // archive can be opened. Not tried sooner, that would get in the way of the packing.
+            idle = if runs { 0 } else { idle + 1 };
             written = if packed() { written + 1 } else { 0 };
-            let free = written % 20 == 19 && std::fs::OpenOptions::new().write(true).open(&zip).is_ok();
-            if free || !runs && (seen || written > 0 || started.elapsed().as_secs() > 30) {
+            // Other threads of the shell's (an open Vlastnosti, another archive) come and go too:
+            // a finished archive can be opened, and one still empty is given up only after a
+            // while of quiet. Not tried sooner, that would get in the way of the packing.
+            let over = written % 20 == 19 || idle > 0 && written > 0 || idle > 20 && (seen || started.elapsed().as_secs() > 30);
+            if over && std::fs::OpenOptions::new().write(true).open(&zip).is_ok() {
                 // Still empty: the user stopped it, or the shell has said what went wrong.
                 return Some(packed());
             }
@@ -269,6 +282,11 @@ mod tests {
                 assert_ne!(out, d.join("balík"));
                 assert_eq!(std::fs::read(out.join(r"Příliš žluťoučký\uvnitř\kůň.txt")).unwrap(), b"ahoj");
                 assert_eq!(std::fs::read_dir(d.join("balík")).unwrap().count(), 0);
+                let both: Vec<_> = ["jedna", "dvě"].map(|n| (d.clone(), n)).into_iter().map(|(d, n)| std::thread::spawn(move || {
+                    let _ = OleInitialize(None);
+                    pack_into(HWND::default(), &d, n, &[d.join("Příliš žluťoučký")]).unwrap().is_some()
+                })).collect();
+                assert!(both.into_iter().all(|t| t.join().unwrap()), "two at once");
                 let r = unpack_beside(none, &d.join(r"venku\zlý.zip"), false);
                 assert!(r.is_err());
                 assert!(!d.join(r"venku\ven.txt").exists() && !d.join("ven.txt").exists());

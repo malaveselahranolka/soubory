@@ -388,7 +388,7 @@ pub fn open_together(hwnd: HWND, paths: Vec<PathBuf>) {
     });
 }
 
-const HUNG: &str = "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu.";
+pub(crate) const HUNG: &str = "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu.";
 
 pub fn properties(app: &mut App) {
     if crate::shellns::command(app, "properties") {

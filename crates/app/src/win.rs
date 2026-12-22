@@ -553,7 +553,6 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         }
         if let Some(app) = first.and_then(|h| app_of(h).as_mut()) {
             dev_flags(app);
-            crate::sidebar::first_run(app);
         }
 
         let mut msg = MSG::default();
@@ -842,6 +841,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         }
         crate::win::trace("dwm_title_watch");
         crate::droptarget::register(hwnd);
+        crate::sidebar::first_run(app);
         let mut near_rect = RECT::default();
         if app.pick.is_some() {
             if select.is_some() {

@@ -441,6 +441,9 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
     {
         return (Hit::None, Want::Pin(at), Some((line, false)));
     }
+    if crate::sidebar::moving() {
+        return (Hit::None, Want::None, None);
+    }
     let h = app.hit(x, y);
     match h {
         Hit::Row(i) => {

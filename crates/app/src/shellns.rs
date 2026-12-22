@@ -397,6 +397,15 @@ pub fn selection(app: &App) -> Option<Sel> {
     (!ids.is_empty()).then_some(Sel::Ids(ids))
 }
 
+/// The selection as plain files and folders on a disk; None elsewhere (a phone, an archive, the
+/// Bin with its `$R…` names) and for drives.
+pub fn selected_files(app: &App) -> Option<Vec<PathBuf>> {
+    match selection(app)? {
+        Sel::Paths(p) if app.tab().loc != Loc::Computer => Some(p),
+        _ => None,
+    }
+}
+
 /// The shell's own object for items with one parent: their context menu, what a drag carries,
 /// where a drop on one goes.
 pub fn ui_object<T: Interface>(owner: HWND, ids: &[ShellId]) -> Option<T> {
@@ -509,7 +518,7 @@ pub fn command(app: &mut App, verb: &'static str) -> bool {
 
 /// Runs a verb of the items' own menu.
 pub fn invoke(app: &App, ids: Vec<ShellId>, verb: &'static str) {
-    let (owner, done) = (app.hwnd.0 as isize, (verb != "properties").then(|| relist(app)));
+    let (owner, done) = (app.hwnd.0 as isize, matches!(verb, "delete" | "undelete").then(|| relist(app)));
     crate::shell::on_menu_thread(move |_| {
         let owner = HWND(owner as *mut c_void);
         if let Some(cm) = ui_object::<IContextMenu>(owner, &ids) {
@@ -817,6 +826,7 @@ mod tests {
             move || unsafe {
                 let _ = OleInitialize(None);
                 let none = HWND::default();
+                let _turn = crate::archive::PACKING.lock().unwrap_or_else(|e| e.into_inner());
                 let zip = ShellId::parse(&z.to_string_lossy()).unwrap();
                 let file = ShellId::parse(&f.to_string_lossy()).unwrap();
                 put(&drop_target(none, &zip).unwrap(), &ui_object(none, &[file]).unwrap(), false).unwrap();

@@ -490,7 +490,7 @@ pub fn background_menu(app: &mut App, pt: POINT) {
         if let Loc::Shell { id, .. } = &loc {
             if crate::shellns::is_recycle_bin(id) {
                 append(m, C_RESTORE, "Obnovit vše…", false, !app.tab().entries.is_empty());
-                append(m, C_EMPTY_BIN, "Vysypat koš…", false, true);
+                append(m, C_EMPTY_BIN, "Vysypat koš…", false, app.pick.is_none());
             } else if app.pick.is_none() && crate::shellns::archive_of(id).is_some() {
                 append(m, C_UNPACK, "Rozbalit vše", false, true);
             }
@@ -766,7 +766,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         if matches!(&app.tab().loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)) {
             append(m, C_RESTORE, if app.tab().sel.count() > 0 { "Obnovit vybrané" } else { "Obnovit vše…" }, false, !app.tab().entries.is_empty());
         }
-        append(m, C_EMPTY_BIN, "Vysypat koš…", false, true);
+        append(m, C_EMPTY_BIN, "Vysypat koš…", false, app.pick.is_none());
         sep(m);
         append(m, C_MAP_DRIVE, "Připojit síťovou jednotku…", false, true);
         append(m, C_UNMAP_DRIVE, "Odpojit síťovou jednotku…", false, true);

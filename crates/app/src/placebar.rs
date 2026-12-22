@@ -51,7 +51,7 @@ fn acts(app: &App) -> Vec<(Act, &'static str)> {
         };
     }
     match &app.tab().loc {
-        Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id) => {
+        Loc::Shell { id, .. } if app.pick.is_none() && crate::shellns::is_recycle_bin(id) => {
             vec![(Act::Restore, if app.tab().sel.count() > 0 { "Obnovit vybrané" } else { "Obnovit vše" }), (Act::EmptyBin, "Vysypat koš")]
         }
         Loc::Shell { id, .. } if app.pick.is_none() && crate::shellns::archive_of(id).is_some() => vec![(Act::Unpack, "Rozbalit vše")],
@@ -117,7 +117,7 @@ pub fn click(app: &mut App, k: usize) {
         }
         Act::Unlock => {
             if let Some((p, _)) = error(app) {
-                crate::shell::drive_verb(app, &p, "unlock-bde");
+                crate::shell::drive_verb(app, p.ancestors().last().unwrap_or(&p), "unlock-bde");
             }
         }
     }
@@ -149,6 +149,10 @@ pub fn restore(app: &mut App) {
 
 /// Windows asks before it deletes for good.
 pub fn empty_bin(app: &mut App) {
+    // A picker chooses files, it does not tidy up.
+    if app.pick.is_some() {
+        return;
+    }
     let owner = app.hwnd.0 as isize;
     let op = crate::win::OpGuard::new();
     crate::bg::run(

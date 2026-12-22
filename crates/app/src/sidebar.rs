@@ -145,6 +145,17 @@ pub fn pin_edge(app: &App, n: usize) -> Rect {
     Rect::new(r.x + 8.0, y - 1.0, r.w - 16.0, 2.0)
 }
 
+thread_local! {
+    /// A favourite is being dragged (one drag at a time in a process).
+    static MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A favourite on its way goes only among the others: a near miss must not leave a shortcut to
+/// it in some folder.
+pub fn moving() -> bool {
+    MOVING.get()
+}
+
 /// A dragged folder at (x, y) would be pinned there: the place in the saved list and the line to
 /// show. The middle of a row stays a drop into that folder.
 pub fn pin_slot(app: &App, x: f32, y: f32) -> Option<(usize, Rect)> {
@@ -152,15 +163,23 @@ pub fn pin_slot(app: &App, x: f32, y: f32) -> Option<(usize, Rect)> {
         return None;
     }
     let fav = favorites(app);
-    (0..=fav.len()).map(|n| (n, pin_edge(app, n))).find(|(_, l)| (l.cy() - y).abs() <= 6.0).map(|(n, l)| {
+    let reach = if moving() { 24.0 } else { 6.0 };
+    let edges = (0..=fav.len()).map(|n| (n, pin_edge(app, n))).filter(|(_, l)| (l.cy() - y).abs() <= reach);
+    edges.min_by(|a, b| (a.1.cy() - y).abs().total_cmp(&(b.1.cy() - y).abs())).map(|(n, l)| {
         let at = fav.get(n).map_or_else(|| fav.last().map_or(app.prefs.favorites.len(), |f| f.1 + 1), |f| f.1);
         (at, l)
     })
 }
 
+fn has_row(app: &App, p: &std::path::Path) -> bool {
+    app.side_rows.iter().any(|r| matches!(r, Row::Item { loc: Loc::Folder(q), .. } if q == p))
+}
+
 /// Pins `dirs` before the favourite `at`; those that are favourites already move there.
 pub fn pin(app: &mut App, at: usize, dirs: &[std::path::PathBuf]) {
-    let dirs = dirs.to_vec();
+    let mut dirs = dirs.to_vec();
+    // Dokumenty or a drive have their row; twice would be of no use.
+    dirs.retain(|p| app.prefs.favorites.contains(p) || !has_row(app, p));
     crate::prefs::change(app, move |p| place(&mut p.favorites, at, dirs));
 }
 
@@ -177,7 +196,7 @@ pub fn first_run(app: &mut App) {
         return;
     }
     crate::bg::run(app, crate::devices::quick_access, |app, mut dirs| {
-        dirs.retain(|p| !app.side_rows.iter().any(|r| matches!(r, Row::Item { loc: Loc::Folder(q), .. } if q == p)));
+        dirs.retain(|p| !has_row(app, p));
         crate::prefs::change(app, |p| p.favorites.extend(dirs));
     });
 }
@@ -189,7 +208,9 @@ pub fn drag(app: &mut App, x: f32, y: f32) -> bool {
         return false;
     }
     if let Row::Item { loc: Loc::Folder(p), .. } = app.side_rows[k].clone() {
+        MOVING.set(true);
         crate::shell::drag_favorite(app, &p);
+        MOVING.set(false);
     }
     true
 }

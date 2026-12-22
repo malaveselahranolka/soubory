@@ -13,7 +13,7 @@ use windows::core::{AgileReference, HSTRING, Interface, Result};
 pub fn can(app: &App) -> bool {
     let t = app.tab();
     let idx = t.sel.indices();
-    app.pick.is_none() && !idx.is_empty() && idx.iter().all(|&i| !t.entries[i].is_dir) && t.selected_paths().iter().all(|p| p.is_absolute())
+    app.pick.is_none() && !idx.is_empty() && idx.iter().all(|&i| !t.entries[i].is_dir) && crate::shellns::selected_files(app).is_some()
 }
 
 pub fn share(app: &mut App) {
