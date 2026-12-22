@@ -27,6 +27,8 @@ const C_GROUP_DESC: u32 = OWN + 90;
 const C_SEL_INVERT: u32 = OWN + 91;
 const C_SEL_NONE: u32 = OWN + 92;
 const C_SEL_KIND: u32 = OWN + 93;
+const C_FOLD_ALL: u32 = OWN + 94;
+const C_UNFOLD_ALL: u32 = OWN + 95;
 
 /// Výběr: what the keyboard's Ctrl+A cannot do.
 pub fn selection_items(app: &App, m: HMENU) {
@@ -85,6 +87,10 @@ fn group_items(app: &App, g: HMENU) {
     sep(g);
     append(g, C_GROUP_ASC, "Vzestupně", on && asc, on);
     append(g, C_GROUP_DESC, "Sestupně", on && !asc, on);
+    let (n, folded) = (app.shown_groups().len(), app.shown_groups().iter().filter(|g| g.closed).count());
+    sep(g);
+    append(g, C_FOLD_ALL, "Sbalit všechny skupiny", false, folded < n);
+    append(g, C_UNFOLD_ALL, "Rozbalit všechny skupiny", false, folded > 0);
 }
 
 /// The folded view button of a narrow window: the views, then sorting and grouping.
@@ -119,6 +125,7 @@ pub fn command(app: &mut App, cmd: u32) {
         C_SEL_INVERT => app.invert_selection(),
         C_SEL_NONE => app.select_none(),
         C_SEL_KIND => app.select_same_kind(),
+        C_FOLD_ALL | C_UNFOLD_ALL => app.fold_all(cmd == C_FOLD_ALL),
         C_GROUP_ASC | C_GROUP_DESC => app.set_group_asc(cmd == C_GROUP_ASC),
         C_VIEW_ALL => {
             if crate::win::confirm(app, "Zobrazit takto všechny složky?\n\nZobrazení nastavené v jednotlivých složkách se tím zruší.") {

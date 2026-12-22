@@ -4,7 +4,7 @@ use crate::app::{App, Focus, Hit, Loc, View};
 use crate::fsys::{self, Entry};
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
-use crate::layout::{COL_W, INSET, ROW_H};
+use crate::layout::{COL_W, INSET, row_h};
 use crate::sel::Selection;
 use crate::theme::{Color, Mode, Theme};
 use std::path::{Path, PathBuf};
@@ -45,7 +45,7 @@ fn active_index(app: &App) -> usize {
 
 /// A column's content: its rows and a free one at the end.
 pub fn column_height(n: usize) -> f32 {
-    (n + 1) as f32 * ROW_H + 8.0
+    (n + 1) as f32 * row_h() + 8.0
 }
 
 /// All columns side by side, with the one right of the active column (or the preview there).
@@ -201,7 +201,7 @@ pub fn columns_hit(app: &App, x: f32, y: f32) -> Hit {
     }
     let k = k as usize;
     let row = |scroll: f32, n: usize| {
-        let i = ((y - app.lay.body.y - 4.0 + scroll) / ROW_H).floor();
+        let i = ((y - app.lay.body.y - 4.0 + scroll) / row_h()).floor();
         (i >= 0.0 && (i as usize) < n).then_some(i as usize)
     };
     if k < k_active {
@@ -238,7 +238,7 @@ pub fn col_rect(app: &App, k: usize) -> Rect {
 
 pub fn col_row_rect(app: &App, k: usize, r: usize) -> Rect {
     let scroll = pane(app, k).map(|p| p.scroll).unwrap_or(0.0);
-    Rect::new(col_x(app, k), app.lay.body.y + 4.0 + r as f32 * ROW_H - scroll, COL_W, ROW_H).inset(INSET, 1.0)
+    Rect::new(col_x(app, k), app.lay.body.y + 4.0 + r as f32 * row_h() - scroll, COL_W, row_h()).inset(INSET, 1.0)
 }
 
 /// Click in a non-active column: make it active and select the row.
@@ -274,7 +274,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
         }
         let (scroll, n) = { let p = &app.tab().cols_left[k]; (p.scroll, p.entries.len()) };
         for i in visible(scroll, n, b.h) {
-            let r = Rect::new(x, b.y + 4.0 + i as f32 * ROW_H - scroll, COL_W, ROW_H);
+            let r = Rect::new(x, b.y + 4.0 + i as f32 * row_h() - scroll, COL_W, row_h());
             let e = app.tab().cols_left[k].entries[i].clone();
             let selected = app.tab().cols_left[k].sel.is(i);
             let dir = app.tab().cols_left[k].dir.clone();
@@ -331,7 +331,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             c.text("Prázdná složka", Rect::new(rx, b.y + 12.0, COL_W, 24.0), Font::Small, t.ink3, Align::Center);
         }
         for i in visible(scroll, n, b.h) {
-            let r = Rect::new(rx, b.y + 4.0 + i as f32 * ROW_H - scroll, COL_W, ROW_H);
+            let r = Rect::new(rx, b.y + 4.0 + i as f32 * row_h() - scroll, COL_W, row_h());
             let p = app.tab().col_right.as_ref().unwrap();
             let (e, dir) = (p.entries[i].clone(), p.dir.clone());
             let idx = crate::fileicons::own_in(&mut app.icons, &e, &dir, false).ok_or_else(|| cached_icon(app, &dir, &e, Slot::Right(i)));
@@ -372,8 +372,8 @@ fn cached_icon(app: &mut App, dir: &Path, e: &Entry, slot: Slot) -> i32 {
 }
 
 fn visible(scroll: f32, n: usize, h: f32) -> std::ops::Range<usize> {
-    let first = (scroll / ROW_H).floor().max(0.0) as usize;
-    let last = (((scroll + h) / ROW_H).ceil() as usize + 1).min(n);
+    let first = (scroll / row_h()).floor().max(0.0) as usize;
+    let last = (((scroll + h) / row_h()).ceil() as usize + 1).min(n);
     first.min(last)..last
 }
 

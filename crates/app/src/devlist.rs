@@ -54,7 +54,11 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             app.reload(None);
             *log += &format!("reload: {:.1} ms, waiting {}\n", s.elapsed().as_secs_f32() * 1000.0, app.tab().loading);
         }
-        ("all", _) => app.tab_mut().sel.select_all(),
+        ("fold", [g]) => app.fold(*g as usize),
+        ("all", _) => {
+            app.tab_mut().sel.select_all();
+            app.deselect_folded();
+        }
         // One frame alone: a glide or fade seen step by step.
         // The tip of what lies there: its text in the log, and on the screen for shot-app -Class.
         ("tip", [x, y]) => {
@@ -70,7 +74,7 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             let mut ms: Vec<f32> = (0..*n as usize)
                 .map(|_| {
                     let s = Instant::now();
-                    app.tab_mut().scroll += crate::layout::ROW_H;
+                    app.tab_mut().scroll += crate::layout::row_h();
                     app.clamp_scroll();
                     crate::win::paint_for_dev(app);
                     s.elapsed().as_secs_f32() * 1000.0

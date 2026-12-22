@@ -5,7 +5,7 @@
 use crate::app::{App, Drag, Hit, View};
 use crate::geom::Rect;
 use crate::gfx::Canvas;
-use crate::layout::{self, COL_W, ROW_H};
+use crate::layout::{self, COL_W, row_h};
 use crate::theme::{Color, Mode, Theme};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
@@ -231,8 +231,8 @@ impl App {
         let lines = crate::win::wheel_lines() as f32;
         // Tall tiles move by their own measure: three rows of text would be a crawl.
         let line = match self.tab().view {
-            View::Icons | View::Tiles if area == Area::Main => (self.grid().tile_h.min(self.lay.body.h) / 3.0).max(ROW_H),
-            _ => ROW_H,
+            View::Icons | View::Tiles if area == Area::Main => (self.grid().tile_h.min(self.lay.body.h) / 3.0).max(row_h()),
+            _ => row_h(),
         };
         let step = delta / 120.0 * lines * line * if across { 1.0 } else { -1.0 };
         let now = pos(self, area);
@@ -276,7 +276,7 @@ impl App {
         self.bars.zoom -= steps * unit;
         let up = steps > 0.0;
         let size = self.icon_size();
-        let anchor = self.item_at(x, y).or(self.tab().sel.focus.filter(|f| self.visible_items().contains(f))).or_else(|| Some(self.visible_items().start).filter(|&i| i < self.tab().entries.len()));
+        let anchor = self.item_at(x, y).or(self.tab().sel.focus.filter(|f| self.visible_items().contains(f))).or_else(|| self.visible_items().first().copied());
         let before = anchor.map(|i| self.item_rect(i).cy());
         let to = match self.tab().view {
             View::Icons if up || size > 32.0 => {
@@ -334,7 +334,7 @@ impl App {
 
     fn page(&mut self, area: Area, down: bool) {
         if let Some(b) = bar(self, area) {
-            let d = (b.view - ROW_H).max(b.view * 0.5);
+            let d = (b.view - row_h()).max(b.view * 0.5);
             set(self, area, b.pos + if down { d } else { -d });
             self.invalidate();
         }
@@ -609,7 +609,7 @@ mod tests {
             assert!(matches!(app.drag, Drag::None));
             let end = b.track;
             app.mouse_down(end.r() - 2.0, end.b() - 2.0, false, false);
-            assert_eq!(app.tab().scroll, b.view - ROW_H, "one page, {v:?}");
+            assert_eq!(app.tab().scroll, b.view - row_h(), "one page, {v:?}");
             app.mouse_up(end.r() - 2.0, end.b() - 2.0, false, false);
             // Shift jumps to the place.
             app.mouse_down(end.r() - 2.0, end.b() - 2.0, false, true);
@@ -629,7 +629,7 @@ mod tests {
         app.tab_mut().scroll = f32::MAX;
         app.clamp_scroll();
         assert_eq!(app.hit(b.x + 200.0, b.b() - 10.0), Hit::Empty);
-        assert_eq!(app.hit(b.x + 200.0, b.b() - ROW_H - 10.0), Hit::Row(499));
+        assert_eq!(app.hit(b.x + 200.0, b.b() - row_h() - 10.0), Hit::Row(499));
         // A press beside a name selects the row; a drag from there is a rubber band.
         app.tab_mut().scroll = 0.0;
         let (x, y) = (b.x + 400.0, app.row_rect(3).cy());
@@ -704,7 +704,7 @@ mod tests {
         let mut app = app_with(500, View::Gallery);
         let b = app.lay.body;
         app.wheel_at(b.cx(), b.cy(), 60.0, true);
-        assert_eq!(app.tab().scroll, 0.5 * crate::win::wheel_lines() as f32 * ROW_H);
+        assert_eq!(app.tab().scroll, 0.5 * crate::win::wheel_lines() as f32 * row_h());
         let mut app = app_with(500, View::List);
         let (x, y) = (b.cx(), b.cy());
         let mut seen = vec![app.tab().view];

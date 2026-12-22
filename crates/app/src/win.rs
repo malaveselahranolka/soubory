@@ -1925,7 +1925,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let (x, y) = xy(lparam, app.scale);
                 let (ctrl, shift, _) = mods();
                 // Same for a click on an item (it would select or drag whatever moved there).
-                if renaming(app) && matches!(app.hit(x, y), Hit::Row(_) | Hit::Group(_) | Hit::Empty | Hit::ColRow(..) | Hit::ColEmpty(_)) {
+                if renaming(app) && matches!(app.hit(x, y), Hit::Row(_) | Hit::Group(_) | Hit::GroupFold(_) | Hit::Empty | Hit::ColRow(..) | Hit::ColEmpty(_)) {
                     end_rename(app);
                     // Nor does a double-click begun with it.
                     app.eat_dblclk = true;

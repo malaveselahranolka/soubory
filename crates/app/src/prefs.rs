@@ -71,6 +71,7 @@ pub fn load(app: &mut App) {
             "show_ext" => app.prefs.show_ext = v != "0",
             "ask_delete" => app.prefs.ask_delete = v == "1",
             "single_click" => app.prefs.single_click = v == "1",
+            "rows" => app.prefs.rows = v.parse().ok().filter(|k| *k < 3).unwrap_or(1),
             "open_in_tab" => app.prefs.open_in_tab = v == "1",
             "start" => app.prefs.start = v.to_string(),
             "side_hidden" => app.prefs.side_hidden = v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
@@ -150,6 +151,7 @@ fn adopt(app: &mut App, new: Prefs) {
     let old = std::mem::replace(&mut app.prefs, new);
     let p = &app.prefs;
     let sidebar = p.side_hidden != old.side_hidden || p.favorites != old.favorites || p.saved != old.saved;
+    let rows = p.rows != old.rows;
     let list = p.show_hidden != old.show_hidden || p.folders_first != old.folders_first;
     if p.style != old.style {
         crate::win::restyle(app);
@@ -157,6 +159,14 @@ fn adopt(app: &mut App, new: Prefs) {
     if sidebar {
         app.side_rows = crate::sidebar::build(&app.prefs);
         app.relayout();
+    }
+    if rows {
+        // The same rows stay on the screen.
+        app.relayout();
+        for t in app.tabs.iter_mut().filter(|t| matches!(t.view, crate::app::View::List | crate::app::View::Columns)) {
+            t.scroll *= crate::layout::ROWS[app.prefs.rows as usize] / crate::layout::ROWS[old.rows as usize];
+        }
+        app.clamp_scroll();
     }
     if list {
         app.reload(None);
@@ -215,10 +225,11 @@ pub fn save(app: &App) {
     );
     let p = &app.prefs;
     s.push_str(&format!(
-        "show_ext={}\nask_delete={}\nsingle_click={}\nopen_in_tab={}\nlook={}\nshade={}\nclarity={}\n",
+        "show_ext={}\nask_delete={}\nsingle_click={}\nrows={}\nopen_in_tab={}\nlook={}\nshade={}\nclarity={}\n",
         p.show_ext as u8,
         p.ask_delete as u8,
         p.single_click as u8,
+        p.rows,
         p.open_in_tab as u8,
         if p.style.look == Look::Glass { "glass" } else { "classic" },
         match p.style.shade {

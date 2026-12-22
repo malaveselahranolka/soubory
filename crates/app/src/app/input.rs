@@ -82,7 +82,8 @@ impl App {
         }
         if l.body.contains(x, y) {
             if let Some(g) = self.group_header_at(x, y) {
-                return Hit::Group(g);
+                let head = self.pinned_header().filter(|p| p.0 == g).map_or_else(|| self.group_header_rect(g), |p| p.1);
+                return if crate::paint::group_parts(self, head, &self.shown_groups()[g]).1.contains(x, y) { Hit::GroupFold(g) } else { Hit::Group(g) };
             }
             let i = self.item_at(x, y).filter(|&i| self.tab().view != View::List || x < self.row_rect(i).r() - crate::scroll::GUTTER);
             return i.map(Hit::Row).unwrap_or(Hit::Empty);
@@ -265,7 +266,7 @@ impl App {
             Hit::Group(g) => {
                 // Explorer: a header click selects its group (Ctrl adds it).
                 self.focus = Focus::Content;
-                if let Some(gr) = self.shown_groups().get(g).cloned() {
+                if let Some(gr) = self.shown_groups().get(g).filter(|g| !g.closed).cloned() {
                     let t = self.tab_mut();
                     if !ctrl {
                         t.sel.clear();
@@ -275,6 +276,7 @@ impl App {
                     t.sel.focus = Some(gr.start);
                 }
             }
+            Hit::GroupFold(g) => self.fold(g),
             Hit::ColRow(k, r) => {
                 crate::views::column_click(self, k, Some(r));
                 // Its column is the active one now: the press goes on as on any row there.
@@ -291,6 +293,7 @@ impl App {
             Hit::Scroll(a) => return self.bar_down(a, x, y, shift),
             _ => {}
         }
+        self.deselect_folded();
         crate::pick::clamp(self);
         crate::views::sync_columns(self);
         self.invalidate();
@@ -316,6 +319,7 @@ impl App {
                 Release::Toggle => sel.toggle(f),
                 Release::Extend { ctrl } => sel.extend_to(f, ctrl),
             }
+            self.deselect_folded();
             crate::pick::clamp(self);
             crate::views::sync_columns(self);
         }
@@ -430,6 +434,8 @@ impl App {
             }
             Hit::Row(i) => self.open(i, false),
             Hit::HeaderEdge(c) => crate::columns::fit(self, c),
+            // The first press of the pair already turned the arrow; quick clicks each turn it.
+            Hit::Group(g) | Hit::GroupFold(g) => self.fold(g),
             Hit::Drag => crate::win::caption(self, Cap::Max),
             Hit::Empty if self.lay.tabs.is_some_and(|t| t.contains(x, y)) => {
                 let loc = self.tab().loc.clone();
@@ -481,7 +487,7 @@ impl App {
                 self.invalidate();
                 crate::shell::item_menu(self, screen);
             }
-            Hit::Empty | Hit::Group(_) => {
+            Hit::Empty | Hit::Group(_) | Hit::GroupFold(_) => {
                 self.tab_mut().sel.clear();
                 self.invalidate();
                 crate::shell::background_menu(self, screen);
@@ -544,7 +550,12 @@ impl App {
         let view = self.tab().view;
         let cols = if view.is_grid() { self.grid().cols as isize } else { 1 };
         let mv = |app: &mut App, d: isize| {
+            let d = match app.tab().sel.focus {
+                Some(f) => app.geo().open_item(f.saturating_add_signed(d).min(n.saturating_sub(1)), d > 0).map_or(0, |to| to as isize - f as isize),
+                None => d,
+            };
             app.tab_mut().sel.move_by(d, shift, ctrl && !shift);
+            app.deselect_folded();
             app.reveal_focus();
             app.invalidate();
         };
@@ -618,6 +629,7 @@ impl App {
             (VK_SPACE, false, false, false) => crate::quicklook::toggle(self),
             (VK_A, true, false, false) => {
                 self.tab_mut().sel.select_all();
+                self.deselect_folded();
                 self.invalidate();
             }
             (VK_C, true, false, false) => crate::shell::verb_on_selection(self, "copy"),

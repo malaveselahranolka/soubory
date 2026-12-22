@@ -279,7 +279,7 @@ fn fitting(app: &App, col: Col) -> f32 {
     let Some(g) = app.gfx() else { return width(app, col) };
     let head = g.measure(title(&t.loc, col), Font::Small) + 34.0 + if col == Col::Name { 28.0 } else { 0.0 };
     const MOST: usize = 1000;
-    let from = app.visible_items().start.saturating_sub(MOST / 2).min(t.entries.len().saturating_sub(MOST));
+    let from = app.visible_items().first().map_or(0, |&i| i).saturating_sub(MOST / 2).min(t.entries.len().saturating_sub(MOST));
     let dir = t.dir();
     let mut w = head;
     for e in t.entries.iter().skip(from).take(MOST) {

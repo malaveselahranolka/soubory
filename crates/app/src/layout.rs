@@ -7,8 +7,9 @@ pub const CAPTION_H: f32 = 32.0;
 pub const SIDEBAR_MIN: f32 = 160.0;
 pub const SIDEBAR_MAX: f32 = 320.0;
 pub const SIDE_ROW: f32 = 32.0;
-pub const ROW_H: f32 = 26.0;
 pub const HEADER_H: f32 = 28.0;
+/// Row heights of the list and columns: compact, usual, roomy (Nastavení, Vzhled).
+pub const ROWS: [f32; 3] = [22.0, 26.0, 34.0];
 pub const STATUS_H: f32 = 28.0;
 pub const TABS_H: f32 = 32.0;
 pub const SCOPE_H: f32 = 36.0;
@@ -23,6 +24,19 @@ pub const COL_W: f32 = 240.0;
 /// Group headers (Group by) in the list and icon views.
 pub const GROUP_LIST_H: f32 = 32.0;
 pub const GROUP_ICONS_H: f32 = 40.0;
+
+thread_local! {
+    static ROW: std::cell::Cell<f32> = const { std::cell::Cell::new(ROWS[1]) };
+}
+
+/// The same in all windows, as every setting is.
+pub fn row_h() -> f32 {
+    ROW.with(|r| r.get())
+}
+
+pub fn set_rows(k: u8) {
+    ROW.with(|r| r.set(ROWS[k.min(2) as usize]));
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Layout {

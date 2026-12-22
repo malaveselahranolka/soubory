@@ -105,6 +105,8 @@ pub struct Tab {
     pub group: GroupKey,
     /// The groups' direction, when the user picked one.
     pub group_asc: Option<bool>,
+    /// Labels of the groups the user folded here.
+    pub closed: std::collections::HashSet<String>,
     pub groups: Vec<groups::Group>,
     /// Bring the focus into view when the pending async list arrives (after a regroup).
     pub reveal_on_load: bool,
@@ -148,6 +150,7 @@ impl Tab {
             loading: false,
             group: GroupKey::None,
             group_asc: None,
+            closed: Default::default(),
             groups: Vec::new(),
             reveal_on_load: false,
             resort_pending: false,
@@ -249,6 +252,8 @@ pub enum Hit {
     Palette(usize),
     /// A group header (Group by): a click selects the group, as in Explorer.
     Group(usize),
+    /// The arrow that folds a group.
+    GroupFold(usize),
     PaletteCard,
     /// The settings sheet (settings.rs codes).
     Settings(u16),
@@ -335,6 +340,8 @@ pub struct Prefs {
     pub ask_delete: bool,
     /// One click opens an item.
     pub single_click: bool,
+    /// Which of layout::ROWS.
+    pub rows: u8,
     /// Folders other apps open become a tab of the window in front instead of a new window.
     pub open_in_tab: bool,
     /// Where a window without a given place starts (target::start_loc).
@@ -357,6 +364,7 @@ impl Default for Prefs {
             show_ext: true,
             ask_delete: false,
             single_click: false,
+            rows: 1,
             open_in_tab: false,
             start: String::new(),
             side_hidden: Vec::new(),
@@ -506,6 +514,7 @@ impl App {
     }
 
     pub fn relayout(&mut self) {
+        layout::set_rows(self.prefs.rows);
         let narrow = self.w < layout::SIDE_FITS;
         self.side_peek &= narrow;
         self.sidebar_on = if narrow { self.side_peek } else { self.side_pref };
@@ -713,7 +722,10 @@ impl App {
             }
         }
         match ready {
-            Some(g) if t.error.is_none() => t.groups = g,
+            Some(g) if t.error.is_none() => {
+                t.groups = g;
+                groups::refold(t);
+            }
             _ => groups::apply(t, folders_first),
         }
         t.icon_idx = vec![i32::MIN; t.entries.len()];
@@ -1023,6 +1035,7 @@ impl App {
 
     pub fn invert_selection(&mut self) {
         self.tab_mut().sel.invert();
+        self.deselect_folded();
         self.selected();
     }
 
@@ -1033,6 +1046,7 @@ impl App {
         let kinds: std::collections::HashSet<String> = t.sel.indices().iter().map(|&i| kind(&t.entries[i])).collect();
         let all: Vec<usize> = (0..t.entries.len()).filter(|&i| kinds.contains(&kind(&t.entries[i]))).collect();
         t.sel.set_many(all, &[]);
+        self.deselect_folded();
         self.selected();
     }
 
@@ -1049,6 +1063,7 @@ impl App {
         }
         self.tab_mut().group = key;
         self.tab_mut().group_asc = None;
+        self.tab_mut().closed.clear();
         crate::viewstore::record(self);
         if !self.tab().view.shows_groups() {
             // Columns and gallery show no groups; the key applies when the view comes back.
@@ -1118,7 +1133,7 @@ impl App {
             let g = self.grid();
             groups::Geo { groups, n, cols: g.cols, item_h: g.tile_h, header_h: layout::GROUP_ICONS_H }
         } else {
-            groups::Geo { groups, n, cols: 1, item_h: layout::ROW_H, header_h: layout::GROUP_LIST_H }
+            groups::Geo { groups, n, cols: 1, item_h: layout::row_h(), header_h: layout::GROUP_LIST_H }
         }
     }
 
@@ -1158,12 +1173,58 @@ impl App {
     }
 
     /// Items whose rows intersect the view, in order.
-    pub fn visible_items(&self) -> std::ops::Range<usize> {
+    pub fn visible_items(&self) -> Vec<usize> {
         let b = self.lay.body;
         if self.tab().view == View::Gallery {
-            return self.items_from(|r| r.r() > b.x, |r| r.x >= b.r());
+            return self.items_from(|r| r.r() > b.x, |r| r.x >= b.r()).collect();
         }
-        self.items_from(|r| r.b() > b.y, |r| r.y >= b.b())
+        self.unfolded(self.items_from(|r| r.b() > b.y, |r| r.y >= b.b()))
+    }
+
+    /// These items without those of folded groups.
+    fn unfolded(&self, of: std::ops::Range<usize>) -> Vec<usize> {
+        let groups = self.shown_groups();
+        if groups.iter().all(|g| !g.closed) {
+            return of.collect();
+        }
+        groups.iter().filter(|g| !g.closed).flat_map(|g| g.start.max(of.start)..(g.start + g.len).min(of.end)).collect()
+    }
+
+    /// Folds group `g`, or opens it. What it hides is not selected: a command must never reach
+    /// files the user cannot see.
+    pub fn fold(&mut self, g: usize) {
+        let Some(gr) = self.shown_groups().get(g).cloned() else { return };
+        let pinned = self.pinned_header().is_some_and(|p| p.0 == g);
+        let t = self.tab_mut();
+        if gr.closed { t.closed.remove(&gr.label) } else { t.closed.insert(gr.label) };
+        self.refolded();
+        if pinned {
+            // Its header stays where it was pressed: at the top.
+            self.tab_mut().scroll = self.geo().top(g);
+            self.clamp_scroll();
+        }
+    }
+
+    pub fn fold_all(&mut self, closed: bool) {
+        let labels: Vec<String> = self.shown_groups().iter().filter(|_| closed).map(|g| g.label.clone()).collect();
+        self.tab_mut().closed = labels.into_iter().collect();
+        self.refolded();
+    }
+
+    fn refolded(&mut self) {
+        crate::win::end_rename(self);
+        groups::refold(self.tab_mut());
+        self.deselect_folded();
+        self.clamp_scroll();
+        self.invalidate();
+    }
+
+    pub fn deselect_folded(&mut self) {
+        let hidden: Vec<(usize, usize)> = self.shown_groups().iter().filter(|g| g.closed).map(|g| (g.start, g.start + g.len)).collect();
+        let sel = &mut self.tab_mut().sel;
+        for (a, b) in hidden {
+            sel.deselect(a..b);
+        }
     }
 
     /// The items from the first whose rect is `in_` up to the first that is `out`. Rects only move
@@ -1185,11 +1246,11 @@ impl App {
     pub fn row_rect(&self, i: usize) -> Rect {
         let b = self.lay.body;
         if self.tab().view == View::Columns {
-            let y = b.y + 4.0 + i as f32 * layout::ROW_H - self.tab().scroll;
+            let y = b.y + 4.0 + i as f32 * layout::row_h() - self.tab().scroll;
             let x = crate::views::col_x(self, self.tab().cols_left.len());
-            return Rect::new(x, y, layout::COL_W, layout::ROW_H);
+            return Rect::new(x, y, layout::COL_W, layout::row_h());
         }
-        Rect::new(b.x - self.tab().scroll_x, self.content_y0() + self.geo().pos(i).0, crate::paint::list_width(self), layout::ROW_H)
+        Rect::new(b.x - self.tab().scroll_x, self.content_y0() + self.geo().pos(i).0, crate::paint::list_width(self), layout::row_h())
     }
 
     pub fn grid(&self) -> layout::Grid {
@@ -1212,7 +1273,7 @@ impl App {
             View::Icons | View::Tiles => 16.0 + self.geo().height(),
             View::Gallery => crate::views::strip_width(self),
             // A free row at the end, where the folder itself can be reached.
-            View::List => self.geo().height() + 8.0 + layout::ROW_H,
+            View::List => self.geo().height() + 8.0 + layout::row_h(),
             View::Columns => crate::views::column_height(n),
         }
     }
@@ -1252,6 +1313,9 @@ impl App {
     pub fn reveal(&mut self, f: usize) {
         if f >= self.tab().entries.len() {
             return;
+        }
+        if self.shown_groups().get(self.geo().group_of(f)).is_some_and(|g| g.closed) {
+            self.fold(self.geo().group_of(f));
         }
         let r = self.item_rect(f);
         if self.tab().view == View::Gallery {
@@ -1307,7 +1371,7 @@ impl App {
                     return None;
                 }
                 let ry = y - self.lay.body.y - 4.0 + t.scroll;
-                let i = (ry / layout::ROW_H).floor();
+                let i = (ry / layout::row_h()).floor();
                 (i >= 0.0 && (i as usize) < t.entries.len()).then_some(i as usize)
             }
             View::List => match self.geo().at(y - self.content_y0(), 0) {
@@ -1323,7 +1387,7 @@ impl App {
         } else {
             self.items_from(|r| r.b() > band.y, |r| r.y > band.b())
         };
-        near.filter(|&i| self.item_rect(i).inset(layout::INSET, 2.0).intersects(band)).collect()
+        self.unfolded(near).into_iter().filter(|&i| self.item_rect(i).inset(layout::INSET, 2.0).intersects(band)).collect()
     }
 
     pub fn page_rows(&self) -> isize {
@@ -1333,7 +1397,7 @@ impl App {
                 ((self.lay.body.h / g.tile_h) as isize).max(1) * g.cols as isize
             }
             View::Gallery => 5,
-            _ => ((self.lay.body.h / layout::ROW_H) as isize - 1).max(1),
+            _ => ((self.lay.body.h / layout::row_h()) as isize - 1).max(1),
         }
     }
 }

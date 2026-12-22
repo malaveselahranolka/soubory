@@ -93,6 +93,15 @@ impl Selection {
             self.set(i, true);
         }
     }
+    /// Also takes the focus and the anchor out of `of`.
+    pub fn deselect(&mut self, of: std::ops::Range<usize>) {
+        for p in [&mut self.focus, &mut self.anchor] {
+            p.take_if(|i| of.contains(i));
+        }
+        for i in of {
+            self.set(i, false);
+        }
+    }
     pub fn invert(&mut self) {
         for i in 0..self.sel.len() {
             self.set(i, !self.sel[i]);

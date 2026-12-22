@@ -241,6 +241,7 @@ pub fn enter(t: &mut Tab, walking: bool) {
     let (k, kind) = key(&t.loc);
     STORE.with(|s| s.borrow_mut().get(&k, kind)).put(t);
     t.by_rank = true;
+    t.closed.clear();
 }
 
 /// The user changed how the current place is shown.

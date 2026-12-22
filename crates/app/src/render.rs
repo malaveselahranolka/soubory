@@ -150,6 +150,10 @@ pub fn cli(args: &[String]) -> i32 {
     if let Some(n) = arg(args, "--note") {
         app.note(n);
     }
+    if let Some(k) = arg(args, "--rows").and_then(|a| a.parse().ok()) {
+        app.prefs.rows = k;
+        app.relayout();
+    }
     app.bars.forced = args.iter().any(|a| a == "--bars");
     if let Some(a) = arg(args, "--bar-hover") {
         use crate::scroll::Area;

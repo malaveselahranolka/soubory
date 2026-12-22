@@ -462,6 +462,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         }
         C_SELECT_ALL => {
             app.tab_mut().sel.select_all();
+            app.deselect_folded();
             app.invalidate();
         }
         c => crate::viewmenu::command(app, c),

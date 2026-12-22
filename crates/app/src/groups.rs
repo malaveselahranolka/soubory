@@ -41,6 +41,8 @@ pub struct Group {
     pub label: String,
     pub start: usize,
     pub len: usize,
+    /// Folded: only the header shows.
+    pub closed: bool,
 }
 
 /// One entry's group: `pin` -1/1 keeps a group first/last whatever the direction ("Složky",
@@ -83,6 +85,14 @@ pub fn apply(t: &mut crate::app::Tab, folders_first: bool) {
     if wanted(t) {
         let (ctx, dir) = (ctx(t, folders_first), t.dir());
         t.groups = make(&mut t.entries, &ctx, &dir);
+        refold(t);
+    }
+}
+
+/// The list has new groups: those the user folded stay so.
+pub fn refold(t: &mut crate::app::Tab) {
+    for g in &mut t.groups {
+        g.closed = t.closed.contains(&g.label);
     }
 }
 
@@ -233,7 +243,7 @@ pub fn arrange(
         let label = std::mem::take(&mut b[i].label);
         match groups.last_mut() {
             Some(g) if g.label == label => g.len += 1,
-            _ => groups.push(Group { label, start: pos, len: 1 }),
+            _ => groups.push(Group { label, start: pos, len: 1, closed: false }),
         }
     }
     groups
@@ -272,7 +282,23 @@ impl Geo<'_> {
     }
     fn block(&self, g: usize) -> f32 {
         let (_, len, hh) = self.span(g);
-        hh + len.div_ceil(self.cols.max(1)) as f32 * self.item_h
+        if self.closed(g) { hh } else { hh + len.div_ceil(self.cols.max(1)) as f32 * self.item_h }
+    }
+    fn closed(&self, g: usize) -> bool {
+        self.groups.get(g).is_some_and(|g| g.closed)
+    }
+    /// `i`, or the nearest item beyond its folded group: the first of the next open one on the
+    /// way down, the last of the one before on the way up. None when all are folded there.
+    pub fn open_item(&self, i: usize, down: bool) -> Option<usize> {
+        let g = self.group_of(i);
+        if !self.closed(g) {
+            return Some(i);
+        }
+        if down {
+            self.groups[g + 1..].iter().find(|g| !g.closed).map(|g| g.start)
+        } else {
+            self.groups[..g].iter().rev().find(|g| !g.closed).map(|g| g.start + g.len - 1)
+        }
     }
     /// Content y of span `g`'s header (its first row when there are no groups).
     pub fn top(&self, g: usize) -> f32 {
@@ -288,7 +314,7 @@ impl Geo<'_> {
     pub fn pos(&self, i: usize) -> (f32, usize) {
         let g = self.group_of(i);
         let (start, _, hh) = self.span(g);
-        let local = i.saturating_sub(start);
+        let local = if self.closed(g) { 0 } else { i.saturating_sub(start) };
         let cols = self.cols.max(1);
         (self.top(g) + hh + (local / cols) as f32 * self.item_h, local % cols)
     }
@@ -340,16 +366,16 @@ impl Geo<'_> {
             if row + 1 < rows {
                 return start + ((row + 1) * cols + col).min(len - 1);
             }
-            if g + 1 < self.spans() {
-                let (s, l, _) = self.span(g + 1);
+            if let Some(g) = (g + 1..self.spans()).find(|&g| !self.closed(g)) {
+                let (s, l, _) = self.span(g);
                 return s + col.min(l - 1);
             }
         } else {
             if row > 0 {
                 return start + (row - 1) * cols + col;
             }
-            if g > 0 {
-                let (s, l, _) = self.span(g - 1);
+            if let Some(g) = (0..g).rev().find(|&g| !self.closed(g)) {
+                let (s, l, _) = self.span(g);
                 let last = l.div_ceil(cols) - 1;
                 return s + (last * cols + col).min(l - 1);
             }
@@ -383,6 +409,21 @@ mod tests {
 
     fn labels(g: &[Group]) -> Vec<(&str, usize, usize)> {
         g.iter().map(|g| (g.label.as_str(), g.start, g.len)).collect()
+    }
+
+    #[test]
+    fn folded_groups_take_no_room_and_are_stepped_over() {
+        let g = |start, len, closed| Group { label: String::new(), start, len, closed };
+        let groups = [g(0, 4, false), g(4, 5, true), g(9, 1, true), g(10, 3, false)];
+        let geo = Geo { groups: &groups, n: 13, cols: 2, item_h: 10.0, header_h: 5.0 };
+        assert_eq!(geo.height(), 25.0 + 5.0 + 5.0 + 25.0);
+        assert_eq!(geo.pos(10), (40.0, 0));
+        assert_eq!((geo.at(26.0, 0), geo.at(31.0, 0), geo.at(41.0, 1)), (Spot::Header(1), Spot::Header(2), Spot::Item(11)));
+        assert_eq!((geo.vertical(3, true), geo.vertical(10, false)), (11, 2));
+        assert_eq!((geo.open_item(6, true), geo.open_item(9, false), geo.open_item(11, true)), (Some(10), Some(3), Some(11)));
+        let all = [g(0, 2, true)];
+        let geo = Geo { groups: &all, n: 2, cols: 1, item_h: 10.0, header_h: 5.0 };
+        assert_eq!((geo.open_item(1, true), geo.open_item(1, false), geo.height()), (None, None, 5.0));
     }
 
     #[test]
@@ -451,7 +492,7 @@ mod tests {
         let mut s = 0;
         lens.iter()
             .map(|&len| {
-                let g = Group { label: String::new(), start: s, len };
+                let g = Group { label: String::new(), start: s, len, closed: false };
                 s += len;
                 g
             })

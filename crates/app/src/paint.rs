@@ -1011,14 +1011,15 @@ fn group_headers(app: &App, c: &mut Canvas, t: &Theme) {
         if r.b() <= b.y || r.y >= b.b() || pinned.is_some_and(|(p, _)| p == g) {
             continue;
         }
-        group_header(app, c, t, r, &gr.label, gr.len);
+        group_header(app, c, t, r, g, gr);
     }
     if let Some((g, r)) = pinned {
-        group_header(app, c, t, r, &groups[g].label, groups[g].len);
+        group_header(app, c, t, r, g, &groups[g]);
     }
 }
 
-fn group_header(app: &App, c: &mut Canvas, t: &Theme, r: Rect, label: &str, count: usize) {
+/// Where the header in `r` has its text, and the arrow after it.
+pub fn group_parts(app: &App, r: Rect, gr: &crate::groups::Group) -> (Rect, Rect) {
     // Aligned with the items: the list's icon column, or the icon grid's left edge.
     let (left, right) = if app.tab().view.is_grid() {
         let g = app.grid();
@@ -1027,10 +1028,21 @@ fn group_header(app: &App, c: &mut Canvas, t: &Theme, r: Rect, label: &str, coun
         (r.x + INSET + 6.0, r.r() - INSET)
     };
     let text = Rect::new(left, r.b() - 26.0, (right - left).max(0.0), 22.0);
-    let w = c.measure(label, Font::BodyStrong).min(text.w);
-    c.text(label, text, Font::BodyStrong, t.ink, Align::Start);
-    c.text(&count.to_string(), Rect::new(text.x + w + 8.0, text.y, 80.0, text.h), Font::Small, t.ink3, Align::Start);
-    c.hline(left, right, r.b() - 1.0, t.edge);
+    let w = |s: &str, f: Font| app.gfx().map_or(0.0, |g| g.measure(s, f));
+    let end = text.x + w(&gr.label, Font::BodyStrong).min(text.w) + 8.0 + w(&gr.len.to_string(), Font::Small);
+    (text, Rect::new(end + 2.0, text.y, 24.0, text.h))
+}
+
+fn group_header(app: &App, c: &mut Canvas, t: &Theme, r: Rect, g: usize, gr: &crate::groups::Group) {
+    let (text, fold) = group_parts(app, r, gr);
+    let w = c.measure(&gr.label, Font::BodyStrong).min(text.w);
+    c.text(&gr.label, text, Font::BodyStrong, t.ink, Align::Start);
+    c.text(&gr.len.to_string(), Rect::new(text.x + w + 8.0, text.y, 80.0, text.h), Font::Small, t.ink3, Align::Start);
+    if app.hover == Hit::GroupFold(g) {
+        c.round(fold.inset(1.0, 0.0), 5.0, t.hover);
+    }
+    c.icon(if gr.closed { g::RIGHT } else { g::DOWN }, crate::phosphor::Weight::Bold, fold, 10.0, t.ink3);
+    c.hline(text.x, text.r(), r.b() - 1.0, t.edge);
 }
 
 pub fn cloud_glyph(e: &fsys::Entry) -> Option<crate::phosphor::Ico> {
