@@ -218,15 +218,15 @@ pub(super) fn run_new_item(app: &mut App, nc: Option<&IContextMenu>, dir: &Path,
     }
 }
 
-/// A picker's Nový button: the New items alone, opening upwards from `pt` (the button's top).
-pub fn new_items_menu(app: &mut App, pt: POINT) {
+/// The New items alone: a picker's Nový button (opening upwards from its top) and ⋯.
+pub fn new_items_menu(app: &mut App, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) {
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else { return };
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let newcm = add_new_items(m, &dir);
         let active: Vec<&IContextMenu> = newcm.iter().collect();
         let before = names(&dir);
-        let cmd = with_active(&active, || track_aligned(app, m, pt, TPM_BOTTOMALIGN));
+        let cmd = with_active(&active, || track_aligned(app, m, pt, align));
         let _ = DestroyMenu(m);
         run_new_item(app, newcm.as_ref(), &dir, &before, cmd);
     }
@@ -360,6 +360,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
             false,
             in_folder,
         );
+        append(m, crate::viewmenu::C_NEW_ITEM, "Nový soubor…", false, in_folder);
         append(m, C_NEW_TAB, "Nová karta\tCtrl+T", false, true);
         append(m, C_NEW_WINDOW, "Nové okno\tCtrl+N", false, in_folder);
         sep(m);
@@ -391,6 +392,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
             let saved = app.prefs.saved.iter().any(|(t, s)| t == text.trim() && s == scope);
             append(m, C_SAVE_SEARCH, "Uložit hledání", saved, app.pick.is_none() && !text.trim().is_empty() && !saved);
         }
+        append(m, crate::viewmenu::C_UP, "Nahoru\tAlt+↑", false, matches!(app.tab().loc, Loc::Folder(_) | Loc::Search { scope: Some(_), .. }));
         append(m, C_GOTO, "Přejít na složku…\tCtrl+L", false, true);
         append(m, C_TERMINAL, "Otevřít v Terminálu", false, in_folder);
         append(m, C_EXPLORER, "Otevřít v Průzkumníkovi", false, true);
@@ -402,6 +404,9 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         append(m, C_SETTINGS, "Nastavení\tCtrl+,", false, app.pick.is_none());
         let cmd = track(app, m, pt);
         let _ = DestroyMenu(m);
+        if cmd == crate::viewmenu::C_NEW_ITEM {
+            return new_items_menu(app, pt, TPM_LEFTALIGN);
+        }
         own_command(app, cmd);
     }
 }

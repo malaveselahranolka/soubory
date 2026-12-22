@@ -70,6 +70,15 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
                 app.set_sort(all[*k as usize]);
             }
         }
+        // Last step: a menu holds the script until the window goes (shot-app -Class '#32768').
+        ("menu", [k]) => match *k as usize {
+            0 => crate::shell::more_menu(app),
+            1 => {
+                let pt = crate::win::to_screen(app, 500.0, 90.0);
+                crate::columns::menu(app, Some(crate::layout::Col::Modified), pt)
+            }
+            _ => crate::viewmenu::view_menu(app),
+        },
         ("fold", [g]) => app.fold(*g as usize),
         ("all", _) => {
             app.tab_mut().sel.select_all();

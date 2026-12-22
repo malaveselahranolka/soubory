@@ -459,7 +459,7 @@ pub fn click(app: &mut App, k: u8) {
         H_NEW if can_create(app) => {
             let Some(r) = parts(app).map(|p| p.new) else { return };
             let pt = crate::win::to_screen(app, r.x, r.y - 2.0);
-            crate::shell::new_items_menu(app, pt);
+            crate::shell::new_items_menu(app, pt, windows::Win32::UI::WindowsAndMessaging::TPM_BOTTOMALIGN);
         }
         H_TYPES => types_menu(app),
         H_CANCEL => cancel(app),

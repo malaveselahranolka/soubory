@@ -31,6 +31,8 @@ const C_FOLD_ALL: u32 = OWN + 94;
 const C_UNFOLD_ALL: u32 = OWN + 95;
 /// Sorting by a shown media column, by its place in the menu.
 const C_SORT_MEDIA: u32 = OWN + 96;
+pub const C_UP: u32 = OWN + 102;
+pub const C_NEW_ITEM: u32 = OWN + 103;
 
 /// Výběr: what the keyboard's Ctrl+A cannot do.
 pub fn selection_items(app: &App, m: HMENU) {
@@ -132,6 +134,7 @@ pub fn command(app: &mut App, cmd: u32) {
             let key = app.tab().sort;
             app.sort_by(key, cmd == C_SORT_ASC)
         }
+        C_UP => app.up(),
         C_SEL_INVERT => app.invert_selection(),
         C_SEL_NONE => app.select_none(),
         C_SEL_KIND => app.select_same_kind(),
