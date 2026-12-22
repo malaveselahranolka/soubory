@@ -1558,9 +1558,10 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
         right = right.cut_right(sr.w + 24.0);
     }
     let text = status_line(app);
+    let w = 260f32.min(right.r() - s.x - 8.0);
     c.text(
         &text,
-        Rect::new(right.r() - 260.0, s.y, 260.0, s.h),
+        Rect::new(right.r() - w, s.y, w, s.h),
         Font::Caption,
         t.ink3,
         Align::End,

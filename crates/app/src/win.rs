@@ -2169,6 +2169,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         end_rename(app);
                     }
                     app.relayout();
+                    // In a narrower strip the current tab stays in sight.
+                    crate::tabs::reveal(app, app.cur);
                     paint_now(app);
                 }
                 LRESULT(0)

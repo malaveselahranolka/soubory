@@ -85,6 +85,9 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             }
             *log += &format!("{step}\n{}", crate::shell::menudev::log());
         }
+        ("size", [w, h]) => unsafe {
+            let _ = SetWindowPos(app.hwnd, None, 0, 0, (w * app.scale) as i32, (h * app.scale) as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        },
         ("fold", [g]) => app.fold(*g as usize),
         ("all", _) => {
             app.tab_mut().sel.select_all();
