@@ -26,12 +26,28 @@ thread_local! {
 /// while the user holds a press, drags or renames. It must check that what it was asked for is
 /// still wanted: the tab may show another place by then.
 pub fn run<T: Send + 'static>(app: &mut App, work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&mut App, T) + 'static) {
-    let hub = crate::win::hub();
     // Tests and offscreen renders have no message loop.
-    if app.offscreen || hub.is_invalid() {
+    if app.offscreen || crate::win::hub().is_invalid() {
         done(app, work());
         return;
     }
+    let reply = reply(app, done);
+    std::thread::spawn(move || unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        if com {
+            CoUninitialize();
+        }
+        match r {
+            Ok(r) => reply.send(r),
+            Err(e) => crate::prefs::log(&format!("panic in background work: {}", crate::win::panic_text(&e))),
+        }
+    });
+}
+
+/// The way back for work that runs on a thread of somebody else's (the shell menu host): `done`
+/// as in [`run`], once [`Reply::send`] is called; never when the reply is dropped unsent.
+pub fn reply<T: Send + 'static>(app: &App, done: impl FnOnce(&mut App, T) + 'static) -> Reply<T> {
     let id = NEXT.with(|n| {
         let id = *n.borrow();
         *n.borrow_mut() += 1;
@@ -43,24 +59,37 @@ pub fn run<T: Send + 'static>(app: &mut App, work: impl FnOnce() -> T + Send + '
         }
     });
     WAITING.with(|w| w.borrow_mut().push((id, app.hwnd.0 as isize, done)));
-    let hub = hub.0 as isize;
-    std::thread::spawn(move || unsafe {
-        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-        if com {
-            CoUninitialize();
-        }
-        let l = match r {
-            Ok(r) => Box::into_raw(Box::new(Box::new(r) as Payload)) as isize,
-            Err(e) => {
-                crate::prefs::log(&format!("panic in background work: {}", crate::win::panic_text(&e)));
-                0
+    Reply { id, hub: crate::win::hub().0 as isize, sent: false, _of: std::marker::PhantomData }
+}
+
+pub struct Reply<T> {
+    id: usize,
+    hub: isize,
+    sent: bool,
+    _of: std::marker::PhantomData<fn(T)>,
+}
+
+impl<T: Send + 'static> Reply<T> {
+    pub fn send(mut self, r: T) {
+        self.sent = true;
+        let l = Box::into_raw(Box::new(Box::new(r) as Payload)) as isize;
+        unsafe {
+            if PostMessageW(Some(HWND(self.hub as *mut _)), WM_APP_BG, WPARAM(self.id), LPARAM(l)).is_err() {
+                drop(Box::from_raw(l as *mut Payload));
             }
-        };
-        if PostMessageW(Some(HWND(hub as *mut _)), WM_APP_BG, WPARAM(id), LPARAM(l)).is_err() && l != 0 {
-            drop(Box::from_raw(l as *mut Payload));
         }
-    });
+    }
+}
+
+impl<T> Drop for Reply<T> {
+    fn drop(&mut self) {
+        // Nothing will come: the job is forgotten.
+        if !self.sent {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(self.hub as *mut _)), WM_APP_BG, WPARAM(self.id), LPARAM(0));
+            }
+        }
+    }
 }
 
 /// WM_APP_BG in the hub.

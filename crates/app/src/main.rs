@@ -17,6 +17,7 @@ mod geom;
 mod gfx;
 mod glass;
 mod groups;
+mod guard;
 mod fileicons;
 mod icons;
 mod layout;
@@ -46,6 +47,7 @@ mod win;
 
 fn main() {
     win::trace("main");
+    guard::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--render") {
         std::process::exit(render::cli(&args[1..]));

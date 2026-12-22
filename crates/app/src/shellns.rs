@@ -51,6 +51,20 @@ impl ShellId {
             Some(s)
         }
     }
+    /// What the shell's parser finds under a name (a path, `::{CLSID}`, `shell:Name`).
+    pub fn parse(s: &str) -> Option<ShellId> {
+        let w = crate::fsys::wide(s);
+        let mut p: *mut ITEMIDLIST = std::ptr::null_mut();
+        unsafe {
+            SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut p, 0, None).ok()?;
+            if p.is_null() {
+                return None;
+            }
+            let id = ShellId::from_raw(p);
+            ILFree(Some(p));
+            Some(id)
+        }
+    }
     /// The last item's own ID (relative to its parent folder).
     fn last(&self) -> *const ITEMIDLIST {
         unsafe { ILFindLastID(self.as_ptr()) }
@@ -243,6 +257,41 @@ struct Listed {
     result: std::result::Result<Vec<Entry>, String>,
 }
 
+/// The selected items as their commands need them: by path, or by shell ID where a path does not
+/// exist or is not the item (a phone's photo, a file in a ZIP, a deleted file's $R… name).
+pub enum Sel {
+    Paths(Vec<PathBuf>),
+    Ids(Vec<ShellId>),
+}
+
+pub fn selection(app: &App) -> Option<Sel> {
+    let t = app.tab();
+    let idx = t.sel.indices();
+    if idx.is_empty() {
+        return None;
+    }
+    if !matches!(t.loc, Loc::Shell { .. }) && idx.iter().all(|&i| t.entries[i].shell.is_none()) {
+        return Some(Sel::Paths(t.selected_paths()));
+    }
+    // A drive selected together with a phone in "Tento počítač" gets its ID too.
+    let id = |i: usize| t.entries[i].shell.clone().or_else(|| t.entries[i].full.as_ref().and_then(|p| ShellId::parse(&p.to_string_lossy())));
+    let ids: Vec<ShellId> = idx.into_iter().filter_map(id).collect();
+    (!ids.is_empty()).then_some(Sel::Ids(ids))
+}
+
+/// The shell's own object for items with one parent: their context menu, what a drag carries,
+/// where a drop on one goes.
+pub fn ui_object<T: Interface>(owner: HWND, ids: &[ShellId]) -> Option<T> {
+    let f = folder(&ids.first()?.parent()?)?;
+    let children: Vec<*const ITEMIDLIST> = ids.iter().map(ShellId::last).collect();
+    unsafe { f.GetUIObjectOf(owner, &children, None).ok() }
+}
+
+/// The context menu of a place's empty space.
+pub fn background(owner: HWND, id: &ShellId) -> Option<IContextMenu> {
+    unsafe { folder(id)?.CreateViewObject(owner).ok() }
+}
+
 /// Starts listing the tab's shell location; results arrive as WM_APP_SHELLLIST.
 pub fn start_list(app: &mut App) {
     let Loc::Shell { id, .. } = app.tab().loc.clone() else { return };
@@ -327,69 +376,41 @@ fn finish(app: &mut App, listed: Listed) {
     }
 }
 
+/// The place entry `i` of the shown list is; None for what is not a folder.
+pub fn loc_of(app: &App, i: usize) -> Option<Loc> {
+    let t = app.tab();
+    let e = t.entries.get(i).filter(|e| e.is_dir)?;
+    match (&e.shell, &e.full) {
+        // An item of the disk seen through the shell (a network share, a library's folder).
+        (Some(_), Some(p)) => Some(Loc::Folder(p.clone())),
+        (Some(id), None) => Some(Loc::Shell { id: id.clone(), name: e.name.clone() }),
+        (None, _) => Some(Loc::Folder(t.path_of(i))),
+    }
+}
+
 /// Opens an item of a shell location: folders inside the app, anything else with its verb.
 pub fn open(app: &mut App, i: usize, new_tab: bool) {
-    let Some(e) = app.tab().entries.get(i).cloned() else { return };
-    if e.is_dir {
-        let loc = match &e.full {
-            Some(p) if p.is_dir() => Loc::Folder(p.clone()),
-            _ => match &e.shell {
-                Some(id) => Loc::Shell { id: id.clone(), name: e.name.clone() },
-                None => return,
-            },
-        };
+    if let Some(loc) = loc_of(app, i) {
         if new_tab { app.new_tab(loc) } else { app.go(loc) }
         return;
     }
-    if let Some(id) = &e.shell {
+    let Some(id) = app.tab().entries.get(i).and_then(|e| e.shell.clone()) else { return };
+    let (owner, op) = (app.hwnd.0 as isize, crate::win::OpGuard::new());
+    std::thread::spawn(move || unsafe {
+        let _op = op;
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_INVOKEIDLIST,
-            hwnd: app.hwnd,
+            fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC,
+            hwnd: HWND(owner as *mut c_void),
             lpIDList: id.as_ptr() as *mut c_void,
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        unsafe {
-            let _ = ShellExecuteExW(&mut sei);
-        }
-    }
-}
-
-/// The context menu of the selected items, from their folder (Restore, Delete, Properties…).
-pub fn item_menu(app: &mut App, pt: POINT) {
-    let ids: Vec<ShellId> = app.tab().sel.indices().iter().filter_map(|&i| app.tab().entries.get(i)?.shell.clone()).collect();
-    let Some(parent) = ids.first().and_then(ShellId::parent) else { return };
-    let Some(f) = folder(&parent) else { return };
-    let children: Vec<*const ITEMIDLIST> = ids.iter().map(ShellId::last).collect();
-    unsafe {
-        let Ok(cm) = f.GetUIObjectOf::<IContextMenu>(app.hwnd, &children, None) else { return };
-        show(app, &cm, pt, CMF_NORMAL);
-    }
-}
-
-/// Right-click on empty space: the folder's own background menu (Empty Recycle Bin, view…).
-pub fn background_menu(app: &mut App, pt: POINT) {
-    let Loc::Shell { id, .. } = app.tab().loc.clone() else { return };
-    let Some(f) = folder(&id) else { return };
-    unsafe {
-        let Ok(cm) = f.CreateViewObject::<IContextMenu>(app.hwnd) else { return };
-        show(app, &cm, pt, CMF_NORMAL | CMF_NODEFAULT);
-    }
-}
-
-unsafe fn show(app: &mut App, cm: &IContextMenu, pt: POINT, flags: u32) {
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
-        if cm.QueryContextMenu(m, 0, 1, 0x7FFF, flags).is_ok() {
-            let cmd = crate::shell::with_active(&[cm], || crate::shell::track(app, m, pt));
-            if cmd > 0 {
-                crate::shell::invoke(cm, app.hwnd, cmd - 1, None, Some(pt));
-            }
-        }
-        let _ = DestroyMenu(m);
-    }
-    app.reload(None);
+        let _ = ShellExecuteExW(&mut sei);
+        CoUninitialize();
+    });
 }
 
 /// Live refresh: the shell tells us when the location changes (items deleted to the bin, a

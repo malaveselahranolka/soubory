@@ -1243,6 +1243,20 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             if let Some(l) = loc {
                 app.go(l);
             }
+        } else if cfg!(debug_assertions) && (step.starts_with("menu:") || step.starts_with("bgmenu:")) {
+            // The context menu of the selection, of the folder: MS on screen, then written out.
+            #[cfg(debug_assertions)]
+            {
+                let (kind, rest) = step.split_once(':').unwrap_or_default();
+                crate::shell::menudev::arm(rest);
+                let mut pt = to_screen(app, app.lay.body.x + 60.0, app.lay.body.y + 60.0);
+                if std::env::var_os("FM_MENU_LOW").is_some() {
+                    pt.y = unsafe { GetSystemMetrics(SM_CYSCREEN) } - 300;
+                }
+                let t = std::time::Instant::now();
+                if kind == "menu" { crate::shell::item_menu(app, pt) } else { crate::shell::background_menu(app, pt) }
+                log += &format!("{step} {} ms\n{}", t.elapsed().as_millis(), crate::shell::menudev::log());
+            }
         } else if let Some(spec) = step.strip_prefix("batch:") {
             // batch:Mode:a:b — opens the sheet on the selection and fills it.
             let mut it = spec.splitn(3, ':');

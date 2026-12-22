@@ -28,6 +28,9 @@ use windows::{
 };
 
 mod fileops;
+mod host;
+#[cfg(debug_assertions)]
+pub(crate) mod menudev;
 mod menus;
 pub use fileops::*;
 pub use menus::*;
@@ -74,46 +77,18 @@ pub(crate) const C_SAVE_SEARCH: u32 = OWN + 59;
 pub(crate) const C_REMOVE_SEARCH: u32 = OWN + 60;
 pub(crate) const C_GROUP0: u32 = OWN + 61; // +0..6, groups::KEYS order
 pub(crate) const C_SETTINGS: u32 = OWN + 68;
+const C_LATE: u32 = OWN + 125; // +0..2: rows standing in for a part of the shell's menu
+const C_CUT: u32 = OWN + 128;
+const C_COPY: u32 = OWN + 129;
+const C_RENAME: u32 = OWN + 130;
+const C_DELETE: u32 = OWN + 131;
+pub(crate) const C_OPEN_WINDOW: u32 = OWN + 132;
+pub(crate) const C_REVEAL: u32 = OWN + 133;
 
 thread_local! {
-    /// Context menus that are being tracked; their owner-draw/init messages are forwarded.
-    static ACTIVE: RefCell<Vec<IContextMenu>> = const { RefCell::new(Vec::new()) };
     /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
     /// hundreds of .lnk files is what made Recents slow; Windows rewrites one when it changes.
     static LINKS: RefCell<std::collections::HashMap<PathBuf, (u64, Option<PathBuf>)>> = RefCell::default();
-}
-
-/// Forwards menu messages (icons, lazy "Send to"/"New" submenus) to the shell while a menu is open.
-pub fn menu_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    if !matches!(
-        msg,
-        WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
-    ) {
-        return None;
-    }
-    ACTIVE.with(|a| {
-        for cm in a.borrow().iter() {
-            unsafe {
-                if let Ok(cm3) = cm.cast::<IContextMenu3>() {
-                    let mut r = LRESULT(0);
-                    if cm3
-                        .HandleMenuMsg2(msg, wparam, lparam, Some(&mut r))
-                        .is_ok()
-                        && msg != WM_INITMENUPOPUP
-                    {
-                        return Some(r);
-                    }
-                } else if let Ok(cm2) = cm.cast::<IContextMenu2>() {
-                    let _ = cm2.HandleMenuMsg(msg, wparam, lparam);
-                }
-            }
-        }
-        if msg == WM_INITMENUPOPUP {
-            Some(LRESULT(0))
-        } else {
-            None
-        }
-    })
 }
 
 struct Pidl(*mut ITEMIDLIST);
@@ -225,6 +200,8 @@ pub(crate) fn track(app: &App, m: HMENU, pt: POINT) -> u32 {
 fn track_aligned(app: &App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) -> u32 {
     unsafe {
         let _ = SetForegroundWindow(app.hwnd);
+        #[cfg(debug_assertions)]
+        menudev::before(m);
         let r = TrackPopupMenuEx(
             m,
             (TPM_RETURNCMD | TPM_RIGHTBUTTON | align).0,
@@ -234,7 +211,10 @@ fn track_aligned(app: &App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) 
             None,
         );
         let _ = PostMessageW(Some(app.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        r.0 as u32
+        #[cfg(debug_assertions)]
+        return menudev::after(r.0 as u32);
+        #[cfg(not(debug_assertions))]
+        return r.0 as u32;
     }
 }
 
@@ -252,7 +232,7 @@ pub fn pick_menu(app: &App, items: &[(String, bool)], pt: POINT) -> Option<usize
 }
 
 fn verb_of(cm: &IContextMenu, offset: u32) -> String {
-    let mut buf = [0u16; 128];
+    let mut buf = [0u16; 260];
     unsafe {
         if cm
             .GetCommandString(
@@ -271,7 +251,7 @@ fn verb_of(cm: &IContextMenu, offset: u32) -> String {
     String::new()
 }
 
-pub(crate) fn invoke(cm: &IContextMenu, hwnd: HWND, offset: u32, dir: Option<&Path>, pt: Option<POINT>) {
+fn invoke_with(cm: &IContextMenu, hwnd: HWND, offset: u32, dir: Option<&Path>, pt: Option<POINT>, (ctrl, shift): (bool, bool)) {
     let dir_w = dir.map(|d| wide(&d.to_string_lossy()));
     let dir_a: Option<Vec<u8>> = dir.map(|d| d.to_string_lossy().bytes().chain([0]).collect());
     let mut info = CMINVOKECOMMANDINFOEX {
@@ -291,10 +271,10 @@ pub(crate) fn invoke(cm: &IContextMenu, hwnd: HWND, offset: u32, dir: Option<&Pa
         info.fMask |= CMIC_MASK_PTINVOKE;
         info.ptInvoke = p;
     }
-    if unsafe { GetKeyState(0x11) } < 0 {
+    if ctrl {
         info.fMask |= CMIC_MASK_CONTROL_DOWN;
     }
-    if unsafe { GetKeyState(0x10) } < 0 {
+    if shift {
         info.fMask |= CMIC_MASK_SHIFT_DOWN;
     }
     unsafe {
@@ -321,30 +301,53 @@ pub fn invoke_verb(cm: &IContextMenu, hwnd: HWND, verb: &str) -> bool {
     }
 }
 
-pub(crate) fn with_active<R>(cms: &[&IContextMenu], f: impl FnOnce() -> R) -> R {
-    ACTIVE.with(|a| a.borrow_mut().extend(cms.iter().map(|c| (*c).clone())));
-    let r = f();
-    ACTIVE.with(|a| a.borrow_mut().clear());
-    r
+/// Runs `verb` of `cm` without showing the menu: extensions learn their verbs from being asked
+/// for their entries first.
+fn invoke_named(cm: &IContextMenu, owner: HWND, verb: &str) -> bool {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return false };
+        let _ = cm.QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, CMF_NORMAL);
+        let ok = invoke_verb(cm, owner, verb);
+        let _ = DestroyMenu(m);
+        ok
+    }
 }
 
 // ---- public commands ---------------------------------------------------------------------------------------
 
+/// Opens a file with its program, on a thread of its own: the disk, a cloud download or the
+/// program's start may take long. Windows itself says what went wrong. A second call for a file
+/// that is still being opened does nothing.
 pub fn open_path(hwnd: HWND, path: &Path) {
-    let w = wide(&path.to_string_lossy());
-    let dir = path.parent().map(|d| wide(&d.to_string_lossy()));
-    unsafe {
-        ShellExecuteW(
-            Some(hwnd),
-            PCWSTR::null(),
-            PCWSTR(w.as_ptr()),
-            PCWSTR::null(),
-            dir.as_ref()
-                .map(|d| PCWSTR(d.as_ptr()))
-                .unwrap_or(PCWSTR::null()),
-            SW_SHOWNORMAL,
-        );
+    static OPENING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut v = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+        if v.iter().any(|p| p == path) {
+            return;
+        }
+        v.push(path.to_path_buf());
     }
+    let (path, owner, op) = (path.to_path_buf(), hwnd.0 as isize, crate::win::OpGuard::new());
+    std::thread::spawn(move || unsafe {
+        let _op = op;
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        // The program started may come to the front.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let w = wide(&path.to_string_lossy());
+        let dir = path.parent().map(|d| wide(&d.to_string_lossy()));
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            hwnd: HWND(owner as *mut c_void),
+            lpFile: PCWSTR(w.as_ptr()),
+            lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let _ = ShellExecuteExW(&mut sei);
+        OPENING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != path);
+        CoUninitialize();
+    });
 }
 
 pub fn properties(app: &mut App) {
