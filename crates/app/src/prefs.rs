@@ -37,7 +37,7 @@ fn read() -> String {
         match std::fs::read(file()) {
             Ok(b) if b.is_empty() => return String::new(),
             Ok(b) => {
-                if let Some(t) = crate::quicklook::decode_text(&b) {
+                if let Some(t) = crate::preview::decode_text(&b) {
                     return t;
                 }
                 break;

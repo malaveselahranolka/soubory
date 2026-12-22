@@ -333,6 +333,8 @@ pub struct App {
     pub top_inset: f32,
     pub sidebar_on: bool,
     pub preview_on: bool,
+    /// What the preview pane shows of the selected file.
+    pub pane: crate::preview::Preview,
     pub hover: Hit,
     /// Drop target under a drag: the rect, and whether it is the whole folder view.
     pub drop_hl: Option<(Rect, bool)>,
@@ -393,6 +395,7 @@ impl App {
             top_inset: 0.0,
             sidebar_on: true,
             preview_on: false,
+            pane: crate::preview::Preview::new(Default::default(), true, 0),
             hover: Hit::None,
             drop_hl: None,
             search_prev: None,
@@ -446,6 +449,9 @@ impl App {
             pick: self.pick.is_some(),
             glass: self.theme.glass.is_some(),
         });
+        if self.lay.preview.is_none() {
+            self.pane.clear();
+        }
         self.clamp_scroll();
         // A taller window may fit the whole sidebar again; Koš then goes back to the bottom.
         self.side_scroll = self.side_scroll.clamp(0.0, (crate::paint::sidebar_height(self) - self.lay.sidebar.h).max(0.0));

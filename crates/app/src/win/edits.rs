@@ -352,14 +352,6 @@ pub fn rename_rect(app: &App) -> Option<crate::geom::Rect> {
     renaming_index(app).map(|i| edit_rect(app, EditKind::Rename, i))
 }
 
-/// Quick Look forwards navigation keys to its owner window's selection.
-pub fn forward_key(ql: HWND, vk: VIRTUAL_KEY) {
-    let owner = unsafe { GetWindow(ql, GW_OWNER) }.unwrap_or_default();
-    let Some(app) = (unsafe { app_of(owner).as_mut() }) else { return };
-    app.key(vk, false, false, false);
-    app.invalidate();
-}
-
 pub fn path_editing(app: &App) -> bool {
     edit_of(app.hwnd, EditKind::Path).is_some()
 }

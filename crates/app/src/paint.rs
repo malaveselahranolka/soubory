@@ -848,11 +848,11 @@ pub fn ensure_icon(app: &mut App, i: usize) -> i32 {
 
 /// The thumbnail for an item at `px` DIPs. Items fm draws itself only take a real thumbnail (fm's
 /// folders never do); the rest fall back to the shell's large icon.
-pub fn thumb(app: &App, c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<crate::fileicons::Own>, px: f32) -> Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap, f32, f32, bool)> {
+pub fn thumb(c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<crate::fileicons::Own>, px: f32) -> Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap, f32, f32, bool)> {
     if matches!(own, Some(crate::fileicons::Own::Folder(_))) {
         return None;
     }
-    crate::thumbs::image(app, c, path, e.modified, e.attrs, px, own.is_some())
+    crate::thumbs::image(c, path, e.modified, e.attrs, px, own.is_some())
 }
 
 /// Entry `i`'s icon in `r`: fm's own, or the shell's.
@@ -1173,7 +1173,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let (icon, name) = tiles_parts(app, i);
         let own = own_icon(app, &e);
         let path = app.tab().path_of(i);
-        match thumb(app, c, &path, &e, own, icon.w) {
+        match thumb(c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
                 let is_thumb = is_thumb && !e.is_dir;
                 let k = (icon.w / w).min(icon.h / h);
@@ -1268,7 +1268,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let own = own_icon(app, &e);
         let dim = if e.is_hidden() { 0.55 } else { 1.0 };
         let path = app.tab().path_of(i);
-        match thumb(app, c, &path, &e, own, icon.w) {
+        match thumb(c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
                 let is_thumb = is_thumb && !e.is_dir;
                 let k = (icon.w / w).min(icon.h / h);

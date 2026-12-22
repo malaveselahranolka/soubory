@@ -301,6 +301,18 @@ impl Gfx {
         }
     }
 
+    /// Wrapped text laid out once for many frames (a long file), and its height.
+    pub fn text_layout(&self, text: &str, font: Font, width: f32) -> Option<(IDWriteTextLayout, f32)> {
+        let fmt = self.format(font, Align::Start, true);
+        let w: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let layout = self.dwrite.CreateTextLayout(&w, &fmt, width, 10_000_000.0).ok()?;
+            let mut m = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut m).ok()?;
+            Some((layout, m.height))
+        }
+    }
+
     // ---- window swap chain -------------------------------------------------------------------
 
     /// Creates the composition swap chain for `hwnd` (created with WS_EX_NOREDIRECTIONBITMAP).
@@ -914,6 +926,10 @@ impl Canvas<'_> {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+    }
+
+    pub fn draw_layout(&mut self, l: &IDWriteTextLayout, x: f32, y: f32, c: Color) {
+        unsafe { self.dc.DrawTextLayout(Vector2 { X: x, Y: y }, l, self.b(c), D2D1_DRAW_TEXT_OPTIONS_NONE) }
     }
 
     /// A Segoe Fluent Icons glyph centered in `r`.

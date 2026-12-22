@@ -451,7 +451,7 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
         let selected = app.tab().sel.is(i);
         let path = app.tab().path_of(i);
         let own = crate::paint::own_icon(app, &e);
-        match crate::paint::thumb(app, c, &path, &e, own, TILE) {
+        match crate::paint::thumb(c, &path, &e, own, TILE) {
             Some((bmp, w, h, _)) => {
                 let k = (TILE / w).min(TILE / h);
                 c.bitmap(&bmp, r.center(w * k, h * k).snap(c.scale), 1.0);
@@ -480,7 +480,7 @@ fn kind_and_size(e: &Entry) -> String {
 fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry) {
     let side = r.w.min(r.h).max(32.0);
     let own = crate::paint::own_icon(app, e);
-    match crate::paint::thumb(app, c, path, e, own, side.min(1600.0 / c.scale)) {
+    match crate::paint::thumb(c, path, e, own, side.min(1600.0 / c.scale)) {
         Some((bmp, w, h, is_thumb)) => {
             let is_thumb = is_thumb && !e.is_dir;
             let k = if is_thumb { (r.w / w).min(r.h / h).min(4.0) } else { (side.min(256.0) / w.max(h)).min(r.w / w) };
@@ -507,6 +507,42 @@ fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e
     }
 }
 
+/// Height of the pane's text or document: all but what the facts below it need.
+fn pane_content_h(r: Rect) -> f32 {
+    (r.h - 270.0).max(r.h * 0.5).max(0.0)
+}
+
+/// The inside of the file at the top of the pane (text, or the type's preview handler). False
+/// where the picture or icon shows: pictures, folders, types without a preview.
+fn pane_content(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry) -> bool {
+    use crate::preview::Content;
+    let area = Rect::new(r.x + 1.0, r.y, r.w - 1.0, pane_content_h(r)).snap(c.scale);
+    let hwnd = app.hwnd;
+    let px = |v: f32| (v * c.scale).round() as i32;
+    let sheet = app.sheet_open();
+    app.pane.in_window(hwnd);
+    app.pane.cover(sheet);
+    app.pane.ground = t.card;
+    // A handler's window is square: in the glass look it keeps clear of the sheet's round corner.
+    let page = if t.glass.is_some() { area.inset(10.0, 10.0) } else { area };
+    app.pane.put(windows::Win32::Foundation::RECT { left: px(page.x), top: px(page.y), right: px(page.r()), bottom: px(page.b()) });
+    app.pane.show(path, e);
+    let shown = app.pane.draw(c, t, area, (12.0, 12.0)) || matches!(app.pane.content, Content::Handler);
+    if shown {
+        c.hline(r.x, r.r(), area.b(), t.edge);
+    }
+    shown
+}
+
+/// The wheel over the pane scrolls its text. False elsewhere.
+pub fn pane_wheel(app: &mut App, x: f32, y: f32, step: f32) -> bool {
+    let Some(_) = app.lay.preview.filter(|r| r.contains(x, y)) else { return false };
+    if app.pane.wheel(-step) {
+        app.invalidate();
+    }
+    true
+}
+
 // ---- preview card (preview column, inspector) ------------------------------------------------------------------
 
 pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry, column: bool) {
@@ -515,9 +551,14 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     if inner.w < 60.0 {
         return;
     }
-    let img_h = (inner.w * if column { 0.75 } else { 0.8 }).min(inner.h * 0.5).min(320.0);
-    big_preview(app, c, t, inner.top(img_h), path, e);
-    let mut y = inner.y + img_h + 16.0;
+    let y = if !column && pane_content(app, c, t, r, path, e) {
+        r.y + pane_content_h(r) + 12.0
+    } else {
+        let img_h = (inner.w * if column { 0.75 } else { 0.8 }).min(inner.h * 0.5).min(320.0);
+        big_preview(app, c, t, inner.top(img_h), path, e);
+        inner.y + img_h + 16.0
+    };
+    let mut y = y;
     let name_h = c.g.measure_wrapped(e.shown(app.prefs.show_ext), Font::BodyStrong, inner.w).min(60.0);
     c.text_wrapped(e.shown(app.prefs.show_ext), Rect::new(inner.x, y, inner.w, name_h + 2.0), Font::BodyStrong, t.ink, Align::Center);
     y += name_h + 4.0;
@@ -597,6 +638,8 @@ pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
                     sized: false,
                 };
                 preview_card(app, c, t, r, &dir, &e, false);
+            } else {
+                app.pane.clear();
             }
         }
     }

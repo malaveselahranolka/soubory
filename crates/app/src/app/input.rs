@@ -445,6 +445,8 @@ impl App {
         if self.sidebar_on && self.lay.sidebar.contains(x, y) {
             let max = (crate::paint::sidebar_height(self) - self.lay.sidebar.h).max(0.0);
             self.side_scroll = (self.side_scroll - step).clamp(0.0, max);
+        } else if crate::views::pane_wheel(self, x, y, step) {
+            return;
         } else {
             match self.tab().view {
                 View::Columns => {

@@ -53,6 +53,12 @@ impl<J: Clone + Send + 'static, R: 'static> Pool<J, R> {
         dropped
     }
 
+    /// Queues `job` in place of waiting ones that `old` matches.
+    pub fn replace(&self, job: J, old: impl Fn(&J) -> bool) {
+        self.0.state.lock().unwrap().waiting.retain(|j| !old(j));
+        self.push(job, usize::MAX);
+    }
+
     /// Jobs running longer than `limit`, given up: their results will never be delivered.
     pub fn give_up(&self, limit: Duration) -> Vec<J> {
         let mut s = self.0.state.lock().unwrap();

@@ -988,6 +988,11 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             WM_APP_THUMB => {
                 crate::thumbs::arrived(w, l);
                 invalidate_all();
+                crate::quicklook::repaint();
+                Some(LRESULT(0))
+            }
+            crate::preview::WM_APP_PREVIEW => {
+                crate::preview::arrived(l);
                 Some(LRESULT(0))
             }
             crate::icons::WM_APP_ICON => {
@@ -1080,7 +1085,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 Some(LRESULT(0))
             }
             WM_TIMER if w.0 == TIMER_POOLS => {
-                if !(crate::thumbs::watch() | crate::icons::watch()) {
+                if !(crate::thumbs::watch() | crate::icons::watch() | crate::preview::watch()) {
                     let _ = KillTimer(Some(hwnd), TIMER_POOLS);
                     POOLS_WATCHED.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -1219,6 +1224,8 @@ fn dev_flags(app: &mut App) {
 fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
     let mut log = String::new();
     let hwnd = app.hwnd;
+    // The longest the UI thread spent on one message ("longest" logs and resets it).
+    let longest = std::cell::Cell::new((0, 0));
     // False when the window went away; the process's WM_QUIT is posted again for the main loop.
     let pump = |ms: u64| unsafe {
         let start = std::time::Instant::now();
@@ -1230,7 +1237,9 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                     return false;
                 }
                 let _ = TranslateMessage(&msg);
+                let t = std::time::Instant::now();
                 DispatchMessageW(&msg);
+                longest.set(longest.get().max((t.elapsed().as_millis(), msg.message)));
             }
             if !IsWindow(Some(hwnd)).as_bool() {
                 return false;
@@ -1249,6 +1258,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
         if let Some(n) = step.strip_prefix("sel:").and_then(|n| n.parse::<usize>().ok()) {
             if n < app.tab().entries.len() {
                 app.tab_mut().sel.select_only(n);
+                app.invalidate();
             }
         } else if let Some(ms) = step.strip_prefix("wait:").and_then(|n| n.parse::<u64>().ok()) {
             if !pump(ms) {
@@ -1278,6 +1288,34 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             }
             batch_fields(app);
             app.invalidate();
+        } else if step == "longest" {
+            let (ms, msg) = longest.replace((0, 0));
+            log += &format!("longest message {ms} ms ({msg:#x})\n");
+        } else if step == "pane" {
+            app.preview_on = !app.preview_on;
+            app.relayout();
+            app.invalidate();
+        } else if step == "pane?" {
+            let focus = unsafe { GetFocus() };
+            log += &format!("pane {} focus {}\n", app.pane.state(), if focus == app.hwnd { "fm" } else if focus.is_invalid() { "none here" } else { "other" });
+        } else if step == "settings" {
+            crate::settings::open(app);
+        } else if let Some(n) = step.strip_prefix("other:").and_then(|n| n.parse::<usize>().ok()) {
+            // Selects an item in the other windows.
+            for_each_other_app(hwnd, |a| {
+                let n = n.min(a.tab().entries.len().saturating_sub(1));
+                a.tab_mut().sel.select_only(n);
+                a.invalidate();
+            });
+        } else if step == "ql" {
+            crate::quicklook::toggle(app);
+        } else if let Some(what) = step.strip_prefix("ql:") {
+            let t = std::time::Instant::now();
+            let r = crate::quicklook::dev(what);
+            let ms = t.elapsed().as_millis();
+            if !r.is_empty() || ms > 300 {
+                log += &format!("ql {what} [{ms} ms]: {r}\n");
+            }
         } else if step == "batchok" {
             crate::batch::apply(app);
         } else if step == "selall" {
@@ -2229,7 +2267,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     SetTimer(Some(hwnd), TIMER_CLOSE, 200, None);
                     return LRESULT(0);
                 }
-                crate::quicklook::close();
+                crate::quicklook::owner_closed(hwnd);
+                app.pane.clear();
                 crate::prefs::save(app);
                 crate::pick::closing(app);
                 let _ = DestroyWindow(hwnd);

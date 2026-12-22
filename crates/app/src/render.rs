@@ -156,7 +156,7 @@ pub fn cli(args: &[String]) -> i32 {
         // The window's Mica would be behind the chrome; the PNG shows the opaque fallback.
         app.mica = false;
         // `--desktop picture`: what the glass look would have behind it (an already blurred one).
-        if let Some(b) = arg(args, "--desktop").and_then(|p| crate::quicklook::decode_image(std::path::Path::new(p), 4096)).and_then(|(w, h, px)| c.bitmap_from_bgra(w, h, &px)) {
+        if let Some(b) = arg(args, "--desktop").and_then(|p| crate::preview::decode_image(std::path::Path::new(p), 4096)).and_then(|(w, h, px)| c.bitmap_from_bgra(w, h, &px)) {
             app.see_through = true;
             c.bitmap(&b, Rect::new(0.0, 0.0, w, h), 1.0);
         }

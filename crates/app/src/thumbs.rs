@@ -2,7 +2,6 @@
 //!
 //! Cloud placeholders only get what is already in the thumbnail cache, or an icon; their content
 //! is never read. Results come back as WM_APP_THUMB and are kept within a memory budget.
-use crate::app::App;
 use crate::fsys::wide;
 use crate::pool::Pool;
 use std::{
@@ -149,8 +148,8 @@ pub fn bucket(px: f32) -> u32 {
 /// The image for `path` at `dip` size, or None while it loads (the caller draws the icon).
 /// `own`: fm draws this item's icon, so only a real thumbnail is wanted.
 /// Returns (bitmap, width DIP, height DIP, is_thumbnail).
-pub fn image(app: &App, c: &crate::gfx::Canvas, path: &std::path::Path, mtime: u64, attrs: u32, dip: f32, own: bool) -> Option<(ID2D1Bitmap, f32, f32, bool)> {
-    if app.offscreen && app.hwnd.is_invalid() {
+pub fn image(c: &crate::gfx::Canvas, path: &std::path::Path, mtime: u64, attrs: u32, dip: f32, own: bool) -> Option<(ID2D1Bitmap, f32, f32, bool)> {
+    if crate::win::hub().is_invalid() {
         // Offscreen renders load synchronously so the PNG shows the final state.
         let key = Key { path: path.to_path_buf(), px: bucket(dip * c.scale), mtime, icon: !own, placeholder: fm_fs::attrs::is_cloud_placeholder(attrs) };
         let img = S.with(|s| match s.borrow().slots.get(&key) {
@@ -241,34 +240,6 @@ fn evict(s: &mut State) {
         }
         s.take(&k);
     }
-}
-
-/// Synchronous variant for Quick Look's fallback image (cached; placeholder-safe).
-pub fn image_blocking(c: &crate::gfx::Canvas, path: &std::path::Path, e: &crate::fsys::Entry, dip: f32, own: bool) -> Option<(ID2D1Bitmap, f32, f32)> {
-    let key = Key { path: path.to_path_buf(), px: bucket(dip * c.scale), mtime: e.modified, icon: !own, placeholder: e.is_placeholder() };
-    let (img, failed) = S.with(|s| match s.borrow().slots.get(&key) {
-        Some(Slot::Ready(img, _)) => (Some(img.clone()), false),
-        Some(Slot::Failed) => (None, true),
-        _ => (None, false),
-    });
-    if failed {
-        return None;
-    }
-    let img = match img {
-        Some(i) => i,
-        None => {
-            let Some(i) = load(path, key.px, e.is_placeholder(), key.icon) else {
-                // Remembered, so Quick Look does not ask the shell again on every paint.
-                S.with(|s| s.borrow_mut().put(key, Slot::Failed));
-                return None;
-            };
-            let i = Rc::new(i);
-            S.with(|s| s.borrow_mut().put(key, Slot::Ready(i.clone(), 0)));
-            i
-        }
-    };
-    let bmp = c.bitmap_from_bgra(img.w, img.h, &img.data)?;
-    Some((bmp, img.w as f32 / c.scale, img.h as f32 / c.scale))
 }
 
 /// Folder changed: drop failed lookups so they are retried. What is under way stays marked, or it
