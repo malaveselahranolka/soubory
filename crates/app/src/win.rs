@@ -145,6 +145,9 @@ const TIMER_DRIVES: usize = 0xD1;
 const TIMER_EXPLORER: usize = 0xE1;
 /// Hub timer: reads the Recent folder's shortcuts ahead of the first visit.
 const TIMER_RECENTS: usize = 0xE2;
+/// Hub: gives up thumbnails and icons that take too long (`watch_pools`).
+const TIMER_POOLS: usize = 0xF1;
+static POOLS_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const TIMER_FS: usize = 1;
 const TIMER_NOTE: usize = 2;
 /// A close that came during a menu, drag or shell dialog, tried again (nested()).
@@ -1069,6 +1072,13 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 crate::shell::recent_items(200);
                 Some(LRESULT(0))
             }
+            WM_TIMER if w.0 == TIMER_POOLS => {
+                if !crate::thumbs::watch() {
+                    let _ = KillTimer(Some(hwnd), TIMER_POOLS);
+                    POOLS_WATCHED.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                Some(LRESULT(0))
+            }
             WM_TIMER => {
                 crate::search::tick(w.0);
                 Some(LRESULT(0))
@@ -1482,13 +1492,24 @@ fn wants_backdrop(app: &App) -> bool {
     app.theme.glass.is_some() && crate::glass::transparency_allowed()
 }
 
+/// Shell work started in a pool: watched until it ends.
+pub fn watch_pools() {
+    let hub = hub();
+    // Setting a running timer again would put it off for as long as work keeps coming.
+    if !hub.is_invalid() && !POOLS_WATCHED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        unsafe {
+            SetTimer(Some(hub), TIMER_POOLS, 1000, None);
+        }
+    }
+}
+
 /// Frees the window's device and what was made for it; the next paint attaches again.
 fn drop_device(app: &mut App) {
     let Some(mut g) = app.gfx.take() else { return };
     if let Some(dc) = g.dc() {
         app.icons.forget_device(dc.as_raw() as usize);
+        crate::thumbs::forget_dc(dc.as_raw() as usize);
     }
-    crate::thumbs::forget_device(app);
     g.drop_device();
     app.gfx = Some(g);
 }
@@ -2181,6 +2202,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     destroy_edit(hwnd, k);
                 }
                 crate::search::forget(hwnd);
+                // fm stays resident: the window's device and bitmaps must not.
+                drop_device(app);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

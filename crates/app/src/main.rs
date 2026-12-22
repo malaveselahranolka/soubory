@@ -23,6 +23,7 @@ mod layout;
 mod paint;
 mod phosphor;
 mod pick;
+mod pool;
 mod palette;
 mod prefs;
 mod quicklook;
