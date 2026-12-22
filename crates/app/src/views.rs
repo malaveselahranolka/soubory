@@ -8,6 +8,7 @@ use crate::layout::{COL_W, INSET, ROW_H};
 use crate::sel::Selection;
 use crate::theme::{Color, Mode, Theme};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub struct Pane {
     pub dir: PathBuf,
@@ -15,20 +16,180 @@ pub struct Pane {
     pub sel: Selection,
     pub scroll: f32,
     pub icon_idx: Vec<i32>,
+    /// Since when it has nothing to show yet; None once it was listed (or could not be).
+    pub since: Option<Instant>,
+    pub error: Option<String>,
+    /// The listing under way for it (fsys::next_request), 0 for none.
+    pub req: u64,
+    /// Its drive is stuck with another reader (Tab::waiting).
+    pub waiting: bool,
+    /// To be listed by the next TIMER_PANE: a new column, or its folder changed.
+    pub due: bool,
+    /// How long its last listing took.
+    pub took: Duration,
 }
 
 impl Pane {
-    pub fn load(app: &App, dir: &Path) -> Pane {
-        let mut entries = fsys::list_dir(dir, app.prefs.show_hidden).unwrap_or_default();
-        if let Some(f) = crate::pick::filter_of(app) {
-            entries.retain(|e| crate::pick::shows(&f, e));
-        }
-        crate::search::known_sizes(&mut entries, dir);
-        let t = app.tab();
-        fsys::sort(&mut entries, t.sort, t.asc, app.prefs.folders_first);
-        let n = entries.len();
-        Pane { dir: dir.to_path_buf(), entries, sel: Selection::new(n), scroll: 0.0, icon_idx: vec![i32::MIN; n] }
+    fn new(dir: PathBuf) -> Pane {
+        Pane { dir, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, took: Duration::ZERO }
     }
+
+    /// The listing came: selection by name and scroll stay.
+    fn take(&mut self, app: &App, listed: std::io::Result<Vec<Entry>>) {
+        let selected = self.sel.first().and_then(|i| self.entries.get(i)).map(|e| e.name.clone());
+        (self.since, self.waiting, self.error) = (None, false, None);
+        self.entries = match listed {
+            Ok(mut v) => {
+                if let Some(f) = crate::pick::filter_of(app) {
+                    v.retain(|e| crate::pick::shows(&f, e));
+                }
+                crate::search::known_sizes(&mut v, &self.dir);
+                let t = app.tab();
+                fsys::sort(&mut v, t.sort, t.asc, app.prefs.folders_first);
+                v
+            }
+            Err(e) => {
+                self.error = Some(crate::app::describe_io(&e));
+                Vec::new()
+            }
+        };
+        let n = self.entries.len();
+        self.sel = Selection::new(n);
+        if let Some(i) = selected.and_then(|s| self.entries.iter().position(|e| e.name == s)) {
+            self.sel.select_only(i);
+        }
+        self.icon_idx = vec![i32::MIN; n];
+        self.scroll = self.scroll.clamp(0.0, (n as f32 * ROW_H + 8.0 - app.lay.body.h).max(0.0));
+    }
+}
+
+/// Lists the columns that are due (new, or changed on disk).
+pub const TIMER_PANE: usize = 0xB2;
+/// Arrow keys held down pass folders faster than anybody reads them: those are not listed.
+const SKIM: Duration = Duration::from_millis(100);
+/// A changed column is listed this long after the first change (longer when it lists slowly).
+const PANE_QUIET: Duration = Duration::from_millis(300);
+
+fn panes_mut(t: &mut crate::app::Tab) -> impl Iterator<Item = &mut Pane> {
+    t.cols_left.iter_mut().chain(t.col_right.as_mut())
+}
+
+/// Folders of the columns beside the active one, for the watch.
+pub fn pane_dirs(app: &App) -> Vec<PathBuf> {
+    let t = app.tab();
+    t.cols_left.iter().chain(t.col_right.as_ref()).filter(|p| !(p.due && p.since.is_some())).map(|p| p.dir.clone()).collect()
+}
+
+fn arm_panes(app: &App, after: Duration) {
+    if !app.offscreen && !app.hwnd.is_invalid() {
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(app.hwnd), TIMER_PANE, after.as_millis() as u32, None);
+        }
+    }
+}
+
+/// Starts the listing of every column that is due (TIMER_PANE).
+pub fn load_panes(app: &mut App) {
+    if app.offscreen || app.hwnd.is_invalid() {
+        let hidden = app.prefs.show_hidden;
+        let (left, right) = (std::mem::take(&mut app.tab_mut().cols_left), app.tab_mut().col_right.take());
+        let list = |mut p: Pane| {
+            if std::mem::take(&mut p.due) {
+                p.take(app, fsys::list_shown(&p.dir, hidden));
+            }
+            p
+        };
+        let (left, right) = (left.into_iter().map(&list).collect(), right.map(&list));
+        let t = app.tab_mut();
+        (t.cols_left, t.col_right) = (left, right);
+        return;
+    }
+    let due: Vec<PathBuf> = panes_mut(app.tab_mut()).filter_map(|p| (p.req == 0 && std::mem::take(&mut p.due)).then(|| p.dir.clone())).collect();
+    if due.is_empty() {
+        return;
+    }
+    // As in App::reload: watched first, listed after.
+    crate::win::watch_current(app);
+    let (hidden, hwnd) = (app.prefs.show_hidden, app.hwnd);
+    for dir in due {
+        let id = fsys::next_request();
+        let armed = crate::win::armed_for(hwnd, &dir);
+        let out = fsys::list_dir_timed(&dir, hidden, hwnd.0 as usize, id, false, move || armed.wait());
+        let Some(p) = panes_mut(app.tab_mut()).find(|p| p.dir == dir) else { continue };
+        match out {
+            fsys::ListOutcome::Late => p.req = id,
+            fsys::ListOutcome::Waiting => p.waiting = true,
+            fsys::ListOutcome::Ready(res) => finish_pane(app, &dir, res),
+        }
+    }
+    crate::win::arm_waiting(app);
+}
+
+fn finish_pane(app: &mut App, dir: &Path, res: std::io::Result<Vec<Entry>>) {
+    let t = app.tab_mut();
+    let right = t.col_right.as_ref().is_some_and(|p| p.dir == dir);
+    let slot = if right { t.col_right.take() } else { t.cols_left.iter().position(|p| p.dir == dir).map(|k| std::mem::replace(&mut t.cols_left[k], Pane::new(dir.to_path_buf()))) };
+    let Some(mut p) = slot else { return };
+    p.take(app, res);
+    let t = app.tab_mut();
+    if right {
+        t.col_right = Some(p);
+    } else if let Some(k) = t.cols_left.iter().position(|p| p.dir == dir) {
+        t.cols_left[k] = p;
+    }
+}
+
+/// A listing no tab asked for: a column's.
+pub fn pane_listed(app: &mut App, listed: fsys::DirListed) {
+    let cur = app.cur;
+    for (k, t) in app.tabs.iter_mut().enumerate() {
+        let Some(p) = panes_mut(t).find(|p| p.req != 0 && p.req == listed.id) else { continue };
+        p.req = 0;
+        p.took = listed.took;
+        if k != cur {
+            // Listed again when its tab is shown (refresh_columns).
+            p.due = true;
+            return;
+        }
+        let (dir, due, took) = (p.dir.clone(), p.due, p.took);
+        finish_pane(app, &dir, listed.result);
+        if due {
+            // It changed while it was being read.
+            arm_panes(app, PANE_QUIET.max(took * 4));
+        }
+        app.invalidate();
+        return;
+    }
+}
+
+/// A column's folder changed on disk (WM_APP_PANE).
+pub fn pane_changed(app: &mut App, dir: &Path) {
+    let Some(p) = panes_mut(app.tab_mut()).find(|p| p.dir == dir) else { return };
+    let (first, after) = (!p.due, PANE_QUIET.max(p.took * 4));
+    p.due = true;
+    // Not set again by the changes that follow: a stream of them must not hold it off.
+    if first && p.req == 0 {
+        arm_panes(app, after);
+    }
+}
+
+/// Every column is listed again: F5, the tab was hidden, hidden files or file types changed.
+pub fn refresh_columns(app: &mut App) {
+    panes_mut(app.tab_mut()).for_each(|p| p.due = true);
+    load_panes(app);
+}
+
+/// A drive that kept readers waiting answered (app::roots_answered).
+pub fn panes_answered(app: &mut App) {
+    let silent = crate::app::describe_io(&std::io::Error::from_raw_os_error(1460));
+    for p in panes_mut(app.tab_mut()) {
+        if p.waiting && fsys::dead(&p.dir) {
+            (p.waiting, p.since, p.error) = (false, None, Some(silent.clone()));
+        } else if !fsys::hung(&p.dir) && (p.waiting || p.error.as_ref() == Some(&silent)) {
+            p.due = true;
+        }
+    }
+    load_panes(app);
 }
 
 const PREVIEW_MIN: f32 = 300.0;
@@ -81,33 +242,17 @@ pub fn sync_columns(app: &mut App) {
         .filter(|p| p.is_absolute());
     let have = t.col_right.as_ref().map(|p| p.dir.clone());
     if want != have {
-        let pane = want.map(|d| Pane::load(app, &d));
-        app.tab_mut().col_right = pane;
+        thread_local!(static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
+        let quick = LAST.replace(Some(Instant::now())).is_some_and(|t| t.elapsed() < SKIM);
+        app.tab_mut().col_right = want.map(Pane::new);
+        if quick && !app.offscreen {
+            arm_panes(app, SKIM);
+        } else {
+            load_panes(app);
+        }
+        crate::win::watch_current(app);
     }
     reveal_columns(app);
-}
-
-/// Forces the right pane to reload (folder contents changed).
-pub fn refresh_columns(app: &mut App) {
-    if app.tab().view == View::Columns {
-        let t = app.tab_mut();
-        t.col_right = None;
-        let left: Vec<(PathBuf, Option<String>)> = t
-            .cols_left
-            .iter()
-            .map(|p| (p.dir.clone(), p.sel.first().map(|i| p.entries[i].name.clone())))
-            .collect();
-        let mut panes = Vec::new();
-        for (dir, sel) in left {
-            let mut p = Pane::load(app, &dir);
-            if let Some(i) = sel.and_then(|n| p.entries.iter().position(|e| e.name == n)) {
-                p.sel.select_only(i);
-            }
-            panes.push(p);
-        }
-        app.tab_mut().cols_left = panes;
-        sync_columns(app);
-    }
 }
 
 pub fn reset_columns(app: &mut App) {
@@ -126,16 +271,29 @@ fn take_active(app: &mut App) -> Pane {
         sel: std::mem::take(&mut t.sel),
         scroll: t.scroll,
         icon_idx: std::mem::take(&mut t.icon_idx),
+        since: t.since.take().filter(|_| t.loaded_dir.is_none()),
+        error: t.error.take(),
+        // A reply still on its way finds the column by its number.
+        req: t.req.take().map_or(0, |r| r.id),
+        waiting: std::mem::take(&mut t.waiting),
+        due: std::mem::take(&mut t.again),
+        took: t.took,
     }
 }
 
 fn set_active(app: &mut App, p: Pane) {
+    let hidden = app.prefs.show_hidden;
     let t = app.tab_mut();
-    t.loading = false;
-    t.error = None;
+    t.loading = p.since.is_some();
+    t.since = p.since;
+    t.loaded_dir = (p.since.is_none() && p.error.is_none()).then(|| p.dir.clone());
+    t.error = p.error;
+    t.req = (p.req != 0).then(|| crate::app::ListReq { id: p.req, dir: p.dir.clone(), hidden });
+    t.waiting = p.waiting;
+    t.again = p.due && p.req != 0;
+    t.took = p.took;
     t.pending_select = None;
     t.pending_list = None;
-    t.loaded_dir = Some(p.dir.clone());
     t.loc = Loc::Folder(p.dir);
     t.entries = p.entries;
     t.groups.clear();
@@ -145,18 +303,44 @@ fn set_active(app: &mut App, p: Pane) {
     crate::win::set_title(app);
     crate::win::watch_current(app);
     crate::search::request_sizes(app);
+    // Not asked for yet (keys faster than SKIM), or changed a moment ago.
+    if p.due && p.req == 0 {
+        app.reload(None);
+    }
+}
+
+/// Going to another column is a step in the tab's history, as going to a folder is. Columns
+/// passed in quick succession count as one step.
+fn remember(app: &mut App) {
+    thread_local!(static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
+    if !LAST.replace(Some(Instant::now())).is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
+        let t = app.tab_mut();
+        let from = (t.loc.clone(), t.focused_name());
+        t.hist.push(from);
+    }
+}
+
+/// Back or Forward to a folder that is one of the columns: that column becomes the active one.
+pub fn step_to(app: &mut App, loc: &Loc) -> bool {
+    let (Some(p), View::Columns) = (loc.folder(), app.tab().view) else { return false };
+    if let Some(k) = app.tab().cols_left.iter().position(|c| c.dir == p) {
+        activate_left(app, k);
+    } else if app.tab().col_right.as_ref().is_some_and(|c| c.dir == p) {
+        to_right(app);
+    } else {
+        return false;
+    }
+    app.invalidate();
+    true
 }
 
 /// Right arrow / click into the next column.
 pub fn column_right(app: &mut App, select_first: bool) -> bool {
-    let Some(right) = app.tab_mut().col_right.take() else { return false };
-    if right.entries.is_empty() && select_first {
-        app.tab_mut().col_right = Some(right);
+    if app.tab().col_right.as_ref().is_none_or(|r| r.entries.is_empty() && select_first) {
         return false;
     }
-    let active = take_active(app);
-    app.tab_mut().cols_left.push(active);
-    set_active(app, right);
+    remember(app);
+    to_right(app);
     if select_first && !app.tab().entries.is_empty() {
         app.tab_mut().sel.select_only(0);
     }
@@ -164,20 +348,35 @@ pub fn column_right(app: &mut App, select_first: bool) -> bool {
     true
 }
 
+fn to_right(app: &mut App) {
+    let Some(right) = app.tab_mut().col_right.take() else { return };
+    let active = take_active(app);
+    app.tab_mut().cols_left.push(active);
+    set_active(app, right);
+}
+
 /// Left arrow: back to the parent column, keeping its selection.
 pub fn column_left(app: &mut App) -> bool {
-    let Some(parent) = app.tab_mut().cols_left.pop() else { return false };
-    let active = take_active(app);
-    set_active(app, parent);
-    app.tab_mut().col_right = Some(active);
-    reveal_columns(app);
+    if app.tab().cols_left.is_empty() {
+        return false;
+    }
+    remember(app);
+    to_left(app);
     true
+}
+
+fn to_left(app: &mut App) {
+    let Some(parent) = app.tab_mut().cols_left.pop() else { return };
+    let active = take_active(app);
+    app.tab_mut().col_right = Some(active);
+    set_active(app, parent);
+    reveal_columns(app);
 }
 
 /// Makes left column `k` active (a click there).
 fn activate_left(app: &mut App, k: usize) {
     while app.tab().cols_left.len() > k {
-        column_left(app);
+        to_left(app);
     }
 }
 
@@ -234,12 +433,13 @@ pub fn col_row_rect(app: &App, k: usize, r: usize) -> Rect {
 pub fn column_click(app: &mut App, k: usize, row: Option<usize>) {
     let active = active_index(app);
     if k < active {
+        remember(app);
         activate_left(app, k);
     } else if k == active + 1 {
         column_right(app, false);
     }
     app.focus = Focus::Content;
-    match row {
+    match row.filter(|&r| r < app.tab().entries.len()) {
         Some(r) => app.tab_mut().sel.select_only(r),
         None => app.tab_mut().sel.clear(),
     }
@@ -280,6 +480,10 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             continue;
         }
         let (scroll, n) = { let p = &app.tab().cols_left[k]; (p.scroll, p.entries.len()) };
+        if n == 0 {
+            let p = &app.tab().cols_left[k];
+            empty_column(c, t, x, b.y, p.error.as_deref(), p.since, &p.dir);
+        }
         for i in visible(scroll, n, b.h) {
             let r = Rect::new(x, b.y + 4.0 + i as f32 * ROW_H - scroll, COL_W, ROW_H);
             let e = app.tab().cols_left[k].entries[i].clone();
@@ -297,14 +501,9 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
     let n = app.tab().entries.len();
     let renaming = crate::win::renaming_index(app);
     if n == 0 {
-        let msg = if app.tab().error.is_some() {
-            "Složku nelze otevřít"
-        } else if app.tab().loading {
-            "Načítání…"
-        } else {
-            "Prázdná složka"
-        };
-        c.text(msg, Rect::new(x, b.y + 12.0, COL_W, 24.0), Font::Small, t.ink3, Align::Center);
+        let tab = app.tab();
+        let waits = tab.since.filter(|_| tab.loading && tab.loaded_dir.is_none());
+        empty_column(c, t, x, b.y, tab.error.as_deref(), waits, &tab.dir());
     }
     for i in visible(app.tab().scroll, n, b.h) {
         let r = app.row_rect(i);
@@ -329,7 +528,8 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
     if app.tab().col_right.is_some() {
         let (scroll, n) = { let p = app.tab().col_right.as_ref().unwrap(); (p.scroll, p.entries.len()) };
         if n == 0 {
-            c.text("Prázdná složka", Rect::new(rx, b.y + 12.0, COL_W, 24.0), Font::Small, t.ink3, Align::Center);
+            let p = app.tab().col_right.as_ref().unwrap();
+            empty_column(c, t, rx, b.y, p.error.as_deref(), p.since, &p.dir);
         }
         for i in visible(scroll, n, b.h) {
             let r = Rect::new(rx, b.y + 4.0 + i as f32 * ROW_H - scroll, COL_W, ROW_H);
@@ -346,6 +546,18 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
         let r = Rect::new(rx, b.y, preview_w(app).max(b.r() - rx), b.h);
         preview_card(app, c, t, r, &path, &e, true);
     }
+}
+
+/// What a column without rows says: why it cannot be shown, that it waits, or that it is empty.
+fn empty_column(c: &mut Canvas, t: &Theme, x: f32, y: f32, error: Option<&str>, since: Option<Instant>, dir: &Path) {
+    let msg = match (error, since) {
+        (Some(e), _) => e,
+        // A quick listing comes before anybody could read this.
+        (None, Some(s)) if s.elapsed() < crate::win::SHOW_WAIT => return,
+        (None, Some(s)) => crate::app::waiting_for(s.elapsed(), fsys::is_remote(dir)).0,
+        (None, None) => "Prázdná složka",
+    };
+    c.text_wrapped(msg, Rect::new(x + 16.0, y + 12.0, COL_W - 32.0, 72.0), Font::Small, t.ink3, Align::Center);
 }
 
 enum Slot {
@@ -428,6 +640,9 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
     let (main, strip) = gallery_parts(app);
     c.hline(strip.x, strip.r(), strip.y, t.edge);
     let n = app.tab().entries.len();
+    if n == 0 {
+        crate::paint::empty_state(app, c, t, main);
+    }
     let focus = app.tab().sel.focus.filter(|&f| f < n).or((n > 0).then_some(0));
     if let Some(f) = focus {
         let e = app.tab().entries[f].clone();
@@ -591,6 +806,7 @@ pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
                     shell: None,
                     origin: None,
                     sized: false,
+                    label: None,
                 };
                 preview_card(app, c, t, r, &dir, &e, false);
             }
@@ -612,5 +828,62 @@ mod tests {
     fn visible_range_is_clamped() {
         assert_eq!(visible(0.0, 3, 500.0), 0..3);
         assert_eq!(visible(260.0, 5, 100.0), 5..5);
+    }
+
+    /// Going through the columns is history, a column that cannot be read says why, and a refresh
+    /// keeps its selection and scroll.
+    #[test]
+    fn columns_keep_history_errors_and_selection() {
+        let root = std::env::temp_dir().join(format!("fm-columns-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(r"a\b\c")).unwrap();
+        std::fs::create_dir_all(root.join("z")).unwrap();
+        let mut app = App::new(Loc::Folder(root.clone()));
+        app.offscreen = true;
+        app.tab_mut().view = View::Columns;
+        app.reload(None);
+        let select = |app: &mut App, name: &str| {
+            let i = app.tab().entries.iter().position(|e| e.name == name).unwrap();
+            app.tab_mut().sel.select_only(i);
+            sync_columns(app);
+        };
+        let pause = || std::thread::sleep(Duration::from_millis(410));
+        select(&mut app, "a");
+        assert_eq!(app.tab().col_right.as_ref().unwrap().entries[0].name, "b");
+        assert!(column_right(&mut app, true));
+        pause();
+        assert!(column_right(&mut app, true));
+        assert_eq!(app.tab().loc, Loc::Folder(root.join(r"a\b")));
+        app.back();
+        assert_eq!(app.tab().loc, Loc::Folder(root.join("a")));
+        assert_eq!(app.tab().cols_left.len(), 1, "the columns stay");
+        app.back();
+        assert_eq!(app.tab().loc, Loc::Folder(root.clone()));
+        assert_eq!(app.tab().focused_name().as_deref(), Some("a"));
+        app.forward();
+        assert_eq!(app.tab().loc, Loc::Folder(root.join("a")));
+        // Two quick ones are one step.
+        app.back();
+        pause();
+        column_right(&mut app, true);
+        column_right(&mut app, true);
+        app.back();
+        assert_eq!(app.tab().loc, Loc::Folder(root.clone()));
+
+        // A new sibling: the left column lists it and keeps what it had selected.
+        select(&mut app, "a");
+        column_right(&mut app, true);
+        app.tab_mut().cols_left[0].scroll = 0.0;
+        std::fs::create_dir(root.join("0")).unwrap();
+        pane_changed(&mut app, &root);
+        load_panes(&mut app);
+        let left = &app.tab().cols_left[0];
+        assert_eq!(left.entries.len(), 3);
+        assert_eq!(left.sel.first().map(|i| left.entries[i].name.as_str()), Some("a"));
+
+        // The folder in the right column goes away: said, not shown as empty.
+        std::fs::remove_dir_all(root.join(r"a\b")).unwrap();
+        refresh_columns(&mut app);
+        assert_eq!(app.tab().col_right.as_ref().unwrap().error.as_deref(), Some("Složka neexistuje nebo byla přesunuta."));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

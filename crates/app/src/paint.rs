@@ -1069,7 +1069,7 @@ fn cloud_glyph(e: &fsys::Entry) -> Option<crate::phosphor::Ico> {
     }
 }
 
-fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
+pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
     let tab = app.tab();
     let (glyph, title, hint) = match (&tab.error, &tab.loc) {
         (Some(err), _) => (
@@ -1092,11 +1092,11 @@ fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Nic nenalezeno".into(),
             "Zkuste kratší nebo jiný výraz.".into(),
         ),
-        (None, _) if tab.loading => (
-            g::SEARCH,
-            "Načítání…".into(),
-            "Síťová místa a zařízení mohou chvíli trvat.".into(),
-        ),
+        // An empty folder being refreshed still reads as empty.
+        (None, _) if tab.loading && tab.loaded_dir.is_none() => {
+            let (title, hint) = crate::app::waiting_text(tab);
+            (g::SEARCH, title.into(), hint.into())
+        }
         (None, Loc::Shell { id, .. }) if crate::shellns::is_recycle_bin(id) => (
             g::EMPTY,
             "Koš je prázdný".into(),

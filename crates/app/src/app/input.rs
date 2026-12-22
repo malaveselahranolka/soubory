@@ -583,6 +583,7 @@ impl App {
             (VK_K, true, false, false) => crate::palette::open(self),
             (VK_OEM_COMMA, true, false, false) => crate::settings::open(self),
             (VK_F5, false, false, false) => {
+                self.ask_again();
                 self.side_rows = sidebar::build(&self.prefs);
                 self.reload(None);
                 self.invalidate();

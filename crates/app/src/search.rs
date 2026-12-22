@@ -514,6 +514,7 @@ pub fn message(app: &mut App, _w: WPARAM, l: LPARAM) {
             shell: None,
             origin: None,
             sized: false,
+            label: None,
         })
         .collect();
     set_entries(app, entries);

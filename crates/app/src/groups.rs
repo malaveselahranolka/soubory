@@ -358,6 +358,7 @@ mod tests {
             shell: None,
             origin: None,
             sized: false,
+            label: None,
         }
     }
 

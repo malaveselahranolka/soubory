@@ -195,6 +195,7 @@ fn wizard(c: &mut Canvas, t: &Theme, h: f32) {
                 shell: None,
                 origin: None,
                 sized: false,
+                label: None,
             };
             if let Some(own) = fileicons::own(&e, false) {
                 fileicons::draw(c, t, own, &e, Rect::new(x, y, size, size), None, 0.12 + 0.88 * fade);

@@ -78,10 +78,11 @@ pub(crate) const C_SETTINGS: u32 = OWN + 68;
 thread_local! {
     /// Context menus that are being tracked; their owner-draw/init messages are forwarded.
     static ACTIVE: RefCell<Vec<IContextMenu>> = const { RefCell::new(Vec::new()) };
-    /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
-    /// hundreds of .lnk files is what made Recents slow; Windows rewrites one when it changes.
-    static LINKS: RefCell<std::collections::HashMap<PathBuf, (u64, Option<PathBuf>)>> = RefCell::default();
 }
+
+/// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
+/// hundreds of .lnk files is what made Recents slow; Windows rewrites one when it changes.
+static LINKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, Option<PathBuf>)>>> = std::sync::LazyLock::new(Default::default);
 
 /// Forwards menu messages (icons, lazy "Send to"/"New" submenus) to the shell while a menu is open.
 pub fn menu_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -501,6 +502,7 @@ pub fn link_target(lnk: &Path) -> Option<PathBuf> {
 // ---- Recents -------------------------------------------------------------------------------------------------
 
 /// Recently opened files from Windows' Recent folder, newest first. Folders are left out (Finder).
+/// Reads shortcuts and asks every drive they point to: on a worker.
 pub fn recent_items(limit: usize) -> Vec<Entry> {
     let Some(dir) = fsys::known_folder(&FOLDERID_Recent) else {
         return Vec::new();
@@ -515,76 +517,39 @@ pub fn recent_items(limit: usize) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut reader: Option<(IShellLinkW, IPersistFile)> = None;
-    unsafe {
-        for (opened, lnk) in links {
-            if out.len() >= limit {
+    let mut target = |opened: u64, lnk: PathBuf| -> Option<PathBuf> {
+        if let Some(t) = LINKS.lock().unwrap().get(&lnk).filter(|(m, _)| *m == opened).map(|(_, t)| t.clone()) {
+            return t;
+        }
+        if reader.is_none() {
+            let sl = unsafe { CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) }.ok()?;
+            let pf = sl.cast::<IPersistFile>().ok()?;
+            reader = Some((sl, pf));
+        }
+        let (sl, pf) = reader.as_ref()?;
+        let w = wide(&lnk.to_string_lossy());
+        let mut buf = [0u16; 1024];
+        let read = unsafe { pf.Load(PCWSTR(w.as_ptr()), STGM_READ).is_ok() && sl.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).is_ok() };
+        let n = buf.iter().position(|&c| c == 0).filter(|&n| read && n > 0);
+        let t = n.map(|n| PathBuf::from(String::from_utf16_lossy(&buf[..n])));
+        LINKS.lock().unwrap().insert(lnk, (opened, t.clone()));
+        t
+    };
+    let mut links = links.into_iter().peekable();
+    // In rounds: how many of them are files that still exist shows only when their drives answer.
+    while out.len() < limit && links.peek().is_some() {
+        let mut round = Vec::new();
+        for (opened, lnk) in links.by_ref() {
+            if let Some(t) = target(opened, lnk).filter(|t| seen.insert(t.to_string_lossy().to_lowercase())) {
+                round.push(t);
+            }
+            if round.len() >= limit {
                 break;
             }
-            let cached = LINKS.with(|c| c.borrow().get(&lnk).filter(|(m, _)| *m == opened).map(|(_, t)| t.clone()));
-            let target = match cached {
-                Some(t) => t,
-                None => {
-                    if reader.is_none() {
-                        let Ok(sl) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else {
-                            return out;
-                        };
-                        let Ok(pf) = sl.cast::<IPersistFile>() else {
-                            return out;
-                        };
-                        reader = Some((sl, pf));
-                    }
-                    let (sl, pf) = reader.as_ref().unwrap();
-                    let w = wide(&lnk.to_string_lossy());
-                    let mut buf = [0u16; 1024];
-                    let t = (pf.Load(PCWSTR(w.as_ptr()), STGM_READ).is_ok()
-                        && sl.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).is_ok())
-                    .then(|| buf.iter().position(|&c| c == 0).unwrap_or(0))
-                    .filter(|&n| n > 0)
-                    .map(|n| PathBuf::from(String::from_utf16_lossy(&buf[..n])));
-                    LINKS.with(|c| c.borrow_mut().insert(lnk.clone(), (opened, t.clone())));
-                    t
-                }
-            };
-            let Some(target) = target else {
-                continue;
-            };
-            if !seen.insert(target.to_string_lossy().to_lowercase()) || fsys::hung(&target) {
-                continue;
-            }
-            let tw = wide(&target.to_string_lossy());
-            let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
-            if GetFileAttributesExW(
-                PCWSTR(tw.as_ptr()),
-                GetFileExInfoStandard,
-                (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast(),
-            )
-            .is_err()
-            {
-                continue;
-            }
-            if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-                continue;
-            }
-            let _ = opened;
-            out.push(Entry {
-                name: target
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                is_dir: false,
-                size: ((data.nFileSizeHigh as u64) << 32) | data.nFileSizeLow as u64,
-                modified: ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
-                    | data.ftLastWriteTime.dwLowDateTime as u64,
-                created: ((data.ftCreationTime.dwHighDateTime as u64) << 32)
-                    | data.ftCreationTime.dwLowDateTime as u64,
-                attrs: data.dwFileAttributes,
-                full: Some(target),
-                shell: None,
-                origin: None,
-                sized: false,
-            });
         }
+        out.extend(fsys::entries_of(round).into_iter().filter(|e| !e.is_dir));
     }
+    out.truncate(limit);
     out
 }
 

@@ -543,7 +543,7 @@ mod tests {
     use super::*;
 
     fn entry(name: &str, dir: bool) -> Entry {
-        Entry { name: name.into(), is_dir: dir, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false }
+        Entry { name: name.into(), is_dir: dir, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None }
     }
 
     #[test]

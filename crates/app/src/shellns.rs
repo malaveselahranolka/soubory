@@ -215,6 +215,7 @@ pub fn list(owner: HWND, id: &ShellId, hidden: bool) -> std::result::Result<Vec<
                 shell,
                 origin: None,
                 sized: false,
+                label: None,
             };
             if let Some(f2) = &f2 {
                 if let Some(v) = detail(f2, child, &PKEY_SIZE) {

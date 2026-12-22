@@ -11,7 +11,7 @@ use crate::sidebar::{self, Row};
 use crate::theme::Theme;
 use std::{
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use windows::Win32::{Foundation::*, UI::Input::KeyboardAndMouse::*};
 
@@ -109,8 +109,36 @@ pub struct Tab {
     pub loaded_dir: Option<PathBuf>,
     /// Remembered `select` name while an async folder listing is in flight.
     pub pending_select: Option<String>,
+    /// The listing under way for this tab; a reply to any other request is old news.
+    pub req: Option<ListReq>,
+    /// Something changed while `req` was running: list once more after it.
+    pub again: bool,
+    /// The drive or share is stuck with another reader; listed once it answers (roots_answered).
+    pub waiting: bool,
+    /// Since when nothing could be shown (what the empty view says depends on it).
+    pub since: Option<Instant>,
+    /// How long the last listing took, from the request to the rows in place.
+    pub took: Duration,
     /// One-shot result handed back by `WM_APP_DIRLIST` for `reload` to consume.
     pub pending_list: Option<(PathBuf, std::io::Result<Vec<Entry>>)>,
+}
+
+/// A folder listing on its way. `id` 0: made before the window existed, never answered.
+pub struct ListReq {
+    pub id: u64,
+    pub dir: PathBuf,
+    pub hidden: bool,
+}
+
+/// What a place's list is kept under (Tab::loaded_dir): the folder, or a name for the lists fm
+/// makes itself on a worker. None: always listed at once, or by its own module.
+fn list_key(loc: &Loc) -> Option<PathBuf> {
+    match loc {
+        Loc::Folder(p) => Some(p.clone()),
+        Loc::Recents => Some("::recents".into()),
+        Loc::Tag(i) => Some(format!("::tag{i}").into()),
+        _ => None,
+    }
 }
 
 impl Tab {
@@ -139,6 +167,11 @@ impl Tab {
             stale: false,
             loaded_dir: None,
             pending_select: None,
+            req: None,
+            again: false,
+            waiting: false,
+            since: None,
+            took: Duration::ZERO,
             pending_list: None,
         }
     }
@@ -465,7 +498,11 @@ impl App {
         let t = self.tab_mut();
         t.loading = true;
         t.error = None;
-        t.pending_select = select.map(str::to_string);
+        t.since.get_or_insert_with(Instant::now);
+        // A plain refresh does not forget the item somebody asked to select here.
+        if let Some(s) = select {
+            t.pending_select = Some(s.to_string());
+        }
         if t.loaded_dir.as_deref() != Some(p) {
             t.entries.clear();
             t.sel = Selection::new(0);
@@ -474,10 +511,17 @@ impl App {
             t.loaded_dir = None;
             t.col_right = None;
         }
-        if !self.offscreen && !self.hwnd.is_invalid() {
-            crate::win::stop_watch(self.hwnd);
-        }
         self.relayout();
+        crate::win::arm_waiting(self);
+    }
+
+    /// F5: whatever failed, was missing or timed out before is asked again.
+    pub fn ask_again(&mut self) {
+        if let Some(p) = self.tab().loc.folder() {
+            fsys::retry(p);
+        }
+        fsys::recheck_names();
+        crate::views::refresh_columns(self);
     }
 
     /// (Re)loads the current tab's location, keeping selection by name.
@@ -487,8 +531,15 @@ impl App {
         crate::win::set_title(self);
         crate::win::sync_search_field(self);
         // A shell or slow folder listing sets it again; any other place never waits.
-        self.tab_mut().loading = false;
-        self.tab_mut().stale = false;
+        let t = self.tab_mut();
+        t.loading = false;
+        t.stale = false;
+        t.waiting = false;
+        if t.req.as_ref().is_some_and(|r| list_key(&t.loc).as_ref() != Some(&r.dir)) {
+            t.req = None;
+        }
+        // Something changed while the listing now delivered was read: one more follows it.
+        let again = t.req.is_none() && std::mem::take(&mut t.again);
         if matches!(self.tab().loc, Loc::Search { .. }) {
             let t = self.tab_mut();
             t.loaded_dir = None;
@@ -511,35 +562,76 @@ impl App {
         let show_hidden = self.prefs.show_hidden;
         let folders_first = self.prefs.folders_first;
         let file_types = crate::pick::filter_of(self);
-        let folder_res: Option<std::io::Result<Vec<Entry>>> =
-            if let Loc::Folder(p) = &self.tab().loc {
-                let p = p.clone();
-                let consumed = match self.tab_mut().pending_list.take() {
-                    Some((dir, res)) if dir == p => Some(res),
-                    _ => None,
-                };
-                match consumed {
-                    Some(res) => Some(res),
-                    None if self.offscreen => Some(fsys::list_dir(&p, show_hidden)),
-                    None if self.hwnd.is_invalid() => {
+        let started = Instant::now();
+        let mut delivered = false;
+        let listed: Option<std::io::Result<Vec<Entry>>> = if let Some(p) = list_key(&self.tab().loc) {
+            let consumed = match self.tab_mut().pending_list.take() {
+                Some((dir, res)) if dir == p => Some(res),
+                _ => None,
+            };
+            match consumed {
+                Some(res) => {
+                    delivered = true;
+                    Some(res)
+                }
+                None if self.offscreen => Some(match self.tab().loc {
+                    Loc::Recents => Ok(crate::shell::recent_items(200)),
+                    Loc::Tag(i) => Ok(fsys::entries_of(crate::tags::items_with(i))),
+                    _ => fsys::list_shown(&p, show_hidden),
+                }),
+                None if self.hwnd.is_invalid() => {
+                    self.tab_mut().req = Some(ListReq { id: 0, dir: p.clone(), hidden: show_hidden });
+                    self.mark_dir_loading(&p, select);
+                    return;
+                }
+                None => {
+                    // The same listing is under way already. It may have passed the place that
+                    // changed since, so one more follows it, instead of a second one beside it.
+                    let t = self.tab_mut();
+                    if t.req.as_ref().is_some_and(|r| r.id != 0 && r.dir == p && r.hidden == show_hidden) {
+                        t.again = true;
                         self.mark_dir_loading(&p, select);
                         return;
                     }
-                    None => match fsys::list_dir_timed(&p, show_hidden, self.hwnd.0 as usize) {
-                        fsys::ListOutcome::Ready(res) => Some(res),
-                        fsys::ListOutcome::Late => {
+                    let id = fsys::next_request();
+                    // Armed before the listing reads the folder: no change falls in between.
+                    let armed = crate::win::watch_current(self);
+                    // The rows shown stay until the new ones come: a refresh never waits for the
+                    // disk. A new place waits a moment, so a quick one opens without an empty view.
+                    let wait = select.is_some() || self.tab().loaded_dir.as_ref() != Some(&p);
+                    let hwnd = self.hwnd.0 as usize;
+                    let out = match self.tab().loc {
+                        Loc::Recents => fsys::list_place(hwnd, id, wait, || crate::shell::recent_items(200)),
+                        Loc::Tag(i) => {
+                            let tagged = crate::tags::items_with(i);
+                            fsys::list_place(hwnd, id, wait, move || fsys::entries_of(tagged))
+                        }
+                        _ => fsys::list_dir_timed(&p, show_hidden, hwnd, id, wait, move || armed.wait()),
+                    };
+                    match out {
+                        fsys::ListOutcome::Ready(res) => {
+                            self.tab_mut().req = None;
+                            Some(res)
+                        }
+                        late => {
+                            let t = self.tab_mut();
+                            t.waiting = matches!(late, fsys::ListOutcome::Waiting);
+                            t.req = (!t.waiting).then(|| ListReq { id, dir: p.clone(), hidden: show_hidden });
                             self.mark_dir_loading(&p, select);
                             return;
                         }
-                    },
+                    }
                 }
-            } else {
+            }
+        } else {
             let t = self.tab_mut();
             t.loaded_dir = None;
             t.pending_select = None;
             t.pending_list = None;
             None
         };
+        let pending = self.tab_mut().pending_select.take();
+        let select = select.or(pending.as_deref());
         // By path: names repeat in tag places and Recents (two README.md from two folders).
         let (keep, focus_path): (Vec<PathBuf>, Option<PathBuf>) = {
             let t = self.tab();
@@ -548,9 +640,10 @@ impl App {
         };
         let t = &mut self.tabs[self.cur];
         t.error = None;
+        t.since = None;
         t.resort_pending = false;
         let res: std::io::Result<Vec<Entry>> = match &t.loc {
-            Loc::Folder(_) => folder_res.unwrap(),
+            Loc::Folder(_) | Loc::Recents | Loc::Tag(_) => listed.unwrap(),
             Loc::Computer => Ok(fsys::volumes()
                 .into_iter()
                 .map(|v| Entry {
@@ -565,12 +658,8 @@ impl App {
                     origin: None,
                     // A drive carries its capacity; 0 (network, no media) is unknown.
                     sized: false,
+                    label: None,
                 })
-                .collect()),
-            Loc::Recents => Ok(crate::shell::recent_items(200)),
-            Loc::Tag(i) => Ok(crate::tags::items_with(*i)
-                .iter()
-                .filter_map(|p| fsys::entry_of(p))
                 .collect()),
             Loc::Search { .. } | Loc::Shell { .. } => Ok(Vec::new()),
         };
@@ -587,13 +676,11 @@ impl App {
                     fsys::sort(&mut v, t.sort, t.asc, folders_first);
                 }
                 t.entries = v;
-                t.loaded_dir = t.loc.folder().map(Path::to_path_buf);
-                t.pending_select = None;
+                t.loaded_dir = list_key(&t.loc);
             }
             Err(e) => {
                 t.entries.clear();
                 t.loaded_dir = None;
-                t.pending_select = None;
                 t.error = Some(describe_io(&e));
             }
         }
@@ -625,7 +712,6 @@ impl App {
         t.loaded_at = Some(Instant::now());
         self.relayout();
         if self.tab().view == View::Columns {
-            self.tab_mut().col_right = None;
             crate::views::sync_columns(self);
         }
         if select.is_some() || std::mem::take(&mut self.tab_mut().reveal_on_load) {
@@ -633,6 +719,11 @@ impl App {
         }
         crate::win::watch_current(self);
         crate::search::request_sizes(self);
+        let t = self.tab_mut();
+        t.took = if delivered { t.took + started.elapsed() } else { started.elapsed() };
+        if delivered && again {
+            crate::win::folder_changed(self);
+        }
     }
 
     /// A saved search. The search field shows its text (reload syncs it). A scoped one offers
@@ -646,6 +737,19 @@ impl App {
         self.go(Loc::Search { text, scope });
     }
 
+    /// The tab moves to another place (whoever calls lists it).
+    fn enter(&mut self, loc: Loc) {
+        if let Loc::Folder(p) = &loc {
+            // Asked for by the user: a drive that failed a while ago gets another try.
+            fsys::retry(p);
+        }
+        let t = self.tab_mut();
+        t.loc = loc;
+        t.scroll = 0.0;
+        t.pending_select = None;
+        t.since = None;
+    }
+
     pub fn go(&mut self, loc: Loc) {
         self.go_select(loc, None);
     }
@@ -657,8 +761,7 @@ impl App {
         }
         let from = (t.loc.clone(), t.focused_name());
         t.hist.push(from);
-        t.loc = loc;
-        t.scroll = 0.0;
+        self.enter(loc);
         crate::views::reset_columns(self);
         self.reload(select.as_deref());
         self.focus = Focus::Content;
@@ -671,8 +774,10 @@ impl App {
         let t = self.tab_mut();
         let cur = (t.loc.clone(), t.focused_name());
         if let Some((loc, sel)) = t.hist.back(cur) {
-            t.loc = loc;
-            t.scroll = 0.0;
+            if crate::views::step_to(self, &loc) {
+                return;
+            }
+            self.enter(loc);
             crate::views::reset_columns(self);
             self.reload(sel.as_deref());
             self.invalidate();
@@ -684,8 +789,10 @@ impl App {
         let t = self.tab_mut();
         let cur = (t.loc.clone(), t.focused_name());
         if let Some((loc, sel)) = t.hist.forward(cur) {
-            t.loc = loc;
-            t.scroll = 0.0;
+            if crate::views::step_to(self, &loc) {
+                return;
+            }
+            self.enter(loc);
             crate::views::reset_columns(self);
             self.reload(sel.as_deref());
             self.invalidate();
@@ -767,6 +874,9 @@ impl App {
                 self.search_prev = Some(scope.clone().map_or_else(|| self.tab().loc.clone(), Loc::Folder));
             }
         }
+        if let Loc::Folder(p) = &loc {
+            fsys::retry(p);
+        }
         let (view, group) = (self.tab().view, self.tab().group);
         self.tabs.insert(self.cur + 1, Tab::new(loc, view));
         self.cur += 1;
@@ -804,11 +914,12 @@ impl App {
         // replies are per window, so one that landed meanwhile was dropped or would fill this tab
         // with another tab's results (running bumps the window's generation and drops those).
         // A tag place has no watcher (renames, deletes and moves of tagged items), so it lists
-        // again too, as does a tab grouped by tags.
+        // again too, as does a tab grouped by tags. A folder is watched only while its tab is
+        // shown: it lists again as well, behind the rows it had (selection and scroll stay).
         let t = self.tab();
-        if t.stale || matches!(t.loc, Loc::Search { .. } | Loc::Tag(_)) || self.groups_by_tags() {
-            let sel = self.tab_mut().pending_select.take();
-            self.reload(sel.as_deref());
+        if t.stale || matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Tag(_)) || self.groups_by_tags() {
+            self.reload(None);
+            crate::views::refresh_columns(self);
         } else {
             crate::search::request_sizes(self);
             self.flush_deferred();
@@ -860,6 +971,7 @@ impl App {
             }
         } else {
             self.reload(None);
+            crate::views::refresh_columns(self);
         }
         self.invalidate();
     }
@@ -1149,27 +1261,77 @@ pub fn dir_listed(app: &mut App, l: LPARAM) {
     finish_dir_list(app, *listed);
 }
 
+/// A late listing arrived. Only the tab that still waits for that very request takes it; a hidden
+/// one lists again when it is shown.
 pub fn finish_dir_list(app: &mut App, listed: fsys::DirListed) {
     let cur = app.cur;
+    let mut mine = false;
     for (k, t) in app.tabs.iter_mut().enumerate() {
-        if k != cur && t.loc.folder() == Some(listed.path.as_path()) {
+        let its = t.req.as_ref().is_some_and(|r| r.id == listed.id && r.dir == listed.path || r.id == listed.id && listed.id != 0);
+        if its {
+            t.req = None;
+        }
+        if k == cur {
+            mine = its;
+        } else if its || t.loc.folder() == Some(listed.path.as_path()) {
             t.stale = true;
         }
     }
-    // Not waiting for it: the tab was listed again meanwhile, and that listing is newer.
-    if app.tab().loc.folder() != Some(listed.path.as_path()) || !app.tab().loading {
+    if !mine {
+        crate::views::pane_listed(app, listed);
         return;
     }
+    let key = list_key(&app.tab().loc).unwrap_or_default();
+    let t = app.tab_mut();
+    t.took = listed.took;
+    t.pending_list = Some((key, listed.result));
     if app.busy() {
-        let t = app.tab_mut();
-        t.pending_list = Some((listed.path, listed.result));
-        t.stale = true;
+        // The rows must not move now; flush_deferred takes it from here.
+        app.tab_mut().stale = true;
         return;
     }
-    let sel = app.tab_mut().pending_select.take();
-    app.tab_mut().pending_list = Some((listed.path, listed.result));
-    app.reload(sel.as_deref());
+    app.reload(None);
     app.invalidate();
+}
+
+/// A drive or share that kept readers waiting answered, or failed after all: the tabs and columns
+/// that waited behind it list now, or say that it does not respond.
+pub fn roots_answered(app: &mut App) {
+    let cur = app.cur;
+    for k in 0..app.tabs.len() {
+        let t = &mut app.tabs[k];
+        let Some(p) = t.loc.folder() else { continue };
+        let (dead, hung) = (fsys::dead(p), fsys::hung(p));
+        let silent = describe_io(&std::io::Error::from_raw_os_error(1460));
+        if t.waiting && dead {
+            (t.waiting, t.loading, t.since, t.error) = (false, false, None, Some(silent));
+        } else if !hung && (t.waiting || t.error == Some(silent)) {
+            t.stale = true;
+            if k == cur && !app.busy() {
+                app.reload(None);
+            }
+        }
+    }
+    crate::views::panes_answered(app);
+    app.invalidate();
+}
+
+/// What an empty view says while its listing runs: a disk that spins up or a server that does not
+/// answer is named once it takes long. (title, hint)
+pub fn waiting_text(t: &Tab) -> (&'static str, &'static str) {
+    let Some(p) = t.loc.folder() else { return ("Načítání…", "Síťová místa a zařízení mohou chvíli trvat.") };
+    let waited = t.since.map_or(Duration::ZERO, |s| s.elapsed()).max(if t.waiting { fsys::stuck_for(p) } else { Duration::ZERO });
+    waiting_for(waited, fsys::is_remote(p))
+}
+
+pub fn waiting_for(waited: Duration, remote: bool) -> (&'static str, &'static str) {
+    match (waited.as_secs(), remote) {
+        (0..3, _) => ("Načítání…", "Síťová místa a zařízení mohou chvíli trvat."),
+        (3..20, false) => ("Disk se probouzí…", "Složka se zobrazí, jakmile odpoví. Můžete se také vrátit zpět."),
+        (_, false) => ("Jednotka neodpovídá", "Odpojte ji a zkuste ji připojit znovu, nebo se vraťte zpět."),
+        (3..20, true) => ("Čeká se na server…", "Složka se zobrazí, jakmile odpoví. Můžete se také vrátit zpět."),
+        (_, true) => ("Server neodpovídá", "Zkontrolujte připojení k síti, nebo se vraťte zpět."),
+    }
 }
 
 pub fn describe_io(e: &std::io::Error) -> String {
@@ -1199,6 +1361,7 @@ mod tests {
             shell: None,
             origin: None,
             sized: false,
+            label: None,
         }
     }
 
@@ -1245,6 +1408,8 @@ mod tests {
             fsys::DirListed {
                 path: PathBuf::from(r"Q:\alpha"),
                 result: Ok(vec![test_entry("one.txt"), test_entry("beta.txt")]),
+                id: 0,
+                took: Duration::ZERO,
             },
         );
         assert!(app.tab().stale);
@@ -1288,5 +1453,71 @@ mod tests {
         assert!(app.tab().groups.is_empty());
         assert!(app.tab().loaded_dir.is_none());
         assert_eq!(app.tab().pending_select.as_deref(), Some("pick.txt"));
+    }
+
+    /// A window that lists in the background as a real one does, without one.
+    fn waiting_app(id: u64) -> App {
+        let mut app = App::new(Loc::Folder(PathBuf::from(r"Q:\alpha")));
+        app.tab_mut().req = Some(ListReq { id, dir: PathBuf::from(r"Q:\alpha"), hidden: false });
+        app
+    }
+
+    fn reply(id: u64, names: &[&str]) -> fsys::DirListed {
+        fsys::DirListed { path: PathBuf::from(r"Q:\alpha"), result: Ok(names.iter().map(|n| test_entry(n)).collect()), id, took: Duration::from_millis(5) }
+    }
+
+    #[test]
+    fn only_the_newest_listing_counts() {
+        let mut app = waiting_app(8);
+        // Asked for before hidden files were turned on; the newer one is still running.
+        finish_dir_list(&mut app, reply(7, &["old.txt"]));
+        assert!(app.tab().loading && app.tab().entries.is_empty(), "old news");
+        finish_dir_list(&mut app, reply(8, &["new.txt", "also.txt"]));
+        assert!(!app.tab().loading);
+        assert_eq!(app.tab().entries.len(), 2);
+        finish_dir_list(&mut app, reply(7, &["old.txt"]));
+        assert_eq!(app.tab().entries.len(), 2);
+    }
+
+    #[test]
+    fn a_refresh_while_loading_keeps_the_item_to_select() {
+        let mut app = waiting_app(9);
+        app.mark_dir_loading(Path::new(r"Q:\alpha"), Some("beta.txt"));
+        app.mark_dir_loading(Path::new(r"Q:\alpha"), None);
+        finish_dir_list(&mut app, reply(9, &["one.txt", "beta.txt"]));
+        assert_eq!(app.tab().focused_name().as_deref(), Some("beta.txt"));
+        assert!(app.tab().pending_select.is_none());
+        // Somewhere else it means nothing.
+        app.tab_mut().pending_select = Some("beta.txt".into());
+        app.go(Loc::Folder(PathBuf::from(r"Q:\gama")));
+        assert!(app.tab().pending_select.is_none());
+    }
+
+    #[test]
+    fn a_hidden_tab_lists_again_when_shown() {
+        let dir = std::env::temp_dir().join(format!("fm-hidden-tab-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a", "b", "c"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let mut app = App::new(Loc::Folder(dir.clone()));
+        app.offscreen = true;
+        app.reload(None);
+        app.tab_mut().sel.select_only(2);
+        app.new_tab(Loc::Computer);
+        std::fs::remove_file(dir.join("a")).unwrap();
+        std::fs::write(dir.join("d"), "").unwrap();
+        app.switch_tab(0);
+        let names: Vec<_> = app.tab().entries.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["b", "c", "d"]);
+        assert_eq!(app.tab().focused_name().as_deref(), Some("c"), "the selection stays on its item");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wait_says_what_it_waits_for() {
+        let t = |s, remote| waiting_for(Duration::from_secs(s), remote).0;
+        assert_eq!([t(1, false), t(4, false), t(30, false)], ["Načítání…", "Disk se probouzí…", "Jednotka neodpovídá"]);
+        assert_eq!([t(1, true), t(4, true), t(30, true)], ["Načítání…", "Čeká se na server…", "Server neodpovídá"]);
     }
 }

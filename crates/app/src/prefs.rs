@@ -178,6 +178,7 @@ fn adopt(app: &mut App, new: Prefs) {
     }
     if list {
         app.reload(None);
+        crate::views::refresh_columns(app);
     }
     app.invalidate();
 }
