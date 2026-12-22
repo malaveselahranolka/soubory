@@ -80,6 +80,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Ukončit Soubory", "", Act::F(crate::win::quit_all)),
     ("Vlastnosti složky", "", Act::Own(cmd::PROPS)),
     ("Otevřít umístění souboru", "", Act::Own(cmd::REVEAL)),
+    ("Sdílet…", "", Act::F(crate::share::share)),
     ("Zabalit do ZIP", "", Act::Own(cmd::PACK)),
     ("Vysypat koš…", "", Act::Own(cmd::EMPTY_BIN)),
     ("Připojit síťovou jednotku…", "", Act::Own(cmd::MAP_DRIVE)),

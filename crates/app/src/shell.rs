@@ -94,6 +94,7 @@ const C_UNPACK: u32 = OWN + 138;
 pub(crate) const C_PACK: u32 = OWN + 139;
 const C_BROWSE: u32 = OWN + 140;
 const C_DISCONNECT: u32 = OWN + 141;
+const C_SHARE: u32 = OWN + 145;
 const C_TAB_CLOSE: u32 = OWN + 142;
 const C_TAB_OTHERS: u32 = OWN + 143;
 const C_TAB_RIGHT: u32 = OWN + 144;

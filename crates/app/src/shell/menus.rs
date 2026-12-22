@@ -258,7 +258,7 @@ pub(super) fn run_shell(app: &mut App, s: &Shown, id: u32, dir: Option<PathBuf>,
 /// Verbs of a menu for items that fm offers itself, or does its own way.
 pub(super) const OWN_ITEM: &[&str] = &[
     "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "cut", "copy", "delete", "rename", "properties", "copyaspath",
-    "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "extract",
+    "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "extract", "windows.modernshare",
 ];
 /// In a shell place (a phone, a ZIP) the shell says what its items can do.
 const OWN_SHELL: &[&str] = &["open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete"];
@@ -358,6 +358,9 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                 append(m, C_UNPACK, "Rozbalit vše", false, true);
             }
             append(m, C_PACK, "Zabalit do ZIP", false, true);
+            if crate::share::can(app) {
+                append(m, C_SHARE, "Sdílet…", false, true);
+            }
         }
         sep(m);
         let hung = paths.iter().any(|p| fsys::hung(p));
@@ -386,6 +389,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_BROWSE => crate::open::browse(app, paths[0].clone()),
             C_UNPACK => crate::archive::unpack(app, paths[0].clone()),
             C_PACK => crate::archive::pack(app),
+            C_SHARE => crate::share::share(app),
             C_QUICKLOOK => crate::quicklook::toggle(app),
             C_CUT => verb_on_selection(app, "cut"),
             C_COPY => verb_on_selection(app, "copy"),

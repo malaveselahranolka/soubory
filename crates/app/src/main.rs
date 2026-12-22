@@ -35,6 +35,7 @@ mod render;
 mod search;
 mod sel;
 mod settings;
+mod share;
 mod shell;
 mod shellns;
 mod shellwin;

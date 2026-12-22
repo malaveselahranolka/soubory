@@ -41,6 +41,7 @@ dependencies = [
  "fm-fs",
  "fm-index",
  "windows",
+ "windows-collections",
  "windows-core",
  "windows-numerics",
 ]
