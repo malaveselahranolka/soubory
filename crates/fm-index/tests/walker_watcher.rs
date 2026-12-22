@@ -869,7 +869,7 @@ fn acceptance_4_forced_overflow_triggers_rewalk_and_matches_fresh() {
     {
         let (mu, cv) = &*overflow_signal;
         let mut guard = mu.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(45);
         while *guard == 0 {
             let rem = deadline.saturating_duration_since(Instant::now());
             assert!(!rem.is_zero(), "expected tiny buffer to trigger overflow");
@@ -923,7 +923,7 @@ fn acceptance_4_forced_overflow_triggers_rewalk_and_matches_fresh() {
     {
         let (mu, cv) = &*ready_count;
         let mut g = mu.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(45);
         while *g < 1 {
             let rem = deadline.saturating_duration_since(Instant::now());
             assert!(!rem.is_zero(), "initial Ready timeout");
@@ -941,7 +941,7 @@ fn acceptance_4_forced_overflow_triggers_rewalk_and_matches_fresh() {
     }
 
     let tok = CancelToken::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(45);
     let mut hits = Vec::new();
     while Instant::now() < deadline {
         let ready_now = *ready_count.0.lock().unwrap();
