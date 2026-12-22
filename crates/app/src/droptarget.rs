@@ -22,10 +22,11 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, POINT, POINTL, WPARAM},
+    Foundation::{HGLOBAL, HWND, LPARAM, POINT, POINTL, WPARAM},
     Graphics::Gdi::ScreenToClient,
     System::{
         Com::*,
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
         Ole::*,
         SystemServices::{MK_CONTROL, MK_LBUTTON, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS},
     },
@@ -787,17 +788,36 @@ pub fn hdrop_paths(d: &IDataObject) -> Vec<PathBuf> {
     }
 }
 
+/// DragQueryFileW counts from the start for every item, which takes seconds for thousands of
+/// them: the list is read directly.
 pub fn drop_files(h: HDROP) -> Vec<PathBuf> {
     unsafe {
-        let n = DragQueryFileW(h, u32::MAX, None);
-        (0..n)
-            .map(|i| {
-                let len = DragQueryFileW(h, i, None) as usize;
-                let mut buf = vec![0u16; len + 1];
-                DragQueryFileW(h, i, Some(&mut buf));
-                crate::shell::long_form(std::path::Path::new(&OsString::from_wide(&buf[..len])))
-            })
-            .collect()
+        let mem = HGLOBAL(h.0);
+        let size = GlobalSize(mem);
+        let p = GlobalLock(mem) as *const u8;
+        if p.is_null() {
+            return Vec::new();
+        }
+        let bytes = std::slice::from_raw_parts(p, size);
+        let mut out = Vec::new();
+        if size >= std::mem::size_of::<DROPFILES>() {
+            let head = (p as *const DROPFILES).read_unaligned();
+            let rest = bytes.get(head.pFiles as usize..).unwrap_or_default();
+            if head.fWide.as_bool() {
+                let text: Vec<u16> = rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                out = text.split(|&c| c == 0).take_while(|n| !n.is_empty()).map(|n| PathBuf::from(OsString::from_wide(n))).collect();
+            } else {
+                // Only very old programs.
+                let n = DragQueryFileW(h, u32::MAX, None);
+                for i in 0..n {
+                    let mut buf = vec![0u16; DragQueryFileW(h, i, None) as usize + 1];
+                    let len = DragQueryFileW(h, i, Some(&mut buf)) as usize;
+                    out.push(OsString::from_wide(&buf[..len]).into());
+                }
+            }
+        }
+        let _ = GlobalUnlock(mem);
+        out.iter().map(|p| crate::shell::long_form(p)).collect()
     }
 }
 
@@ -849,7 +869,7 @@ pub fn right_up() -> bool {
 
 /// `--dev-drop SRC WHERE HOLD_MS drop|leave [--dev-out FILE]`: drives this drop target the way
 /// OLE would (DragEnter, DragOver every 50 ms, Drop or DragLeave) without synthesizing input.
-/// WHERE is `row:N`, `tag:N`, `bin` or `empty`; SRC may name more files, split by `|`, or be `clipboard`; `menu:N`
+/// WHERE is `row:N`, `tag:N`, `side:LABEL`, `bin` or `empty`; SRC may name more files, split by `|`, or be `clipboard`; `menu:N`
 /// instead of `drop` drops with the right button and picks the Nth choice. `--dev-mods N` holds
 /// MK_ keys. Results go to FILE.
 pub fn dev(app: &mut App, args: &[String]) {
@@ -874,6 +894,10 @@ pub fn dev(app: &mut App, args: &[String]) {
         let k = app.side_rows.iter().position(|r| matches!(r, Row::Item { loc: Loc::Shell { id, .. }, .. } if crate::shellns::is_recycle_bin(id))).unwrap_or(0);
         let r = crate::paint::side_row_rect(app, k);
         (r.cx(), r.cy())
+    } else if let Some(n) = at.strip_prefix("side:") {
+        let k = app.side_rows.iter().position(|r| matches!(r, Row::Item { label, .. } if label.contains(n))).unwrap_or(0);
+        let r = crate::paint::side_row_rect(app, k);
+        (r.cx(), r.cy())
     } else {
         let b = app.lay.body;
         (b.cx(), b.b() - 8.0)
@@ -896,8 +920,9 @@ pub fn dev(app: &mut App, args: &[String]) {
     let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
     unsafe {
         let mut e = all;
+        let t0 = Instant::now();
         let _ = t.DragEnter(&data, held, pt, &mut e);
-        log += &format!("enter effect={} hl={:?}\n", e.0, app.drop_hl.map(|h| h.1));
+        log += &format!("enter effect={} hl={:?} in {} ms\n", e.0, app.drop_hl.map(|h| h.1), t0.elapsed().as_millis());
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(hold) {
             let mut msg = MSG::default();

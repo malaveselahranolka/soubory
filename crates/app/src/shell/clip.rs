@@ -88,6 +88,11 @@ pub(super) fn paste_label() -> &'static str {
 }
 
 pub fn paste(app: &mut App) {
+    paste_into(app, None);
+}
+
+/// `place`: the folder whose menu was used, otherwise what the window shows.
+pub(super) fn paste_into(app: &mut App, place: Option<PathBuf>) {
     if app.offscreen {
         return;
     }
@@ -97,7 +102,7 @@ pub fn paste(app: &mut App) {
         [i] if t.entries.get(*i).is_some_and(|e| e.is_dir && e.shell.is_none()) => Some(t.path_of(*i)),
         _ => None,
     };
-    let dir = t.loc.folder().map(Path::to_path_buf).or_else(one);
+    let dir = place.or_else(|| t.loc.folder().map(Path::to_path_buf)).or_else(one);
     let shell = if let Loc::Shell { id, .. } = &t.loc { Some(id.clone()).filter(|id| !crate::shellns::is_recycle_bin(id)) } else { None };
     if dir.is_none() && shell.is_none() {
         app.note("Sem nelze vkládat. Otevřete složku.");
@@ -288,15 +293,15 @@ pub fn is_cut(p: &Path) -> bool {
     })
 }
 
-/// How strongly an item is drawn: hidden and cut ones are pale (a cut one is still selected
-/// then, so its name must stay readable on the accent colour).
-pub fn dim(e: &Entry, path: impl FnOnce() -> PathBuf) -> f32 {
+/// How strongly an item's icon and name are drawn: hidden items are pale, of cut ones only the
+/// icon (Explorer): they are still selected then, and the name must stay readable.
+pub fn dim(e: &Entry, path: impl FnOnce() -> PathBuf) -> (f32, f32) {
     if e.is_hidden() {
-        0.55
+        (0.55, 0.55)
     } else if CUT.with(|c| !c.borrow().is_empty()) && is_cut(&path()) {
-        0.65
+        (0.5, 1.0)
     } else {
-        1.0
+        (1.0, 1.0)
     }
 }
 

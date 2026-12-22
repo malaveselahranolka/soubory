@@ -922,7 +922,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             c.round_stroke(cap, 6.0, t.focus, 1.5);
         }
         let e = app.tab().entries[i].clone();
-        let dim = crate::shell::dim(&e, || app.tab().path_of(i));
+        let (dim, faint) = crate::shell::dim(&e, || app.tab().path_of(i));
         let ink = if selected { sel_ink } else { t.ink };
         let ink2 = if selected { sel_ink } else { t.ink2 };
         let own = own_icon(app, &e);
@@ -962,7 +962,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                         nr = Rect::new(nr.x, nr.y, (right - w - 6.0 - nr.x).max(0.0), nr.h);
                     }
                     if renaming != Some(i) {
-                        c.text(e.shown(app.prefs.show_ext), nr, Font::Body, with_alpha(ink, dim), Align::Start);
+                        c.text(e.shown(app.prefs.show_ext), nr, Font::Body, with_alpha(ink, faint), Align::Start);
                     }
                 }
                 Col::Modified => c.text(
@@ -1169,7 +1169,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             c.round_stroke(r, 8.0, t.focus, 1.5);
         }
         let e = app.tab().entries[i].clone();
-        let dim = crate::shell::dim(&e, || app.tab().path_of(i));
+        let (dim, faint) = crate::shell::dim(&e, || app.tab().path_of(i));
         let (icon, name) = tiles_parts(app, i);
         let own = own_icon(app, &e);
         let path = app.tab().path_of(i);
@@ -1197,13 +1197,13 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             name_r = Rect::new(name.x, name.y, (right - w - 6.0 - name.x).max(0.0), name.h);
         }
         if renaming != Some(i) {
-            c.text(e.shown(app.prefs.show_ext), name_r, Font::Body, with_alpha(ink, dim), Align::Start);
+            c.text(e.shown(app.prefs.show_ext), name_r, Font::Body, with_alpha(ink, faint), Align::Start);
         }
         let line = |k: f32| Rect::new(name.x, name.y + 18.0 * k, name.w, 18.0);
-        c.text(&fsys::kind_name(&e), line(1.0), Font::Small, with_alpha(ink2, dim), Align::Start);
+        c.text(&fsys::kind_name(&e), line(1.0), Font::Small, with_alpha(ink2, faint), Align::Start);
         // Files show their size; folders theirs once the index has reported it.
         if e.size_known() {
-            c.text(&fsys::format_size(e.size), line(2.0), Font::Small, with_alpha(ink2, dim * 0.8), Align::Start);
+            c.text(&fsys::format_size(e.size), line(2.0), Font::Small, with_alpha(ink2, faint * 0.8), Align::Start);
         }
     }
     if under_pin {
@@ -1266,7 +1266,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             c.round_stroke(icon.inset(-6.0, -6.0), 8.0, t.focus, 1.5);
         }
         let own = own_icon(app, &e);
-        let dim = crate::shell::dim(&e, || app.tab().path_of(i));
+        let (dim, faint) = crate::shell::dim(&e, || app.tab().path_of(i));
         let path = app.tab().path_of(i);
         match thumb(app, c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
@@ -1313,7 +1313,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                 e.shown(app.prefs.show_ext),
                 text_r,
                 Font::Small,
-                with_alpha(ink, dim),
+                with_alpha(ink, faint),
                 Align::Center,
             );
         } else {
@@ -1321,7 +1321,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                 e.shown(app.prefs.show_ext),
                 text_r.inset(4.0, 1.0),
                 Font::Small,
-                with_alpha(ink, dim),
+                with_alpha(ink, faint),
                 Align::Center,
             );
         }

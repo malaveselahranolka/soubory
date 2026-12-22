@@ -127,6 +127,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                 } else if !own_verb(app, &verb, &paths) {
                     let dir = app.tab().loc.folder().map(Path::to_path_buf);
                     invoke(&cm, app.hwnd, off, dir.as_deref(), Some(pt));
+                    left_to_windows(&verb);
                 }
             }
             _ => {}
@@ -192,7 +193,9 @@ pub fn background_menu(app: &mut App, pt: POINT) {
             c if c == C_NEW_FOLDER || (NEW_FIRST..=NEW_LAST).contains(&c) => run_new_item(app, newcm.as_ref(), &dir, &before, c),
             c if (SHELL_FIRST..=SHELL_LAST).contains(&c) => {
                 if let Some(b) = &bg {
+                    let verb = verb_of(b, c - SHELL_FIRST);
                     invoke(b, app.hwnd, c - SHELL_FIRST, Some(&dir), Some(pt));
+                    left_to_windows(&verb);
                 }
             }
             c => own_command(app, c),

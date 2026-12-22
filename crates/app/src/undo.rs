@@ -459,6 +459,9 @@ fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, 
             None => {}
         }
     }
+    if r.nuked > 0 {
+        why.push("odstraněno trvale, opakovat to nepůjde".into());
+    }
     out.nuked += r.nuked;
     out.cancelled |= r.cancelled;
     out.facts.extend(r.facts.into_iter().map(|f| match f {

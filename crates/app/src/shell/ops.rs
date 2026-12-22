@@ -162,6 +162,8 @@ struct Sink {
     /// Source as the engine writes it -> its real path, target, what the target was, folder.
     open: RefCell<HashMap<PathBuf, (PathBuf, Option<PathBuf>, Option<u32>, bool)>>,
     events: RefCell<Vec<Event>>,
+    /// Items the engine said it would recycle.
+    to_bin: RefCell<HashSet<String>>,
     bar: Option<(ITaskbarList3, HWND)>,
     drawn: Cell<Option<Instant>>,
 }
@@ -233,10 +235,20 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
     fn PreDeleteItem(&self, f: u32, i: Ref<IShellItem>) -> Result<()> {
         self.pre(&i, None, &PCWSTR::null());
-        if self.kind == Kind::Recycle && f & TO_BIN == 0 {
-            return Err(Error::from_hresult(HRESULT(NO_BIN)));
+        if self.kind != Kind::Recycle {
+            return Ok(());
         }
-        Ok(())
+        let src = fs_path(&i).map(|p| long_form(&p)).unwrap_or_default();
+        if f & TO_BIN != 0 {
+            self.to_bin.borrow_mut().insert(key(&src));
+            return Ok(());
+        }
+        // Something inside a folder that was on its way to the bin: the folder did not fit (long
+        // names), and the shell has just asked and heard yes.
+        if src.ancestors().skip(1).any(|a| self.to_bin.borrow().contains(&key(a))) {
+            return Ok(());
+        }
+        Err(Error::from_hresult(HRESULT(NO_BIN)))
     }
     fn PostDeleteItem(&self, _f: u32, i: Ref<IShellItem>, hr: HRESULT, made: Ref<IShellItem>) -> Result<()> {
         self.post(&i, hr, &made);
@@ -322,7 +334,8 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
         match kind {
             Kind::Recycle => match &e.to {
                 Some(bin) if top => r.facts.push(Fact::Recycled(e.src.clone(), bin.clone())),
-                _ if top => r.nuked += 1,
+                // Deleted for good; of a folder that is gone only the folder itself counts.
+                _ if !there(&e.src) && (top || e.src.parent().is_some_and(there)) => r.nuked += 1,
                 _ => {}
             },
             Kind::Delete => {
@@ -504,7 +517,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                 .ok()
                 .filter(|b| !owner.is_invalid() && b.HrInit().is_ok())
                 .map(|b| (b, owner));
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), bar, drawn: Default::default() });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), to_bin: Default::default(), bar, drawn: Default::default() });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);

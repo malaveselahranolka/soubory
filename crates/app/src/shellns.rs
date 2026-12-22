@@ -384,7 +384,9 @@ unsafe fn show(app: &mut App, cm: &IContextMenu, pt: POINT, flags: u32) {
         if cm.QueryContextMenu(m, 0, 1, 0x7FFF, flags).is_ok() {
             let cmd = crate::shell::with_active(&[cm], || crate::shell::track(app, m, pt));
             if cmd > 0 {
+                let verb = crate::shell::verb_of(cm, cmd - 1);
                 crate::shell::invoke(cm, app.hwnd, cmd - 1, None, Some(pt));
+                crate::shell::left_to_windows(&verb);
             }
         }
         let _ = DestroyMenu(m);

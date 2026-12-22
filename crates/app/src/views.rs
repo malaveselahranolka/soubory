@@ -377,7 +377,7 @@ fn visible(scroll: f32, n: usize, h: f32) -> std::ops::Range<usize> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon: Result<crate::fileicons::Own, i32>, tags: u8, dim: f32, sel: Option<(Color, Color)>) {
+fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon: Result<crate::fileicons::Own, i32>, tags: u8, (dim, faint): (f32, f32), sel: Option<(Color, Color)>) {
     let cap = r.inset(INSET / 2.0, 1.0);
     let (ink, bg) = match sel {
         Some((fill, ink)) => {
@@ -397,7 +397,7 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
         let w = crate::paint::tag_dots(c, tags, name_r.r() - 2.0, r.cy(), bg);
         name_r = name_r.cut_right(w + 6.0);
     }
-    c.text(e.shown(app.prefs.show_ext), name_r, Font::Body, Color { a: ink.a * dim, ..ink }, Align::Start);
+    c.text(e.shown(app.prefs.show_ext), name_r, Font::Body, Color { a: ink.a * faint, ..ink }, Align::Start);
     if e.is_dir {
         c.icon(crate::paint::g::RIGHT, crate::phosphor::Weight::Bold, Rect::new(cap.r() - 20.0, r.y, 16.0, r.h), 10.0, if sel.is_some() { ink } else { t.ink3 });
     }

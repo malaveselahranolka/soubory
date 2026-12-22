@@ -214,7 +214,7 @@ pub fn pick_menu(app: &App, items: &[(String, bool)], pt: POINT) -> Option<usize
     }
 }
 
-fn verb_of(cm: &IContextMenu, offset: u32) -> String {
+pub(crate) fn verb_of(cm: &IContextMenu, offset: u32) -> String {
     let mut buf = [0u16; 128];
     unsafe {
         if cm
@@ -379,10 +379,21 @@ fn own_verb(app: &mut App, verb: &str, paths: &[PathBuf]) -> bool {
             let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else { return false };
             make_links(app.hwnd, paths.to_vec(), dir.clone(), Box::new(select_made(dir, std::time::Instant::now())));
         }
+        "paste" => paste_into(app, paths.first().cloned()),
         "properties" => properties(app),
         _ => return false,
     }
     true
+}
+
+/// A menu command that the shell or an extension carries out may have changed files (Send to,
+/// an archiver's Extract, the bin's Restore): Ctrl+Z must say so instead of reaching past it.
+pub(crate) fn left_to_windows(verb: &str) {
+    const ONLY_SHOWS: [&str; 13] = ["open", "explore", "edit", "print", "runas", "find", "properties", "play", "preview", "pin", "unpin", "windows.", "copyaspath"];
+    let v = verb.to_ascii_lowercase();
+    if !ONLY_SHOWS.iter().any(|o| v.starts_with(o)) {
+        crate::undo::barrier("příkaz z nabídky");
+    }
 }
 
 /// Puts one of the shell's drop effect formats (preferred, performed…) into a data object.
