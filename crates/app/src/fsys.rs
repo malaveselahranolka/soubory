@@ -269,7 +269,7 @@ fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
                         size: ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64,
                         modified: ft(fd.ftLastWriteTime),
                         created: ft(fd.ftCreationTime),
-                        attrs: fd.dwFileAttributes,
+                        attrs: crate::overlay::attrs(&fd),
                         name,
                         full: None,
                         shell: None,

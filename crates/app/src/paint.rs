@@ -116,6 +116,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
         View::List => list_view(app, c, &t),
         View::Tiles => tiles_view(app, c, &t),
     }
+    crate::overlay::ask(app);
     band(app, c, &t);
     if let Some(r) = crate::win::rename_rect(app) {
         let f = r.inset(-5.0, -3.0);
@@ -938,6 +939,8 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                             app.icons.draw(c, idx, ir, dim);
                         }
                     }
+                    let path = app.tab().path_of(i);
+                    crate::overlay::draw(app, c, &path, &e, ir, dim);
                     let mut nr = Rect::new(cell.x + 28.0, r.y, cell.w - 36.0, r.h);
                     let status = cloud_glyph(&e);
                     if let Some(gl) = status {
@@ -1162,7 +1165,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let path = app.tab().path_of(i);
         match thumb(app, c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
-                let is_thumb = is_thumb && !e.is_dir;
+                let is_thumb = is_thumb && !e.is_dir && !crate::overlay::is_link(&e);
                 let k = (icon.w / w).min(icon.h / h);
                 let k = if is_thumb { k } else { k.min(1.0).max(icon.w / w.max(h)) };
                 let dst = icon.center(w * k, h * k).snap(c.scale);
@@ -1173,6 +1176,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             }
             None => item_icon(app, c, t, i, &e, own, icon, if selected { sel_glyph(app, t) } else { None }, dim),
         }
+        crate::overlay::draw(app, c, &path, &e, icon, dim);
         let (ink, ink2) = if selected { (sel_ink, sel_ink) } else { (t.ink, t.ink2) };
         let mut name_r = name;
         let mask = crate::tags::mask(&path);
@@ -1269,7 +1273,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let path = app.tab().path_of(i);
         match thumb(app, c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
-                let is_thumb = is_thumb && !e.is_dir;
+                let is_thumb = is_thumb && !e.is_dir && !crate::overlay::is_link(&e);
                 let k = (icon.w / w).min(icon.h / h);
                 let k = if is_thumb { k } else { k.min(1.0).max(icon.w / w.max(h)) };
                 let r = Rect::new(icon.cx() - w * k / 2.0, icon.b() - h * k, w * k, h * k).snap(c.scale);
@@ -1281,6 +1285,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             }
             None => item_icon(app, c, t, i, &e, own, icon, None, dim),
         }
+        crate::overlay::draw(app, c, &path, &e, icon, dim);
         if renaming == Some(i) {
             continue;
         }

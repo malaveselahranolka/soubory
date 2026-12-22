@@ -288,5 +288,12 @@ fn about(e: &Entry, name: Option<String>) -> String {
     if e.is_placeholder() {
         v.push("Jen online, stáhne se při otevření".into());
     }
+    // Attributes 0x800 and 0x4000: the only place that tells them.
+    if e.attrs & 0x800 != 0 {
+        v.push("Komprimováno systémem Windows".into());
+    }
+    if e.attrs & 0x4000 != 0 {
+        v.push("Zašifrováno systémem Windows".into());
+    }
     v.join("\n")
 }

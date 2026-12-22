@@ -1902,6 +1902,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_ACTIVATE => {
                 app.active = (wparam.0 & 0xFFFF) != WA_INACTIVE as usize;
+                crate::overlay::stale();
                 app.invalidate();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }

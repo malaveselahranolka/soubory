@@ -279,8 +279,10 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             let selected = app.tab().cols_left[k].sel.is(i);
             let dir = app.tab().cols_left[k].dir.clone();
             let idx = crate::fileicons::own_in(&mut app.icons, &e, &dir, false).ok_or_else(|| cached_icon(app, &dir, &e, Slot::Left(k, i)));
-            let mask = crate::tags::mask(&e.path_in(&dir));
+            let path = e.path_in(&dir);
+            let mask = crate::tags::mask(&path);
             column_row(app, c, t, r, &e, idx, mask, if selected { Some((t.sel_inactive, t.ink)) } else { None });
+            crate::overlay::draw(app, c, &path, &e, row_icon(r), 1.0);
         }
         c.vline(x + COL_W, b.y, b.b(), t.edge);
     }
@@ -315,8 +317,10 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
         if renaming == Some(i) {
             e2.name.clear();
         }
-        let mask = crate::tags::mask(&e.path_in(&dir));
+        let path = e.path_in(&dir);
+        let mask = crate::tags::mask(&path);
         column_row(app, c, t, r, &e2, idx, mask, selected.then_some((sel_fill, sel_ink)));
+        crate::overlay::draw(app, c, &path, &e, row_icon(r), 1.0);
     }
     c.vline(x + COL_W, b.y, b.b(), t.edge);
     // Right: the selected folder's contents, or a preview of the selected file.
@@ -331,8 +335,10 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             let p = app.tab().col_right.as_ref().unwrap();
             let (e, dir) = (p.entries[i].clone(), p.dir.clone());
             let idx = crate::fileicons::own_in(&mut app.icons, &e, &dir, false).ok_or_else(|| cached_icon(app, &dir, &e, Slot::Right(i)));
-            let mask = crate::tags::mask(&e.path_in(&dir));
+            let path = e.path_in(&dir);
+            let mask = crate::tags::mask(&path);
             column_row(app, c, t, r, &e, idx, mask, None);
+            crate::overlay::draw(app, c, &path, &e, row_icon(r), 1.0);
         }
         c.vline(rx + COL_W, b.y, b.b(), t.edge);
     } else if let Some(f) = app.tab().sel.focus.filter(|&f| app.tab().sel.count() == 1 && app.tab().sel.is(f)) {
@@ -372,6 +378,11 @@ fn visible(scroll: f32, n: usize, h: f32) -> std::ops::Range<usize> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Where a column's row has its icon.
+fn row_icon(r: Rect) -> Rect {
+    Rect::new(r.x + INSET / 2.0 + 6.0, r.cy() - 8.0, 16.0, 16.0)
+}
+
 fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon: Result<crate::fileicons::Own, i32>, tags: u8, sel: Option<(Color, Color)>) {
     let cap = r.inset(INSET / 2.0, 1.0);
     let (ink, bg) = match sel {
@@ -382,7 +393,7 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
         None => (t.ink, t.card),
     };
     let dim = if e.is_hidden() { 0.55 } else { 1.0 };
-    let ir = Rect::new(cap.x + 6.0, r.cy() - 8.0, 16.0, 16.0);
+    let ir = row_icon(r);
     match icon {
         // Glyphs take the text colour on the accent fill, keep their own on the inactive one.
         Ok(o) => crate::fileicons::draw(c, t, o, e, ir, sel.filter(|s| s.0 == t.accent).map(|s| s.1), dim),
@@ -455,6 +466,7 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
                 }
             },
         }
+        crate::overlay::draw(app, c, &path, &e, r.center(48.0, 48.0), 1.0);
         if selected {
             let (fill, _) = sel_colors(app, t);
             c.round_stroke(r.inset(-4.0, -4.0), 8.0, fill, 2.5);

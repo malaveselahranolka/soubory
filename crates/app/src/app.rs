@@ -591,6 +591,7 @@ impl App {
         crate::win::sync_search_field(self);
         // A shell or slow folder listing sets it again; any other place never waits.
         self.tab_mut().loading = false;
+        crate::overlay::stale();
         self.tab_mut().stale = false;
         if matches!(self.tab().loc, Loc::Search { .. }) {
             let t = self.tab_mut();
