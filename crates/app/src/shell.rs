@@ -674,10 +674,9 @@ pub fn recent_items(limit: usize) -> Vec<Entry> {
     out
 }
 
+/// Every name in use, also those the lists leave out.
 pub fn names(dir: &Path) -> HashSet<String> {
-    fsys::list_dir(dir, true)
-        .map(|v| v.into_iter().map(|e| e.name.to_lowercase()).collect())
-        .unwrap_or_default()
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().to_lowercase()).collect()
 }
 
 pub fn created_since(dir: &Path, before: &HashSet<String>) -> Option<String> {
