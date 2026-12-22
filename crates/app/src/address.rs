@@ -70,6 +70,9 @@ pub fn enter(app: &mut App, text: &str, how: How) {
     if text.is_empty() {
         return;
     }
+    // Whatever the last address was still looking for, this one replaces it.
+    app.address.generation += 1;
+    app.address.waiting = None;
     if how == How::Here && !matches!(app.tab().loc, Loc::Search { .. }) && text == text_of(app) {
         // Enter on the place itself lists it again.
         app.ask_again();
@@ -77,7 +80,6 @@ pub fn enter(app: &mut App, text: &str, how: How) {
         return;
     }
     let cwd = app.tab().loc.folder().map(Path::to_path_buf);
-    app.address.generation += 1;
     let generation = app.address.generation;
     let from = app.tab().loc.clone();
     app.address.waiting = Some((text.clone(), Instant::now()));

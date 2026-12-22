@@ -79,7 +79,7 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         app.mouse_move(b.0, b.1);
         app.mouse_up(b.0, b.1, false, false);
         let mut all = Vec::new();
-        for_each_app(|a| all.push(a.tabs.iter().map(|t| t.loc.title()).collect::<Vec<_>>().join("|")));
+        for_each_app(|a| all.push(a.tabs.iter().map(|t| format!("{} {}{}", t.loc.title(), t.entries.len(), if t.loading { "…" } else { "" })).collect::<Vec<_>>().join("|")));
         *log += &format!("windows {all:?}\n");
     } else if step == "rect" {
         let mut r = RECT::default();
