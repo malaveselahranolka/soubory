@@ -440,8 +440,9 @@ pub unsafe fn put(target: &IDropTarget, data: &IDataObject, moving: bool) -> Res
 /// Puts items on the clipboard. On a thread that lives as long as they are there: a phone's
 /// files are read through it when they are pasted, which would hold up the windows.
 fn copy(app: &App, ids: Vec<ShellId>, cut: bool) {
-    let owner = app.hwnd.0 as isize;
+    let (owner, me) = (app.hwnd.0 as isize, crate::shell::copy_begins(app));
     let done = crate::bg::reply(app, move |app, ok: bool| {
+        crate::shell::copy_ends(me);
         app.note(match (ok, cut) {
             (true, false) => "Zkopírováno do schránky",
             (true, true) => "Vyjmuto — vložte klávesami Ctrl+V",

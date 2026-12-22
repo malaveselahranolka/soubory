@@ -108,7 +108,10 @@ pub(super) fn paste_into(app: &mut App, place: Option<PathBuf>) {
         app.note("Sem nelze vkládat. Otevřete složku.");
         return;
     }
-    if COPYING.with(|c| c.get()) != 0 {
+    // What is on the clipboard is what was copied before. (Not when its window has closed or
+    // another program copied something since.)
+    let (n, hwnd, seq) = COPYING.with(|c| c.get());
+    if n != 0 && seq == unsafe { GetClipboardSequenceNumber() } && crate::win::windows().iter().any(|h| h.0 as isize == hwnd) {
         app.note("Kopírování do schránky ještě běží. Zkuste to za chvíli.");
         return;
     }
@@ -167,9 +170,21 @@ fn use_up_cut(seq: u32, cut: &[PathBuf]) {
 }
 
 thread_local! {
-    /// The copy that waits for a slow drive (its number, 0: none). Ctrl+V would paste what was
-    /// copied before it.
-    static COPYING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The copy that waits for a slow drive or phone: its number (0: none), its window and the
+    /// clipboard's number when it began.
+    static COPYING: std::cell::Cell<(u32, isize, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+pub(crate) fn copy_begins(app: &App) -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let me = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    COPYING.with(|c| c.set((me, app.hwnd.0 as isize, unsafe { GetClipboardSequenceNumber() })));
+    me
+}
+
+/// The clipboard's number when copy `me` began; None when a later copy took its place.
+pub(crate) fn copy_ends(me: u32) -> Option<u32> {
+    COPYING.with(|c| (c.get().0 == me).then(|| c.replace((0, 0, 0)).2))
 }
 
 /// Copy ("copy") or cut ("cut") the selection, wherever its items live.
@@ -185,17 +200,10 @@ pub fn verb_on_selection(app: &mut App, verb: &'static str) {
         app.note(HUNG);
         return;
     }
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    let (me, seq) = (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), unsafe { GetClipboardSequenceNumber() });
-    COPYING.with(|c| c.set(me));
-    let (cut, asked) = (verb == "cut", paths.len());
+    let (me, cut, asked) = (copy_begins(app), verb == "cut", paths.len());
     crate::bg::run_quick(app, move || ids(&paths).lists(), move |app, found| {
         // Another copy came meanwhile, here or in another program: that one stays.
-        if COPYING.with(|c| c.get()) != me {
-            return;
-        }
-        COPYING.with(|c| c.set(0));
-        if unsafe { GetClipboardSequenceNumber() } != seq {
+        if copy_ends(me) != Some(unsafe { GetClipboardSequenceNumber() }) {
             return;
         }
         let ok = put(app.hwnd, &found, cut);
