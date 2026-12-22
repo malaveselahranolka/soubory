@@ -17,7 +17,7 @@ use std::{
     ffi::c_void,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc::{Receiver, Sender, channel},
     },
@@ -190,6 +190,13 @@ impl Preview {
         }
     }
 
+    /// Lets go of a file on the drive `root` ("E:\\"), which is to be removed.
+    pub fn leave(&mut self, root: &str) {
+        if fsys::root_key(&self.path).as_deref() == Some(root) {
+            self.clear();
+        }
+    }
+
     fn reset(&mut self) {
         self.generation += 1;
         self.bmp = None;
@@ -227,7 +234,7 @@ impl Preview {
                 let h = self.host.get_or_insert_with(|| Host::new(composed));
                 let c = |v: f32| (v * 255.0).round() as u32;
                 h.shared.ground.store(c(self.ground.r) | c(self.ground.g) << 8 | c(self.ground.b) << 16, SeqCst);
-                h.send(self.generation, Cmd::Show(Show { id: self.id, generation: self.generation, clsid, ext, path: self.path.clone(), size: (self.place.right - self.place.left, self.place.bottom - self.place.top) }));
+                h.send(self.generation, Cmd::Show(Show { _held: Held::new(&self.path), id: self.id, generation: self.generation, clsid, ext, path: self.path.clone(), size: (self.place.right - self.place.left, self.place.bottom - self.place.top) }));
                 crate::win::watch_pools();
                 Content::Loading
             }
@@ -466,7 +473,39 @@ thread_local! {
     static LEFT: RefCell<Vec<Arc<HostState>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The drives whose files handlers have open or are about to open, one entry per preview.
+static HELD: (Mutex<Vec<String>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+
+struct Held(String);
+
+impl Held {
+    fn new(p: &Path) -> Option<Held> {
+        let root = fsys::root_key(p)?;
+        HELD.0.lock().unwrap().push(root.clone());
+        Some(Held(root))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut v = HELD.0.lock().unwrap();
+        if let Some(i) = v.iter().position(|r| *r == self.0) {
+            v.swap_remove(i);
+        }
+        HELD.1.notify_all();
+    }
+}
+
+/// Waits until no handler has a file of the drive `root` open, but not longer than `limit`.
+/// Not on the UI thread. The previews must have been told to end.
+pub fn released(root: &str, limit: Duration) -> bool {
+    let v = HELD.0.lock().unwrap();
+    !HELD.1.wait_timeout_while(v, limit, |v| v.iter().any(|r| r == root)).unwrap().1.timed_out()
+}
+
 struct Show {
+    /// Goes with it, once it was unloaded or passed over.
+    _held: Option<Held>,
     id: usize,
     generation: u64,
     clsid: GUID,
@@ -972,6 +1011,21 @@ mod tests {
         assert_eq!(blocks(&one).iter().map(|r| &one[r.clone()]).collect::<String>(), one);
         assert_eq!(blocks("\n\n\n"), vec![0..3]);
         assert!(blocks("").is_empty());
+    }
+
+    #[test]
+    fn a_drive_is_free_once_its_previews_ended() {
+        let p = Path::new(r"R:\a.pdf");
+        let root = fsys::root_key(p).unwrap();
+        let (a, b) = (Held::new(p), Held::new(p));
+        let _other = Held::new(Path::new(r"S:\a.pdf"));
+        drop(a);
+        assert!(!released(&root, Duration::from_millis(20)));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(b);
+        });
+        assert!(released(&root, Duration::from_secs(5)));
     }
 
     #[test]

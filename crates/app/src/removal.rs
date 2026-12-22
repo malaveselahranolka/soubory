@@ -215,6 +215,7 @@ fn let_go(root: &str) -> impl FnOnce() + Send + 'static {
         SetTimer(Some(hub()), TIMER_AWAY, AWAY_FOR.as_millis() as u32 + 100, None);
     }
     crate::quicklook::close_on(root);
+    crate::win::for_each_app(|a| a.pane.leave(root));
     crate::search::stop_walks_on(root);
     if std::env::current_dir().is_ok_and(|d| fsys::root_key(&d).as_deref() == Some(root))
         && let Some(sys) = std::env::var_os("SystemRoot")
@@ -233,8 +234,10 @@ fn let_go(root: &str) -> impl FnOnce() + Send + 'static {
         });
     }
     let letter = root.chars().next().unwrap_or(' ');
+    let root = root.to_string();
     move || {
         close(handle);
+        crate::preview::released(&root, Duration::from_secs(2));
         for t in watches {
             let _ = t.join();
         }
