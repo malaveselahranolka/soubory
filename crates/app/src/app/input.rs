@@ -392,7 +392,8 @@ impl App {
                 crate::views::column_right(self, true);
                 self.invalidate();
             }
-            Hit::Row(i) => self.open(i, false),
+            // With Ctrl in a new tab, as Explorer.
+            Hit::Row(i) => self.open(i, !self.offscreen && crate::win::mods().0),
             Hit::Drag => crate::win::caption(self, Cap::Max),
             Hit::Empty if self.lay.tabs.is_some_and(|t| t.contains(x, y)) => {
                 let loc = self.tab().loc.clone();

@@ -725,7 +725,10 @@ fn open_as_tab(t: &crate::target::Target, near: Option<HWND>) -> bool {
     if !app.prefs.open_in_tab || app.pick.is_some() || app.sheet_open() || app.busy() || DEPTH.with(|d| d.get()) > 0 {
         return false;
     }
-    app.new_tab(loc.clone());
+    match app.tabs.iter().position(|t| t.loc == *loc) {
+        Some(i) => app.switch_tab(i),
+        None => app.new_tab(loc.clone()),
+    }
     if select.is_some() {
         app.reload(select.as_deref());
     }
@@ -1772,7 +1775,7 @@ fn xy(l: LPARAM, scale: f32) -> (f32, f32) {
     (x / scale, y / scale)
 }
 
-fn mods() -> (bool, bool, bool) {
+pub fn mods() -> (bool, bool, bool) {
     unsafe {
         (
             GetKeyState(VK_CONTROL.0 as i32) < 0,
