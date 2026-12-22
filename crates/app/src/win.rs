@@ -1345,6 +1345,9 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 "del" => VK_DELETE,
                 "enter" => VK_RETURN,
                 "esc" => VK_ESCAPE,
+                "tab" => VK_TAB,
+                "space" => VK_SPACE,
+                "right" => VK_RIGHT,
                 k if k.len() == 1 => VIRTUAL_KEY(k.to_ascii_uppercase().as_bytes()[0] as u16),
                 _ => continue,
             };

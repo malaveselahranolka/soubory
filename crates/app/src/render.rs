@@ -136,9 +136,15 @@ pub fn cli(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--cut") {
         crate::shell::set_cut(&app.tab().selected_paths());
     }
-    if let Some(m) = arg(args, "--batch").and_then(|v| v.parse::<usize>().ok()) {
+    // `--batch MODE[:FOCUS]`: the batch rename sheet (with `--kb` also its focus ring).
+    if let Some((m, f)) = arg(args, "--batch").map(|v| v.split_once(':').unwrap_or((v, "1"))) {
+        let at = |v: &str| v.parse::<usize>().unwrap_or(0);
         crate::batch::open(&mut app);
-        crate::batch::set_mode(&mut app, crate::batch::MODE[m].1);
+        crate::batch::set_mode(&mut app, crate::batch::MODE[at(m)].1);
+        if let Some(b) = &mut app.batch {
+            b.a = "Foto".into();
+            b.focus = crate::batch::TABS[at(f)];
+        }
     }
     crate::views::sync_columns(&mut app);
     if let Some(f) = arg(args, "--focus-row").and_then(|v| v.parse::<usize>().ok()) {

@@ -48,7 +48,7 @@ pub enum Control {
     Cancel,
     Ok,
 }
-const TABS: [Control; 5] = [Control::Modes, Control::A, Control::B, Control::Cancel, Control::Ok];
+pub const TABS: [Control; 5] = [Control::Modes, Control::A, Control::B, Control::Cancel, Control::Ok];
 
 impl Batch {
     fn plan(&self) -> std::rc::Rc<Plan> {
