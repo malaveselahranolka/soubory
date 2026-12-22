@@ -379,6 +379,16 @@ pub fn focus_search(app: &mut App) {
     app.invalidate();
 }
 
+/// Another part of the window takes the keyboard from the search field.
+pub fn end_search_focus(app: &mut App) {
+    if app.focus == Focus::Search {
+        app.focus = Focus::Content;
+        unsafe {
+            let _ = SetFocus(Some(app.hwnd));
+        }
+    }
+}
+
 pub fn clear_search(app: &mut App) {
     destroy_edit(app.hwnd, EditKind::Search);
     app.search_text.clear();
@@ -686,7 +696,11 @@ pub(super) unsafe fn edit_proc_inner(
                         app.invalidate();
                         return LRESULT(0);
                     }
-                    if is_char && (w.0 == 13 || w.0 == 27) {
+                    if !is_char && (vk == VK_TAB || vk == VK_F6) {
+                        crate::focus::next(app, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+                        return LRESULT(0);
+                    }
+                    if is_char && (w.0 == 13 || w.0 == 27 || w.0 == 9) {
                         return LRESULT(0);
                     }
                 }

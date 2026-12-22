@@ -235,10 +235,11 @@ pub enum Hit {
     Pick(u8),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Focus {
     Content,
-    Sidebar,
+    /// A part of the window other than the list, by keyboard (focus.rs).
+    Bar(Hit),
     Search,
 }
 

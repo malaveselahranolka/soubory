@@ -137,6 +137,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     drop_highlight(app, c, &t);
     status(app, c, &t);
     crate::pick::paint(app, c, &t);
+    crate::focus::draw(app, c, &t);
     crate::batch::paint(app, c, &t);
     crate::palette::paint(app, c, &t);
     crate::settings::paint(app, c, &t);
@@ -753,6 +754,11 @@ fn col_layout(app: &App) -> Vec<(Col, f32, f32)> {
 
 pub fn name_col_width(app: &App) -> f32 {
     col_layout(app).first().map(|c| c.2).unwrap_or(200.0)
+}
+
+pub fn header_rect(app: &App, col: Col) -> Option<Rect> {
+    let h = app.lay.header?;
+    col_layout(app).into_iter().find(|c| c.0 == col).map(|(_, x, w)| Rect::new(x, h.y, w, h.h))
 }
 
 pub fn header_hit(app: &App, x: f32) -> Option<Col> {

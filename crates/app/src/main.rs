@@ -14,6 +14,7 @@ mod brand;
 mod defaultfm;
 mod devices;
 mod droptarget;
+mod focus;
 mod fsys;
 mod geom;
 mod gfx;

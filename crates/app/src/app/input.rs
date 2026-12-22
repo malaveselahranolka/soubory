@@ -182,6 +182,9 @@ impl App {
         }
         self.pressed = h;
         self.kb = false;
+        if matches!(self.focus, Focus::Bar(_)) {
+            self.focus = Focus::Content;
+        }
         match h {
             Hit::SideResize => {
                 self.drag = Drag::Sidebar {
@@ -321,7 +324,7 @@ impl App {
             }
             Hit::More => crate::shell::more_menu(self),
             Hit::SideRow(i) => {
-                self.focus = Focus::Sidebar;
+                self.focus = Focus::Content;
                 match self.side_rows.get(i).cloned() {
                     Some(Row::Item { loc: Loc::Search { text, scope }, .. }) => self.open_search(text, scope),
                     Some(Row::Item { loc, .. }) => self.go(loc),
@@ -494,6 +497,9 @@ impl App {
             return true;
         }
         self.kb = true;
+        if crate::focus::key(self, vk, ctrl, shift, alt) {
+            return true;
+        }
         let n = self.tab().entries.len();
         let view = self.tab().view;
         let cols = if view.is_grid() { self.grid().cols as isize } else { 1 };

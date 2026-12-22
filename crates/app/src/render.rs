@@ -142,6 +142,11 @@ pub fn cli(args: &[String]) -> i32 {
     if let Some(f) = arg(args, "--focus-row").and_then(|v| v.parse::<usize>().ok()) {
         app.tab_mut().sel.focus = Some(f);
     }
+    // How many times Tab was pressed.
+    if let Some(n) = arg(args, "--focus-part").and_then(|v| v.parse::<usize>().ok()) {
+        app.relayout();
+        (0..n).for_each(|_| crate::focus::next(&mut app, false));
+    }
     if let Some(hv) = arg(args, "--hover").and_then(|v| v.parse::<usize>().ok()) {
         app.hover = Hit::Row(hv);
     }
