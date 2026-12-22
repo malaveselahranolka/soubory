@@ -1,0 +1,101 @@
+//! Work off the UI thread. Anything that can wait for a disk, a server or a shell extension runs
+//! in `work`; `done` gets its result back on the UI thread, in the window that asked.
+use crate::app::App;
+use std::any::Any;
+use std::cell::RefCell;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+/// A result arrived (hub): wparam = the job's id, lparam = the boxed result or 0.
+pub const WM_APP_BG: u32 = WM_APP + 26;
+
+type Payload = Box<dyn Any + Send>;
+type Done = Box<dyn FnOnce(&mut App, Payload)>;
+
+thread_local! {
+    static NEXT: RefCell<usize> = const { RefCell::new(1) };
+    /// Jobs under way: id, window, what to do with the result.
+    static WAITING: RefCell<Vec<(usize, isize, Done)>> = const { RefCell::new(Vec::new()) };
+    /// Results that arrived under a press, a drag or a rename (App::busy).
+    static READY: RefCell<Vec<(isize, Done, Payload)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `work` on a thread of its own (COM initialised, single-threaded apartment), then `done`
+/// in this window. `done` is dropped when the window has closed or `work` panicked, and waits
+/// while the user holds a press, drags or renames. It must check that what it was asked for is
+/// still wanted: the tab may show another place by then.
+pub fn run<T: Send + 'static>(app: &mut App, work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&mut App, T) + 'static) {
+    let hub = crate::win::hub();
+    // Tests and offscreen renders have no message loop.
+    if app.offscreen || hub.is_invalid() {
+        done(app, work());
+        return;
+    }
+    let id = NEXT.with(|n| {
+        let id = *n.borrow();
+        *n.borrow_mut() += 1;
+        id
+    });
+    let done: Done = Box::new(move |app, r| {
+        if let Ok(r) = r.downcast::<T>() {
+            done(app, *r);
+        }
+    });
+    WAITING.with(|w| w.borrow_mut().push((id, app.hwnd.0 as isize, done)));
+    let hub = hub.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        if com {
+            CoUninitialize();
+        }
+        let l = match r {
+            Ok(r) => Box::into_raw(Box::new(Box::new(r) as Payload)) as isize,
+            Err(e) => {
+                crate::prefs::log(&format!("panic in background work: {}", crate::win::panic_text(&e)));
+                0
+            }
+        };
+        if PostMessageW(Some(HWND(hub as *mut _)), WM_APP_BG, WPARAM(id), LPARAM(l)).is_err() && l != 0 {
+            drop(Box::from_raw(l as *mut Payload));
+        }
+    });
+}
+
+/// WM_APP_BG in the hub.
+pub fn arrived(w: WPARAM, l: LPARAM) {
+    let r = (l.0 != 0).then(|| unsafe { *Box::from_raw(l.0 as *mut Payload) });
+    let job = WAITING.with(|j| {
+        let mut j = j.borrow_mut();
+        j.iter().position(|x| x.0 == w.0).map(|i| j.remove(i))
+    });
+    let (Some((_, hwnd, done)), Some(r)) = (job, r) else { return };
+    let Some(app) = window(hwnd) else { return };
+    if app.busy() {
+        READY.with(|q| q.borrow_mut().push((hwnd, done, r)));
+    } else {
+        done(app, r);
+    }
+}
+
+/// Results that waited for the window's press, drag or rename to end.
+pub fn flush(app: &mut App) {
+    loop {
+        let next = READY.with(|q| {
+            let mut q = q.borrow_mut();
+            q.retain(|x| window(x.0).is_some());
+            q.iter().position(|x| x.0 == app.hwnd.0 as isize).map(|i| q.remove(i))
+        });
+        let Some((_, done, r)) = next else { return };
+        done(app, r);
+    }
+}
+
+fn window<'a>(hwnd: isize) -> Option<&'a mut App> {
+    let h = HWND(hwnd as *mut _);
+    if !crate::win::windows().contains(&h) {
+        return None;
+    }
+    unsafe { crate::win::app_of(h).as_mut() }
+}

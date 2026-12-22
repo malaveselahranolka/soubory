@@ -8,6 +8,7 @@
 
 mod app;
 mod batch;
+mod bg;
 mod brand;
 mod defaultfm;
 mod droptarget;

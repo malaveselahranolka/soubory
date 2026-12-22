@@ -989,6 +989,10 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 crate::search::index_event(w, l);
                 Some(LRESULT(0))
             }
+            crate::bg::WM_APP_BG => {
+                crate::bg::arrived(w, l);
+                Some(LRESULT(0))
+            }
             WM_APP_OPS_IDLE => {
                 quit_if_done();
                 Some(LRESULT(0))

@@ -288,6 +288,7 @@ impl App {
         if self.busy() {
             return;
         }
+        crate::bg::flush(self);
         crate::search::replay(self);
         if self.tab().stale {
             // A listing that landed under the press (shell places, drives, folders).
