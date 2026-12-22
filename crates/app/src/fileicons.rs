@@ -331,10 +331,10 @@ mod tests {
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
     fn file(name: &str) -> Entry {
-        Entry { name: name.into(), is_dir: false, size: 1, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false }
+        Entry { name: name.into(), is_dir: false, size: 1, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None }
     }
     fn dir(name: &str, attrs: u32) -> Entry {
-        Entry { name: name.into(), is_dir: true, size: 0, modified: 0, created: 0, attrs: attrs | FILE_ATTRIBUTE_DIRECTORY.0, full: None, shell: None, origin: None, sized: false }
+        Entry { name: name.into(), is_dir: true, size: 0, modified: 0, created: 0, attrs: attrs | FILE_ATTRIBUTE_DIRECTORY.0, full: None, shell: None, origin: None, sized: false, label: None }
     }
 
     #[test]

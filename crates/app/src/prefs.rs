@@ -19,7 +19,8 @@ pub fn log(line: &str) {
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _ = writeln!(f, "{secs} {line}");
+        // In one write: lines of two threads never mix.
+        let _ = f.write_all(format!("{secs} {line}\n").as_bytes());
     }
 }
 
@@ -178,6 +179,7 @@ fn adopt(app: &mut App, new: Prefs) {
     }
     if list {
         app.reload(None);
+        crate::views::refresh_columns(app);
     }
     app.invalidate();
 }

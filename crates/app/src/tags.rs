@@ -190,10 +190,10 @@ fn follow(m: &mut Map, pairs: &[(PathBuf, PathBuf)]) -> bool {
     changed
 }
 
-/// Every item carrying tag `i` that still exists.
+/// Every item carrying tag `i` (fsys::entries_of leaves out what no longer exists, off the UI
+/// thread).
 pub fn items_with(i: usize) -> Vec<PathBuf> {
-    let all: Vec<PathBuf> = with(|m| (m.values().filter(|(mask, _)| mask & (1 << i) != 0).map(|(_, p)| p.clone()).collect(), false));
-    all.into_iter().filter(|p| !crate::fsys::hung(p) && p.exists()).collect()
+    with(|m| (m.values().filter(|(mask, _)| mask & (1 << i) != 0).map(|(_, p)| p.clone()).collect(), false))
 }
 
 #[cfg(test)]

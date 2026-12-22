@@ -422,20 +422,20 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
     fn GetPatternProvider(&self, _: UIA_PATTERN_ID) -> Result<IUnknown> {
         none()
     }
-    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
+    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> { crate::health::guard(|| {
         // The window's own name and type come from the host (its title, "okno").
         Ok(match id {
             UIA_ProviderDescriptionPropertyId => VARIANT::from("fm"),
             _ => VARIANT::default(),
         })
-    }
-    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+    }) }
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> { crate::health::guard(|| {
         unsafe { UiaHostProviderFromHwnd(HWND(self.hwnd as *mut c_void)) }
-    }
+    }) }
 }
 
 impl IRawElementProviderFragment_Impl for Root_Impl {
-    fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
+    fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> { crate::health::guard(|| {
         let app = app_at(self.hwnd)?;
         let v = top_level(app);
         match direction {
@@ -443,7 +443,7 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
             NavigateDirection_LastChild => fragment(self.hwnd, v.last().cloned()),
             _ => none(), // parent and siblings: the host window's
         }
-    }
+    }) }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
         Ok(std::ptr::null_mut()) // the host window's
     }
@@ -456,13 +456,13 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
     fn SetFocus(&self) -> Result<()> {
         Ok(())
     }
-    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> { crate::health::guard(|| {
         Ok(Root { hwnd: self.hwnd }.into())
-    }
+    }) }
 }
 
 impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
-    fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
+    fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> { crate::health::guard(|| {
         let app = app_at(self.hwnd)?;
         let mut p = POINT { x: x as i32, y: y as i32 };
         unsafe {
@@ -483,11 +483,11 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             _ => None,
         };
         fragment(self.hwnd, k)
-    }
-    fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
+    }) }
+    fn GetFocus(&self) -> Result<IRawElementProviderFragment> { crate::health::guard(|| {
         let app = app_at(self.hwnd)?;
         fragment(self.hwnd, focused(app))
-    }
+    }) }
 }
 
 impl Node_Impl {
@@ -506,7 +506,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
         Ok(OPTIONS)
     }
-    fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
+    fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> { crate::health::guard(|| {
         let (app, k) = self.live()?;
         let has = match k {
             Kind::Setting(c) => {
@@ -525,8 +525,8 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             _ => false,
         };
         if has { Ok(node(self.hwnd, k).into()) } else { none() }
-    }
-    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> {
+    }) }
+    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> { crate::health::guard(|| {
         let (app, k) = self.live()?;
         let control = |c: UIA_CONTROLTYPE_ID| VARIANT::from(c.0);
         let v = match (&k, id) {
@@ -577,7 +577,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             _ => VARIANT::default(),
         };
         Ok(v)
-    }
+    }) }
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
         none()
     }
@@ -601,7 +601,7 @@ fn has_focus(app: &App) -> bool {
 }
 
 impl IRawElementProviderFragment_Impl for Node_Impl {
-    fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
+    fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> { crate::health::guard(|| {
         let (app, k) = self.live()?;
         match direction {
             NavigateDirection_Parent => match parent(&k) {
@@ -614,11 +614,11 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
             NavigateDirection_LastChild => fragment(self.hwnd, first_child(app, &k, true)),
             _ => none(),
         }
-    }
-    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+    }) }
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> { crate::health::guard(|| {
         Ok(int_array(&runtime_id(&self.kind)))
-    }
-    fn BoundingRectangle(&self) -> Result<UiaRect> {
+    }) }
+    fn BoundingRectangle(&self) -> Result<UiaRect> { crate::health::guard(|| {
         let (app, k) = self.live()?;
         let r = rect_of(app, &k);
         let r = match k {
@@ -627,22 +627,22 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
             _ => r,
         };
         Ok(screen_rect(app, r))
-    }
+    }) }
     fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
         Ok(std::ptr::null_mut())
     }
-    fn SetFocus(&self) -> Result<()> {
+    fn SetFocus(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
         post(self.hwnd, Action::Focus(k));
         Ok(())
-    }
-    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+    }) }
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> { crate::health::guard(|| {
         Ok(Root { hwnd: self.hwnd }.into())
-    }
+    }) }
 }
 
 impl ISelectionProvider_Impl for Node_Impl {
-    fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
+    fn GetSelection(&self) -> Result<*mut SAFEARRAY> { crate::health::guard(|| {
         let (app, k) = self.live()?;
         let v: Vec<IRawElementProviderSimple> = match k {
             // shortcut: at most 5000 selected items are reported; Ctrl+A in a huge folder stays fast.
@@ -655,39 +655,39 @@ impl ISelectionProvider_Impl for Node_Impl {
             _ => return Err(not_now()),
         };
         Ok(provider_array(&v))
-    }
-    fn CanSelectMultiple(&self) -> Result<BOOL> {
+    }) }
+    fn CanSelectMultiple(&self) -> Result<BOOL> { crate::health::guard(|| {
         let (_, k) = self.live()?;
         Ok((k == Kind::Content).into())
-    }
+    }) }
     fn IsSelectionRequired(&self) -> Result<BOOL> {
         Ok(false.into())
     }
 }
 
 impl ISelectionItemProvider_Impl for Node_Impl {
-    fn Select(&self) -> Result<()> {
+    fn Select(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
         post(self.hwnd, Action::Select(k, SelOp::Only));
         Ok(())
-    }
-    fn AddToSelection(&self) -> Result<()> {
+    }) }
+    fn AddToSelection(&self) -> Result<()> { crate::health::guard(|| {
         match self.live()? {
             (_, k @ Kind::Item(..)) => post(self.hwnd, Action::Select(k, SelOp::Add)),
             (app, Kind::Place(i, _)) if place_selected(app, i) => {}
             _ => return Err(not_now()), // one place at a time
         }
         Ok(())
-    }
-    fn RemoveFromSelection(&self) -> Result<()> {
+    }) }
+    fn RemoveFromSelection(&self) -> Result<()> { crate::health::guard(|| {
         match self.live()? {
             (_, k @ Kind::Item(..)) => post(self.hwnd, Action::Select(k, SelOp::Remove)),
             (app, Kind::Place(i, _)) if !place_selected(app, i) => {}
             _ => return Err(not_now()),
         }
         Ok(())
-    }
-    fn IsSelected(&self) -> Result<BOOL> {
+    }) }
+    fn IsSelected(&self) -> Result<BOOL> { crate::health::guard(|| {
         let (app, k) = self.live()?;
         Ok(match k {
             Kind::Item(i, _) => app.tab().sel.is(i),
@@ -696,8 +696,8 @@ impl ISelectionItemProvider_Impl for Node_Impl {
             _ => false,
         }
         .into())
-    }
-    fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
+    }) }
+    fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> { crate::health::guard(|| {
         let (_, k) = self.live()?;
         match k {
             Kind::Item(..) => Ok(self.simple(Kind::Content)),
@@ -705,11 +705,11 @@ impl ISelectionItemProvider_Impl for Node_Impl {
             Kind::Setting(_) => Ok(self.simple(Kind::Settings)),
             _ => none(),
         }
-    }
+    }) }
 }
 
 impl IInvokeProvider_Impl for Node_Impl {
-    fn Invoke(&self) -> Result<()> {
+    fn Invoke(&self) -> Result<()> { crate::health::guard(|| {
         let (app, k) = self.live()?;
         if let Kind::Button(h) = k {
             if !button_enabled(app, h) {
@@ -718,28 +718,28 @@ impl IInvokeProvider_Impl for Node_Impl {
         }
         post(self.hwnd, Action::Invoke(k));
         Ok(())
-    }
+    }) }
 }
 
 impl IToggleProvider_Impl for Node_Impl {
-    fn Toggle(&self) -> Result<()> {
+    fn Toggle(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
         post(self.hwnd, Action::Invoke(k));
         Ok(())
-    }
-    fn ToggleState(&self) -> Result<ToggleState> {
+    }) }
+    fn ToggleState(&self) -> Result<ToggleState> { crate::health::guard(|| {
         let (app, k) = self.live()?;
         let on = matches!(k, Kind::Setting(c) if matches!(setting(app, c), Some((_, crate::settings::Role::Check(true), _))));
         Ok(if on { ToggleState_On } else { ToggleState_Off })
-    }
+    }) }
 }
 
 impl IScrollItemProvider_Impl for Node_Impl {
-    fn ScrollIntoView(&self) -> Result<()> {
+    fn ScrollIntoView(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
         post(self.hwnd, Action::Reveal(k));
         Ok(())
-    }
+    }) }
 }
 
 // ---- actions, done on the window's own turn ---------------------------------------------------------------

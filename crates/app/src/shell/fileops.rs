@@ -196,9 +196,6 @@ pub(super) fn name_it(what: &'static str) -> After {
                 if app.tab().loc.folder() != p.parent() {
                     return;
                 }
-                if app.tab().view == View::Columns || app.tab().view == View::Gallery {
-                    app.set_view(View::List);
-                }
                 show(app, vec![p], true);
             }
             (None, Some(f)) => app.note(&format!("{what} nelze vytvořit: {}.", ops::reason(HRESULT(f.hr)))),

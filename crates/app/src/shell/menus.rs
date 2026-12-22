@@ -124,6 +124,9 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                     crate::win::begin_rename(app);
                 } else if verb.eq_ignore_ascii_case("delete") {
                     delete(app, shift);
+                } else if verb.eq_ignore_ascii_case("eject") {
+                    // The shell's own would run on this thread, which holds the drive.
+                    crate::removal::eject(app, &paths[0]);
                 } else if !own_verb(app, &verb, &paths) {
                     let dir = app.tab().loc.folder().map(Path::to_path_buf);
                     invoke(&cm, app.hwnd, off, dir.as_deref(), Some(pt));
@@ -353,15 +356,28 @@ pub(super) fn view_items(app: &App, m: HMENU) {
 /// the one on the current path checked. Opens upward from the path bar.
 pub fn crumb_menu(app: &mut App, k: usize) {
     let Some(loc) = crate::paint::crumb_path(app, k) else { return };
-    let here = crate::paint::crumb_path(app, k + 1);
-    let mut items: Vec<(String, Loc)> = match &loc {
-        Loc::Computer => fsys::volumes().into_iter().map(|v| (v.label, Loc::Folder(v.root))).collect(),
-        Loc::Folder(p) => subfolders(p, app.prefs.show_hidden),
-        _ => return,
-    };
-    if !matches!(loc, Loc::Computer) {
-        items.sort_by(|a, b| fsys::name_cmp(&a.0, &b.0));
+    match loc.clone() {
+        Loc::Computer => show_crumbs(app, k, fsys::volumes().into_iter().map(|v| (v.label, Loc::Folder(v.root))).collect()),
+        Loc::Folder(p) => {
+            let hidden = app.prefs.show_hidden;
+            let read = move || {
+                let mut items = subfolders(&p, hidden);
+                items.sort_by(|a, b| fsys::name_cmp(&a.0, &b.0));
+                items
+            };
+            // Only if the user did not go elsewhere while a slow drive answered.
+            crate::bg::run(app, read, move |app, items| {
+                if crate::paint::crumb_path(app, k).as_ref() == Some(&loc) {
+                    show_crumbs(app, k, items);
+                }
+            });
+        }
+        _ => {}
     }
+}
+
+fn show_crumbs(app: &mut App, k: usize, mut items: Vec<(String, Loc)>) {
+    let here = crate::paint::crumb_path(app, k + 1);
     // shortcut: a native menu stays usable up to about a thousand items; Explorer scrolls further.
     items.truncate(1000);
     let Some((x, y)) = crate::paint::chevron_anchor(app, k) else { return };
@@ -586,15 +602,7 @@ pub fn sidebar_menu(app: &mut App, i: usize, pt: POINT) {
             }
             C_EJECT => {
                 if let Loc::Folder(p) = &loc {
-                    if let Some(cm) = item_cm(app.hwnd, std::slice::from_ref(p)) {
-                        if let Ok(m2) = CreatePopupMenu() {
-                            let _ = cm.QueryContextMenu(m2, 0, SHELL_FIRST, SHELL_LAST, CMF_NORMAL);
-                            invoke_verb(&cm, app.hwnd, "eject");
-                            let _ = DestroyMenu(m2);
-                        }
-                    }
-                    app.side_rows = crate::sidebar::build(&app.prefs);
-                    app.invalidate();
+                    crate::removal::eject(app, p);
                 }
             }
             C_PROPS => {

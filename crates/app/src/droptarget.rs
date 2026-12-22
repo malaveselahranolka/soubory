@@ -208,7 +208,7 @@ impl IDropTarget_Impl for Target_Impl {
         keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         effect: *mut DROPEFFECT,
-    ) -> Result<()> {
+    ) -> Result<()> { crate::health::guard(|| {
         // OLE calls these from the message loop, outside wndproc: they count as one level of
         // nested() so a close during the shell's menu or dialogs waits until they return.
         let _busy = crate::win::Busy::new();
@@ -241,9 +241,9 @@ impl IDropTarget_Impl for Target_Impl {
             }
         }
         Ok(())
-    }
+    }) }
 
-    fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+    fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> { crate::health::guard(|| {
         let _busy = crate::win::Busy::new();
         let Some(app) = self.app() else { return Ok(()) };
         let allowed = unsafe { effect.as_ref().map(|e| e.0).unwrap_or(0) };
@@ -257,9 +257,9 @@ impl IDropTarget_Impl for Target_Impl {
             }
         }
         Ok(())
-    }
+    }) }
 
-    fn DragLeave(&self) -> Result<()> {
+    fn DragLeave(&self) -> Result<()> { crate::health::guard(|| {
         let _busy = crate::win::Busy::new();
         tip(None, None, 0, &Want::None);
         let (cur, helper) = ST.with(|s| {
@@ -280,7 +280,7 @@ impl IDropTarget_Impl for Target_Impl {
             end(app);
         }
         Ok(())
-    }
+    }) }
 
     fn Drop(
         &self,
@@ -288,7 +288,7 @@ impl IDropTarget_Impl for Target_Impl {
         keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         effect: *mut DROPEFFECT,
-    ) -> Result<()> {
+    ) -> Result<()> { crate::health::guard(|| {
         let _busy = crate::win::Busy::new();
         let Some(app) = self.app() else { return Ok(()) };
         let allowed = unsafe { effect.as_ref().map(|e| e.0).unwrap_or(0) };
@@ -332,7 +332,7 @@ impl IDropTarget_Impl for Target_Impl {
             app.invalidate();
         }
         Ok(())
-    }
+    }) }
 }
 
 /// Does the drop and returns what the source is told. A move is reported as done (the shell's

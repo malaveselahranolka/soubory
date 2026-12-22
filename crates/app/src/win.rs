@@ -49,13 +49,15 @@ const WM_APP_PICK: u32 = WM_APP + 23;
 pub const WM_APP_DRIVES_READY: u32 = WM_APP + 24;
 /// A late off-thread folder listing completed (fsys.rs).
 pub const WM_APP_DIRLIST: u32 = WM_APP + 25;
+/// Something fsys.rs reads off the UI thread is known now (hub): wparam = fsys::KNOWN_*.
+pub const WM_APP_KNOWN: u32 = WM_APP + 45;
 
 /// Work still running off the windows: fm's own copy/move/delete threads ([`OpGuard`]) and the
 /// shell's (a drop from Explorer, Properties, Extract All) through the process reference below.
 /// Closing the last window does not end the process while any runs, as in Explorer.
 static OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The hub for threads that cannot read the UI thread's [`hub`].
-static HUB_ANY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+pub static HUB_ANY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 fn ops_add() {
     OPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -198,6 +200,14 @@ struct Watch {
     thread: Option<std::thread::JoinHandle<()>>,
     /// Shell locations are watched through SHChangeNotifyRegister instead.
     shell: u32,
+    /// Number in WM_APP_PANE.
+    id: usize,
+    dir: PathBuf,
+    /// A column beside the active one.
+    pane: bool,
+    armed: Armed,
+    /// The first change no listing has served yet.
+    first: Option<std::time::Instant>,
 }
 
 thread_local! {
@@ -506,6 +516,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
             watch_drives(h);
             let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(h);
             crate::shell::clipboard_changed();
+            crate::health::start(h, resident);
         }
         // A test run may open a door under its own class: the resident's way into fm, tested.
         let dev_door = std::env::args().skip_while(|a| a != "--dev-door").nth(1);
@@ -551,6 +562,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         if !dev_run() && pick.is_none() {
             SetTimer(Some(hub()), TIMER_RECENTS, 3000, None);
         }
+        crate::removal::sync();
         if let Some(app) = first.and_then(|h| app_of(h).as_mut()) {
             dev_flags(app);
         }
@@ -570,6 +582,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
         crate::search::stop();
+        crate::shellwin::finish();
         msg.wParam.0 as i32
     }
 }
@@ -917,13 +930,19 @@ fn watch_drives(hub: HWND) {
 }
 
 fn drives_changed() {
-    crate::fsys::forget_volume_names();
-    let roots: Vec<PathBuf> = crate::fsys::volumes().into_iter().map(|v| v.root).collect();
-    let gone = |loc: &Loc| {
-        loc.folder().and_then(|p| p.ancestors().last()).is_some_and(|root| {
-            root.to_string_lossy().len() == 3 && !roots.iter().any(|r| r.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
-        })
-    };
+    crate::fsys::drives_changed();
+    follow_drives(crate::fsys::gone);
+    crate::removal::sync();
+}
+
+/// The drive `root` is to be ejected: every tab leaves it.
+pub fn leave_drive(root: &str) {
+    follow_drives(|p| crate::fsys::root_key(p).as_deref() == Some(root));
+}
+
+/// Sidebars, "Tento počítač" and tabs on drives that went away, in every window.
+fn follow_drives(left: impl Fn(&Path) -> bool) {
+    let gone = |loc: &Loc| loc.folder().is_some_and(&left);
     for_each_app(|a| {
         a.side_rows = crate::sidebar::build(&a.prefs);
         // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
@@ -931,6 +950,14 @@ fn drives_changed() {
         let (cur, focus) = (a.cur, a.focus);
         for i in 0..a.tabs.len() {
             let on_gone = gone(&a.tabs[i].loc);
+            // What could not be shown may be there now (another stick on that letter).
+            if !on_gone && a.tabs[i].error.is_some() {
+                a.tabs[i].stale = true;
+                if i == cur && !a.busy() {
+                    a.reload(None);
+                }
+                continue;
+            }
             if !on_gone && i != cur && matches!(a.tabs[i].loc, Loc::Computer) {
                 a.tabs[i].stale = true;
                 continue;
@@ -962,25 +989,40 @@ fn drives_changed() {
     });
 }
 
+/// Late answers of drive probes: names, icons, sizes, and whether a disc is in.
 fn drives_ready() {
-    for_each_app(|a| {
-        a.side_rows = crate::sidebar::build(&a.prefs);
-        let cur = a.cur;
-        let busy = a.busy();
-        for (i, t) in a.tabs.iter_mut().enumerate() {
-            if matches!(t.loc, Loc::Computer) && (i != cur || busy) {
-                t.stale = true;
+    follow_drives(crate::fsys::gone);
+    crate::removal::sync();
+    for_each_app(crate::app::roots_answered);
+}
+
+/// WM_APP_KNOWN: names, free space or a drive that kept everyone waiting.
+fn known(what: usize) {
+    for_each_app(|a| match what {
+        crate::fsys::KNOWN_SPACE => {
+            crate::sidebar::refresh_usage(&mut a.side_rows);
+            a.invalidate();
+        }
+        crate::fsys::KNOWN_ANSWER => crate::app::roots_answered(a),
+        crate::fsys::KNOWN_ITEMS => {
+            let places = |t: &crate::app::Tab| matches!(t.loc, Loc::Recents | Loc::Tag(_));
+            a.tabs.iter_mut().filter(|t| places(t)).for_each(|t| t.stale = true);
+            if places(a.tab()) && !a.busy() {
+                a.reload(None);
             }
         }
-        if matches!(a.tab().loc, Loc::Computer) && !busy {
-            a.reload(None);
+        _ => {
+            a.side_rows = crate::sidebar::build(&a.prefs);
+            set_title(a);
+            a.invalidate();
         }
-        set_title(a);
-        a.invalidate();
     });
 }
 
 unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg != WM_NULL {
+        crate::health::doing(msg);
+    }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         match msg {
             WM_APP_THUMB => {
@@ -1066,6 +1108,19 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 drives_ready();
                 Some(LRESULT(0))
             }
+            WM_APP_KNOWN => {
+                known(w.0);
+                Some(LRESULT(0))
+            }
+            WM_DEVICECHANGE => Some(crate::removal::device_change(w, l)),
+            crate::removal::WM_APP_REMOVAL => {
+                crate::removal::message(w, l);
+                Some(LRESULT(0))
+            }
+            WM_TIMER if w.0 == crate::removal::TIMER_AWAY => {
+                crate::removal::tick();
+                Some(LRESULT(0))
+            }
             WM_TIMER if w.0 == TIMER_DRIVES => {
                 let _ = KillTimer(Some(hwnd), TIMER_DRIVES);
                 drives_changed();
@@ -1073,7 +1128,13 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_TIMER if w.0 == TIMER_RECENTS => {
                 let _ = KillTimer(Some(hwnd), TIMER_RECENTS);
-                crate::shell::recent_items(200);
+                std::thread::spawn(|| {
+                    let com = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).is_ok();
+                    crate::shell::recent_items(200);
+                    if com {
+                        windows::Win32::System::Com::CoUninitialize();
+                    }
+                });
                 Some(LRESULT(0))
             }
             WM_TIMER => {
@@ -1250,6 +1311,29 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             if let Some(l) = loc {
                 app.go(l);
             }
+        } else if let Some(p) = step.strip_prefix("go:") {
+            app.go(Loc::Folder(PathBuf::from(p)));
+        } else if let Some(p) = step.strip_prefix("eject:") {
+            crate::removal::eject(app, Path::new(p));
+        } else if let Some(p) = step.strip_prefix("removal:").filter(|_| cfg!(debug_assertions)) {
+            #[cfg(debug_assertions)]
+            {
+                log += &crate::removal::dev(p);
+            }
+            let _ = p;
+        } else if let Some(ms) = step.strip_prefix("stall:").and_then(|n| n.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        } else if step == "crash" && cfg!(debug_assertions) {
+            unsafe { std::ptr::read_volatile(8 as *const u8) };
+        } else if step == "recents" {
+            app.go(Loc::Recents);
+        } else if let Some(n) = step.strip_prefix("tab:").and_then(|n| n.parse::<usize>().ok()) {
+            app.switch_tab(n);
+        } else if step == "state" {
+            // What is on screen now, with nothing listed for it.
+            let t = app.tab();
+            let pane = |p: &crate::views::Pane| format!("{}:{}{}{}", p.dir.file_name().unwrap_or_default().to_string_lossy(), p.entries.len(), if p.since.is_some() { " loading" } else { "" }, p.error.as_deref().unwrap_or_default());
+            log += &format!("{} {:?} n={} loading={} waiting={} says={:?} error={:?} left={:?} right={:?} title={} took={:?} req={:?} watch=[{}]\n", since_start_ms(), t.loc, t.entries.len(), t.loading, t.waiting, crate::app::waiting_text(t).0, t.error, t.cols_left.iter().map(pane).collect::<Vec<_>>(), t.col_right.as_ref().map(pane), t.loc.title(), t.took, t.req.as_ref().map(|r| r.id), watch_state(app));
         } else if let Some(spec) = step.strip_prefix("batch:") {
             // batch:Mode:a:b — opens the sheet on the selection and fills it.
             let mut it = spec.splitn(3, ':');
@@ -1338,6 +1422,10 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
 ", t.loc, names.join(" ; "), t.sel.focus.and_then(|f| t.entries.get(f)).map(|e| e.name.clone()));
         } else if step == "dump" {
             app.reload(None);
+            alive = pump(300);
+            if !alive {
+                break;
+            }
             let names: Vec<String> = app.tab().entries.iter().map(|e| e.name.clone()).collect();
             log += &format!("{} | note: {}\n", names.join(" ; "), app.status_note.as_ref().map(|n| n.0.clone()).unwrap_or_default());
         } else {
@@ -1347,7 +1435,13 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 "esc" => VK_ESCAPE,
                 "tab" => VK_TAB,
                 "space" => VK_SPACE,
+                "f2" => VK_F2,
+                "f5" => VK_F5,
+                "left" => VK_LEFT,
                 "right" => VK_RIGHT,
+                "down" => VK_DOWN,
+                "up" => VK_UP,
+                "back" => VK_BACK,
                 k if k.len() == 1 => VIRTUAL_KEY(k.to_ascii_uppercase().as_bytes()[0] as u16),
                 _ => continue,
             };
@@ -1708,6 +1802,7 @@ fn frame_thickness(hwnd: HWND) -> (i32, i32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::health::doing(msg);
     let r = {
         let _busy = Busy::new();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { wndproc_inner(hwnd, msg, wparam, lparam) }))
@@ -2124,9 +2219,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     // once the rows may move.
                     TIMER_FS if !app.busy() => {
                         let _ = KillTimer(Some(hwnd), TIMER_FS);
+                        changes_served(hwnd);
                         crate::thumbs::refresh();
                         app.reload(None);
-                        crate::views::refresh_columns(app);
                         app.invalidate();
                     }
                     TIMER_FS => {}
@@ -2140,6 +2235,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
                     TIMER_PICK => crate::pick::tick(app),
+                    crate::views::TIMER_PANE => {
+                        let _ = KillTimer(Some(hwnd), crate::views::TIMER_PANE);
+                        crate::views::load_panes(app);
+                        app.invalidate();
+                    }
+                    TIMER_WAIT => {
+                        let _ = KillTimer(Some(hwnd), TIMER_WAIT);
+                        arm_waiting(app);
+                        app.invalidate();
+                    }
                     crate::droptarget::TIMER => crate::droptarget::tick(app),
                     _ => crate::shell::timer(app, wparam.0),
                 }
@@ -2147,8 +2252,18 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_APP_FS => {
                 // Coalesce bursts (a copy of 1 000 files) into one reload.
-                SetTimer(Some(hwnd), TIMER_FS, 150, None);
+                folder_changed(app);
                 LRESULT(0)
+            }
+            WM_APP_PANE => {
+                if let Some(dir) = pane_of(hwnd, wparam.0) {
+                    crate::views::pane_changed(app, &dir);
+                }
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
+                rearm(app);
+                LRESULT(1)
             }
             WM_APP_SEARCH => {
                 crate::search::message(app, wparam, lparam);

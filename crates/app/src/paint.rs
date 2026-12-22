@@ -326,6 +326,15 @@ const TAGS_PAD: f32 = 3.0;
 /// Each sidebar row's rect relative to the sidebar's top-left, before scrolling. Tags share rows
 /// of dots (24 px targets); the spacer takes the height left over so the Recycle Bin sits at the
 /// bottom while everything fits.
+/// The drive whose eject sign in the sidebar is at `x` (a click on row `h`).
+pub fn eject_at(app: &App, h: Hit, x: f32) -> Option<std::path::PathBuf> {
+    let Hit::SideRow(k) = h else { return None };
+    match app.side_rows.get(k)? {
+        Row::Item { eject: true, loc: Loc::Folder(p), .. } if x >= app.lay.sidebar.x + side_rects(app)[k].r() - 34.0 => Some(p.clone()),
+        _ => None,
+    }
+}
+
 fn side_rects(app: &App) -> Vec<Rect> {
     let w = app.lay.sidebar.w;
     let rows = &app.side_rows;
@@ -534,14 +543,17 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
                     hover_tag = Some((*i, r));
                 }
             }
-            Row::Item { label, ico, eject, usage, .. } => {
+            Row::Item { label, ico, eject, usage, loc } => {
+                // A favourite that is not there now.
+                let away = matches!(loc, Loc::Folder(p) if crate::fsys::missing(p));
+                let ink = if away { with_alpha(ink, 0.5) } else { ink };
                 let (weight, ic) = match (selected, hc) {
                     (true, true) => (Weight::Fill, t.on_accent),
                     (true, false) => (Weight::Fill, t.accent_glyph),
                     (false, true) => (Weight::Bold, t.ink),
                     (false, false) => (Weight::Bold, t.ink2),
                 };
-                c.icon(*ico, weight, Rect::new(r.x + 8.0, r.y, 20.0, r.h), 18.0, ic);
+                c.icon(*ico, weight, Rect::new(r.x + 8.0, r.y, 20.0, r.h), 18.0, if away { with_alpha(ic, 0.5) } else { ic });
                 let mut lr = Rect::new(r.x + 36.0, r.y, r.w - 44.0, r.h);
                 if *eject {
                     c.icon(Ico::Eject, Weight::Bold, lr.right(20.0), 14.0, if selected && hc { ink } else { t.ink3 });
@@ -1069,7 +1081,7 @@ fn cloud_glyph(e: &fsys::Entry) -> Option<crate::phosphor::Ico> {
     }
 }
 
-fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
+pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
     let tab = app.tab();
     let (glyph, title, hint) = match (&tab.error, &tab.loc) {
         (Some(err), _) => (
@@ -1092,11 +1104,11 @@ fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Nic nenalezeno".into(),
             "Zkuste kratší nebo jiný výraz.".into(),
         ),
-        (None, _) if tab.loading => (
-            g::SEARCH,
-            "Načítání…".into(),
-            "Síťová místa a zařízení mohou chvíli trvat.".into(),
-        ),
+        // An empty folder being refreshed still reads as empty.
+        (None, _) if tab.loading && tab.loaded_dir.is_none() => {
+            let (title, hint) = crate::app::waiting_text(tab);
+            (g::SEARCH, title.into(), hint.into())
+        }
         (None, Loc::Shell { id, .. }) if crate::shellns::is_recycle_bin(id) => (
             g::EMPTY,
             "Koš je prázdný".into(),
@@ -1506,6 +1518,10 @@ pub fn status_text(app: &App) -> String {
     let tab = app.tab();
     let n = tab.entries.len();
     let sel = tab.sel.count();
+    // Nothing is known about a folder that is still being listed or failed: not even "0 položek".
+    if n == 0 && tab.loc.folder().is_some() && (tab.loading || tab.error.is_some()) {
+        return String::new();
+    }
     let items = |n: usize| match n {
         1 => "1 položka".to_string(),
         2..=4 => format!("{n} položky"),

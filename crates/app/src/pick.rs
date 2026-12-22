@@ -199,12 +199,21 @@ fn read_request(h: HANDLE) -> Option<Request> {
     }
 }
 
+/// Is `p` a folder? The window opens within half a second whatever its drive does: a drive that has
+/// not answered by then counts as one that has it, and the window shows that it waits.
+fn is_folder(p: &std::path::Path) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = p.to_path_buf();
+    std::thread::spawn(move || tx.send(p.is_dir()));
+    rx.recv_timeout(Duration::from_millis(500)).unwrap_or(true)
+}
+
 /// SetFolder, else the last picker's folder, else SetDefaultFolder, else Documents (Windows' order).
 fn start_loc(req: &Request, last: Option<PathBuf>) -> Loc {
     [Some(PathBuf::from(&req.folder)), last, Some(PathBuf::from(&req.default_folder))]
         .into_iter()
         .flatten()
-        .find(|p| p.is_absolute() && p.is_dir())
+        .find(|p| p.is_absolute() && is_folder(p))
         .or_else(|| crate::fsys::known_folder(&FOLDERID_Documents))
         .map_or(Loc::Computer, Loc::Folder)
 }
@@ -543,7 +552,7 @@ mod tests {
     use super::*;
 
     fn entry(name: &str, dir: bool) -> Entry {
-        Entry { name: name.into(), is_dir: dir, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false }
+        Entry { name: name.into(), is_dir: dir, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None }
     }
 
     #[test]

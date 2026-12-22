@@ -262,6 +262,8 @@ impl App {
         }
         if h != pressed {
             self.invalidate();
+        } else if let Some(root) = crate::paint::eject_at(self, h, x) {
+            crate::removal::eject(self, &root);
         } else {
             self.activate(h);
             if self.prefs.single_click && matches!(h, Hit::Row(_)) && !ctrl && !shift {
@@ -579,6 +581,7 @@ impl App {
             (VK_K, true, false, false) => crate::palette::open(self),
             (VK_OEM_COMMA, true, false, false) => crate::settings::open(self),
             (VK_F5, false, false, false) => {
+                self.ask_again();
                 self.side_rows = sidebar::build(&self.prefs);
                 self.reload(None);
                 self.invalidate();
@@ -660,7 +663,7 @@ impl App {
         }
         let prefix = self.tsel.push(ch, Instant::now());
         let t = self.tab();
-        let names: Vec<&str> = t.entries.iter().map(|e| e.name.as_str()).collect();
+        let names: Vec<&str> = t.entries.iter().map(|e| e.label.as_ref().unwrap_or(&e.name).as_str()).collect();
         if let Some(i) = TypeSelect::find(&prefix, &names, t.sel.focus) {
             self.tab_mut().sel.select_only(i);
             self.reveal_focus();

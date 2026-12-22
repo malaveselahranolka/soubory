@@ -6,8 +6,8 @@ use std::{
     ffi::c_void,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicIsize, AtomicU64, Ordering as AtomicOrdering},
+        Arc, Condvar, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering as AtomicOrdering},
     },
     time::{Duration, Instant},
 };
@@ -25,6 +25,8 @@ use windows::{
 const PROBE_DEADLINE: Duration = Duration::from_millis(300);
 const DIR_DEADLINE: Duration = Duration::from_millis(200);
 const HUNG_AFTER: Duration = Duration::from_secs(3);
+/// Time one listing may spend on localized folder names.
+const LABELS_FOR: Duration = Duration::from_millis(300);
 
 /// Drive root (`"X:\\"`, uppercase) or UNC share (`"\\\\server\\share"`, lowercase); `None` otherwise.
 pub(crate) fn root_key(p: &Path) -> Option<String> {
@@ -49,6 +51,13 @@ pub(crate) fn root_key(p: &Path) -> Option<String> {
     }
 }
 
+/// FM_FAKE_EXTERNAL=D: makes the drive look like one on a USB cable; "Vysunout" then only
+/// pretends (removal.rs).
+#[cfg(debug_assertions)]
+pub fn fake_external(root: &str) -> bool {
+    std::env::var("FM_FAKE_EXTERNAL").is_ok_and(|v| root.get(..2).is_some_and(|d| d.eq_ignore_ascii_case(&v)))
+}
+
 #[cfg(debug_assertions)]
 fn maybe_fake_hang(p: &Path) {
     let Some(val) = std::env::var_os("FM_FAKE_HANG") else {
@@ -71,7 +80,9 @@ fn maybe_fake_hang(p: &Path) {
         norm.as_deref() == Some(target.as_str())
     });
     if hit {
-        std::thread::sleep(Duration::from_secs(60));
+        // A disk that only needs a while to spin up: FM_FAKE_HANG_MS=5000.
+        let ms = std::env::var("FM_FAKE_HANG_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(60_000);
+        std::thread::sleep(Duration::from_millis(ms));
     }
 }
 
@@ -89,9 +100,33 @@ fn fake_dead(p: &Path) -> bool {
     hit
 }
 
-/// Local drives whose read stalled past HUNG_AFTER and then failed. A dying USB stick fails every
-/// read only after a long retry, so it is not read again until the next drive event.
-static DEAD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Local drives whose read stalled past HUNG_AFTER and then failed, and when. A dying USB stick
+/// fails every read only after a long retry, so for a while nothing reads it on its own; a drive
+/// event, F5 and going to a folder there ([`retry`]) ask it again.
+static DEAD: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+const DEAD_FOR: Duration = Duration::from_secs(30);
+
+fn is_dead(key: &str) -> bool {
+    DEAD.lock().unwrap().iter().any(|(k, at)| k == key && at.elapsed() < DEAD_FOR)
+}
+
+/// Its drive stalled and then failed a moment ago.
+pub fn dead(p: &Path) -> bool {
+    root_key(p).is_some_and(|k| is_dead(&k))
+}
+
+/// The user asks for `p` again: its drive gets another try, however it failed last time.
+pub fn retry(p: &Path) {
+    if let Some(k) = root_key(p) {
+        DEAD.lock().unwrap().retain(|d| d.0 != k);
+    }
+}
+
+/// The device itself failed (not ready, CRC, gone, I/O error…), as opposed to an answer about the
+/// folder (no access, not found) that only came late because a disk had to spin up.
+fn device_error(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(21 | 23 | 27 | 31 | 55 | 121 | 433 | 483 | 1117 | 1167))
+}
 
 /// False for network drives: no drive event would clear them, so they keep failing per call.
 fn mark_dead(p: &Path) -> bool {
@@ -101,9 +136,8 @@ fn mark_dead(p: &Path) -> bool {
         return false;
     }
     let mut dead = DEAD.lock().unwrap();
-    if !dead.contains(&k) {
-        dead.push(k);
-    }
+    dead.retain(|d| d.0 != k);
+    dead.push((k, Instant::now()));
     true
 }
 
@@ -124,6 +158,9 @@ pub struct Entry {
     pub origin: Option<String>,
     /// A folder whose size the index reported (0 then means empty, not unknown).
     pub sized: bool,
+    /// The name lists show when it is not `name`: a folder Windows localizes ("Dokumenty" for
+    /// Documents). Only for showing, sorting and typing ahead; paths and renames use `name`.
+    pub label: Option<String>,
 }
 
 impl Entry {
@@ -143,6 +180,9 @@ impl Entry {
     /// The name as lists show it. Shortcuts never show their extension, as in Explorer; other
     /// files do when `ext` (the user's setting) is on.
     pub fn shown(&self, ext: bool) -> &str {
+        if let Some(l) = &self.label {
+            return l;
+        }
         let e = self.ext();
         // A shell place's names are already the ones to show.
         if e.is_empty() || self.shell.is_some() {
@@ -163,39 +203,125 @@ impl Entry {
     }
 }
 
-/// An entry for one path from its attributes alone (never opens the file, so cloud placeholders
-/// stay online-only). `None` when it no longer exists or its drive is hung.
-pub fn entry_of(p: &Path) -> Option<Entry> {
+/// What the disk says about one path.
+#[derive(Clone)]
+enum Seen {
+    There(Entry),
+    /// Definitely not there (any more), or not for us.
+    Gone,
+    /// The drive or the server did not answer: nothing is known.
+    Silent,
+}
+
+/// Asks about one path by its attributes alone (never opens the file, so cloud placeholders
+/// stay online-only).
+fn see(p: &Path) -> Seen {
     if hung(p) {
-        return None;
+        return Seen::Silent;
     }
-    use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, WIN32_FILE_ATTRIBUTE_DATA};
+    #[cfg(debug_assertions)]
+    maybe_fake_hang(p);
     let w = wide_path(p);
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
-    unsafe {
-        GetFileAttributesExW(
-            windows::core::PCWSTR(w.as_ptr()),
-            GetFileExInfoStandard,
-            (&mut d as *mut WIN32_FILE_ATTRIBUTE_DATA).cast(),
-        )
-        .ok()?;
+    let got = unsafe { GetFileAttributesExW(PCWSTR(w.as_ptr()), GetFileExInfoStandard, (&mut d as *mut WIN32_FILE_ATTRIBUTE_DATA).cast()) };
+    if let Err(e) = got {
+        // Not found, no access, not a name: an answer. Anything else came from the way there.
+        return if matches!(e.code().0 & 0xFFFF, 2 | 3 | 5 | 123 | 161) { Seen::Gone } else { Seen::Silent };
     }
-    let ft = |f: windows::Win32::Foundation::FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
-    Some(Entry {
-        name: p
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.to_string_lossy().into_owned()),
-        is_dir: d.dwFileAttributes & 0x10 != 0,
+    Seen::There(Entry {
+        is_dir: d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
         size: ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64,
         modified: ft(d.ftLastWriteTime),
         created: ft(d.ftCreationTime),
         attrs: d.dwFileAttributes,
+        ..bare_entry(p)
+    })
+}
+
+/// An item of which only the path is known.
+fn bare_entry(p: &Path) -> Entry {
+    Entry {
+        name: p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned()),
+        is_dir: false,
+        size: 0,
+        modified: 0,
+        created: 0,
+        attrs: 0,
         full: Some(p.to_path_buf()),
         shell: None,
         origin: None,
         sized: false,
-    })
+        label: None,
+    }
+}
+
+/// An entry for one path; `None` when it no longer exists or its drive does not answer.
+pub fn entry_of(p: &Path) -> Option<Entry> {
+    match see(p) {
+        Seen::There(e) => Some(e),
+        _ => None,
+    }
+}
+
+/// Entries for paths all over the machine (Recents, a tag), in their order; what no longer exists
+/// is left out. On a worker: each drive and share is asked on a thread of its own, and one that
+/// does not answer within ANSWER_FOR gives what it said last time (at worst just the names).
+/// When it answers after all and that changes the list, WM_APP_KNOWN (KNOWN_ITEMS) tells.
+pub fn entries_of(paths: Vec<PathBuf>) -> Vec<Entry> {
+    const ANSWER_FOR: Duration = Duration::from_secs(2);
+    static LAST: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
+    // Drives and shares being asked: a dead server is not asked by a second thread meanwhile.
+    static ASKING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for p in &paths {
+        groups.entry(root_key(p).unwrap_or_default()).or_default().push(p.clone());
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let late = Arc::new(Mutex::new(false));
+    for (key, group) in groups {
+        {
+            let mut asking = ASKING.lock().unwrap();
+            if asking.contains(&key) {
+                continue;
+            }
+            asking.push(key.clone());
+        }
+        let (tx, late) = (tx.clone(), late.clone());
+        std::thread::spawn(move || {
+            let mut news = false;
+            for p in group {
+                let seen = see(&p);
+                let mut last = LAST.lock().unwrap();
+                match (&seen, last.get(&p)) {
+                    // Nothing new: what is shown stays.
+                    (Seen::Silent, _) | (Seen::Gone, Some(Seen::Gone)) => continue,
+                    (Seen::There(e), Some(Seen::There(o))) if (e.size, e.modified, e.attrs) == (o.size, o.modified, o.attrs) => continue,
+                    _ => {}
+                }
+                news = true;
+                last.insert(p, seen);
+            }
+            ASKING.lock().unwrap().retain(|k| *k != key);
+            // Done and "too late" are told apart under one lock, so no news falls in between.
+            let too_late = late.lock().unwrap();
+            drop(tx);
+            if *too_late && news {
+                post_hub(crate::win::WM_APP_KNOWN, KNOWN_ITEMS);
+            }
+        });
+    }
+    drop(tx);
+    // Every thread drops its sender when it is done; nothing is ever sent.
+    if rx.recv_timeout(ANSWER_FOR) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+        *late.lock().unwrap() = true;
+    }
+    let last = LAST.lock().unwrap();
+    let entry = |p: PathBuf| match last.get(&p) {
+        Some(Seen::There(e)) => Some(e.clone()),
+        Some(Seen::Gone) => None,
+        _ => Some(bare_entry(&p)),
+    };
+    paths.into_iter().filter_map(entry).collect()
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -214,7 +340,7 @@ pub fn wide_path(p: &Path) -> Vec<u16> {
     wide(&s)
 }
 
-fn from_wide(buf: &[u16]) -> String {
+pub fn from_wide(buf: &[u16]) -> String {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..n])
 }
@@ -225,6 +351,37 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
         return Err(std::io::Error::from_raw_os_error(1460));
     }
     list_dir_raw(dir, show_hidden)
+}
+
+/// A folder as lists show it: with the names Windows gives some of its folders.
+pub fn list_shown(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
+    let mut v = list_dir_raw(dir, show_hidden)?;
+    localize(&mut v, dir);
+    Ok(v)
+}
+
+/// Localized names of the folders in `dir` (their desktop.ini has one). Bounded: a share full of
+/// read-only folders must not hold its listing up; names read once are remembered.
+fn localize(v: &mut [Entry], dir: &Path) {
+    let start = Instant::now();
+    for e in v.iter_mut().filter(|e| e.is_dir && e.attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0) {
+        let p = dir.join(&e.name);
+        let known = NAMES.lock().unwrap().get(&p).filter(|n| n.fresh && !n.missing).map(|n| n.name.clone());
+        let name = match known {
+            Some(n) => n,
+            None if start.elapsed() > LABELS_FOR => continue,
+            None => {
+                // Most read-only folders have no desktop.ini; one that is online-only is not downloaded.
+                let a = unsafe { GetFileAttributesW(PCWSTR(wide_path(&p.join("desktop.ini")).as_ptr())) };
+                if a == INVALID_FILE_ATTRIBUTES || fm_fs::attrs::is_cloud_placeholder(a) {
+                    continue;
+                }
+                learn(&p);
+                NAMES.lock().unwrap().get(&p).map_or_else(|| e.name.clone(), |n| n.name.clone())
+            }
+        };
+        e.label = (name != e.name).then_some(name);
+    }
 }
 
 fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
@@ -271,6 +428,7 @@ fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
                         shell: None,
                         origin: None,
                         sized: false,
+                        label: None,
                     });
                 }
             }
@@ -334,14 +492,13 @@ pub fn sort(entries: &mut [Entry], key: SortKey, ascending: bool, folders_first:
             SortKey::Size => a.size.cmp(&b.size),
             SortKey::Kind => kind_name(a).cmp(&kind_name(b)),
         };
-        let ord = primary.then_with(|| name_cmp(&a.name, &b.name));
+        let ord = primary.then_with(|| name_cmp(a.label.as_ref().unwrap_or(&a.name), b.label.as_ref().unwrap_or(&b.name)));
         if ascending { ord } else { ord.reverse() }
     });
 }
 
 thread_local! {
     static KINDS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
-    static DISPLAY: RefCell<HashMap<PathBuf, String>> = RefCell::new(HashMap::new());
 }
 
 /// Localized type name ("Dokument PDF", "Složka souborů"), cached per extension.
@@ -389,12 +546,36 @@ pub fn kind_name(e: &Entry) -> String {
     k
 }
 
-/// Explorer's display name for a folder ("Dokumenty" for ...\Documents), cached.
-/// Drive labels change when media changes (another USB stick on the same letter).
-pub fn forget_volume_names() {
-    DISPLAY.with(|m| m.borrow_mut().retain(|p, _| p.parent().is_some()));
+/// Drive letters at the last drive event (or start), as a bit mask.
+static LETTERS: AtomicU32 = AtomicU32::new(0);
+
+/// Drives came, went or changed media: labels, icons, capacities and names are asked again (the
+/// known ones stay until the answers come), and a drive that came or went starts afresh, whatever
+/// is still stuck on the medium that was there before.
+pub fn drives_changed() {
+    let now = unsafe { GetLogicalDrives() };
+    let changed = LETTERS.swap(now, AtomicOrdering::SeqCst) ^ now;
+    for i in (0..26u32).filter(|i| changed & (1 << i) != 0) {
+        let root = format!("{}:\\", (b'A' + i as u8) as char);
+        snapshot().forget(&root);
+        dir_tracker().forget(&root);
+        SPACE.lock().unwrap().remove(&root);
+        NAMES.lock().unwrap().retain(|p, _| root_key(p).as_deref() != Some(root.as_str()));
+    }
     snapshot().forget_done();
+    recheck_names();
     DEAD.lock().unwrap().clear();
+}
+
+/// The drive under a folder went away: its letter is gone, or its disc is out.
+pub fn gone(p: &Path) -> bool {
+    let Some(k) = root_key(p).filter(|k| k.len() == 3) else { return false };
+    if unsafe { GetLogicalDrives() } & (1 << (k.as_bytes()[0] - b'A')) == 0 {
+        return true;
+    }
+    let w = wide(&k);
+    let disc = unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == 5;
+    disc && snapshot().done_total(&k) == Some(0)
 }
 
 fn fallback_root_label(root: &str, kind: u32) -> String {
@@ -422,17 +603,32 @@ fn fallback_display_name(p: &Path) -> String {
         .unwrap_or_else(|| p.to_string_lossy().into_owned())
 }
 
-fn display_name_raw(p: &Path) -> String {
-    let w = wide(&p.to_string_lossy());
+/// Explorer's name for a folder or a drive, and whether it is there at all. Reads the disk.
+fn read_name(p: &Path) -> Name {
+    let w = wide_path(p);
+    let mut missing = false;
     // Only drive roots and customized folders (desktop.ini, which Windows flags with the
     // read-only or system attribute) show a name other than their own; asking the shell costs
     // milliseconds per breadcrumb.
     if let Some(own) = p.file_name() {
+        #[cfg(debug_assertions)]
+        maybe_fake_hang(p);
         let a = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
-        if a != INVALID_FILE_ATTRIBUTES && a & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) == 0 {
-            return own.to_string_lossy().into_owned();
+        missing = a == INVALID_FILE_ATTRIBUTES && unsafe { GetLastError() } != ERROR_ACCESS_DENIED;
+        if missing || a & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) == 0 {
+            return Name { name: own.to_string_lossy().into_owned(), missing, fresh: true };
         }
     }
+    let name = shell_name(p).unwrap_or_else(|| {
+        p.file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.to_string_lossy().into_owned())
+    });
+    Name { name, missing, fresh: true }
+}
+
+fn shell_name(p: &Path) -> Option<String> {
+    let w = wide(&p.to_string_lossy());
     let mut info = SHFILEINFOW::default();
     let ok = unsafe {
         SHGetFileInfoW(
@@ -443,37 +639,113 @@ fn display_name_raw(p: &Path) -> String {
             SHGFI_DISPLAYNAME,
         )
     };
-    let mut n = from_wide(&info.szDisplayName);
-    if ok == 0 || n.is_empty() {
-        n = p
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.to_string_lossy().into_owned());
-    }
-    n
+    let n = from_wide(&info.szDisplayName);
+    (ok != 0 && !n.is_empty()).then_some(n)
 }
 
+#[derive(Clone, PartialEq, Debug)]
+struct Name {
+    name: String,
+    missing: bool,
+    /// False after a drive event or F5: shown as it was, asked again.
+    fresh: bool,
+}
+
+/// Names of folders as Explorer shows them, by path.
+static NAMES: LazyLock<Mutex<HashMap<PathBuf, Name>>> = LazyLock::new(Default::default);
+/// Folders whose names are being read off the UI thread, one queue and one thread per drive or share.
+static NAME_JOBS: LazyLock<Mutex<HashMap<String, Vec<PathBuf>>>> = LazyLock::new(Default::default);
+
+/// Names (and whether the folder is there) are read again when next asked for.
+pub fn recheck_names() {
+    NAMES.lock().unwrap().values_mut().for_each(|n| n.fresh = false);
+}
+
+/// Without a hub (tests, `--render`) nothing would paint the answer later: read it now. The
+/// system drive answers at once or nothing on the machine does.
+fn read_here(key: &str) -> bool {
+    static SYSTEM: OnceLock<Option<String>> = OnceLock::new();
+    DRIVE_HUB.load(AtomicOrdering::SeqCst) == 0 || SYSTEM.get_or_init(|| std::env::var("SystemDrive").ok().and_then(|d| root_key(Path::new(&d)))).as_deref() == Some(key)
+}
+
+/// What is known about a folder's name; asks for it when it is not known yet. Never waits for a
+/// disk or a server: the answer comes as WM_APP_KNOWN.
+fn name_of(p: &Path) -> Option<Name> {
+    let known = NAMES.lock().unwrap().get(p).cloned();
+    if known.as_ref().is_some_and(|n| n.fresh) {
+        return known;
+    }
+    let Some(key) = root_key(p) else { return known };
+    if hung(p) {
+        return known;
+    }
+    if read_here(&key) {
+        let n = read_name(p);
+        NAMES.lock().unwrap().insert(p.to_path_buf(), n.clone());
+        return Some(n);
+    }
+    let mut jobs = NAME_JOBS.lock().unwrap();
+    if let Some(q) = jobs.get_mut(&key) {
+        if !q.iter().any(|x| x == p) {
+            q.push(p.to_path_buf());
+        }
+        return known;
+    }
+    jobs.insert(key.clone(), vec![p.to_path_buf()]);
+    drop(jobs);
+    std::thread::spawn(move || {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let mut changed = false;
+        loop {
+            let next = {
+                let mut jobs = NAME_JOBS.lock().unwrap();
+                let next = jobs.get_mut(&key).and_then(|q| q.pop());
+                if next.is_none() {
+                    jobs.remove(&key);
+                }
+                next
+            };
+            let Some(p) = next else { break };
+            changed |= learn(&p);
+        }
+        if com {
+            unsafe { CoUninitialize() };
+        }
+        if changed {
+            post_hub(crate::win::WM_APP_KNOWN, KNOWN_NAMES);
+        }
+    });
+    known
+}
+
+/// Reads a folder's name into the cache (on a worker). True when it says something new.
+fn learn(p: &Path) -> bool {
+    if NAMES.lock().unwrap().get(p).is_some_and(|n| n.fresh) {
+        return false;
+    }
+    let n = read_name(p);
+    NAMES.lock().unwrap().insert(p.to_path_buf(), n.clone()).as_ref().is_none_or(|old| (&old.name, old.missing) != (&n.name, n.missing))
+}
+
+/// A folder known to be gone (a favourite on an unplugged disk). False while nothing is known.
+pub fn missing(p: &Path) -> bool {
+    name_of(p).is_some_and(|n| n.missing)
+}
+
+/// Explorer's display name for a folder ("Dokumenty" for ...\Documents); its own name until a
+/// slow disk or server has told.
 pub fn display_name(p: &Path) -> String {
     if p.parent().is_none()
         && let Some(key) = root_key(p)
     {
         if let Some(label) = snapshot().done_label(&key) {
-            DISPLAY.with(|m| m.borrow_mut().insert(p.to_path_buf(), label.clone()));
             return label;
         }
         if snapshot().is_pending(&key) {
             return fallback_display_name(p);
         }
     }
-    if let Some(n) = DISPLAY.with(|m| m.borrow().get(p).cloned()) {
-        return n;
-    }
-    if hung(p) {
-        return fallback_display_name(p);
-    }
-    let n = display_name_raw(p);
-    DISPLAY.with(|m| m.borrow_mut().insert(p.to_path_buf(), n.clone()));
-    n
+    name_of(p).map_or_else(|| fallback_display_name(p), |n| n.name)
 }
 
 /// "1,17 MB" in the user's locale (Explorer's own formatter).
@@ -601,6 +873,8 @@ pub struct Volume {
     pub root: PathBuf,
     pub label: String,
     pub removable: bool,
+    /// "Vysunout" is offered: removable, or a disk on a USB cable.
+    pub eject: bool,
     pub network: bool,
     pub total: u64,
     pub free: u64,
@@ -640,16 +914,26 @@ pub(crate) struct DriveInfo {
     pub total: u64,
     pub free: u64,
     pub icon: i32,
+    /// removal::external
+    pub external: bool,
 }
 
 enum ProbeState {
     Pending {
+        /// A probe the drive outlived (its letter went and came back) stores nothing.
+        id: u64,
         started: Instant,
         deadline: Instant,
         timed_out: bool,
+        /// What the last probe said, shown until this one answers.
+        old: Option<DriveInfo>,
     },
     Done(DriveInfo),
+    /// Answered before the last drive event: shown, and probed again when asked for.
+    Stale(DriveInfo),
 }
+
+static PROBES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 pub(crate) struct DriveCache {
@@ -675,8 +959,14 @@ impl DriveCache {
         let mut wait_until: Option<Instant> = None;
 
         for (root, _) in roots {
+            if let Some(ProbeState::Stale(old)) = map.get(root) {
+                let (id, old) = (PROBES.fetch_add(1, AtomicOrdering::Relaxed), Some(old.clone()));
+                map.insert(root.clone(), ProbeState::Pending { id, started: now, deadline: now, timed_out: true, old });
+                started.push((root.clone(), id));
+                continue;
+            }
             match map.get(root) {
-                Some(ProbeState::Done(_)) => {}
+                Some(ProbeState::Done(_) | ProbeState::Stale(_)) => {}
                 Some(ProbeState::Pending {
                     deadline, timed_out, ..
                 }) => {
@@ -686,22 +976,25 @@ impl DriveCache {
                 }
                 None => {
                     let deadline = now + timeout;
+                    let id = PROBES.fetch_add(1, AtomicOrdering::Relaxed);
                     map.insert(
                         root.clone(),
                         ProbeState::Pending {
+                            id,
                             started: now,
                             deadline,
                             timed_out: false,
+                            old: None,
                         },
                     );
-                    started.push(root.clone());
+                    started.push((root.clone(), id));
                     wait_until = Some(wait_until.map_or(deadline, |u| u.max(deadline)));
                 }
             }
         }
 
         // Start every needed probe before waiting on the single shared deadline.
-        for root in started {
+        for (root, id) in started {
             let cache = Arc::clone(self);
             let probe = probe.clone();
             let on_late = on_late.clone();
@@ -713,16 +1006,15 @@ impl DriveCache {
                 }
                 let late = {
                     let mut map = cache.map.lock().unwrap();
-                    let was_late = matches!(
-                        map.get(&root),
-                        Some(ProbeState::Pending {
-                            timed_out: true,
-                            ..
-                        })
-                    );
-                    map.insert(root, ProbeState::Done(info));
-                    cache.cvar.notify_all();
-                    was_late
+                    match map.get(&root) {
+                        Some(ProbeState::Pending { id: now, timed_out, old, started, .. }) if *now == id => {
+                            let late = *timed_out && (old.as_ref() != Some(&info) || started.elapsed() >= HUNG_AFTER);
+                            map.insert(root, ProbeState::Done(info));
+                            cache.cvar.notify_all();
+                            late
+                        }
+                        _ => false,
+                    }
                 };
                 if late {
                     on_late();
@@ -757,21 +1049,23 @@ impl DriveCache {
         let mut out = Vec::with_capacity(roots.len());
         for (root, kind) in roots {
             let info = match map.get_mut(root) {
-                Some(ProbeState::Done(info)) => info.clone(),
-                Some(ProbeState::Pending { timed_out, .. }) => {
+                Some(ProbeState::Done(info) | ProbeState::Stale(info)) => info.clone(),
+                Some(ProbeState::Pending { timed_out, old, .. }) => {
                     *timed_out = true;
-                    DriveInfo {
+                    old.clone().unwrap_or_else(|| DriveInfo {
                         label: fallback_root_label(root, *kind),
                         total: 0,
                         free: 0,
                         icon: -1,
-                    }
+                        external: false,
+                    })
                 }
                 None => DriveInfo {
                     label: fallback_root_label(root, *kind),
                     total: 0,
                     free: 0,
                     icon: -1,
+                    external: false,
                 },
             };
             out.push((root.clone(), *kind, info));
@@ -781,15 +1075,31 @@ impl DriveCache {
 
     pub(crate) fn forget_done(&self) {
         let mut map = self.map.lock().unwrap();
-        map.retain(|_, v| matches!(v, ProbeState::Pending { .. }));
+        for v in map.values_mut() {
+            if let ProbeState::Done(info) = v {
+                *v = ProbeState::Stale(info.clone());
+            }
+        }
+    }
+
+    fn forget(&self, key: &str) {
+        self.map.lock().unwrap().remove(key);
+    }
+
+    /// What the drive last told about itself.
+    fn told<T>(&self, key: &str, f: impl FnOnce(&DriveInfo) -> T) -> Option<T> {
+        match self.map.lock().unwrap().get(key) {
+            Some(ProbeState::Done(info) | ProbeState::Stale(info) | ProbeState::Pending { old: Some(info), .. }) => Some(f(info)),
+            _ => None,
+        }
     }
 
     pub(crate) fn done_label(&self, key: &str) -> Option<String> {
-        let map = self.map.lock().unwrap();
-        match map.get(key) {
-            Some(ProbeState::Done(info)) => Some(info.label.clone()),
-            _ => None,
-        }
+        self.told(key, |i| i.label.clone())
+    }
+
+    fn done_total(&self, key: &str) -> Option<u64> {
+        self.told(key, |i| i.total)
     }
 
     pub(crate) fn is_pending(&self, key: &str) -> bool {
@@ -816,21 +1126,30 @@ fn snapshot() -> &'static Arc<DriveCache> {
 
 pub fn set_drive_hub(hwnd: isize) {
     DRIVE_HUB.store(hwnd, AtomicOrdering::SeqCst);
+    LETTERS.store(unsafe { GetLogicalDrives() }, AtomicOrdering::SeqCst);
 }
 
-fn post_drives_ready() {
+fn post_hub(msg: u32, w: usize) {
     let h = DRIVE_HUB.load(AtomicOrdering::SeqCst);
     if h != 0 {
         unsafe {
-            let _ = PostMessageW(
-                Some(HWND(h as *mut c_void)),
-                crate::win::WM_APP_DRIVES_READY,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            let _ = PostMessageW(Some(HWND(h as *mut c_void)), msg, WPARAM(w), LPARAM(0));
         }
     }
 }
+
+fn post_drives_ready() {
+    post_hub(crate::win::WM_APP_DRIVES_READY, 0);
+}
+
+/// WM_APP_KNOWN (hub), wparam: folder names were read.
+pub const KNOWN_NAMES: usize = 0;
+/// WM_APP_KNOWN: a drive's free space changed.
+pub const KNOWN_SPACE: usize = 1;
+/// WM_APP_KNOWN: files in Recents or under a tag, on a slow drive, answered.
+pub const KNOWN_ITEMS: usize = 3;
+/// WM_APP_KNOWN: a drive or share that kept callers waiting answered or failed ([`dead`]).
+pub const KNOWN_ANSWER: usize = 2;
 
 pub enum RootIcon {
     Done(i32),
@@ -845,7 +1164,7 @@ pub fn root_icon(p: &Path) -> Option<RootIcon> {
     let key = root_key(p)?;
     let map = snapshot().map.lock().unwrap();
     match map.get(&key) {
-        Some(ProbeState::Done(info)) => Some(RootIcon::Done(info.icon)),
+        Some(ProbeState::Done(info) | ProbeState::Stale(info) | ProbeState::Pending { old: Some(info), .. }) => Some(RootIcon::Done(info.icon)),
         Some(ProbeState::Pending { .. }) => Some(RootIcon::Pending),
         None => None,
     }
@@ -854,11 +1173,24 @@ pub fn root_icon(p: &Path) -> Option<RootIcon> {
 pub struct DirListed {
     pub path: PathBuf,
     pub result: std::io::Result<Vec<Entry>>,
+    /// The request it answers ([`next_request`]).
+    pub id: u64,
+    pub took: Duration,
 }
 
 pub enum ListOutcome {
     Ready(std::io::Result<Vec<Entry>>),
+    /// The answer comes as WM_APP_DIRLIST.
     Late,
+    /// Another read of this drive or share has been stuck for seconds: no second thread joins it.
+    /// WM_APP_KNOWN (KNOWN_ANSWER) tells when it is over.
+    Waiting,
+}
+
+/// Number of a listing request; a reply is taken only by who still waits for that number.
+pub fn next_request() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, AtomicOrdering::Relaxed)
 }
 
 #[derive(Default)]
@@ -874,11 +1206,18 @@ impl DirTracker {
     }
 
     pub(crate) fn is_hung(&self, key: &str, now: Instant, hung_after: Duration) -> bool {
+        self.stuck_for(key, now).is_some_and(|d| d >= hung_after)
+    }
+
+    /// How long the oldest listing there has been running.
+    fn stuck_for(&self, key: &str, now: Instant) -> Option<Duration> {
         let map = self.map.lock().unwrap();
-        map.get(key).is_some_and(|v| {
-            v.iter()
-                .any(|&(_, started)| now.saturating_duration_since(started) >= hung_after)
-        })
+        map.get(key)?.iter().map(|&(_, started)| now.saturating_duration_since(started)).max()
+    }
+
+    /// The medium is another one now: what is stuck on the old one no longer counts.
+    fn forget(&self, key: &str) {
+        self.map.lock().unwrap().remove(key);
     }
 }
 
@@ -917,7 +1256,8 @@ where
         map.entry(k.clone()).or_default().push((id, now));
     }
 
-    let waiting = Arc::new(Mutex::new(true));
+    // Nobody waits here: the reply is delivered, however fast.
+    let waiting = Arc::new(Mutex::new(!timeout.is_zero()));
     let (tx, rx) = std::sync::mpsc::channel();
     let dir_owned = dir.to_path_buf();
     let tracker_owned = Arc::clone(tracker);
@@ -962,9 +1302,14 @@ where
             deliver(DirListed {
                 path: dir_owned,
                 result,
+                id: 0,
+                took: now.elapsed(),
             });
         }
     });
+    if timeout.is_zero() {
+        return ListOutcome::Late;
+    }
 
     match rx.recv_timeout(timeout) {
         Ok(res) => ListOutcome::Ready(res),
@@ -987,40 +1332,74 @@ where
     }
 }
 
-pub fn list_dir_timed(dir: &Path, show_hidden: bool, hwnd: usize) -> ListOutcome {
-    if hung(dir) {
+/// Lists a folder for a window on a worker: `first` runs there before the listing (the watch
+/// arms), and the entries come with their localized names. Waits up to `wait` for a quick answer
+/// (zero: never, the rows shown stay until the new ones come); a later one arrives as
+/// WM_APP_DIRLIST with `id`.
+pub fn list_dir_timed(dir: &Path, show_hidden: bool, hwnd: usize, id: u64, wait: bool, first: impl FnOnce() + Send + 'static) -> ListOutcome {
+    if dead(dir) {
         return ListOutcome::Ready(Err(std::io::Error::from_raw_os_error(1460)));
     }
+    if hung(dir) {
+        return ListOutcome::Waiting;
+    }
+    let wait = if wait { DIR_DEADLINE } else { Duration::ZERO };
     list_dir_timed_with(
         dir_tracker(),
         dir,
         show_hidden,
-        DIR_DEADLINE,
+        wait,
         HUNG_AFTER,
         |d: &Path, hidden| {
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            first();
             let start = Instant::now();
-            let r = list_dir_raw(d, hidden);
-            if r.is_err() && start.elapsed() >= HUNG_AFTER && mark_dead(d) {
-                return Err(std::io::Error::from_raw_os_error(1460));
+            let mut r = list_shown(d, hidden);
+            let slow = start.elapsed() >= HUNG_AFTER;
+            match &r {
+                // The breadcrumb and the title of a folder off the system drive come with its rows.
+                Ok(_) => d.ancestors().for_each(|a| {
+                    learn(a);
+                }),
+                Err(e) if slow && device_error(e) && mark_dead(d) => r = Err(std::io::Error::from_raw_os_error(1460)),
+                Err(_) => {}
+            }
+            if com {
+                unsafe { CoUninitialize() };
             }
             r
         },
         move |listed| {
-            let b = Box::into_raw(Box::new(listed));
-            unsafe {
-                if PostMessageW(
-                    Some(HWND(hwnd as *mut c_void)),
-                    crate::win::WM_APP_DIRLIST,
-                    WPARAM(0),
-                    LPARAM(b as isize),
-                )
-                .is_err()
-                {
-                    drop(Box::from_raw(b));
-                }
+            let slow = listed.took >= HUNG_AFTER;
+            post_listed(hwnd, DirListed { id, ..listed });
+            if slow {
+                post_hub(crate::win::WM_APP_KNOWN, KNOWN_ANSWER);
             }
         },
     )
+}
+
+/// A listing that is not a folder (Recents, a tag), made on a worker and delivered the same way.
+pub fn list_place(hwnd: usize, id: u64, wait: bool, list: impl FnOnce() -> Vec<Entry> + Send + 'static) -> ListOutcome {
+    let wait = if wait { DIR_DEADLINE } else { Duration::ZERO };
+    let list = move |_: &Path, _| {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let v = list();
+        if com {
+            unsafe { CoUninitialize() };
+        }
+        Ok(v)
+    };
+    list_dir_timed_with(dir_tracker(), Path::new(""), false, wait, HUNG_AFTER, list, move |listed| post_listed(hwnd, DirListed { id, ..listed }))
+}
+
+fn post_listed(hwnd: usize, listed: DirListed) {
+    let b = Box::into_raw(Box::new(listed));
+    unsafe {
+        if PostMessageW(Some(HWND(hwnd as *mut c_void)), crate::win::WM_APP_DIRLIST, WPARAM(0), LPARAM(b as isize)).is_err() {
+            drop(Box::from_raw(b));
+        }
+    }
 }
 
 /// True when `p`'s drive or share has a probe or folder listing running for at least 3 s, or its
@@ -1030,9 +1409,14 @@ pub fn hung(p: &Path) -> bool {
         return false;
     };
     let now = Instant::now();
-    DEAD.lock().unwrap().contains(&key)
+    is_dead(&key)
         || snapshot().is_hung(&key, now, HUNG_AFTER)
         || dir_tracker().is_hung(&key, now, HUNG_AFTER)
+}
+
+/// How long a drive or share has kept a reader waiting.
+pub fn stuck_for(p: &Path) -> Duration {
+    root_key(p).and_then(|k| dir_tracker().stuck_for(&k, Instant::now())).unwrap_or_default()
 }
 
 /// Not to be asked from the UI thread right now: hung, or its drive probe has not answered yet.
@@ -1061,20 +1445,24 @@ fn probe_drive(root: &str) -> DriveInfo {
     let p = Path::new(root);
     let start = Instant::now();
     let space = disk_space_raw(p);
-    if space.is_none() && start.elapsed() >= HUNG_AFTER && mark_dead(p) {
+    let slow = start.elapsed() >= HUNG_AFTER;
+    if slow && space.as_ref().is_err_and(device_error) && mark_dead(p) {
         // Its label and icon would be two more stalled reads.
         let w = wide(root);
         let kind = unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) };
-        return DriveInfo { label: fallback_root_label(root, kind), total: 0, free: 0, icon: -1 };
+        return DriveInfo { label: fallback_root_label(root, kind), total: 0, free: 0, icon: -1, external: false };
     }
     let (total, free) = space.unwrap_or((0, 0));
-    let label = display_name_raw(p);
+    let label = read_name(p).name;
     let icon = root_icon_raw(root);
-    DriveInfo { label, total, free, icon }
+    DriveInfo { label, total, free, icon, external: crate::removal::external(root) }
 }
 
-/// Mounted drives with Explorer's names ("Místní disk (C:)").
+/// Mounted drives with Explorer's names ("Místní disk (C:)"). Waits only the first time, so the
+/// first window comes with real names; later a new drive starts as "Jednotka USB (E:)" and
+/// WM_APP_DRIVES_READY brings the rest.
 pub fn volumes() -> Vec<Volume> {
+    static ASKED: AtomicBool = AtomicBool::new(false);
     let mask = unsafe { GetLogicalDrives() };
     let mut entries: Vec<(String, u32)> = Vec::new();
     let mut local_roots: Vec<(String, u32)> = Vec::new();
@@ -1098,7 +1486,7 @@ pub fn volumes() -> Vec<Volume> {
         HashMap::new()
     } else {
         snapshot()
-            .resolve(&local_roots, PROBE_DEADLINE, probe_drive, post_drives_ready)
+            .resolve(&local_roots, if ASKED.swap(true, AtomicOrdering::Relaxed) { Duration::ZERO } else { PROBE_DEADLINE }, probe_drive, post_drives_ready)
             .into_iter()
             .map(|(root, _, info)| (root, info))
             .collect()
@@ -1111,6 +1499,7 @@ pub fn volumes() -> Vec<Volume> {
             out.push(Volume {
                 label: network_label(&root),
                 removable: false,
+                eject: false,
                 network: true,
                 root: PathBuf::from(root),
                 total: 0,
@@ -1123,14 +1512,12 @@ pub fn volumes() -> Vec<Volume> {
             total: 0,
             free: 0,
             icon: -1,
+            external: false,
         });
         if kind == 5 && info.total == 0 {
             continue;
         }
         let p = PathBuf::from(&root);
-        if !snapshot().is_pending(&root) {
-            DISPLAY.with(|m| m.borrow_mut().insert(p.clone(), info.label.clone()));
-        }
         // Capacity stays current like sidebar::refresh_usage; a drive that reported none (dead
         // or still probing) is not asked on the UI thread.
         let (total, free) = if info.total > 0 { disk_space(&p).unwrap_or((info.total, info.free)) } else { (0, 0) };
@@ -1138,6 +1525,7 @@ pub fn volumes() -> Vec<Volume> {
             root: p,
             label: info.label,
             removable: kind == 2 || kind == 5,
+            eject: kind == 2 || kind == 5 || info.external,
             network: false,
             total,
             free,
@@ -1146,18 +1534,72 @@ pub fn volumes() -> Vec<Volume> {
     out
 }
 
-pub fn disk_space(p: &Path) -> Option<(u64, u64)> {
-    // Skip status/usage queries whenever a probe or folder listing on this drive is already stalled off-thread.
-    if busy(p) || root_key(p).is_some_and(|k| dir_tracker().has_active(&k)) {
-        return None;
-    }
-    disk_space_raw(p)
+struct Space {
+    /// (total, free), None while the drive has not told.
+    now: Option<(u64, u64)>,
+    asked: Instant,
+    running: bool,
+    /// Asked for while a read was running: that one may have missed what just changed.
+    again: bool,
 }
 
-fn disk_space_raw(p: &Path) -> Option<(u64, u64)> {
+static SPACE: LazyLock<Mutex<HashMap<String, Space>>> = LazyLock::new(Default::default);
+
+/// Capacity and free space of the drive under `p`, as last read. Every call has it read again off
+/// the UI thread, at most once a second; WM_APP_KNOWN tells when the shown value changed.
+pub fn disk_space(p: &Path) -> Option<(u64, u64)> {
+    let key = root_key(p)?;
+    // A drive that already keeps a probe or a listing waiting is not asked for this as well.
+    if busy(p) || dir_tracker().has_active(&key) {
+        return SPACE.lock().unwrap().get(&key).and_then(|s| s.now).or_else(|| snapshot().told(&key, |i| (i.total, i.free)).filter(|t| t.0 > 0));
+    }
+    if DRIVE_HUB.load(AtomicOrdering::SeqCst) == 0 {
+        return disk_space_raw(p).ok();
+    }
+    let mut space = SPACE.lock().unwrap();
+    let s = space.entry(key.clone()).or_insert_with(|| Space { now: None, asked: Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now), running: false, again: false });
+    let now = s.now.or_else(|| snapshot().told(&key, |i| (i.total, i.free)).filter(|t| t.0 > 0));
+    if s.running {
+        s.again = true;
+        return now;
+    }
+    s.running = true;
+    std::thread::spawn(move || {
+        let set = |f: &mut dyn FnMut(&mut Space)| {
+            if let Some(s) = SPACE.lock().unwrap().get_mut(&key) {
+                f(s);
+            }
+        };
+        loop {
+            let mut asked = None;
+            set(&mut |s| asked = Some(s.asked));
+            let Some(asked) = asked else { return };
+            std::thread::sleep(Duration::from_secs(1).saturating_sub(asked.elapsed()));
+            set(&mut |s| (s.asked, s.again) = (Instant::now(), false));
+            let new = disk_space_raw(Path::new(&key)).ok();
+            let (mut told, mut more) = (false, false);
+            set(&mut |s| {
+                // Painted as "123 GB": bytes that do not change that would repaint for nothing.
+                told = new.is_some() && s.now.map(|n| (n.0, format_size(n.1))) != new.map(|n| (n.0, format_size(n.1)));
+                s.now = new.or(s.now);
+                more = s.again && !told;
+                s.running = more;
+            });
+            if told {
+                post_hub(crate::win::WM_APP_KNOWN, KNOWN_SPACE);
+            }
+            if !more {
+                return;
+            }
+        }
+    });
+    now
+}
+
+fn disk_space_raw(p: &Path) -> std::io::Result<(u64, u64)> {
     #[cfg(debug_assertions)]
     if fake_dead(p) {
-        return None;
+        return Err(std::io::Error::from_raw_os_error(1117));
     }
     let w = wide(&p.to_string_lossy());
     let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
@@ -1168,9 +1610,9 @@ fn disk_space_raw(p: &Path) -> Option<(u64, u64)> {
             Some(&mut total),
             Some(&mut free),
         )
-        .ok()?
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))?
     };
-    Some((total, avail))
+    Ok((total, avail))
 }
 
 pub fn known_folder(id: &GUID) -> Option<PathBuf> {
@@ -1187,7 +1629,7 @@ pub fn onedrive() -> Option<PathBuf> {
         .iter()
         .filter_map(|v| std::env::var_os(v))
         .map(PathBuf::from)
-        .find(|p| p.is_dir())
+        .find(|p| !missing(p))
 }
 
 /// Parent of a folder; `None` at a drive root.
@@ -1223,6 +1665,7 @@ mod tests {
             shell: None,
             origin: None,
             sized: false,
+            label: None,
         }
     }
 
@@ -1313,6 +1756,7 @@ mod tests {
                 total: 1000,
                 free: 400,
                 icon: 77,
+                external: false,
             };
             let _ = done_tx.send(());
             info
@@ -1508,5 +1952,123 @@ mod tests {
             _ => panic!("expected worker error on panic"),
         }
         assert!(!tracker.is_hung("X:\\", Instant::now() + hung_after, hung_after));
+    }
+
+    /// A bad stick is pulled and a good one gets its letter: what is stuck on the old one neither
+    /// blocks the new one nor gives it its name.
+    #[test]
+    fn a_new_medium_starts_afresh() {
+        let cache = Arc::new(DriveCache::default());
+        let roots = vec![("Y:\\".to_string(), 2u32)];
+        let info = |n: &str| DriveInfo { label: n.into(), total: 10, free: 5, icon: 1, external: false };
+        let old = info("Vadný");
+        let slow = move |_: &str| {
+            std::thread::sleep(Duration::from_millis(200));
+            old.clone()
+        };
+        cache.resolve(&roots, Duration::from_millis(20), slow, || {});
+        assert!(cache.is_pending("Y:\\"));
+        cache.forget("Y:\\");
+        assert!(!cache.is_hung("Y:\\", Instant::now() + HUNG_AFTER, HUNG_AFTER));
+        let good = info("Dobrý");
+        let v = cache.resolve(&roots, Duration::from_millis(500), move |_| good.clone(), || {});
+        assert_eq!(v[0].2.label, "Dobrý");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(cache.done_label("Y:\\").as_deref(), Some("Dobrý"), "the old probe stores nothing");
+        // After a drive event the known name stays until the new answer, and nobody waits.
+        cache.forget_done();
+        let t = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let renamed = info("Přejmenovaný");
+        let probe = move |_: &str| {
+            std::thread::sleep(Duration::from_millis(80));
+            renamed.clone()
+        };
+        let v = cache.resolve(&roots, Duration::from_secs(5), probe, move || tx.send(()).unwrap());
+        assert!(t.elapsed() < Duration::from_millis(50));
+        assert_eq!(v[0].2.label, "Dobrý");
+        rx.recv_timeout(Duration::from_secs(2)).expect("told when it changed");
+        assert_eq!(cache.done_label("Y:\\").as_deref(), Some("Přejmenovaný"));
+
+        let tracker = Arc::new(DirTracker::default());
+        tracker.map.lock().unwrap().insert("Y:\\".into(), vec![(1, Instant::now())]);
+        assert!(tracker.is_hung("Y:\\", Instant::now() + HUNG_AFTER, HUNG_AFTER));
+        tracker.forget("Y:\\");
+        assert!(!tracker.is_hung("Y:\\", Instant::now() + HUNG_AFTER, HUNG_AFTER));
+    }
+
+    #[test]
+    fn only_a_failing_device_is_dead_and_the_user_can_ask_again() {
+        let err = std::io::Error::from_raw_os_error;
+        assert!([21, 23, 1117, 1167].into_iter().all(|c| device_error(&err(c))));
+        assert!([2, 3, 5, 53, 64, 67].into_iter().all(|c| !device_error(&err(c))), "a late answer is an answer");
+        let p = Path::new(r"B:\nic");
+        DEAD.lock().unwrap().push(("B:\\".into(), Instant::now()));
+        assert!(dead(p) && hung(p));
+        retry(p);
+        assert!(!dead(p) && !hung(p));
+        DEAD.lock().unwrap().push(("B:\\".into(), Instant::now().checked_sub(DEAD_FOR).unwrap()));
+        assert!(!dead(p), "it expires");
+    }
+
+    #[test]
+    fn a_refresh_never_waits() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = list_dir_timed_with(
+            &Arc::new(DirTracker::default()),
+            Path::new(r"X:\a"),
+            false,
+            Duration::ZERO,
+            HUNG_AFTER,
+            |_, _| Ok(vec![e("a", false, 0, 0)]),
+            move |l| tx.send(l).unwrap(),
+        );
+        assert!(matches!(out, ListOutcome::Late), "however fast the answer is");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().result.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn items_from_everywhere_keep_their_order_and_a_silent_drive_keeps_its_items() {
+        let dir = std::env::temp_dir().join(format!("fm-items-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("b.txt"), "xyz").unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        // V: has kept a listing waiting for long: it is not asked.
+        dir_tracker().map.lock().unwrap().insert("V:\\".into(), vec![(0, Instant::now().checked_sub(HUNG_AFTER).unwrap())]);
+        let far = PathBuf::from(r"V:\zakázky\nabídka.pdf");
+        let v = entries_of(vec![dir.join("b.txt"), far.clone(), dir.join("pryč.txt"), dir.join("a.txt")]);
+        dir_tracker().map.lock().unwrap().remove("V:\\");
+        let names: Vec<_> = v.iter().map(|e| (e.name.as_str(), e.size)).collect();
+        assert_eq!(names, [("b.txt", 3), ("nabídka.pdf", 0), ("a.txt", 1)]);
+        assert_eq!(v[1].full.as_deref(), Some(far.as_path()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder whose desktop.ini names it: shown and sorted by that name, opened by its own.
+    #[test]
+    fn localized_folders_show_their_name() {
+        let dir = std::env::temp_dir().join(format!("fm-label-{}", std::process::id()));
+        for d in ["Zdroje", "Doc", "Prosté"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let set = |p: &Path, a| unsafe { SetFileAttributesW(PCWSTR(wide_path(p).as_ptr()), a).unwrap() };
+        std::fs::write(dir.join("Doc").join("desktop.ini"), "[.ShellClassInfo]\r\nLocalizedResourceName=Žlutá složka\r\n".encode_utf16().flat_map(|c| c.to_le_bytes()).fold(vec![0xFF, 0xFE], |mut v, b| { v.push(b); v })).unwrap();
+        set(&dir.join("Doc").join("desktop.ini"), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        set(&dir.join("Doc"), FILE_ATTRIBUTE_READONLY);
+        set(&dir.join("Prosté"), FILE_ATTRIBUTE_READONLY);
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let mut v = list_shown(&dir, false).unwrap();
+        sort(&mut v, SortKey::Name, true, true);
+        let shown: Vec<_> = v.iter().map(|e| (e.name.as_str(), e.shown(true))).collect();
+        assert_eq!(shown, [("Prosté", "Prosté"), ("Zdroje", "Zdroje"), ("Doc", "Žlutá složka")]);
+        assert_eq!(v[2].path_in(&dir), dir.join("Doc"));
+        assert_eq!(display_name(&dir.join("Doc")), "Žlutá složka");
+        assert!(missing(&dir.join("není")) && !missing(&dir.join("Doc")));
+        if com.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        set(&dir.join("Doc"), FILE_ATTRIBUTE_NORMAL);
+        set(&dir.join("Prosté"), FILE_ATTRIBUTE_NORMAL);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

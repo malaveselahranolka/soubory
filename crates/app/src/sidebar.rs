@@ -67,7 +67,8 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
             rows.push(Row::item(fsys::display_name(&p), ico, Loc::Folder(p)));
         }
     }
-    for p in prefs.favorites.iter().filter(|p| fsys::hung(p) || p.is_dir()) {
+    // Always there, also while its drive or server is away (dimmed then, fsys::missing).
+    for p in &prefs.favorites {
         rows.push(Row::item(fsys::display_name(p), Ico::Folder, Loc::Folder(p.clone())));
     }
     for (text, scope) in &prefs.saved {
@@ -92,7 +93,7 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
         };
         // volumes() leaves network drives at 0: their capacity is not read on the UI thread.
         let usage = usage(v.total, v.free);
-        rows.push(Row::Item { label: v.label, ico, loc: Loc::Folder(v.root), eject: v.removable, usage });
+        rows.push(Row::Item { label: v.label, ico, loc: Loc::Folder(v.root), eject: v.eject, usage });
     }
     if let Some(loc) = crate::shellns::network().filter(|_| shown("network")) {
         rows.push(Row::item("Síť", Ico::Network, loc));

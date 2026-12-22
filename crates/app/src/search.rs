@@ -20,6 +20,8 @@ use windows::Win32::{
 pub const LIMIT: usize = 2000;
 pub const TIMER_RERUN: usize = 0x5E;
 const SERVICE_READY: usize = 1;
+/// No disk to index: searches filter listings.
+const NO_SERVICE: usize = 2;
 
 #[derive(Default)]
 struct State {
@@ -55,6 +57,11 @@ struct Reply {
     created: Vec<u64>,
 }
 
+/// The running index (a drive to be removed is let go of and taken back, removal.rs).
+pub fn service() -> Option<Arc<Service>> {
+    ST.with(|s| s.borrow().svc.clone())
+}
+
 /// Starts the index on a background thread: loading a snapshot of a few million entries takes
 /// a second or two, and the first window must not wait for it.
 pub fn start() {
@@ -66,12 +73,7 @@ pub fn start() {
         .cloned();
     // Test runs index only what they ask for, never the whole disk.
     let test_run = args.iter().any(|a| a.starts_with("--dev-") || a == "--new-instance");
-    let roots = match dev_root.clone() {
-        Some(r) => vec![r],
-        None if test_run => return,
-        None => fm_index::win::service::default_roots(),
-    };
-    if roots.is_empty() {
+    if dev_root.is_none() && test_run {
         return;
     }
     // Snapshots are named by volume: a test index of a scratch folder on C: must not replace
@@ -81,6 +83,12 @@ pub fn start() {
     let hub = crate::win::hub().0 as isize;
     ST.with(|s| s.borrow_mut().scanning = true);
     std::thread::spawn(move || {
+        // Asks every disk for its file system, which a failing one answers slowly.
+        let roots = dev_root.map_or_else(fm_index::win::service::default_roots, |r| vec![r]);
+        if roots.is_empty() {
+            post(hub, NO_SERVICE, Box::new(()));
+            return;
+        }
         let svc = Service::start(
             roots,
             data,
@@ -324,6 +332,11 @@ pub fn replay(app: &mut App) {
 
 /// Hub message: the service came up, or an index event.
 pub fn index_event(w: WPARAM, l: LPARAM) {
+    if w.0 == NO_SERVICE {
+        ST.with(|s| s.borrow_mut().scanning = false);
+        rerun_all();
+        return;
+    }
     if w.0 == SERVICE_READY {
         let svc = unsafe { Box::from_raw(l.0 as *mut Service) };
         let scanning = svc.is_scanning();
@@ -514,6 +527,7 @@ pub fn message(app: &mut App, _w: WPARAM, l: LPARAM) {
             shell: None,
             origin: None,
             sized: false,
+            label: None,
         })
         .collect();
     set_entries(app, entries);

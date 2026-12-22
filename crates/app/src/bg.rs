@@ -75,6 +75,8 @@ pub fn arrived(w: WPARAM, l: LPARAM) {
     if app.busy() {
         READY.with(|q| q.borrow_mut().push((hwnd, done, r)));
     } else {
+        // It holds the App and may open a menu or a dialog (win::nested).
+        let _busy = crate::win::Busy::new();
         done(app, r);
     }
 }

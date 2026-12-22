@@ -55,6 +55,8 @@ pub(super) fn edit_rect(app: &App, kind: EditKind, index: usize) -> crate::geom:
                 let (_, name) = paint::tiles_parts(app, index);
                 Rect::new(name.x - 3.0, name.y, name.w + 3.0, 18.0)
             }
+            crate::app::View::Columns => crate::views::column_name(app.row_rect(index)),
+            crate::app::View::Gallery => crate::views::gallery_name(app),
             _ => {
                 let r = app.row_rect(index);
                 let name_x = app.lay.body.x + crate::layout::INSET + 28.0;
@@ -542,6 +544,11 @@ pub fn begin_rename(app: &mut App) {
     }
     let t = app.tab();
     if !matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Recents) {
+        return;
+    }
+    if t.loading && t.pending_select.is_some() {
+        // The new item is not listed yet (a slow drive): renamed once it is.
+        app.tab_mut().rename_on_load = true;
         return;
     }
     let Some(i) = t

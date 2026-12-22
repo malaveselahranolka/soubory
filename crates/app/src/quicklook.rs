@@ -206,6 +206,13 @@ pub fn close() {
     }
 }
 
+/// Closes it when its file is on the drive `root` ("E:\\"), which is to be removed.
+pub fn close_on(root: &str) {
+    if QL.with(|q| q.borrow().as_ref().is_some_and(|q| crate::fsys::root_key(&q.path).as_deref() == Some(root))) {
+        close();
+    }
+}
+
 /// Called after every main-window paint: follow the selection.
 pub fn follow(app: &mut App) {
     if !is_open() {

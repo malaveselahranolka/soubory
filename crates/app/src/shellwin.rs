@@ -8,15 +8,21 @@
 //! Navigate, Quit), IServiceProvider, IShellBrowser and IShellView (SelectItem). Calls come from
 //! other processes at any time, also inside our modal loops, so they never touch the App: they
 //! post to the window. Pattern after the Files launcher (OpenInFolder.cpp, MIT).
+//!
+//! The list lives in explorer.exe, and every call into it waits for that. So the objects and all
+//! calls are on a thread of their own (`worker`), which the UI thread only tells where each window
+//! is now: a hung Explorer never holds fm.
 use crate::app::{App, Loc};
 use crate::shellns::ShellId;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 use std::{cell::RefCell, collections::HashMap, ffi::c_void};
 use windows::Win32::{
     Foundation::*,
     System::{
         Com::*,
         Ole::*,
-        Threading::GetCurrentThreadId,
         Variant::{InitVariantFromBuffer, VARIANT},
     },
     UI::{
@@ -30,8 +36,6 @@ use windows_core::{BOOL, BSTR, ComObject, GUID, HRESULT, IUnknownImpl, Interface
 pub const WM_APP_SHELLWIN: u32 = WM_APP + 21;
 const SELECT: usize = 0;
 const NAVIGATE: usize = 1;
-/// sync() was asked again while it was calling out: run it once that call is over.
-const RESYNC: usize = 2;
 /// Window timer: held calls are tried again (replay).
 pub const TIMER: usize = 4;
 
@@ -46,13 +50,113 @@ struct Reg {
 }
 
 thread_local! {
+    // The worker's.
     static REGS: RefCell<HashMap<isize, Reg>> = RefCell::new(HashMap::new());
     static WINDOWS: RefCell<Option<IShellWindows>> = const { RefCell::new(None) };
-    /// Calls into the list pump messages, so sync() can be entered again from inside one.
-    static IN_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Calls into the list pump messages, so drain() can be entered again from inside one.
+    static CALLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The UI thread's.
     /// SELECT / NAVIGATE that came inside a menu or dialog: (window, kind, payload).
     static HELD: RefCell<Vec<(isize, usize, isize)>> = const { RefCell::new(Vec::new()) };
-    static LIST_GEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Which list entries belong to: Explorer took the older ones with it when it restarted.
+static LIST_GEN: AtomicU32 = AtomicU32::new(0);
+/// What each window shows now, for the worker; only the last place counts. None: it closed.
+static PLACES: Mutex<Vec<(isize, Option<Loc>)>> = Mutex::new(Vec::new());
+/// The worker's window; 0 until it is up.
+static WORKER: AtomicIsize = AtomicIsize::new(0);
+static LEAVING: AtomicBool = AtomicBool::new(false);
+/// Set once the last entry is out of the list (at exit).
+static LEFT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// Tells the worker where a window is, and starts it the first time.
+fn tell(hwnd: HWND, at: Option<Loc>) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    let key = hwnd.0 as isize;
+    {
+        let mut p = PLACES.lock().unwrap();
+        p.retain(|x| x.0 != key);
+        p.push((key, at));
+    }
+    if !STARTED.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(worker);
+    }
+    wake();
+}
+
+fn wake() {
+    let w = WORKER.load(Ordering::SeqCst);
+    if w != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(w as *mut c_void)), WM_APP, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// The thread that talks to Explorer: a single-threaded apartment, so calls on our objects come
+/// in through its message loop.
+fn worker() {
+    unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if msg == WM_APP {
+            if std::panic::catch_unwind(drain).is_err() {
+                CALLING.with(|c| c.set(false));
+            }
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    }
+    unsafe {
+        let _ = OleInitialize(None);
+        let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+        let class = windows_core::w!("FmShellWindows");
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst.into(), lpszClassName: class, ..Default::default() });
+        let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), class, None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst.into()), None) else { return };
+        WORKER.store(h.0 as isize, Ordering::SeqCst);
+        // What was told before the window was up.
+        wake();
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Brings the list up to date with PLACES.
+fn drain() {
+    if CALLING.with(|c| c.replace(true)) {
+        // Inside a call into Explorer; the loop below sees what is new when that is over.
+        return;
+    }
+    loop {
+        let next = {
+            let mut p = PLACES.lock().unwrap();
+            if p.is_empty() { None } else { Some(p.remove(0)) }
+        };
+        let Some((key, at)) = next else { break };
+        let hwnd = HWND(key as *mut c_void);
+        // It may have closed since (nothing to register then, and nobody to take it out).
+        match at.filter(|_| unsafe { IsWindow(Some(hwnd)).as_bool() }) {
+            Some(loc) => place(hwnd, &loc),
+            None => drop_reg(hwnd),
+        }
+    }
+    CALLING.with(|c| c.set(false));
+    if LEAVING.load(Ordering::SeqCst) {
+        *LEFT.0.lock().unwrap() = true;
+        LEFT.1.notify_all();
+    }
+}
+
+/// At exit, windows are closed: their entries are out of the list before the process ends, unless
+/// Explorer does not answer.
+pub fn finish() {
+    if WORKER.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    LEAVING.store(true, Ordering::SeqCst);
+    wake();
+    let _ = LEFT.1.wait_timeout_while(LEFT.0.lock().unwrap(), Duration::from_secs(2), |left| !*left);
 }
 
 /// The shell's window list. Kept, and made again when Explorer restarted (its old proxy fails).
@@ -98,56 +202,50 @@ fn variant(id: &ShellId) -> Option<VARIANT> {
 /// After every navigation and tab switch: the window's entry follows what it shows (and goes
 /// while it shows something Explorer has no location for: Recents, tags, a search).
 pub fn sync(app: &App) {
-    if app.offscreen || app.hwnd.is_invalid() {
-        return;
+    if !app.offscreen && !app.hwnd.is_invalid() {
+        tell(app.hwnd, Some(app.tab().loc.clone()));
     }
-    if IN_SYNC.with(|b| b.replace(true)) {
-        unsafe {
-            let _ = PostMessageW(Some(app.hwnd), WM_APP_SHELLWIN, WPARAM(RESYNC), LPARAM(1));
-        }
-        return;
-    }
-    sync_now(app);
-    IN_SYNC.with(|b| b.set(false));
 }
 
-fn sync_now(app: &App) {
-    let key = app.hwnd.0 as isize;
-    let Some(at) = location(&app.tab().loc) else {
-        forget(app.hwnd);
+fn place(hwnd: HWND, loc: &Loc) {
+    let key = hwnd.0 as isize;
+    let Some(at) = location(loc) else {
+        drop_reg(hwnd);
         return;
     };
-    let list = LIST_GEN.with(|g| g.get());
-    let moved = REGS.with(|r| r.borrow().get(&key).map(|reg| (reg.list != list || !same(&reg.at, &at)).then(|| (reg.obj.clone(), reg.cookie, reg.sw.clone()))));
-    match moved {
-        Some(None) => {}
-        Some(Some(_)) if REGS.with(|r| r.borrow().get(&key).is_some_and(|reg| reg.list != list)) => {
-            drop_reg(app.hwnd);
-            register(app.hwnd, at, false);
-        }
-        Some(Some((obj, cookie, sw))) => {
+    let list = LIST_GEN.load(Ordering::SeqCst);
+    let known = REGS.with(|r| r.borrow().get(&key).map(|reg| (reg.list == list, same(&reg.at, &at), reg.obj.clone(), reg.cookie, reg.sw.clone())));
+    match known {
+        Some((true, true, ..)) => {}
+        Some((true, false, obj, cookie, sw)) => {
             *obj.folder.borrow_mut() = Some(at.clone());
             if variant(&at).is_some_and(|v| unsafe { sw.OnNavigate(cookie, &v).is_ok() }) {
                 REGS.with(|r| r.borrow_mut().get_mut(&key).map(|reg| reg.at = at));
             } else {
                 // Explorer restarted: the entry went with it (revoked anyway, in case not).
-                drop_reg(app.hwnd);
-                register(app.hwnd, at, true);
+                drop_reg(hwnd);
+                register(hwnd, at, true);
             }
         }
-        None => register(app.hwnd, at, false),
+        Some((false, ..)) => {
+            drop_reg(hwnd);
+            register(hwnd, at, true);
+        }
+        None => register(hwnd, at, false),
     }
 }
 
 fn register(hwnd: HWND, at: ShellId, fresh: bool) {
     let Some(v) = variant(&at) else { return };
+    // Read first: Explorer may restart during the calls, and the entry is then an old one.
+    let list = LIST_GEN.load(Ordering::SeqCst);
     let Some(sw) = shell_windows(fresh) else { return };
     let obj = ComObject::new(Browser { hwnd, folder: RefCell::new(Some(at.clone())) });
     let Ok(disp) = obj.cast::<IDispatch>() else { return };
     unsafe {
         // Explorer's order: pending (by thread, so a caller waiting for the folder finds it),
         // then the window, which completes it (usually under the same cookie).
-        let pending = sw.RegisterPending(GetCurrentThreadId() as i32, &v, &VARIANT::default(), SWC_BROWSER).ok();
+        let pending = sw.RegisterPending(GetWindowThreadProcessId(hwnd, None) as i32, &v, &VARIANT::default(), SWC_BROWSER).ok();
         let Ok(cookie) = sw.Register(&disp, hwnd.0 as isize as i32, SWC_BROWSER) else {
             if let Some(p) = pending {
                 let _ = sw.Revoke(p);
@@ -162,9 +260,6 @@ fn register(hwnd: HWND, at: ShellId, fresh: bool) {
             let _ = sw.Revoke(p);
         }
         let _ = sw.OnNavigate(cookie, &v);
-        // Calls are serialized by IN_SYNC, so the window has no entry yet.
-        drop_reg(hwnd);
-        let list = LIST_GEN.with(|g| g.get());
         REGS.with(|r| r.borrow_mut().insert(hwnd.0 as isize, Reg { obj, cookie, at, sw, list }));
     }
 }
@@ -179,14 +274,9 @@ fn drop_reg(hwnd: HWND) {
     }
 }
 
-/// The window closed (or shows no shell location): its entry goes.
-pub fn forget(hwnd: HWND) {
-    drop_reg(hwnd);
-}
-
 /// The window is going: its entry, and calls still held for it (their payloads freed).
 pub fn destroyed(hwnd: HWND) {
-    drop_reg(hwnd);
+    tell(hwnd, None);
     let key = hwnd.0 as isize;
     let gone: Vec<(isize, usize, isize)> = HELD.with(|h| {
         let mut h = h.borrow_mut();
@@ -230,8 +320,7 @@ pub fn explorer_restarted(app: &App) {
     // Every window gets the broadcast; the list is made again once for all of them.
     let now = std::time::Instant::now();
     if LAST.with(|l| l.replace(Some(now))).is_none_or(|t| now.duration_since(t).as_secs() >= 3) {
-        WINDOWS.with(|w| *w.borrow_mut() = None);
-        LIST_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+        LIST_GEN.fetch_add(1, Ordering::SeqCst);
     }
     sync(app);
 }
@@ -239,10 +328,6 @@ pub fn explorer_restarted(app: &App) {
 /// The window's side of a posted call.
 pub fn handle(app: &mut App, w: WPARAM, l: LPARAM) {
     if l.0 == 0 {
-        return;
-    }
-    if w.0 == RESYNC {
-        sync(app);
         return;
     }
     if crate::win::nested() {
@@ -261,11 +346,11 @@ pub fn handle(app: &mut App, w: WPARAM, l: LPARAM) {
         NAVIGATE => {
             let text = *unsafe { Box::from_raw(l.0 as *mut String) };
             let cwd = app.tab().loc.folder().map(std::path::Path::to_path_buf).unwrap_or_default();
-            match crate::target::parse(&text, &cwd) {
+            crate::bg::run(app, move || crate::target::parse(&text, &cwd), |app, t| match t {
                 crate::target::Target::Open { loc, select } => app.go_select(loc, select),
                 crate::target::Target::Explorer(a) => crate::win::launch_explorer(&a),
                 crate::target::Target::Missing(m) => app.note(&m),
-            }
+            });
         }
         _ => {}
     }
@@ -296,7 +381,8 @@ fn select(app: &mut App, id: &ShellId, flags: u32) {
     let mut at = find(app);
     if at.is_none() && matches!(app.tab().loc, Loc::Folder(_)) {
         // Just created (a download that finished): not listed yet.
-        app.reload(None);
+        let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        app.reload(name.as_deref());
         at = find(app);
     }
     let Some(i) = at else { return };
@@ -391,23 +477,23 @@ fn view_type_info() -> Result<ITypeInfo> {
 }
 
 impl IDispatch_Impl for Browser_Impl {
-    fn GetTypeInfoCount(&self) -> Result<u32> {
+    fn GetTypeInfoCount(&self) -> Result<u32> { crate::health::guard(|| {
         Ok(type_info().is_ok() as u32)
-    }
-    fn GetTypeInfo(&self, itinfo: u32, _: u32) -> Result<ITypeInfo> {
+    }) }
+    fn GetTypeInfo(&self, itinfo: u32, _: u32) -> Result<ITypeInfo> { crate::health::guard(|| {
         if itinfo != 0 {
             return Err(DISP_E_BADINDEX.into());
         }
         type_info()
-    }
-    fn GetIDsOfNames(&self, _: *const GUID, names: *const PCWSTR, n: u32, _: u32, ids: *mut i32) -> Result<()> {
+    }) }
+    fn GetIDsOfNames(&self, _: *const GUID, names: *const PCWSTR, n: u32, _: u32, ids: *mut i32) -> Result<()> { crate::health::guard(|| {
         unsafe { DispGetIDsOfNames(&type_info()?, names, n, ids) }
-    }
-    fn Invoke(&self, id: i32, _: *const GUID, _: u32, flags: DISPATCH_FLAGS, params: *const DISPPARAMS, result: *mut VARIANT, excep: *mut EXCEPINFO, argerr: *mut u32) -> Result<()> {
+    }) }
+    fn Invoke(&self, id: i32, _: *const GUID, _: u32, flags: DISPATCH_FLAGS, params: *const DISPPARAMS, result: *mut VARIANT, excep: *mut EXCEPINFO, argerr: *mut u32) -> Result<()> { crate::health::guard(|| {
         let ti = type_info().map_err(|_| windows_core::Error::from(DISP_E_MEMBERNOTFOUND))?;
         let this: IWebBrowser2 = cast_self(self)?;
         unsafe { DispInvoke(this.as_raw(), &ti, id, flags.0, params as *mut DISPPARAMS, result, excep, argerr) }
-    }
+    }) }
 }
 
 fn dispatch_err<T>() -> Result<T> {
@@ -423,19 +509,19 @@ struct View {
 }
 
 impl IDispatch_Impl for View_Impl {
-    fn GetTypeInfoCount(&self) -> Result<u32> {
+    fn GetTypeInfoCount(&self) -> Result<u32> { crate::health::guard(|| {
         Ok(view_type_info().is_ok() as u32)
-    }
-    fn GetTypeInfo(&self, itinfo: u32, _: u32) -> Result<ITypeInfo> {
+    }) }
+    fn GetTypeInfo(&self, itinfo: u32, _: u32) -> Result<ITypeInfo> { crate::health::guard(|| {
         if itinfo != 0 {
             return Err(DISP_E_BADINDEX.into());
         }
         view_type_info()
-    }
-    fn GetIDsOfNames(&self, _: *const GUID, names: *const PCWSTR, n: u32, _: u32, ids: *mut i32) -> Result<()> {
+    }) }
+    fn GetIDsOfNames(&self, _: *const GUID, names: *const PCWSTR, n: u32, _: u32, ids: *mut i32) -> Result<()> { crate::health::guard(|| {
         unsafe { DispGetIDsOfNames(&view_type_info()?, names, n, ids) }
-    }
-    fn Invoke(&self, id: i32, _: *const GUID, _: u32, flags: DISPATCH_FLAGS, params: *const DISPPARAMS, result: *mut VARIANT, excep: *mut EXCEPINFO, argerr: *mut u32) -> Result<()> {
+    }) }
+    fn Invoke(&self, id: i32, _: *const GUID, _: u32, flags: DISPATCH_FLAGS, params: *const DISPPARAMS, result: *mut VARIANT, excep: *mut EXCEPINFO, argerr: *mut u32) -> Result<()> { crate::health::guard(|| {
         let ti = view_type_info().map_err(|_| windows_core::Error::from(DISP_E_MEMBERNOTFOUND))?;
         let mut p = std::ptr::null_mut();
         unsafe {
@@ -443,24 +529,24 @@ impl IDispatch_Impl for View_Impl {
             let this = IShellFolderViewDual::from_raw(p);
             DispInvoke(this.as_raw(), &ti, id, flags.0, params as *mut DISPPARAMS, result, excep, argerr)
         }
-    }
+    }) }
 }
 
 impl IShellFolderViewDual_Impl for View_Impl {
-    fn Application(&self) -> Result<IDispatch> {
+    fn Application(&self) -> Result<IDispatch> { crate::health::guard(|| {
         unsafe { CoCreateInstance::<_, IShellDispatch>(&Shell, None, CLSCTX_INPROC_SERVER)?.cast() }
-    }
-    fn Parent(&self) -> Result<IDispatch> {
+    }) }
+    fn Parent(&self) -> Result<IDispatch> { crate::health::guard(|| {
         self.browser.cast()
-    }
-    fn Folder(&self) -> Result<Folder> {
+    }) }
+    fn Folder(&self) -> Result<Folder> { crate::health::guard(|| {
         let id = self.browser.folder()?;
         // NameSpace takes a path or a parsing name (`::{CLSID}` for This PC, the Recycle Bin).
         let name = crate::shellns::fs_path(&id).map(|p| p.to_string_lossy().into_owned()).or_else(|| crate::shellns::parsing_name(&id));
         let name = name.ok_or_else(|| windows_core::Error::from(E_FAIL))?;
         let shell: IShellDispatch = unsafe { CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER)? };
         unsafe { shell.NameSpace(&VARIANT::from(BSTR::from(name))) }
-    }
+    }) }
     fn SelectedItems(&self) -> Result<FolderItems> {
         dispatch_err()
     }
@@ -482,7 +568,7 @@ impl IShellFolderViewDual_Impl for View_Impl {
 }
 
 impl IServiceProvider_Impl for View_Impl {
-    fn QueryService(&self, sid: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
+    fn QueryService(&self, sid: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> { crate::health::guard(|| {
         if ppv.is_null() || riid.is_null() {
             return Err(E_POINTER.into());
         }
@@ -493,7 +579,7 @@ impl IServiceProvider_Impl for View_Impl {
         let _ = sid;
         let unk: windows_core::IUnknown = self.browser.cast()?;
         unsafe { unk.query(riid, ppv).ok() }
-    }
+    }) }
 }
 
 impl IOleWindow_Impl for View_Impl {
@@ -533,10 +619,10 @@ impl IShellView_Impl for View_Impl {
     fn SaveViewState(&self) -> Result<()> {
         not_impl()
     }
-    fn SelectItem(&self, item: *const ITEMIDLIST, flags: u32) -> Result<()> {
+    fn SelectItem(&self, item: *const ITEMIDLIST, flags: u32) -> Result<()> { crate::health::guard(|| {
         let v: IShellView = self.browser.cast()?;
         unsafe { v.SelectItem(item, flags) }
-    }
+    }) }
     fn GetItemObject(&self, _: &_SVGIO, _: *const GUID, _: *mut *mut c_void) -> Result<()> {
         not_impl()
     }
@@ -555,9 +641,9 @@ impl IWebBrowser_Impl for Browser_Impl {
     fn GoSearch(&self) -> Result<()> {
         not_impl()
     }
-    fn Navigate(&self, url: &BSTR, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT) -> Result<()> {
+    fn Navigate(&self, url: &BSTR, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT) -> Result<()> { crate::health::guard(|| {
         post_navigate(self.hwnd, url.to_string())
-    }
+    }) }
     fn Refresh(&self) -> Result<()> {
         not_impl()
     }
@@ -567,18 +653,18 @@ impl IWebBrowser_Impl for Browser_Impl {
     fn Stop(&self) -> Result<()> {
         not_impl()
     }
-    fn Application(&self) -> Result<IDispatch> {
+    fn Application(&self) -> Result<IDispatch> { crate::health::guard(|| {
         cast_self(self)
-    }
-    fn Parent(&self) -> Result<IDispatch> {
+    }) }
+    fn Parent(&self) -> Result<IDispatch> { crate::health::guard(|| {
         cast_self(self)
-    }
-    fn Container(&self) -> Result<IDispatch> {
+    }) }
+    fn Container(&self) -> Result<IDispatch> { crate::health::guard(|| {
         cast_self(self)
-    }
-    fn Document(&self) -> Result<IDispatch> {
+    }) }
+    fn Document(&self) -> Result<IDispatch> { crate::health::guard(|| {
         ComObject::new(View { browser: self.to_object() }).cast()
-    }
+    }) }
     fn TopLevelContainer(&self) -> Result<VARIANT_BOOL> {
         Ok(VARIANT_TRUE)
     }
@@ -609,10 +695,10 @@ impl IWebBrowser_Impl for Browser_Impl {
     fn SetHeight(&self, _: i32) -> Result<()> {
         not_impl()
     }
-    fn LocationName(&self) -> Result<BSTR> {
+    fn LocationName(&self) -> Result<BSTR> { crate::health::guard(|| {
         Ok(BSTR::from(self.folder()?.name()))
-    }
-    fn LocationURL(&self) -> Result<BSTR> {
+    }) }
+    fn LocationURL(&self) -> Result<BSTR> { crate::health::guard(|| {
         // Explorer's form: a file URL for a folder, empty for a virtual place.
         let Some(p) = crate::shellns::fs_path(&self.folder()?) else { return Ok(BSTR::new()) };
         let w = crate::fsys::wide(&p.to_string_lossy());
@@ -620,16 +706,16 @@ impl IWebBrowser_Impl for Browser_Impl {
         let mut n = buf.len() as u32;
         unsafe { UrlCreateFromPathW(PCWSTR(w.as_ptr()), windows_core::PWSTR(buf.as_mut_ptr()), &mut n, 0)? };
         Ok(BSTR::from_wide(&buf[..(n as usize).min(buf.len())]))
-    }
+    }) }
     fn Busy(&self) -> Result<VARIANT_BOOL> {
         Ok(VARIANT_FALSE)
     }
 }
 
 impl IWebBrowserApp_Impl for Browser_Impl {
-    fn Quit(&self) -> Result<()> {
+    fn Quit(&self) -> Result<()> { crate::health::guard(|| {
         unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
-    }
+    }) }
     fn ClientToWindow(&self, _: *mut i32, _: *mut i32) -> Result<()> {
         not_impl()
     }
@@ -642,21 +728,21 @@ impl IWebBrowserApp_Impl for Browser_Impl {
     fn Name(&self) -> Result<BSTR> {
         Ok(BSTR::from("Soubory"))
     }
-    fn HWND(&self) -> Result<SHANDLE_PTR> {
+    fn HWND(&self) -> Result<SHANDLE_PTR> { crate::health::guard(|| {
         Ok(SHANDLE_PTR(self.hwnd.0 as isize))
-    }
-    fn FullName(&self) -> Result<BSTR> {
+    }) }
+    fn FullName(&self) -> Result<BSTR> { crate::health::guard(|| {
         let exe = std::env::current_exe().map_err(|_| windows_core::Error::from(E_FAIL))?;
         Ok(BSTR::from(exe.to_string_lossy().as_ref()))
-    }
-    fn Path(&self) -> Result<BSTR> {
+    }) }
+    fn Path(&self) -> Result<BSTR> { crate::health::guard(|| {
         let exe = std::env::current_exe().map_err(|_| windows_core::Error::from(E_FAIL))?;
         let dir = exe.parent().map(|d| format!("{}\\", d.display())).unwrap_or_default();
         Ok(BSTR::from(dir))
-    }
-    fn Visible(&self) -> Result<VARIANT_BOOL> {
+    }) }
+    fn Visible(&self) -> Result<VARIANT_BOOL> { crate::health::guard(|| {
         Ok(if unsafe { IsWindowVisible(self.hwnd).as_bool() } { VARIANT_TRUE } else { VARIANT_FALSE })
-    }
+    }) }
     fn SetVisible(&self, _: VARIANT_BOOL) -> Result<()> {
         not_impl()
     }
@@ -693,14 +779,14 @@ impl IWebBrowserApp_Impl for Browser_Impl {
 }
 
 impl IWebBrowser2_Impl for Browser_Impl {
-    fn Navigate2(&self, url: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT) -> Result<()> {
+    fn Navigate2(&self, url: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT) -> Result<()> { crate::health::guard(|| {
         // A path or URL (an ID list is not taken).
         let v = unsafe { url.as_ref() }.ok_or_else(|| windows_core::Error::from(E_INVALIDARG))?;
         let mut buf = vec![0u16; 32768];
         unsafe { windows::Win32::System::Variant::VariantToString(v, &mut buf)? };
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
         post_navigate(self.hwnd, String::from_utf16_lossy(&buf[..n]))
-    }
+    }) }
     fn QueryStatusWB(&self, _: OLECMDID) -> Result<OLECMDF> {
         not_impl()
     }
@@ -758,13 +844,13 @@ impl IWebBrowser2_Impl for Browser_Impl {
 }
 
 impl IServiceProvider_Impl for Browser_Impl {
-    fn QueryService(&self, _: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> {
+    fn QueryService(&self, _: *const GUID, riid: *const GUID, ppv: *mut *mut c_void) -> Result<()> { crate::health::guard(|| {
         // Whatever service is named (top-level browser, folder view…), this object is it.
         if ppv.is_null() || riid.is_null() {
             return Err(E_POINTER.into());
         }
         unsafe { self.QueryInterface(riid, ppv).ok() }
-    }
+    }) }
 }
 
 impl IOleWindow_Impl for Browser_Impl {
@@ -807,9 +893,9 @@ impl IShellBrowser_Impl for Browser_Impl {
     fn SendControlMsg(&self, _: u32, _: u32, _: WPARAM, _: LPARAM, _: *mut LRESULT) -> Result<()> {
         not_impl()
     }
-    fn QueryActiveShellView(&self) -> Result<IShellView> {
+    fn QueryActiveShellView(&self) -> Result<IShellView> { crate::health::guard(|| {
         cast_self(self)
-    }
+    }) }
     fn OnViewWindowActive(&self, _: Ref<IShellView>) -> Result<()> {
         not_impl()
     }
@@ -846,7 +932,7 @@ impl IShellView_Impl for Browser_Impl {
     fn SaveViewState(&self) -> Result<()> {
         not_impl()
     }
-    fn SelectItem(&self, item: *const ITEMIDLIST, flags: u32) -> Result<()> {
+    fn SelectItem(&self, item: *const ITEMIDLIST, flags: u32) -> Result<()> { crate::health::guard(|| {
         if item.is_null() {
             return Err(E_INVALIDARG.into());
         }
@@ -862,7 +948,7 @@ impl IShellView_Impl for Browser_Impl {
         };
         let p = Box::into_raw(Box::new((id, flags)));
         post(self.hwnd, SELECT, p as *mut c_void, || drop(unsafe { Box::from_raw(p) }))
-    }
+    }) }
     fn GetItemObject(&self, _: &_SVGIO, _: *const GUID, _: *mut *mut c_void) -> Result<()> {
         not_impl()
     }

@@ -256,6 +256,7 @@ fn icon_sheet(out: &std::path::Path, scale: f32) -> i32 {
         shell: None,
         origin: None,
         sized: false,
+        label: None,
     };
     let (w, band) = (1220.0, 480.0);
     let h = band * themes.len() as f32;
