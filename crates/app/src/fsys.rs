@@ -616,7 +616,7 @@ fn network_label(root: &str) -> String {
     net_label(if ok { from_wide(&buf) } else { String::new() }.as_str(), &root[..2])
 }
 
-fn net_label(remote: &str, drive: &str) -> String {
+pub fn net_label(remote: &str, drive: &str) -> String {
     match remote.trim_start_matches('\\').split_once('\\') {
         Some((server, share)) if !share.is_empty() => format!("{share} (\\\\{server}) ({drive})"),
         _ => format!("Síťová jednotka ({drive})"),

@@ -40,6 +40,9 @@ fn error(app: &App) -> Option<(PathBuf, i32)> {
 
 fn acts(app: &App) -> Vec<(Act, &'static str)> {
     if let Some((p, code)) = error(app) {
+        if gone(&p) {
+            return vec![(Act::SignIn, "Připojit znovu")];
+        }
         return match code {
             LOCKED => vec![(Act::Unlock, "Odemknout jednotku…")],
             5 | 86 | 1219 | 1326 | 1327 | 1331 if crate::fsys::is_remote(&p) => vec![(Act::SignIn, "Přihlásit se…")],
@@ -54,6 +57,11 @@ fn acts(app: &App) -> Vec<(Act, &'static str)> {
         Loc::Shell { id, .. } if app.pick.is_none() && crate::shellns::archive_of(id).is_some() => vec![(Act::Unpack, "Rozbalit vše")],
         _ => Vec::new(),
     }
+}
+
+/// On a network drive Windows remembers but has not connected.
+fn gone(p: &Path) -> bool {
+    p.ancestors().last().is_some_and(|root| crate::devices::gone(root).is_some())
 }
 
 /// The bar has something to offer here (or the search has its scope).
@@ -178,7 +186,7 @@ pub fn failed(app: &mut App, e: &std::io::Error) {
         f.push((p.clone(), code, true));
         asked
     });
-    if !asked && !app.offscreen && matches!(code, 5 | 86 | 1326 | 1327 | 1331) && crate::fsys::is_remote(&p) {
+    if !asked && !app.offscreen && (gone(&p) || matches!(code, 5 | 86 | 1326 | 1327 | 1331) && crate::fsys::is_remote(&p)) {
         sign_in(app, &p, false);
     }
 }
@@ -200,22 +208,30 @@ fn share(p: &Path) -> Option<String> {
 /// Connects to the server of `p`; Windows' own dialog asks for the name and password when the
 /// current ones do not do (`ask`: always). The folder is listed again afterwards.
 fn sign_in(app: &mut App, p: &Path, ask: bool) {
-    let Some(share) = share(p) else { return };
-    let (owner, here) = (app.hwnd.0 as isize, app.tab().loc.clone());
+    let root = p.ancestors().last().unwrap_or(p);
+    let gone = crate::devices::gone(root);
+    // A remembered drive gets its letter back.
+    let mut drive = gone.as_ref().map(|_| crate::fsys::wide(root.to_string_lossy().trim_end_matches('\\')));
+    let ask = ask && gone.is_none();
+    let Some(share) = gone.or_else(|| share(p)) else { return };
+    let (owner, here, again) = (app.hwnd.0 as isize, app.tab().loc.clone(), drive.is_some());
     crate::bg::run(
         app,
         move || unsafe {
             let mut remote = crate::fsys::wide(&share);
-            let nr = NETRESOURCEW { dwType: RESOURCETYPE_DISK, lpRemoteName: PWSTR(remote.as_mut_ptr()), ..Default::default() };
+            let local = drive.as_mut().map_or(PWSTR::null(), |d| PWSTR(d.as_mut_ptr()));
+            let nr = NETRESOURCEW { dwType: RESOURCETYPE_DISK, lpLocalName: local, lpRemoteName: PWSTR(remote.as_mut_ptr()), ..Default::default() };
             let flags = CONNECT_INTERACTIVE | if ask { CONNECT_PROMPT } else { NET_CONNECT_FLAGS(0) };
             WNetAddConnection3W(Some(HWND(owner as *mut _)), &nr, None, None, flags).0
         },
         move |app, code| match code {
+            // The sidebar has it as a connected drive again.
+            0 if again => crate::win::check_drives(),
             0 if app.tab().loc == here => app.reload(None),
             // The user closed the dialog.
             0 | 1223 => {}
             1219 => app.note("K tomuto serveru už jste připojeni pod jiným jménem. Nejdřív to připojení odpojte."),
-            _ if ask => app.note(&format!("Připojení se nepodařilo. {}", crate::app::describe_io(&std::io::Error::from_raw_os_error(code as i32)))),
+            _ if ask || again => app.note(&format!("Připojení se nepodařilo. {}", crate::app::describe_io(&std::io::Error::from_raw_os_error(code as i32)))),
             _ => {}
         },
     );
@@ -244,9 +260,9 @@ fn open_elevated(app: &App, p: &Path) {
     });
 }
 
-/// Drives came or went: one that BitLocker had locked may be open now.
+/// Drives came or went: a locked or disconnected one may be open now.
 pub fn drives_changed(app: &mut App) {
-    if error(app).is_some_and(|e| e.1 == LOCKED) {
+    if error(app).is_some_and(|e| e.0.as_os_str().to_string_lossy().get(1..2) == Some(":")) {
         app.reload(None);
     }
 }

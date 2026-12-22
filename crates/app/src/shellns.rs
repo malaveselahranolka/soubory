@@ -606,7 +606,7 @@ pub fn rename(app: &mut App, i: usize, name: &str) -> bool {
             f.SetNameOf(Some(HWND(owner as *mut c_void)), id.last(), PCWSTR(w.as_ptr()), SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FOREDITING.0), None).map(|_| name)
         },
         move |app, r| match r {
-            Ok(_) if drive => crate::win::drives_changed(),
+            Ok(_) if drive => crate::win::check_drives(),
             Ok(name) if app.tab().loc == from => app.reload(Some(&name)),
             Ok(_) => {}
             // The user said no to Windows' own question.
@@ -818,7 +818,8 @@ mod tests {
                     }
                     done()
                 };
-                assert!(until(&|| list(none, &zip, false).is_ok_and(|v| v.len() == 1)), "packed");
+                // Looking inside too early would get in the way of the packing.
+                assert!(until(&|| std::fs::metadata(&z).is_ok_and(|m| m.len() > 22)) && until(&|| list(none, &zip, false).is_ok_and(|v| v.len() == 1)), "packed");
                 let inside = list(none, &zip, false).unwrap().remove(0);
                 assert_eq!((inside.name.as_str(), inside.full.clone()), ("ahoj.txt", None));
                 let out = ShellId::parse(&d.join("ven").to_string_lossy()).unwrap();

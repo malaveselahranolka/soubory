@@ -46,6 +46,8 @@ const WM_APP_QUIT: u32 = WM_APP + 22;
 /// Open the pickers other apps' Open dialogs asked for (PICKS).
 const WM_APP_PICK: u32 = WM_APP + 23;
 /// A late off-thread drive probe completed (fsys.rs).
+/// Phones, network locations: 0 may have changed, 1 did.
+pub const WM_APP_DEVICES: u32 = WM_APP + 60;
 pub const WM_APP_DRIVES_READY: u32 = WM_APP + 24;
 /// A late off-thread folder listing completed (fsys.rs).
 pub const WM_APP_DIRLIST: u32 = WM_APP + 25;
@@ -141,6 +143,7 @@ fn register_proc_ref() {
 
 /// Hub timer that coalesces a burst of drive notifications (one USB stick sends several).
 const TIMER_DRIVES: usize = 0xD1;
+const TIMER_DEVICES: usize = 0xE1;
 /// Ends the window in which fm's own Explorer launch is let through (hub).
 const TIMER_EXPLORER: usize = 0xE1;
 /// Hub timer: reads the Recent folder's shortcuts ahead of the first visit.
@@ -911,9 +914,17 @@ fn watch_drives(hub: HWND) {
     trace(if reg != 0 { "drive_watch" } else { "drive_watch_failed" });
     // The registration lives as long as the process; keep its ID list alive with it.
     std::mem::forget(pc);
+    crate::devices::watch(hub);
 }
 
-pub fn drives_changed() {
+/// Drives may have changed, says a window's own work: all of them follow once it is finished.
+pub fn check_drives() {
+    unsafe {
+        let _ = PostMessageW(Some(hub()), WM_APP_DRIVES, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn drives_changed() {
     crate::fsys::forget_volume_names();
     let roots: Vec<PathBuf> = crate::fsys::volumes().into_iter().map(|v| v.root).collect();
     let gone = |loc: &Loc| {
@@ -1056,12 +1067,26 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 SetTimer(Some(hwnd), TIMER_DRIVES, 300, None);
                 Some(LRESULT(0))
             }
+            WM_APP_DEVICES if w.0 == 1 && l.0 == 0 => {
+                drives_changed();
+                Some(LRESULT(0))
+            }
+            WM_APP_DEVICES => {
+                SetTimer(Some(hwnd), TIMER_DEVICES, 1500, None);
+                Some(LRESULT(0))
+            }
+            WM_TIMER if w.0 == TIMER_DEVICES => {
+                let _ = KillTimer(Some(hwnd), TIMER_DEVICES);
+                crate::devices::look(hwnd);
+                Some(LRESULT(0))
+            }
             WM_APP_DRIVES_READY => {
                 drives_ready();
                 Some(LRESULT(0))
             }
             WM_TIMER if w.0 == TIMER_DRIVES => {
                 let _ = KillTimer(Some(hwnd), TIMER_DRIVES);
+                crate::devices::look(hwnd);
                 drives_changed();
                 Some(LRESULT(0))
             }

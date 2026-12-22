@@ -94,6 +94,13 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
         let usage = usage(v.total, v.free);
         rows.push(Row::Item { label: v.label, ico, loc: Loc::Folder(v.root), eject: v.removable, usage });
     }
+    for f in crate::devices::found() {
+        let ico = if f.kind == crate::devices::Kind::Device { Ico::Usb } else { Ico::Network };
+        rows.push(Row::item(f.name, ico, f.loc));
+    }
+    if let Some(loc) = crate::devices::libraries() {
+        rows.push(Row::item("Knihovny", Ico::Folder, loc));
+    }
     if let Some(loc) = crate::shellns::network().filter(|_| shown("network")) {
         rows.push(Row::item("Síť", Ico::Network, loc));
     }

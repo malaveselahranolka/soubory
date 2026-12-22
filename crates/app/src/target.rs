@@ -196,10 +196,14 @@ fn shell_place(s: &str, select: bool, raw: &str) -> Target {
     if ShellId::known(&FOLDERID_ComputerFolder).as_ref() == Some(&id) {
         return Target::Open { loc: Loc::Computer, select: None };
     }
-    let network = ShellId::known(&FOLDERID_NetworkFolder);
-    // The Recycle Bin, Network, and computers and shares in it: fm browses these itself.
-    let under_network = network.as_ref().is_some_and(|n| unsafe { ILIsParent(n.as_ptr(), id.as_ptr(), false).as_bool() });
-    if crate::shellns::is_recycle_bin(&id) || network.as_ref() == Some(&id) || under_network {
+    // The Recycle Bin, Network, Libraries, phones: fm browses these itself. Settings pages in the
+    // guise of folders stay with Windows.
+    let is_settings = [&FOLDERID_ControlPanelFolder, &FOLDERID_PrintersFolder, &FOLDERID_ConnectionsFolder]
+        .into_iter()
+        .filter_map(ShellId::known)
+        .chain(["::{21EC2020-3AEA-1069-A2DD-08002B30309D}", "::{26EE0668-A00A-44D7-9371-BEB064C98683}"].into_iter().filter_map(ShellId::parse))
+        .any(|s| s == id || unsafe { ILIsParent(s.as_ptr(), id.as_ptr(), false).as_bool() });
+    if !is_settings && crate::shellns::is_folder(&id) {
         return Target::Open { loc: Loc::Shell { name: id.name(), id }, select: None };
     }
     Target::Explorer(raw.to_string())
@@ -315,6 +319,8 @@ mod tests {
         let windows = crate::fsys::known_folder(&FOLDERID_Windows).unwrap();
         let w = parse("shell:Windows", cwd);
         assert!(matches!(&w, Target::Open { loc: Loc::Folder(p), select: None } if p.to_string_lossy().eq_ignore_ascii_case(&windows.to_string_lossy())), "{w:?}");
+        let lib = parse("shell:Libraries", cwd);
+        assert!(matches!(&lib, Target::Open { loc: Loc::Shell { .. }, .. }), "{lib:?}");
         // Control Panel stays Explorer's.
         let cp = "::{26EE0668-A00A-44D7-9371-BEB064C98683}";
         assert_eq!(parse(cp, cwd), Target::Explorer(cp.into()));

@@ -835,10 +835,10 @@ pub fn ensure_icon(app: &mut App, i: usize) -> i32 {
     let dir = tab.dir();
     let e = tab.entries[i].clone();
     let idx = match &e.full {
-        _ if matches!(tab.loc, Loc::Shell { .. }) && e.shell.is_some() => {
+        _ if matches!(tab.loc, Loc::Shell { .. } | Loc::Computer) && e.shell.is_some() => {
             crate::shellns::icon_index(e.shell.as_ref().unwrap())
         }
-        Some(p) if matches!(tab.loc, Loc::Computer) => app.icons.index_for_path(p),
+        Some(p) if matches!(tab.loc, Loc::Computer) => crate::devices::icon(p).unwrap_or_else(|| app.icons.index_for_path(p)),
         Some(p) => {
             let parent = p.parent().map(|q| q.to_path_buf()).unwrap_or_default();
             app.icons.index(&parent, &e)

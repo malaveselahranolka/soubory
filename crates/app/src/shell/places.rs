@@ -42,12 +42,14 @@ fn is_root(p: &Path) -> bool {
     p.parent().is_none()
 }
 
-fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usize>, pt: POINT) {
+pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usize>, pt: POINT) {
     // A picker opens no windows and changes no lists of the user's.
     let own = app.pick.is_none();
     let bin = matches!(&loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id));
     let drive = loc.folder().filter(|p| is_root(p)).map(Path::to_path_buf);
-    let network = drive.as_ref().is_some_and(|p| fsys::is_remote(p));
+    // A remembered drive that is not connected: only fm's own rows, nothing to ask the shell about.
+    let gone = drive.as_ref().is_some_and(|p| crate::devices::gone(p).is_some());
+    let network = gone || drive.as_ref().is_some_and(|p| fsys::is_remote(p));
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         append(m, C_OPEN, "Otevřít", false, true);
@@ -78,15 +80,15 @@ fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usize>, pt: POI
             if network {
                 append(m, C_DISCONNECT, "Odpojit síťovou jednotku", false, true);
             }
-            append(m, C_RENAME, "Přejmenovat", false, own);
+            append(m, C_RENAME, "Přejmenovat", false, own && !gone);
         }
         sep(m);
-        let slot = shell_slot(&loc);
+        let slot = shell_slot(&loc).filter(|_| !gone);
         if slot.is_some() {
             append(m, C_LATE, "Další položky se načítají…", false, false);
             sep(m);
         }
-        if loc.folder().is_some() || matches!(loc, Loc::Shell { .. }) {
+        if !gone && (loc.folder().is_some() || matches!(loc, Loc::Shell { .. })) {
             append(m, C_PROPS, "Vlastnosti", false, true);
         }
         menus::tidy_separators(m);
@@ -123,6 +125,11 @@ fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usize>, pt: POI
             }
             C_CLEAR_RECENT => clear_recent(app),
             C_EMPTY_BIN => crate::placebar::empty_bin(app),
+            C_DISCONNECT if gone => {
+                if let Some(p) = &drive {
+                    forget_drive(app, p);
+                }
+            }
             C_EJECT | C_DISCONNECT => {
                 if let Some(p) = &drive {
                     drive_verb(app, p, if cmd == C_EJECT { "eject" } else { "disconnect" });
@@ -194,6 +201,18 @@ pub(crate) fn drive_verb(app: &App, root: &Path, verb: &'static str) {
         if let Some(cm) = item_cm(hwnd, &[p]) {
             invoke_named(&cm, HWND(owner as *mut c_void), verb);
         }
+    });
+}
+
+/// A remembered drive is not to come back at the next sign-in.
+fn forget_drive(app: &mut App, root: &Path) {
+    use windows::Win32::NetworkManagement::WNet::{CONNECT_UPDATE_PROFILE, WNetCancelConnection2W};
+    let w = wide(root.to_string_lossy().trim_end_matches('\\'));
+    crate::bg::run(app, move || unsafe { WNetCancelConnection2W(PCWSTR(w.as_ptr()), CONNECT_UPDATE_PROFILE, false).0 }, |app, code| {
+        if code != 0 {
+            app.note(&format!("Odpojení se nepodařilo. {}", crate::app::describe_io(&std::io::Error::from_raw_os_error(code as i32))));
+        }
+        crate::win::check_drives();
     });
 }
 

@@ -12,6 +12,7 @@ mod batch;
 mod bg;
 mod brand;
 mod defaultfm;
+mod devices;
 mod droptarget;
 mod fsys;
 mod geom;

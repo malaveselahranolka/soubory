@@ -566,6 +566,7 @@ impl App {
                     // A drive carries its capacity; 0 (network, no media) is unknown.
                     sized: false,
                 })
+                .chain(crate::devices::entries())
                 .collect()),
             Loc::Recents => Ok(crate::shell::recent_items(200)),
             Loc::Tag(i) => Ok(crate::tags::items_with(*i)

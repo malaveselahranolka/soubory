@@ -285,6 +285,10 @@ pub fn item_menu(app: &mut App, pt: POINT) {
     };
     // Files and folders on a disk; drives in "Tento počítač" cannot be copied, moved or deleted.
     let files = !paths.is_empty() && !matches!(t.loc, Loc::Computer);
+    // Nothing to ask the shell about.
+    if n == 1 && !files && paths.first().is_some_and(|p| crate::devices::gone(p).is_some()) {
+        return place_menu(app, Loc::Folder(paths[0].clone()), false, Some(0), pt);
+    }
     let folder = t.loc.folder().map(Path::to_path_buf);
     // A picker changes no lists of the user's (tags, favorites, saved searches): a `--pick`
     // child runs in the host's file view, and the resident's picker saves no prefs.
