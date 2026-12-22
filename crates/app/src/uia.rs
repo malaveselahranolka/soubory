@@ -1,6 +1,7 @@
 //! UI Automation: screen readers (Narrator, NVDA, JAWS) and automation tools see the window as
-//! a toolbar of buttons, the sidebar's places, the list of items and the status bar, with names,
-//! selection and the actions Open / Select / Scroll into view.
+//! a toolbar of buttons, the sidebar's places, tabs, column headers, the list of items with its
+//! group headers, the preview pane, the path and the status bar, with names, selection and the
+//! actions Open / Select / Scroll into view. Short messages are announced as notifications.
 //!
 //! Providers keep only the window handle and an identity (an item's path, a sidebar row's
 //! label), and resolve it against the live App on every call: a provider a client still holds
@@ -10,7 +11,8 @@
 //! posted to the window (WM_APP_UIA) and done there.
 // UIA constants are named like the SDK (UIA_NamePropertyId) and used as match patterns.
 #![allow(non_upper_case_globals)]
-use crate::app::{App, Focus, Hit};
+use crate::app::{App, Focus, Hit, View};
+use crate::fsys;
 use crate::geom::Rect;
 use crate::sidebar::Row;
 use std::{
@@ -29,7 +31,7 @@ use windows::Win32::{
     },
     UI::{Accessibility::*, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::{GUI_INMENUMODE, GUITHREADINFO, GetGUIThreadInfo, PostMessageW}},
 };
-use windows_core::{BOOL, Error, HRESULT, IUnknown, Interface, Result, implement};
+use windows_core::{BOOL, BSTR, Error, HRESULT, IUnknown, Interface, Result, implement};
 
 /// UI Automation request for the window's own tree (lParam of WM_GETOBJECT).
 pub const ROOT_OBJECT_ID: i32 = UiaRootObjectId;
@@ -52,12 +54,17 @@ fn app_at(hwnd: isize) -> Result<&'static App> {
     if p.is_null() { Err(gone()) } else { Ok(unsafe { &*p }) }
 }
 
-const BUTTONS: [Hit; 8] = [Hit::SidebarBtn, Hit::Back, Hit::Fwd, Hit::View(0), Hit::View(1), Hit::View(2), Hit::View(3), Hit::More];
+const BUTTONS: &[Hit] = &[Hit::SidebarBtn, Hit::Back, Hit::Fwd, Hit::View(0), Hit::View(1), Hit::View(2), Hit::View(3), Hit::More];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Kind {
     Toolbar,
+    /// Anything that is clicked in one of the bars (`controls`).
     Button(Hit),
+    Tabs,
+    Scope,
+    Headers,
+    Path,
     Sidebar,
     /// A sidebar row: index (a hint) and its place (the identity; labels repeat).
     Place(usize, String),
@@ -65,7 +72,14 @@ enum Kind {
     Content,
     /// An item: index (a hint) and its path (the identity).
     Item(usize, PathBuf),
+    /// The header above a group of items: index and its label.
+    Group(usize, String),
+    /// The preview pane (facts about the selected item).
+    Pane,
     Status,
+    /// The command palette and the batch rename sheet, both over the window.
+    Palette,
+    Batch,
     /// The settings sheet over the window, and an element of it (settings::elements code).
     Settings,
     Setting(u16),
@@ -132,11 +146,24 @@ fn top_level(app: &App) -> Vec<Kind> {
     if app.settings.is_some() {
         return vec![Kind::Settings];
     }
+    if app.palette.is_some() {
+        return vec![Kind::Palette];
+    }
+    if app.batch.is_some() {
+        return vec![Kind::Batch];
+    }
     let mut v = vec![Kind::Toolbar];
     if app.sidebar_on {
         v.push(Kind::Sidebar);
     }
+    let l = &app.lay;
+    let there = [(l.tabs, Kind::Tabs), (l.scope, Kind::Scope), (l.header, Kind::Headers)];
+    v.extend(there.into_iter().filter_map(|(r, k)| r.map(|_| k)));
     v.push(Kind::Content);
+    if l.preview.is_some() {
+        v.push(Kind::Pane);
+    }
+    v.push(Kind::Path);
     v.push(Kind::Status);
     if app.pick.is_some() {
         v.push(Kind::PickBar);
@@ -144,8 +171,48 @@ fn top_level(app: &App) -> Vec<Kind> {
     v
 }
 
-fn pick_button(app: &App, k: Option<&u8>) -> Option<Kind> {
-    k.filter(|k| crate::pick::buttons(app).contains(k)).map(|&k| Kind::Button(Hit::Pick(k)))
+/// What the bar `k` holds, in reading order.
+fn controls(app: &App, k: &Kind) -> Vec<Hit> {
+    match k {
+        Kind::Toolbar => BUTTONS.to_vec(),
+        Kind::Tabs if app.lay.tabs.is_some() => (0..app.tabs.len()).map(Hit::Tab).chain([Hit::NewTab]).collect(),
+        Kind::Scope if app.lay.scope.is_some() => (0..crate::paint::scope_pills(app, None).len()).map(Hit::Scope).collect(),
+        Kind::Headers if app.lay.header.is_some() => crate::paint::col_layout(app).iter().map(|c| Hit::Header(c.0)).collect(),
+        Kind::Path => {
+            let n = crate::paint::crumb_layout(app).len();
+            // Each folder, then the button with its subfolders; the last one's are the list itself.
+            (0..n).flat_map(|k| [Hit::Crumb(k), Hit::CrumbMenu(k)]).take((n * 2).saturating_sub(1)).collect()
+        }
+        Kind::Status if app.tab().view == View::Icons => vec![Hit::IconSlider],
+        Kind::PickBar => crate::pick::buttons(app).into_iter().map(Hit::Pick).collect(),
+        Kind::Palette => (0..crate::palette::rows(app).len()).map(Hit::Palette).collect(),
+        Kind::Batch => crate::batch::controls(app).into_iter().map(|c| Hit::Batch(c.0)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn bar_of(h: Hit) -> Kind {
+    match h {
+        Hit::Tab(_) | Hit::NewTab => Kind::Tabs,
+        Hit::Scope(_) => Kind::Scope,
+        Hit::Header(_) => Kind::Headers,
+        Hit::Crumb(_) | Hit::CrumbMenu(_) => Kind::Path,
+        Hit::IconSlider => Kind::Status,
+        Hit::Pick(_) => Kind::PickBar,
+        Hit::Palette(_) => Kind::Palette,
+        Hit::Batch(_) => Kind::Batch,
+        _ => Kind::Toolbar,
+    }
+}
+
+fn group(app: &App, g: usize) -> Option<Kind> {
+    app.tab().groups.get(g).map(|x| Kind::Group(g, x.label.clone()))
+}
+
+/// The group that starts with item `i`.
+fn group_at(app: &App, i: usize) -> Option<Kind> {
+    let g = app.tab().groups.iter().position(|g| g.start == i)?;
+    group(app, g)
 }
 
 fn setting(app: &App, code: u16) -> Option<(String, crate::settings::Role, Rect)> {
@@ -161,14 +228,24 @@ fn resolve(app: &App, k: &Kind) -> Option<Kind> {
         Kind::PickBar if app.pick.is_none() => None,
         Kind::Settings if app.settings.is_none() => None,
         Kind::Setting(c) => setting(app, *c).map(|_| Kind::Setting(*c)),
-        Kind::Button(Hit::Pick(k)) => pick_button(app, Some(k)),
+        Kind::Palette if app.palette.is_none() => None,
+        Kind::Batch if app.batch.is_none() => None,
+        Kind::Pane if app.lay.preview.is_none() => None,
+        Kind::Tabs if app.lay.tabs.is_none() => None,
+        Kind::Scope if app.lay.scope.is_none() => None,
+        Kind::Headers if app.lay.header.is_none() => None,
+        Kind::Group(hint, label) => {
+            let g = &app.tab().groups;
+            let is = |i: usize| g.get(i).is_some_and(|x| x.label == *label);
+            if is(*hint) { group(app, *hint) } else { (0..g.len()).find(|&i| is(i)).and_then(|i| group(app, i)) }
+        }
+        Kind::Button(h) => controls(app, &bar_of(*h)).contains(h).then(|| k.clone()),
         other => Some(other.clone()),
     }
 }
 
 fn first_child(app: &App, k: &Kind, last: bool) -> Option<Kind> {
     match k {
-        Kind::Toolbar => Some(Kind::Button(if last { BUTTONS[BUTTONS.len() - 1] } else { BUTTONS[0] })),
         Kind::Sidebar => {
             let p = places(app);
             let k = if last { p.last() } else { p.first() };
@@ -176,31 +253,33 @@ fn first_child(app: &App, k: &Kind, last: bool) -> Option<Kind> {
         }
         Kind::Content => {
             let n = app.tab().entries.len();
+            if !last && let Some(g) = group_at(app, 0) {
+                return Some(g);
+            }
             (n > 0).then(|| item(app, if last { n - 1 } else { 0 }))
         }
         Kind::Settings => {
             let e = crate::settings::elements(app);
             if last { e.last() } else { e.first() }.map(|e| Kind::Setting(e.0))
         }
-        Kind::PickBar => {
-            let b = crate::pick::buttons(app);
-            pick_button(app, if last { b.last() } else { b.first() })
+        bar => {
+            let c = controls(app, bar);
+            if last { c.last() } else { c.first() }.map(|&h| Kind::Button(h))
         }
-        _ => None,
     }
 }
 
 fn sibling(app: &App, k: &Kind, next: bool) -> Option<Kind> {
     let step = |i: usize, n: usize| if next { (i + 1 < n).then(|| i + 1) } else { i.checked_sub(1) };
     match k {
-        Kind::Button(Hit::Pick(p)) => {
-            let b = crate::pick::buttons(app);
-            let i = b.iter().position(|x| x == p)?;
-            pick_button(app, step(i, b.len()).map(|j| &b[j]))
-        }
         Kind::Button(h) => {
-            let i = BUTTONS.iter().position(|b| b == h)?;
-            step(i, BUTTONS.len()).map(|j| Kind::Button(BUTTONS[j]))
+            let c = controls(app, &bar_of(*h));
+            let i = c.iter().position(|b| b == h)?;
+            step(i, c.len()).map(|j| Kind::Button(c[j]))
+        }
+        Kind::Group(g, _) => {
+            let start = app.tab().groups.get(*g)?.start;
+            if next { Some(item(app, start)) } else { start.checked_sub(1).map(|i| item(app, i)) }
         }
         Kind::Place(i, _) => {
             let p = places(app);
@@ -212,7 +291,12 @@ fn sibling(app: &App, k: &Kind, next: bool) -> Option<Kind> {
             let at = e.iter().position(|x| x.0 == *c)?;
             step(at, e.len()).map(|j| Kind::Setting(e[j].0))
         }
-        Kind::Item(i, _) => step(*i, app.tab().entries.len()).map(|j| item(app, j)),
+        Kind::Item(i, _) => {
+            // A group's header stands between the last item of one group and the first of the next.
+            let j = step(*i, app.tab().entries.len());
+            let g = if next { j.and_then(|j| group_at(app, j)) } else { group_at(app, *i) };
+            g.or_else(|| j.map(|j| item(app, j)))
+        }
         top => {
             let v = top_level(app);
             let at = v.iter().position(|x| x == top)?;
@@ -223,16 +307,15 @@ fn sibling(app: &App, k: &Kind, next: bool) -> Option<Kind> {
 
 fn parent(k: &Kind) -> Option<Kind> {
     match k {
-        Kind::Button(Hit::Pick(_)) => Some(Kind::PickBar),
-        Kind::Button(_) => Some(Kind::Toolbar),
+        Kind::Button(h) => Some(bar_of(*h)),
         Kind::Place(..) => Some(Kind::Sidebar),
-        Kind::Item(..) => Some(Kind::Content),
+        Kind::Item(..) | Kind::Group(..) => Some(Kind::Content),
         Kind::Setting(_) => Some(Kind::Settings),
         _ => None, // the root
     }
 }
 
-fn button_name(app: &App, h: Hit) -> &'static str {
+fn button_name(app: &App, h: Hit) -> String {
     match h {
         Hit::SidebarBtn if app.sidebar_on => "Skrýt postranní panel",
         Hit::SidebarBtn => "Zobrazit postranní panel",
@@ -242,7 +325,50 @@ fn button_name(app: &App, h: Hit) -> &'static str {
         Hit::View(1) => "Seznam",
         Hit::View(2) => "Sloupce",
         Hit::View(3) => "Galerie",
+        Hit::NewTab => "Nová karta",
+        Hit::IconSlider => "Velikost ikon",
+        Hit::Pick(k) => return crate::pick::button_name(app, k),
+        Hit::Tab(i) => return app.tabs.get(i).map(|t| t.loc.title()).unwrap_or_default(),
+        Hit::Scope(k) => return crate::paint::scope_pills(app, None).get(k).map(|p| format!("Hledat: {}", p.1)).unwrap_or_default(),
+        Hit::Header(c) => {
+            return match crate::paint::sorted_by(app, c) {
+                Some(asc) => format!("{}, seřazeno {}", c.title(), if asc { "vzestupně" } else { "sestupně" }),
+                None => c.title().to_string(),
+            };
+        }
+        Hit::Crumb(k) => return crate::paint::crumb_layout(app).into_iter().nth(k).map(|c| c.2).unwrap_or_default(),
+        Hit::CrumbMenu(k) => return crate::paint::crumb_layout(app).get(k).map(|c| format!("Podsložky: {}", c.2)).unwrap_or_default(),
+        Hit::Palette(k) => return crate::palette::rows(app).into_iter().nth(k).map(|r| r.0).unwrap_or_default(),
+        Hit::Batch(c) => return batch_control(app, c).map(|c| c.1.to_string()).unwrap_or_default(),
         _ => "Další akce",
+    }
+    .to_string()
+}
+
+fn batch_control(app: &App, code: u8) -> Option<(u8, &'static str, Rect, Option<bool>)> {
+    crate::batch::controls(app).into_iter().find(|c| c.0 == code)
+}
+
+/// One of a set (views, tabs, search places): whether it is the picked one.
+fn button_picked(app: &App, h: Hit) -> Option<bool> {
+    match h {
+        Hit::View(v) => Some(app.tab().view as usize == v),
+        Hit::Tab(i) => Some(i == app.cur),
+        Hit::Scope(k) => crate::paint::scope_pills(app, None).get(k).map(|p| p.2),
+        Hit::Palette(k) => crate::palette::rows(app).get(k).map(|r| r.1),
+        Hit::Batch(c) => batch_control(app, c).and_then(|c| c.3),
+        _ => None,
+    }
+}
+
+fn button_type(app: &App, h: Hit) -> UIA_CONTROLTYPE_ID {
+    match h {
+        Hit::Tab(_) => UIA_TabItemControlTypeId,
+        Hit::Header(_) => UIA_HeaderItemControlTypeId,
+        Hit::Palette(_) => UIA_ListItemControlTypeId,
+        Hit::IconSlider => UIA_SliderControlTypeId,
+        _ if button_picked(app, h).is_some() => UIA_RadioButtonControlTypeId,
+        _ => UIA_ButtonControlTypeId,
     }
 }
 
@@ -265,12 +391,36 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
             Hit::Back => l.back,
             Hit::Fwd => l.fwd,
             Hit::View(v) => l.views[(*v).min(3)],
+            Hit::Tab(i) => crate::paint::tab_rect(app, *i).unwrap_or_default(),
+            Hit::NewTab => l.tabs.map_or(Rect::default(), |r| r.right(36.0)),
+            Hit::Scope(k) => app.scope_rects.borrow().get(*k).copied().unwrap_or_default(),
+            Hit::Header(c) => {
+                let h = l.header.unwrap_or_default();
+                crate::paint::col_layout(app).iter().find(|x| x.0 == *c).map_or(Rect::default(), |x| Rect::new(x.1, h.y, x.2, h.h))
+            }
+            Hit::Crumb(k) => crate::paint::crumb_rect(app, *k).unwrap_or_default(),
+            Hit::CrumbMenu(k) => crate::paint::crumb_rect(app, *k).map(crate::paint::chevron_rect).unwrap_or_default(),
+            Hit::IconSlider => crate::paint::slider_rect(app),
+            Hit::Palette(k) => crate::palette::parts(app).rows.get(*k).copied().unwrap_or_default(),
+            Hit::Batch(c) => batch_control(app, *c).map(|c| c.2).unwrap_or_default(),
             _ => l.more,
         },
         Kind::Sidebar => l.sidebar,
         Kind::Place(i, _) => crate::paint::side_row_rect(app, *i),
         Kind::Content => l.body,
         Kind::Item(i, _) => app.item_rect(*i),
+        Kind::Group(g, _) => app.group_header_rect(*g),
+        Kind::Tabs => l.tabs.unwrap_or_default(),
+        Kind::Scope => l.scope.unwrap_or_default(),
+        Kind::Headers => l.header.unwrap_or_default(),
+        Kind::Pane => l.preview.unwrap_or_default(),
+        Kind::Path => {
+            let c = crate::paint::crumb_layout(app);
+            let end = c.last().map_or(l.status.x, |c| c.0.r());
+            Rect::new(l.status.x, l.status.y, end - l.status.x, l.status.h)
+        }
+        Kind::Palette => crate::palette::parts(app).card,
+        Kind::Batch => crate::batch::parts(app).sheet,
         Kind::Status => l.status,
         Kind::Settings => crate::settings::card(app),
         Kind::Setting(c) => setting(app, *c).map_or(Rect::default(), |e| e.2),
@@ -296,7 +446,7 @@ fn clipped(r: Rect, clip: Rect) -> Rect {
 
 fn offscreen(app: &App, k: &Kind) -> bool {
     match k {
-        Kind::Item(..) => !rect_of(app, k).intersects(&app.lay.body),
+        Kind::Item(..) | Kind::Group(..) => !rect_of(app, k).intersects(&app.lay.body),
         Kind::Place(..) => !rect_of(app, k).intersects(&app.lay.sidebar),
         _ => false,
     }
@@ -336,8 +486,15 @@ fn runtime_id(k: &Kind) -> [i32; 3] {
     };
     let (tag, id) = match k {
         Kind::Toolbar => (1, 0),
-        Kind::Button(Hit::Pick(k)) => (8, *k as i32),
-        Kind::Button(h) => (2, BUTTONS.iter().position(|b| b == h).unwrap_or(0) as i32),
+        Kind::Button(h) => (2, hash(&format!("{h:?}"))),
+        Kind::Tabs => (12, 0),
+        Kind::Scope => (13, 0),
+        Kind::Headers => (14, 0),
+        Kind::Path => (15, 0),
+        Kind::Group(_, label) => (16, hash(label)),
+        Kind::Pane => (17, 0),
+        Kind::Palette => (18, 0),
+        Kind::Batch => (19, 0),
         Kind::Sidebar => (3, 0),
         Kind::Place(_, key) => (4, hash(key)),
         Kind::Content => (5, 0),
@@ -391,6 +548,7 @@ struct Root {
     ISelectionItemProvider,
     IInvokeProvider,
     IToggleProvider,
+    IRangeValueProvider,
     IScrollItemProvider
 )]
 struct Node {
@@ -474,8 +632,14 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             Hit::Settings(c) => Some(if setting(app, c).is_some() { Kind::Setting(c) } else { Kind::Settings }),
             Hit::Row(i) => Some(item(app, i)),
             Hit::SideRow(k) => app.side_rows.get(k).and_then(place_key).map(|key| Kind::Place(k, key)),
-            h @ (Hit::SidebarBtn | Hit::Back | Hit::Fwd | Hit::View(_) | Hit::More | Hit::Pick(_)) => Some(Kind::Button(h)),
+            Hit::Group(g) => group(app, g),
+            Hit::TabClose(i) => Some(Kind::Button(Hit::Tab(i))),
+            Hit::PaletteCard => Some(Kind::Palette),
+            h if controls(app, &bar_of(h)).contains(&h) => Some(Kind::Button(h)),
+            _ if app.batch.is_some() => Some(Kind::Batch),
+            _ if app.palette.is_some() => Some(Kind::Palette),
             _ if l.pick.is_some_and(|r| r.contains(cx, cy)) => Some(Kind::PickBar),
+            _ if l.preview.is_some_and(|r| r.contains(cx, cy)) => Some(Kind::Pane),
             _ if l.body.contains(cx, cy) => Some(Kind::Content),
             _ if app.sidebar_on && l.sidebar.contains(cx, cy) => Some(Kind::Sidebar),
             _ if l.toolbar.contains(cx, cy) => Some(Kind::Toolbar),
@@ -518,10 +682,11 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                     _ => false,
                 }
             }
-            Kind::Content | Kind::Sidebar => pattern == UIA_SelectionPatternId,
+            Kind::Content | Kind::Sidebar | Kind::Tabs => pattern == UIA_SelectionPatternId,
             Kind::Item(..) => [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern),
             Kind::Place(..) => [UIA_SelectionItemPatternId, UIA_InvokePatternId].contains(&pattern),
-            Kind::Button(_) => pattern == UIA_InvokePatternId,
+            Kind::Button(Hit::IconSlider) => pattern == UIA_RangeValuePatternId,
+            Kind::Button(h) => pattern == UIA_InvokePatternId || pattern == UIA_SelectionItemPatternId && button_picked(app, h).is_some(),
             _ => false,
         };
         if has { Ok(node(self.hwnd, k).into()) } else { none() }
@@ -554,9 +719,29 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Toolbar, UIA_NamePropertyId) => VARIANT::from("Panel nástrojů"),
             (Kind::PickBar, UIA_ControlTypePropertyId) => control(UIA_ToolBarControlTypeId),
             (Kind::PickBar, UIA_NamePropertyId) => VARIANT::from("Výběr souboru"),
-            (Kind::Button(_), UIA_ControlTypePropertyId) => control(UIA_ButtonControlTypeId),
-            (Kind::Button(Hit::Pick(k)), UIA_NamePropertyId) => VARIANT::from(crate::pick::button_name(app, *k).as_str()),
-            (Kind::Button(h), UIA_NamePropertyId) => VARIANT::from(button_name(app, *h)),
+            (Kind::Button(h), UIA_ControlTypePropertyId) => control(button_type(app, *h)),
+            (Kind::Button(h), UIA_NamePropertyId) => VARIANT::from(button_name(app, *h).as_str()),
+            // "2 z 3" is the reader's own wording.
+            (Kind::Button(Hit::Tab(i)), UIA_PositionInSetPropertyId) => VARIANT::from(*i as i32 + 1),
+            (Kind::Button(Hit::Tab(_)), UIA_SizeOfSetPropertyId) => VARIANT::from(app.tabs.len() as i32),
+            (Kind::Tabs, UIA_ControlTypePropertyId) => control(UIA_TabControlTypeId),
+            (Kind::Tabs, UIA_NamePropertyId) => VARIANT::from("Karty"),
+            (Kind::Scope, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
+            (Kind::Scope, UIA_NamePropertyId) => VARIANT::from("Kde hledat"),
+            (Kind::Headers, UIA_ControlTypePropertyId) => control(UIA_HeaderControlTypeId),
+            (Kind::Headers, UIA_NamePropertyId) => VARIANT::from("Záhlaví sloupců"),
+            (Kind::Path, UIA_ControlTypePropertyId) => control(UIA_ToolBarControlTypeId),
+            (Kind::Path, UIA_NamePropertyId) => VARIANT::from("Cesta"),
+            (Kind::Palette, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
+            (Kind::Palette, UIA_NamePropertyId) => VARIANT::from("Příkazy"),
+            (Kind::Batch, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
+            (Kind::Batch, UIA_NamePropertyId) => VARIANT::from("Hromadné přejmenování"),
+            (Kind::Group(..), UIA_ControlTypePropertyId) => control(UIA_TextControlTypeId),
+            (Kind::Group(g, label), UIA_NamePropertyId) => {
+                VARIANT::from(format!("{label}, {}", fsys::format_count(app.tab().groups[*g].len)).as_str())
+            }
+            (Kind::Pane, UIA_ControlTypePropertyId) => control(UIA_PaneControlTypeId),
+            (Kind::Pane, UIA_NamePropertyId) => VARIANT::from(pane_text(app).as_str()),
             (Kind::Button(_), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(false),
             (Kind::Sidebar, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
             (Kind::Sidebar, UIA_NamePropertyId) => VARIANT::from("Postranní panel"),
@@ -570,6 +755,8 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Item(i, _), UIA_NamePropertyId) => VARIANT::from(app.tab().entries[*i].shown(app.prefs.show_ext)),
             (Kind::Item(i, _), UIA_ItemTypePropertyId) => VARIANT::from(crate::fsys::kind_name(&app.tab().entries[*i]).as_str()),
             (Kind::Item(i, _), UIA_HelpTextPropertyId) => VARIANT::from(describe(&app.tab().entries[*i]).as_str()),
+            (Kind::Item(i, _), UIA_PositionInSetPropertyId) => VARIANT::from(*i as i32 + 1),
+            (Kind::Item(..), UIA_SizeOfSetPropertyId) => VARIANT::from(app.tab().entries.len() as i32),
             (Kind::Item(..), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
             (Kind::Item(..), UIA_HasKeyboardFocusPropertyId) => VARIANT::from(has_focus(app) && focused(app).as_ref() == Some(&k)),
             (Kind::Status, UIA_ControlTypePropertyId) => control(UIA_StatusBarControlTypeId),
@@ -594,6 +781,15 @@ fn describe(e: &crate::fsys::Entry) -> String {
         parts.push(format!("změněno {date}"));
     }
     parts.join(", ")
+}
+
+/// The preview pane in words: the item it shows and its facts.
+fn pane_text(app: &App) -> String {
+    let t = app.tab();
+    match t.sel.focus.filter(|&f| t.sel.is(f)).or(t.sel.first()).and_then(|i| t.entries.get(i)) {
+        Some(e) => format!("Náhled: {}, {}", e.name, describe(e)),
+        None => "Náhled".into(),
+    }
 }
 
 fn has_focus(app: &App) -> bool {
@@ -622,7 +818,7 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
         let (app, k) = self.live()?;
         let r = rect_of(app, &k);
         let r = match k {
-            Kind::Item(..) => clipped(r, app.lay.body),
+            Kind::Item(..) | Kind::Group(..) => clipped(r, app.lay.body),
             Kind::Place(..) => clipped(r, app.lay.sidebar),
             _ => r,
         };
@@ -652,6 +848,7 @@ impl ISelectionProvider_Impl for Node_Impl {
                 .filter(|&p| place_selected(app, p))
                 .map(|p| self.simple(place(app, p)))
                 .collect(),
+            Kind::Tabs => vec![self.simple(Kind::Button(Hit::Tab(app.cur)))],
             _ => return Err(not_now()),
         };
         Ok(provider_array(&v))
@@ -675,6 +872,7 @@ impl ISelectionItemProvider_Impl for Node_Impl {
         match self.live()? {
             (_, k @ Kind::Item(..)) => post(self.hwnd, Action::Select(k, SelOp::Add)),
             (app, Kind::Place(i, _)) if place_selected(app, i) => {}
+            (app, Kind::Button(h)) if button_picked(app, h) == Some(true) => {}
             _ => return Err(not_now()), // one place at a time
         }
         Ok(())
@@ -683,6 +881,7 @@ impl ISelectionItemProvider_Impl for Node_Impl {
         match self.live()? {
             (_, k @ Kind::Item(..)) => post(self.hwnd, Action::Select(k, SelOp::Remove)),
             (app, Kind::Place(i, _)) if !place_selected(app, i) => {}
+            (app, Kind::Button(h)) if button_picked(app, h) == Some(false) => {}
             _ => return Err(not_now()),
         }
         Ok(())
@@ -692,6 +891,7 @@ impl ISelectionItemProvider_Impl for Node_Impl {
         Ok(match k {
             Kind::Item(i, _) => app.tab().sel.is(i),
             Kind::Place(i, _) => place_selected(app, i),
+            Kind::Button(h) => button_picked(app, h) == Some(true),
             Kind::Setting(c) => matches!(setting(app, c), Some((_, crate::settings::Role::Radio(true), _))),
             _ => false,
         }
@@ -703,6 +903,7 @@ impl ISelectionItemProvider_Impl for Node_Impl {
             Kind::Item(..) => Ok(self.simple(Kind::Content)),
             Kind::Place(..) => Ok(self.simple(Kind::Sidebar)),
             Kind::Setting(_) => Ok(self.simple(Kind::Settings)),
+            Kind::Button(h) => Ok(self.simple(bar_of(h))),
             _ => none(),
         }
     }
@@ -734,6 +935,33 @@ impl IToggleProvider_Impl for Node_Impl {
     }
 }
 
+/// The icon size slider.
+impl IRangeValueProvider_Impl for Node_Impl {
+    fn SetValue(&self, v: f64) -> Result<()> {
+        let (_, k) = self.live()?;
+        post(self.hwnd, Action::Set(k, v.clamp(32.0, 256.0) as f32));
+        Ok(())
+    }
+    fn Value(&self) -> Result<f64> {
+        Ok(self.live()?.0.prefs.icon_size as f64)
+    }
+    fn IsReadOnly(&self) -> Result<BOOL> {
+        Ok(false.into())
+    }
+    fn Maximum(&self) -> Result<f64> {
+        Ok(256.0)
+    }
+    fn Minimum(&self) -> Result<f64> {
+        Ok(32.0)
+    }
+    fn LargeChange(&self) -> Result<f64> {
+        Ok(32.0)
+    }
+    fn SmallChange(&self) -> Result<f64> {
+        Ok(16.0)
+    }
+}
+
 impl IScrollItemProvider_Impl for Node_Impl {
     fn ScrollIntoView(&self) -> Result<()> {
         let (_, k) = self.live()?;
@@ -756,6 +984,8 @@ enum Action {
     Select(Kind, SelOp),
     Focus(Kind),
     Reveal(Kind),
+    /// The slider's value.
+    Set(Kind, f32),
 }
 
 fn post(hwnd: isize, a: Action) {
@@ -786,18 +1016,22 @@ pub fn act(app: &mut App, l: LPARAM) {
     // An open rename closes first, as a click would (the action may move or replace the rows).
     crate::win::end_rename(app);
     let k = match &*a {
-        Action::Invoke(k) | Action::Select(k, _) | Action::Focus(k) | Action::Reveal(k) => resolve(app, k),
+        Action::Invoke(k) | Action::Select(k, _) | Action::Focus(k) | Action::Reveal(k) | Action::Set(k, _) => resolve(app, k),
     };
     let Some(k) = k else { return };
     // Under a sheet only its own elements answer.
-    if app.sheet_open() && !matches!(k, Kind::Setting(_)) {
+    if app.sheet_open() && !matches!(k, Kind::Setting(_) | Kind::Button(Hit::Palette(_) | Hit::Batch(_))) {
         return;
     }
     match (*a, k) {
         (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Setting(c)) => crate::settings::click(app, c),
         (Action::Invoke(_), Kind::Item(i, _)) => app.open(i, false),
         (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Place(i, _)) => app.activate(Hit::SideRow(i)),
-        (Action::Invoke(_), Kind::Button(h)) => app.activate(h),
+        (Action::Set(_, v), Kind::Button(Hit::IconSlider)) => {
+            app.prefs.icon_size = v;
+            app.relayout();
+        }
+        (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Button(h)) => app.activate(h),
         (Action::Select(_, op), Kind::Item(i, _)) => {
             app.focus = Focus::Content;
             let sel = &mut app.tab_mut().sel;
@@ -832,6 +1066,16 @@ pub fn act(app: &mut App, l: LPARAM) {
 
 // ---- the window's side: WM_GETOBJECT and events ------------------------------------------------------------
 
+/// The name a reader says for a text field (a bare EDIT has none).
+pub fn name_field(h: HWND, name: &str) {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    unsafe {
+        if let Ok(p) = CoCreateInstance::<_, IAccPropServices>(&CAccPropServices, None, CLSCTX_INPROC_SERVER) {
+            let _ = p.SetHwndPropStr(h, windows::Win32::UI::WindowsAndMessaging::OBJID_CLIENT.0 as u32, 0, PROPID_ACC_NAME, &windows_core::HSTRING::from(name));
+        }
+    }
+}
+
 /// WM_GETOBJECT for UiaRootObjectId.
 pub fn get_object(hwnd: HWND, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
     let r = root(hwnd.0 as isize);
@@ -851,6 +1095,10 @@ struct Seen {
     /// The place and its list: a change re-reads the children.
     list: (String, usize, Option<PathBuf>, Option<PathBuf>),
     focus: Option<Kind>,
+    /// The short message in the status bar and the palette's picked row: focus never goes to
+    /// either, so they are announced.
+    note: Option<String>,
+    row: Option<String>,
     /// Count and the first selected item's path (an index moves when the list reloads).
     selection: (usize, Option<PathBuf>),
 }
@@ -865,6 +1113,8 @@ fn seen(app: &App) -> Seen {
     Seen {
         list: (t.loc.title(), n, (n > 0).then(|| t.path_of(0)), (n > 0).then(|| t.path_of(n - 1))),
         focus: if has_focus(app) { focused(app) } else { None },
+        note: app.status_note.as_ref().map(|n| n.0.clone()),
+        row: crate::palette::rows(app).into_iter().find(|r| r.1).map(|r| r.0),
         selection: (t.sel.count(), t.sel.first().map(|i| t.path_of(i))),
     }
 }
@@ -884,6 +1134,12 @@ pub fn after_paint(app: &App) {
             let content: IRawElementProviderSimple = node(hwnd, Kind::Content).into();
             let mut id = runtime_id(&Kind::Content);
             let _ = UiaRaiseStructureChangedEvent(&content, StructureChangeType_ChildrenInvalidated, id.as_mut_ptr(), id.len() as i32);
+        }
+        for (was, is) in [(&prev.note, &now.note), (&prev.row, &now.row)] {
+            if let Some(text) = is.as_ref().filter(|_| was != is) {
+                let status: IRawElementProviderSimple = node(hwnd, Kind::Status).into();
+                let _ = UiaRaiseNotificationEvent(&status, NotificationKind_Other, NotificationProcessing_ImportantMostRecent, &BSTR::from(text.as_str()), &BSTR::from("fm"));
+            }
         }
         // By identity: the same item at another row (a reload, a re-sort) did not change.
         if prev.focus.as_ref().map(runtime_id) != now.focus.as_ref().map(runtime_id) {

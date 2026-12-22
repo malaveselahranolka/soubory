@@ -234,6 +234,12 @@ pub fn edit_rect(app: &App) -> Rect {
     parts(app).field
 }
 
+/// The visible rows: label and whether Enter runs it (for screen readers).
+pub fn rows(app: &App) -> Vec<(String, bool)> {
+    let Some(p) = &app.palette else { return Vec::new() };
+    p.shown.iter().enumerate().skip(p.top).take(ROWS).map(|(i, &j)| (p.all[j].label.clone(), i == p.sel)).collect()
+}
+
 pub fn hit(app: &App, x: f32, y: f32) -> Hit {
     let p = parts(app);
     match p.rows.iter().position(|r| r.contains(x, y)) {

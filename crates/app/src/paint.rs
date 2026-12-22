@@ -384,7 +384,7 @@ pub fn sidebar_height(app: &App) -> f32 {
 // ---- search scope bar ------------------------------------------------------------------------------
 
 /// The scope pills: "Tento počítač" and, when the search started in a folder, that folder.
-fn scope_pills(app: &App, c: Option<&Canvas>) -> Vec<(Rect, String, bool)> {
+pub fn scope_pills(app: &App, c: Option<&Canvas>) -> Vec<(Rect, String, bool)> {
     let Some(bar) = app.lay.scope else { return Vec::new() };
     let Loc::Search { scope, .. } = &app.tab().loc else { return Vec::new() };
     let mut labels = vec![("Tento počítač".to_string(), scope.is_none())];
@@ -743,9 +743,23 @@ pub fn list_cols(app: &App) -> Vec<(Col, f32)> {
     v
 }
 
-fn col_layout(app: &App) -> Vec<(Col, f32, f32)> {
+pub fn col_layout(app: &App) -> Vec<(Col, f32, f32)> {
     let b = app.lay.body;
     layout::columns(b.x, b.w, &list_cols(app))
+}
+
+/// Whether the list is sorted by this column, and then whether it ascends.
+pub fn sorted_by(app: &App, col: Col) -> Option<bool> {
+    let tab = app.tab();
+    let ranked = matches!(tab.loc, Loc::Search { .. }) && tab.by_rank;
+    let key = match col {
+        Col::Name => SortKey::Name,
+        Col::Modified => SortKey::Modified,
+        Col::Size => SortKey::Size,
+        Col::Kind => SortKey::Kind,
+        Col::Location => return None,
+    };
+    (!ranked && tab.sort == key).then_some(tab.asc)
 }
 
 pub fn name_col_width(app: &App) -> f32 {
@@ -766,14 +780,7 @@ fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
         if app.hover == Hit::Header(col) {
             c.round(r.inset(2.0, 3.0), 5.0, t.hover);
         }
-        let ranked = matches!(tab.loc, Loc::Search { .. }) && tab.by_rank;
-        let sorted = !ranked && match col {
-            Col::Name => tab.sort == SortKey::Name,
-            Col::Modified => tab.sort == SortKey::Modified,
-            Col::Size => tab.sort == SortKey::Size,
-            Col::Kind => tab.sort == SortKey::Kind,
-            Col::Location => false,
-        };
+        let sorted = sorted_by(app, col).is_some();
         let right = col == Col::Size;
         let pad = if col == Col::Name { 28.0 } else { 8.0 };
         let tr = Rect::new(r.x + pad, r.y, r.w - pad - 22.0, r.h);
@@ -1342,7 +1349,7 @@ fn band(app: &App, c: &mut Canvas, t: &Theme) {
 // ---- status / path bar -------------------------------------------------------------------------------------
 
 /// Crumb rectangles and their locations, left to right.
-fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
+pub fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
     let s = app.lay.status;
     let mut out = Vec::new();
     let crumbs: Vec<(Loc, String)> = match &app.tab().loc {
@@ -1393,7 +1400,7 @@ pub fn crumb_path(app: &App, k: usize) -> Option<Loc> {
     crumb_layout(app).into_iter().nth(k).map(|c| c.1)
 }
 
-fn slider_rect(app: &App) -> Rect {
+pub fn slider_rect(app: &App) -> Rect {
     app.lay.status.right(150.0).inset(16.0, 0.0)
 }
 

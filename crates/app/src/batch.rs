@@ -159,6 +159,19 @@ pub fn click(app: &mut App, code: u8) {
     }
 }
 
+/// The sheet's controls for screen readers: code, name, place, and whether it is the picked one
+/// of a set.
+pub fn controls(app: &App) -> Vec<(u8, &'static str, Rect, Option<bool>)> {
+    let Some(b) = &app.batch else { return Vec::new() };
+    let p = parts(app);
+    let mut v: Vec<_> = MODE.iter().enumerate().map(|(k, m)| (k as u8, m.0, p.modes[k], Some(m.1 == b.mode))).collect();
+    if b.mode == Mode::Add {
+        v.extend(["Za název", "Před název"].iter().enumerate().map(|(k, s)| (C_POS + k as u8, *s, p.pos[k], Some(b.before == (k == 1)))));
+    }
+    v.extend([(C_CANCEL, "Zrušit", p.cancel, None), (C_OK, "Přejmenovat", p.ok, None)]);
+    v
+}
+
 pub fn hit(app: &App, x: f32, y: f32) -> Hit {
     let Some(b) = &app.batch else { return Hit::None };
     let p = parts(app);

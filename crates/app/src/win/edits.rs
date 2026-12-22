@@ -121,6 +121,15 @@ pub(super) fn create_edit(
             Some(LPARAM(0)),
         );
         let _ = SetWindowSubclass(hwnd, Some(edit_proc), id, 0);
+        let batch = app.batch.as_ref().map_or(("", ""), |b| crate::batch::labels(b.mode));
+        crate::uia::name_field(hwnd, match kind {
+            EditKind::Search => "Hledat",
+            EditKind::Rename => "Nový název",
+            EditKind::Path => "Cesta",
+            EditKind::BatchA => batch.0.trim_end_matches(':'),
+            EditKind::BatchB => batch.1.trim_end_matches(':'),
+            EditKind::Palette => "Příkaz nebo místo",
+        });
         if kind == EditKind::Path {
             let _ = SHAutoComplete(hwnd, SHACF_FILESYS_DIRS | SHACF_AUTOSUGGEST_FORCE_ON);
         }
