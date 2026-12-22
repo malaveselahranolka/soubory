@@ -667,7 +667,7 @@ impl App {
         }
         let prefix = self.tsel.push(ch, Instant::now());
         let t = self.tab();
-        let names: Vec<&str> = t.entries.iter().map(|e| e.name.as_str()).collect();
+        let names: Vec<&str> = t.entries.iter().map(|e| e.label.as_ref().unwrap_or(&e.name).as_str()).collect();
         if let Some(i) = TypeSelect::find(&prefix, &names, t.sel.focus) {
             self.tab_mut().sel.select_only(i);
             self.reveal_focus();

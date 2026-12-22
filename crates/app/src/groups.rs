@@ -171,7 +171,7 @@ pub fn arrange(
     let mut b: Vec<Bucket> = entries
         .iter()
         .map(|e| match ctx.key {
-            GroupKey::Name => name_bucket(&e.name),
+            GroupKey::Name => name_bucket(e.label.as_ref().unwrap_or(&e.name)),
             GroupKey::Kind if e.is_dir && ctx.folders_first => bucket(-1, 0, fsys::kind_name(e)),
             GroupKey::Kind => bucket(0, 0, fsys::kind_name(e)),
             GroupKey::Modified => date_bucket((e.modified != 0).then(|| when(e.modified)).flatten(), ctx.today),
