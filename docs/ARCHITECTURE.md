@@ -28,7 +28,10 @@ Coverage of "every dialog" in v1:
 - Mica (`DWMSBT_MAINWINDOW`) shows through transparent pixels of the composition swap chain (`WS_EX_NOREDIRECTIONBITMAP`). Nothing in the layout depends on it: the opaque fallback colour is a token.
 - Paint code takes an `ID2D1RenderTarget`, so `fm.exe --render` draws the same frame into a WIC bitmap and writes a PNG. That is the visual test harness; no screen capture is used.
 - Pure state (selection, layout rects, hit-testing, sorting, history, tabs, type-to-select) lives in `app-core` with unit tests; `fm.exe --act` drives the real window for E2E checks.
-- Accessibility: full keyboard operation and high-contrast tokens; a UI Automation provider for the custom views is a known gap until built.
+- Accessibility: full keyboard operation, high-contrast tokens and a UI Automation provider for everything drawn (`uia.rs`: toolbar, sidebar, tabs, column headers with their sort, items and groups, path, preview pane, sheets, palette; notes are announced as notifications). Windows' text size multiplies the window's scale (`win::scale_on`).
+- **Foreign code never runs on the UI thread.** Thumbnails, shell icons, and reading for previews go through a `Pool` (`pool.rs`): a few STA threads, 10 s per file, a stuck thread is replaced and the file (for preview handlers its type) left alone until fm starts anew. A drawing asks, shows a placeholder and is repainted when the answer comes. Preview handlers run out of process, driven by one thread of their own (`preview.rs` `Host`), and become children of the window only once they have drawn; Quick Look and the preview pane share it.
+- Drawing errors: only a lost device is made again; other failures wait longer each time (`gfx::Trouble`) and the window repaints when it works. A closed window takes its device, bitmaps and thumbnails with it.
+- The taskbar: one app identity (`Soubory.FileManager`, also on the installer's shortcut) and a jump list with "Nové okno", favourites and Windows' own recent folders (`jumplist.rs`), written only by the resident fm.
 - Pivot rule: if the custom list is not navigable in time, a virtual ListView goes behind the same model.
 - Rejected:
   - Tauri 2: WebView2 memory, weak native drag and context menu.

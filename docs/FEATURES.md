@@ -24,8 +24,12 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Native copy progress and conflict dialogs | `IFileOperation` | 🔶 |
 | Drag and drop into the window, tabs, path bar, sidebar; spring-loaded folders; drag out | target folder's own `IDropTarget`, `SHDoDragDrop` | ✅ in (harness), 🔶 out |
 | Properties (Alt+Enter) | `SHObjectProperties` | 🔶 |
-| Preview / details pane | inspector pane (Ctrl+Shift+P) | 🔶 |
+| Preview / details pane: pictures, text, PDF and Office inside it, facts below | inspector pane (Ctrl+Shift+P), `preview.rs` shared with Quick Look | ✅ (harness; Office not, no handler on the test machine) |
 | Show hidden items, file name extensions | More menu, Ctrl+Shift+. | 🔶 |
+| Protected system files, hidden apart from ordinary hidden files | Nastavení › Soubory, asks first | ✅ (unit test) |
+| Taskbar menu: Nové okno, favourites, recent folders; one identity for the pinned button and the windows | `jumplist.rs` | 🔶 (links tested, the menu itself not opened) |
+| A moved fm repairs its default registration and its start at sign-in | resident start, `defaultfm::heal_at_start` | ✅ sandbox |
+| Windows' text size (100–225 %) | everything in the window grows with it | ✅ (harness with a simulated setting) |
 | Search | whole-disk index (fm-index), not Windows Search | ✅ |
 | Open in Terminal, Copy as path (Ctrl+Shift+C) | | 🔶 |
 | Recycle Bin: original location, date deleted, Restore, Empty | shell namespace folder | ✅ |
@@ -43,7 +47,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 |---|---|
 | Unified toolbar, sidebar on Mica, path bar, status bar | 🔶 |
 | Column and gallery views | 🔶 |
-| Quick Look (Space): images, text, PDF/Office via preview handlers | 🔶 |
+| Quick Look (Space): images, text, PDF/Office via preview handlers; a stuck file or handler never stops fm; arrows go in the folder's order | ✅ (harness; Office not) |
 | Get Info (Ctrl+I) | 🔶 (Windows Properties) |
 | Colour tags, tag dots, tag sidebar, tag by dropping on a tag | ✅ |
 | fm's own icons (Phosphor, MIT): type-coloured glyphs and tinted pages for every ordinary file type, amber folders with emblems on known folders; the shell keeps programs, shortcuts, custom folders, drives and thumbnails. Sidebar with drive fill bars, tag dots, Koš at the bottom | ✅ (unit tests, offscreen renders at 100/125/150 % in light, dark, high contrast; UIA test; sidebar click and tag drop through the dev hooks) |
@@ -71,7 +75,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 
 ## Not verified
 - By hand: real drags from Explorer, the desktop and a browser; the Mica look on the user's machine; idle CPU over hours.
-- Screen readers: the UI Automation tree (toolbar buttons, sidebar places, items with Select / Open / Scroll into view, status bar; focus, selection and structure events) passes `scripts/dev/uia-test.ps1` in list, icons, tiles and columns, but nobody has used Narrator or NVDA with it. Not exposed yet: group headers, tabs, the path bar, the column view's other columns, the preview pane.
+- Screen readers: the UI Automation tree (toolbar buttons, sidebar places, tabs, column headers with their sort, group headers, items with Select / Open / Scroll into view, path, preview pane, status bar, sheets, palette; focus, selection, structure and notification events) passes `scripts/dev/uia-test.ps1` in list, icons, tiles and columns, but nobody has used Narrator or NVDA with it. Not exposed yet: the column view's other columns.
 - The switch to fm on the real account (the user's own run of the scripts): Win+E, double-clicked drives, the desktop's This PC and Recycle Bin icons, "Show in folder" when no fm window shows that folder yet, the watcher replacing a window an app opened with `explorer.exe`, "Otevřít v Průzkumníkovi" opening Explorer rather than coming back to fm, the index saved at logoff.
 - Option 2 needs the user's gate run (`docs/ARCHITECTURE.md`, M9) before any picker is built.
 - Busy rule (a row press, a drag in or out, an open rename): live search results, file-change and shell reloads, size re-sorts and UI Automation actions wait until it ends. Traced by four review rounds, not exercised with real mouse timing.

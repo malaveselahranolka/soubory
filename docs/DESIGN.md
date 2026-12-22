@@ -25,9 +25,10 @@ Brief: "sleek, modern, mainly like macOS Finder, with a Windows touch". Finder g
 ││ 🗑 Koš          ││                                                          ││
 │└────────────────┘╰──────────────────────────────────────────────────────────╯│
 ```
-- L-shaped chrome on Mica (toolbar + sidebar); content sits on an opaque card with an 8 px top-left radius and a hairline edge — the Windows 11 Explorer material, Finder's proportions.
+- The classic look, drawn above: L-shaped chrome on Mica (toolbar + sidebar); content sits on an opaque card with an 8 px top-left radius and a hairline edge — the Windows 11 Explorer material, Finder's proportions.
 - Caption buttons stay Windows (46×32, Segoe Fluent glyphs, snap layouts on maximize).
 - Tabs appear between toolbar and card only with ≥2 tabs (Finder).
+- The glass look (Nastavení › Vzhled) keeps this structure and changes the material, see [Glass](#glass-look).
 
 ## Signature
 Colour moves from the chrome into the content ("Vlastní tvář", chosen 2026-11-20). The sidebar is neutral: Phosphor bold icons in `ink2`, no section headers, three groups (places · storage · tags) set apart by hairline dividers, Koš at the bottom. The selected place is a quiet accent tint (14 % light, 20 % dark, radius 6) with a semibold label and its icon switched to Phosphor fill in `accent_glyph`. Drives show how full they are as a 3 px bar (accent; #D13438 from 90 %). Tags are a row of 14 px dots (24 px targets, name on hover). Content rows select as a solid accent capsule with white text (grey when the window is inactive); small type glyphs turn white on it.
@@ -53,14 +54,41 @@ Colour moves from the chrome into the content ("Vlastní tvář", chosen 2026-11
 | tags | #FF453A #FF9F0A #FFD60A #32D74B #0A84FF #BF5AF2 #8E8E93 | same | Finder's tag colours |
 | type colours (`fileicons.rs`) | text #5B6B82 · pdf #D93A40 · doc #2F6FED · sheet #1E8E4E · slides #D9591E · archive #A86D14 · image #0B8584 · audio #9B47EC · video #D63C7C · code/data #6E56CF · disk #475569 · other #7A808A | each mixed 22 % toward white | ≥ 3:1 on the card in both modes (tested) |
 
+## Glass look
+The user's choice in Nastavení › Vzhled, next to the classic look; both have light and dark. The sidebar and the content float as panels 8 px from every edge with 14 px corners, over the desktop blurred by Windows. Controls are capsules, menus and sheets blur the window under them. `Theme::glassy` replaces only surfaces; ink, accent, tags and type colours are the classic ones.
+
+| Token (`theme::Glass`) | Light | Dark | Where |
+|---|---|---|---|
+| `wash` | rgba(232,238,248,.60) | rgba(17,19,27,.66) | over the whole window, under the panels |
+| `panel` | rgba(255,255,255,.52) | rgba(38,41,54,.50) | sidebar |
+| `sheet` | rgba(255,255,255,.82) | rgba(22,24,32,.78) | content, dense enough for text over anything |
+| `pop` | rgba(250,251,254,.80) | rgba(34,36,47,.80) | sheets, palette, notes: over the blurred window |
+| `control` | rgba(255,255,255,.55) | rgba(255,255,255,.085) | toolbar capsules, fields |
+| `rim` | white .95 / .38 / .70 | white .40 / .09 / .20 | a panel's edge: bright corner, sides, far corner |
+| `sheen` | white .34 | white .055 | the top of a panel, fading down |
+| `ground` | #E9F0FB → #CFDAEC | #242838 → #12131A | painted where Windows gives no backdrop |
+| `card`, `chrome` | #FAFBFE, #EDF1F8 | #1D1F29, #262936 | opaque stand-ins, see below |
+
+The alphas are those of "Vyvážená"; "Klidná" is denser and "Čirá" thinner (`wash`, `panel`, `sheet`). Text keeps its contrast over a white and over a black desktop in all three (tested in `theme.rs`).
+
+- **Backdrop:** Windows' `HostBackdropBrush` in the window's own composition tree (`glass.rs`), not DWM's acrylic, which turns flat grey whenever another window is active. A window at the side therefore stays glass; only its toolbar ink dims.
+- **Fallbacks:** transparency effects off in Windows, Remote Desktop or no compositor: the same panels on `ground`. High contrast: always the classic layout in system colours.
+- **What stays opaque:** text fields (native `EDIT`), file contents and preview handlers, and the whole Quick Look window. A handler paints into a redirected window, and glass behind such a window comes out black as soon as Windows drops the backdrop, so Quick Look wears the opaque stand-ins.
+- **No colour of its own under small parts:** a surface has no single colour here, so nothing may paint "the background" to hide something. Tag dots part with a real gap, names under a pinned group header are clipped.
+- **No live screen capture.** Lens effects as in Apple's glass need the picture behind the window, that is a capture session running all the time: it costs the processor and tens of megabytes of video memory whenever something moves behind, and hides the window from screenshots and shared screens. fm never reads the screen.
+
 High contrast: system colours (`COLOR_WINDOW`, `COLOR_WINDOWTEXT`, `COLOR_HIGHLIGHT`, `COLOR_HIGHLIGHTTEXT`, `COLOR_BTNFACE`, `COLOR_GRAYTEXT`), no Mica, 2 px focus rings.
 
 **Type:** Segoe UI Variable (Text ≤ 14 px, Display above), fallback Segoe UI; Phosphor Icons 2.1.1 (MIT, bold; fill for the selected place) for every glyph except the caption buttons, which stay Segoe Fluent; Cascadia Mono for text previews. Scale (≈1.2): 11 caption · 12 small · 13 body · 14 sidebar · 15 title · 20 heading · 28 display; page labels 12/96 of the icon, semibold. Weights 400 / 600 only. Grayscale antialiasing everywhere (Finder-like, works on Mica).
 
 **Metrics (at 100 %):** spacing base 4. Toolbar 52. Sidebar 208 (160–320, resizable), rows 32 (drives 40), icons 18, text 14, dividers 17 (1 px line, 16 px side margins), pill radius 6, inset 8. Toolbar glyphs 16, search 14. List rows 26, icon 16, capsule inset 8, radius 6. Column header 28. Path/status bar 28. Icon view tiles 64/96/128 px icons. Card radius 8. Buttons 32×28, radius 6. Hit areas ≥ 28 × 28, tag dots 24 × 24.
 
-**Depth:** borders-only plus tonal surfaces (Windows 11). No drop shadows inside the window; DWM supplies window and Quick Look shadows.
+**Text size:** Windows' setting (100–225 %) enlarges everything in the window, as web pages do, so rows, fields and sheets keep their proportions; at most until the smallest window (640 × 420) fills the monitor. `--render` never reads it; `--text 1.5` shows it.
 
-**Motion:** none on frequent actions (navigation, selection, typing). Quick Look opens with opacity 0→1 and scale .96→1 over 160 ms ease-out; off when the system disables client-area animations.
+**Results and errors:** a small card over the bottom of the list, 3.5 s for a result, 9 s with a warning sign for an error, a click puts it away. Screen readers are told. The status bar keeps to counts.
+
+**Depth:** borders-only plus tonal surfaces (Windows 11). In the classic look only sheets, menus and notes cast a shadow inside the window; DWM supplies window and Quick Look shadows.
+
+**Motion:** none; every action shows its result in the next frame. Sheets do not fade in either: their text fields are native windows, which cannot fade along with the drawing.
 
 **Words:** Czech, sentence case, verbs on actions ("Nová složka", "Přesunout do koše"), Windows names for Windows things ("Koš", "Vlastnosti").
