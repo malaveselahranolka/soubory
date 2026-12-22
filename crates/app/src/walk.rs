@@ -1,0 +1,190 @@
+//! A search that reads the folders itself: places the index does not know (USB sticks, exFAT,
+//! network folders, node_modules) and searches inside files. Runs on the search's own thread,
+//! nearest folders first, and reports what it has found a few times a second.
+use crate::contents::{Look, Reader};
+use crate::fsys::{self, Entry};
+use fm_index::{CancelToken, Query};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// Hits kept; past this nobody scrolls, and the search says that it stopped.
+pub const LIMIT: usize = 10_000;
+
+/// How far a walk is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Progress {
+    pub dirs: usize,
+    /// Files whose contents were read.
+    pub files: usize,
+    /// The part of the searched folder being read: its subfolder, or itself.
+    pub at: String,
+    /// Folders that could not be listed and files that could not be read.
+    pub failed: usize,
+    /// Files left out of a contents search because they are only in the cloud.
+    pub online: usize,
+    /// Stopped at LIMIT.
+    pub cut: bool,
+    pub done: bool,
+}
+
+/// A link or a junction: it leads elsewhere, perhaps back up. OneDrive's folders carry the same
+/// attribute and are none.
+fn is_link(dir: &Path, e: &Entry) -> bool {
+    e.attrs & fm_fs::attrs::REPARSE_POINT != 0 && std::fs::symlink_metadata(dir.join(&e.name)).map_or(true, |m| m.file_type().is_symlink())
+}
+
+/// Walks `root`. `send` gets the new hits with the progress and returns false when nobody waits
+/// for them any more.
+pub fn run(root: &Path, q: &Query, hidden: bool, token: &CancelToken, mut send: impl FnMut(Vec<Entry>, &Progress) -> bool) {
+    let mut reader = Reader::new(q.content(), token);
+    let mut p = Progress::default();
+    let (mut found, mut kept) = (Vec::new(), 0);
+    let start = Instant::now();
+    let mut sent = start;
+    let mut queue = VecDeque::from([root.to_path_buf()]);
+    'walk: while let Some(dir) = queue.pop_front() {
+        let part = dir.strip_prefix(root).ok().and_then(|r| r.components().next());
+        p.at = part.map_or_else(|| fsys::display_name(root), |c| c.as_os_str().to_string_lossy().into_owned());
+        let entries = match fsys::list_dir(&dir, hidden) {
+            Ok(v) => v,
+            Err(_) => {
+                p.failed += 1;
+                continue;
+            }
+        };
+        p.dirs += 1;
+        // A folder that is only in the cloud would be fetched by listing it.
+        let deeper = |e: &Entry| e.is_dir && !e.is_placeholder() && !is_link(&dir, e);
+        queue.extend(entries.iter().filter(|e| deeper(e)).map(|e| dir.join(&e.name)));
+        for mut e in entries {
+            // Rarer as the search goes on: every report sorts and paints all hits again.
+            let due = if found.is_empty() { Duration::from_millis(250) } else { Duration::from_millis(150).max(start.elapsed() / 10).min(Duration::from_secs(2)) };
+            if sent.elapsed() > due {
+                if !send(std::mem::take(&mut found), &p) {
+                    return;
+                }
+                sent = Instant::now();
+            }
+            if token.is_cancelled() {
+                return;
+            }
+            let path = dir.join(&e.name);
+            if !q.matches(&e.name, || path.to_string_lossy().into_owned(), e.attrs, e.size, e.modified as i64) {
+                continue;
+            }
+            match reader.look(&path, &e) {
+                Look::Yes => {}
+                Look::No => {
+                    p.files += usize::from(!q.content().is_empty() && !e.is_dir);
+                    continue;
+                }
+                Look::Unread => {
+                    p.failed += 1;
+                    continue;
+                }
+                Look::Online => {
+                    p.online += 1;
+                    continue;
+                }
+            }
+            p.files += usize::from(!q.content().is_empty());
+            e.full = Some(path);
+            found.push(e);
+            kept += 1;
+            if kept == LIMIT {
+                p.cut = true;
+                break 'walk;
+            }
+        }
+    }
+    p.done = true;
+    send(found, &p);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fm_index::parse_query;
+    use std::path::PathBuf;
+
+    struct Tree(PathBuf);
+    impl Tree {
+        fn new(name: &str) -> Tree {
+            let d = std::env::temp_dir().join(format!("fm-walk-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(d.join("a").join("b")).unwrap();
+            Tree(d)
+        }
+        fn file(&self, rel: &str, text: &[u8]) {
+            std::fs::write(self.0.join(rel), text).unwrap();
+        }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn walk(root: &Path, q: &str) -> (Vec<String>, Progress) {
+        let (mut names, mut last) = (Vec::new(), Progress::default());
+        run(root, &parse_query(q), false, &CancelToken::new(), |v, p| {
+            names.extend(v.iter().map(|e| e.full.as_ref().unwrap().strip_prefix(root).unwrap().to_string_lossy().into_owned()));
+            last = p.clone();
+            true
+        });
+        (names, last)
+    }
+
+    #[test]
+    fn finds_in_subfolders_nearest_first_and_never_follows_links() {
+        let t = Tree::new("deep");
+        t.file(r"a\b\smlouva hluboko.txt", b"x");
+        t.file("Smlouva.pdf", b"x");
+        t.file(r"a\smlouva.docx", b"x");
+        t.file("jiné.txt", b"x");
+        // A junction back to the top would never end.
+        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(t.0.join(r"a\zpet")).arg(&t.0).output().unwrap();
+        assert!(ok.status.success());
+        let (v, p) = walk(&t.0, "smlouva");
+        assert_eq!(v, ["Smlouva.pdf", r"a\smlouva.docx", r"a\b\smlouva hluboko.txt"]);
+        assert_eq!((p.dirs, p.failed, p.done, p.cut), (3, 0, true, false));
+        assert_eq!(walk(&t.0, "*.pdf").0, ["Smlouva.pdf"]);
+        assert_eq!(walk(&t.0, "zpet").0, [r"a\zpet"]);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_is_counted() {
+        let t = Tree::new("gone");
+        let (v, p) = walk(&t.0.join("není"), "x");
+        assert!(v.is_empty());
+        assert_eq!((p.failed, p.done), (1, true));
+    }
+
+    #[test]
+    fn stops_when_cancelled() {
+        let t = Tree::new("stop");
+        t.file("x1", b"");
+        let token = CancelToken::new();
+        token.cancel();
+        run(&t.0, &parse_query("x"), false, &token, |_, _| panic!("reported"));
+    }
+
+    #[test]
+    fn looks_inside_text_files() {
+        let t = Tree::new("text");
+        t.file("utf8.txt", "Faktura za prosinec\r\n  2026".as_bytes());
+        t.file("ansi.txt", b"\x8elu\x9dou\xe8k\xfd k\xf9\xf2");
+        t.file(r"a\utf16.csv", &[&[0xFF, 0xFE][..], &"faktura;1".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>()].concat());
+        t.file("binary.dat", b"faktura\0\0\0");
+        t.file("obrazek.jpg", b"faktura");
+        t.file("faktura.txt", b"nic");
+        assert_eq!(walk(&t.0, "obsah:faktura").0, ["utf8.txt", r"a\utf16.csv"]);
+        // A phrase goes on over the end of a line, and the case and accents do not matter.
+        assert_eq!(walk(&t.0, "obsah:\"PROSINEC 2026\"").0, ["utf8.txt"]);
+        assert_eq!(walk(&t.0, "obsah:zlutoucky").0, ["ansi.txt"]);
+        // Together with a name and a filter.
+        assert_eq!(walk(&t.0, "utf16 obsah:faktura").0, [r"a\utf16.csv"]);
+        assert_eq!(walk(&t.0, "obsah:faktura *.txt").0, ["utf8.txt"]);
+    }
+}

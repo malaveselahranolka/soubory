@@ -12,8 +12,10 @@ mod batch;
 mod bg;
 mod brand;
 mod commands;
+mod contents;
 mod defaultfm;
 mod droptarget;
+mod filters;
 mod fsys;
 mod geom;
 mod gfx;
@@ -46,6 +48,7 @@ mod undo;
 mod theme;
 mod thumbs;
 mod views;
+mod walk;
 mod win;
 
 fn main() {
@@ -58,6 +61,8 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("--set-default") => std::process::exit(defaultfm::cli(true)),
         Some("--restore-explorer") => std::process::exit(defaultfm::cli(false)),
+        // The reader of documents for a search in contents (contents.rs).
+        Some("--read-text") => std::process::exit(contents::serve()),
         _ => {}
     }
     if args.iter().any(|a| a == "--quit") {

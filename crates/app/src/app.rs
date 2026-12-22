@@ -111,6 +111,7 @@ pub struct Tab {
     pub pending_select: Option<String>,
     /// One-shot result handed back by `WM_APP_DIRLIST` for `reload` to consume.
     pub pending_list: Option<(PathBuf, std::io::Result<Vec<Entry>>)>,
+    pub find: crate::search::Find,
 }
 
 impl Tab {
@@ -140,6 +141,7 @@ impl Tab {
             loaded_dir: None,
             pending_select: None,
             pending_list: None,
+            find: Default::default(),
         }
     }
     pub fn dir(&self) -> PathBuf {
@@ -224,7 +226,7 @@ pub enum Hit {
     ColRow(usize, usize),
     /// Column view: empty space in a column.
     ColEmpty(usize),
-    /// Search scope bar: 0 = the whole computer, 1 = the folder the search started in.
+    /// Search scope bar: pill k (search::pills).
     Scope(usize),
     /// Batch rename sheet controls (see batch.rs codes).
     Batch(u8),
@@ -282,6 +284,8 @@ pub struct Prefs {
     pub single_click: bool,
     /// Folders other apps open become a tab of the window in front instead of a new window.
     pub open_in_tab: bool,
+    /// The last search scope picked was the open folder, not the whole computer.
+    pub search_here: bool,
     /// Where a window without a given place starts (target::start_loc).
     pub start: String,
     /// Sidebar rows the user hid (sidebar::OPTIONAL keys).
@@ -304,6 +308,7 @@ impl Default for Prefs {
             ask_delete: false,
             single_click: false,
             open_in_tab: false,
+            search_here: false,
             start: String::new(),
             side_hidden: Vec::new(),
             icon_size: 64.0,
@@ -340,8 +345,6 @@ pub struct App {
     pub hover: Hit,
     /// Drop target under a drag: the rect, and whether it is the whole folder view.
     pub drop_hl: Option<(Rect, bool)>,
-    /// Where the tab was before typing into search (Esc goes back there).
-    pub search_prev: Option<Loc>,
     /// Open "Rename N items" sheet.
     pub batch: Option<crate::batch::Batch>,
     pub palette: Option<crate::palette::Palette>,
@@ -402,7 +405,6 @@ impl App {
             preview_on: false,
             hover: Hit::None,
             drop_hl: None,
-            search_prev: None,
             batch: None,
             palette: None,
             settings: None,
@@ -449,7 +451,7 @@ impl App {
             caption_w: self.caption_w,
             top: self.top_inset,
             tabs: self.tabs.len() > 1,
-            scope: matches!(t.loc, Loc::Search { .. }),
+            scope: crate::search::on(t),
             header: matches!(t.view, View::List)
                 || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
@@ -597,6 +599,7 @@ impl App {
                     fsys::sort(&mut v, t.sort, t.asc, folders_first);
                 }
                 t.entries = v;
+                crate::search::narrow(t);
                 t.loaded_dir = t.loc.folder().map(Path::to_path_buf);
                 t.pending_select = None;
             }
@@ -647,11 +650,8 @@ impl App {
 
     /// A saved search. The search field shows its text (reload syncs it). A scoped one offers
     /// its folder in the scope bar, and clearing the field goes to that folder; an unscoped one
-    /// returns to where the user was.
+    /// returns to where the user was (search::landed).
     pub fn open_search(&mut self, text: String, scope: Option<PathBuf>) {
-        if !matches!(self.tab().loc, Loc::Search { .. }) || scope.is_some() {
-            self.search_prev = Some(scope.clone().map_or_else(|| self.tab().loc.clone(), Loc::Folder));
-        }
         self.tab_mut().by_rank = true;
         self.go(Loc::Search { text, scope });
     }
@@ -674,6 +674,7 @@ impl App {
         let from = (t.loc.clone(), t.focused_name());
         t.hist.push(from);
         t.loc = loc;
+        crate::search::landed(t);
         t.scroll = 0.0;
         crate::views::reset_columns(self);
         self.reload(select.as_deref());
@@ -688,6 +689,7 @@ impl App {
         let cur = (t.loc.clone(), t.focused_name());
         if let Some((loc, sel)) = t.hist.back(cur) {
             t.loc = loc;
+            crate::search::landed(t);
             t.scroll = 0.0;
             crate::views::reset_columns(self);
             self.reload(sel.as_deref());
@@ -701,6 +703,7 @@ impl App {
         let cur = (t.loc.clone(), t.focused_name());
         if let Some((loc, sel)) = t.hist.forward(cur) {
             t.loc = loc;
+            crate::search::landed(t);
             t.scroll = 0.0;
             crate::views::reset_columns(self);
             self.reload(sel.as_deref());
@@ -778,13 +781,16 @@ impl App {
     }
 
     pub fn new_tab(&mut self, loc: Loc) {
-        if let Loc::Search { scope, .. } = &loc {
-            if scope.is_some() || !matches!(self.tab().loc, Loc::Search { .. }) {
-                self.search_prev = Some(scope.clone().map_or_else(|| self.tab().loc.clone(), Loc::Folder));
-            }
-        }
+        let from = match (&loc, &self.tab().loc) {
+            (Loc::Search { scope: Some(s), .. }, _) => Some(Loc::Folder(s.clone())),
+            (Loc::Search { .. }, Loc::Search { .. }) => self.tab().find.from.clone(),
+            (Loc::Search { .. }, here) => Some(here.clone()),
+            _ => None,
+        };
         let (view, group) = (self.tab().view, self.tab().group);
-        self.tabs.insert(self.cur + 1, Tab::new(loc, view));
+        let mut new = Tab::new(loc, view);
+        new.find.from = from;
+        self.tabs.insert(self.cur + 1, new);
         self.cur += 1;
         self.tab_mut().group = group;
         self.reload(None);
@@ -816,13 +822,15 @@ impl App {
     }
 
     fn after_tab_switch(&mut self) {
-        // Stale: tags changed or a shell listing landed while hidden. A search runs again: its
-        // replies are per window, so one that landed meanwhile was dropped or would fill this tab
-        // with another tab's results (running bumps the window's generation and drops those).
+        // Stale: tags changed or a shell listing landed while hidden. A search asks the index
+        // again (live updates reach only the shown tab); a walk went on and only shows its finds.
         // A tag place has no watcher (renames, deletes and moves of tagged items), so it lists
         // again too, as does a tab grouped by tags.
         let t = self.tab();
-        if t.stale || matches!(t.loc, Loc::Search { .. } | Loc::Tag(_)) || self.groups_by_tags() {
+        if crate::search::keeps(t) && !t.stale {
+            crate::search::show_walk(self);
+            self.flush_deferred();
+        } else if t.stale || matches!(t.loc, Loc::Search { .. } | Loc::Tag(_)) || self.groups_by_tags() {
             let sel = self.tab_mut().pending_select.take();
             self.reload(sel.as_deref());
         } else {

@@ -302,6 +302,7 @@ fn finish(app: &mut App, listed: Listed) {
         Ok(mut v) => {
             crate::fsys::sort(&mut v, t.sort, t.asc, folders_first);
             t.entries = v;
+            crate::search::narrow(t);
             t.error = None;
         }
         Err(e) => {

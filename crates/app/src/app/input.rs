@@ -354,14 +354,7 @@ impl App {
                 self.eat_dblclk = true;
                 crate::palette::run(self, Some(k))
             }
-            Hit::Scope(k) => {
-                let folder = self.search_prev.as_ref().and_then(|l| l.folder()).map(Path::to_path_buf);
-                if let Loc::Search { scope, .. } = &mut self.tab_mut().loc {
-                    *scope = if k == 0 { None } else { folder };
-                }
-                self.tab_mut().scroll = 0.0;
-                crate::search::run(self);
-            }
+            Hit::Scope(k) => crate::search::pick_pill(self, k),
             Hit::Crumb(k) => {
                 if let Some(p) = crate::paint::crumb_path(self, k) {
                     self.go(p);
@@ -636,7 +629,7 @@ impl App {
                 self.wheel(0.0, 0.0, -120.0, true)
             }
             (VK_ESCAPE, ..) => {
-                if matches!(self.tab().loc, Loc::Search { .. }) {
+                if crate::search::on(self.tab()) {
                     crate::win::clear_search(self);
                 } else if self.pick.is_some() {
                     crate::pick::cancel(self);

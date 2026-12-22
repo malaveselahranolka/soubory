@@ -384,21 +384,16 @@ pub fn sidebar_height(app: &App) -> f32 {
 
 // ---- search scope bar ------------------------------------------------------------------------------
 
-/// The scope pills: "Tento počítač" and, when the search started in a folder, that folder.
-fn scope_pills(app: &App, c: Option<&Canvas>) -> Vec<(Rect, String, bool)> {
+/// The scope pills (search::pills); the filter menu's stands apart, with an arrow.
+fn scope_pills(app: &App, c: &Canvas) -> Vec<(Rect, String, bool)> {
     let Some(bar) = app.lay.scope else { return Vec::new() };
-    let Loc::Search { scope, .. } = &app.tab().loc else { return Vec::new() };
-    let mut labels = vec![("Tento počítač".to_string(), scope.is_none())];
-    if let Some(f) = app.search_prev.as_ref().and_then(|l| l.folder()) {
-        labels.push((format!("„{}“", fsys::display_name(f)), scope.as_deref() == Some(f)));
-    }
     let mut x = bar.x + 16.0 + 52.0;
-    labels
+    crate::search::pills(app)
         .into_iter()
-        .map(|(label, on)| {
-            // Without a canvas (hit testing) use a width estimate that matches Font::Small closely.
-            let tw = c.map(|c| c.measure(&label, Font::Small)).unwrap_or(label.chars().count() as f32 * 6.6);
-            let r = Rect::new(x, bar.cy() - 12.0, (tw + 20.0).min(320.0), 24.0);
+        .map(|(pill, label, on)| {
+            let menu = if pill == crate::search::Pill::Filter { 14.0 } else { 0.0 };
+            x += menu;
+            let r = Rect::new(x, bar.cy() - 12.0, (c.measure(&label, Font::Small) + 20.0).min(320.0) + menu, 24.0);
             x = r.r() + 6.0;
             (r, label, on)
         })
@@ -416,7 +411,7 @@ pub fn scope_hit(app: &App, x: f32, y: f32) -> Hit {
 
 fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
-    let pills = scope_pills(app, Some(c));
+    let pills = scope_pills(app, c);
     *app.scope_rects.borrow_mut() = pills.iter().map(|p| p.0).collect();
     for (k, (r, label, on)) in pills.iter().enumerate() {
         if *on {
@@ -425,10 +420,16 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
             c.round(*r, 6.0, t.hover);
         }
         let ink = if *on && t.mode == Mode::HighContrast { t.on_accent } else if *on { t.ink } else { t.ink2 };
-        c.text(label, r.inset(10.0, 0.0), Font::Small, ink, Align::Center);
+        if k + 1 == pills.len() {
+            c.text(label, Rect::new(r.x + 10.0, r.y, r.w - 24.0, r.h), Font::Small, ink, Align::Start);
+            c.icon(crate::phosphor::Ico::CaretDown, crate::phosphor::Weight::Bold, Rect::new(r.r() - 20.0, r.y, 12.0, r.h), 9.0, ink);
+        } else {
+            c.text(label, r.inset(10.0, 0.0), Font::Small, ink, Align::Center);
+        }
     }
-    if let Some(s) = crate::search::status() {
-        c.text(&s, Rect::new(bar.r() - 260.0, bar.y, 244.0, bar.h), Font::Caption, t.ink3, Align::End);
+    let left = pills.last().map_or(bar.x, |p| p.0.r()) + 12.0;
+    if let Some(s) = crate::search::status(app).filter(|_| bar.r() - 16.0 - left > 60.0) {
+        c.text(&s, Rect::new(left, bar.y, bar.r() - 16.0 - left, bar.h), Font::Caption, t.ink3, Align::End);
     }
     c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
 }
@@ -1083,12 +1084,27 @@ fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Začněte psát".into(),
             "Hledá se v názvech všech souborů na discích.".into(),
         ),
-        (None, Loc::Search { scope: None, .. }) if crate::search::status().is_some() => (
+        (None, Loc::Search { scope: None, text }) if crate::filters::has_contents(text) => (
+            g::SEARCH,
+            "Vyberte složku".into(),
+            "Obsah souborů se prohledává vždy v jedné složce a jejích podsložkách.".into(),
+        ),
+        (None, Loc::Search { .. }) if crate::search::walking(tab) => (
+            g::SEARCH,
+            "Prohledávám…".into(),
+            "Co se najde, ukáže se hned.".into(),
+        ),
+        (None, Loc::Search { scope: None, .. }) if crate::search::indexing().is_some() => (
             g::SEARCH,
             "Zatím nic".into(),
             "Disk se ještě indexuje, výsledky se doplní samy.".into(),
         ),
         (None, Loc::Search { .. }) => (
+            g::SEARCH,
+            "Nic nenalezeno".into(),
+            "Zkuste kratší nebo jiný výraz.".into(),
+        ),
+        (None, _) if crate::search::on(tab) => (
             g::SEARCH,
             "Nic nenalezeno".into(),
             "Zkuste kratší nebo jiný výraz.".into(),
@@ -1543,7 +1559,7 @@ pub fn status_text(app: &App) -> String {
             format!("Vybráno {sel} z {n}")
         }
     } else {
-        items(n)
+        crate::search::cut(tab).map_or_else(|| items(n), |s| format!("{s} položek"))
     };
     // Free space is read on every paint: never for network paths, whose server may not answer.
     match tab.loc.folder().filter(|p| !fsys::is_remote(p)).and_then(fsys::disk_space) {

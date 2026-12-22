@@ -24,6 +24,13 @@ fn key_named(k: &str) -> Option<VIRTUAL_KEY> {
     })
 }
 
+/// The field or window that has the keyboard; with another program in front, the one that would.
+fn focused(app: &App) -> HWND {
+    let f = unsafe { GetFocus() };
+    let open = || EDITS.with(|e| e.borrow().iter().rev().find(|x| x.owner == app.hwnd).map(|x| x.hwnd));
+    if f.is_invalid() { open().unwrap_or(app.hwnd) } else { f }
+}
+
 /// True when the step was one of these.
 pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     // Negative: from the right or the bottom edge.
@@ -43,13 +50,13 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             }
             let _ = SetKeyboardState(&now);
             let msg = if m.contains("alt") { WM_SYSKEYDOWN } else { WM_KEYDOWN };
-            SendMessageW(GetFocus(), msg, Some(WPARAM(vk.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(focused(app), msg, Some(WPARAM(vk.0 as usize)), Some(LPARAM(1)));
             let _ = SetKeyboardState(&old);
         }
     } else if let Some(t) = step.strip_prefix("text:") {
         let w = wide(t);
         unsafe {
-            let _ = SetWindowTextW(GetFocus(), PCWSTR(w.as_ptr()));
+            let _ = SetWindowTextW(focused(app), PCWSTR(w.as_ptr()));
         }
     } else if let Some((x, y)) = step.strip_prefix("click:").and_then(point) {
         let l = LPARAM((((y * app.scale) as isize) << 16) | (x * app.scale) as isize);
@@ -61,10 +68,10 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         app.middle_click(x, y);
     } else if step == "ui" {
         let field = EDITS.with(|e| e.borrow().iter().filter(|x| x.owner == app.hwnd).map(|x| (x.kind as u8, x.hwnd)).collect::<Vec<_>>());
-        let focus = unsafe { GetFocus() };
+        let focus = focused(app);
         let field: Vec<String> = field.into_iter().map(|(k, h)| format!("{k}{}={:?}", if h == focus { "*" } else { "" }, edit_text(h))).collect();
         *log += &format!(
-            "ui tab {}/{} {:?} hist {}{} n={} fields [{}] note {:?}\n",
+            "ui tab {}/{} {:?} hist {}{} n={} fields [{}] note {:?} bar {:?} list {} first {:?}\n",
             app.cur + 1,
             app.tabs.len(),
             app.tab().loc,
@@ -72,7 +79,10 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             if app.tab().hist.can_forward() { ">" } else { "" },
             app.tab().entries.len(),
             field.join(" "),
-            crate::paint::status_message(app)
+            crate::paint::status_message(app),
+            crate::search::status(app),
+            app.suggest.is_some(),
+            app.tab().entries.iter().take(3).map(|e| e.name.as_str()).collect::<Vec<_>>()
         );
     } else {
         return false;

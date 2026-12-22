@@ -386,6 +386,9 @@ pub fn focus_search(app: &mut App) {
         let n = text.encode_utf16().count() as i32;
         create_edit(app, EditKind::Search, 0, &text, (0, n));
     }
+    if app.search_text.is_empty() {
+        crate::suggest::recent(app, crate::history::Kind::Search);
+    }
     app.focus = Focus::Search;
     app.invalidate();
 }
@@ -397,56 +400,21 @@ pub fn clear_search(app: &mut App) {
     unsafe {
         let _ = SetFocus(Some(app.hwnd));
     }
-    if matches!(app.tab().loc, Loc::Search { .. }) {
-        let prev = app.search_prev.take();
-        let t = app.tab_mut();
-        t.loc = prev.unwrap_or(Loc::Computer);
-        t.scroll = 0.0;
-        app.reload(None);
-    }
+    crate::search::leave(app);
     app.invalidate();
 }
 
 pub(super) fn search_changed(app: &mut App, text: String) {
     app.search_text = text.clone();
-    if text.trim().is_empty() {
-        if matches!(app.tab().loc, Loc::Search { .. }) {
-            let prev = app.search_prev.take();
-            let t = app.tab_mut();
-            t.loc = prev.unwrap_or(Loc::Computer);
-            app.reload(None);
-        }
-        app.invalidate();
-        return;
-    }
-    let scope = match &app.tab().loc {
-        Loc::Search { scope, .. } => scope.clone(),
-        other => {
-            let prev = Some(other.clone());
-            let scope = crate::search::default_scope(other);
-            app.search_prev = prev;
-            scope
-        }
-    };
-    let t = app.tab_mut();
-    if !matches!(t.loc, Loc::Search { .. }) {
-        t.by_rank = true;
-    }
-    t.loc = Loc::Search { text, scope };
-    t.scroll = 0.0;
-    crate::search::run(app);
+    crate::search::typed(app, &text);
     set_title(app);
-    app.relayout();
     app.invalidate();
 }
 
 /// The search field shows the current tab's query: after Back/Forward, a tab switch or a saved
 /// search it would otherwise keep a stale one, and the next keystroke would search for that.
 pub fn sync_search_field(app: &mut App) {
-    let want = match &app.tab().loc {
-        Loc::Search { text, .. } => text.clone(),
-        _ => String::new(),
-    };
+    let want = crate::search::text_of(app.tab()).to_string();
     if app.search_text == want {
         return;
     }
@@ -642,7 +610,7 @@ pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
                 t.resort(folders_first);
                 app.reveal_focus();
                 if matches!(app.tab().loc, Loc::Search { .. }) {
-                    crate::search::after_rename(app);
+                    crate::search::after_rename(app, &old, &new_name);
                 }
             }
         }

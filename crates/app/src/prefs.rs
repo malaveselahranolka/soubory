@@ -72,6 +72,7 @@ pub fn load(app: &mut App) {
             "ask_delete" => app.prefs.ask_delete = v == "1",
             "single_click" => app.prefs.single_click = v == "1",
             "open_in_tab" => app.prefs.open_in_tab = v == "1",
+            "search_here" => app.prefs.search_here = v == "1",
             "start" => app.prefs.start = v.to_string(),
             "side_hidden" => app.prefs.side_hidden = v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
             "look" => app.prefs.style.look = if v == "glass" { Look::Glass } else { Look::Classic },
@@ -240,11 +241,12 @@ pub fn save(app: &App) {
     );
     let p = &app.prefs;
     s.push_str(&format!(
-        "show_ext={}\nask_delete={}\nsingle_click={}\nopen_in_tab={}\nlook={}\nshade={}\nclarity={}\n",
+        "show_ext={}\nask_delete={}\nsingle_click={}\nopen_in_tab={}\nsearch_here={}\nlook={}\nshade={}\nclarity={}\n",
         p.show_ext as u8,
         p.ask_delete as u8,
         p.single_click as u8,
         p.open_in_tab as u8,
+        p.search_here as u8,
         if p.style.look == Look::Glass { "glass" } else { "classic" },
         match p.style.shade {
             Shade::System => "system",

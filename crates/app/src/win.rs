@@ -29,7 +29,8 @@ pub use watch::*;
 
 pub const WM_APP_FS: u32 = WM_APP + 10;
 pub const WM_APP_THUMB: u32 = WM_APP + 11;
-pub const WM_APP_SEARCH: u32 = WM_APP + 12;
+/// Search results (hub, search.rs).
+pub const WM_APP_RESULTS: u32 = WM_APP + 56;
 /// Folder sizes from the index (search.rs).
 pub const WM_APP_SIZES: u32 = WM_APP + 18;
 /// An action a UI Automation client asked for (uia.rs).
@@ -1005,6 +1006,10 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 crate::search::index_event(w, l);
                 Some(LRESULT(0))
             }
+            WM_APP_RESULTS => {
+                crate::search::arrived(l);
+                Some(LRESULT(0))
+            }
             crate::bg::WM_APP_BG => {
                 crate::bg::arrived(w, l);
                 Some(LRESULT(0))
@@ -1109,6 +1114,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_APP_OPDONE => {
                 crate::undo::done(Box::from_raw(l.0 as *mut crate::undo::Done));
+                crate::search::after_operation();
                 // The drives' fill bars follow what the operation wrote or freed.
                 for_each_app(|a| {
                     crate::sidebar::refresh_usage(&mut a.side_rows);
@@ -2122,6 +2128,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     if let Some((h, _)) = edit_of(app.hwnd, EditKind::Search) {
                         let t = edit_text(h);
                         if t != app.search_text {
+                            crate::suggest::close(app);
                             search_changed(app, t);
                         }
                     }
@@ -2175,10 +2182,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             WM_APP_FS => {
                 // Coalesce bursts (a copy of 1 000 files) into one reload.
                 SetTimer(Some(hwnd), TIMER_FS, 150, None);
-                LRESULT(0)
-            }
-            WM_APP_SEARCH => {
-                crate::search::message(app, wparam, lparam);
                 LRESULT(0)
             }
             WM_APP_SIZES => {

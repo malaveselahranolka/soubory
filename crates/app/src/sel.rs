@@ -145,6 +145,10 @@ impl<T: Clone> History<T> {
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = &T> {
         self.back.iter().chain(self.fwd.iter().rev())
     }
+    /// Places Back leads to, nearest first.
+    pub fn entries_back(&self) -> impl Iterator<Item = &T> {
+        self.back.iter().rev()
+    }
     pub fn can_back(&self) -> bool {
         !self.back.is_empty()
     }

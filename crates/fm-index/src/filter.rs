@@ -247,9 +247,10 @@ pub(crate) fn wildcard(pattern: &str, name: &str) -> bool {
     p[i..].iter().all(|c| *c == '*')
 }
 
-/// The filter names, folded.
+/// What a `name:value` token asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Key {
+#[allow(missing_docs)]
+pub enum Key {
     Ext,
     Path,
     Folder,
@@ -260,7 +261,9 @@ pub(crate) enum Key {
     Content,
 }
 
-pub(crate) fn key(prefix: &str) -> Option<Key> {
+/// The filter a Czech or English name stands for.
+#[must_use]
+pub fn key(prefix: &str) -> Option<Key> {
     Some(match fold(prefix).as_str() {
         "ext" | "pripona" => Key::Ext,
         "path" | "cesta" => Key::Path,
