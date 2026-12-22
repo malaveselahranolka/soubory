@@ -547,9 +547,14 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     y += 10.0;
     c.text("Informace", Rect::new(inner.x, y, inner.w, 20.0), Font::CaptionStrong, t.ink3, Align::Start);
     y += 22.0;
-    let mut rows: Vec<(&str, String)> = vec![("Vytvořeno", fsys::format_date_long(e.created)), ("Změněno", fsys::format_date_long(e.modified))];
+    // Drives and items of shell places may have no dates.
+    let dates = [("Vytvořeno", e.created), ("Změněno", e.modified)];
+    let mut rows: Vec<(&str, String)> = dates.into_iter().filter(|d| d.1 != 0).map(|d| (d.0, fsys::format_date_long(d.1))).collect();
     if e.size_known() {
         rows.push((if crate::facts::drive(path).is_some() { "Kapacita" } else { "Velikost" }, format!("{} ({} bajtů)", fsys::format_size(e.size), group_digits(e.size))));
+    }
+    if let Some(free) = crate::facts::free(path) {
+        rows.push(("Volné místo", fsys::format_size(free)));
     }
     if let Some(parent) = path.parent() {
         rows.push(("Umístění", parent.to_string_lossy().into_owned()));
