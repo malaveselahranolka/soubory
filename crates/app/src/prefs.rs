@@ -1,5 +1,5 @@
 //! Persistent preferences in `%LOCALAPPDATA%\fm\prefs.txt` (simple key=value lines).
-use crate::app::{App, Prefs, View};
+use crate::app::{App, Prefs};
 use crate::theme::{Clarity, Look, Shade};
 use std::path::PathBuf;
 
@@ -72,6 +72,7 @@ pub fn load(app: &mut App) {
             "show_ext" => app.prefs.show_ext = v != "0",
             "ask_delete" => app.prefs.ask_delete = v == "1",
             "single_click" => app.prefs.single_click = v == "1",
+            "rows" => app.prefs.rows = v.parse().ok().filter(|k| *k < 3).unwrap_or(1),
             "open_in_tab" => app.prefs.open_in_tab = v == "1",
             "search_here" => app.prefs.search_here = v == "1",
             "start" => app.prefs.start = v.to_string(),
@@ -91,33 +92,15 @@ pub fn load(app: &mut App) {
                     _ => Clarity::Balanced,
                 }
             }
-            "icon_size" => app.prefs.icon_size = v.parse().unwrap_or(64.0f32).clamp(32.0, 256.0),
             "sidebar_w" => {
                 app.sidebar_w = v
                     .parse()
                     .unwrap_or(crate::app::DEFAULT_SIDEBAR)
                     .clamp(crate::layout::SIDEBAR_MIN, crate::layout::SIDEBAR_MAX)
             }
-            "sidebar" => app.sidebar_on = v != "0",
+            "sidebar" => app.side_pref = v != "0",
             "preview" => app.preview_on = v == "1",
-            "view" => {
-                let view = match v {
-                    "icons" => View::Icons,
-                    "columns" => View::Columns,
-                    "gallery" => View::Gallery,
-                    "tiles" => View::Tiles,
-                    _ => View::List,
-                };
-                for t in &mut app.tabs {
-                    t.view = view;
-                }
-            }
-            "group" => {
-                let g = crate::groups::GroupKey::from_pref(v);
-                for t in &mut app.tabs {
-                    t.group = g;
-                }
-            }
+            "view" | "group" | "icon_size" => crate::viewstore::legacy(k, v),
             "window" => {
                 let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 if let [l, t, r, b, max] = n[..] {
@@ -158,9 +141,9 @@ pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
     }
     save(app);
     crate::win::for_each_other_app(app.hwnd, |a| {
-        // Its own: the icon size, the window's place, a picker's forced hidden files.
+        // Its own: the window's place, a picker's forced hidden files.
         let forced = a.pick.is_some() && a.prefs.show_hidden;
-        let own = Prefs { icon_size: a.prefs.icon_size, window: a.prefs.window, show_hidden: new.show_hidden || forced, ..new.clone() };
+        let own = Prefs { window: a.prefs.window, show_hidden: new.show_hidden || forced, ..new.clone() };
         adopt(a, own);
     });
 }
@@ -170,6 +153,7 @@ fn adopt(app: &mut App, new: Prefs) {
     let old = std::mem::replace(&mut app.prefs, new);
     let p = &app.prefs;
     let sidebar = p.side_hidden != old.side_hidden || p.favorites != old.favorites || p.saved != old.saved;
+    let rows = p.rows != old.rows;
     let list = p.show_hidden != old.show_hidden || p.folders_first != old.folders_first;
     if p.style != old.style {
         crate::win::restyle(app);
@@ -177,6 +161,14 @@ fn adopt(app: &mut App, new: Prefs) {
     if sidebar {
         app.side_rows = crate::sidebar::build(&app.prefs);
         app.relayout();
+    }
+    if rows {
+        // The same rows stay on the screen.
+        app.relayout();
+        for t in app.tabs.iter_mut().filter(|t| matches!(t.view, crate::app::View::List | crate::app::View::Columns)) {
+            t.scroll *= crate::layout::ROWS[app.prefs.rows as usize] / crate::layout::ROWS[old.rows as usize];
+        }
+        app.clamp_scroll();
     }
     if list {
         app.reload(None);
@@ -222,34 +214,28 @@ pub fn restore_window(app: &App) -> bool {
 }
 
 pub fn save(app: &App) {
+    crate::viewstore::flush(app.hwnd);
     // A picker's size, place, forced hidden files and file type are not the user's defaults.
     // Nor is what a test (also a unit test, which has no window) or a run without the user's file shows.
     if app.pick.is_some() || app.offscreen || crate::win::dev_run() || UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let view = match app.tab().view {
-        View::Icons => "icons",
-        View::List => "list",
-        View::Columns => "columns",
-        View::Gallery => "gallery",
-        View::Tiles => "tiles",
-    };
     let mut s = format!(
-        "show_hidden={}\nfolders_first={}\nicon_size={}\nsidebar_w={}\nsidebar={}\npreview={}\nview={view}\ngroup={}\n",
+        "show_hidden={}\nfolders_first={}\nsidebar_w={}\nsidebar={}\npreview={}\n{}",
         app.prefs.show_hidden as u8,
         app.prefs.folders_first as u8,
-        app.prefs.icon_size,
         app.sidebar_w,
-        app.sidebar_on as u8,
+        app.side_pref as u8,
         app.preview_on as u8,
-        app.tab().group.pref()
+        crate::viewstore::legacy_lines()
     );
     let p = &app.prefs;
     s.push_str(&format!(
-        "show_ext={}\nask_delete={}\nsingle_click={}\nopen_in_tab={}\nsearch_here={}\nlook={}\nshade={}\nclarity={}\n",
+        "show_ext={}\nask_delete={}\nsingle_click={}\nrows={}\nopen_in_tab={}\nsearch_here={}\nlook={}\nshade={}\nclarity={}\n",
         p.show_ext as u8,
         p.ask_delete as u8,
         p.single_click as u8,
+        p.rows,
         p.open_in_tab as u8,
         p.search_here as u8,
         if p.style.look == Look::Glass { "glass" } else { "classic" },

@@ -41,6 +41,8 @@ pub struct Group {
     pub label: String,
     pub start: usize,
     pub len: usize,
+    /// Folded: only the header shows.
+    pub closed: bool,
 }
 
 /// One entry's group: `pin` -1/1 keeps a group first/last whatever the direction ("Složky",
@@ -63,27 +65,47 @@ pub struct Ctx {
     pub key: GroupKey,
     pub sort: SortKey,
     pub asc: bool,
-    /// The list is in its own order (search relevance, Recents), not sorted by `sort`.
+    /// The groups' own direction; None follows the sort or the key's natural one.
+    pub group_asc: Option<bool>,
+    /// The list is in its own order (search relevance), not sorted by `sort`.
     pub ranked: bool,
     pub folders_first: bool,
     pub today: Day,
 }
 
+pub fn ctx(t: &crate::app::Tab, folders_first: bool) -> Ctx {
+    let ranked = matches!(t.loc, crate::app::Loc::Search { .. }) && t.by_rank;
+    Ctx { key: t.group, sort: t.sort, asc: t.asc, group_asc: t.group_asc, ranked, folders_first, today: today() }
+}
+
 /// Groups a tab's freshly loaded entries (icon and list views only). Call it before the tab's
 /// selection and icon cache are rebuilt for the new order.
 pub fn apply(t: &mut crate::app::Tab, folders_first: bool) {
-    use crate::app::Loc;
     t.groups.clear();
-    // Drives in "Tento počítač" are not grouped (all would share one kind).
-    if t.group == GroupKey::None || !t.view.shows_groups() || matches!(t.loc, Loc::Computer) {
-        return;
+    if wanted(t) {
+        let (ctx, dir) = (ctx(t, folders_first), t.dir());
+        t.groups = make(&mut t.entries, &ctx, &dir);
+        refold(t);
     }
-    let ranked = matches!(t.loc, Loc::Recents) || (matches!(t.loc, Loc::Search { .. }) && t.by_rank);
-    let ctx = Ctx { key: t.group, sort: t.sort, asc: t.asc, ranked, folders_first, today: today() };
-    let dir = t.dir();
+}
+
+/// The list has new groups: those the user folded stay so.
+pub fn refold(t: &mut crate::app::Tab) {
+    for g in &mut t.groups {
+        g.closed = t.closed.contains(&g.label);
+    }
+}
+
+/// Drives in "Tento počítač" are not grouped (all would share one kind).
+pub fn wanted(t: &crate::app::Tab) -> bool {
+    t.group != GroupKey::None && t.view.shows_groups() && !matches!(t.loc, crate::app::Loc::Computer)
+}
+
+/// Any thread: big folders are grouped where they are sorted.
+pub fn make(entries: &mut Vec<Entry>, ctx: &Ctx, dir: &std::path::Path) -> Vec<Group> {
     let when = |ft: u64| fsys::local_time(ft).map(|st| day(&st));
-    let mask = |e: &Entry| crate::tags::mask(&e.path_in(&dir));
-    t.groups = arrange(&mut t.entries, &ctx, &when, &mask);
+    let mask = |e: &Entry| crate::tags::mask(&e.path_in(dir));
+    arrange(entries, ctx, &when, &mask)
 }
 
 fn day(st: &windows::Win32::Foundation::SYSTEMTIME) -> Day {
@@ -156,6 +178,21 @@ fn tag_bucket(mask: u8) -> Bucket {
     }
 }
 
+/// The direction the groups go in. Each key's natural one is its sort's default (dates and sizes
+/// newest and largest first); sorting by the same column turns it, and the user's own choice wins.
+pub fn groups_ascend(ctx: &Ctx) -> bool {
+    let (same, natural_desc) = match ctx.key {
+        _ if ctx.ranked => (false, matches!(ctx.key, GroupKey::Modified | GroupKey::Created | GroupKey::Size)),
+        GroupKey::Name => (ctx.sort == SortKey::Name, false),
+        GroupKey::Kind => (ctx.sort == SortKey::Kind, false),
+        GroupKey::Modified => (ctx.sort == SortKey::Modified, true),
+        GroupKey::Created => (ctx.sort == SortKey::Created, true),
+        GroupKey::Size => (ctx.sort == SortKey::Size, true),
+        GroupKey::Tags | GroupKey::None => (false, false),
+    };
+    ctx.group_asc.unwrap_or(if same { ctx.asc } else { !natural_desc })
+}
+
 /// Reorders `entries` (already in the tab's sort order) so each group is contiguous, keeping the
 /// order inside a group, and returns the groups in display order. `when` gives an entry's local
 /// day for the date keys, `mask` its tags.
@@ -193,18 +230,7 @@ pub fn arrange(
             x.rank = rank[&x.label];
         }
     }
-    // Each key's natural direction is its sort's default (dates and sizes newest/largest first);
-    // sorting by the same column flips it.
-    let (same, natural_desc) = match ctx.key {
-        _ if ctx.ranked => (false, matches!(ctx.key, GroupKey::Modified | GroupKey::Created | GroupKey::Size)),
-        GroupKey::Name => (ctx.sort == SortKey::Name, false),
-        GroupKey::Kind => (ctx.sort == SortKey::Kind, false),
-        GroupKey::Modified => (ctx.sort == SortKey::Modified, true),
-        GroupKey::Created => (ctx.sort == SortKey::Created, true),
-        GroupKey::Size => (ctx.sort == SortKey::Size, true),
-        GroupKey::Tags | GroupKey::None => (false, false),
-    };
-    let desc = if same { !ctx.asc } else { natural_desc };
+    let desc = !groups_ascend(ctx);
     let order = |x: &Bucket, y: &Bucket| -> Ordering {
         x.pin.cmp(&y.pin).then_with(|| if desc { y.rank.cmp(&x.rank) } else { x.rank.cmp(&y.rank) })
     };
@@ -217,7 +243,7 @@ pub fn arrange(
         let label = std::mem::take(&mut b[i].label);
         match groups.last_mut() {
             Some(g) if g.label == label => g.len += 1,
-            _ => groups.push(Group { label, start: pos, len: 1 }),
+            _ => groups.push(Group { label, start: pos, len: 1, closed: false }),
         }
     }
     groups
@@ -256,7 +282,23 @@ impl Geo<'_> {
     }
     fn block(&self, g: usize) -> f32 {
         let (_, len, hh) = self.span(g);
-        hh + len.div_ceil(self.cols.max(1)) as f32 * self.item_h
+        if self.closed(g) { hh } else { hh + len.div_ceil(self.cols.max(1)) as f32 * self.item_h }
+    }
+    fn closed(&self, g: usize) -> bool {
+        self.groups.get(g).is_some_and(|g| g.closed)
+    }
+    /// `i`, or the nearest item beyond its folded group: the first of the next open one on the
+    /// way down, the last of the one before on the way up. None when all are folded there.
+    pub fn open_item(&self, i: usize, down: bool) -> Option<usize> {
+        let g = self.group_of(i);
+        if !self.closed(g) {
+            return Some(i);
+        }
+        if down {
+            self.groups[g + 1..].iter().find(|g| !g.closed).map(|g| g.start)
+        } else {
+            self.groups[..g].iter().rev().find(|g| !g.closed).map(|g| g.start + g.len - 1)
+        }
     }
     /// Content y of span `g`'s header (its first row when there are no groups).
     pub fn top(&self, g: usize) -> f32 {
@@ -272,7 +314,7 @@ impl Geo<'_> {
     pub fn pos(&self, i: usize) -> (f32, usize) {
         let g = self.group_of(i);
         let (start, _, hh) = self.span(g);
-        let local = i.saturating_sub(start);
+        let local = if self.closed(g) { 0 } else { i.saturating_sub(start) };
         let cols = self.cols.max(1);
         (self.top(g) + hh + (local / cols) as f32 * self.item_h, local % cols)
     }
@@ -324,16 +366,16 @@ impl Geo<'_> {
             if row + 1 < rows {
                 return start + ((row + 1) * cols + col).min(len - 1);
             }
-            if g + 1 < self.spans() {
-                let (s, l, _) = self.span(g + 1);
+            if let Some(g) = (g + 1..self.spans()).find(|&g| !self.closed(g)) {
+                let (s, l, _) = self.span(g);
                 return s + col.min(l - 1);
             }
         } else {
             if row > 0 {
                 return start + (row - 1) * cols + col;
             }
-            if g > 0 {
-                let (s, l, _) = self.span(g - 1);
+            if let Some(g) = (0..g).rev().find(|&g| !self.closed(g)) {
+                let (s, l, _) = self.span(g);
                 let last = l.div_ceil(cols) - 1;
                 return s + (last * cols + col).min(l - 1);
             }
@@ -363,11 +405,26 @@ mod tests {
     }
 
     fn ctx(key: GroupKey) -> Ctx {
-        Ctx { key, sort: SortKey::Name, asc: true, ranked: false, folders_first: true, today: (1000, 2026, 11) }
+        Ctx { key, sort: SortKey::Name, asc: true, group_asc: None, ranked: false, folders_first: true, today: (1000, 2026, 11) }
     }
 
     fn labels(g: &[Group]) -> Vec<(&str, usize, usize)> {
         g.iter().map(|g| (g.label.as_str(), g.start, g.len)).collect()
+    }
+
+    #[test]
+    fn folded_groups_take_no_room_and_are_stepped_over() {
+        let g = |start, len, closed| Group { label: String::new(), start, len, closed };
+        let groups = [g(0, 4, false), g(4, 5, true), g(9, 1, true), g(10, 3, false)];
+        let geo = Geo { groups: &groups, n: 13, cols: 2, item_h: 10.0, header_h: 5.0 };
+        assert_eq!(geo.height(), 25.0 + 5.0 + 5.0 + 25.0);
+        assert_eq!(geo.pos(10), (40.0, 0));
+        assert_eq!((geo.at(26.0, 0), geo.at(31.0, 0), geo.at(41.0, 1)), (Spot::Header(1), Spot::Header(2), Spot::Item(11)));
+        assert_eq!((geo.vertical(3, true), geo.vertical(10, false)), (11, 2));
+        assert_eq!((geo.open_item(6, true), geo.open_item(9, false), geo.open_item(11, true)), (Some(10), Some(3), Some(11)));
+        let all = [g(0, 2, true)];
+        let geo = Geo { groups: &all, n: 2, cols: 1, item_h: 10.0, header_h: 5.0 };
+        assert_eq!((geo.open_item(1, true), geo.open_item(1, false), geo.height()), (None, None, 5.0));
     }
 
     #[test]
@@ -436,7 +493,7 @@ mod tests {
         let mut s = 0;
         lens.iter()
             .map(|&len| {
-                let g = Group { label: String::new(), start: s, len };
+                let g = Group { label: String::new(), start: s, len, closed: false };
                 s += len;
                 g
             })

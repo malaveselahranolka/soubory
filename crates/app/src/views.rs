@@ -4,7 +4,7 @@ use crate::app::{App, Focus, Hit, Loc, View};
 use crate::fsys::{self, Entry};
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
-use crate::layout::{COL_W, INSET, ROW_H};
+use crate::layout::{COL_W, INSET, row_h};
 use crate::sel::Selection;
 use crate::theme::{Color, Mode, Theme};
 use std::path::{Path, PathBuf};
@@ -45,7 +45,7 @@ impl Pane {
                 }
                 crate::search::known_sizes(&mut v, &self.dir);
                 let t = app.tab();
-                fsys::sort(&mut v, t.sort, t.asc, app.prefs.folders_first);
+                crate::listsort::sort_in(&mut v, &self.dir, t.sort, t.asc, app.prefs.folders_first);
                 v
             }
             Err(e) => {
@@ -59,7 +59,7 @@ impl Pane {
             self.sel.select_only(i);
         }
         self.icon_idx = vec![i32::MIN; n];
-        self.scroll = self.scroll.clamp(0.0, (n as f32 * ROW_H + 8.0 - app.lay.body.h).max(0.0));
+        self.scroll = self.scroll.clamp(0.0, (column_height(n) - app.lay.body.h).max(0.0));
     }
 }
 
@@ -209,6 +209,17 @@ fn active_index(app: &App) -> usize {
     app.tab().cols_left.len()
 }
 
+/// A column's content: its rows and a free one at the end.
+pub fn column_height(n: usize) -> f32 {
+    (n + 1) as f32 * row_h() + 8.0
+}
+
+/// All columns side by side, with the one right of the active column (or the preview there).
+pub fn columns_width(app: &App) -> f32 {
+    let right = if app.tab().col_right.is_some() { COL_W } else { PREVIEW_MIN };
+    (active_index(app) + 1) as f32 * COL_W + right
+}
+
 /// Keeps the active column and whatever is right of it on screen.
 pub fn reveal_columns(app: &mut App) {
     let b = app.lay.body;
@@ -268,6 +279,11 @@ pub fn reset_columns(app: &mut App) {
 }
 
 fn take_active(app: &mut App) -> Pane {
+    // A big folder still being sorted (listsort::away) comes back to an active column only.
+    let sorting = app.tab().loading && app.tab().req.is_none() && !app.tab().waiting;
+    if sorting {
+        arm_panes(app, PANE_QUIET);
+    }
     let t = app.tab_mut();
     let dir = t.dir();
     Pane {
@@ -281,7 +297,7 @@ fn take_active(app: &mut App) -> Pane {
         // A reply still on its way finds the column by its number.
         req: t.req.take().map_or(0, |r| r.id),
         waiting: std::mem::take(&mut t.waiting),
-        due: std::mem::take(&mut t.again),
+        due: std::mem::take(&mut t.again) || sorting,
         took: t.took,
     }
 }
@@ -298,7 +314,7 @@ fn set_active(app: &mut App, p: Pane) {
     t.again = p.due && p.req != 0;
     t.took = p.took;
     t.pending_select = None;
-    t.pending_list = None;
+    (t.pending_list, t.pending_order) = (None, None);
     t.loc = Loc::Folder(p.dir);
     t.entries = p.entries;
     t.groups.clear();
@@ -397,7 +413,7 @@ pub fn columns_hit(app: &App, x: f32, y: f32) -> Hit {
     }
     let k = k as usize;
     let row = |scroll: f32, n: usize| {
-        let i = ((y - app.lay.body.y - 4.0 + scroll) / ROW_H).floor();
+        let i = ((y - app.lay.body.y - 4.0 + scroll) / row_h()).floor();
         (i >= 0.0 && (i as usize) < n).then_some(i as usize)
     };
     if k < k_active {
@@ -434,7 +450,7 @@ pub fn col_rect(app: &App, k: usize) -> Rect {
 
 pub fn col_row_rect(app: &App, k: usize, r: usize) -> Rect {
     let scroll = pane(app, k).map(|p| p.scroll).unwrap_or(0.0);
-    Rect::new(col_x(app, k), app.lay.body.y + 4.0 + r as f32 * ROW_H - scroll, COL_W, ROW_H).inset(INSET, 1.0)
+    Rect::new(col_x(app, k), app.lay.body.y + 4.0 + r as f32 * row_h() - scroll, COL_W, row_h()).inset(INSET, 1.0)
 }
 
 /// Click in a non-active column: make it active and select the row.
@@ -452,24 +468,6 @@ pub fn column_click(app: &mut App, k: usize, row: Option<usize>) {
         None => app.tab_mut().sel.clear(),
     }
     sync_columns(app);
-}
-
-/// Mouse wheel over a column scrolls that column.
-pub fn column_wheel(app: &mut App, x: f32, step: f32) {
-    let body = app.lay.body;
-    let k = ((x - body.x + app.tab().col_scroll) / COL_W).floor().max(0.0) as usize;
-    let active = active_index(app);
-    let max = |n: usize| (n as f32 * ROW_H + 8.0 - body.h).max(0.0);
-    let t = app.tab_mut();
-    if k < active {
-        let p = &mut t.cols_left[k];
-        p.scroll = (p.scroll - step).clamp(0.0, max(p.entries.len()));
-    } else if k == active {
-        t.scroll -= step;
-        app.clamp_scroll();
-    } else if let Some(p) = &mut t.col_right {
-        p.scroll = (p.scroll - step).clamp(0.0, max(p.entries.len()));
-    }
 }
 
 // ---- column painting --------------------------------------------------------------------------------------
@@ -493,13 +491,16 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             empty_column(c, t, x, b.y, p.error.as_deref(), p.since, &p.dir);
         }
         for i in visible(scroll, n, b.h) {
-            let r = Rect::new(x, b.y + 4.0 + i as f32 * ROW_H - scroll, COL_W, ROW_H);
+            let r = Rect::new(x, b.y + 4.0 + i as f32 * row_h() - scroll, COL_W, row_h());
             let e = app.tab().cols_left[k].entries[i].clone();
             let selected = app.tab().cols_left[k].sel.is(i);
             let dir = app.tab().cols_left[k].dir.clone();
             let idx = crate::fileicons::own_in(&mut app.icons, &e, &dir, false).ok_or_else(|| cached_icon(app, &dir, &e, Slot::Left(k, i)));
-            let mask = crate::tags::mask(&e.path_in(&dir));
-            column_row(app, c, t, r, &e, idx, mask, crate::shell::dim(&e, || e.path_in(&dir)), if selected { Some((t.sel_inactive, t.ink)) } else { None });
+            let path = e.path_in(&dir);
+            let mask = crate::tags::mask(&path);
+            let dim = crate::shell::dim(&e, || path.clone());
+            column_row(app, c, t, r, &e, idx, mask, dim, if selected { Some((t.sel_inactive, t.ink)) } else { None });
+            crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
         }
         c.vline(x + COL_W, b.y, b.b(), t.edge);
     }
@@ -527,8 +528,11 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
         if renaming == Some(i) {
             e2.name.clear();
         }
-        let mask = crate::tags::mask(&e.path_in(&dir));
-        column_row(app, c, t, r, &e2, idx, mask, crate::shell::dim(&e2, || e2.path_in(&dir)), selected.then_some((sel_fill, sel_ink)));
+        let path = e.path_in(&dir);
+        let mask = crate::tags::mask(&path);
+        let dim = crate::shell::dim(&e2, || path.clone());
+        column_row(app, c, t, r, &e2, idx, mask, dim, selected.then_some((sel_fill, sel_ink)));
+        crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
     }
     c.vline(x + COL_W, b.y, b.b(), t.edge);
     // Right: the selected folder's contents, or a preview of the selected file.
@@ -540,12 +544,15 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             empty_column(c, t, rx, b.y, p.error.as_deref(), p.since, &p.dir);
         }
         for i in visible(scroll, n, b.h) {
-            let r = Rect::new(rx, b.y + 4.0 + i as f32 * ROW_H - scroll, COL_W, ROW_H);
+            let r = Rect::new(rx, b.y + 4.0 + i as f32 * row_h() - scroll, COL_W, row_h());
             let p = app.tab().col_right.as_ref().unwrap();
             let (e, dir) = (p.entries[i].clone(), p.dir.clone());
             let idx = crate::fileicons::own_in(&mut app.icons, &e, &dir, false).ok_or_else(|| cached_icon(app, &dir, &e, Slot::Right(i)));
-            let mask = crate::tags::mask(&e.path_in(&dir));
-            column_row(app, c, t, r, &e, idx, mask, crate::shell::dim(&e, || e.path_in(&dir)), None);
+            let path = e.path_in(&dir);
+            let mask = crate::tags::mask(&path);
+            let dim = crate::shell::dim(&e, || path.clone());
+            column_row(app, c, t, r, &e, idx, mask, dim, None);
+            crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
         }
         c.vline(rx + COL_W, b.y, b.b(), t.edge);
     } else if let Some(f) = app.tab().sel.focus.filter(|&f| app.tab().sel.count() == 1 && app.tab().sel.is(f)) {
@@ -595,9 +602,14 @@ fn cached_icon(app: &mut App, dir: &Path, e: &Entry, slot: Slot) -> i32 {
 }
 
 fn visible(scroll: f32, n: usize, h: f32) -> std::ops::Range<usize> {
-    let first = (scroll / ROW_H).floor().max(0.0) as usize;
-    let last = (((scroll + h) / ROW_H).ceil() as usize + 1).min(n);
+    let first = (scroll / row_h()).floor().max(0.0) as usize;
+    let last = (((scroll + h) / row_h()).ceil() as usize + 1).min(n);
     first.min(last)..last
+}
+
+/// Where a column's row has its icon.
+fn row_icon(r: Rect) -> Rect {
+    Rect::new(r.x + INSET / 2.0 + 6.0, r.cy() - 8.0, 16.0, 16.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,7 +622,7 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
         }
         None => (t.ink, t.card),
     };
-    let ir = Rect::new(cap.x + 6.0, r.cy() - 8.0, 16.0, 16.0);
+    let ir = row_icon(r);
     match icon {
         // Glyphs take the text colour on the accent fill, keep their own on the inactive one.
         Ok(o) => crate::fileicons::draw(c, t, o, e, ir, sel.filter(|s| s.0 == t.accent).map(|s| s.1), dim),
@@ -675,11 +687,8 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
         c.text(&kind_and_size(&e), cap.cut_top(28.0).top(20.0), Font::Small, t.ink2, Align::Center);
     }
     c.push_clip(strip);
-    for i in 0..n {
+    for i in app.visible_items() {
         let r = strip_tile(app, i);
-        if r.r() < strip.x || r.x > strip.r() {
-            continue;
-        }
         let e = app.tab().entries[i].clone();
         let selected = app.tab().sel.is(i);
         let path = app.tab().path_of(i);
@@ -697,6 +706,7 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
                 }
             },
         }
+        crate::overlay::draw(app, c, &path, &e, r.center(48.0, 48.0), 1.0);
         if selected {
             let (fill, _) = sel_colors(app, t);
             c.round_stroke(r.inset(-4.0, -4.0), 8.0, fill, 2.5);
@@ -706,6 +716,9 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
 }
 
 fn kind_and_size(e: &Entry) -> String {
+    if let Some(d) = e.full.as_deref().and_then(crate::facts::drive_text) {
+        return d;
+    }
     if !e.size_known() { fsys::kind_name(e) } else { format!("{} – {}", fsys::kind_name(e), fsys::format_size(e.size)) }
 }
 
@@ -744,7 +757,9 @@ fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e
 
 pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry, column: bool) {
     let pad = 20.0;
-    let inner = r.inset(pad, pad);
+    // The panel scrolls when its content is taller; the column shows what fits.
+    let scroll = if column { 0.0 } else { app.preview_scroll };
+    let inner = r.inset(pad, pad).offset(0.0, -scroll);
     if inner.w < 60.0 {
         return;
     }
@@ -772,9 +787,14 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     y += 10.0;
     c.text("Informace", Rect::new(inner.x, y, inner.w, 20.0), Font::CaptionStrong, t.ink3, Align::Start);
     y += 22.0;
-    let mut rows: Vec<(&str, String)> = vec![("Vytvořeno", fsys::format_date_long(e.created)), ("Změněno", fsys::format_date_long(e.modified))];
+    // Drives and items of shell places may have no dates.
+    let dates = [("Vytvořeno", e.created), ("Změněno", e.modified)];
+    let mut rows: Vec<(&str, String)> = dates.into_iter().filter(|d| d.1 != 0).map(|d| (d.0, fsys::format_date_long(d.1))).collect();
     if e.size_known() {
-        rows.push(("Velikost", format!("{} ({} bajtů)", fsys::format_size(e.size), group_digits(e.size))));
+        rows.push((if crate::facts::drive(path).is_some() { "Kapacita" } else { "Velikost" }, format!("{} ({} bajtů)", fsys::format_size(e.size), group_digits(e.size))));
+    }
+    if let Some(free) = crate::facts::free(path) {
+        rows.push(("Volné místo", fsys::format_size(free)));
     }
     if let Some(parent) = path.parent() {
         rows.push(("Umístění", parent.to_string_lossy().into_owned()));
@@ -783,7 +803,7 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
         rows.push(("Stav", "Jen online (OneDrive)".into()));
     }
     for (label, value) in rows {
-        if value.is_empty() || y + 18.0 > inner.b() {
+        if value.is_empty() || (column && y + 18.0 > inner.b()) {
             continue;
         }
         let lw = 76.0;
@@ -791,6 +811,10 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
         let value = if label == "Umístění" { c.fit_path(&value, Font::Small, inner.w - lw) } else { value };
         c.text(&value, Rect::new(inner.x + lw, y, inner.w - lw, 18.0), Font::Small, t.ink, Align::End);
         y += 20.0;
+    }
+    if !column {
+        app.preview_h = y - inner.y + 2.0 * pad;
+        app.preview_scroll = scroll.min((app.preview_h - r.h).max(0.0));
     }
 }
 
@@ -809,6 +833,7 @@ fn group_digits(n: u64) -> String {
 /// Inspector pane (Ctrl+Shift+P): the focused item, or the current folder.
 pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
     c.vline(r.x, r.y, r.b(), t.edge);
+    c.push_clip(r);
     let tab = app.tab();
     let item = tab.sel.focus.filter(|&f| tab.sel.is(f)).or(tab.sel.first()).map(|i| (tab.path_of(i), tab.entries[i].clone()));
     match item {
@@ -834,6 +859,7 @@ pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
             }
         }
     }
+    c.pop_clip();
 }
 
 #[cfg(test)]

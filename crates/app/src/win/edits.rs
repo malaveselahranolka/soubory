@@ -56,7 +56,7 @@ pub(super) fn edit_rect(app: &App, kind: EditKind, index: usize) -> crate::geom:
             crate::app::View::Gallery => crate::views::gallery_name(app),
             _ => {
                 let r = app.row_rect(index);
-                let name_x = app.lay.body.x + crate::layout::INSET + 28.0;
+                let name_x = r.x + crate::layout::INSET + 28.0;
                 let w = paint::name_col_width(app) - 36.0;
                 Rect::new(name_x - 3.0, r.cy() - 9.0, w.max(80.0), 18.0)
             }
@@ -404,6 +404,9 @@ pub fn focus_search(app: &mut App) {
     } else {
         let text = app.search_text.clone();
         let n = text.encode_utf16().count() as i32;
+        // A folded field opens first: the EDIT takes its place from the layout.
+        app.focus = Focus::Search;
+        app.relayout();
         create_edit(app, EditKind::Search, 0, &text, (0, n));
     }
     if app.search_text.is_empty() {
@@ -434,6 +437,7 @@ pub fn clear_search(app: &mut App) {
         let _ = SetFocus(Some(app.hwnd));
     }
     crate::search::leave(app);
+    app.relayout();
     app.invalidate();
 }
 
@@ -719,6 +723,7 @@ fn rename_next(app: &mut App, back: bool) {
         return;
     };
     let next = if back { i.checked_sub(1) } else { Some(i + 1).filter(|&k| k < app.tab().entries.len()) };
+    let next = next.and_then(|k| app.geo().open_item(k, !back));
     let path = next.map(|k| app.tab().path_of(k));
     // A name that was refused has its field again.
     if !commit_rename(app, false) || renaming(app) {
@@ -975,6 +980,7 @@ pub(super) unsafe fn edit_proc_inner(
             if app.search_text.is_empty() {
                 let r = unsafe { DefSubclassProc(h, m, w, l) };
                 destroy_edit(app.hwnd, EditKind::Search);
+                app.relayout();
                 app.invalidate();
                 return r;
             }
@@ -1016,6 +1022,7 @@ fn field_key(app: &mut App, h: HWND, id: usize, vk: VIRTUAL_KEY) -> bool {
             }
             if app.tab().sel.count() == 0 && !app.tab().entries.is_empty() {
                 app.tab_mut().sel.select_only(0);
+                app.reveal_focus();
             }
             app.kb = true;
             app.invalidate();

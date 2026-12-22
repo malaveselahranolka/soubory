@@ -5,9 +5,8 @@
 //! program opens before the user asked for their tabs does not: closing it again would leave them
 //! with that one folder.
 use crate::app::{App, Loc, Tab, View};
-use crate::fsys::SortKey;
-use crate::groups::GroupKey;
 use crate::shellns::ShellId;
+use crate::viewstore::Look;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
@@ -17,10 +16,6 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetForegroundWindow, Se
 pub const TIMER: usize = 0xD0A3;
 /// The `start=` value that opens them.
 pub const LAST: &str = "last";
-
-const VIEWS: [(View, &str); 5] = [(View::Icons, "icons"), (View::List, "list"), (View::Columns, "columns"), (View::Gallery, "gallery"), (View::Tiles, "tiles")];
-const SORTS: [(SortKey, &str); 5] =
-    [(SortKey::Name, "name"), (SortKey::Modified, "modified"), (SortKey::Created, "created"), (SortKey::Size, "size"), (SortKey::Kind, "kind")];
 
 type Place = ([i32; 4], bool);
 
@@ -48,19 +43,9 @@ struct Window {
 #[derive(Debug, Clone, PartialEq)]
 struct Kept {
     loc: Loc,
-    view: View,
-    sort: SortKey,
-    asc: bool,
-    group: GroupKey,
+    /// None: a line fm does not understand; the place opens as it was last shown.
+    look: Option<Look>,
     by_rank: bool,
-}
-
-fn word<T: Copy + PartialEq>(all: &[(T, &'static str)], v: T) -> &'static str {
-    all.iter().find(|x| x.0 == v).map_or("", |x| x.1)
-}
-
-fn of<T: Copy>(all: &[(T, &str)], w: &str) -> Option<T> {
-    all.iter().find(|x| x.1 == w).map(|x| x.0)
 }
 
 fn place_text(loc: &Loc) -> String {
@@ -117,7 +102,8 @@ fn write_text(s: &Session) -> String {
         let ([l, tp, r, b], max) = w.place.unwrap_or_default();
         t.push_str(&format!("window={l},{tp},{r},{b},{},{}\n", max as u8, w.cur));
         for k in &w.tabs {
-            t.push_str(&format!("tab={},{},{},{},{}\t{}\n", word(&VIEWS, k.view), word(&SORTS, k.sort), k.asc as u8, k.group.pref(), k.by_rank as u8, place_text(&k.loc)));
+            let look = k.look.as_ref().map(Look::write).unwrap_or_default();
+            t.push_str(&format!("tab={look}/{}\t{}\n", k.by_rank as u8, place_text(&k.loc)));
         }
     }
     t
@@ -137,16 +123,9 @@ fn read_text(text: &str) -> Session {
             }
             Some(("tab", v)) => {
                 let (Some(w), Some((how, loc))) = (s.windows.last_mut(), v.split_once('\t')) else { continue };
-                let (h, Some(loc)) = (how.split(',').collect::<Vec<_>>(), place_of(loc)) else { continue };
-                let [view, sort, asc, group, rank] = h[..] else { continue };
-                w.tabs.push(Kept {
-                    loc,
-                    view: of(&VIEWS, view).unwrap_or(View::List),
-                    sort: of(&SORTS, sort).unwrap_or(SortKey::Name),
-                    asc: asc != "0",
-                    group: GroupKey::from_pref(group),
-                    by_rank: rank != "0",
-                });
+                let Some(loc) = place_of(loc) else { continue };
+                let (look, rank) = how.rsplit_once('/').unwrap_or((how, ""));
+                w.tabs.push(Kept { loc, look: Look::read(look), by_rank: rank != "0" });
             }
             _ => {}
         }
@@ -214,7 +193,7 @@ fn save(open: bool) {
     let mut s = Session { open, windows: Vec::new() };
     crate::win::for_each_app(|a| {
         if a.pick.is_none() {
-            let kept = |t: &Tab| Kept { loc: t.loc.clone(), view: t.view, sort: t.sort, asc: t.asc, group: t.group, by_rank: t.by_rank };
+            let kept = |t: &Tab| Kept { loc: t.loc.clone(), look: Some(Look::of(t)), by_rank: t.by_rank };
             s.windows.push(Window { place: crate::prefs::placement(a), cur: a.cur, tabs: a.tabs.iter().map(kept).collect() });
         }
     });
@@ -282,8 +261,12 @@ fn restore(only_open: bool) -> Option<HWND> {
             .tabs
             .into_iter()
             .map(|k| {
-                let mut t = Tab::new(k.loc, k.view);
-                (t.sort, t.asc, t.group, t.by_rank, t.stale) = (k.sort, k.asc, k.group, k.by_rank, true);
+                let mut t = Tab::new(k.loc, View::List);
+                match k.look {
+                    Some(l) => l.put(&mut t),
+                    None => crate::viewstore::enter(&mut t, false),
+                }
+                (t.by_rank, t.stale) = (k.by_rank, true);
                 crate::search::landed(&mut t);
                 t
             })
@@ -317,9 +300,12 @@ pub fn register() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsys::SortKey;
+    use crate::groups::GroupKey;
 
     fn kept(loc: Loc) -> Kept {
-        Kept { loc, view: View::Tiles, sort: SortKey::Size, asc: false, group: GroupKey::Kind, by_rank: false }
+        let look = Look { view: View::Tiles, icon: 96.0, sort: SortKey::Location, asc: false, group: GroupKey::Kind, group_asc: Some(true), cols: vec![(SortKey::Name, 0.0), (SortKey::Size, 90.0)] };
+        Kept { loc, look: Some(look), by_rank: false }
     }
 
     #[test]
@@ -346,10 +332,10 @@ mod tests {
 
     #[test]
     fn nonsense_is_left_out() {
-        let s = read_text("tab=list,name,1,none,1\tcomputer\nwindow=1,2\nwindow=0,0,10,10,0,9\ntab=what,ever,1,none,1\tfolder\tC:\\\ntab=list,name,1,none,1\ttag\t99\ntab=list,name,1,none,1\tshell\t0400\tx\ntab=list\nwindow=0,0,900,900,0,0\n?");
+        let s = read_text("tab=/1\tcomputer\nwindow=1,2\nwindow=0,0,10,10,0,9\ntab=what,ever,1\tfolder\tC:\\\ntab=/1\ttag\t99\ntab=/1\tshell\t0400\tx\ntab=list\nwindow=0,0,900,900,0,0\n?");
         assert_eq!(s.windows.len(), 1);
         assert_eq!(s.windows[0].place, None);
-        assert_eq!(s.windows[0].tabs.iter().map(|t| &t.loc).collect::<Vec<_>>(), [&Loc::Folder(r"C:\".into())]);
+        assert_eq!(s.windows[0].tabs.iter().map(|t| (&t.loc, &t.look)).collect::<Vec<_>>(), [(&Loc::Folder(r"C:\".into()), &None)]);
         assert!(!whole_id(&[4, 0, 7, 9]) && !whole_id(&[1, 0, 0, 0]) && !whole_id(&[4, 0, 7, 9, 0, 0, 0]) && !whole_id(&[]));
         assert!(whole_id(&[0, 0]) && whole_id(&[4, 0, 7, 9, 0, 0]));
     }

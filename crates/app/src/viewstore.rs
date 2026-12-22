@@ -1,0 +1,434 @@
+//! How each place was last shown: view, icon size, sorting, grouping and columns, in
+//! `%LOCALAPPDATA%\fm\views.txt`. A place without a line opens with the default: the user's own
+//! ("Použít pro všechny složky"), or fm's, where Stažené is by date and pictures are icons.
+//! Pickers and test runs read but never write.
+use crate::app::{App, Loc, Tab, View};
+use crate::columns;
+use crate::fsys::{self, SortKey};
+use crate::groups::GroupKey;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Videos};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
+
+/// Places remembered; the ones not used for the longest time go first.
+const MOST: usize = 4000;
+/// Writes the file half a second after the last change (a window's timer).
+pub const TIMER_VIEWS: usize = 0xC4;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub view: View,
+    pub icon: f32,
+    pub sort: SortKey,
+    pub asc: bool,
+    pub group: GroupKey,
+    /// The groups' own direction, when the user picked one.
+    pub group_asc: Option<bool>,
+    pub cols: columns::Set,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { view: View::List, icon: 64.0, sort: SortKey::Name, asc: true, group: GroupKey::None, group_asc: None, cols: Vec::new() }
+    }
+}
+
+const VIEWS: [(View, &str); 5] = [(View::Icons, "icons"), (View::List, "list"), (View::Columns, "columns"), (View::Gallery, "gallery"), (View::Tiles, "tiles")];
+
+pub fn view_id(v: View) -> &'static str {
+    VIEWS.iter().find(|x| x.0 == v).map_or("list", |x| x.1)
+}
+
+pub fn view_from(s: &str) -> View {
+    VIEWS.iter().find(|x| x.1 == s).map_or(View::List, |x| x.0)
+}
+
+impl Look {
+    pub fn of(t: &Tab) -> Look {
+        Look { view: t.view, icon: t.icon, sort: t.sort, asc: t.asc, group: t.group, group_asc: t.group_asc, cols: t.cols.clone() }
+    }
+
+    pub fn put(self, t: &mut Tab) {
+        (t.view, t.icon, t.sort, t.asc, t.group, t.group_asc, t.cols) = (self.view, self.icon, self.sort, self.asc, self.group, self.group_asc, self.cols);
+    }
+
+    pub fn write(&self) -> String {
+        let dir = |b: bool| if b { "asc" } else { "desc" };
+        let cols: Vec<String> = self.cols.iter().map(|(c, w)| format!("{}:{w}", columns::id(*c))).collect();
+        format!("{}|{}|{}|{}|{}|{}|{}", view_id(self.view), self.icon, columns::id(self.sort), dir(self.asc), self.group.pref(), self.group_asc.map_or("", dir), cols.join(","))
+    }
+
+    /// Unknown words (a newer version's, a damaged line) fall back one by one.
+    pub fn read(s: &str) -> Option<Look> {
+        let f: Vec<&str> = s.split('|').collect();
+        let [view, icon, sort, asc, group, group_asc, cols] = f[..] else { return None };
+        let mut set: columns::Set = Vec::new();
+        for (c, w) in cols.split(',').filter_map(|c| c.split_once(':')) {
+            if let (Some(c), Ok(w)) = (columns::from_id(c), w.parse::<f32>()) {
+                if w.is_finite() && !set.iter().any(|x| x.0 == c) {
+                    set.push((c, w.clamp(0.0, 1200.0)));
+                }
+            }
+        }
+        if set.first().is_none_or(|c| c.0 != SortKey::Name) {
+            set.clear();
+        }
+        Some(Look {
+            view: view_from(view),
+            icon: icon.parse().ok().filter(|i: &f32| i.is_finite()).unwrap_or(64.0).clamp(32.0, 256.0),
+            sort: columns::from_id(sort).unwrap_or(SortKey::Name),
+            asc: asc != "desc",
+            group: GroupKey::from_pref(group),
+            group_asc: match group_asc {
+                "asc" => Some(true),
+                "desc" => Some(false),
+                _ => None,
+            },
+            cols: set,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Store {
+    /// By place, with when it was last used (a running number).
+    places: HashMap<String, (Look, u64)>,
+    clock: u64,
+    /// The user's default for every folder; without it fm's own rules apply.
+    all: Option<Look>,
+    /// What prefs.txt of earlier versions held (one view for everything), or fm's own.
+    base: Look,
+    /// None: kept in memory only (test runs, an unreadable file).
+    file: Option<PathBuf>,
+    changed: bool,
+}
+
+/// The user's default is this line of the file.
+const ALL: &str = "*";
+
+impl Store {
+    fn parse(&mut self, text: &str) {
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let Some((look, key)) = line.split_once('\t') else { continue };
+            let Some(look) = Look::read(look) else { continue };
+            if key == ALL {
+                self.all = Some(look);
+            } else {
+                self.clock += 1;
+                self.places.insert(key.to_string(), (look, self.clock));
+            }
+        }
+    }
+
+    /// Least recently used first, so reading it back keeps the order.
+    fn text(&mut self) -> String {
+        let mut v: Vec<(&String, &(Look, u64))> = self.places.iter().collect();
+        v.sort_by_key(|x| x.1.1);
+        let mut s = String::new();
+        if let Some(a) = &self.all {
+            s.push_str(&format!("{}\t{ALL}\n", a.write()));
+        }
+        for (k, (l, _)) in v.iter().skip(v.len().saturating_sub(MOST)) {
+            s.push_str(&format!("{}\t{k}\n", l.write()));
+        }
+        s
+    }
+
+    fn set(&mut self, key: String, look: Look) {
+        self.clock += 1;
+        self.places.insert(key, (look, self.clock));
+        // A tenth at once, so a full store is not searched on every change.
+        if self.places.len() > MOST + MOST / 10 {
+            let mut ages: Vec<u64> = self.places.values().map(|x| x.1).collect();
+            ages.sort_unstable();
+            let from = ages[ages.len() - MOST];
+            self.places.retain(|_, x| x.1 >= from);
+        }
+        self.changed = true;
+    }
+
+    fn get(&mut self, key: &str, kind: Kind) -> Look {
+        self.clock += 1;
+        let clock = self.clock;
+        if let Some(x) = self.places.get_mut(key) {
+            x.1 = clock;
+            return x.0.clone();
+        }
+        let base = self.all.clone().unwrap_or_else(|| self.base.clone());
+        match kind {
+            // Relevance order; how one search was shown says nothing about folders.
+            Kind::Search => Look { view: View::List, group: GroupKey::None, sort: SortKey::Name, asc: true, cols: Vec::new(), ..base },
+            Kind::Computer => Look { view: View::Tiles, group: GroupKey::None, sort: SortKey::Name, asc: true, cols: Vec::new(), ..base },
+            Kind::Recents => Look { sort: SortKey::Opened, asc: false, cols: Vec::new(), ..base },
+            _ if self.all.is_some() => base,
+            Kind::Downloads => Look { sort: SortKey::Modified, asc: false, group: GroupKey::Modified, group_asc: None, ..base },
+            Kind::Pictures => Look { view: View::Icons, icon: base.icon.max(128.0), ..base },
+            Kind::Other => base,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Downloads,
+    /// The Pictures and Videos folders and everything in them.
+    Pictures,
+    Search,
+    Computer,
+    Recents,
+    Other,
+}
+
+thread_local! {
+    static STORE: RefCell<Store> = RefCell::new(open(file()));
+    /// Downloads, then Pictures and Videos.
+    static KNOWN: (Option<PathBuf>, Vec<PathBuf>) = (
+        fsys::known_folder(&FOLDERID_Downloads),
+        [&FOLDERID_Pictures, &FOLDERID_Videos].into_iter().filter_map(|id| fsys::known_folder(id)).collect(),
+    );
+}
+
+/// Only the running app has a file; `--dev-views FILE` names one for a test run.
+fn file() -> Option<PathBuf> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(f) = args.iter().position(|a| a == "--dev-views").and_then(|i| args.get(i + 1)) {
+        return Some(PathBuf::from(f));
+    }
+    if cfg!(test) || crate::win::dev_run() || args.iter().any(|a| a == "--render") {
+        return None;
+    }
+    Some(crate::prefs::data_dir().join("views.txt"))
+}
+
+fn open(file: Option<PathBuf>) -> Store {
+    let mut s = Store::default();
+    if let Some(f) = &file {
+        match std::fs::read(f) {
+            Ok(b) => s.parse(&String::from_utf8_lossy(&b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // Held by a backup or damaged: not replaced by an empty one in this run.
+            Err(e) => {
+                crate::prefs::log(&format!("views.txt cannot be read ({e}); views are not saved in this run"));
+                return s;
+            }
+        }
+    }
+    s.file = file;
+    s
+}
+
+fn key(loc: &Loc) -> (String, Kind) {
+    match loc {
+        Loc::Folder(p) => (p.to_string_lossy().to_lowercase(), KNOWN.with(|(d, pics)| if d.as_ref() == Some(p) { Kind::Downloads } else if pics.iter().any(|x| p.starts_with(x)) { Kind::Pictures } else { Kind::Other })),
+        Loc::Computer => (":computer".into(), Kind::Computer),
+        Loc::Recents => (":recents".into(), Kind::Recents),
+        Loc::Tag(i) => (format!(":tag{i}"), Kind::Other),
+        Loc::Search { .. } => (":search".into(), Kind::Search),
+        // The ID list itself may be long; a phone's folder is told apart by its hash.
+        Loc::Shell { id, .. } => (format!(":shell{:016x}", id.0.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))), Kind::Other),
+    }
+}
+
+/// Shows the tab's new place as it was last shown. Walking on in Columns stays in them, with the
+/// sorting all the columns share.
+pub fn enter(t: &mut Tab, walking: bool) {
+    if walking && t.view == View::Columns && matches!(t.loc, Loc::Folder(_)) {
+        return;
+    }
+    let (k, kind) = key(&t.loc);
+    STORE.with(|s| s.borrow_mut().get(&k, kind)).put(t);
+    t.by_rank = true;
+    t.closed.clear();
+}
+
+/// The user changed how the current place is shown.
+pub fn record(app: &App) {
+    if app.pick.is_some() {
+        return;
+    }
+    let t = app.tab();
+    let mut look = Look::of(t);
+    if matches!(t.loc, Loc::Search { .. }) {
+        // Every search starts by relevance.
+        (look.sort, look.asc) = (SortKey::Name, true);
+    }
+    STORE.with(|s| s.borrow_mut().set(key(&t.loc).0, look));
+    later(app.hwnd);
+}
+
+fn later(hwnd: HWND) {
+    if !hwnd.is_invalid() {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_VIEWS, 500, None);
+        }
+    }
+}
+
+/// TIMER_VIEWS, and a closing window.
+pub fn flush(hwnd: HWND) {
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_VIEWS);
+        }
+    }
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(f) = s.file.clone().filter(|_| s.changed) else { return };
+        s.changed = !write(&f, &s.text());
+    });
+}
+
+fn write(f: &Path, text: &str) -> bool {
+    let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new("")));
+    let tmp = f.with_extension("tmp");
+    std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, f).is_ok()
+}
+
+/// "Použít pro všechny složky": this look is the default and no folder keeps its own.
+pub fn use_for_all(app: &mut App) {
+    let look = Look::of(app.tab());
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.places.retain(|k, _| k.starts_with(':'));
+        s.all = Some(look);
+        s.changed = true;
+    });
+    everywhere(app);
+}
+
+/// "Obnovit výchozí zobrazení": every place as fm shows it on its own.
+pub fn reset(app: &mut App) {
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.places.clear();
+        s.all = None;
+        s.base = Look::default();
+        s.changed = true;
+    });
+    everywhere(app);
+}
+
+/// Every open tab follows a changed default.
+fn everywhere(app: &mut App) {
+    crate::prefs::save(app);
+    follow(app);
+    crate::win::for_each_other_app(app.hwnd, follow);
+}
+
+fn follow(app: &mut App) {
+    let cur = app.cur;
+    for (k, t) in app.tabs.iter_mut().enumerate() {
+        enter(t, false);
+        t.stale |= k != cur;
+    }
+    crate::views::reset_columns(app);
+    app.tab_mut().scroll = 0.0;
+    app.reload(None);
+    app.invalidate();
+}
+
+/// One view for every folder, from the prefs.txt of earlier versions: what places without a line
+/// of their own start from.
+pub fn legacy(k: &str, v: &str) {
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        match k {
+            "view" => s.base.view = view_from(v),
+            "group" => s.base.group = GroupKey::from_pref(v),
+            _ => s.base.icon = v.parse().unwrap_or(64.0f32).clamp(32.0, 256.0),
+        }
+    });
+}
+
+/// The same lines for prefs.txt, which keeps them.
+pub fn legacy_lines() -> String {
+    STORE.with(|s| {
+        let b = &s.borrow().base;
+        format!("icon_size={}\nview={}\ngroup={}\n", b.icon, view_id(b.view), b.group.pref())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(p: &str) -> Loc {
+        Loc::Folder(PathBuf::from(p))
+    }
+
+    #[test]
+    fn a_line_reads_back() {
+        let l = Look {
+            view: View::Tiles,
+            icon: 96.0,
+            sort: SortKey::Ext,
+            asc: false,
+            group: GroupKey::Size,
+            group_asc: Some(true),
+            cols: vec![(SortKey::Name, 0.0), (SortKey::Created, 150.0), (SortKey::Size, 92.0)],
+        };
+        assert_eq!(Look::read(&l.write()), Some(l));
+        assert_eq!(Look::read(&Look::default().write()), Some(Look::default()));
+        // Damaged or from another version: what is known stays.
+        assert_eq!(Look::read("tiles|1e9|colour|desc|x|?|name:0,hue:3,size:9e9"), Some(Look { view: View::Tiles, icon: 256.0, asc: false, cols: vec![(SortKey::Name, 0.0), (SortKey::Size, 1200.0)], ..Look::default() }));
+        assert_eq!(Look::read("list|NaN|name|asc|none||size:90"), Some(Look::default()), "the name is always there, first");
+        assert_eq!(Look::read("list|64"), None);
+    }
+
+    #[test]
+    fn the_file_keeps_the_most_recently_used() {
+        let mut s = Store::default();
+        for i in 0..MOST + MOST / 10 {
+            s.set(format!("c:\\{i}"), Look::default());
+        }
+        s.get("c:\\0", Kind::Other);
+        s.set("c:\\new".into(), Look { view: View::Icons, ..Look::default() });
+        assert_eq!(s.places.len(), MOST);
+        assert!(s.places.contains_key("c:\\0") && s.places.contains_key("c:\\new") && !s.places.contains_key("c:\\1"));
+        s.all = Some(Look { view: View::Gallery, ..Look::default() });
+        let text = s.text();
+        let mut r = Store::default();
+        r.parse(&text);
+        assert_eq!((r.places.len(), r.all.as_ref().map(|l| l.view)), (MOST, Some(View::Gallery)));
+        assert_eq!(r.text(), text, "the order of use survives");
+    }
+
+    #[test]
+    fn places_open_as_they_were() {
+        let mut t = Tab::new(folder(r"Q:\a"), View::List);
+        enter(&mut t, false);
+        assert_eq!((t.view, t.sort, t.asc), (View::List, SortKey::Name, true));
+        let put = |loc: Loc, look: Look| STORE.with(|s| s.borrow_mut().set(key(&loc).0, look));
+        put(folder(r"Q:\B"), Look { view: View::Icons, sort: SortKey::Size, asc: false, ..Look::default() });
+        t.loc = folder(r"q:\b");
+        enter(&mut t, true);
+        assert_eq!((t.view, t.sort, t.asc), (View::Icons, SortKey::Size, false), "paths ignore case");
+        t.loc = folder(r"Q:\c");
+        enter(&mut t, true);
+        assert_eq!((t.view, t.sort), (View::List, SortKey::Name), "the next folder has its own");
+        // Walking in Columns stays in them, a new tab does not.
+        t.view = View::Columns;
+        t.loc = folder(r"Q:\B");
+        enter(&mut t, true);
+        assert_eq!(t.view, View::Columns);
+        enter(&mut t, false);
+        assert_eq!(t.view, View::Icons);
+        // fm's own rules, until the user wants one look everywhere.
+        let pictures = fsys::known_folder(&FOLDERID_Pictures).unwrap();
+        t.loc = Loc::Folder(fsys::known_folder(&FOLDERID_Downloads).unwrap());
+        enter(&mut t, false);
+        assert_eq!((t.sort, t.asc, t.group), (SortKey::Modified, false, GroupKey::Modified));
+        t.loc = Loc::Folder(pictures.join("2026"));
+        enter(&mut t, false);
+        assert_eq!((t.view, t.icon), (View::Icons, 128.0));
+        STORE.with(|s| s.borrow_mut().all = Some(Look { view: View::Tiles, ..Look::default() }));
+        enter(&mut t, false);
+        assert_eq!((t.view, t.icon), (View::Tiles, 64.0));
+        t.loc = Loc::Search { text: "x".into(), scope: None };
+        enter(&mut t, false);
+        assert!(t.view == View::List && t.by_rank);
+    }
+}

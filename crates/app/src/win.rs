@@ -841,6 +841,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         crate::win::trace("app_new");
         crate::prefs::load(&mut app);
         app.prefs.window = crate::session::place().or(app.prefs.window);
+        crate::viewstore::enter(app.tab_mut(), false);
         // Its listing (file types, hidden files) and layout (bottom bar) follow from the request.
         let select = pick.as_ref().map(|p| p.req.name.clone()).filter(|n| !n.is_empty());
         if let Some(p) = pick {
@@ -1254,6 +1255,8 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 // The drives' fill bars follow what the operation wrote or freed.
                 for_each_app(|a| {
                     crate::sidebar::refresh_usage(&mut a.side_rows);
+                    let here = a.tab().loc.folder().map(Path::to_path_buf);
+                    crate::facts::ask(a, here.into_iter().collect());
                     a.invalidate();
                 });
                 Some(LRESULT(0))
@@ -1504,6 +1507,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             }
             batch_fields(app);
             app.invalidate();
+        } else if crate::devlist::step(app, step, &mut log) {
         } else if step == "batchok" {
             crate::batch::apply(app);
         } else if step == "selall" {
@@ -1917,7 +1921,13 @@ pub fn new_window(app: &App) {
 
 // ---- painting ------------------------------------------------------------------------------------------
 
+/// One frame now (devlist.rs measures it).
+pub fn paint_for_dev(app: &mut App) {
+    paint_now(app);
+}
+
 fn paint_now(app: &mut App) {
+    crate::scroll::step(app);
     let Some(mut g) = app.gfx.take() else { return };
     if !g.has_device() {
         let (w, h) = (
@@ -1991,6 +2001,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     crate::health::doing(msg);
     let r = {
         let _busy = Busy::new();
+        crate::tooltip::message(hwnd, msg);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { wndproc_inner(hwnd, msg, wparam, lparam) }))
     };
     match r {
@@ -2115,6 +2126,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     return LRESULT(0);
                 }
                 app.hover = Hit::None;
+                app.bars_left();
                 app.invalidate();
                 LRESULT(0)
             }
@@ -2124,6 +2136,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 paint_now(app);
                 let _ = EndPaint(hwnd, &ps);
                 crate::uia::after_paint(app);
+                if crate::scroll::wants_frame(app) {
+                    app.invalidate();
+                }
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -2176,14 +2191,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             WM_GETMINMAXINFO => {
                 let mi = &mut *(lparam.0 as *mut MINMAXINFO);
                 mi.ptMinTrackSize = POINT {
-                    x: (640.0 * app.scale) as i32,
-                    y: (420.0 * app.scale) as i32,
+                    x: (crate::layout::WIN_MIN.0 * app.scale) as i32,
+                    y: (crate::layout::WIN_MIN.1 * app.scale) as i32,
                 };
                 LRESULT(0)
             }
             WM_ACTIVATE => {
                 app.active = (wparam.0 & 0xFFFF) != WA_INACTIVE as usize;
                 activated();
+                crate::overlay::stale();
                 app.invalidate();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2209,7 +2225,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let (x, y) = xy(lparam, app.scale);
                 let (ctrl, shift, _) = mods();
                 // Same for a click on an item (it would select or drag whatever moved there).
-                if renaming(app) && matches!(app.hit(x, y), Hit::Row(_) | Hit::Group(_) | Hit::Empty | Hit::ColRow(..) | Hit::ColEmpty(_)) {
+                if renaming(app) && matches!(app.hit(x, y), Hit::Row(_) | Hit::Group(_) | Hit::GroupFold(_) | Hit::Empty | Hit::ColRow(..) | Hit::ColEmpty(_)) {
                     // A name that cannot be used keeps its field: the click only says so.
                     commit_rename(app, false);
                     // Nor does a double-click begun with it.
@@ -2325,14 +2341,21 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     if edit_of(app.hwnd, EditKind::Rename).is_some() {
                         end_rename(app);
                     }
-                    let (ctrl, _, _) = mods();
-                    app.wheel(p.x as f32 / app.scale, p.y as f32 / app.scale, delta, ctrl);
+                    let (ctrl, shift, _) = mods();
+                    let (x, y) = (p.x as f32 / app.scale, p.y as f32 / app.scale);
+                    if shift && !ctrl && !app.sheet_open() {
+                        app.wheel_at(x, y, -delta, true);
+                    } else {
+                        app.wheel(x, y, delta, ctrl);
+                    }
+                } else if !app.sheet_open() {
+                    app.wheel_at(p.x as f32 / app.scale, p.y as f32 / app.scale, delta, true);
                 }
                 LRESULT(0)
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT
-                    && (app.hover == Hit::SideResize || matches!(app.drag, Drag::Sidebar { .. }))
+                    && (matches!(app.hover, Hit::SideResize | Hit::HeaderEdge(_)) || matches!(app.drag, Drag::Sidebar { .. } | Drag::ColWidth { .. }))
                 {
                     SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
                     return LRESULT(1);
@@ -2444,6 +2467,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         arm_waiting(app);
                         app.invalidate();
                     }
+                    crate::scroll::TIMER_BARS => {
+                        let _ = KillTimer(Some(hwnd), crate::scroll::TIMER_BARS);
+                        app.invalidate();
+                    }
+                    crate::scroll::TIMER_HOLD => app.hold_tick(),
+                    crate::tooltip::TIMER_TIP => crate::tooltip::tick(app),
+                    crate::viewstore::TIMER_VIEWS => crate::viewstore::flush(hwnd),
                     crate::droptarget::TIMER => crate::droptarget::tick(app),
                     crate::address::TIMER => crate::address::tick(app),
                     TIMER_SLOW => slow_tick(app),

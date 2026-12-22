@@ -50,7 +50,7 @@ const NEW_FIRST: u32 = 1;
 const NEW_LAST: u32 = 0x0FFF;
 const SHELL_FIRST: u32 = 0x1000;
 const SHELL_LAST: u32 = 0x7FFF;
-const OWN: u32 = 0x8000;
+pub(crate) const OWN: u32 = 0x8000;
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 const CMIC_MASK_ASYNCOK: u32 = 0x0010_0000;
 
@@ -71,7 +71,7 @@ pub(crate) const C_GOTO: u32 = OWN + 13;
 pub(crate) const C_NEW_WINDOW: u32 = OWN + 14;
 pub(crate) const C_EXPLORER: u32 = OWN + 15;
 pub(crate) const C_VIEW0: u32 = OWN + 20; // +0..4: icons, list, columns, gallery, tiles
-pub(crate) const C_SORT0: u32 = OWN + 30; // +0..4
+pub(crate) const C_SORT0: u32 = OWN + 30; // +0..9, viewmenu::SORTS order
 pub(crate) const C_TAG0: u32 = OWN + 40; // +0..6
 pub(crate) const C_TAG_CLEAR: u32 = OWN + 47;
 pub(crate) const C_OPEN: u32 = OWN + 50;
@@ -157,13 +157,13 @@ pub(crate) fn append(m: HMENU, id: u32, text: &str, checked: bool, enabled: bool
     }
 }
 
-fn sep(m: HMENU) {
+pub(crate) fn sep(m: HMENU) {
     unsafe {
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
     }
 }
 
-fn submenu(m: HMENU, text: &str) -> HMENU {
+pub(crate) fn submenu(m: HMENU, text: &str) -> HMENU {
     unsafe {
         let s = CreatePopupMenu().unwrap_or_default();
         let w = wide(text);
@@ -512,7 +512,7 @@ pub fn tags_changed(app: &mut App) {
         // Hidden tabs list again when shown.
         let cur = a.cur;
         for (k, t) in a.tabs.iter_mut().enumerate() {
-            if k != cur && (matches!(t.loc, Loc::Tag(_)) || t.group == crate::groups::GroupKey::Tags) {
+            if k != cur && (matches!(t.loc, Loc::Tag(_)) || t.group == crate::groups::GroupKey::Tags || t.sort == fsys::SortKey::Tags) {
                 t.stale = true;
             }
         }
@@ -661,6 +661,7 @@ pub fn recent_items(limit: usize) -> Vec<Entry> {
         let mut round = Vec::new();
         for (opened, lnk) in links.by_ref() {
             if let Some(t) = target(opened, lnk).filter(|t| seen.insert(t.to_string_lossy().to_lowercase())) {
+                crate::facts::set_opened(&t, opened);
                 round.push(t);
             }
             if round.len() >= limit {

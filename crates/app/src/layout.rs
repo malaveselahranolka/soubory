@@ -7,8 +7,9 @@ pub const CAPTION_H: f32 = 32.0;
 pub const SIDEBAR_MIN: f32 = 160.0;
 pub const SIDEBAR_MAX: f32 = 320.0;
 pub const SIDE_ROW: f32 = 32.0;
-pub const ROW_H: f32 = 26.0;
 pub const HEADER_H: f32 = 28.0;
+/// Row heights of the list and columns: compact, usual, roomy (Nastavení, Vzhled).
+pub const ROWS: [f32; 3] = [22.0, 26.0, 34.0];
 pub const STATUS_H: f32 = 28.0;
 pub const TABS_H: f32 = 32.0;
 pub const SCOPE_H: f32 = 36.0;
@@ -24,6 +25,19 @@ pub const COL_W: f32 = 240.0;
 pub const GROUP_LIST_H: f32 = 32.0;
 pub const GROUP_ICONS_H: f32 = 40.0;
 
+thread_local! {
+    static ROW: std::cell::Cell<f32> = const { std::cell::Cell::new(ROWS[1]) };
+}
+
+/// The same in all windows, as every setting is.
+pub fn row_h() -> f32 {
+    ROW.with(|r| r.get())
+}
+
+pub fn set_rows(k: u8) {
+    ROW.with(|r| r.set(ROWS[k.min(2) as usize]));
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
     pub size: (f32, f32),
@@ -33,9 +47,14 @@ pub struct Layout {
     pub back: Rect,
     pub fwd: Rect,
     pub title: Rect,
+    /// The four view buttons; empty while they are folded into `view_btn`.
     pub views: [Rect; 4],
+    /// A narrow window's one button for the views (empty otherwise): it opens the view menu.
+    pub view_btn: Rect,
     pub more: Rect,
     pub search: Rect,
+    /// The search field is folded to its magnifier.
+    pub search_icon: bool,
     pub sidebar: Rect,
     pub side_resize: Rect,
     /// The glass look's sidebar panel; it reaches up behind the sidebar button.
@@ -56,6 +75,8 @@ pub struct LayoutIn {
     pub w: f32,
     pub h: f32,
     pub sidebar: Option<f32>,
+    /// The search field is in use: a folded one opens over the title and the buttons beside it.
+    pub search_open: bool,
     /// Width of the caption buttons at the top right.
     pub caption_w: f32,
     /// Off-screen strip at the top of a maximized window.
@@ -68,6 +89,14 @@ pub struct LayoutIn {
     /// The glass look: the sidebar and the content float as panels, [`GAP`] from every edge.
     pub glass: bool,
 }
+
+/// Below this width the sidebar hides by itself, and the content always keeps [`CONTENT_MIN`].
+pub const SIDE_FITS: f32 = 600.0;
+pub const CONTENT_MIN: f32 = 392.0;
+/// The smallest window (DIPs): a third of a 1920 px screen at 125 % is 512, a quarter at 100 % 480.
+pub const WIN_MIN: (f32, f32) = (420.0, 320.0);
+/// What the title keeps before the toolbar folds further.
+const TITLE_MIN: f32 = 80.0;
 
 /// Space around the glass look's panels, and their corners.
 pub const GAP: f32 = 8.0;
@@ -89,24 +118,38 @@ pub fn compute(i: &LayoutIn) -> Layout {
     } else {
         sidebar_btn.r() + 4.0
     };
-    let back = Rect::new(nav_x, cy, BTN_W, BTN_H);
-    let fwd = back.offset(BTN_W, 0.0);
-    // Right group, from the caption buttons leftwards.
+    // Right group, from the caption buttons leftwards. A narrow window folds it step by step until
+    // the title fits: (search width, view buttons, Back beside the sidebar button).
     let right_end = i.w - i.caption_w - 12.0;
-    let search_w = if i.w < 760.0 { 150.0 } else { SEARCH_W };
-    let search = Rect::new(right_end - search_w, cy, search_w, BTN_H);
-    let more = Rect::new(search.x - 8.0 - BTN_W, cy, BTN_W, BTN_H);
+    let wide = if i.w < 760.0 { 150.0 } else { SEARCH_W };
+    let steps = [(wide, 4, false), (150.0, 4, false), (150.0, 1, false), (BTN_W, 1, false), (BTN_W, 1, true), (BTN_W, 0, true)];
+    let place = |(search_w, n, left): (f32, usize, bool)| {
+        let gap = if search_w == BTN_W { 0.0 } else { 8.0 };
+        let back = Rect::new(if left { sidebar_btn.r() + 4.0 } else { nav_x }, cy, BTN_W, BTN_H);
+        let search = Rect::new(right_end - search_w, cy, search_w, BTN_H);
+        let more = Rect::new(search.x - gap - BTN_W, cy, BTN_W, BTN_H);
+        let vx = if n == 0 { more.x } else { more.x - gap - BTN_W * n as f32 };
+        let tx = back.x + 2.0 * BTN_W + 10.0;
+        let pad = if n == 0 { 4.0 } else { 12.0 };
+        (back, search, more, vx, Rect::new(tx, cy, (vx - pad - tx).max(0.0), BTN_H))
+    };
+    let step = steps.into_iter().find(|s| place(*s).4.w >= TITLE_MIN).unwrap_or(steps[5]);
+    let (back, mut search, mut more, vx, mut title) = place(step);
+    let fwd = back.offset(BTN_W, 0.0);
     let mut views = [Rect::default(); 4];
-    let vx = more.x - 8.0 - BTN_W * 4.0;
-    for (k, v) in views.iter_mut().enumerate() {
-        *v = Rect::new(vx + BTN_W * k as f32, cy, BTN_W, BTN_H);
+    let mut view_btn = Rect::default();
+    if step.1 == 4 {
+        for (k, v) in views.iter_mut().enumerate() {
+            *v = Rect::new(vx + BTN_W * k as f32, cy, BTN_W, BTN_H);
+        }
+    } else if step.1 == 1 {
+        view_btn = Rect::new(vx, cy, BTN_W, BTN_H);
     }
-    let title = Rect::new(
-        fwd.r() + 10.0,
-        cy,
-        (vx - 12.0 - (fwd.r() + 10.0)).max(0.0),
-        BTN_H,
-    );
+    let search_icon = step.0 == BTN_W && !i.search_open;
+    if step.0 == BTN_W && i.search_open {
+        search = Rect::new(title.x, cy, right_end - title.x, BTN_H);
+        (more, view_btn, title) = Default::default();
+    }
 
     let mut below = full.cut_top(i.top + TOOLBAR_H);
     let pick = i.pick.then(|| {
@@ -160,8 +203,10 @@ pub fn compute(i: &LayoutIn) -> Layout {
         fwd,
         title,
         views,
+        view_btn,
         more,
         search,
+        search_icon,
         sidebar,
         side_resize,
         side_pane,
@@ -176,36 +221,18 @@ pub fn compute(i: &LayoutIn) -> Layout {
     }
 }
 
-/// List view columns: (id, title, width or 0 = flexible, right aligned).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Col {
-    Name,
-    Modified,
-    Size,
-    Kind,
-    Location,
-}
+/// A list column is what the list can be sorted by (columns.rs).
+pub use crate::fsys::SortKey as Col;
 
-impl Col {
-    pub fn title(self) -> &'static str {
-        match self {
-            Col::Name => "Název",
-            Col::Modified => "Změněno",
-            Col::Size => "Velikost",
-            Col::Kind => "Druh",
-            Col::Location => "Umístění",
-        }
-    }
-}
-
-/// Column rects for a body of width `w` starting at `x`.
+/// Column rects for a body of width `w` starting at `x`; the name's width 0 is what the others
+/// leave.
 pub fn columns(x: f32, w: f32, cols: &[(Col, f32)]) -> Vec<(Col, f32, f32)> {
-    let fixed: f32 = cols.iter().filter(|c| c.0 != Col::Name).map(|c| c.1).sum();
+    let fixed: f32 = cols.iter().map(|c| c.1).sum();
     let name_w = (w - fixed - 2.0 * INSET).max(160.0);
     let mut out = Vec::new();
     let mut cx = x + INSET;
     for &(c, cw) in cols {
-        let cw = if c == Col::Name { name_w } else { cw };
+        let cw = if cw == 0.0 { name_w } else { cw };
         out.push((c, cx, cw));
         cx += cw;
     }
@@ -251,6 +278,7 @@ mod tests {
             w: 1200.0,
             h: 800.0,
             sidebar: Some(208.0),
+            search_open: false,
             caption_w: 3.0 * CAPTION_W,
             top: 0.0,
             tabs: true,
@@ -271,12 +299,41 @@ mod tests {
         assert!((l.status.b() - 800.0).abs() < 0.01);
     }
 
+    /// The toolbar at every width the window can have: nothing overlaps, the title stays readable.
+    #[test]
+    fn toolbar_never_overlaps() {
+        for w in (WIN_MIN.0 as i32..1700).map(|w| w as f32) {
+            for side in [None, Some(160.0), Some(208.0), Some(320.0f32)] {
+                for (glass, search_open) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let sidebar = side.map(|s| s.min((w - CONTENT_MIN).max(SIDEBAR_MIN)));
+                    let l = compute(&LayoutIn { w, h: 700.0, sidebar, search_open, caption_w: 3.0 * CAPTION_W, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, glass });
+                    let mut all = vec![l.sidebar_btn, l.back, l.fwd, l.title, l.more, l.view_btn, l.search, l.caption[0]];
+                    all.extend(l.views);
+                    all.retain(|r| r.w > 0.0);
+                    all.sort_by(|a, b| a.x.total_cmp(&b.x));
+                    for p in all.windows(2) {
+                        assert!(p[0].r() <= p[1].x + 0.01, "{w} {side:?} glass {glass}: {:?} over {:?}", p[0], p[1]);
+                    }
+                    if search_open && l.title.w == 0.0 {
+                        assert!(l.search.w >= 130.0, "{w}: {}", l.search.w);
+                    } else {
+                        assert!(l.title.w >= TITLE_MIN - if glass { 4.0 } else { 0.0 }, "{w} {side:?}: title {}", l.title.w);
+                    }
+                }
+            }
+        }
+        // The usual window keeps every control where it was.
+        let l = compute(&LayoutIn { w: 1100.0, h: 700.0, sidebar: Some(208.0), search_open: false, caption_w: 138.0, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, glass: false });
+        assert_eq!((l.back.x, l.title.x, l.views[0].x, l.more.x, l.search.x, l.search.w), (216.0, 290.0, 554.0, 690.0, 730.0, 220.0));
+    }
+
     #[test]
     fn maximized_inset_moves_the_toolbar_down() {
         let l = compute(&LayoutIn {
             w: 1200.0,
             h: 800.0,
             sidebar: Some(208.0),
+            search_open: false,
             caption_w: 3.0 * CAPTION_W,
             top: 6.0,
             tabs: false,
@@ -298,6 +355,7 @@ mod tests {
             w: 1000.0,
             h: 700.0,
             sidebar: Some(208.0),
+            search_open: false,
             caption_w: 3.0 * CAPTION_W,
             top: 0.0,
             tabs: false,

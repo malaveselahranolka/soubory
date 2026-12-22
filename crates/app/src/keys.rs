@@ -44,7 +44,7 @@ pub fn explorer_view(app: &mut App, n: u16) {
         _ => (View::Tiles, 0.0),
     };
     if view == View::Icons {
-        app.prefs.icon_size = icon;
+        app.tab_mut().icon = icon;
     }
     app.set_view(view);
 }
@@ -146,7 +146,7 @@ mod tests {
             assert_eq!(a.tab().view, view);
         }
         key(&mut a, VK_4, true, true, false);
-        assert_eq!(a.prefs.icon_size, 32.0);
+        assert_eq!(a.icon_size(), 32.0);
         key(&mut a, VK_4, true, false, false);
         assert_eq!(a.tab().view, View::Gallery);
         let on = a.preview_on;

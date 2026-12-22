@@ -83,7 +83,7 @@ pub fn delete(app: &mut App, permanent: bool) {
         }
     }
     // Keep the cursor near where the deleted items were.
-    let next = app.tab().sel.indices().last().map(|&i| i + 1);
+    let next = app.tab().sel.indices().last().map(|&i| i + 1).filter(|&i| i < app.tab().entries.len()).and_then(|i| app.geo().open_item(i, true));
     let next_name = next
         .and_then(|i| app.tab().entries.get(i))
         .map(|e| e.name.clone());

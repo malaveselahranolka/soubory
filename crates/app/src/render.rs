@@ -90,7 +90,7 @@ pub fn cli(args: &[String]) -> i32 {
             _ => View::List,
         };
     }
-    app.sidebar_on = !args.iter().any(|a| a == "--nosidebar");
+    app.side_pref = !args.iter().any(|a| a == "--nosidebar");
     app.preview_on = args.iter().any(|a| a == "--preview");
     app.active = !args.iter().any(|a| a == "--inactive");
     app.kb = args.iter().any(|a| a == "--kb");
@@ -168,9 +168,28 @@ pub fn cli(args: &[String]) -> i32 {
     }
     if args.iter().any(|a| a == "--focus-search") {
         app.focus = Focus::Search;
+        app.relayout();
     }
     if let Some(n) = arg(args, "--note") {
         app.note(n);
+    }
+    if let Some(k) = arg(args, "--rows").and_then(|a| a.parse().ok()) {
+        app.prefs.rows = k;
+        app.relayout();
+    }
+    app.bars.forced = args.iter().any(|a| a == "--bars");
+    if let Some(a) = arg(args, "--bar-hover") {
+        use crate::scroll::Area;
+        app.hover = Hit::Scroll(match a {
+            "side" => Area::Side,
+            "across" => Area::Across,
+            "preview" => Area::Preview,
+            _ => Area::Main,
+        });
+    }
+    if let Some(y) = arg(args, "--scroll").and_then(|v| v.parse::<f32>().ok()) {
+        app.tab_mut().scroll = y;
+        app.clamp_scroll();
     }
     let Some(gfx) = app.gfx.take() else { return 1 };
     let g = std::rc::Rc::new(gfx);

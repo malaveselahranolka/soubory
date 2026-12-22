@@ -86,7 +86,7 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         unsafe {
             let _ = GetWindowRect(app.hwnd, &mut r);
         }
-        *log += &format!("rect {},{},{},{} client {}x{} full {} max {} windows {} place {:?} view {:?} icons {}\n", r.left, r.top, r.right, r.bottom, app.w, app.h, app.full.is_some(), app.maximized, windows().len(), crate::prefs::placement(app), app.tab().view, app.prefs.icon_size);
+        *log += &format!("rect {},{},{},{} client {}x{} full {} max {} windows {} place {:?} view {:?} icons {}\n", r.left, r.top, r.right, r.bottom, app.w, app.h, app.full.is_some(), app.maximized, windows().len(), crate::prefs::placement(app), app.tab().view, app.icon_size());
     } else if step == "max" {
         caption(app, Cap::Max);
     } else if step == "active" {

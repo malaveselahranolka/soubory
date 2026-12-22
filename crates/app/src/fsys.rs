@@ -198,6 +198,10 @@ impl Entry {
     pub fn is_placeholder(&self) -> bool {
         fm_fs::attrs::is_cloud_placeholder(self.attrs)
     }
+    /// Tells the item apart from the others of its list: its path, or its name in a folder.
+    pub fn id(&self) -> &std::ffi::OsStr {
+        self.full.as_deref().map_or(std::ffi::OsStr::new(&self.name), Path::as_os_str)
+    }
     pub fn path_in(&self, dir: &Path) -> PathBuf {
         self.full.clone().unwrap_or_else(|| dir.join(&self.name))
     }
@@ -422,7 +426,7 @@ fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
                         size: ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64,
                         modified: ft(fd.ftLastWriteTime),
                         created: ft(fd.ftCreationTime),
-                        attrs: fd.dwFileAttributes,
+                        attrs: crate::overlay::attrs(&fd),
                         name,
                         full: None,
                         shell: None,
@@ -455,6 +459,16 @@ pub enum SortKey {
     Created,
     Size,
     Kind,
+    Ext,
+    Tags,
+    /// The folder of an item in a list from many places.
+    Location,
+    /// Nedávné: when the file was last opened.
+    Opened,
+    /// A drive's free space.
+    Free,
+    /// What a picture, a song or a video says about itself.
+    Media(crate::media::Prop),
 }
 
 /// Explorer's name order for the user's locale: case-insensitive, digits as numbers.
@@ -480,6 +494,11 @@ pub fn name_cmp(a: &str, b: &str) -> Ordering {
 }
 
 pub fn sort(entries: &mut [Entry], key: SortKey, ascending: bool, folders_first: bool) {
+    crate::listsort::sort_in(entries, Path::new(""), key, ascending, folders_first);
+}
+
+#[cfg(test)]
+pub fn sort_slow(entries: &mut [Entry], key: SortKey, ascending: bool, folders_first: bool) {
     entries.sort_by(|a, b| {
         if folders_first && a.is_dir != b.is_dir {
             return b.is_dir.cmp(&a.is_dir);
@@ -490,7 +509,7 @@ pub fn sort(entries: &mut [Entry], key: SortKey, ascending: bool, folders_first:
             SortKey::Created => a.created.cmp(&b.created),
             // Folders carry their size once the index has reported it (0 until then).
             SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Kind => kind_name(a).cmp(&kind_name(b)),
+            _ => kind_name(a).cmp(&kind_name(b)),
         };
         let ord = primary.then_with(|| name_cmp(a.label.as_ref().unwrap_or(&a.name), b.label.as_ref().unwrap_or(&b.name)));
         if ascending { ord } else { ord.reverse() }

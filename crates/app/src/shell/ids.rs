@@ -183,7 +183,7 @@ pub(super) fn ids(paths: &[PathBuf]) -> Ids {
 fn entry_data(e: &Entry) -> WIN32_FIND_DATAW {
     let time = |t: u64| FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
     WIN32_FIND_DATAW {
-        dwFileAttributes: e.attrs,
+        dwFileAttributes: e.attrs & !crate::overlay::LINK,
         ftCreationTime: time(e.created),
         ftLastWriteTime: time(e.modified),
         nFileSizeHigh: (e.size >> 32) as u32,

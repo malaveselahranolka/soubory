@@ -31,6 +31,7 @@ enum Opt {
     Look,
     Shade,
     Clarity,
+    Rows,
     Windows,
     Hidden,
     Ext,
@@ -89,6 +90,7 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
                     v.push(row(Opt::Windows, "Plocha není za sklem vidět", "Ve Windows jsou vypnuté efekty průhlednosti, nebo pracujete přes vzdálenou plochu.", Ctl::Button("Otevřít nastavení Windows")));
                 }
             }
+            v.push(row(Opt::Rows, "Výška řádků", "V seznamu a ve sloupcích.", Ctl::Pick(&["Nízká", "Běžná", "Vysoká"], p.rows as usize)));
             v
         }
         2 => vec![
@@ -181,6 +183,7 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
         Opt::Look => change(app, |p| p.style.look = [Look::Classic, Look::Glass][k]),
         Opt::Shade => change(app, |p| p.style.shade = [Shade::System, Shade::Light, Shade::Dark][k]),
         Opt::Clarity => change(app, |p| p.style.clarity = [Clarity::Calm, Clarity::Balanced, Clarity::Clear][k]),
+        Opt::Rows => change(app, |p| p.rows = k as u8),
         Opt::Windows => crate::shell::open_path(app.hwnd, std::path::Path::new("ms-settings:colors")),
         Opt::Hidden => change(app, |p| p.show_hidden = !p.show_hidden),
         Opt::Ext => change(app, |p| p.show_ext = !p.show_ext),

@@ -40,6 +40,7 @@ dependencies = [
  "fm-dialog-shim",
  "fm-fs",
  "fm-index",
+ "rayon",
  "windows",
  "windows-collections",
  "windows-core",

@@ -139,8 +139,9 @@ pub fn list_menu(app: &mut App) {
 /// The same place seen the same way, without its items: they are listed when it is shown.
 fn copy(t: &Tab) -> Tab {
     let mut new = Tab::new(t.loc.clone(), t.view);
+    crate::viewstore::Look::of(t).put(&mut new);
     new.hist = t.hist.clone();
-    (new.sort, new.asc, new.group, new.by_rank) = (t.sort, t.asc, t.group, t.by_rank);
+    (new.by_rank, new.closed) = (t.by_rank, t.closed.clone());
     new.find.from = t.find.from.clone();
     new.pending_select = t.focused_name();
     new.stale = true;
@@ -335,7 +336,7 @@ fn take(app: &mut App, i: usize) -> Tab {
     let mut t = app.tabs.remove(i);
     // Listings under way come back to this window: the other one asks anew.
     t.stale |= t.loading || t.req.is_some();
-    (t.req, t.pending_list, t.again, t.waiting) = (None, None, false, false);
+    (t.req, t.pending_list, t.pending_order, t.again, t.waiting) = (None, None, None, false, false);
     crate::views::forget_requests(&mut t);
     if app.cur > i || app.cur == app.tabs.len() {
         app.cur = app.cur.saturating_sub(1);
@@ -375,7 +376,7 @@ fn to_new_window(app: &mut App, i: usize, pt: Option<POINT>) {
     let t = take(app, i);
     there.tabs = vec![t];
     there.cur = 0;
-    (there.sidebar_on, there.sidebar_w, there.preview_on) = (app.sidebar_on, app.sidebar_w, app.preview_on);
+    (there.side_pref, there.sidebar_w, there.preview_on) = (app.side_pref, app.sidebar_w, app.preview_on);
     there.after_tab_switch();
     if let Some(p) = pt {
         crate::win::place_at(app, there, p);

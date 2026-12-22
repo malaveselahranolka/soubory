@@ -22,13 +22,13 @@ fn parts(app: &App) -> Vec<Vec<Hit>> {
     let mut bar = vec![Hit::SidebarBtn];
     bar.extend(hist.can_back().then_some(Hit::Back));
     bar.extend(hist.can_forward().then_some(Hit::Fwd));
-    bar.extend((0..4).map(Hit::View));
-    bar.push(Hit::More);
+    // A narrow window folds the views into one button, and an open search covers the rest.
+    bar.extend((0..4).map(Hit::View).chain([Hit::ViewMenu, Hit::More]).filter(|h| rect(app, *h).is_some()));
     v.push(bar);
     v.push(vec![Hit::Search]);
     v.push(if l.tabs.is_some() { (0..app.tabs.len()).map(Hit::Tab).collect() } else { Vec::new() });
     v.push(if l.scope.is_some() { (0..app.scope_rects.borrow().len()).map(Hit::Scope).collect() } else { Vec::new() });
-    v.push(if l.header.is_some() { crate::paint::list_cols(app).into_iter().map(|c| Hit::Header(c.0)).collect() } else { Vec::new() });
+    v.push(if l.header.is_some() { crate::columns::shown(app).into_iter().map(|c| Hit::Header(c.0)).collect() } else { Vec::new() });
     v.push(if l.pick.is_some() { crate::pick::buttons(app).into_iter().filter(|&k| crate::pick::button_enabled(app, k)).map(Hit::Pick).collect() } else { Vec::new() });
     v.retain(|p| !p.is_empty());
     v
@@ -43,12 +43,13 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
         Hit::SidebarBtn => Some(l.sidebar_btn),
         Hit::Back => Some(l.back),
         Hit::Fwd => Some(l.fwd),
-        Hit::View(k) => l.views.get(k).copied(),
-        Hit::More => Some(l.more),
+        Hit::View(k) => l.views.get(k).copied().filter(|r| r.w > 0.0),
+        Hit::ViewMenu => Some(l.view_btn).filter(|r| r.w > 0.0),
+        Hit::More => Some(l.more).filter(|r| r.w > 0.0),
         Hit::Search => Some(l.search),
         Hit::Tab(k) => crate::paint::tab_rect(app, k),
         Hit::Scope(k) => app.scope_rects.borrow().get(k).copied(),
-        Hit::Header(c) => crate::paint::header_rect(app, c),
+        Hit::Header(c) => crate::columns::header_rect(app, c),
         Hit::Pick(k) => crate::pick::button_rect(app, k),
         _ => None,
     }
@@ -125,7 +126,7 @@ fn content(app: &mut App) {
     crate::win::end_field_focus(app);
     app.focus = Focus::Content;
     if app.tab().sel.focus.is_none() && !app.tab().entries.is_empty() {
-        app.tab_mut().sel.focus = Some(0);
+        app.tab_mut().sel.focus = app.geo().open_item(0, true);
     }
     app.kb = true;
     app.invalidate();
@@ -222,6 +223,7 @@ mod tests {
         let mut app = App::new(Loc::Computer);
         app.offscreen = true;
         (app.w, app.h) = (1100.0, 700.0);
+        app.tab_mut().view = crate::app::View::List;
         app.reload(None);
         app.relayout();
         app
@@ -265,7 +267,7 @@ mod tests {
         for (vk, ctrl, shift, alt) in [(VK_RETURN, true, false, false), (VK_RETURN, true, true, false), (VK_RETURN, false, false, true), (VK_F2, false, false, false)] {
             assert!(key(&mut app, vk, ctrl, shift, alt), "{vk:?}");
         }
-        app.sidebar_on = false;
+        app.toggle_sidebar();
         app.focus = Focus::Search;
         key(&mut app, VK_F6, false, true, false);
         assert_eq!(app.focus, Focus::Content, "past the address, which needs a window");

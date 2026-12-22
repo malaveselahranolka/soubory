@@ -1,6 +1,7 @@
 //! Painting of the whole window, plus the geometry helpers hit-testing shares with it.
 use crate::app::{App, Cap, Drag, Focus, Hit, Loc, View};
-use crate::fsys::{self, SortKey};
+use crate::columns;
+use crate::fsys;
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
 use crate::layout::{self, Col, INSET, SIDE_ROW};
@@ -115,6 +116,8 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
         View::List => list_view(app, c, &t),
         View::Tiles => tiles_view(app, c, &t),
     }
+    crate::overlay::ask(app);
+    crate::media::ask(app);
     band(app, c, &t);
     if let Some(r) = crate::win::rename_rect(app) {
         let f = r.inset(-5.0, -3.0);
@@ -135,6 +138,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
         crate::views::paint_inspector(app, c, &t, p);
     }
     drop_highlight(app, c, &t);
+    crate::scroll::paint(app, c, &t);
     status(app, c, &t);
     crate::pick::paint(app, c, &t);
     crate::focus::draw(app, c, &t);
@@ -179,7 +183,9 @@ pub fn lifted(t: &Theme) -> Color {
 fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
     let l = &app.lay;
     if let Some(g) = &t.glass {
-        for r in [l.back.union(&l.fwd), l.more] {
+        // A folded search sits right beside ⋯ and the view button: one capsule for them.
+        let right = if l.search_icon { if l.view_btn.w > 0.0 { l.view_btn } else { l.more }.union(&l.search) } else { l.more };
+        for r in [l.back.union(&l.fwd), right].into_iter().filter(|r| r.w > 0.0) {
             c.pane(r, r.h / 2.0, g.control, g);
         }
     }
@@ -195,90 +201,25 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
         Align::Start,
     );
 
-    // View switcher: one segmented control.
-    let seg = l.views[0].union(&l.views[3]);
-    match &t.glass {
-        Some(g) => c.pane(seg, seg.h / 2.0, g.control, g),
-        None => c.round(seg, 7.0, t.field),
-    }
-    let cur = match tab.view {
-        View::Icons => 0,
-        View::List => 1,
-        View::Columns => 2,
-        View::Gallery => 3,
-        // Tiles has no segment (Finder's four); it lives in the View menu and Ctrl+5.
-        View::Tiles => usize::MAX,
-    };
-    for (k, (r, gl)) in l
-        .views
-        .iter()
-        .zip([
-            g::VIEW_ICONS,
-            g::VIEW_LIST,
-            g::VIEW_COLUMNS,
-            g::VIEW_GALLERY,
-        ])
-        .enumerate()
-    {
-        let inner = r.inset(2.0, 2.0);
-        if let (true, Some(g)) = (k == cur, &t.glass) {
-            c.pane(inner, inner.h / 2.0, lifted(t), g);
-        } else if k == cur {
-            let fill = if t.is_dark() {
-                Color {
-                    r: 1.0,
-                    g: 1.0,
-                    b: 1.0,
-                    a: 0.12,
-                }
-            } else {
-                t.card
-            };
-            c.round(inner, 5.0, fill);
-            if !t.is_dark() {
-                c.round_stroke(inner, 5.0, t.edge, 0.0);
-            }
-        } else if app.hover == Hit::View(k) {
-            c.round(inner, t.round(5.0, inner.h), t.hover);
+    let glyphs = [g::VIEW_ICONS, g::VIEW_LIST, g::VIEW_COLUMNS, g::VIEW_GALLERY];
+    if l.view_btn.w > 0.0 {
+        let k = [View::Icons, View::List, View::Columns, View::Gallery].iter().position(|v| *v == tab.view);
+        if let (Some(g), false) = (&t.glass, l.search_icon) {
+            c.pane(l.view_btn, l.view_btn.h / 2.0, g.control, g);
         }
-        c.icon(gl, crate::phosphor::Weight::Bold, *r, 16.0, if k == cur { t.ink } else { t.ink2 });
+        // Tiles has no glyph of its own: the grid's.
+        button(app, c, t, l.view_btn, Hit::ViewMenu, glyphs[k.unwrap_or(0)], true);
     }
-    button(app, c, t, l.more, Hit::More, g::MORE, true);
-
-    // Search field.
-    let rad = t.round(6.0, l.search.h);
-    match &t.glass {
-        // An open field is as solid as the text box in it.
-        Some(g) if !crate::win::search_active(app) => c.pane(l.search, rad, g.control, g),
-        _ => c.round(l.search, rad, over(t.field, t.chrome)),
+    if l.views[0].w > 0.0 {
+        view_switcher(app, c, t, glyphs);
     }
-    let edge = if app.focus == Focus::Search {
-        t.focus
+    if l.more.w > 0.0 {
+        button(app, c, t, l.more, Hit::More, g::MORE, true);
+    }
+    if l.search_icon {
+        button(app, c, t, l.search, Hit::Search, g::SEARCH, true);
     } else {
-        t.edge
-    };
-    if t.glass.is_none() || app.focus == Focus::Search {
-        c.round_stroke(
-            l.search,
-            rad,
-            edge,
-            if app.focus == Focus::Search { 1.5 } else { 0.0 },
-        );
-    }
-    c.icon(g::SEARCH, crate::phosphor::Weight::Bold, l.search.left(30.0), 14.0, t.ink3);
-    if !crate::win::search_active(app) {
-        let (txt, ink) = if app.search_text.is_empty() {
-            ("Hledat", t.ink3)
-        } else {
-            (app.search_text.as_str(), t.ink)
-        };
-        c.text(
-            txt,
-            l.search.cut_left(30.0).cut_right(8.0),
-            Font::Body,
-            ink,
-            Align::Start,
-        );
+        search_field(app, c, t);
     }
 
     // Caption buttons: Windows draws its own (DwmDefWindowProc) under a window with Mica. A ground
@@ -312,6 +253,91 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
             Cap::Close => g::CLOSE,
         };
         c.glyph(gl, *r, 10, ink);
+    }
+}
+
+/// View switcher: one segmented control.
+fn view_switcher(app: &App, c: &mut Canvas, t: &Theme, glyphs: [crate::phosphor::Ico; 4]) {
+    let l = &app.lay;
+    let seg = l.views[0].union(&l.views[3]);
+    match &t.glass {
+        Some(g) => c.pane(seg, seg.h / 2.0, g.control, g),
+        None => c.round(seg, 7.0, t.field),
+    }
+    let cur = match app.tab().view {
+        View::Icons => 0,
+        View::List => 1,
+        View::Columns => 2,
+        View::Gallery => 3,
+        // Tiles has no segment (Finder's four); it lives in the View menu and Ctrl+5.
+        View::Tiles => usize::MAX,
+    };
+    for (k, (r, gl)) in l
+        .views
+        .iter()
+        .zip(glyphs)
+        .enumerate()
+    {
+        let inner = r.inset(2.0, 2.0);
+        if let (true, Some(g)) = (k == cur, &t.glass) {
+            c.pane(inner, inner.h / 2.0, lifted(t), g);
+        } else if k == cur {
+            let fill = if t.is_dark() {
+                Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 0.12,
+                }
+            } else {
+                t.card
+            };
+            c.round(inner, 5.0, fill);
+            if !t.is_dark() {
+                c.round_stroke(inner, 5.0, t.edge, 0.0);
+            }
+        } else if app.hover == Hit::View(k) {
+            c.round(inner, t.round(5.0, inner.h), t.hover);
+        }
+        c.icon(gl, crate::phosphor::Weight::Bold, *r, 16.0, if k == cur { t.ink } else { t.ink2 });
+    }
+}
+
+fn search_field(app: &App, c: &mut Canvas, t: &Theme) {
+    let l = &app.lay;
+    let rad = t.round(6.0, l.search.h);
+    match &t.glass {
+        // An open field is as solid as the text box in it.
+        Some(g) if !crate::win::search_active(app) => c.pane(l.search, rad, g.control, g),
+        _ => c.round(l.search, rad, over(t.field, t.chrome)),
+    }
+    let edge = if app.focus == Focus::Search {
+        t.focus
+    } else {
+        t.edge
+    };
+    if t.glass.is_none() || app.focus == Focus::Search {
+        c.round_stroke(
+            l.search,
+            rad,
+            edge,
+            if app.focus == Focus::Search { 1.5 } else { 0.0 },
+        );
+    }
+    c.icon(g::SEARCH, crate::phosphor::Weight::Bold, l.search.left(30.0), 14.0, t.ink3);
+    if !crate::win::search_active(app) {
+        let (txt, ink) = if app.search_text.is_empty() {
+            ("Hledat", t.ink3)
+        } else {
+            (app.search_text.as_str(), t.ink)
+        };
+        c.text(
+            txt,
+            l.search.cut_left(30.0).cut_right(8.0),
+            Font::Body,
+            ink,
+            Align::Start,
+        );
     }
 }
 
@@ -520,6 +546,19 @@ fn side_tint(t: &Theme) -> Color {
     }
 }
 
+/// How full a drive is, `u` 0..=1; red when nearly full, as in Explorer.
+fn drive_bar(c: &mut Canvas, t: &Theme, bar: Rect, u: f32, ink: Color, selected: bool) {
+    let (track, fill) = if t.mode == Mode::HighContrast {
+        (with_alpha(ink, 0.35), if selected { ink } else { t.accent })
+    } else if u >= 0.9 {
+        (with_alpha(t.ink, 0.10), crate::theme::rgb(0xD13438))
+    } else {
+        (with_alpha(t.ink, 0.10), t.accent_glyph)
+    };
+    c.round(bar, bar.h / 2.0, track);
+    c.round(Rect::new(bar.x, bar.y, (bar.w * u).max(bar.h), bar.h), bar.h / 2.0, fill);
+}
+
 fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
     use crate::phosphor::{Ico, Weight};
     let s = app.lay.sidebar;
@@ -576,15 +615,7 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
                         // Name and bar as one centred block: 19 px line, 6 px gap, 3 px bar.
                         c.text(label, Rect::new(lr.x, r.y + 6.0, lr.w, 19.0), font, ink, Align::Start);
                         let bar = Rect::new(lr.x, r.y + 31.0, lr.w, 3.0);
-                        let (track, fill) = if hc {
-                            (with_alpha(ink, 0.35), if selected { ink } else { t.accent })
-                        } else if *u >= 0.9 {
-                            (with_alpha(t.ink, 0.10), crate::theme::rgb(0xD13438))
-                        } else {
-                            (with_alpha(t.ink, 0.10), t.accent_glyph)
-                        };
-                        c.round(bar, 1.5, track);
-                        c.round(Rect::new(bar.x, bar.y, (bar.w * u).max(3.0), bar.h), 1.5, fill);
+                        drive_bar(c, t, bar, *u, ink, selected);
                     }
                     None => c.text(label, lr, font, ink, Align::Start),
                 }
@@ -746,90 +777,55 @@ pub fn popover(c: &mut Canvas, t: &Theme, r: Rect) {
 
 // ---- list view --------------------------------------------------------------------------------------
 
-pub fn list_cols(app: &App) -> Vec<(Col, f32)> {
-    let mut v = vec![(Col::Name, 0.0)];
-    if matches!(
-        app.tab().loc,
-        Loc::Search { .. } | Loc::Recents | Loc::Tag(_)
-    ) || app.tab().entries.iter().take(1).any(|e| e.origin.is_some())
-    {
-        v.push((Col::Location, 220.0));
-    }
-    v.push((Col::Modified, 150.0));
-    v.push((Col::Size, 92.0));
-    v.push((Col::Kind, 150.0));
-    // Drop optional columns on narrow windows, kind first (Finder does the same).
-    let mut budget = app.lay.body.w - 260.0;
-    v.retain(|(c, w)| {
-        if *c == Col::Name {
-            return true;
-        }
-        budget -= w;
-        budget >= 0.0
-    });
-    v
-}
-
-fn col_layout(app: &App) -> Vec<(Col, f32, f32)> {
-    let b = app.lay.body;
-    layout::columns(b.x, b.w, &list_cols(app))
+/// The list's rows: at least the view's width, more when its columns need it.
+pub fn list_width(app: &App) -> f32 {
+    let cols: f32 = layout::columns(0.0, app.lay.body.w, &columns::shown(app)).iter().map(|c| c.2).sum();
+    (cols + 2.0 * INSET).max(app.lay.body.w)
 }
 
 pub fn name_col_width(app: &App) -> f32 {
-    col_layout(app).first().map(|c| c.2).unwrap_or(200.0)
-}
-
-pub fn header_rect(app: &App, col: Col) -> Option<Rect> {
-    let h = app.lay.header?;
-    col_layout(app).into_iter().find(|c| c.0 == col).map(|(_, x, w)| Rect::new(x, h.y, w, h.h))
-}
-
-pub fn header_hit(app: &App, x: f32) -> Option<Col> {
-    col_layout(app)
-        .into_iter()
-        .find(|(_, cx, cw)| x >= *cx && x < cx + cw)
-        .map(|c| c.0)
+    columns::rects(app).first().map(|c| c.2).unwrap_or(200.0)
 }
 
 fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
     let tab = app.tab();
-    for (k, (col, cx, cw)) in col_layout(app).into_iter().enumerate() {
+    c.hline(h.x, h.r(), h.b() - 1.0 / c.scale, t.edge);
+    // Columns wider than the window scroll sideways under the card's edges.
+    c.push_clip(h);
+    let ranked = matches!(tab.loc, Loc::Search { .. }) && tab.by_rank;
+    let moving = columns::moving(app);
+    for (k, (col, cx, cw)) in columns::rects(app).into_iter().enumerate() {
         let r = Rect::new(cx, h.y, cw, h.h);
         if app.hover == Hit::Header(col) {
             c.round(r.inset(2.0, 3.0), 5.0, t.hover);
         }
-        let ranked = matches!(tab.loc, Loc::Search { .. }) && tab.by_rank;
-        let sorted = !ranked && match col {
-            Col::Name => tab.sort == SortKey::Name,
-            Col::Modified => tab.sort == SortKey::Modified,
-            Col::Size => tab.sort == SortKey::Size,
-            Col::Kind => tab.sort == SortKey::Kind,
-            Col::Location => false,
-        };
-        let right = col == Col::Size;
-        let pad = if col == Col::Name { 28.0 } else { 8.0 };
-        let tr = Rect::new(r.x + pad, r.y, r.w - pad - 22.0, r.h);
-        let ink = if sorted { t.ink } else { t.ink2 };
-        c.text(
-            col.title(),
-            tr,
-            if sorted { Font::Small } else { Font::Small },
-            ink,
-            if right { Align::End } else { Align::Start },
-        );
-        if sorted {
-            let gx = if right {
-                tr.r() + 2.0
-            } else {
-                tr.x + c.measure(col.title(), Font::Small) + 4.0
-            };
-            c.icon(if tab.asc { g::UP } else { g::DOWN }, crate::phosphor::Weight::Bold, Rect::new(gx, r.y, 14.0, r.h), 10.0, t.ink2);
-        }
+        let sorted = !ranked && tab.sort == col;
+        header_cell(c, t, r, columns::title(&tab.loc, col), col, sorted.then_some(tab.asc), moving.is_some_and(|m| m.0 == col));
         if k > 0 {
             c.vline(r.x, r.y + 8.0, r.b() - 8.0, t.edge);
         }
     }
-    c.hline(h.x, h.r(), h.b() - 1.0 / c.scale, t.edge);
+    if let Some((col, x, line)) = moving {
+        let w = columns::rects(app).iter().find(|c| c.0 == col).map_or(0.0, |c| c.2);
+        let r = Rect::new(x, h.y, w, h.h);
+        c.round(r.inset(2.0, 3.0), 5.0, over(t.hover, t.card));
+        header_cell(c, t, r, columns::title(&tab.loc, col), col, None, false);
+        c.round(Rect::new(line - 1.0, h.y + 4.0, 2.0, h.h - 8.0), 1.0, t.accent_glyph);
+    }
+    c.pop_clip();
+}
+
+/// A column's title with the arrow of the sorting. One being dragged away is faint.
+fn header_cell(c: &mut Canvas, t: &Theme, r: Rect, title: &str, col: Col, sorted: Option<bool>, faint: bool) {
+    let right = columns::right_aligned(col);
+    let pad = if col == Col::Name { 28.0 } else { 8.0 };
+    let tr = Rect::new(r.x + pad, r.y, (r.w - pad - 22.0).max(0.0), r.h);
+    let ink = if faint { t.ink3 } else if sorted.is_some() { t.ink } else { t.ink2 };
+    c.text(title, tr, Font::Small, ink, if right { Align::End } else { Align::Start });
+    if let Some(asc) = sorted {
+        let gx = if right { tr.r() + 2.0 } else { tr.x + c.measure(title, Font::Small).min(tr.w) + 4.0 };
+        c.icon(if asc { g::UP } else { g::DOWN }, crate::phosphor::Weight::Bold, Rect::new(gx, r.y, 14.0, r.h), 10.0, t.ink2);
+    }
 }
 
 /// fm's own icon for `e` in the current tab, or None where the shell's icon stays: programs,
@@ -908,6 +904,10 @@ fn sel_colors(app: &App, t: &Theme) -> (Color, Color) {
     }
 }
 
+fn cell_text(app: &App, path: &std::path::Path, e: &fsys::Entry, col: Col) -> String {
+    if let Col::Media(p) = col { crate::media::text(app, path, e, p) } else { columns::text(e, col) }
+}
+
 fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
     let b = app.lay.body;
     let n = app.tab().entries.len();
@@ -915,7 +915,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         empty_state(app, c, t, b);
         return;
     }
-    let cols = col_layout(app);
+    let cols = columns::rects(app);
     let (sel_fill, sel_ink) = sel_colors(app, t);
     let renaming = crate::win::renaming_index(app);
     let geo_groups = app.shown_groups().to_vec();
@@ -959,6 +959,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let ink2 = if selected { sel_ink } else { t.ink2 };
         let own = own_icon(app, &e);
         let on = if selected { sel_glyph(app, t) } else { None };
+        let path = app.tab().path_of(i);
         for (col, cx, cw) in &cols {
             let cell = Rect::new(*cx, r.y, *cw, r.h);
             match col {
@@ -971,6 +972,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                             app.icons.draw(c, idx, ir, dim);
                         }
                     }
+                    crate::overlay::draw(app, c, &path, &e, ir, dim);
                     let mut nr = Rect::new(cell.x + 28.0, r.y, cell.w - 36.0, r.h);
                     let status = cloud_glyph(&e);
                     if let Some(gl) = status {
@@ -997,46 +999,19 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                         c.text(e.shown(app.prefs.show_ext), nr, Font::Body, with_alpha(ink, faint), Align::Start);
                     }
                 }
-                Col::Modified => c.text(
-                    &fsys::format_date(e.modified),
-                    cell.inset(8.0, 0.0),
-                    Font::Body,
-                    ink2,
-                    Align::Start,
-                ),
-                Col::Size => {
-                    // Folders: their size from the index once it has reported it.
-                    let s = if !e.size_known() {
-                        "—".to_string()
-                    } else {
-                        fsys::format_size(e.size)
-                    };
-                    c.text(
-                        &s,
-                        Rect::new(cell.x, r.y, cell.w - 22.0, r.h),
-                        Font::Body,
-                        ink2,
-                        Align::End,
-                    );
+                Col::Tags => {
+                    let mask = crate::tags::mask(&app.tab().path_of(i));
+                    if mask != 0 {
+                        let bg = if selected { sel_fill } else if odd { over(t.stripe, t.card) } else { t.card };
+                        tag_dots(c, mask, cell.x + 18.0 + 6.0 * (mask.count_ones() as f32 - 1.0), r.cy(), bg);
+                    }
                 }
-                Col::Kind => c.text(
-                    &fsys::kind_name(&e),
-                    cell.inset(8.0, 0.0),
-                    Font::Body,
-                    ink2,
-                    Align::Start,
-                ),
                 Col::Location => {
-                    let loc = e.origin.clone().unwrap_or_else(|| {
-                        e.full
-                            .as_ref()
-                            .and_then(|p| p.parent())
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    });
-                    let loc = c.fit_path(&loc, Font::Body, cell.w - 16.0);
+                    let loc = c.fit_path(&columns::location(&e), Font::Body, cell.w - 16.0);
                     c.text(&loc, cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start);
                 }
+                _ if columns::right_aligned(*col) => c.text(&cell_text(app, &path, &e, *col), Rect::new(cell.x, r.y, (cell.w - 22.0).max(0.0), r.h), Font::Body, ink2, Align::End),
+                _ => c.text(&cell_text(app, &path, &e, *col), cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start),
             }
         }
     }
@@ -1068,14 +1043,15 @@ fn group_headers(app: &App, c: &mut Canvas, t: &Theme) {
         if r.b() <= b.y || r.y >= b.b() || pinned.is_some_and(|(p, _)| p == g) {
             continue;
         }
-        group_header(app, c, t, r, &gr.label, gr.len);
+        group_header(app, c, t, r, g, gr);
     }
     if let Some((g, r)) = pinned {
-        group_header(app, c, t, r, &groups[g].label, groups[g].len);
+        group_header(app, c, t, r, g, &groups[g]);
     }
 }
 
-fn group_header(app: &App, c: &mut Canvas, t: &Theme, r: Rect, label: &str, count: usize) {
+/// Where the header in `r` has its text, and the arrow after it.
+pub fn group_parts(app: &App, r: Rect, gr: &crate::groups::Group) -> (Rect, Rect) {
     // Aligned with the items: the list's icon column, or the icon grid's left edge.
     let (left, right) = if app.tab().view.is_grid() {
         let g = app.grid();
@@ -1084,13 +1060,24 @@ fn group_header(app: &App, c: &mut Canvas, t: &Theme, r: Rect, label: &str, coun
         (r.x + INSET + 6.0, r.r() - INSET)
     };
     let text = Rect::new(left, r.b() - 26.0, (right - left).max(0.0), 22.0);
-    let w = c.measure(label, Font::BodyStrong).min(text.w);
-    c.text(label, text, Font::BodyStrong, t.ink, Align::Start);
-    c.text(&count.to_string(), Rect::new(text.x + w + 8.0, text.y, 80.0, text.h), Font::Small, t.ink3, Align::Start);
-    c.hline(left, right, r.b() - 1.0, t.edge);
+    let w = |s: &str, f: Font| app.gfx().map_or(0.0, |g| g.measure(s, f));
+    let end = text.x + w(&gr.label, Font::BodyStrong).min(text.w) + 8.0 + w(&gr.len.to_string(), Font::Small);
+    (text, Rect::new(end + 2.0, text.y, 24.0, text.h))
 }
 
-fn cloud_glyph(e: &fsys::Entry) -> Option<crate::phosphor::Ico> {
+fn group_header(app: &App, c: &mut Canvas, t: &Theme, r: Rect, g: usize, gr: &crate::groups::Group) {
+    let (text, fold) = group_parts(app, r, gr);
+    let w = c.measure(&gr.label, Font::BodyStrong).min(text.w);
+    c.text(&gr.label, text, Font::BodyStrong, t.ink, Align::Start);
+    c.text(&gr.len.to_string(), Rect::new(text.x + w + 8.0, text.y, 80.0, text.h), Font::Small, t.ink3, Align::Start);
+    if app.hover == Hit::GroupFold(g) {
+        c.round(fold.inset(1.0, 0.0), 5.0, t.hover);
+    }
+    c.icon(if gr.closed { g::RIGHT } else { g::DOWN }, crate::phosphor::Weight::Bold, fold, 10.0, t.ink3);
+    c.hline(text.x, text.r(), r.b() - 1.0, t.edge);
+}
+
+pub fn cloud_glyph(e: &fsys::Entry) -> Option<crate::phosphor::Ico> {
     use fm_fs::attrs::*;
     if e.attrs & PINNED != 0 {
         Some(g::PINNED)
@@ -1164,6 +1151,16 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Žádné soubory s tímto štítkem".into(),
             "Štítek přidáte z místní nabídky souboru.".into(),
         ),
+        (None, Loc::Recents) => (
+            g::EMPTY,
+            "Zatím žádné nedávné soubory".into(),
+            "Objeví se tu soubory, které otevřete.".into(),
+        ),
+        (None, Loc::Computer) => (
+            g::EMPTY,
+            "Žádné jednotky".into(),
+            "Zkuste to znovu (F5).".into(),
+        ),
         _ => (
             g::EMPTY,
             "Složka je prázdná".into(),
@@ -1198,6 +1195,11 @@ pub fn tiles_parts(app: &App, i: usize) -> (Rect, Rect) {
     (icon, Rect::new(x, r.cy() - 27.0, (r.r() - 10.0 - x).max(0.0), 18.0))
 }
 
+/// A drive in "Tento počítač" whose room is known.
+fn drive_of(app: &App, e: &fsys::Entry) -> Option<(u64, u64)> {
+    e.full.as_deref().filter(|_| app.tab().loc == Loc::Computer).and_then(crate::facts::drive)
+}
+
 fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
     let n = app.tab().entries.len();
     if n == 0 {
@@ -1222,7 +1224,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let path = app.tab().path_of(i);
         match thumb(app, c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
-                let is_thumb = is_thumb && !e.is_dir;
+                let is_thumb = is_thumb && !e.is_dir && !crate::overlay::is_link(&e);
                 let k = (icon.w / w).min(icon.h / h);
                 let k = if is_thumb { k } else { k.min(1.0).max(icon.w / w.max(h)) };
                 let dst = icon.center(w * k, h * k).snap(c.scale);
@@ -1233,6 +1235,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             }
             None => item_icon(app, c, t, i, &e, own, icon, if selected { sel_glyph(app, t) } else { None }, dim),
         }
+        crate::overlay::draw(app, c, &path, &e, icon, dim);
         let (ink, ink2) = if selected { (sel_ink, sel_ink) } else { (t.ink, t.ink2) };
         let mut name_r = name;
         let mask = crate::tags::mask(&path);
@@ -1247,7 +1250,16 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             c.text(e.shown(app.prefs.show_ext), name_r, Font::Body, with_alpha(ink, faint), Align::Start);
         }
         let line = |k: f32| Rect::new(name.x, name.y + 18.0 * k, name.w, 18.0);
-        c.text(&fsys::kind_name(&e), line(1.0), Font::Small, with_alpha(ink2, faint), Align::Start);
+        if let Some((total, free)) = drive_of(app, &e) {
+            let bar = Rect::new(name.x, name.y + 24.0, name.w, 4.0);
+            if selected && t.mode != Mode::HighContrast {
+                c.round(bar.inset(-2.0, -2.0), 4.0, t.card);
+            }
+            drive_bar(c, t, bar, 1.0 - free as f32 / total as f32, ink, selected);
+            c.text(&format!("Volné: {} z {}", fsys::format_size(free), fsys::format_size(total)), line(2.0), Font::Small, ink2, Align::Start);
+            continue;
+        }
+        c.text(&columns::text(&e, Col::Kind), line(1.0), Font::Small, with_alpha(ink2, faint), Align::Start);
         // Files show their size; folders theirs once the index has reported it.
         if e.size_known() {
             c.text(&fsys::format_size(e.size), line(2.0), Font::Small, with_alpha(ink2, faint * 0.8), Align::Start);
@@ -1263,7 +1275,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
 
 pub fn tile_parts(app: &App, i: usize) -> (Rect, Rect) {
     let r = app.tile_rect(i);
-    let s = app.prefs.icon_size;
+    let s = app.icon_size();
     let icon = Rect::new(r.cx() - s / 2.0, r.y + 6.0, s, s);
     let name = Rect::new(r.x + 4.0, icon.b() + 6.0, r.w - 8.0, 34.0);
     (icon, name)
@@ -1288,7 +1300,10 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let (icon, name) = tile_parts(app, i);
         let selected = app.tab().sel.is(i);
         let e = app.tab().entries[i].clone();
-        if selected {
+        if selected && t.mode == Mode::HighContrast {
+            // A faint ground does not show on black: a frame in the system's selection colour.
+            c.round_stroke(icon.inset(-6.0, -6.0), 8.0, sel_fill, 2.0);
+        } else if selected {
             c.round(
                 icon.inset(-6.0, -6.0),
                 8.0,
@@ -1317,7 +1332,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let path = app.tab().path_of(i);
         match thumb(app, c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
-                let is_thumb = is_thumb && !e.is_dir;
+                let is_thumb = is_thumb && !e.is_dir && !crate::overlay::is_link(&e);
                 let k = (icon.w / w).min(icon.h / h);
                 let k = if is_thumb { k } else { k.min(1.0).max(icon.w / w.max(h)) };
                 let r = Rect::new(icon.cx() - w * k / 2.0, icon.b() - h * k, w * k, h * k).snap(c.scale);
@@ -1329,6 +1344,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             }
             None => item_icon(app, c, t, i, &e, own, icon, None, dim),
         }
+        crate::overlay::draw(app, c, &path, &e, icon, dim);
         if renaming == Some(i) {
             continue;
         }
@@ -1363,6 +1379,9 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                 with_alpha(ink, faint),
                 Align::Center,
             );
+            if let Some((_, free)) = drive_of(app, &e) {
+                c.text(&format!("{} volných", fsys::format_size(free)), Rect::new(name.x, name.y + 18.0, name.w, 16.0), Font::Caption, t.ink3, Align::Center);
+            }
         } else {
             c.text_wrapped(
                 e.shown(app.prefs.show_ext),
@@ -1449,8 +1468,8 @@ pub fn slider_set(app: &mut App, x: f32) {
     let r = slider_rect(app);
     let f = ((x - r.x) / r.w).clamp(0.0, 1.0);
     let size = (32.0 + f * (256.0 - 32.0)).round() / 8.0 * 8.0;
-    if size != app.prefs.icon_size {
-        app.prefs.icon_size = size;
+    if size != app.icon_size() {
+        app.tab_mut().icon = size;
         app.relayout();
         app.invalidate();
     }
@@ -1516,7 +1535,7 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     let mut right = s.cut_right(12.0);
     if tab.view == View::Icons {
         let sr = slider_rect(app);
-        let f = (app.prefs.icon_size - 32.0) / (256.0 - 32.0);
+        let f = (app.icon_size() - 32.0) / (256.0 - 32.0);
         c.round(Rect::new(sr.x, sr.cy() - 2.0, sr.w, 4.0), 2.0, t.field);
         c.round(
             Rect::new(sr.x, sr.cy() - 2.0, sr.w * f, 4.0),
@@ -1572,22 +1591,10 @@ pub fn status_text(app: &App) -> String {
         _ => format!("{n} položek"),
     };
     let base = if sel > 0 {
-        let picked = tab.sel.indices();
-        let full = |i: usize| tab.entries[i].full.as_deref();
-        // Search and tag places list full paths: an item inside a selected folder is already
-        // counted in that folder's size.
-        let dirs: std::collections::HashSet<&std::path::Path> = if matches!(tab.loc, Loc::Search { .. } | Loc::Tag(_)) {
-            picked.iter().filter(|&&i| tab.entries[i].is_dir && tab.entries[i].size_known()).filter_map(|&i| full(i)).collect()
-        } else {
-            Default::default()
-        };
-        let bytes: u64 = picked
-            .iter()
-            // Folders count with their indexed size; drives in "Tento počítač" carry capacity.
-            .filter(|&&i| !tab.entries[i].is_dir || !matches!(tab.loc, Loc::Computer))
-            .filter(|&&i| dirs.is_empty() || !full(i).is_some_and(|p| p.ancestors().skip(1).any(|a| dirs.contains(a))))
-            .map(|&i| tab.entries[i].size)
-            .sum();
+        // Added up once: every frame and every move over the status bar comes here.
+        let (rev, sum) = app.picked_sum.get();
+        let bytes = if rev == tab.sel.rev() { sum } else { picked_bytes(tab) };
+        app.picked_sum.set((tab.sel.rev(), bytes));
         if bytes > 0 {
             format!("Vybráno {sel} z {n}, {}", fsys::format_size(bytes))
         } else {
@@ -1596,11 +1603,30 @@ pub fn status_text(app: &App) -> String {
     } else {
         crate::search::cut(tab).map_or_else(|| items(n), |s| format!("{s} položek"))
     };
-    // Free space is read on every paint: never for network paths, whose server may not answer.
-    match tab.loc.folder().filter(|p| !fsys::is_remote(p)).and_then(fsys::disk_space) {
-        Some((_, free)) if sel == 0 => format!("{base}, {} volných", fsys::format_size(free)),
+    match tab.loc.folder().and_then(crate::facts::free_in) {
+        Some(free) if sel == 0 => format!("{base}, {} volných", fsys::format_size(free)),
         _ => base,
     }
+}
+
+/// What the selected items take together.
+fn picked_bytes(tab: &crate::app::Tab) -> u64 {
+    let picked = tab.sel.indices();
+    let full = |i: usize| tab.entries[i].full.as_deref();
+    // Search and tag places list full paths: an item inside a selected folder is already
+    // counted in that folder's size.
+    let dirs: std::collections::HashSet<&std::path::Path> = if matches!(tab.loc, Loc::Search { .. } | Loc::Tag(_)) {
+        picked.iter().filter(|&&i| tab.entries[i].is_dir && tab.entries[i].size_known()).filter_map(|&i| full(i)).collect()
+    } else {
+        Default::default()
+    };
+    picked
+        .iter()
+        // Folders count with their indexed size; drives in "Tento počítač" carry capacity.
+        .filter(|&&i| !tab.entries[i].is_dir || !matches!(tab.loc, Loc::Computer))
+        .filter(|&&i| dirs.is_empty() || !full(i).is_some_and(|p| p.ancestors().skip(1).any(|a| dirs.contains(a))))
+        .map(|&i| tab.entries[i].size)
+        .sum()
 }
 
 pub fn menu_point_for_focus(app: &App) -> POINT {

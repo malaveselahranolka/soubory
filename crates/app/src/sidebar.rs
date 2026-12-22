@@ -92,7 +92,11 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
         } else {
             Ico::HardDrive
         };
-        // volumes() leaves network drives at 0: their capacity is not read on the UI thread.
+        // volumes() leaves network drives at 0: their capacity is not read on the UI thread, and
+        // what a server has said already stays known.
+        if v.total > 0 {
+            crate::facts::set_space(&v.root, v.total, v.free);
+        }
         let usage = usage(v.total, v.free);
         rows.push(Row::Item { label: v.label, ico, loc: Loc::Folder(v.root), eject: v.eject, usage });
     }

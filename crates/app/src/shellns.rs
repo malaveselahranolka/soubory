@@ -710,6 +710,7 @@ fn finish(app: &mut App, listed: Listed) {
     if std::mem::take(&mut app.tab_mut().reveal_on_load) {
         app.reveal_focus();
     }
+    app.deselect_folded();
 }
 
 /// The place entry `i` of the shown list is; None for what is not a folder.

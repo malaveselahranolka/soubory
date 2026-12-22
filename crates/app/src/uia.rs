@@ -52,7 +52,8 @@ fn app_at(hwnd: isize) -> Result<&'static App> {
     if p.is_null() { Err(gone()) } else { Ok(unsafe { &*p }) }
 }
 
-const BUTTONS: [Hit; 8] = [Hit::SidebarBtn, Hit::Back, Hit::Fwd, Hit::View(0), Hit::View(1), Hit::View(2), Hit::View(3), Hit::More];
+/// Those a narrow window folds away are off the screen.
+const BUTTONS: [Hit; 9] = [Hit::SidebarBtn, Hit::Back, Hit::Fwd, Hit::View(0), Hit::View(1), Hit::View(2), Hit::View(3), Hit::ViewMenu, Hit::More];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Kind {
@@ -232,7 +233,7 @@ fn parent(k: &Kind) -> Option<Kind> {
     }
 }
 
-fn button_name(app: &App, h: Hit) -> &'static str {
+pub fn button_name(app: &App, h: Hit) -> &'static str {
     match h {
         Hit::SidebarBtn if app.sidebar_on => "Skrýt postranní panel",
         Hit::SidebarBtn => "Zobrazit postranní panel",
@@ -242,6 +243,7 @@ fn button_name(app: &App, h: Hit) -> &'static str {
         Hit::View(1) => "Seznam",
         Hit::View(2) => "Sloupce",
         Hit::View(3) => "Galerie",
+        Hit::ViewMenu => "Zobrazení a řazení",
         _ => "Další akce",
     }
 }
@@ -265,6 +267,7 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
             Hit::Back => l.back,
             Hit::Fwd => l.fwd,
             Hit::View(v) => l.views[(*v).min(3)],
+            Hit::ViewMenu => l.view_btn,
             _ => l.more,
         },
         Kind::Sidebar => l.sidebar,
@@ -298,6 +301,7 @@ fn offscreen(app: &App, k: &Kind) -> bool {
     match k {
         Kind::Item(..) => !rect_of(app, k).intersects(&app.lay.body),
         Kind::Place(..) => !rect_of(app, k).intersects(&app.lay.sidebar),
+        Kind::Button(_) => rect_of(app, k).w <= 0.0,
         _ => false,
     }
 }
@@ -313,7 +317,7 @@ fn focused(app: &App) -> Option<Kind> {
             None => Some(Kind::Content),
         },
         Focus::Bar(Hit::SideRow(k)) => app.side_rows.get(k).and_then(place_key).map(|key| Kind::Place(k, key)),
-        Focus::Bar(h @ (Hit::SidebarBtn | Hit::Back | Hit::Fwd | Hit::View(_) | Hit::More | Hit::Pick(_))) => Some(Kind::Button(h)),
+        Focus::Bar(h @ (Hit::SidebarBtn | Hit::Back | Hit::Fwd | Hit::View(_) | Hit::ViewMenu | Hit::More | Hit::Pick(_))) => Some(Kind::Button(h)),
         _ => None,
     }
 }
@@ -475,7 +479,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             Hit::Settings(c) => Some(if setting(app, c).is_some() { Kind::Setting(c) } else { Kind::Settings }),
             Hit::Row(i) => Some(item(app, i)),
             Hit::SideRow(k) => app.side_rows.get(k).and_then(place_key).map(|key| Kind::Place(k, key)),
-            h @ (Hit::SidebarBtn | Hit::Back | Hit::Fwd | Hit::View(_) | Hit::More | Hit::Pick(_)) => Some(Kind::Button(h)),
+            h @ (Hit::SidebarBtn | Hit::Back | Hit::Fwd | Hit::View(_) | Hit::ViewMenu | Hit::More | Hit::Pick(_)) => Some(Kind::Button(h)),
             _ if l.pick.is_some_and(|r| r.contains(cx, cy)) => Some(Kind::PickBar),
             _ if l.body.contains(cx, cy) => Some(Kind::Content),
             _ if app.sidebar_on && l.sidebar.contains(cx, cy) => Some(Kind::Sidebar),

@@ -552,7 +552,7 @@ pub fn click(app: &mut App, k: u8) {
         H_NEW if can_create(app) => {
             let Some(r) = parts(app).map(|p| p.new) else { return };
             let pt = crate::win::to_screen(app, r.x, r.y - 2.0);
-            crate::shell::new_items_menu(app, pt);
+            crate::shell::new_items_menu(app, pt, windows::Win32::UI::WindowsAndMessaging::TPM_BOTTOMALIGN);
         }
         H_TYPES => types_menu(app),
         H_CANCEL => cancel(app),
@@ -702,7 +702,7 @@ mod tests {
         assert_eq!(button_name(&app, H_TYPES), "Typ souboru: Vše");
         assert!(!button_enabled(&app, H_OK), "nothing selected yet");
         // The narrowest window with the widest sidebar: the file types never cover Zrušit.
-        (app.w, app.sidebar_on, app.sidebar_w) = (640.0, true, 320.0);
+        (app.w, app.side_peek, app.sidebar_w) = (640.0, true, 320.0);
         app.relayout();
         let p = parts(&app).unwrap();
         assert!(p.types.is_none_or(|t| t.r() < p.cancel.x) && p.new.r() < p.cancel.x, "{:?} {:?} {:?}", p.new, p.types, p.cancel);

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 pub struct Selection {
     sel: Vec<bool>,
     count: usize,
+    rev: u64,
     pub anchor: Option<usize>,
     pub focus: Option<usize>,
 }
@@ -36,17 +37,30 @@ impl Selection {
     pub fn first(&self) -> Option<usize> {
         self.sel.iter().position(|s| *s)
     }
+    /// Changes with every change of the selection, and no two selections share it.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+    fn touch(&mut self) {
+        thread_local!(static REV: std::cell::Cell<u64> = const { std::cell::Cell::new(1) });
+        self.rev = REV.with(|r| {
+            r.set(r.get() + 1);
+            r.get()
+        });
+    }
     fn set(&mut self, i: usize, v: bool) {
         if let Some(s) = self.sel.get_mut(i) {
             if *s != v {
                 *s = v;
                 if v { self.count += 1 } else { self.count -= 1 }
+                self.touch();
             }
         }
     }
     pub fn clear(&mut self) {
         self.sel.iter_mut().for_each(|s| *s = false);
         self.count = 0;
+        self.touch();
     }
     /// Plain click / arrow key.
     pub fn select_only(&mut self, i: usize) {
@@ -77,6 +91,20 @@ impl Selection {
     pub fn select_all(&mut self) {
         for i in 0..self.sel.len() {
             self.set(i, true);
+        }
+    }
+    /// Also takes the focus and the anchor out of `of`.
+    pub fn deselect(&mut self, of: std::ops::Range<usize>) {
+        for p in [&mut self.focus, &mut self.anchor] {
+            p.take_if(|i| of.contains(i));
+        }
+        for i in of {
+            self.set(i, false);
+        }
+    }
+    pub fn invert(&mut self) {
+        for i in 0..self.sel.len() {
+            self.set(i, !self.sel[i]);
         }
     }
     /// Replaces the selection with a set (rubber band).
@@ -202,7 +230,9 @@ impl TypeSelect {
     pub fn find(prefix: &str, names: &[&str], current: Option<usize>) -> Option<usize> {
         let p = fm_fs::fold(prefix);
         let chars: Vec<char> = p.chars().collect();
-        let cycling = chars.len() > 1 && chars.iter().all(|c| *c == chars[0]);
+        // The first letter already moves on: typed again after a pause it is a new search, which
+        // would otherwise find the current item once more.
+        let cycling = !chars.is_empty() && chars.iter().all(|c| *c == chars[0]);
         let (needle, start) = if cycling {
             (chars[0].to_string(), current.map(|c| c + 1).unwrap_or(0))
         } else {
@@ -231,6 +261,19 @@ mod tests {
         assert_eq!(s.indices(), vec![2, 3, 4, 5, 8, 9]);
         s.extend_to(0, false);
         assert_eq!(s.indices(), (0..=8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn invert_keeps_the_count() {
+        let mut s = Selection::new(5);
+        s.set_many([1, 3], &[]);
+        s.invert();
+        assert_eq!((s.indices(), s.count()), (vec![0, 2, 4], 3));
+        s.invert();
+        assert_eq!((s.indices(), s.count()), (vec![1, 3], 2));
+        let mut none = Selection::new(0);
+        none.invert();
+        assert_eq!(none.count(), 0);
     }
 
     #[test]
@@ -263,6 +306,10 @@ mod tests {
         assert_eq!(TypeSelect::find("bo", &names, None), Some(2));
         assert_eq!(TypeSelect::find("ca", &names, None), Some(3)); // diacritics folded
         assert_eq!(TypeSelect::find("bb", &names, Some(1)), Some(2)); // cycle
+        assert_eq!(TypeSelect::find("b", &names, Some(1)), Some(2), "the same letter after a pause");
+        assert_eq!(TypeSelect::find("b", &names, Some(2)), Some(1));
+        assert_eq!(TypeSelect::find("a", &names, Some(0)), Some(0), "the only match stays");
+        assert_eq!(TypeSelect::find("be", &names, Some(1)), Some(1), "a longer prefix keeps its item");
         assert_eq!(TypeSelect::find("x", &names, None), None);
         let mut t = TypeSelect::default();
         let t0 = Instant::now();

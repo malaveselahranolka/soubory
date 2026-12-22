@@ -34,7 +34,7 @@ pub struct Find {
     pub total: usize,
     /// Text narrowing the shown place itself (see [`narrows`]), and all of that place's items.
     pub filter: String,
-    all: Vec<Entry>,
+    pub all: Vec<Entry>,
 }
 
 /// The query a tab is showing. Dropped (typed on, left, tab or window closed), it is cancelled.
@@ -331,7 +331,7 @@ pub fn sizes_message(app: &mut App, l: LPARAM) {
         repaint |= changed && k == cur;
         // Sorted by size: the folders move to their places. The shown tab waits for a press,
         // drag or rename to end (flush_deferred), so nothing moves under the pointer or the field.
-        let sorted = t.sort == fsys::SortKey::Size && !matches!(t.loc, Loc::Recents) && !(matches!(t.loc, Loc::Search { .. }) && t.by_rank);
+        let sorted = t.sort == fsys::SortKey::Size && !(matches!(t.loc, Loc::Search { .. }) && t.by_rank);
         if changed && sorted {
             if k == cur {
                 t.resort_pending = true;
@@ -340,6 +340,7 @@ pub fn sizes_message(app: &mut App, l: LPARAM) {
             }
         }
     }
+    app.picked_sum.take();
     app.flush_deferred();
     if repaint {
         app.invalidate();
@@ -613,9 +614,11 @@ fn begin(app: &mut App, from: Loc, text: String, scope: Option<PathBuf>) {
     let was = (t.loc.clone(), t.focused_name());
     t.hist.push(was);
     t.find = Find { from: Some(from), ..Default::default() };
-    t.by_rank = true;
     t.loc = Loc::Search { text, scope };
+    crate::viewstore::enter(t, false);
+    t.groups.clear();
     t.scroll = 0.0;
+    crate::views::reset_columns(app);
     app.relayout();
     run(app);
 }
@@ -693,6 +696,7 @@ fn put(app: &mut App, v: Vec<Entry>) {
     }
     t.sel.focus = focus.and_then(|f| t.entries.iter().position(|e| id(e) == f));
     t.sel.anchor = t.sel.focus;
+    t.deselect_folded();
     app.clamp_scroll();
     app.invalidate();
 }
@@ -927,7 +931,7 @@ pub fn run(app: &mut App) {
     let t = app.tab_mut();
     t.find.total = t.entries.len();
     t.find.running = Some(Running { token: token.clone(), generation, walk });
-    let want_created = t.sort == fsys::SortKey::Created || t.group == crate::groups::GroupKey::Created;
+    let want_created = t.cols.iter().any(|c| c.0 == fsys::SortKey::Created) || t.sort == fsys::SortKey::Created || t.group == crate::groups::GroupKey::Created;
     let order = order(t, folders_first);
     let hub = crate::win::hub().0 as isize;
     std::thread::spawn(move || {
@@ -1102,6 +1106,7 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     if std::mem::take(&mut app.tab_mut().reveal_on_load) {
         app.reveal_focus();
     }
+    app.deselect_folded();
     request_sizes(app);
 }
 
