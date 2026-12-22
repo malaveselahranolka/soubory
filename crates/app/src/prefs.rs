@@ -67,6 +67,10 @@ pub fn load(app: &mut App) {
         };
         match k {
             "show_hidden" => app.prefs.show_hidden = v == "1",
+            "show_protected" => {
+                app.prefs.show_protected = v == "1";
+                crate::fsys::SHOW_PROTECTED.store(v == "1", std::sync::atomic::Ordering::Relaxed);
+            }
             "folders_first" => app.prefs.folders_first = v != "0",
             "show_ext" => app.prefs.show_ext = v != "0",
             "ask_delete" => app.prefs.ask_delete = v == "1",
@@ -168,7 +172,8 @@ fn adopt(app: &mut App, new: Prefs) {
     let old = std::mem::replace(&mut app.prefs, new);
     let p = &app.prefs;
     let sidebar = p.side_hidden != old.side_hidden || p.favorites != old.favorites || p.saved != old.saved;
-    let list = p.show_hidden != old.show_hidden || p.folders_first != old.folders_first;
+    crate::fsys::SHOW_PROTECTED.store(p.show_protected, std::sync::atomic::Ordering::Relaxed);
+    let list = p.show_hidden != old.show_hidden || p.show_protected != old.show_protected || p.folders_first != old.folders_first;
     if p.style != old.style {
         crate::win::restyle(app);
     }
@@ -240,7 +245,8 @@ pub fn save(app: &App) {
     );
     let p = &app.prefs;
     s.push_str(&format!(
-        "show_ext={}\nask_delete={}\nsingle_click={}\nopen_in_tab={}\nlook={}\nshade={}\nclarity={}\n",
+        "show_protected={}\nshow_ext={}\nask_delete={}\nsingle_click={}\nopen_in_tab={}\nlook={}\nshade={}\nclarity={}\n",
+        p.show_protected as u8,
         p.show_ext as u8,
         p.ask_delete as u8,
         p.single_click as u8,

@@ -389,7 +389,7 @@ pub(super) fn subfolders(dir: &Path, hidden: bool) -> Vec<(String, Loc)> {
         .filter(|e| {
             e.metadata().is_ok_and(|m| {
                 let a = m.file_attributes();
-                a & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && (hidden || a & FILE_ATTRIBUTE_HIDDEN.0 == 0)
+                a & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && !crate::fsys::left_out(a, hidden)
             })
         })
         .map(|e| (e.file_name().to_string_lossy().into_owned(), Loc::Folder(e.path())))

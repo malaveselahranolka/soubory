@@ -279,6 +279,8 @@ pub enum Drag {
 #[derive(Clone, PartialEq)]
 pub struct Prefs {
     pub show_hidden: bool,
+    /// Windows' own hidden files too (fsys::left_out).
+    pub show_protected: bool,
     pub folders_first: bool,
     /// File name extensions of ordinary files (shortcuts never show theirs).
     pub show_ext: bool,
@@ -305,6 +307,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Prefs {
             show_hidden: false,
+            show_protected: false,
             folders_first: true,
             show_ext: true,
             ask_delete: false,

@@ -177,6 +177,9 @@ pub fn list(owner: HWND, id: &ShellId, hidden: bool) -> std::result::Result<Vec<
     let mut flags = SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0;
     if hidden {
         flags |= SHCONTF_INCLUDEHIDDEN.0;
+        if crate::fsys::SHOW_PROTECTED.load(std::sync::atomic::Ordering::Relaxed) {
+            flags |= SHCONTF_INCLUDESUPERHIDDEN.0;
+        }
     }
     let mut out = Vec::new();
     unsafe {
