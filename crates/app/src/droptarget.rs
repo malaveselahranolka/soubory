@@ -40,6 +40,8 @@ enum Want {
     /// Into a place without a path: a phone's folder, an archive, the Bin.
     Shell(ShellId),
     Tag(usize),
+    /// Folders among the favourites, before this one.
+    Pin(usize),
 }
 
 struct Cur {
@@ -59,6 +61,8 @@ struct State {
     at: (f32, f32),
     keys: u32,
     allowed: u32,
+    /// The dragged folders, once somebody asked (a disk is).
+    dirs: Option<Vec<PathBuf>>,
 }
 
 thread_local! {
@@ -120,6 +124,7 @@ impl IDropTarget_Impl for Target_Impl {
             s.data = data.clone();
             s.helper = helper.clone();
             s.cur = None;
+            s.dirs = None;
             s.allowed = allowed;
         });
         app.hover = Hit::None;
@@ -207,6 +212,10 @@ impl IDropTarget_Impl for Target_Impl {
                         app.note(&format!("Štítek {name}: {}", count(paths.len())));
                         result = DROPEFFECT_LINK;
                     }
+                }
+                (Want::Pin(at), _) => {
+                    crate::sidebar::pin(app, *at, &dragged_dirs(d));
+                    result = DROPEFFECT_LINK;
                 }
                 (_, Some(t)) => {
                     let mut e = DROPEFFECT(allowed);
@@ -298,7 +307,8 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
     let e = match &want {
         Want::None => 0,
         Want::Tag(_) if allowed & DROPEFFECT_LINK.0 != 0 => DROPEFFECT_LINK.0,
-        Want::Tag(_) => allowed & DROPEFFECT_COPY.0,
+        Want::Pin(_) if allowed & DROPEFFECT_LINK.0 != 0 => DROPEFFECT_LINK.0,
+        Want::Tag(_) | Want::Pin(_) => allowed & DROPEFFECT_COPY.0,
         Want::Path(_) | Want::Shell(_) => {
             if ST.with(|s| s.borrow().cur.as_ref().is_some_and(|c| c.inner.is_some())) {
                 effect.0
@@ -422,6 +432,15 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
         Want::None => (Hit::None, Want::None, None),
         w => (Hit::Empty, w, Some((app.lay.body, true))),
     };
+    if let Some((at, line)) = crate::sidebar::pin_slot(app, x, y)
+        && !ST.with(|s| {
+            let mut s = s.borrow_mut();
+            let data = s.data.clone();
+            s.dirs.get_or_insert_with(|| data.as_ref().map(dragged_dirs).unwrap_or_default()).is_empty()
+        })
+    {
+        return (Hit::None, Want::Pin(at), Some((line, false)));
+    }
     let h = app.hit(x, y);
     match h {
         Hit::Row(i) => {
@@ -478,6 +497,16 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
     }
 }
 
+/// The folders among what is dragged; none when it is a lot or their drive does not answer.
+fn dragged_dirs(d: &IDataObject) -> Vec<PathBuf> {
+    let mut v = hdrop_paths(d);
+    if v.len() > 20 {
+        v.clear();
+    }
+    v.retain(|p| !crate::fsys::hung(p) && p.is_dir());
+    v
+}
+
 /// File paths in a data object (CF_HDROP); empty for virtual items such as a browser's image.
 fn hdrop_paths(d: &IDataObject) -> Vec<PathBuf> {
     let fmt = FORMATETC {
@@ -506,7 +535,7 @@ fn hdrop_paths(d: &IDataObject) -> Vec<PathBuf> {
 
 /// `--dev-drop SRC WHERE HOLD_MS drop|leave [--dev-out FILE]`: drives this drop target the way
 /// OLE would (DragEnter, DragOver every 50 ms, Drop or DragLeave) without synthesizing input.
-/// WHERE is `row:N`, `tag:N` or `empty`. Results go to FILE.
+/// WHERE is `row:N`, `tag:N`, `fav:N` or `empty`. Results go to FILE.
 pub fn dev(app: &mut App, args: &[String]) {
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
     let val = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
@@ -526,6 +555,10 @@ pub fn dev(app: &mut App, args: &[String]) {
         let k = app.side_rows.iter().position(|r| matches!(r, Row::Tag(t) if *t == n)).unwrap_or(0);
         let r = crate::paint::side_row_rect(app, k);
         (r.cx(), r.cy())
+    } else if let Some(n) = at.strip_prefix("fav:").and_then(|n| n.parse::<usize>().ok()) {
+        // The edge above the N-th favourite, or below the last place.
+        let r = crate::sidebar::pin_edge(app, n);
+        (r.cx(), r.y)
     } else {
         let b = app.lay.body;
         (b.cx(), b.b() - 8.0)

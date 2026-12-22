@@ -458,6 +458,11 @@ fn drop_highlight(app: &App, c: &mut Canvas, t: &Theme) {
         c.push_clip(r);
         c.round_stroke(r.inset(2.0, 2.0), 6.0, ring, 2.0);
         c.pop_clip();
+    } else if r.h < 4.0 {
+        // Between two favourites.
+        c.push_clip(app.lay.sidebar);
+        c.round(r, r.h / 2.0, ring);
+        c.pop_clip();
     } else {
         // A row partly under the pinned group header is highlighted only below it.
         let b = app.lay.body;

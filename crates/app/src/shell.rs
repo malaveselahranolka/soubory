@@ -525,6 +525,21 @@ pub fn drag_out(app: &mut App, i: usize) {
     app.invalidate();
 }
 
+/// Drags a favourite to another place among them. Only as a link: dropped elsewhere it makes a
+/// shortcut and never moves the folder.
+pub fn drag_favorite(app: &mut App, p: &Path) {
+    let Some(dobj) = data_object(app.hwnd, &[p.to_path_buf()]) else { return };
+    unsafe {
+        app.drag = crate::app::Drag::Out;
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        let _ = SHDoDragDrop(Some(app.hwnd), &dobj, None, DROPEFFECT_LINK);
+    }
+    app.drag = crate::app::Drag::None;
+    app.pressed = crate::app::Hit::None;
+    app.flush_deferred();
+    app.invalidate();
+}
+
 pub fn timer(_app: &mut App, _id: usize) {}
 
 /// The folder a shortcut points to: Explorer opens it in the same window (a folder verb would

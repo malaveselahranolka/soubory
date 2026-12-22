@@ -124,6 +124,9 @@ impl App {
             Drag::Out => return,
             Drag::None => {}
         }
+        if crate::sidebar::drag(self, x, y) {
+            return;
+        }
         let h = self.hit(x, y);
         if h != self.hover {
             self.hover = h;
