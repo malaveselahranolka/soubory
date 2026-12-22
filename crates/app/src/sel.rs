@@ -79,6 +79,11 @@ impl Selection {
             self.set(i, true);
         }
     }
+    pub fn invert(&mut self) {
+        for i in 0..self.sel.len() {
+            self.set(i, !self.sel[i]);
+        }
+    }
     /// Replaces the selection with a set (rubber band).
     pub fn set_many(&mut self, items: impl IntoIterator<Item = usize>, keep: &[usize]) {
         self.clear();
@@ -209,6 +214,19 @@ mod tests {
         assert_eq!(s.indices(), vec![2, 3, 4, 5, 8, 9]);
         s.extend_to(0, false);
         assert_eq!(s.indices(), (0..=8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn invert_keeps_the_count() {
+        let mut s = Selection::new(5);
+        s.set_many([1, 3], &[]);
+        s.invert();
+        assert_eq!((s.indices(), s.count()), (vec![0, 2, 4], 3));
+        s.invert();
+        assert_eq!((s.indices(), s.count()), (vec![1, 3], 2));
+        let mut none = Selection::new(0);
+        none.invert();
+        assert_eq!(none.count(), 0);
     }
 
     #[test]

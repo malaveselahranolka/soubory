@@ -1,5 +1,5 @@
 //! Persistent preferences in `%LOCALAPPDATA%\fm\prefs.txt` (simple key=value lines).
-use crate::app::{App, Prefs, View};
+use crate::app::{App, Prefs};
 use crate::theme::{Clarity, Look, Shade};
 use std::path::PathBuf;
 
@@ -89,7 +89,6 @@ pub fn load(app: &mut App) {
                     _ => Clarity::Balanced,
                 }
             }
-            "icon_size" => app.prefs.icon_size = v.parse().unwrap_or(64.0f32).clamp(32.0, 256.0),
             "sidebar_w" => {
                 app.sidebar_w = v
                     .parse()
@@ -98,24 +97,7 @@ pub fn load(app: &mut App) {
             }
             "sidebar" => app.side_pref = v != "0",
             "preview" => app.preview_on = v == "1",
-            "view" => {
-                let view = match v {
-                    "icons" => View::Icons,
-                    "columns" => View::Columns,
-                    "gallery" => View::Gallery,
-                    "tiles" => View::Tiles,
-                    _ => View::List,
-                };
-                for t in &mut app.tabs {
-                    t.view = view;
-                }
-            }
-            "group" => {
-                let g = crate::groups::GroupKey::from_pref(v);
-                for t in &mut app.tabs {
-                    t.group = g;
-                }
-            }
+            "view" | "group" | "icon_size" => crate::viewstore::legacy(k, v),
             "window" => {
                 let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
                 if let [l, t, r, b, max] = n[..] {
@@ -156,9 +138,9 @@ pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
     }
     save(app);
     crate::win::for_each_other_app(app.hwnd, |a| {
-        // Its own: the icon size, the window's place, a picker's forced hidden files.
+        // Its own: the window's place, a picker's forced hidden files.
         let forced = a.pick.is_some() && a.prefs.show_hidden;
-        let own = Prefs { icon_size: a.prefs.icon_size, window: a.prefs.window, show_hidden: new.show_hidden || forced, ..new.clone() };
+        let own = Prefs { window: a.prefs.window, show_hidden: new.show_hidden || forced, ..new.clone() };
         adopt(a, own);
     });
 }
@@ -216,27 +198,20 @@ pub fn restore_window(app: &App) -> bool {
 }
 
 pub fn save(app: &App) {
+    crate::viewstore::flush(app.hwnd);
     // A picker's size, place, forced hidden files and file type are not the user's defaults.
     // Nor is what a test run or a run without the user's file shows.
     if app.pick.is_some() || crate::win::dev_run() || UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let view = match app.tab().view {
-        View::Icons => "icons",
-        View::List => "list",
-        View::Columns => "columns",
-        View::Gallery => "gallery",
-        View::Tiles => "tiles",
-    };
     let mut s = format!(
-        "show_hidden={}\nfolders_first={}\nicon_size={}\nsidebar_w={}\nsidebar={}\npreview={}\nview={view}\ngroup={}\n",
+        "show_hidden={}\nfolders_first={}\nsidebar_w={}\nsidebar={}\npreview={}\n{}",
         app.prefs.show_hidden as u8,
         app.prefs.folders_first as u8,
-        app.prefs.icon_size,
         app.sidebar_w,
         app.side_pref as u8,
         app.preview_on as u8,
-        app.tab().group.pref()
+        crate::viewstore::legacy_lines()
     );
     let p = &app.prefs;
     s.push_str(&format!(

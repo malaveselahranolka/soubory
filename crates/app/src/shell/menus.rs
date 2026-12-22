@@ -153,13 +153,7 @@ pub fn background_menu(app: &mut App, pt: POINT) {
         let newcm = add_new_items(m, &dir);
         sep(m);
         append(m, C_TERMINAL, "Otevřít v Terminálu", false, true);
-        append(
-            m,
-            C_SELECT_ALL,
-            "Vybrat vše\tCtrl+A",
-            false,
-            !app.tab().entries.is_empty(),
-        );
+        crate::viewmenu::selection_items(app, m);
         // Shell background extensions ("Open with Code", "Git Bash here"…).
         let bg = background_cm(app.hwnd, &dir);
         let mut bg_ok = false;
@@ -370,6 +364,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         append(m, C_NEW_WINDOW, "Nové okno\tCtrl+N", false, in_folder);
         sep(m);
         crate::viewmenu::view_items(app, m);
+        crate::viewmenu::selection_items(app, m);
         append(
             m,
             C_HIDDEN,

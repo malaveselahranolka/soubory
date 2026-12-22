@@ -25,7 +25,7 @@ impl Pane {
         }
         crate::search::known_sizes(&mut entries, dir);
         let t = app.tab();
-        fsys::sort(&mut entries, t.sort, t.asc, app.prefs.folders_first);
+        crate::listsort::sort_in(&mut entries, dir, t.sort, t.asc, app.prefs.folders_first);
         let n = entries.len();
         Pane { dir: dir.to_path_buf(), entries, sel: Selection::new(n), scroll: 0.0, icon_idx: vec![i32::MIN; n] }
     }

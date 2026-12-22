@@ -71,9 +71,7 @@ impl App {
         }
         if let Some(h) = l.header {
             if h.contains(x, y) {
-                return crate::paint::header_hit(self, x)
-                    .map(Hit::Header)
-                    .unwrap_or(Hit::Empty);
+                return if self.tab().view == View::List { crate::columns::hit(self, x) } else { Hit::Empty };
             }
         }
         if l.status.contains(x, y) {
@@ -140,6 +138,7 @@ impl App {
                 return;
             }
             Drag::Scroll { .. } => return self.bar_drag(x, y),
+            Drag::ColWidth { .. } | Drag::ColMove { .. } => return crate::columns::drag(self, x),
             Drag::Page { .. } => return,
             Drag::Out => return,
             Drag::None => {}
@@ -286,6 +285,7 @@ impl App {
                 self.drag = Drag::Slider;
                 crate::paint::slider_set(self, x);
             }
+            Hit::Header(_) | Hit::HeaderEdge(_) => return crate::columns::press(self, h, x),
             Hit::Search => crate::win::focus_search(self),
             Hit::Scroll(a) => return self.bar_down(a, x, y, shift),
             _ => {}
@@ -299,6 +299,13 @@ impl App {
         let was = std::mem::replace(&mut self.drag, Drag::None);
         let h = self.hit(x, y);
         let pressed = std::mem::take(&mut self.pressed);
+        if matches!(was, Drag::Slider) {
+            crate::viewstore::record(self);
+        }
+        if crate::columns::release(self, &was) {
+            self.invalidate();
+            return self.flush_deferred();
+        }
         if let (Drag::Pending { up, .. }, Some(f)) = (was, self.tab().sel.focus) {
             // No drag came of it: a click on an already selected item changes the selection now.
             let sel = &mut self.tab_mut().sel;
@@ -384,13 +391,7 @@ impl App {
                 let loc = self.tab().loc.clone();
                 self.new_tab(loc);
             }
-            Hit::Header(c) => match c {
-                Col::Name => self.set_sort(SortKey::Name),
-                Col::Modified => self.set_sort(SortKey::Modified),
-                Col::Size => self.set_sort(SortKey::Size),
-                Col::Kind => self.set_sort(SortKey::Kind),
-                Col::Location => {}
-            },
+            Hit::Header(c) => self.set_sort(c),
             Hit::Batch(code) => {
                 self.eat_dblclk = true;
                 crate::batch::click(self, code)
@@ -427,6 +428,7 @@ impl App {
                 self.invalidate();
             }
             Hit::Row(i) => self.open(i, false),
+            Hit::HeaderEdge(c) => crate::columns::fit(self, c),
             Hit::Drag => crate::win::caption(self, Cap::Max),
             Hit::Empty if self.lay.tabs.is_some_and(|t| t.contains(x, y)) => {
                 let loc = self.tab().loc.clone();
@@ -451,6 +453,13 @@ impl App {
 
     pub fn right_click(&mut self, x: f32, y: f32, screen: POINT) {
         let mut h = self.hit(x, y);
+        if self.tab().view == View::List && self.lay.header.is_some_and(|r| r.contains(x, y)) {
+            let over = match h {
+                Hit::Header(c) | Hit::HeaderEdge(c) => Some(c),
+                _ => None,
+            };
+            return crate::columns::menu(self, over, screen);
+        }
         // Another column becomes the active one first, with the item (or nothing) selected in it.
         match h {
             Hit::ColRow(k, r) => {

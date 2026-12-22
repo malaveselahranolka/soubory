@@ -63,27 +63,39 @@ pub struct Ctx {
     pub key: GroupKey,
     pub sort: SortKey,
     pub asc: bool,
-    /// The list is in its own order (search relevance, Recents), not sorted by `sort`.
+    /// The groups' own direction; None follows the sort or the key's natural one.
+    pub group_asc: Option<bool>,
+    /// The list is in its own order (search relevance), not sorted by `sort`.
     pub ranked: bool,
     pub folders_first: bool,
     pub today: Day,
 }
 
+pub fn ctx(t: &crate::app::Tab, folders_first: bool) -> Ctx {
+    let ranked = matches!(t.loc, crate::app::Loc::Search { .. }) && t.by_rank;
+    Ctx { key: t.group, sort: t.sort, asc: t.asc, group_asc: t.group_asc, ranked, folders_first, today: today() }
+}
+
 /// Groups a tab's freshly loaded entries (icon and list views only). Call it before the tab's
 /// selection and icon cache are rebuilt for the new order.
 pub fn apply(t: &mut crate::app::Tab, folders_first: bool) {
-    use crate::app::Loc;
     t.groups.clear();
-    // Drives in "Tento počítač" are not grouped (all would share one kind).
-    if t.group == GroupKey::None || !t.view.shows_groups() || matches!(t.loc, Loc::Computer) {
-        return;
+    if wanted(t) {
+        let (ctx, dir) = (ctx(t, folders_first), t.dir());
+        t.groups = make(&mut t.entries, &ctx, &dir);
     }
-    let ranked = matches!(t.loc, Loc::Recents) || (matches!(t.loc, Loc::Search { .. }) && t.by_rank);
-    let ctx = Ctx { key: t.group, sort: t.sort, asc: t.asc, ranked, folders_first, today: today() };
-    let dir = t.dir();
+}
+
+/// Drives in "Tento počítač" are not grouped (all would share one kind).
+pub fn wanted(t: &crate::app::Tab) -> bool {
+    t.group != GroupKey::None && t.view.shows_groups() && !matches!(t.loc, crate::app::Loc::Computer)
+}
+
+/// Any thread: big folders are grouped where they are sorted.
+pub fn make(entries: &mut Vec<Entry>, ctx: &Ctx, dir: &std::path::Path) -> Vec<Group> {
     let when = |ft: u64| fsys::local_time(ft).map(|st| day(&st));
-    let mask = |e: &Entry| crate::tags::mask(&e.path_in(&dir));
-    t.groups = arrange(&mut t.entries, &ctx, &when, &mask);
+    let mask = |e: &Entry| crate::tags::mask(&e.path_in(dir));
+    arrange(entries, ctx, &when, &mask)
 }
 
 fn day(st: &windows::Win32::Foundation::SYSTEMTIME) -> Day {
@@ -156,6 +168,21 @@ fn tag_bucket(mask: u8) -> Bucket {
     }
 }
 
+/// The direction the groups go in. Each key's natural one is its sort's default (dates and sizes
+/// newest and largest first); sorting by the same column turns it, and the user's own choice wins.
+pub fn groups_ascend(ctx: &Ctx) -> bool {
+    let (same, natural_desc) = match ctx.key {
+        _ if ctx.ranked => (false, matches!(ctx.key, GroupKey::Modified | GroupKey::Created | GroupKey::Size)),
+        GroupKey::Name => (ctx.sort == SortKey::Name, false),
+        GroupKey::Kind => (ctx.sort == SortKey::Kind, false),
+        GroupKey::Modified => (ctx.sort == SortKey::Modified, true),
+        GroupKey::Created => (ctx.sort == SortKey::Created, true),
+        GroupKey::Size => (ctx.sort == SortKey::Size, true),
+        GroupKey::Tags | GroupKey::None => (false, false),
+    };
+    ctx.group_asc.unwrap_or(if same { ctx.asc } else { !natural_desc })
+}
+
 /// Reorders `entries` (already in the tab's sort order) so each group is contiguous, keeping the
 /// order inside a group, and returns the groups in display order. `when` gives an entry's local
 /// day for the date keys, `mask` its tags.
@@ -193,18 +220,7 @@ pub fn arrange(
             x.rank = rank[&x.label];
         }
     }
-    // Each key's natural direction is its sort's default (dates and sizes newest/largest first);
-    // sorting by the same column flips it.
-    let (same, natural_desc) = match ctx.key {
-        _ if ctx.ranked => (false, matches!(ctx.key, GroupKey::Modified | GroupKey::Created | GroupKey::Size)),
-        GroupKey::Name => (ctx.sort == SortKey::Name, false),
-        GroupKey::Kind => (ctx.sort == SortKey::Kind, false),
-        GroupKey::Modified => (ctx.sort == SortKey::Modified, true),
-        GroupKey::Created => (ctx.sort == SortKey::Created, true),
-        GroupKey::Size => (ctx.sort == SortKey::Size, true),
-        GroupKey::Tags | GroupKey::None => (false, false),
-    };
-    let desc = if same { !ctx.asc } else { natural_desc };
+    let desc = !groups_ascend(ctx);
     let order = |x: &Bucket, y: &Bucket| -> Ordering {
         x.pin.cmp(&y.pin).then_with(|| if desc { y.rank.cmp(&x.rank) } else { x.rank.cmp(&y.rank) })
     };
@@ -362,7 +378,7 @@ mod tests {
     }
 
     fn ctx(key: GroupKey) -> Ctx {
-        Ctx { key, sort: SortKey::Name, asc: true, ranked: false, folders_first: true, today: (1000, 2026, 11) }
+        Ctx { key, sort: SortKey::Name, asc: true, group_asc: None, ranked: false, folders_first: true, today: (1000, 2026, 11) }
     }
 
     fn labels(g: &[Group]) -> Vec<(&str, usize, usize)> {

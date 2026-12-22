@@ -1,0 +1,480 @@
+//! The list's columns. A column and a sort key are one thing ([`SortKey`]): whatever can be shown
+//! sorts, and the other way round. A tab's set is empty until the user changes it; the place's
+//! own set applies then.
+use crate::app::{App, Drag, Hit, Loc};
+use crate::fsys::{self, Entry, SortKey as Col};
+use crate::gfx::Font;
+use crate::layout;
+use crate::shell::*;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// Columns with their widths, the name first. The name's 0 means the rest of the window.
+pub type Set = Vec<(Col, f32)>;
+
+const MIN_W: f32 = 48.0;
+const MAX_W: f32 = 1200.0;
+/// Room on each side of a header edge where it can be dragged.
+const EDGE: f32 = 4.0;
+
+struct Def {
+    col: Col,
+    /// In views.txt.
+    id: &'static str,
+    title: &'static str,
+    /// In menus ("Řadit podle").
+    menu: &'static str,
+    w: f32,
+}
+
+const fn def(col: Col, id: &'static str, title: &'static str, menu: &'static str, w: f32) -> Def {
+    Def { col, id, title, menu, w }
+}
+
+/// Menu order.
+const DEFS: [Def; 10] = [
+    def(Col::Name, "name", "Název", "Název", 0.0),
+    def(Col::Modified, "modified", "Změněno", "Datum změny", 150.0),
+    def(Col::Created, "created", "Vytvořeno", "Datum vytvoření", 150.0),
+    def(Col::Size, "size", "Velikost", "Velikost", 92.0),
+    def(Col::Kind, "kind", "Druh", "Druh", 150.0),
+    def(Col::Ext, "ext", "Přípona", "Přípona", 84.0),
+    def(Col::Tags, "tags", "Štítky", "Štítky", 96.0),
+    def(Col::Location, "location", "Umístění", "Umístění", 220.0),
+    def(Col::Opened, "opened", "Otevřeno", "Naposledy otevřeno", 150.0),
+    def(Col::Free, "free", "Volné místo", "Volné místo", 110.0),
+];
+
+fn def_of(col: Col) -> &'static Def {
+    DEFS.iter().find(|d| d.col == col).unwrap_or(&DEFS[0])
+}
+
+pub fn id(col: Col) -> &'static str {
+    def_of(col).id
+}
+
+pub fn from_id(s: &str) -> Option<Col> {
+    DEFS.iter().find(|d| d.id == s).map(|d| d.col)
+}
+
+pub fn title(loc: &Loc, col: Col) -> &'static str {
+    // A drive's size is what it can hold.
+    if col == Col::Size && *loc == Loc::Computer { "Celková velikost" } else { def_of(col).title }
+}
+
+pub fn menu_title(loc: &Loc, col: Col) -> &'static str {
+    if col == Col::Size && *loc == Loc::Computer { "Celková velikost" } else { def_of(col).menu }
+}
+
+/// Numbers stand at the right edge.
+pub fn right_aligned(col: Col) -> bool {
+    matches!(col, Col::Size | Col::Free)
+}
+
+/// The direction a first click sorts in: dates and sizes newest and largest first.
+pub fn natural_asc(col: Col) -> bool {
+    !matches!(col, Col::Modified | Col::Created | Col::Size | Col::Opened | Col::Free)
+}
+
+/// The columns that mean something in this place, in menu order.
+pub fn choices(app: &App) -> Vec<Col> {
+    let t = app.tab();
+    let listed = matches!(t.loc, Loc::Search { .. } | Loc::Recents | Loc::Tag(_)) || has_origin(app);
+    DEFS.iter()
+        .map(|d| d.col)
+        .filter(|c| match t.loc {
+            Loc::Computer => matches!(c, Col::Name | Col::Kind | Col::Size | Col::Free),
+            _ => match c {
+                Col::Location => listed,
+                Col::Opened => t.loc == Loc::Recents,
+                Col::Free => false,
+                _ => true,
+            },
+        })
+        .collect()
+}
+
+/// The Recycle Bin: its items say where they were deleted from.
+fn has_origin(app: &App) -> bool {
+    app.tab().entries.first().is_some_and(|e| e.origin.is_some())
+}
+
+/// The place's own columns.
+fn defaults(app: &App) -> Set {
+    let cols: &[Col] = match app.tab().loc {
+        Loc::Computer => &[Col::Name, Col::Kind, Col::Size, Col::Free],
+        Loc::Recents => &[Col::Name, Col::Location, Col::Opened, Col::Size, Col::Kind],
+        Loc::Search { .. } | Loc::Tag(_) => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
+        _ if has_origin(app) => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
+        _ => &[Col::Name, Col::Modified, Col::Size, Col::Kind],
+    };
+    cols.iter().map(|&c| (c, width(app, c))).collect()
+}
+
+fn width(app: &App, col: Col) -> f32 {
+    // "Celková velikost" needs more room than "Velikost".
+    if col == Col::Size && app.tab().loc == Loc::Computer { 130.0 } else { def_of(col).w }
+}
+
+/// What the list shows now. The place's own set drops columns from the right in a narrow window
+/// (Finder does the same); the user's own set stays whole and the list scrolls sideways.
+pub fn shown(app: &App) -> Set {
+    if !app.tab().cols.is_empty() {
+        return app.tab().cols.clone();
+    }
+    let mut budget = app.lay.body.w - 260.0;
+    let mut v = defaults(app);
+    v.retain(|(c, w)| {
+        if *c == Col::Name {
+            return true;
+        }
+        budget -= w;
+        budget >= 0.0
+    });
+    v
+}
+
+/// Column rects on the screen: (column, x, width).
+pub fn rects(app: &App) -> Vec<(Col, f32, f32)> {
+    let b = app.lay.body;
+    layout::columns(b.x - app.tab().scroll_x, b.w, &shown(app))
+}
+
+/// The user's set from now on, with every width as it is on the screen.
+fn own(app: &mut App) -> &mut Set {
+    let now: Set = rects(app).into_iter().map(|(c, _, w)| (c, w)).collect();
+    let t = app.tab_mut();
+    t.cols = now;
+    &mut t.cols
+}
+
+// ---- cells ----------------------------------------------------------------------------------------------
+
+/// The folder an item of a list from many places is in.
+pub fn location(e: &Entry) -> String {
+    e.origin.clone().unwrap_or_else(|| e.full.as_ref().and_then(|p| p.parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+/// A cell's text; the name and the tags are drawn by the list itself.
+pub fn text(e: &Entry, col: Col) -> String {
+    match col {
+        Col::Name | Col::Tags => String::new(),
+        Col::Modified => fsys::format_date(e.modified),
+        Col::Created => fsys::format_date(e.created),
+        // Folders: their size from the index once it has reported it.
+        Col::Size if !e.size_known() => "—".into(),
+        Col::Size => fsys::format_size(e.size),
+        Col::Kind => fsys::kind_name(e),
+        Col::Ext => e.ext().to_lowercase(),
+        Col::Location => location(e),
+        Col::Opened => e.full.as_ref().map_or_else(String::new, |p| fsys::format_date(crate::facts::opened(p))),
+        Col::Free => e.full.as_ref().and_then(|p| crate::facts::free(p)).map_or_else(|| "—".into(), fsys::format_size),
+    }
+}
+
+// ---- the header with the mouse ---------------------------------------------------------------------------
+
+pub fn hit(app: &App, x: f32) -> Hit {
+    let cols = rects(app);
+    // The edge belongs to the column on its left.
+    if let Some((c, ..)) = cols.iter().rev().find(|(_, cx, cw)| (x - cx - cw).abs() <= EDGE) {
+        return Hit::HeaderEdge(*c);
+    }
+    cols.iter().find(|(_, cx, cw)| x >= *cx && x < cx + cw).map_or(Hit::Empty, |c| Hit::Header(c.0))
+}
+
+pub fn press(app: &mut App, h: Hit, x: f32) {
+    match h {
+        Hit::HeaderEdge(col) => {
+            let w = rects(app).iter().find(|c| c.0 == col).map_or(0.0, |c| c.2);
+            app.drag = Drag::ColWidth { col, start_x: x, start_w: w, moved: false };
+        }
+        Hit::Header(col) => app.drag = Drag::ColMove { col, start_x: x, x, moved: false },
+        _ => {}
+    }
+}
+
+pub fn drag(app: &mut App, px: f32) {
+    match &mut app.drag {
+        Drag::ColWidth { col, start_x, start_w, moved } => {
+            let (col, w) = (*col, (*start_w + px - *start_x).clamp(MIN_W, MAX_W).round());
+            if !*moved && (px - *start_x).abs() < 1.0 {
+                return;
+            }
+            // From the first move all widths are fixed: with the name filling the window, the
+            // edge would run away from the pointer.
+            if !std::mem::replace(moved, true) {
+                own(app);
+            }
+            if let Some(c) = app.tab_mut().cols.iter_mut().find(|c| c.0 == col) {
+                c.1 = w;
+            }
+            app.clamp_scroll();
+        }
+        Drag::ColMove { col, start_x, x, moved } => {
+            // The name stays first.
+            *moved |= (px - *start_x).abs() > 4.0 && *col != Col::Name;
+            *x = px;
+        }
+        _ => return,
+    }
+    app.invalidate();
+}
+
+/// Where a dragged header would land: the index in the set, and its line's x.
+fn landing(app: &App, x: f32) -> (usize, f32) {
+    let cols = rects(app);
+    let k = cols.iter().skip(1).take_while(|(_, cx, cw)| x > cx + cw / 2.0).count() + 1;
+    (k, cols.get(k).map_or_else(|| cols.last().map_or(0.0, |c| c.1 + c.2), |c| c.1))
+}
+
+/// The dragged header and where it would go, for the painter.
+pub fn moving(app: &App) -> Option<(Col, f32, f32)> {
+    match app.drag {
+        Drag::ColMove { col, start_x, x, moved: true } => {
+            let from = rects(app).iter().find(|c| c.0 == col)?.1;
+            Some((col, from + x - start_x, landing(app, x).1))
+        }
+        _ => None,
+    }
+}
+
+/// The button is up. True when it was a drag, so the header is not clicked too.
+pub fn release(app: &mut App, was: &Drag) -> bool {
+    match *was {
+        Drag::ColWidth { moved, .. } => {
+            if moved {
+                crate::viewstore::record(app);
+            }
+            true
+        }
+        Drag::ColMove { col, x, moved, .. } => {
+            if moved {
+                let (to, _) = landing(app, x);
+                let set = keep_flexible(app);
+                if let Some(from) = set.iter().position(|c| c.0 == col) {
+                    let c = set.remove(from);
+                    set.insert(if to > from { to - 1 } else { to }.clamp(1, set.len()), c);
+                }
+                crate::viewstore::record(app);
+            }
+            moved
+        }
+        _ => false,
+    }
+}
+
+/// The user's set from now on, the name still filling the window if it does.
+fn keep_flexible(app: &mut App) -> &mut Set {
+    let now = shown(app);
+    let t = app.tab_mut();
+    t.cols = now;
+    &mut t.cols
+}
+
+/// The width a column needs for its title and what it shows. A big folder is measured around
+/// what is on the screen: no one waits for 100 000 names.
+fn fitting(app: &App, col: Col) -> f32 {
+    let t = app.tab();
+    let Some(g) = app.gfx() else { return width(app, col) };
+    let head = g.measure(title(&t.loc, col), Font::Small) + 34.0 + if col == Col::Name { 28.0 } else { 0.0 };
+    const MOST: usize = 1000;
+    let from = app.visible_items().start.saturating_sub(MOST / 2).min(t.entries.len().saturating_sub(MOST));
+    let dir = t.dir();
+    let mut w = head;
+    for e in t.entries.iter().skip(from).take(MOST) {
+        w = w.max(match col {
+            Col::Name => {
+                let tags = crate::tags::mask(&e.path_in(&dir)).count_ones() as f32;
+                let mark = if crate::paint::cloud_glyph(e).is_some() { 22.0 } else { 0.0 };
+                g.measure(e.shown(app.prefs.show_ext), Font::Body) + 40.0 + mark + if tags > 0.0 { 16.0 + 6.0 * tags } else { 0.0 }
+            }
+            Col::Tags => 24.0 + 6.0 * crate::tags::mask(&e.path_in(&dir)).count_ones() as f32,
+            _ => g.measure(&text(e, col), Font::Body) + if right_aligned(col) { 30.0 } else { 20.0 },
+        });
+    }
+    w.ceil().clamp(MIN_W, MAX_W)
+}
+
+/// Double-click on an edge.
+pub fn fit(app: &mut App, col: Col) {
+    let w = fitting(app, col);
+    if let Some(c) = own(app).iter_mut().find(|c| c.0 == col) {
+        c.1 = w;
+    }
+    done(app);
+}
+
+fn done(app: &mut App) {
+    app.clamp_scroll();
+    crate::viewstore::record(app);
+    app.invalidate();
+}
+
+/// Shows or hides a column. A new one goes where its place's menu order puts it, at the end when
+/// the user has moved columns around.
+pub fn toggle(app: &mut App, col: Col) {
+    let w = width(app, col);
+    let set = keep_flexible(app);
+    match set.iter().position(|c| c.0 == col) {
+        Some(k) => {
+            set.remove(k);
+        }
+        None => set.push((col, w)),
+    }
+    let shown = set.iter().any(|c| c.0 == col);
+    done(app);
+    // Creation dates are not in the index; the search fetches them when they are shown.
+    if shown && col == Col::Created && matches!(app.tab().loc, Loc::Search { .. }) {
+        crate::search::run(app);
+    }
+}
+
+/// Right-click on the header.
+pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
+    const FIT: u32 = 1;
+    const FIT_ALL: u32 = 2;
+    const RESET: u32 = 3;
+    const COL0: u32 = 10;
+    let cols = choices(app);
+    let set = shown(app);
+    let cmd = unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        if over.is_some() {
+            append(m, FIT, "Přizpůsobit šířku sloupce", false, true);
+        }
+        append(m, FIT_ALL, "Přizpůsobit šířku všech sloupců", false, true);
+        sep(m);
+        for (k, c) in cols.iter().enumerate() {
+            append(m, COL0 + k as u32, title(&app.tab().loc, *c), set.iter().any(|s| s.0 == *c), *c != Col::Name);
+        }
+        sep(m);
+        append(m, RESET, "Výchozí sloupce", false, !app.tab().cols.is_empty());
+        let cmd = track(app, m, pt);
+        let _ = DestroyMenu(m);
+        cmd
+    };
+    match cmd {
+        FIT => over.into_iter().for_each(|c| fit(app, c)),
+        FIT_ALL => {
+            let set = shown(app).iter().map(|c| (c.0, fitting(app, c.0))).collect();
+            app.tab_mut().cols = set;
+            done(app);
+        }
+        RESET => {
+            app.tab_mut().cols.clear();
+            done(app);
+        }
+        c if c >= COL0 => cols.get((c - COL0) as usize).into_iter().for_each(|&c| toggle(app, c)),
+        _ => {}
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::View;
+    use std::path::PathBuf;
+
+    fn app_with(names: &[&str]) -> App {
+        // The renderer (it measures the names) needs COM.
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let mut app = App::new(Loc::Folder(PathBuf::from(r"Q:\sloupce")));
+        app.offscreen = true;
+        let t = app.tab_mut();
+        t.entries = names.iter().map(|n| Entry { name: n.to_string(), is_dir: false, size: 5000, modified: 133_000_000_000_000_000, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false }).collect();
+        t.icon_idx = vec![i32::MIN; names.len()];
+        t.sel = crate::sel::Selection::new(names.len());
+        (t.error, t.loading, t.view) = (None, false, View::List);
+        app.relayout();
+        app
+    }
+
+    fn edge(app: &App, col: Col) -> f32 {
+        let c = rects(app).into_iter().find(|c| c.0 == col).unwrap();
+        c.1 + c.2
+    }
+
+    #[test]
+    fn an_edge_follows_the_pointer_and_the_list_scrolls_sideways() {
+        let mut app = app_with(&["a.txt", "b.txt"]);
+        let y = app.lay.header.unwrap().cy();
+        let x = edge(&app, Col::Modified);
+        assert_eq!(app.hit(x, y), Hit::HeaderEdge(Col::Modified));
+        app.mouse_down(x, y, false, false);
+        for step in [10.0, 200.0, 400.0f32] {
+            app.mouse_move(x + step, y);
+            assert_eq!(edge(&app, Col::Modified), x + step);
+        }
+        app.mouse_up(x + 400.0, y, false, false);
+        assert!(app.tab().sort == Col::Name && app.tab().asc, "a drag is no click");
+        assert!(crate::paint::list_width(&app) > app.lay.body.w + 300.0);
+        app.tab_mut().scroll_x = f32::MAX;
+        app.clamp_scroll();
+        assert!((edge(&app, Col::Kind) + layout::INSET - app.lay.body.r()).abs() < 0.01, "the last column comes into view");
+        // Never narrower than a handle to pull it back by.
+        app.tab_mut().cols.clear();
+        app.clamp_scroll();
+        let x = edge(&app, Col::Size);
+        app.mouse_down(x, y, false, false);
+        app.mouse_move(x - 900.0, y);
+        app.mouse_up(x - 900.0, y, false, false);
+        assert_eq!(app.tab().cols.iter().find(|c| c.0 == Col::Size).unwrap().1, MIN_W);
+    }
+
+    #[test]
+    fn a_header_moves_and_a_click_sorts() {
+        let mut app = app_with(&["a.txt", "b.txt"]);
+        let y = app.lay.header.unwrap().cy();
+        let mid = |app: &App, c: Col| rects(app).iter().find(|x| x.0 == c).map(|x| x.1 + x.2 / 2.0).unwrap();
+        let order = |app: &App| shown(app).iter().map(|c| c.0).collect::<Vec<_>>();
+        let (from, to) = (mid(&app, Col::Kind), mid(&app, Col::Modified) - 10.0);
+        app.mouse_down(from, y, false, false);
+        app.mouse_move(from - 2.0, y);
+        assert!(moving(&app).is_none());
+        app.mouse_move(to, y);
+        assert!(moving(&app).is_some());
+        app.mouse_up(to, y, false, false);
+        assert_eq!(order(&app), [Col::Name, Col::Kind, Col::Modified, Col::Size]);
+        assert_eq!(app.tab().sort, Col::Name);
+        assert_eq!(app.tab().cols[0].1, 0.0, "the name still fills the window");
+        // The name stays first, and nothing goes before it.
+        let (from, to) = (mid(&app, Col::Name), mid(&app, Col::Size));
+        app.mouse_down(from, y, false, false);
+        app.mouse_move(to, y);
+        app.mouse_up(to, y, false, false);
+        let from = mid(&app, Col::Size);
+        app.mouse_down(from, y, false, false);
+        app.mouse_move(app.lay.body.x + 5.0, y);
+        app.mouse_up(app.lay.body.x + 5.0, y, false, false);
+        assert_eq!(order(&app), [Col::Name, Col::Size, Col::Kind, Col::Modified]);
+        let x = mid(&app, Col::Size);
+        for asc in [false, true, false] {
+            app.mouse_down(x, y, false, false);
+            app.mouse_up(x, y, false, false);
+            assert_eq!((app.tab().sort, app.tab().asc), (Col::Size, asc));
+        }
+    }
+
+    #[test]
+    fn fitting_shows_the_whole_name_and_columns_come_and_go() {
+        let long = "Velmi dlouhý název souboru, který se do sloupce jen tak nevejde, protože je opravdu dlouhý a pokračuje dál a dál.txt";
+        let mut app = app_with(&["a.txt", long]);
+        fit(&mut app, Col::Name);
+        let w = app.tab().cols[0].1;
+        let text = app.gfx().unwrap().measure(long, Font::Body);
+        assert!(w >= text + 36.0 && w < text + 60.0, "{w} for {text}");
+        toggle(&mut app, Col::Created);
+        assert_eq!(shown(&app).last().unwrap().0, Col::Created);
+        toggle(&mut app, Col::Modified);
+        assert!(!shown(&app).iter().any(|c| c.0 == Col::Modified));
+        let all = choices(&app);
+        assert!(all.contains(&Col::Ext) && !all.contains(&Col::Location) && !all.contains(&Col::Free));
+        for c in all.into_iter().filter(|c| *c != Col::Name) {
+            assert_eq!(from_id(id(c)), Some(c));
+        }
+    }
+}

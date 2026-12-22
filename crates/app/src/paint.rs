@@ -1,6 +1,7 @@
 //! Painting of the whole window, plus the geometry helpers hit-testing shares with it.
 use crate::app::{App, Cap, Drag, Focus, Hit, Loc, View};
-use crate::fsys::{self, SortKey};
+use crate::columns;
+use crate::fsys;
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
 use crate::layout::{self, Col, INSET, SIDE_ROW};
@@ -742,91 +743,55 @@ pub fn popover(c: &mut Canvas, t: &Theme, r: Rect) {
 
 // ---- list view --------------------------------------------------------------------------------------
 
-pub fn list_cols(app: &App) -> Vec<(Col, f32)> {
-    let mut v = vec![(Col::Name, 0.0)];
-    if matches!(
-        app.tab().loc,
-        Loc::Search { .. } | Loc::Recents | Loc::Tag(_)
-    ) || app.tab().entries.iter().take(1).any(|e| e.origin.is_some())
-    {
-        v.push((Col::Location, 220.0));
-    }
-    v.push((Col::Modified, 150.0));
-    v.push((Col::Size, 92.0));
-    v.push((Col::Kind, 150.0));
-    // Drop optional columns on narrow windows, kind first (Finder does the same).
-    let mut budget = app.lay.body.w - 260.0;
-    v.retain(|(c, w)| {
-        if *c == Col::Name {
-            return true;
-        }
-        budget -= w;
-        budget >= 0.0
-    });
-    v
-}
-
-fn col_layout(app: &App) -> Vec<(Col, f32, f32)> {
-    let b = app.lay.body;
-    layout::columns(b.x - app.tab().scroll_x, b.w, &list_cols(app))
-}
-
 /// The list's rows: at least the view's width, more when its columns need it.
 pub fn list_width(app: &App) -> f32 {
-    let cols: f32 = layout::columns(0.0, app.lay.body.w, &list_cols(app)).iter().map(|c| c.2).sum();
+    let cols: f32 = layout::columns(0.0, app.lay.body.w, &columns::shown(app)).iter().map(|c| c.2).sum();
     (cols + 2.0 * INSET).max(app.lay.body.w)
 }
 
 pub fn name_col_width(app: &App) -> f32 {
-    col_layout(app).first().map(|c| c.2).unwrap_or(200.0)
-}
-
-pub fn header_hit(app: &App, x: f32) -> Option<Col> {
-    col_layout(app)
-        .into_iter()
-        .find(|(_, cx, cw)| x >= *cx && x < cx + cw)
-        .map(|c| c.0)
+    columns::rects(app).first().map(|c| c.2).unwrap_or(200.0)
 }
 
 fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
     let tab = app.tab();
-    for (k, (col, cx, cw)) in col_layout(app).into_iter().enumerate() {
+    c.hline(h.x, h.r(), h.b() - 1.0 / c.scale, t.edge);
+    // Columns wider than the window scroll sideways under the card's edges.
+    c.push_clip(h);
+    let ranked = matches!(tab.loc, Loc::Search { .. }) && tab.by_rank;
+    let moving = columns::moving(app);
+    for (k, (col, cx, cw)) in columns::rects(app).into_iter().enumerate() {
         let r = Rect::new(cx, h.y, cw, h.h);
         if app.hover == Hit::Header(col) {
             c.round(r.inset(2.0, 3.0), 5.0, t.hover);
         }
-        let ranked = matches!(tab.loc, Loc::Search { .. }) && tab.by_rank;
-        let sorted = !ranked && match col {
-            Col::Name => tab.sort == SortKey::Name,
-            Col::Modified => tab.sort == SortKey::Modified,
-            Col::Size => tab.sort == SortKey::Size,
-            Col::Kind => tab.sort == SortKey::Kind,
-            Col::Location => false,
-        };
-        let right = col == Col::Size;
-        let pad = if col == Col::Name { 28.0 } else { 8.0 };
-        let tr = Rect::new(r.x + pad, r.y, r.w - pad - 22.0, r.h);
-        let ink = if sorted { t.ink } else { t.ink2 };
-        c.text(
-            col.title(),
-            tr,
-            if sorted { Font::Small } else { Font::Small },
-            ink,
-            if right { Align::End } else { Align::Start },
-        );
-        if sorted {
-            let gx = if right {
-                tr.r() + 2.0
-            } else {
-                tr.x + c.measure(col.title(), Font::Small) + 4.0
-            };
-            c.icon(if tab.asc { g::UP } else { g::DOWN }, crate::phosphor::Weight::Bold, Rect::new(gx, r.y, 14.0, r.h), 10.0, t.ink2);
-        }
+        let sorted = !ranked && tab.sort == col;
+        header_cell(c, t, r, columns::title(&tab.loc, col), col, sorted.then_some(tab.asc), moving.is_some_and(|m| m.0 == col));
         if k > 0 {
             c.vline(r.x, r.y + 8.0, r.b() - 8.0, t.edge);
         }
     }
-    c.hline(h.x, h.r(), h.b() - 1.0 / c.scale, t.edge);
+    if let Some((col, x, line)) = moving {
+        let w = columns::rects(app).iter().find(|c| c.0 == col).map_or(0.0, |c| c.2);
+        let r = Rect::new(x, h.y, w, h.h);
+        c.round(r.inset(2.0, 3.0), 5.0, over(t.hover, t.card));
+        header_cell(c, t, r, columns::title(&tab.loc, col), col, None, false);
+        c.round(Rect::new(line - 1.0, h.y + 4.0, 2.0, h.h - 8.0), 1.0, t.accent_glyph);
+    }
+    c.pop_clip();
+}
+
+/// A column's title with the arrow of the sorting. One being dragged away is faint.
+fn header_cell(c: &mut Canvas, t: &Theme, r: Rect, title: &str, col: Col, sorted: Option<bool>, faint: bool) {
+    let right = columns::right_aligned(col);
+    let pad = if col == Col::Name { 28.0 } else { 8.0 };
+    let tr = Rect::new(r.x + pad, r.y, (r.w - pad - 22.0).max(0.0), r.h);
+    let ink = if faint { t.ink3 } else if sorted.is_some() { t.ink } else { t.ink2 };
+    c.text(title, tr, Font::Small, ink, if right { Align::End } else { Align::Start });
+    if let Some(asc) = sorted {
+        let gx = if right { tr.r() + 2.0 } else { tr.x + c.measure(title, Font::Small).min(tr.w) + 4.0 };
+        c.icon(if asc { g::UP } else { g::DOWN }, crate::phosphor::Weight::Bold, Rect::new(gx, r.y, 14.0, r.h), 10.0, t.ink2);
+    }
 }
 
 /// fm's own icon for `e` in the current tab, or None where the shell's icon stays: programs,
@@ -912,7 +877,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         empty_state(app, c, t, b);
         return;
     }
-    let cols = col_layout(app);
+    let cols = columns::rects(app);
     let (sel_fill, sel_ink) = sel_colors(app, t);
     let renaming = crate::win::renaming_index(app);
     let geo_groups = app.shown_groups().to_vec();
@@ -994,46 +959,19 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                         c.text(e.shown(app.prefs.show_ext), nr, Font::Body, with_alpha(ink, dim), Align::Start);
                     }
                 }
-                Col::Modified => c.text(
-                    &fsys::format_date(e.modified),
-                    cell.inset(8.0, 0.0),
-                    Font::Body,
-                    ink2,
-                    Align::Start,
-                ),
-                Col::Size => {
-                    // Folders: their size from the index once it has reported it.
-                    let s = if !e.size_known() {
-                        "—".to_string()
-                    } else {
-                        fsys::format_size(e.size)
-                    };
-                    c.text(
-                        &s,
-                        Rect::new(cell.x, r.y, cell.w - 22.0, r.h),
-                        Font::Body,
-                        ink2,
-                        Align::End,
-                    );
+                Col::Tags => {
+                    let mask = crate::tags::mask(&app.tab().path_of(i));
+                    if mask != 0 {
+                        let bg = if selected { sel_fill } else if odd { over(t.stripe, t.card) } else { t.card };
+                        tag_dots(c, mask, cell.x + 18.0 + 6.0 * (mask.count_ones() as f32 - 1.0), r.cy(), bg);
+                    }
                 }
-                Col::Kind => c.text(
-                    &fsys::kind_name(&e),
-                    cell.inset(8.0, 0.0),
-                    Font::Body,
-                    ink2,
-                    Align::Start,
-                ),
                 Col::Location => {
-                    let loc = e.origin.clone().unwrap_or_else(|| {
-                        e.full
-                            .as_ref()
-                            .and_then(|p| p.parent())
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    });
-                    let loc = c.fit_path(&loc, Font::Body, cell.w - 16.0);
+                    let loc = c.fit_path(&columns::location(&e), Font::Body, cell.w - 16.0);
                     c.text(&loc, cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start);
                 }
+                _ if columns::right_aligned(*col) => c.text(&columns::text(&e, *col), Rect::new(cell.x, r.y, (cell.w - 22.0).max(0.0), r.h), Font::Body, ink2, Align::End),
+                _ => c.text(&columns::text(&e, *col), cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start),
             }
         }
     }
@@ -1087,7 +1025,7 @@ fn group_header(app: &App, c: &mut Canvas, t: &Theme, r: Rect, label: &str, coun
     c.hline(left, right, r.b() - 1.0, t.edge);
 }
 
-fn cloud_glyph(e: &fsys::Entry) -> Option<crate::phosphor::Ico> {
+pub fn cloud_glyph(e: &fsys::Entry) -> Option<crate::phosphor::Ico> {
     use fm_fs::attrs::*;
     if e.attrs & PINNED != 0 {
         Some(g::PINNED)
@@ -1245,7 +1183,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
 
 pub fn tile_parts(app: &App, i: usize) -> (Rect, Rect) {
     let r = app.tile_rect(i);
-    let s = app.prefs.icon_size;
+    let s = app.icon_size();
     let icon = Rect::new(r.cx() - s / 2.0, r.y + 6.0, s, s);
     let name = Rect::new(r.x + 4.0, icon.b() + 6.0, r.w - 8.0, 34.0);
     (icon, name)
@@ -1430,8 +1368,8 @@ pub fn slider_set(app: &mut App, x: f32) {
     let r = slider_rect(app);
     let f = ((x - r.x) / r.w).clamp(0.0, 1.0);
     let size = (32.0 + f * (256.0 - 32.0)).round() / 8.0 * 8.0;
-    if size != app.prefs.icon_size {
-        app.prefs.icon_size = size;
+    if size != app.icon_size() {
+        app.tab_mut().icon = size;
         app.relayout();
         app.invalidate();
     }
@@ -1491,7 +1429,7 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     let mut right = s.cut_right(12.0);
     if tab.view == View::Icons {
         let sr = slider_rect(app);
-        let f = (app.prefs.icon_size - 32.0) / (256.0 - 32.0);
+        let f = (app.icon_size() - 32.0) / (256.0 - 32.0);
         c.round(Rect::new(sr.x, sr.cy() - 2.0, sr.w, 4.0), 2.0, t.field);
         c.round(
             Rect::new(sr.x, sr.cy() - 2.0, sr.w * f, 4.0),

@@ -207,36 +207,18 @@ pub fn compute(i: &LayoutIn) -> Layout {
     }
 }
 
-/// List view columns: (id, title, width or 0 = flexible, right aligned).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Col {
-    Name,
-    Modified,
-    Size,
-    Kind,
-    Location,
-}
+/// A list column is what the list can be sorted by (columns.rs).
+pub use crate::fsys::SortKey as Col;
 
-impl Col {
-    pub fn title(self) -> &'static str {
-        match self {
-            Col::Name => "Název",
-            Col::Modified => "Změněno",
-            Col::Size => "Velikost",
-            Col::Kind => "Druh",
-            Col::Location => "Umístění",
-        }
-    }
-}
-
-/// Column rects for a body of width `w` starting at `x`.
+/// Column rects for a body of width `w` starting at `x`; the name's width 0 is what the others
+/// leave.
 pub fn columns(x: f32, w: f32, cols: &[(Col, f32)]) -> Vec<(Col, f32, f32)> {
-    let fixed: f32 = cols.iter().filter(|c| c.0 != Col::Name).map(|c| c.1).sum();
+    let fixed: f32 = cols.iter().map(|c| c.1).sum();
     let name_w = (w - fixed - 2.0 * INSET).max(160.0);
     let mut out = Vec::new();
     let mut cx = x + INSET;
     for &(c, cw) in cols {
-        let cw = if c == Col::Name { name_w } else { cw };
+        let cw = if cw == 0.0 { name_w } else { cw };
         out.push((c, cx, cw));
         cx += cw;
     }

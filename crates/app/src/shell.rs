@@ -37,7 +37,7 @@ const NEW_FIRST: u32 = 1;
 const NEW_LAST: u32 = 0x0FFF;
 const SHELL_FIRST: u32 = 0x1000;
 const SHELL_LAST: u32 = 0x7FFF;
-const OWN: u32 = 0x8000;
+pub(crate) const OWN: u32 = 0x8000;
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 const CMIC_MASK_ASYNCOK: u32 = 0x0010_0000;
 
@@ -565,7 +565,7 @@ pub fn recent_items(limit: usize) -> Vec<Entry> {
             if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
                 continue;
             }
-            let _ = opened;
+            crate::facts::set_opened(&target, opened);
             out.push(Entry {
                 name: target
                     .file_name()

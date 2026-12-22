@@ -253,7 +253,7 @@ pub fn sizes_message(app: &mut App, l: LPARAM) {
         repaint |= changed && k == cur;
         // Sorted by size: the folders move to their places. The shown tab waits for a press,
         // drag or rename to end (flush_deferred), so nothing moves under the pointer or the field.
-        let sorted = t.sort == fsys::SortKey::Size && !matches!(t.loc, Loc::Recents) && !(matches!(t.loc, Loc::Search { .. }) && t.by_rank);
+        let sorted = t.sort == fsys::SortKey::Size && !(matches!(t.loc, Loc::Search { .. }) && t.by_rank);
         if changed && sorted {
             if k == cur {
                 t.resort_pending = true;
@@ -447,7 +447,7 @@ pub fn run(app: &mut App) {
     let hidden = app.prefs.show_hidden;
     let scope = scope.map(|p| p.to_string_lossy().into_owned());
     let t = app.tab();
-    let want_created = t.sort == fsys::SortKey::Created || t.group == crate::groups::GroupKey::Created;
+    let want_created = t.cols.iter().any(|c| c.0 == fsys::SortKey::Created) || t.sort == fsys::SortKey::Created || t.group == crate::groups::GroupKey::Created;
     std::thread::spawn(move || {
         let found = svc.search(&text, scope.as_deref(), hidden, LIMIT, &token);
         // Not held through the stats below: closing the app waits for every query's reference.

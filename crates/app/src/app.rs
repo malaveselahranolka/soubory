@@ -86,6 +86,9 @@ pub struct Tab {
     pub view: View,
     pub sort: SortKey,
     pub asc: bool,
+    pub icon: f32,
+    /// The list's columns once the user changed them (columns.rs).
+    pub cols: crate::columns::Set,
     pub error: Option<String>,
     pub loaded_at: Option<Instant>,
     /// Column view: folders to the left of the active column (each selects the next one).
@@ -100,6 +103,8 @@ pub struct Tab {
     pub loading: bool,
     /// Group by; `groups` partitions `entries` in the icon and list views (see groups.rs).
     pub group: GroupKey,
+    /// The groups' direction, when the user picked one.
+    pub group_asc: Option<bool>,
     pub groups: Vec<groups::Group>,
     /// Bring the focus into view when the pending async list arrives (after a regroup).
     pub reveal_on_load: bool,
@@ -113,6 +118,10 @@ pub struct Tab {
     pub pending_select: Option<String>,
     /// One-shot result handed back by `WM_APP_DIRLIST` for `reload` to consume.
     pub pending_list: Option<(PathBuf, std::io::Result<Vec<Entry>>)>,
+    /// The order `pending_list` is already in, with its groups (listsort::away made both).
+    pub pending_order: Option<(crate::listsort::Order, Vec<groups::Group>)>,
+    /// Number of the last sort off the UI thread whose result this list shows.
+    pub sorted_no: u64,
 }
 
 impl Tab {
@@ -128,6 +137,8 @@ impl Tab {
             view,
             sort: SortKey::Name,
             asc: true,
+            icon: 64.0,
+            cols: Vec::new(),
             error: None,
             loaded_at: None,
             cols_left: Vec::new(),
@@ -136,6 +147,7 @@ impl Tab {
             by_rank: true,
             loading: false,
             group: GroupKey::None,
+            group_asc: None,
             groups: Vec::new(),
             reveal_on_load: false,
             resort_pending: false,
@@ -143,6 +155,8 @@ impl Tab {
             loaded_dir: None,
             pending_select: None,
             pending_list: None,
+            pending_order: None,
+            sorted_no: 0,
         }
     }
     pub fn dir(&self) -> PathBuf {
@@ -162,21 +176,21 @@ impl Tab {
     /// place), keeping the selection, focus and anchor on the same items.
     pub fn resort(&mut self, folders_first: bool) {
         let dir = self.dir();
-        let at = |t: &Tab, i: Option<usize>| i.and_then(|i| t.entries.get(i)).map(|e| e.path_in(&dir));
-        let selected: Vec<PathBuf> = self.sel.indices().into_iter().map(|i| self.entries[i].path_in(&dir)).collect();
+        let at = |t: &Tab, i: Option<usize>| i.and_then(|i| t.entries.get(i)).map(|e| e.id().to_os_string());
+        let selected: Vec<std::ffi::OsString> = self.sel.indices().into_iter().map(|i| self.entries[i].id().to_os_string()).collect();
         let (focus, anchor) = (at(self, self.sel.focus), at(self, self.sel.anchor));
-        // Recents and a relevance-ordered search keep their own order; only the groups move.
-        let ranked = matches!(self.loc, Loc::Recents) || (matches!(self.loc, Loc::Search { .. }) && self.by_rank);
+        // A relevance-ordered search keeps its own order; only the groups move.
+        let ranked = matches!(self.loc, Loc::Search { .. }) && self.by_rank;
         if !ranked {
-            fsys::sort(&mut self.entries, self.sort, self.asc, folders_first);
+            crate::listsort::sort_in(&mut self.entries, &dir, self.sort, self.asc, folders_first);
         }
         groups::apply(self, folders_first);
-        let pos: std::collections::HashMap<PathBuf, usize> = self.entries.iter().enumerate().map(|(i, e)| (e.path_in(&dir), i)).collect();
+        let pos: std::collections::HashMap<&std::ffi::OsStr, usize> = self.entries.iter().enumerate().map(|(i, e)| (e.id(), i)).collect();
         self.icon_idx = vec![i32::MIN; self.entries.len()];
         let mut sel = Selection::new(self.entries.len());
-        sel.set_many(selected.iter().filter_map(|p| pos.get(p).copied()), &[]);
-        sel.focus = focus.and_then(|p| pos.get(&p).copied());
-        sel.anchor = anchor.and_then(|p| pos.get(&p).copied());
+        sel.set_many(selected.iter().filter_map(|p| pos.get(p.as_os_str()).copied()), &[]);
+        sel.focus = focus.and_then(|p| pos.get(p.as_os_str()).copied());
+        sel.anchor = anchor.and_then(|p| pos.get(p.as_os_str()).copied());
         self.sel = sel;
     }
 
@@ -215,6 +229,8 @@ pub enum Hit {
     TabClose(usize),
     NewTab,
     Header(Col),
+    /// The right edge of a column's header: drags its width.
+    HeaderEdge(Col),
     Row(usize),
     Empty,
     Crumb(usize),
@@ -272,6 +288,18 @@ pub enum Drag {
     /// back into this window.
     Out,
     Slider,
+    ColWidth {
+        col: Col,
+        start_x: f32,
+        start_w: f32,
+        moved: bool,
+    },
+    ColMove {
+        col: Col,
+        start_x: f32,
+        x: f32,
+        moved: bool,
+    },
     /// A scroll bar's thumb, held `grab` from its start.
     Scroll {
         area: crate::scroll::Area,
@@ -295,8 +323,8 @@ pub enum Release {
     Extend { ctrl: bool },
 }
 
-/// The user's settings. One set for all windows ([`crate::prefs::change`]), except the icon size
-/// and the window's place.
+/// The user's settings. One set for all windows ([`crate::prefs::change`]), except
+/// the window's place.
 #[derive(Clone, PartialEq)]
 pub struct Prefs {
     pub show_hidden: bool,
@@ -313,7 +341,6 @@ pub struct Prefs {
     pub start: String,
     /// Sidebar rows the user hid (sidebar::OPTIONAL keys).
     pub side_hidden: Vec<String>,
-    pub icon_size: f32,
     pub favorites: Vec<PathBuf>,
     /// Saved searches (Finder's smart folders): text and optional folder scope.
     pub saved: Vec<(String, Option<PathBuf>)>,
@@ -333,7 +360,6 @@ impl Default for Prefs {
             open_in_tab: false,
             start: String::new(),
             side_hidden: Vec::new(),
-            icon_size: 64.0,
             favorites: Vec::new(),
             saved: Vec::new(),
             style: Default::default(),
@@ -463,6 +489,7 @@ impl App {
             offscreen: false,
             pick: None,
         };
+        crate::viewstore::enter(app.tab_mut(), false);
         app.reload(None);
         app.relayout();
         app
@@ -501,11 +528,12 @@ impl App {
     }
 
     pub fn icon_size(&self) -> f32 {
-        self.prefs.icon_size
+        self.tab().icon
     }
 
     pub fn set_icon_size(&mut self, px: f32) {
-        self.prefs.icon_size = px.clamp(32.0, 256.0);
+        self.tab_mut().icon = px.clamp(32.0, 256.0);
+        crate::viewstore::record(self);
     }
 
     /// The sidebar's width now: the content keeps its minimum in a narrow window.
@@ -533,7 +561,7 @@ impl App {
 
     // ---- loading and navigation --------------------------------------------------------------
 
-    fn mark_dir_loading(&mut self, p: &Path, select: Option<&str>) {
+    pub(crate) fn mark_dir_loading(&mut self, p: &Path, select: Option<&str>) {
         let t = self.tab_mut();
         t.loading = true;
         t.error = None;
@@ -583,6 +611,7 @@ impl App {
         let show_hidden = self.prefs.show_hidden;
         let folders_first = self.prefs.folders_first;
         let file_types = crate::pick::filter_of(self);
+        let ready = self.tab_mut().pending_order.take().filter(|o| o.0 == crate::listsort::Order::of(self.tab(), folders_first)).map(|o| o.1);
         let folder_res: Option<std::io::Result<Vec<Entry>>> =
             if let Loc::Folder(p) = &self.tab().loc {
                 let p = p.clone();
@@ -612,12 +641,16 @@ impl App {
             t.pending_list = None;
             None
         };
-        // By path: names repeat in tag places and Recents (two README.md from two folders).
-        let (keep, focus_path): (Vec<PathBuf>, Option<PathBuf>) = {
-            let t = self.tab();
-            let at = |i: usize| (i < t.entries.len()).then(|| t.path_of(i));
-            (t.sel.indices().into_iter().filter_map(at).collect(), t.sel.focus.and_then(at))
+        let folder_res = match folder_res {
+            Some(Ok(v)) if v.len() >= crate::listsort::BIG && ready.is_none() && !self.offscreen && !self.hwnd.is_invalid() => return crate::listsort::away(self, v, select),
+            r => r,
         };
+        // By path: names repeat in tag places and Recents (two README.md from two folders).
+        // Only in the same place: a folder walked to may have an item of the same name.
+        let old = if self.tab().loaded_dir.as_deref() == self.tab().loc.folder() { std::mem::take(&mut self.tab_mut().entries) } else { Vec::new() };
+        let at = |i: usize| old.get(i).map(Entry::id);
+        let keep: std::collections::HashSet<&std::ffi::OsStr> = self.tab().sel.indices().into_iter().filter_map(at).collect();
+        let focus_id = self.tab().sel.focus.and_then(at);
         let t = &mut self.tabs[self.cur];
         t.error = None;
         t.resort_pending = false;
@@ -655,8 +688,8 @@ impl App {
                 if !matches!(t.loc, Loc::Computer) {
                     crate::search::known_sizes(&mut v, &t.dir());
                 }
-                if !matches!(t.loc, Loc::Recents) {
-                    fsys::sort(&mut v, t.sort, t.asc, folders_first);
+                if ready.is_none() {
+                    crate::listsort::sort_in(&mut v, &t.dir(), t.sort, t.asc, folders_first);
                 }
                 t.entries = v;
                 t.loaded_dir = t.loc.folder().map(Path::to_path_buf);
@@ -669,20 +702,21 @@ impl App {
                 t.error = Some(describe_io(&e));
             }
         }
-        groups::apply(t, folders_first);
+        match ready {
+            Some(g) if t.error.is_none() => t.groups = g,
+            _ => groups::apply(t, folders_first),
+        }
         t.icon_idx = vec![i32::MIN; t.entries.len()];
         t.sel = Selection::new(t.entries.len());
-        let dir = t.dir();
         let mut hits = Vec::new();
         if select.is_none() && !keep.is_empty() {
-            let keep: std::collections::HashSet<PathBuf> = keep.into_iter().collect();
-            hits = (0..t.entries.len()).filter(|&i| keep.contains(&t.entries[i].path_in(&dir))).collect();
+            hits = (0..t.entries.len()).filter(|&i| keep.contains(t.entries[i].id())).collect();
             t.sel.set_many(hits.iter().copied(), &[]);
         }
         // `select`: a child to select by name (going up, history); otherwise the focus stays.
         let focus = match select {
             Some(name) => t.entries.iter().position(|e| e.name == name),
-            None => focus_path.and_then(|p| t.entries.iter().position(|e| e.path_in(&dir) == p)).or(hits.last().copied()),
+            None => focus_id.and_then(|p| t.entries.iter().position(|e| e.id() == p)).or(hits.last().copied()),
         };
         if let Some(i) = focus {
             if select.is_some() {
@@ -714,7 +748,6 @@ impl App {
         if !matches!(self.tab().loc, Loc::Search { .. }) || scope.is_some() {
             self.search_prev = Some(scope.clone().map_or_else(|| self.tab().loc.clone(), Loc::Folder));
         }
-        self.tab_mut().by_rank = true;
         self.go(Loc::Search { text, scope });
     }
 
@@ -731,6 +764,7 @@ impl App {
         t.hist.push(from);
         t.loc = loc;
         t.scroll = 0.0;
+        crate::viewstore::enter(t, true);
         crate::views::reset_columns(self);
         self.reload(select.as_deref());
         self.focus = Focus::Content;
@@ -745,6 +779,7 @@ impl App {
         if let Some((loc, sel)) = t.hist.back(cur) {
             t.loc = loc;
             t.scroll = 0.0;
+            crate::viewstore::enter(t, true);
             crate::views::reset_columns(self);
             self.reload(sel.as_deref());
             self.invalidate();
@@ -758,6 +793,7 @@ impl App {
         if let Some((loc, sel)) = t.hist.forward(cur) {
             t.loc = loc;
             t.scroll = 0.0;
+            crate::viewstore::enter(t, true);
             crate::views::reset_columns(self);
             self.reload(sel.as_deref());
             self.invalidate();
@@ -839,10 +875,9 @@ impl App {
                 self.search_prev = Some(scope.clone().map_or_else(|| self.tab().loc.clone(), Loc::Folder));
             }
         }
-        let (view, group) = (self.tab().view, self.tab().group);
-        self.tabs.insert(self.cur + 1, Tab::new(loc, view));
+        self.tabs.insert(self.cur + 1, Tab::new(loc, View::List));
         self.cur += 1;
-        self.tab_mut().group = group;
+        crate::viewstore::enter(self.tab_mut(), false);
         self.reload(None);
         self.invalidate();
     }
@@ -898,6 +933,7 @@ impl App {
         let before = shows_groups(self.tab());
         self.tab_mut().view = v;
         self.tab_mut().scroll = 0.0;
+        crate::viewstore::record(self);
         crate::views::reset_columns(self);
         if before != shows_groups(self.tab()) {
             // Columns and gallery show the plain sort order, icons and list the grouped one.
@@ -909,21 +945,29 @@ impl App {
         self.invalidate();
     }
 
+    /// A click on a column header: sorts by it, the next click turns the direction. In a search
+    /// the third click is back at the best matches first.
     pub fn set_sort(&mut self, key: SortKey) {
+        let t = self.tab();
+        let natural = crate::columns::natural_asc(key);
+        let ranked = matches!(t.loc, Loc::Search { .. }) && t.by_rank;
+        if t.sort != key || ranked {
+            self.sort_by(key, natural);
+        } else if matches!(t.loc, Loc::Search { .. }) && t.asc != natural {
+            self.tab_mut().by_rank = true;
+            crate::search::run(self);
+        } else {
+            self.sort_by(key, !t.asc);
+        }
+    }
+
+    pub fn sort_by(&mut self, key: SortKey, asc: bool) {
         crate::win::end_rename(self);
         let t = self.tab_mut();
-        if t.sort == key {
-            t.asc = !t.asc;
-        } else {
-            t.sort = key;
-            t.asc = !matches!(key, SortKey::Modified | SortKey::Created | SortKey::Size);
-        }
+        (t.sort, t.asc) = (key, asc);
+        crate::viewstore::record(self);
         if matches!(self.tab().loc, Loc::Search { .. }) {
-            if std::mem::replace(&mut self.tab_mut().by_rank, false) {
-                // First click leaves relevance order for this column, ascending.
-                let t = self.tab_mut();
-                t.asc = !matches!(key, SortKey::Modified | SortKey::Created | SortKey::Size);
-            }
+            self.tab_mut().by_rank = false;
             if key == SortKey::Created {
                 // Creation dates are not in the index; the query fetches them.
                 crate::search::run(self);
@@ -931,8 +975,54 @@ impl App {
                 crate::search::resort(self);
             }
         } else {
-            self.reload(None);
+            self.sort_again();
         }
+        self.invalidate();
+    }
+
+    /// The same list in its new order; a folder is not listed again for that.
+    fn sort_again(&mut self) {
+        let t = self.tab_mut();
+        if let Loc::Folder(p) = &t.loc
+            && t.loaded_dir.as_ref() == Some(p)
+            && !t.loading
+        {
+            t.pending_list = Some((p.clone(), Ok(t.entries.clone())));
+        }
+        self.reload(None);
+    }
+
+    /// The direction of the groups themselves, apart from the sorting inside them.
+    pub fn set_group_asc(&mut self, asc: bool) {
+        self.tab_mut().group_asc = Some(asc);
+        crate::viewstore::record(self);
+        self.sort_again();
+        self.invalidate();
+    }
+
+    pub fn select_none(&mut self) {
+        self.tab_mut().sel.clear();
+        self.selected();
+    }
+
+    pub fn invert_selection(&mut self) {
+        self.tab_mut().sel.invert();
+        self.selected();
+    }
+
+    /// Everything of the kinds selected now (a click on one photo, then all photos).
+    pub fn select_same_kind(&mut self) {
+        let t = self.tab_mut();
+        let kind = |e: &Entry| if e.is_dir { "\u{1}".to_string() } else { e.ext().to_lowercase() };
+        let kinds: std::collections::HashSet<String> = t.sel.indices().iter().map(|&i| kind(&t.entries[i])).collect();
+        let all: Vec<usize> = (0..t.entries.len()).filter(|&i| kinds.contains(&kind(&t.entries[i]))).collect();
+        t.sel.set_many(all, &[]);
+        self.selected();
+    }
+
+    fn selected(&mut self) {
+        crate::pick::clamp(self);
+        crate::views::sync_columns(self);
         self.invalidate();
     }
 
@@ -942,6 +1032,8 @@ impl App {
             return;
         }
         self.tab_mut().group = key;
+        self.tab_mut().group_asc = None;
+        crate::viewstore::record(self);
         if !self.tab().view.shows_groups() {
             // Columns and gallery show no groups; the key applies when the view comes back.
             if key != GroupKey::None {
@@ -1088,7 +1180,7 @@ impl App {
         if self.tab().view == View::Tiles {
             layout::tile_grid(&self.lay.body)
         } else {
-            layout::grid(&self.lay.body, self.prefs.icon_size)
+            layout::grid(&self.lay.body, self.icon_size())
         }
     }
 

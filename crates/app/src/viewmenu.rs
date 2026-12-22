@@ -1,7 +1,8 @@
 //! The menus of the view itself: Zobrazení, Řadit podle, Seskupit podle, and the folded toolbar's
 //! view button. Their commands work the same from the background menu, ⋯ and the palette.
-use crate::app::{App, View};
-use crate::fsys;
+use crate::app::{App, Loc, View};
+use crate::columns;
+use crate::fsys::SortKey;
 use crate::shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -13,13 +14,30 @@ const VIEWS: [(&str, View); 5] = [
     ("Dlaždice\tCtrl+5", View::Tiles),
 ];
 
-const SORTS: [(&str, fsys::SortKey); 5] = [
-    ("Název", fsys::SortKey::Name),
-    ("Datum změny", fsys::SortKey::Modified),
-    ("Datum vytvoření", fsys::SortKey::Created),
-    ("Velikost", fsys::SortKey::Size),
-    ("Druh", fsys::SortKey::Kind),
-];
+/// C_SORT0 + the place here.
+const SORTS: [SortKey; 10] =
+    [SortKey::Name, SortKey::Modified, SortKey::Created, SortKey::Size, SortKey::Kind, SortKey::Ext, SortKey::Tags, SortKey::Location, SortKey::Opened, SortKey::Free];
+
+pub const C_VIEW_ALL: u32 = OWN + 85;
+pub const C_VIEW_RESET: u32 = OWN + 86;
+const C_SORT_ASC: u32 = OWN + 87;
+const C_SORT_DESC: u32 = OWN + 88;
+const C_GROUP_ASC: u32 = OWN + 89;
+const C_GROUP_DESC: u32 = OWN + 90;
+const C_SEL_INVERT: u32 = OWN + 91;
+const C_SEL_NONE: u32 = OWN + 92;
+const C_SEL_KIND: u32 = OWN + 93;
+
+/// Výběr: what the keyboard's Ctrl+A cannot do.
+pub fn selection_items(app: &App, m: HMENU) {
+    let t = app.tab();
+    let (any, picked) = (!t.entries.is_empty(), t.sel.count() > 0);
+    let s = submenu(m, "Výběr");
+    append(s, C_SELECT_ALL, "Vybrat vše\tCtrl+A", false, any);
+    append(s, C_SEL_NONE, "Zrušit výběr\tEsc", false, picked);
+    append(s, C_SEL_INVERT, "Invertovat výběr", false, any);
+    append(s, C_SEL_KIND, "Vybrat stejný druh", false, picked);
+}
 
 /// The submenus Zobrazení, Řadit podle and Seskupit podle, appended to `m`.
 pub fn view_items(app: &App, m: HMENU) {
@@ -27,26 +45,46 @@ pub fn view_items(app: &App, m: HMENU) {
     for (k, (name, view)) in VIEWS.iter().enumerate() {
         append(v, C_VIEW0 + k as u32, name, app.tab().view == *view, true);
     }
+    view_defaults(v);
     sort_items(app, submenu(m, "Řadit podle"));
     group_items(app, submenu(m, "Seskupit podle"));
 }
 
+/// How the whole of Zobrazení is kept: one look for every folder, or fm's own.
+fn view_defaults(m: HMENU) {
+    sep(m);
+    append(m, C_VIEW_ALL, "Použít pro všechny složky", false, true);
+    append(m, C_VIEW_RESET, "Obnovit výchozí zobrazení", false, true);
+}
+
 fn sort_items(app: &App, s: HMENU) {
     let t = app.tab();
-    for (k, (name, key)) in SORTS.iter().enumerate() {
-        append(s, C_SORT0 + k as u32, name, t.sort == *key, true);
+    // A search by relevance has no sorting to show.
+    let ranked = matches!(t.loc, Loc::Search { .. }) && t.by_rank;
+    let here = columns::choices(app);
+    for (k, key) in SORTS.iter().enumerate().filter(|(_, k)| here.contains(k)) {
+        append(s, C_SORT0 + k as u32, columns::menu_title(&t.loc, *key), !ranked && t.sort == *key, true);
     }
+    sep(s);
+    append(s, C_SORT_ASC, "Vzestupně", !ranked && t.asc, !ranked);
+    append(s, C_SORT_DESC, "Sestupně", !ranked && !t.asc, !ranked);
     sep(s);
     append(s, C_FOLDERS_FIRST, "Složky nahoře", app.prefs.folders_first, true);
 }
 
 fn group_items(app: &App, g: HMENU) {
+    let t = app.tab();
     for (k, (key, name, ..)) in crate::groups::KEYS.iter().enumerate() {
         if k == 1 {
             sep(g);
         }
-        append(g, C_GROUP0 + k as u32, name, app.tab().group == *key, true);
+        append(g, C_GROUP0 + k as u32, name, t.group == *key, true);
     }
+    let on = t.group != crate::groups::GroupKey::None;
+    let asc = crate::groups::groups_ascend(&crate::groups::ctx(t, app.prefs.folders_first));
+    sep(g);
+    append(g, C_GROUP_ASC, "Vzestupně", on && asc, on);
+    append(g, C_GROUP_DESC, "Sestupně", on && !asc, on);
 }
 
 /// The folded view button of a narrow window: the views, then sorting and grouping.
@@ -61,6 +99,7 @@ pub fn view_menu(app: &mut App) {
         sep(m);
         sort_items(app, submenu(m, "Řadit podle"));
         group_items(app, submenu(m, "Seskupit podle"));
+        view_defaults(m);
         let cmd = track(app, m, pt);
         let _ = DestroyMenu(m);
         command(app, cmd);
@@ -73,7 +112,32 @@ pub fn command(app: &mut App, cmd: u32) {
         C_FOLDERS_FIRST => crate::prefs::change(app, |p| p.folders_first = !p.folders_first),
         c if (C_VIEW0..C_VIEW0 + 5).contains(&c) => app.set_view(VIEWS[(c - C_VIEW0) as usize].1),
         c if (C_GROUP0..C_GROUP0 + crate::groups::KEYS.len() as u32).contains(&c) => app.set_group(crate::groups::KEYS[(c - C_GROUP0) as usize].0),
-        c if (C_SORT0..C_SORT0 + 5).contains(&c) => app.set_sort(SORTS[(c - C_SORT0) as usize].1),
+        C_SORT_ASC | C_SORT_DESC => {
+            let key = app.tab().sort;
+            app.sort_by(key, cmd == C_SORT_ASC)
+        }
+        C_SEL_INVERT => app.invert_selection(),
+        C_SEL_NONE => app.select_none(),
+        C_SEL_KIND => app.select_same_kind(),
+        C_GROUP_ASC | C_GROUP_DESC => app.set_group_asc(cmd == C_GROUP_ASC),
+        C_VIEW_ALL => {
+            if crate::win::confirm(app, "Zobrazit takto všechny složky?\n\nZobrazení nastavené v jednotlivých složkách se tím zruší.") {
+                crate::viewstore::use_for_all(app);
+            }
+        }
+        C_VIEW_RESET => {
+            if crate::win::confirm(app, "Obnovit výchozí zobrazení všech složek?\n\nZobrazení, řazení, seskupení a sloupce, které jste nastavili, se zapomenou.") {
+                crate::viewstore::reset(app);
+            }
+        }
+        // The key alone, in its natural direction; Vzestupně and Sestupně turn it.
+        c if (C_SORT0..C_SORT0 + SORTS.len() as u32).contains(&c) => {
+            let key = SORTS[(c - C_SORT0) as usize];
+            let t = app.tab();
+            if t.sort != key || (matches!(t.loc, Loc::Search { .. }) && t.by_rank) {
+                app.sort_by(key, columns::natural_asc(key));
+            }
+        }
         _ => {}
     }
 }

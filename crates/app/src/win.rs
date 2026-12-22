@@ -772,6 +772,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         let mut app = Box::new(App::new(loc));
         crate::win::trace("app_new");
         crate::prefs::load(&mut app);
+        crate::viewstore::enter(app.tab_mut(), false);
         // Its listing (file types, hidden files) and layout (bottom bar) follow from the request.
         let select = pick.as_ref().map(|p| p.req.name.clone()).filter(|n| !n.is_empty());
         if let Some(p) = pick {
@@ -2041,7 +2042,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT
-                    && (app.hover == Hit::SideResize || matches!(app.drag, Drag::Sidebar { .. }))
+                    && (matches!(app.hover, Hit::SideResize | Hit::HeaderEdge(_)) || matches!(app.drag, Drag::Sidebar { .. } | Drag::ColWidth { .. }))
                 {
                     SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
                     return LRESULT(1);
@@ -2143,6 +2144,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         app.invalidate();
                     }
                     crate::scroll::TIMER_HOLD => app.hold_tick(),
+                    crate::viewstore::TIMER_VIEWS => crate::viewstore::flush(hwnd),
                     crate::droptarget::TIMER => crate::droptarget::tick(app),
                     _ => crate::shell::timer(app, wparam.0),
                 }
