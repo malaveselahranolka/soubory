@@ -5,6 +5,7 @@ use crate::geom::Rect;
 use crate::gfx::Gfx;
 use crate::groups::{self, GroupKey, Spot};
 use crate::icons::Icons;
+use crate::keys;
 use crate::layout::{self, Col, Layout, LayoutIn};
 use crate::sel::{History, Selection, TypeSelect};
 use crate::sidebar::{self, Row};
@@ -346,6 +347,10 @@ pub struct App {
     pub tabs_scroll: f32,
     /// New tabs open behind the others (tabs::behind).
     pub behind: bool,
+    /// The next search typed starts in the other scope than usual (keys::search_other).
+    pub search_other: bool,
+    /// Full screen, and what the window was before (win/full.rs).
+    pub full: Option<crate::win::Full>,
     pub cur: usize,
     pub side_rows: Vec<Row>,
     pub side_scroll: f32,
@@ -411,6 +416,8 @@ impl App {
             tabs: vec![Tab::new(start, View::List)],
             tabs_scroll: 0.0,
             behind: false,
+            search_other: false,
+            full: None,
             cur: 0,
             side_rows: sidebar::build(&prefs),
             side_scroll: 0.0,

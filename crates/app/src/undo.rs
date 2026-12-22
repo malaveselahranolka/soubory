@@ -84,6 +84,14 @@ pub fn push(op: Op) {
     });
 }
 
+/// What Ctrl+Z (`back`) or Ctrl+Y would act on, for menus.
+pub fn next(back: bool) -> Option<String> {
+    S.with(|s| {
+        let s = s.borrow();
+        if back { s.undo.last() } else { s.redo.last() }.map(Op::describe)
+    })
+}
+
 pub fn undo(app: &mut App) {
     step(app, true);
 }

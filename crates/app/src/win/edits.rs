@@ -376,6 +376,7 @@ pub fn path_editing(app: &App) -> bool {
 }
 
 pub fn focus_search(app: &mut App) {
+    app.search_other = false;
     if let Some((h, _)) = edit_of(app.hwnd, EditKind::Search) {
         unsafe {
             let _ = SetFocus(Some(h));

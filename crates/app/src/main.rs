@@ -24,6 +24,7 @@ mod groups;
 mod history;
 mod fileicons;
 mod icons;
+mod keys;
 mod layout;
 mod paint;
 mod phosphor;

@@ -530,7 +530,7 @@ fn covered(dir: &Path) -> bool {
 /// computer). A folder outside the index is searched itself: the index would not have it.
 pub fn default_scope(app: &App, from: &Loc) -> Option<PathBuf> {
     let dir = from.folder()?;
-    (app.prefs.search_here || !covered(dir)).then(|| dir.to_path_buf())
+    (app.prefs.search_here != app.search_other || !covered(dir)).then(|| dir.to_path_buf())
 }
 
 /// Places whose items are not on a path of their own: the field narrows what is shown.
@@ -580,6 +580,7 @@ pub fn typed(app: &mut App, text: &str) {
     } else {
         let from = t.loc.clone();
         let scope = default_scope(app, &from);
+        app.search_other = false;
         begin(app, from, text.to_string(), scope);
     }
 }

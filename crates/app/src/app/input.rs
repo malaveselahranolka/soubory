@@ -537,11 +537,14 @@ impl App {
         match (vk, ctrl, shift, alt) {
             (VK_LEFT, false, _, true) | (VK_BROWSER_BACK, ..) => self.back(),
             (VK_RIGHT, false, _, true) | (VK_BROWSER_FORWARD, ..) => self.forward(),
-            (VK_OEM_4, true, false, false) => self.back(),
-            (VK_OEM_6, true, false, false) => self.forward(),
-            (VK_UP, false, _, true)
-            | (VK_UP, true, false, false)
-            | (VK_BACK, false, false, false) => self.up(),
+            // Finder's Ctrl+[ and Ctrl+], where the keyboard has such keys.
+            (VK_OEM_4, true, false, false) if keys::types(vk, '[') => self.back(),
+            (VK_OEM_6, true, false, false) if keys::types(vk, ']') => self.forward(),
+            (VK_BACK, false, false, false) => self.back(),
+            (VK_UP, false, _, true) | (VK_UP, true, false, false) => self.up(),
+            (VK_RETURN, true, false, false) => keys::open_apart(self, false),
+            (VK_RETURN, false, true, false) => keys::open_apart(self, true),
+            (VK_RETURN, true, true, false) => keys::open_as_admin(self),
             (VK_DOWN, true, false, false) | (VK_RETURN, false, false, false) => {
                 self.open_selection()
             }
@@ -617,7 +620,7 @@ impl App {
             (VK_F2, false, false, false) => crate::win::begin_rename(self),
             (VK_K, true, false, false) => crate::palette::open(self),
             (VK_OEM_COMMA, true, false, false) => crate::settings::open(self),
-            (VK_F5, false, false, false) => {
+            (VK_F5, false, false, false) | (VK_R, true, false, false) => {
                 self.side_rows = sidebar::build(&self.prefs);
                 self.reload(None);
                 self.invalidate();
@@ -628,6 +631,10 @@ impl App {
                 let loc = self.tab().loc.clone();
                 self.new_tab(loc);
             }
+            (VK_T, true, true, false) => crate::tabs::reopen(self),
+            (VK_F4, false, false, false) => keys::address_list(self),
+            (VK_F6, false, s, false) => keys::next_area(self, s),
+            (VK_F11, false, false, false) => crate::win::toggle_full(self),
             (VK_W, true, false, false) | (VK_F4, true, false, false) => self.close_tab(self.cur),
             (VK_TAB, true, s, false) => {
                 let n = self.tabs.len();
@@ -638,37 +645,40 @@ impl App {
                 };
                 self.switch_tab(i);
             }
+            (VIRTUAL_KEY(0x31..=0x38), true, true, false) => keys::explorer_view(self, vk.0 - 0x30),
             (VK_1, true, false, false) => self.set_view(View::Icons),
             (VK_2, true, false, false) => self.set_view(View::List),
             (VK_3, true, false, false) => self.set_view(View::Columns),
             (VK_4, true, false, false) => self.set_view(View::Gallery),
             (VK_5, true, false, false) => self.set_view(View::Tiles),
             (VK_OEM_PERIOD, true, true, false) => self.toggle_hidden(),
+            (VK_F, true, true, false) => keys::search_other(self),
             (VK_F, true, false, false)
             | (VK_E, true, false, false)
             | (VK_F3, false, false, false) => crate::win::focus_search(self),
             (VK_L, true, false, false) | (VK_D, false, false, true) | (VK_G, true, true, false) => {
                 crate::win::go_to_folder(self)
             }
-            (VK_P, true, true, false) => {
+            (VK_P, true, true, false) | (VK_P, false, false, true) => {
                 self.preview_on = !self.preview_on;
                 self.relayout();
                 self.invalidate();
             }
-            (VK_S, true, true, false) | (VK_OEM_2, true, false, false) => {
+            (VK_S, true, true, false) | (VK_OEM_2, true, false, false) if vk == VK_S || keys::types(vk, '/') => {
                 self.sidebar_on = !self.sidebar_on;
                 self.relayout();
                 self.invalidate();
             }
-            (VK_OEM_PLUS, true, ..) | (VK_ADD, true, ..) => self.wheel(0.0, 0.0, 120.0, true),
-            (VK_OEM_MINUS, true, ..) | (VK_SUBTRACT, true, ..) => {
-                self.wheel(0.0, 0.0, -120.0, true)
+            (_, true, _, false) if keys::zoom(vk).is_some() => {
+                self.wheel(0.0, 0.0, 120.0 * keys::zoom(vk).unwrap_or(0.0), true)
             }
             (VK_ESCAPE, ..) => {
                 if crate::search::on(self.tab()) {
                     crate::win::clear_search(self);
                 } else if self.pick.is_some() {
                     crate::pick::cancel(self);
+                } else if self.full.is_some() {
+                    crate::win::toggle_full(self);
                 } else {
                     self.tab_mut().sel.clear();
                     self.invalidate();

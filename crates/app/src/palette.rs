@@ -11,6 +11,8 @@ enum Act {
     Own(u32),
     F(fn(&mut App)),
     Go(Loc),
+    /// Puts tag i on the picked items, or takes it off.
+    Tag(usize),
 }
 
 #[derive(Clone)]
@@ -37,7 +39,12 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Nová složka", "Ctrl+Shift+N", Act::Own(cmd::NEW_FOLDER)),
     ("Nová složka s výběrem", "", Act::F(crate::shell::new_folder_with_selection)),
     ("Nová karta", "Ctrl+T", Act::Own(cmd::NEW_TAB)),
+    ("Zavřít kartu", "Ctrl+W", Act::F(|a| a.close_tab(a.cur))),
+    ("Znovu otevřít zavřenou kartu", "Ctrl+Shift+T", Act::F(crate::tabs::reopen)),
     ("Nové okno", "Ctrl+N", Act::Own(cmd::NEW_WINDOW)),
+    ("Kopírovat", "Ctrl+C", Act::F(|a| crate::shell::verb_on_selection(a, "copy"))),
+    ("Vyjmout", "Ctrl+X", Act::F(|a| crate::shell::verb_on_selection(a, "cut"))),
+    ("Vložit", "Ctrl+V", Act::F(crate::shell::paste)),
     ("Duplikovat", "Ctrl+D", Act::F(crate::shell::duplicate)),
     ("Přejmenovat", "F2", Act::F(crate::win::begin_rename)),
     ("Přesunout do koše", "Delete", Act::F(|a| crate::shell::delete(a, false))),
@@ -57,6 +64,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Řadit podle data vytvoření", "", Act::Own(cmd::SORT0 + 2)),
     ("Řadit podle velikosti", "", Act::Own(cmd::SORT0 + 3)),
     ("Řadit podle druhu", "", Act::Own(cmd::SORT0 + 4)),
+    ("Složky nahoře", "", Act::Own(crate::shell::C_FOLDERS_FIRST)),
     ("Seskupit podle názvu", "", Act::Own(cmd::GROUP0 + 1)),
     ("Seskupit podle druhu", "", Act::Own(cmd::GROUP0 + 2)),
     ("Seskupit podle data změny", "", Act::Own(cmd::GROUP0 + 3)),
@@ -65,8 +73,9 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Seskupit podle štítků", "", Act::Own(cmd::GROUP0 + 6)),
     ("Neseskupovat", "", Act::Own(cmd::GROUP0)),
     ("Zobrazit nebo skrýt skryté soubory", "Ctrl+Shift+.", Act::Own(cmd::HIDDEN)),
-    ("Náhledový panel", "Ctrl+Shift+P", Act::Own(cmd::PREVIEW)),
-    ("Postranní panel", "Ctrl+/", Act::Own(cmd::SIDEBAR)),
+    ("Náhledový panel", "Alt+P", Act::Own(cmd::PREVIEW)),
+    ("Postranní panel", "Ctrl+Shift+S", Act::Own(cmd::SIDEBAR)),
+    ("Celá obrazovka", "F11", Act::F(crate::win::toggle_full)),
     ("Hledat", "Ctrl+F", Act::F(crate::win::focus_search)),
     ("Uložit hledání", "", Act::Own(cmd::SAVE_SEARCH)),
     ("Přejít na složku…", "Ctrl+L", Act::Own(cmd::GOTO)),
@@ -85,6 +94,9 @@ const COMMANDS: &[(&str, &str, Act)] = &[
 
 fn items(app: &App) -> Vec<Item> {
     let mut v: Vec<Item> = COMMANDS.iter().map(|(l, k, a)| Item { label: (*l).into(), keys: k, act: a.clone() }).collect();
+    if crate::shell::can_tag(app) {
+        v.extend(crate::theme::TAGS.iter().enumerate().map(|(i, t)| Item { label: format!("Přidat nebo odebrat štítek: {}", t.1), keys: "", act: Act::Tag(i) }));
+    }
     for r in &app.side_rows {
         match r {
             crate::sidebar::Row::Item { label, loc, .. } => {
@@ -206,6 +218,7 @@ pub fn run(app: &mut App, row: Option<usize>) {
     match item.act {
         Act::Own(c) => crate::shell::run_command(app, c),
         Act::F(f) => f(app),
+        Act::Tag(i) => crate::shell::toggle_tag(app, i),
         Act::Go(loc) => match loc {
             Loc::Search { text, scope } => app.open_search(text, scope),
             other => app.go(other),

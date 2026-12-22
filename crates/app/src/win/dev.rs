@@ -81,6 +81,14 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         let mut all = Vec::new();
         for_each_app(|a| all.push(a.tabs.iter().map(|t| t.loc.title()).collect::<Vec<_>>().join("|")));
         *log += &format!("windows {all:?}\n");
+    } else if step == "rect" {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(app.hwnd, &mut r);
+        }
+        *log += &format!("rect {},{},{},{} client {}x{} full {} max {} place {:?} view {:?} icons {}\n", r.left, r.top, r.right, r.bottom, app.w, app.h, app.full.is_some(), app.maximized, crate::prefs::placement(app), app.tab().view, app.prefs.icon_size);
+    } else if step == "max" {
+        caption(app, Cap::Max);
     } else if step == "active" {
         // Windows gives a test window no focus while someone works elsewhere.
         app.active = true;

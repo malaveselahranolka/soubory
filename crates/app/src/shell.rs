@@ -74,6 +74,9 @@ pub(crate) const C_SAVE_SEARCH: u32 = OWN + 59;
 pub(crate) const C_REMOVE_SEARCH: u32 = OWN + 60;
 pub(crate) const C_GROUP0: u32 = OWN + 61; // +0..6, groups::KEYS order
 pub(crate) const C_SETTINGS: u32 = OWN + 68;
+pub(crate) const C_FULL: u32 = OWN + 105;
+pub(crate) const C_UNDO: u32 = OWN + 106;
+pub(crate) const C_REDO: u32 = OWN + 107;
 
 thread_local! {
     /// Context menus that are being tracked; their owner-draw/init messages are forwarded.
@@ -418,6 +421,18 @@ pub fn open_terminal(app: &mut App) {
 /// A tag location lists what carries the tag, so it reloads; elsewhere only the dots change.
 /// Tags live in one store for all windows: every window showing a tag place or grouped by tags
 /// lists again (background tabs do it when shown).
+pub fn can_tag(app: &App) -> bool {
+    app.tab().sel.count() > 0 && !matches!(app.tab().loc, crate::app::Loc::Shell { .. })
+}
+
+/// The palette's tag commands, as the item menu's.
+pub fn toggle_tag(app: &mut App, i: usize) {
+    let t = app.tab();
+    let paths: Vec<PathBuf> = t.sel.indices().into_iter().map(|k| t.path_of(k)).collect();
+    crate::tags::toggle(&paths, i);
+    tags_changed(app);
+}
+
 pub fn tags_changed(app: &mut App) {
     fn refresh(a: &mut App) {
         // Hidden tabs list again when shown.

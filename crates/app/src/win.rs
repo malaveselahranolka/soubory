@@ -23,8 +23,10 @@ use windows::{
 
 mod dev;
 mod edits;
+mod full;
 mod watch;
 pub use edits::*;
+pub use full::*;
 pub use watch::*;
 
 pub const WM_APP_FS: u32 = WM_APP + 10;
@@ -1649,6 +1651,7 @@ pub fn caption(app: &mut App, c: Cap) {
             Cap::Min => {
                 let _ = ShowWindow(app.hwnd, SW_MINIMIZE);
             }
+            Cap::Max if app.full.is_some() => toggle_full(app),
             Cap::Max => {
                 let _ = ShowWindow(
                     app.hwnd,
@@ -1887,6 +1890,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::shellwin::explorer_restarted(app);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_NCCALCSIZE if wparam.0 != 0 && app.full.is_some() => LRESULT(0),
+            WM_NCHITTEST if app.full.is_some() => LRESULT(HTCLIENT as isize),
             WM_NCCALCSIZE if wparam.0 != 0 => {
                 // Keep the side and bottom resize frames, drop the caption: the client area
                 // starts at the window top, under Windows' caption buttons. Also when maximized:
@@ -1940,8 +1945,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     ((lparam.0 >> 16) & 0xFFFF) as u32,
                 );
                 if w > 0 && h > 0 {
-                    app.maximized = wparam.0 == SIZE_MAXIMIZED as usize;
-                    app.top_inset = if app.maximized { frame_thickness(hwnd).1 as f32 / app.scale } else { 0.0 };
+                    app.maximized = wparam.0 == SIZE_MAXIMIZED as usize || app.full.is_some();
+                    app.top_inset = if app.maximized && app.full.is_none() { frame_thickness(hwnd).1 as f32 / app.scale } else { 0.0 };
                     app.w = w as f32 / app.scale;
                     app.h = h as f32 / app.scale;
                     // Room for Windows' caption buttons, whose size depends on DPI and state.
@@ -1950,6 +1955,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         && b.right > b.left
                     {
                         app.caption_w = (b.right - b.left) as f32 / app.scale;
+                    }
+                    if app.full.is_some() {
+                        app.caption_w = 0.0;
                     }
                     if let Some(g) = app.gfx.as_mut() {
                         g.resize(w, h);

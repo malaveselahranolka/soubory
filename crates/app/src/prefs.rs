@@ -189,6 +189,9 @@ pub fn placement(app: &App) -> Option<([i32; 4], bool)> {
     if app.hwnd.is_invalid() {
         return None;
     }
+    if app.full.is_some() {
+        return crate::win::full_placement(app);
+    }
     let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
     unsafe { GetWindowPlacement(app.hwnd, &mut wp).ok()? };
     let r = wp.rcNormalPosition;

@@ -8,10 +8,12 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Feature | How | Status |
 |---|---|---|
 | Navigation pane: Home, Desktop…Videos, OneDrive, This PC, drives, Network, Recycle Bin, tags; follows drives being plugged in, mapped or ejected | sidebar sections, shell drive notifications | ✅ (drive events not exercised) |
-| Address bar: breadcrumb, typed path (Ctrl+L / Alt+D / Ctrl+Shift+G) | path bar edit | 🔶 |
+| Address bar: breadcrumb; a click on its empty part (or Ctrl+L, Alt+D, F4, Ctrl+Shift+G) edits the address: paths, `\\server\share`, `%VARS%`, `shell:` names, `::{CLSID}`, `file:` and web addresses, programs started in the shown folder; suggestions from what was typed before; right-click menu | `address.rs`, `commands.rs`, `suggest.rs`, `history.rs`; every lookup off the UI thread | ✅ (unit tests, harness, captures) |
 | Folder menus on the path-bar chevrons (subfolders, drives) | `crumb_menu` | 🔶 |
-| Back / Forward / Up, Alt+arrows, Backspace | history per tab | 🔶 |
-| Tabs (Ctrl+T, Ctrl+W, Ctrl+Tab, middle-click) | tab strip | 🔶 |
+| Back / Forward / Up, Alt+arrows, Backspace (Back); a right click or long press on Back or Forward lists the places | history per tab | ✅ (unit tests), 🔶 the menu by hand |
+| Tabs (Ctrl+T, Ctrl+W, Ctrl+Tab, middle-click opens behind): menu, Ctrl+Shift+T reopens closed ones, drag to reorder, to another window or out into a new one; with many the strip scrolls (wheel) and a button lists them | `tabs.rs` | ✅ (unit tests, harness), 🔶 drags by hand |
+| Windows and tabs come back: start choice "Poslední otevřené karty", at sign-in after shutting down with windows open, after a crash (`RegisterApplicationRestart`) | `session.rs`, `session.txt` | ✅ round trip (harness), 🔶 real sign-in and crash |
+| Full screen (F11) | `win/full.rs` | ✅ (harness, capture) |
 | Several windows (Ctrl+N), one process; a second launch opens a window in it | hub window, `WM_COPYDATA` | ✅ |
 | Views: details, icons (S–XL with slider), columns, gallery | Ctrl+1–4 | 🔶 |
 | Group by: name, kind, date modified/created, size, tags; Finder-style headers that stay on top while scrolling; a header click selects its group | `groups.rs`, View menus, palette | ✅ (geometry round-trip tests, harness hit-test over the real window, captures) |
@@ -19,14 +21,15 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Sort by any column, folders first | header click, More menu | 🔶 |
 | Full shell context menu (Open with, Send to, Compress to ZIP, Extract all, 7-Zip, Git…) | `IContextMenu` of the folder | 🔶 |
 | New folder / New ▸ any type | shell New menu (same as the dialog helper) | 🔶 |
-| Cut / Copy / Paste / Delete / Rename | shell verbs, `IFileOperation`, in-place rename | 🔶 |
+| Cut / Copy / Paste / Delete / Rename | shell verbs, `IFileOperation`, in-place rename: Tab goes to the next item, F2 cycles name, extension, all; a slow second click starts it; changing the extension asks; a name that cannot be used keeps the field open | 🔶 (rename ✅ harness) |
 | Undo / Redo (Ctrl+Z / Ctrl+Y): rename, new folder, duplicate, paste, move, delete to Recycle Bin | own undo stack, bin restore via `$I` records | ✅ |
 | Native copy progress and conflict dialogs | `IFileOperation` | 🔶 |
 | Drag and drop into the window, tabs, path bar, sidebar; spring-loaded folders; drag out | target folder's own `IDropTarget`, `SHDoDragDrop` | ✅ in (harness), 🔶 out |
 | Properties (Alt+Enter) | `SHObjectProperties` | 🔶 |
-| Preview / details pane | inspector pane (Ctrl+Shift+P) | 🔶 |
+| Preview / details pane | inspector pane (Alt+P, Ctrl+Shift+P) | 🔶 |
 | Show hidden items, file name extensions | More menu, Ctrl+Shift+. | 🔶 |
-| Search | whole-disk index (fm-index), not Windows Search | ✅ |
+| Search: words, `*.pdf`, `druh:`/`kind:`, `datum:`/`date:`, `velikost:`/`size:` (also from the scope bar's Filtr menu), recent searches | whole-disk index (fm-index), not Windows Search; folders outside it (USB, network, `node_modules`) are walked, `walk.rs` | ✅ |
+| Search in file contents ("Obsah souborů", `obsah:`): text files, Office documents, PDF, RTF, mail | reads the folder's files in turn, documents in a helper process with Windows' own filters (`contents.rs`); files that are only online are never opened, but counted | ✅ (unit tests, harness); not OpenDocument, EPUB |
 | Open in Terminal, Copy as path (Ctrl+Shift+C) | | 🔶 |
 | Recycle Bin: original location, date deleted, Restore, Empty | shell namespace folder | ✅ |
 | Network | shell namespace folder (empty while network discovery is off) | 🔶 |
@@ -53,7 +56,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Type-to-select | 🔶 |
 | Rename multiple items: replace, add text, number | ✅ |
 | Duplicate (Ctrl+D), New Folder with Selection | ✅ |
-| Search scope bar: whole computer / this folder | ✅ |
+| Search scope bar: whole computer / this folder / its contents, filters; the last scope is remembered; Koš and tags are narrowed in place | ✅ |
 | Smart folders: saved searches in the sidebar (More → Uložit hledání) | ✅ open (harness), 🔶 save |
 | Calculate folder sizes | ✅ always on, from the index (see Our own) |
 
@@ -68,6 +71,27 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Folder shortcuts open in the same window | ✅ |
 | Filter the current folder as you type | 🔶 (search scoped to the folder) |
 | Command palette (Ctrl+K): every command plus every sidebar place, diacritics-insensitive | 🔶 (filtering tested and captured; running uses the menu handlers) |
+
+## Keyboard
+Policy (2026-12): keys that already work in fm stay as they are, except Backspace, which goes Back as in Explorer. Every other standard Explorer key gets Explorer's meaning. A shortcut shown in a menu must work on a Czech keyboard: one named by a character (`/`, `[`, `+`) asks the layout which key types it (`keys.rs`), and AltGr (Ctrl+Alt) is never a shortcut.
+
+| Keys | What they do |
+|---|---|
+| Ctrl+D; Ctrl+1–5; Ctrl+I | fm's own, different from Explorer: duplicate; icons, list, columns, gallery, tiles; properties |
+| Backspace, Alt+←, Alt+→, Alt+↑ | Back, Back, Forward, Up |
+| F4, Alt+D, Ctrl+L, Ctrl+Shift+G | Address (F4 with the ones used before) |
+| F3, Ctrl+F, Ctrl+E; Ctrl+Shift+F | Search; search starting in the other scope than last time |
+| F6, Shift+F6 | Items → address → search and back |
+| F5, Ctrl+R | Refresh |
+| F11 (Esc) | Full screen |
+| Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+(Shift+)Tab, Ctrl+N | Tabs and windows |
+| Enter; Ctrl+Enter; Shift+Enter; Ctrl+Shift+Enter; Alt+Enter | Open; in a new tab; in a new window; as administrator; properties. In the address field Ctrl+Enter and Alt+Enter open a new tab |
+| Ctrl+Shift+1–8 | Explorer's views: icons of 256, 96, 64 and 32 px, list, list, tiles, tiles |
+| Alt+P, Ctrl+Shift+P; Ctrl+Shift+S | Preview pane; sidebar |
+| Ctrl with + and −, also on the number pad | Icon size. On a Czech keyboard + is the 1 key, which stays Ctrl+1: use the number pad |
+| Ctrl+Z, Ctrl+Y; Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
+
+From the search and address fields every shortcut works that does not edit text. Not taken over: Ctrl+Shift+E (there is no folder tree to expand to), number pad * + − (the same).
 
 ## Not verified
 - By hand: real drags from Explorer, the desktop and a browser; the Mica look on the user's machine; idle CPU over hours.
