@@ -105,7 +105,7 @@ pub fn watch_current(app: &mut App) -> Armed {
     });
     let have: Vec<PathBuf> = WATCHES.with(|v| v.borrow().iter().filter(|(h, _)| *h == hwnd).map(|(_, w)| w.dir.clone()).collect());
     for (dir, pane) in want {
-        if !have.contains(&dir) && !crate::fsys::hung(&dir) {
+        if !have.contains(&dir) && !crate::fsys::hung(&dir) && !crate::removal::away(&dir) {
             start(app.hwnd, dir, pane, false);
         }
     }

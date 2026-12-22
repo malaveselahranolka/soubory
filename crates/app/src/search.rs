@@ -55,6 +55,11 @@ struct Reply {
     created: Vec<u64>,
 }
 
+/// The running index (a drive to be removed is let go of and taken back, removal.rs).
+pub fn service() -> Option<Arc<Service>> {
+    ST.with(|s| s.borrow().svc.clone())
+}
+
 /// Starts the index on a background thread: loading a snapshot of a few million entries takes
 /// a second or two, and the first window must not wait for it.
 pub fn start() {

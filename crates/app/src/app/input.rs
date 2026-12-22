@@ -262,6 +262,8 @@ impl App {
         }
         if h != pressed {
             self.invalidate();
+        } else if let Some(root) = crate::paint::eject_at(self, h, x) {
+            crate::removal::eject(self, &root);
         } else {
             self.activate(h);
             if self.prefs.single_click && matches!(h, Hit::Row(_)) && !ctrl && !shift {

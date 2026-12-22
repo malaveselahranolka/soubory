@@ -26,6 +26,7 @@ mod pick;
 mod palette;
 mod prefs;
 mod quicklook;
+mod removal;
 mod render;
 mod search;
 mod sel;

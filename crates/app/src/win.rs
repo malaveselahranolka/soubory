@@ -57,7 +57,7 @@ pub const WM_APP_KNOWN: u32 = WM_APP + 45;
 /// Closing the last window does not end the process while any runs, as in Explorer.
 static OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The hub for threads that cannot read the UI thread's [`hub`].
-static HUB_ANY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+pub static HUB_ANY: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 fn ops_add() {
     OPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -558,6 +558,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         if !dev_run() && pick.is_none() {
             SetTimer(Some(hub()), TIMER_RECENTS, 3000, None);
         }
+        crate::removal::sync();
         if let Some(app) = first.and_then(|h| app_of(h).as_mut()) {
             dev_flags(app);
         }
@@ -925,12 +926,18 @@ fn watch_drives(hub: HWND) {
 
 fn drives_changed() {
     crate::fsys::drives_changed();
-    follow_drives();
+    follow_drives(crate::fsys::gone);
+    crate::removal::sync();
+}
+
+/// The drive `root` is to be ejected: every tab leaves it.
+pub fn leave_drive(root: &str) {
+    follow_drives(|p| crate::fsys::root_key(p).as_deref() == Some(root));
 }
 
 /// Sidebars, "Tento počítač" and tabs on drives that went away, in every window.
-fn follow_drives() {
-    let gone = |loc: &Loc| loc.folder().is_some_and(crate::fsys::gone);
+fn follow_drives(left: impl Fn(&Path) -> bool) {
+    let gone = |loc: &Loc| loc.folder().is_some_and(&left);
     for_each_app(|a| {
         a.side_rows = crate::sidebar::build(&a.prefs);
         // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
@@ -979,7 +986,8 @@ fn follow_drives() {
 
 /// Late answers of drive probes: names, icons, sizes, and whether a disc is in.
 fn drives_ready() {
-    follow_drives();
+    follow_drives(crate::fsys::gone);
+    crate::removal::sync();
     for_each_app(crate::app::roots_answered);
 }
 
@@ -1090,6 +1098,15 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_APP_KNOWN => {
                 known(w.0);
+                Some(LRESULT(0))
+            }
+            WM_DEVICECHANGE => Some(crate::removal::device_change(w, l)),
+            crate::removal::WM_APP_REMOVAL => {
+                crate::removal::message(w, l);
+                Some(LRESULT(0))
+            }
+            WM_TIMER if w.0 == crate::removal::TIMER_AWAY => {
+                crate::removal::tick();
                 Some(LRESULT(0))
             }
             WM_TIMER if w.0 == TIMER_DRIVES => {
@@ -1284,6 +1301,14 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             }
         } else if let Some(p) = step.strip_prefix("go:") {
             app.go(Loc::Folder(PathBuf::from(p)));
+        } else if let Some(p) = step.strip_prefix("eject:") {
+            crate::removal::eject(app, Path::new(p));
+        } else if let Some(p) = step.strip_prefix("removal:").filter(|_| cfg!(debug_assertions)) {
+            #[cfg(debug_assertions)]
+            {
+                log += &crate::removal::dev(p);
+            }
+            let _ = p;
         } else if step == "recents" {
             app.go(Loc::Recents);
         } else if let Some(n) = step.strip_prefix("tab:").and_then(|n| n.parse::<usize>().ok()) {

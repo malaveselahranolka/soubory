@@ -326,6 +326,15 @@ const TAGS_PAD: f32 = 3.0;
 /// Each sidebar row's rect relative to the sidebar's top-left, before scrolling. Tags share rows
 /// of dots (24 px targets); the spacer takes the height left over so the Recycle Bin sits at the
 /// bottom while everything fits.
+/// The drive whose eject sign in the sidebar is at `x` (a click on row `h`).
+pub fn eject_at(app: &App, h: Hit, x: f32) -> Option<std::path::PathBuf> {
+    let Hit::SideRow(k) = h else { return None };
+    match app.side_rows.get(k)? {
+        Row::Item { eject: true, loc: Loc::Folder(p), .. } if x >= app.lay.sidebar.x + side_rects(app)[k].r() - 34.0 => Some(p.clone()),
+        _ => None,
+    }
+}
+
 fn side_rects(app: &App) -> Vec<Rect> {
     let w = app.lay.sidebar.w;
     let rows = &app.side_rows;

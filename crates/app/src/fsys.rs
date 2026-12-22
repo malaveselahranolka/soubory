@@ -51,6 +51,13 @@ pub(crate) fn root_key(p: &Path) -> Option<String> {
     }
 }
 
+/// FM_FAKE_EXTERNAL=D: makes the drive look like one on a USB cable; "Vysunout" then only
+/// pretends (removal.rs).
+#[cfg(debug_assertions)]
+pub fn fake_external(root: &str) -> bool {
+    std::env::var("FM_FAKE_EXTERNAL").is_ok_and(|v| root.get(..2).is_some_and(|d| d.eq_ignore_ascii_case(&v)))
+}
+
 #[cfg(debug_assertions)]
 fn maybe_fake_hang(p: &Path) {
     let Some(val) = std::env::var_os("FM_FAKE_HANG") else {
@@ -333,7 +340,7 @@ pub fn wide_path(p: &Path) -> Vec<u16> {
     wide(&s)
 }
 
-fn from_wide(buf: &[u16]) -> String {
+pub fn from_wide(buf: &[u16]) -> String {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..n])
 }
@@ -866,6 +873,8 @@ pub struct Volume {
     pub root: PathBuf,
     pub label: String,
     pub removable: bool,
+    /// "Vysunout" is offered: removable, or a disk on a USB cable.
+    pub eject: bool,
     pub network: bool,
     pub total: u64,
     pub free: u64,
@@ -905,6 +914,8 @@ pub(crate) struct DriveInfo {
     pub total: u64,
     pub free: u64,
     pub icon: i32,
+    /// removal::external
+    pub external: bool,
 }
 
 enum ProbeState {
@@ -1046,6 +1057,7 @@ impl DriveCache {
                         total: 0,
                         free: 0,
                         icon: -1,
+                        external: false,
                     })
                 }
                 None => DriveInfo {
@@ -1053,6 +1065,7 @@ impl DriveCache {
                     total: 0,
                     free: 0,
                     icon: -1,
+                    external: false,
                 },
             };
             out.push((root.clone(), *kind, info));
@@ -1437,12 +1450,12 @@ fn probe_drive(root: &str) -> DriveInfo {
         // Its label and icon would be two more stalled reads.
         let w = wide(root);
         let kind = unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) };
-        return DriveInfo { label: fallback_root_label(root, kind), total: 0, free: 0, icon: -1 };
+        return DriveInfo { label: fallback_root_label(root, kind), total: 0, free: 0, icon: -1, external: false };
     }
     let (total, free) = space.unwrap_or((0, 0));
     let label = read_name(p).name;
     let icon = root_icon_raw(root);
-    DriveInfo { label, total, free, icon }
+    DriveInfo { label, total, free, icon, external: crate::removal::external(root) }
 }
 
 /// Mounted drives with Explorer's names ("Místní disk (C:)"). Waits only the first time, so the
@@ -1486,6 +1499,7 @@ pub fn volumes() -> Vec<Volume> {
             out.push(Volume {
                 label: network_label(&root),
                 removable: false,
+                eject: false,
                 network: true,
                 root: PathBuf::from(root),
                 total: 0,
@@ -1498,6 +1512,7 @@ pub fn volumes() -> Vec<Volume> {
             total: 0,
             free: 0,
             icon: -1,
+            external: false,
         });
         if kind == 5 && info.total == 0 {
             continue;
@@ -1510,6 +1525,7 @@ pub fn volumes() -> Vec<Volume> {
             root: p,
             label: info.label,
             removable: kind == 2 || kind == 5,
+            eject: kind == 2 || kind == 5 || info.external,
             network: false,
             total,
             free,
@@ -1740,6 +1756,7 @@ mod tests {
                 total: 1000,
                 free: 400,
                 icon: 77,
+                external: false,
             };
             let _ = done_tx.send(());
             info
@@ -1943,7 +1960,7 @@ mod tests {
     fn a_new_medium_starts_afresh() {
         let cache = Arc::new(DriveCache::default());
         let roots = vec![("Y:\\".to_string(), 2u32)];
-        let info = |n: &str| DriveInfo { label: n.into(), total: 10, free: 5, icon: 1 };
+        let info = |n: &str| DriveInfo { label: n.into(), total: 10, free: 5, icon: 1, external: false };
         let old = info("Vadný");
         let slow = move |_: &str| {
             std::thread::sleep(Duration::from_millis(200));

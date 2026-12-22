@@ -122,6 +122,9 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                     crate::win::begin_rename(app);
                 } else if verb.eq_ignore_ascii_case("delete") {
                     delete(app, shift);
+                } else if verb.eq_ignore_ascii_case("eject") {
+                    // The shell's own would run on this thread, which holds the drive.
+                    crate::removal::eject(app, &paths[0]);
                 } else {
                     let dir = app.tab().loc.folder().map(Path::to_path_buf);
                     invoke(&cm, app.hwnd, off, dir.as_deref(), Some(pt));
@@ -595,15 +598,7 @@ pub fn sidebar_menu(app: &mut App, i: usize, pt: POINT) {
             }
             C_EJECT => {
                 if let Loc::Folder(p) = &loc {
-                    if let Some(cm) = item_cm(app.hwnd, std::slice::from_ref(p)) {
-                        if let Ok(m2) = CreatePopupMenu() {
-                            let _ = cm.QueryContextMenu(m2, 0, SHELL_FIRST, SHELL_LAST, CMF_NORMAL);
-                            invoke_verb(&cm, app.hwnd, "eject");
-                            let _ = DestroyMenu(m2);
-                        }
-                    }
-                    app.side_rows = crate::sidebar::build(&app.prefs);
-                    app.invalidate();
+                    crate::removal::eject(app, p);
                 }
             }
             C_PROPS => {
