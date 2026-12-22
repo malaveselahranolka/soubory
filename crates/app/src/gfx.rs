@@ -5,7 +5,7 @@ use crate::theme::Color;
 use std::{
     cell::RefCell,
     collections::HashMap,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows::{
     Win32::{
@@ -84,15 +84,15 @@ pub struct Gfx {
 #[derive(Default)]
 pub struct Trouble {
     fails: usize,
-    until: Option<Instant>,
+    waiting: bool,
 }
 
 impl Trouble {
     /// How long to wait before the next try.
-    pub fn failed(&mut self, now: Instant) -> Duration {
+    pub fn failed(&mut self) -> Duration {
         let wait = Duration::from_millis([10, 250, 1000, 5000][self.fails.min(3)]);
         self.fails += 1;
-        self.until = Some(now + wait);
+        self.waiting = true;
         wait
     }
 
@@ -100,8 +100,14 @@ impl Trouble {
         *self = Trouble::default();
     }
 
-    pub fn waiting(&self, now: Instant) -> bool {
-        self.until.is_some_and(|t| now < t)
+    pub fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// The pause is over. Said by its timer, not read off a clock: a timer that fires a moment
+    /// early would find itself too soon and nothing would try again.
+    pub fn try_now(&mut self) {
+        self.waiting = false;
     }
 
     /// The graphics card failed over and over: draw without it.
@@ -1076,14 +1082,15 @@ mod tests {
 
     #[test]
     fn failures_back_off_and_only_a_lost_device_is_made_anew() {
-        let (mut t, now) = (Trouble::default(), Instant::now());
-        assert!(!t.waiting(now) && !t.software());
-        let waits: Vec<u128> = (0..6).map(|_| t.failed(now).as_millis()).collect();
+        let mut t = Trouble::default();
+        assert!(!t.waiting() && !t.software());
+        let waits: Vec<u128> = (0..6).map(|_| t.failed().as_millis()).collect();
         assert_eq!(waits, [10, 250, 1000, 5000, 5000, 5000]);
-        assert!(t.waiting(now + Duration::from_secs(4)) && !t.waiting(now + Duration::from_secs(6)));
-        assert!(t.software(), "the card had its chances");
+        assert!(t.waiting() && t.software(), "the card had its chances");
+        t.try_now();
+        assert!(!t.waiting() && t.failed().as_millis() == 5000);
         t.over();
-        assert!(!t.waiting(now) && !t.software());
+        assert!(!t.waiting() && !t.software());
         assert!(device_lost(&DXGI_ERROR_DEVICE_REMOVED.into()) && device_lost(&D2DERR_RECREATE_TARGET.into()));
         assert!(!device_lost(&E_INVALIDARG.into()) && !device_lost(&D2DERR_WRONG_RESOURCE_DOMAIN.into()));
     }

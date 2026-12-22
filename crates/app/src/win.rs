@@ -1668,7 +1668,7 @@ fn draw_failed(app: &mut App, e: &Error) {
         forget_bitmaps(app);
     }
     let Some(g) = app.gfx.as_mut() else { return };
-    let wait = g.trouble.failed(std::time::Instant::now());
+    let wait = g.trouble.failed();
     if g.trouble.first() {
         crate::prefs::log(&format!("drawing failed: {e}"));
     }
@@ -1681,7 +1681,7 @@ fn paint_now(app: &mut App) {
     let Some(mut g) = app.gfx.take() else { return };
     if !g.has_device() {
         // Something else invalidated the window before the next try is due.
-        if g.trouble.waiting(std::time::Instant::now()) {
+        if g.trouble.waiting() {
             app.gfx = Some(g);
             return;
         }
@@ -2172,6 +2172,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                     TIMER_DRAW => {
                         let _ = KillTimer(Some(hwnd), TIMER_DRAW);
+                        if let Some(g) = app.gfx.as_mut() {
+                            g.trouble.try_now();
+                        }
                         app.invalidate();
                     }
                     crate::shellwin::TIMER => crate::shellwin::replay(app),
