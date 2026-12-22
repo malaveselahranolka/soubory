@@ -64,7 +64,8 @@ fn write(favorites: &[PathBuf]) -> Result<()> {
         let (favorites, recent) = pick(favorites, &recent_folders(), &removed, slots as usize);
         let exe = std::env::current_exe().unwrap_or_default();
         for (name, folders) in [("Oblíbené složky", favorites), ("Nedávné složky", recent)] {
-            let links = folders.iter().map(|f| link(&exe, &quoted(f), &title(f), true)).collect::<Result<Vec<_>>>()?;
+            // A path too long for a shortcut is left out, not the whole list.
+            let links: Vec<_> = folders.iter().filter(|f| f.as_os_str().len() < 1000).filter_map(|f| link(&exe, &quoted(f), &title(f), true).ok()).collect();
             // Refused when the user has turned recent items off in Windows: the task stays.
             if !links.is_empty() {
                 let _ = list.AppendCategory(&HSTRING::from(name), &array(&links)?);
