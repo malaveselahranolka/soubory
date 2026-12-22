@@ -4,6 +4,7 @@
 use crate::app::{App, Loc};
 use crate::shellns::{self, ShellId};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Instant;
 use windows::Win32::{
     Foundation::HWND,
@@ -97,20 +98,22 @@ fn pack_into(owner: HWND, dir: &Path, name: &str, paths: &[PathBuf]) -> Result<O
     let done = (|| {
         let data = crate::shell::data_object(owner, paths)?;
         let target = shellns::drop_target(owner, &ShellId::parse(&zip.to_string_lossy())?)?;
+        let before = shell_threads();
         unsafe { shellns::put(&target, &data, false).ok()? };
-        // The packing goes on in a thread of the shell's that tells nobody when it ends: it keeps the
-        // archive locked until then. Left unlocked and empty, it was stopped, or the shell has said why.
-        let size = || std::fs::metadata(&zip).map_or(0, |m| m.len());
-        let started = Instant::now();
-        let (mut locked, mut free) = (false, 0);
+        // The packing goes on in a thread of the shell's, which holds the process until it ends.
+        let packed = || std::fs::metadata(&zip).is_ok_and(|m| m.len() > empty.len() as u64);
+        let (started, mut seen, mut written) = (Instant::now(), false, 0);
         loop {
-            pump(300);
-            let now = std::fs::OpenOptions::new().write(true).open(&zip).is_err_and(|e| e.raw_os_error() == Some(32));
-            locked |= now;
-            free = if now { 0 } else { free + 1 };
-            let packed = size() > empty.len() as u64;
-            if free >= 2 && packed || free >= 5 && locked || started.elapsed().as_secs() > 300 && !locked {
-                return Some(packed);
+            pump(100);
+            let runs = shell_threads() > before;
+            seen |= runs;
+            // Another thread of the shell's (an open Vlastnosti) may hold it longer: a finished
+            // archive can be opened. Not tried sooner, that would get in the way of the packing.
+            written = if packed() { written + 1 } else { 0 };
+            let free = written % 20 == 19 && std::fs::OpenOptions::new().write(true).open(&zip).is_ok();
+            if free || !runs && (seen || written > 0 || started.elapsed().as_secs() > 30) {
+                // Still empty: the user stopped it, or the shell has said what went wrong.
+                return Some(packed());
             }
         }
     })();
@@ -121,6 +124,20 @@ fn pack_into(owner: HWND, dir: &Path, name: &str, paths: &[PathBuf]) -> Result<O
         let _ = std::fs::remove_file(&zip);
     }
     if done.is_none() { Err("Vybrané položky nelze zabalit.".into()) } else { Ok(None) }
+}
+
+/// How many threads of the shell's hold this process, plus one.
+fn shell_threads() -> i32 {
+    static COUNT: AtomicI32 = AtomicI32::new(0);
+    static SET: std::sync::Once = std::sync::Once::new();
+    SET.call_once(|| unsafe {
+        let mut r = None;
+        if SHCreateThreadRef(COUNT.as_ptr(), &mut r).is_ok() {
+            SHSetInstanceExplorer(r.as_ref());
+            std::mem::forget(r);
+        }
+    });
+    COUNT.load(Ordering::SeqCst)
 }
 
 fn pump(ms: u32) {
