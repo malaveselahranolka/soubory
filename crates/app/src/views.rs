@@ -560,7 +560,11 @@ fn empty_column(c: &mut Canvas, t: &Theme, x: f32, y: f32, error: Option<&str>, 
         (None, Some(s)) => crate::app::waiting_for(s.elapsed(), fsys::is_remote(dir)).0,
         (None, None) => "Prázdná složka",
     };
-    c.text_wrapped(msg, Rect::new(x + 16.0, y + 12.0, COL_W - 32.0, 72.0), Font::Small, t.ink3, Align::Center);
+    if error.is_none() {
+        c.text(msg, Rect::new(x, y + 12.0, COL_W, 24.0), Font::Small, t.ink3, Align::Center);
+        return;
+    }
+    c.text_wrapped(msg, Rect::new(x + 16.0, y + 16.0, COL_W - 32.0, 72.0), Font::Small, t.ink3, Align::Center);
 }
 
 enum Slot {

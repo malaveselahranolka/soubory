@@ -1518,6 +1518,10 @@ pub fn status_text(app: &App) -> String {
     let tab = app.tab();
     let n = tab.entries.len();
     let sel = tab.sel.count();
+    // Nothing is known about a folder that is still being listed or failed: not even "0 položek".
+    if n == 0 && tab.loc.folder().is_some() && (tab.loading || tab.error.is_some()) {
+        return String::new();
+    }
     let items = |n: usize| match n {
         1 => "1 položka".to_string(),
         2..=4 => format!("{n} položky"),
