@@ -304,12 +304,16 @@ pub fn apply(app: &mut App) {
 pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
     let Some(b) = &app.batch else { return };
     let p = parts(app);
-    // Lift the sheet with a soft two-step shadow (Finder does not dim the window behind it).
-    for (grow, a) in [(8.0, 0.06), (3.0, 0.10)] {
-        c.round(p.sheet.inset(-grow, -grow).offset(0.0, grow / 2.0), 12.0 + grow, Color { r: 0.0, g: 0.0, b: 0.0, a });
+    if t.glass.is_some() {
+        crate::paint::popover(c, t, p.sheet);
+    } else {
+        // Lift the sheet with a soft two-step shadow (Finder does not dim the window behind it).
+        for (grow, a) in [(8.0, 0.06), (3.0, 0.10)] {
+            c.round(p.sheet.inset(-grow, -grow).offset(0.0, grow / 2.0), 12.0 + grow, Color { r: 0.0, g: 0.0, b: 0.0, a });
+        }
+        c.round(p.sheet, 12.0, t.card);
+        c.round_stroke(p.sheet, 12.0, t.edge, 0.0);
     }
-    c.round(p.sheet, 12.0, t.card);
-    c.round_stroke(p.sheet, 12.0, t.edge, 0.0);
     let n = b.items.len();
     let count = match n {
         2..=4 => format!("{n} položky"),

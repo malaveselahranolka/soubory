@@ -4,7 +4,7 @@ use crate::app::{App, Hit, Loc};
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
 use crate::shell::cmd;
-use crate::theme::{Color, Theme};
+use crate::theme::Theme;
 
 #[derive(Clone)]
 enum Act {
@@ -246,11 +246,7 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
     let Some(p) = &app.palette else { return };
     let parts = parts(app);
     let card = parts.card;
-    for (grow, a) in [(10.0, 0.07), (3.0, 0.12)] {
-        c.round(card.inset(-grow, -grow).offset(0.0, grow / 2.0), 12.0 + grow, Color { r: 0.0, g: 0.0, b: 0.0, a });
-    }
-    c.round(card, 12.0, t.card);
-    c.round_stroke(card, 12.0, t.edge, 0.0);
+    crate::paint::popover(c, t, card);
     c.icon(crate::paint::g::SEARCH, crate::phosphor::Weight::Bold, Rect::new(card.x + 14.0, card.y, 20.0, FIELD), 14.0, t.ink3);
     c.hline(card.x, card.r(), card.y + FIELD, t.edge);
     if p.shown.is_empty() {

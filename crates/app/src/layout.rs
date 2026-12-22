@@ -38,6 +38,8 @@ pub struct Layout {
     pub search: Rect,
     pub sidebar: Rect,
     pub side_resize: Rect,
+    /// The glass look's sidebar panel; it reaches up behind the sidebar button.
+    pub side_pane: Rect,
     pub card: Rect,
     pub tabs: Option<Rect>,
     /// Search scope bar (Finder): "Tento počítač" or the folder the search started in.
@@ -63,7 +65,13 @@ pub struct LayoutIn {
     pub header: bool,
     pub preview: Option<f32>,
     pub pick: bool,
+    /// The glass look: the sidebar and the content float as panels, [`GAP`] from every edge.
+    pub glass: bool,
 }
+
+/// Space around the glass look's panels, and their corners.
+pub const GAP: f32 = 8.0;
+pub const PANE_RADIUS: f32 = 14.0;
 
 pub fn compute(i: &LayoutIn) -> Layout {
     let full = Rect::new(0.0, 0.0, i.w, i.h);
@@ -74,10 +82,10 @@ pub fn compute(i: &LayoutIn) -> Layout {
         *c = Rect::new(i.w - cw * (3 - k) as f32, i.top, cw, CAPTION_H);
     }
     let cy = i.top + (TOOLBAR_H - BTN_H) / 2.0;
-    let sidebar_btn = Rect::new(12.0, cy, BTN_W, BTN_H);
+    let sidebar_btn = Rect::new(if i.glass { 16.0 } else { 12.0 }, cy, BTN_W, BTN_H);
     let sw = i.sidebar.unwrap_or(0.0);
     let nav_x = if i.sidebar.is_some() {
-        sw + INSET
+        sw + INSET + if i.glass { 4.0 } else { 0.0 }
     } else {
         sidebar_btn.r() + 4.0
     };
@@ -106,9 +114,14 @@ pub fn compute(i: &LayoutIn) -> Layout {
         below = below.cut_bottom(PICK_H);
         b
     });
-    let sidebar = below.left(sw);
-    let side_resize = Rect::new(sw - 3.0, below.y, 6.0, below.h);
-    let card = below.cut_left(sw);
+    let gap = if i.glass { GAP } else { 0.0 };
+    if i.glass && !i.pick {
+        below = below.cut_bottom(gap);
+    }
+    let sidebar = Rect::new(gap, below.y, (sw - gap).max(0.0), below.h);
+    let side_pane = Rect::new(gap, i.top + gap, (sw - gap).max(0.0), (below.b() - i.top - gap).max(0.0));
+    let side_resize = Rect::new(sw - 3.0 + gap / 2.0, below.y, 6.0, below.h);
+    let card = below.cut_left(sw + gap).cut_right(gap);
     let mut inner = card;
     let tabs = if i.tabs {
         let t = inner.top(TABS_H);
@@ -151,6 +164,7 @@ pub fn compute(i: &LayoutIn) -> Layout {
         search,
         sidebar,
         side_resize,
+        side_pane,
         card,
         tabs,
         scope,
@@ -244,6 +258,7 @@ mod tests {
             header: true,
             preview: None,
             pick: false,
+            glass: false,
         });
         assert_eq!(l.card.x, 208.0);
         assert_eq!(l.scope.unwrap().y, l.tabs.unwrap().b());
@@ -269,6 +284,7 @@ mod tests {
             header: false,
             preview: None,
             pick: false,
+            glass: false,
         });
         assert_eq!(l.toolbar.y, 6.0);
         assert_eq!(l.back.y, 6.0 + (TOOLBAR_H - BTN_H) / 2.0);
@@ -289,6 +305,7 @@ mod tests {
             header: true,
             preview: None,
             pick: true,
+            glass: false,
         });
         let bar = l.pick.unwrap();
         assert_eq!((bar.x, bar.w, bar.h), (0.0, 1000.0, PICK_H));

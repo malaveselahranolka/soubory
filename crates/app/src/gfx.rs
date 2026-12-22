@@ -77,10 +77,16 @@ pub struct Gfx {
 struct Device {
     dc: ID2D1DeviceContext,
     swap: IDXGISwapChain1,
-    _dcomp: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    comp: Comp,
     size: (u32, u32),
+}
+
+/// How the swap chain reaches the window.
+enum Comp {
+    /// DirectComposition: the frame alone, over whatever DWM draws behind it (Mica).
+    Plain { _dcomp: IDCompositionDevice, _target: IDCompositionTarget, _visual: IDCompositionVisual },
+    /// The glass look: the frame over the live, blurred picture of what lies behind the window.
+    Glass(crate::glass::Tree),
 }
 
 impl Gfx {
@@ -230,7 +236,9 @@ impl Gfx {
     // ---- window swap chain -------------------------------------------------------------------
 
     /// Creates the composition swap chain for `hwnd` (created with WS_EX_NOREDIRECTIONBITMAP).
-    pub fn attach(&mut self, hwnd: HWND, w: u32, h: u32) -> Result<()> {
+    /// `glass`: over the blurred desktop (glass.rs); where Windows cannot give it, over nothing,
+    /// and the caller paints an opaque background ([`Gfx::see_through`]).
+    pub fn attach(&mut self, hwnd: HWND, w: u32, h: u32, glass: bool) -> Result<()> {
         unsafe {
             let d3d = take_prewarmed().or_else(create_d3d).ok_or(Error::from(E_FAIL))?;
             crate::win::trace("d3d11_device");
@@ -257,20 +265,25 @@ impl Gfx {
             crate::win::trace("d2d_dc_factory");
             let swap = factory.CreateSwapChainForComposition(&dxgi, &desc, None)?;
             crate::win::trace("swapchain");
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            // Not topmost: child EDITs (search, rename) must stay above the composition visual.
-            let target = dcomp.CreateTargetForHwnd(hwnd, false)?;
-            let visual = dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            dcomp.Commit()?;
+            let tree = if glass { crate::glass::Tree::new(hwnd, &swap).ok() } else { None };
+            let comp = match tree {
+                Some(t) => Comp::Glass(t),
+                None => {
+                    let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+                    // Not topmost: child EDITs (search, rename) must stay above the composition visual.
+                    let target = dcomp.CreateTargetForHwnd(hwnd, false)?;
+                    let visual = dcomp.CreateVisual()?;
+                    visual.SetContent(&swap)?;
+                    target.SetRoot(&visual)?;
+                    dcomp.Commit()?;
+                    Comp::Plain { _dcomp: dcomp, _target: target, _visual: visual }
+                }
+            };
             crate::win::trace("dcomp");
             self.dev = Some(Device {
                 dc,
                 swap,
-                _dcomp: dcomp,
-                _target: target,
-                _visual: visual,
+                comp,
                 size: (w.max(1), h.max(1)),
             });
             Ok(())
@@ -319,6 +332,11 @@ impl Gfx {
                 }
             }
         }
+    }
+
+    /// The window shows the blurred desktop behind its frame.
+    pub fn see_through(&self) -> bool {
+        matches!(self.dev, Some(Device { comp: Comp::Glass(_), .. }))
     }
 
     pub fn has_device(&self) -> bool {
@@ -509,7 +527,145 @@ pub struct Canvas<'a> {
     clips: u32,
 }
 
+/// Outline of a rounded rect, for shapes a brush or a clip needs.
+fn round_geometry(g: &Gfx, r: Rect, radius: f32) -> Option<ID2D1RoundedRectangleGeometry> {
+    unsafe { g.d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius }).ok() }
+}
+
 impl Canvas<'_> {
+    fn gradient(&self, a: (f32, f32), b: (f32, f32), stops: &[(f32, Color)]) -> Option<ID2D1LinearGradientBrush> {
+        let stops: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|&(position, color)| D2D1_GRADIENT_STOP { position, color }).collect();
+        unsafe {
+            let coll: ID2D1GradientStopCollection = ID2D1RenderTarget::CreateGradientStopCollection(self.dc, &stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: a.0, Y: a.1 }, endPoint: Vector2 { X: b.0, Y: b.1 } };
+            self.dc.CreateLinearGradientBrush(&props, None, &coll).ok()
+        }
+    }
+
+    /// Fills `r` with a gradient running from its top left to its bottom right corner.
+    pub fn fill_diagonal(&mut self, r: Rect, a: Color, b: Color) {
+        if let Some(br) = self.gradient((r.x, r.y), (r.r(), r.b()), &[(0.0, a), (1.0, b)]) {
+            unsafe { self.dc.FillRectangle(&r.d2d(), &br) };
+        }
+    }
+
+    /// A pane of glass: tint, light falling in from the top, and a rim lit from the top left.
+    pub fn pane(&mut self, r: Rect, radius: f32, tint: Color, g: &crate::theme::Glass) {
+        self.round(r, radius, tint);
+        let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+        let deep = (r.h * 0.5).min(120.0);
+        if let Some(b) = self.gradient((r.x, r.y), (r.x, r.y + deep), &[(0.0, g.sheen), (1.0, Color { a: 0.0, ..g.sheen })]) {
+            unsafe { self.dc.FillRoundedRectangle(&rr, &b) };
+        }
+        self.rim(r, radius, g);
+    }
+
+    pub fn rim(&mut self, r: Rect, radius: f32, g: &crate::theme::Glass) {
+        // One physical pixel, on whole pixels: a blurred rim reads as dirt.
+        let w = (self.scale.round().max(1.0)) / self.scale;
+        let i = r.snap(self.scale).inset(w / 2.0, w / 2.0);
+        // Across the short side, so a wide bar is lit along its whole top edge.
+        let d = r.w.min(r.h);
+        let end = (i.x + d * 0.35 + (r.w - d) * 0.2, i.b());
+        if let Some(b) = self.gradient((i.x, i.y), end, &[(0.0, g.rim[0]), (0.45, g.rim[1]), (0.8, g.rim[1]), (1.0, g.rim[2])]) {
+            let rr = D2D1_ROUNDED_RECT { rect: i.d2d(), radiusX: radius - w / 2.0, radiusY: radius - w / 2.0 };
+            unsafe { self.dc.DrawRoundedRectangle(&rr, &b, w, None) };
+        }
+    }
+
+    /// A soft shadow around `r`, never under it: glass would show it through.
+    pub fn glow(&mut self, r: Rect, radius: f32, spread: f32, alpha: f32) {
+        let n = spread.ceil() as i32;
+        for k in 0..n {
+            let f = 1.0 - (k as f32 + 0.5) / n as f32;
+            let grow = k as f32 + 1.0;
+            let o = r.inset(-grow, -grow).offset(0.0, grow * 0.28);
+            self.round_stroke(o, radius + grow, Color { r: 0.0, g: 0.0, b: 0.0, a: alpha * f * f * 0.42 }, 1.25);
+        }
+    }
+
+    /// Blurs what is painted so far under the rounded rect (a dialog's glass over the window).
+    pub fn frost(&mut self, r: Rect, radius: f32, sigma: f32) {
+        unsafe {
+            let size = self.dc.GetPixelSize();
+            let (mut dx, mut dy) = (0.0, 0.0);
+            self.dc.GetDpi(&mut dx, &mut dy);
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: self.dc.GetPixelFormat(),
+                dpiX: dx,
+                dpiY: dy,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                colorContext: std::mem::ManuallyDrop::new(None),
+            };
+            // Only the panel and what its blur reaches.
+            let reach = r.inset(-3.0 * sigma, -3.0 * sigma);
+            let px = |v: f32, max: u32| ((v * self.scale).round().max(0.0) as u32).min(max);
+            let src = D2D_RECT_U {
+                left: px(reach.x, size.width),
+                top: px(reach.y, size.height),
+                right: px(reach.r(), size.width),
+                bottom: px(reach.b(), size.height),
+            };
+            if src.right <= src.left || src.bottom <= src.top {
+                return;
+            }
+            let dim = D2D_SIZE_U { width: src.right - src.left, height: src.bottom - src.top };
+            let Ok(copy) = self.dc.CreateBitmap(dim, None, 0, &props) else { return };
+            let _ = self.dc.Flush(None, None);
+            let Ok(rt) = self.dc.cast::<ID2D1RenderTarget>() else { return };
+            if copy.CopyFromRenderTarget(None, &rt, Some(&src)).is_err() {
+                return;
+            }
+            let Ok(fx) = self.dc.CreateEffect(&CLSID_D2D1GaussianBlur) else { return };
+            fx.SetInput(0, &copy, true);
+            let _ = fx.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_ne_bytes());
+            let _ = fx.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &(D2D1_BORDER_MODE_HARD.0 as u32).to_ne_bytes());
+            let Ok(img) = fx.GetOutput() else { return };
+            let ib = D2D1_IMAGE_BRUSH_PROPERTIES {
+                sourceRectangle: D2D_RECT_F { left: 0.0, top: 0.0, right: dim.width as f32 / self.scale, bottom: dim.height as f32 / self.scale },
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+            };
+            let at = D2D1_BRUSH_PROPERTIES {
+                opacity: 1.0,
+                transform: Matrix3x2::translation(src.left as f32 / self.scale, src.top as f32 / self.scale),
+            };
+            let Ok(brush) = self.dc.CreateImageBrush(&img, &ib, Some(&at)) else { return };
+            // Replaces the sharp picture; blended over, that would stay visible under the blur.
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius }, &brush);
+            self.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        }
+    }
+
+    fn push_mask(&self, mask: &ID2D1Geometry, r: Rect) {
+        let p = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: r.d2d(),
+            geometricMask: std::mem::ManuallyDrop::new(Some(mask.clone())),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe {
+            self.dc.PushLayer(&p, None);
+            drop(std::mem::ManuallyDrop::into_inner(p.geometricMask));
+        }
+    }
+
+    /// Everything until [`Canvas::pop_round_clip`] stays inside the rounded rect.
+    pub fn push_round_clip(&mut self, r: Rect, radius: f32) -> bool {
+        let Some(mask) = round_geometry(self.g, r, radius).and_then(|g| g.cast::<ID2D1Geometry>().ok()) else { return false };
+        self.push_mask(&mask, r);
+        true
+    }
+
+    pub fn pop_round_clip(&mut self) {
+        unsafe { self.dc.PopLayer() };
+    }
+
     fn b(&self, c: Color) -> &ID2D1SolidColorBrush {
         unsafe { self.brush.SetColor(&c) };
         &self.brush

@@ -267,6 +267,7 @@ pub struct Prefs {
     pub favorites: Vec<PathBuf>,
     /// Saved searches (Finder's smart folders): text and optional folder scope.
     pub saved: Vec<(String, Option<PathBuf>)>,
+    pub style: crate::theme::Style,
     /// Normal (restored) window rect in workspace pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
 }
@@ -313,6 +314,8 @@ pub struct App {
     pub kb: bool,
     pub maximized: bool,
     pub mica: bool,
+    /// Glass look: the blurred desktop is behind this frame (else paint draws a ground).
+    pub see_through: bool,
     pub prefs: Prefs,
     pub drag: Drag,
     pub tsel: TypeSelect,
@@ -329,13 +332,14 @@ pub const DEFAULT_SIDEBAR: f32 = 208.0;
 
 impl App {
     pub fn new(start: Loc) -> App {
-        let theme = Theme::detect();
+        let theme = Theme::of(Default::default());
         let prefs = Prefs {
             show_hidden: false,
             folders_first: true,
             icon_size: 64.0,
             favorites: Vec::new(),
             saved: Vec::new(),
+            style: Default::default(),
             window: None,
         };
         let mut app = App {
@@ -371,6 +375,7 @@ impl App {
             kb: false,
             maximized: false,
             mica: false,
+            see_through: false,
             prefs,
             drag: Drag::None,
             tsel: TypeSelect::default(),
@@ -406,6 +411,7 @@ impl App {
                 || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
             pick: self.pick.is_some(),
+            glass: self.theme.glass.is_some(),
         });
         self.clamp_scroll();
         // A taller window may fit the whole sidebar again; Koš then goes back to the bottom.

@@ -1524,13 +1524,14 @@ fn paint_now(app: &mut App) {
             (app.h * app.scale).round() as u32,
         );
         crate::win::trace("paint_begin");
-        let attached = g.attach(app.hwnd, w, h);
+        let attached = g.attach(app.hwnd, w, h, app.theme.glass.is_some() && crate::glass::transparency_allowed());
         crate::win::trace("gfx_attach");
         if attached.is_err() {
             app.gfx = Some(g);
             return;
         }
     }
+    app.see_through = g.see_through();
     let g = Rc::new(g);
     app.gfx_ref = Some(g.clone());
     let ok = g.frame(app.scale, |c| paint::paint(app, c));
@@ -2880,7 +2881,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             | WM_THEMECHANGED
             | WM_SYSCOLORCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED => {
-                app.theme = crate::theme::Theme::detect();
+                app.theme = crate::theme::Theme::of(app.prefs.style);
                 setup_dwm(app);
                 rebuild_edits(app);
                 app.invalidate();

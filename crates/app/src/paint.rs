@@ -74,23 +74,39 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     let t = app.theme.clone();
     let l = app.lay.clone();
     // Chrome: Mica shows through when it is on, otherwise the opaque token.
-    if !app.mica || t.mode == Mode::HighContrast {
-        c.fill(Rect::new(0.0, 0.0, app.w, app.h), t.chrome);
+    let whole = Rect::new(0.0, 0.0, app.w, app.h);
+    if let Some(g) = &t.glass {
+        if !app.see_through {
+            c.fill_diagonal(whole, g.ground[0], g.ground[1]);
+        }
+        c.fill(whole, g.wash);
+        for r in [Some(l.side_pane).filter(|_| app.sidebar_on), Some(l.card)].into_iter().flatten() {
+            c.glow(r, layout::PANE_RADIUS, 14.0, g.shadow);
+        }
+        if app.sidebar_on {
+            c.pane(l.side_pane, layout::PANE_RADIUS, g.panel, g);
+        }
+        c.pane(l.card, layout::PANE_RADIUS, g.sheet, g);
+    } else if !app.mica || t.mode == Mode::HighContrast {
+        c.fill(whole, t.chrome);
     }
     toolbar(app, c, &t);
     if app.sidebar_on {
         sidebar(app, c, &t);
     }
     // Content card.
-    let radius = if app.sidebar_on && !app.maximized {
-        layout::CARD_RADIUS
-    } else {
-        0.0
-    };
-    c.round_corners(l.card, [radius, 0.0, 0.0, 0.0], t.card, Some(t.edge));
+    if t.glass.is_none() {
+        let radius = if app.sidebar_on && !app.maximized {
+            layout::CARD_RADIUS
+        } else {
+            0.0
+        };
+        c.round_corners(l.card, [radius, 0.0, 0.0, 0.0], t.card, Some(t.edge));
+    }
     if let Some(tr) = l.tabs {
         tabs(app, c, &t, tr);
     }
+    let rounded = t.glass.is_some() && c.push_round_clip(l.card, layout::PANE_RADIUS);
     c.push_clip(l.body);
     match app.tab().view {
         View::Icons => icon_view(app, c, &t),
@@ -106,6 +122,9 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
         c.round_stroke(f, 5.0, t.focus, 1.5);
     }
     c.pop_clip();
+    if rounded {
+        c.pop_round_clip();
+    }
     if let Some(h) = l.header {
         header(app, c, &t, h);
     }
@@ -135,7 +154,9 @@ fn button(app: &App, c: &mut Canvas, t: &Theme, r: Rect, hit: Hit, glyph: crate:
         None
     };
     if let Some(bg) = bg {
-        c.round(r, 6.0, bg);
+        // Concentric with the capsule a glass button sits in.
+        let r = if t.glass.is_some() { r.inset(2.0, 2.0) } else { r };
+        c.round(r, t.round(6.0, r.h), bg);
     }
     let ink = if !enabled {
         t.ink4
@@ -147,8 +168,18 @@ fn button(app: &App, c: &mut Canvas, t: &Theme, r: Rect, hit: Hit, glyph: crate:
     c.icon(glyph, crate::phosphor::Weight::Bold, r, 16.0, ink);
 }
 
+/// The picked segment, tab or switch knob in the glass look: brighter glass on glass.
+pub fn lifted(t: &Theme) -> Color {
+    Color { r: 1.0, g: 1.0, b: 1.0, a: if t.is_dark() { 0.15 } else { 0.78 } }
+}
+
 fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
     let l = &app.lay;
+    if let Some(g) = &t.glass {
+        for r in [l.back.union(&l.fwd), l.more] {
+            c.pane(r, r.h / 2.0, g.control, g);
+        }
+    }
     button(app, c, t, l.sidebar_btn, Hit::SidebarBtn, g::PANE, true);
     let tab = app.tab();
     button(app, c, t, l.back, Hit::Back, g::BACK, tab.hist.can_back());
@@ -163,7 +194,10 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
 
     // View switcher: one segmented control.
     let seg = l.views[0].union(&l.views[3]);
-    c.round(seg, 7.0, t.field);
+    match &t.glass {
+        Some(g) => c.pane(seg, seg.h / 2.0, g.control, g),
+        None => c.round(seg, 7.0, t.field),
+    }
     let cur = match tab.view {
         View::Icons => 0,
         View::List => 1,
@@ -184,7 +218,9 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
         .enumerate()
     {
         let inner = r.inset(2.0, 2.0);
-        if k == cur {
+        if let (true, Some(g)) = (k == cur, &t.glass) {
+            c.pane(inner, inner.h / 2.0, lifted(t), g);
+        } else if k == cur {
             let fill = if t.is_dark() {
                 Color {
                     r: 1.0,
@@ -200,26 +236,32 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
                 c.round_stroke(inner, 5.0, t.edge, 0.0);
             }
         } else if app.hover == Hit::View(k) {
-            c.round(inner, 5.0, t.hover);
+            c.round(inner, t.round(5.0, inner.h), t.hover);
         }
         c.icon(gl, crate::phosphor::Weight::Bold, *r, 16.0, if k == cur { t.ink } else { t.ink2 });
     }
     button(app, c, t, l.more, Hit::More, g::MORE, true);
 
     // Search field.
-    let fill = over(t.field, t.chrome);
-    c.round(l.search, 6.0, fill);
+    let rad = t.round(6.0, l.search.h);
+    match &t.glass {
+        // An open field is as solid as the text box in it.
+        Some(g) if !crate::win::search_active(app) => c.pane(l.search, rad, g.control, g),
+        _ => c.round(l.search, rad, over(t.field, t.chrome)),
+    }
     let edge = if app.focus == Focus::Search {
         t.focus
     } else {
         t.edge
     };
-    c.round_stroke(
-        l.search,
-        6.0,
-        edge,
-        if app.focus == Focus::Search { 1.5 } else { 0.0 },
-    );
+    if t.glass.is_none() || app.focus == Focus::Search {
+        c.round_stroke(
+            l.search,
+            rad,
+            edge,
+            if app.focus == Focus::Search { 1.5 } else { 0.0 },
+        );
+    }
     c.icon(g::SEARCH, crate::phosphor::Weight::Bold, l.search.left(30.0), 14.0, t.ink3);
     if !crate::win::search_active(app) {
         let (txt, ink) = if app.search_text.is_empty() {
@@ -470,7 +512,9 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
         }
         let selected = side_selected(app, row);
         let hover = app.hover == Hit::SideRow(k);
-        if selected {
+        if let (true, Some(g)) = (selected && matches!(row, Row::Item { .. }), &t.glass) {
+            c.pane(r, 8.0, over_glass(side_tint(t), lifted(t)), g);
+        } else if selected {
             c.round(r, 6.0, side_tint(t));
         } else if hover && matches!(row, Row::Item { .. } | Row::Tag(_)) {
             c.round(r, 6.0, t.hover);
@@ -574,6 +618,9 @@ pub fn tab_hit(app: &App, x: f32, y: f32) -> Hit {
 }
 
 fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
+    if t.glass.is_some() {
+        return glass_tabs(app, c, t, r);
+    }
     let strip = over(t.field, t.card);
     let radius = if app.sidebar_on && !app.maximized {
         layout::CARD_RADIUS
@@ -615,6 +662,57 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     }
     c.icon(g::ADD, crate::phosphor::Weight::Bold, plus, 12.0, t.ink2);
     c.hline(plus.x, plus.r(), plus.b() - 1.0 / c.scale, t.edge);
+}
+
+/// The glass look's tabs: capsules on the content panel, the picked one lifted.
+fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
+    let Some(g) = &t.glass else { return };
+    let (rects, plus) = tab_rects(app, r);
+    for (k, tr) in rects.iter().enumerate() {
+        let cap = Rect::new(tr.x + if k == 0 { 6.0 } else { 2.0 }, tr.y + 5.0, tr.w - if k == 0 { 8.0 } else { 4.0 }, tr.h - 7.0);
+        let active = k == app.cur;
+        let hot = app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k);
+        if active {
+            c.pane(cap, cap.h / 2.0, lifted(t), g);
+        } else if hot {
+            c.round(cap, cap.h / 2.0, t.hover);
+        }
+        c.text(&app.tabs[k].loc.title(), cap.inset(30.0, 0.0), Font::Small, if active { t.ink } else { t.ink2 }, Align::Center);
+        if hot {
+            let x = tr.left(28.0).center(18.0, 18.0).offset(6.0, 1.5);
+            if app.hover == Hit::TabClose(k) {
+                c.round(x, 9.0, t.hover);
+            }
+            c.icon(g::TAB_CLOSE, crate::phosphor::Weight::Bold, x, 10.0, t.ink2);
+        }
+    }
+    let p = plus.center(26.0, 26.0).offset(0.0, 1.5);
+    if app.hover == Hit::NewTab {
+        c.round(p, 13.0, t.hover);
+    }
+    c.icon(g::ADD, crate::phosphor::Weight::Bold, p, 12.0, t.ink2);
+}
+
+/// `top` laid over `bottom`, both translucent.
+fn over_glass(top: Color, bottom: Color) -> Color {
+    let a = top.a + bottom.a * (1.0 - top.a);
+    let m = |x: f32, y: f32| (x * top.a + y * bottom.a * (1.0 - top.a)) / a;
+    Color { r: m(top.r, bottom.r), g: m(top.g, bottom.g), b: m(top.b, bottom.b), a }
+}
+
+/// A dialog's or menu's surface over the window (batch rename, palette, settings).
+pub fn popover(c: &mut Canvas, t: &Theme, r: Rect) {
+    if let Some(g) = &t.glass {
+        c.glow(r, 16.0, 26.0, g.shadow * 1.6);
+        c.frost(r, 16.0, 18.0);
+        c.pane(r, 16.0, g.pop, g);
+        return;
+    }
+    for (grow, a) in [(10.0, 0.07), (3.0, 0.12)] {
+        c.round(r.inset(-grow, -grow).offset(0.0, grow / 2.0), 12.0 + grow, Color { r: 0.0, g: 0.0, b: 0.0, a });
+    }
+    c.round(r, 12.0, t.card);
+    c.round_stroke(r, 12.0, t.edge, 0.0);
 }
 
 // ---- list view --------------------------------------------------------------------------------------

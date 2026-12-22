@@ -27,6 +27,65 @@ pub enum Mode {
     HighContrast,
 }
 
+/// The two designs the user picks from (Nastavení → Vzhled).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Look {
+    /// Mica chrome and an opaque content card.
+    #[default]
+    Classic,
+    /// Floating glass panels over the blurred desktop (glass.rs).
+    Glass,
+}
+
+/// Light or dark: Windows' own setting, or fixed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Shade {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// What the user chose for the app's appearance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Style {
+    pub look: Look,
+    pub shade: Shade,
+    /// How much of the desktop shows through the glass.
+    pub clarity: Clarity,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Clarity {
+    Calm,
+    #[default]
+    Balanced,
+    Clear,
+}
+
+/// Surfaces of the glass look. All translucent; [`Theme::card`] and [`Theme::chrome`] hold the
+/// opaque colour they come closest to, for what cannot be see-through (text fields).
+#[derive(Clone, Debug)]
+pub struct Glass {
+    /// Over the whole window, under the panels.
+    pub wash: Color,
+    /// The sidebar panel.
+    pub panel: Color,
+    /// The content panel: dense enough for text over anything.
+    pub sheet: Color,
+    /// Menus' and dialogs' tint, over the blurred window.
+    pub pop: Color,
+    /// Toolbar capsules, fields and the picked tab.
+    pub control: Color,
+    /// The rim's light: at its brightest corner, along the sides, at the far corner.
+    pub rim: [Color; 3],
+    /// Added at a panel's top edge, fading out downwards.
+    pub sheen: Color,
+    pub shadow: f32,
+    /// The painted ground where Windows gives no backdrop: top left to bottom right.
+    pub ground: [Color; 2],
+}
+
 /// Finder's seven tag colours, in Finder's order.
 pub const TAGS: [(u32, &str); 7] = [
     (0xFF453A, "Červená"),
@@ -62,20 +121,67 @@ pub struct Theme {
     pub focus: Color,
     pub danger: Color,
     pub stripe: Color,
+    /// The glass look's surfaces; None in the classic look.
+    pub glass: Option<Glass>,
 }
 
 impl Theme {
-    pub fn detect() -> Theme {
+    /// The theme for the user's choice. High contrast always wins: it has its own colours.
+    pub fn of(s: Style) -> Theme {
         if high_contrast() {
-            Self::high_contrast()
-        } else {
-            let accent = accent_palette();
-            if apps_use_dark() {
-                Self::dark(&accent)
-            } else {
-                Self::light(&accent)
-            }
+            return Self::high_contrast();
         }
+        let accent = accent_palette();
+        let dark = match s.shade {
+            Shade::System => apps_use_dark(),
+            Shade::Light => false,
+            Shade::Dark => true,
+        };
+        let t = if dark { Self::dark(&accent) } else { Self::light(&accent) };
+        match s.look {
+            Look::Classic => t,
+            Look::Glass => t.glassy(s.clarity),
+        }
+    }
+
+    /// This theme's glass variant.
+    pub fn glassy(self, clarity: Clarity) -> Theme {
+        // Alphas as [calm, balanced, clear]; clear is the least that keeps text readable over a
+        // white or a black desktop (tested below).
+        let k = |v: [f32; 3]| v[clarity as usize];
+        let w = |a: f32| rgba(255, 255, 255, a);
+        if self.is_dark() {
+            let glass = Glass {
+                wash: rgba(17, 19, 27, k([0.74, 0.62, 0.52])),
+                panel: rgba(38, 41, 54, k([0.62, 0.50, 0.42])),
+                sheet: rgba(22, 24, 32, k([0.86, 0.78, 0.70])),
+                pop: rgba(34, 36, 47, 0.80),
+                control: w(0.085),
+                rim: [w(0.40), w(0.09), w(0.20)],
+                sheen: w(0.055),
+                shadow: 0.30,
+                ground: [rgb(0x242838), rgb(0x12131A)],
+            };
+            Theme { card: rgb(0x1D1F29), chrome: rgb(0x262936), stripe: w(0.0), hover: w(0.075), press: w(0.12), sel_inactive: w(0.13), glass: Some(glass), ..self }
+        } else {
+            let glass = Glass {
+                wash: rgba(232, 238, 248, k([0.72, 0.56, 0.44])),
+                panel: w(k([0.62, 0.52, 0.46])),
+                sheet: w(k([0.88, 0.82, 0.75])),
+                pop: rgba(250, 251, 254, 0.80),
+                control: w(0.55),
+                rim: [w(0.95), w(0.38), w(0.70)],
+                sheen: w(0.34),
+                shadow: 0.13,
+                ground: [rgb(0xE9F0FB), rgb(0xCFDAEC)],
+            };
+            Theme { card: rgb(0xFAFBFE), chrome: rgb(0xEDF1F8), stripe: w(0.0), sel_inactive: rgba(20, 30, 50, 0.13), danger: rgb(0xA81D12), glass: Some(glass), ..self }
+        }
+    }
+
+    /// Corner radius of a control that is `r` in the classic look and `h` high: a capsule in glass.
+    pub fn round(&self, r: f32, h: f32) -> f32 {
+        if self.glass.is_some() { h / 2.0 } else { r }
     }
 
     pub fn light(p: &AccentPalette) -> Theme {
@@ -100,6 +206,7 @@ impl Theme {
             focus: fill,
             danger: rgb(0xC42B1C),
             stripe: rgba(0, 0, 0, 0.022),
+            glass: None,
         }
     }
 
@@ -125,6 +232,7 @@ impl Theme {
             focus: p.light2,
             danger: rgb(0xFF99A4),
             stripe: rgba(255, 255, 255, 0.025),
+            glass: None,
         }
     }
 
@@ -160,6 +268,7 @@ impl Theme {
             focus: fg,
             danger: fg,
             stripe: Color { a: 0.0, ..bg },
+            glass: None,
         }
     }
 
@@ -322,6 +431,46 @@ mod tests {
         p.dark2 = rgb(0x6B4E00);
         let t = Theme::light(&p);
         assert!(contrast(t.accent, rgb(0xFFFFFF)) >= 4.5);
+    }
+
+    /// Every text colour on every glass surface, over a black and over a white desktop, at every
+    /// clarity: the glass must never cost legibility.
+    #[test]
+    fn glass_text_meets_contrast_over_any_desktop() {
+        let over = |c: Color, b: Color| Color {
+            r: c.r * c.a + b.r * (1.0 - c.a),
+            g: c.g * c.a + b.g * (1.0 - c.a),
+            b: c.b * c.a + b.b * (1.0 - c.a),
+            a: 1.0,
+        };
+        let p = AccentPalette::default();
+        for base in [Theme::light(&p), Theme::dark(&p)] {
+            for clarity in [Clarity::Calm, Clarity::Balanced, Clarity::Clear] {
+                let t = base.clone().glassy(clarity);
+                let g = t.glass.clone().unwrap();
+                for desktop in [rgb(0), rgb(0xFFFFFF), rgb(0x0A84FF), rgb(0xFFD60A)] {
+                    let wash = over(g.wash, desktop);
+                    let (panel, sheet) = (over(g.panel, wash), over(g.sheet, wash));
+                    let name = format!("{:?} {clarity:?} over {desktop:?}", t.mode);
+                    for (what, ink, min) in [("ink", t.ink, 7.0), ("ink2", t.ink2, 4.5), ("ink3", t.ink3, 4.5), ("danger", t.danger, 4.5)] {
+                        let c = contrast(over(ink, sheet), sheet);
+                        assert!(c >= min, "{name}: {what} on the sheet {c:.2}");
+                    }
+                    let c = contrast(over(t.ink, panel), panel);
+                    assert!(c >= 4.5, "{name}: ink on the sidebar {c:.2}");
+                    // Icons need 3:1.
+                    for (what, ink) in [("ink2", t.ink2), ("accent", t.accent_glyph)] {
+                        let c = contrast(over(ink, panel), panel);
+                        assert!(c >= 3.0, "{name}: {what} on the sidebar {c:.2}");
+                    }
+                    let capsule = over(g.control, wash);
+                    let c = contrast(over(t.ink2, capsule), capsule);
+                    assert!(c >= 3.0, "{name}: icons on a capsule {c:.2}");
+                    let c = contrast(over(t.ink, wash), wash);
+                    assert!(c >= 4.5, "{name}: the title {c:.2}");
+                }
+            }
+        }
     }
 
     #[test]

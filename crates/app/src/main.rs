@@ -14,6 +14,7 @@ mod droptarget;
 mod fsys;
 mod geom;
 mod gfx;
+mod glass;
 mod groups;
 mod fileicons;
 mod icons;

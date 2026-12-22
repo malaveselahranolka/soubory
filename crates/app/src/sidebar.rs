@@ -120,6 +120,7 @@ mod tests {
             icon_size: 64.0,
             favorites: Vec::new(),
             saved: vec![("faktura".into(), None)],
+            style: Default::default(),
             window: None,
         };
         let rows = build(&prefs);

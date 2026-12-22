@@ -435,7 +435,7 @@ fn spawn_decode(hwnd: HWND, path: PathBuf, generation: u64) {
 }
 
 /// Decodes the first frame, applies EXIF orientation, scales to fit `max` px, premultiplied BGRA.
-fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
+pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let w = wide(&path.to_string_lossy());
