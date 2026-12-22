@@ -553,6 +553,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         }
         if let Some(app) = first.and_then(|h| app_of(h).as_mut()) {
             dev_flags(app);
+            crate::sidebar::first_run(app);
         }
 
         let mut msg = MSG::default();
@@ -1269,7 +1270,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             if let Some(l) = loc {
                 app.go(l);
             }
-        } else if cfg!(debug_assertions) && (step.starts_with("sidemenu:") || step.starts_with("tabmenu:") || step.starts_with("crumbmenu:")) {
+        } else if cfg!(debug_assertions) && (step.starts_with("sidemenu:") || step.starts_with("tabmenu:") || step.starts_with("chevron:") || step.starts_with("crumbmenu:")) {
             // sidemenu:LABEL:MS[:PICK], tabmenu:N:MS…, crumbmenu:N:MS…
             #[cfg(debug_assertions)]
             {
@@ -1286,6 +1287,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                         });
                         crate::shell::sidebar_menu(app, k.unwrap_or(0), pt)
                     }
+                    "chevron" => crate::shell::crumb_menu(app, what.parse().unwrap_or(0)),
                     "tabmenu" => crate::shell::tab_menu(app, what.parse().unwrap_or(0), pt),
                     _ => crate::shell::crumb_place_menu(app, what.parse().unwrap_or(0), pt),
                 }

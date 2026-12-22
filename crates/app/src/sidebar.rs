@@ -171,6 +171,17 @@ fn place(fav: &mut Vec<std::path::PathBuf>, at: usize, dirs: Vec<std::path::Path
     fav.splice(at..at, dirs);
 }
 
+/// The very first start: what the user pinned in Explorer is among the favourites here too.
+pub fn first_run(app: &mut App) {
+    if crate::win::dev_run() || app.pick.is_some() || crate::prefs::data_dir().join("prefs.txt").exists() {
+        return;
+    }
+    crate::bg::run(app, crate::devices::quick_access, |app, mut dirs| {
+        dirs.retain(|p| !app.side_rows.iter().any(|r| matches!(r, Row::Item { loc: Loc::Folder(q), .. } if q == p)));
+        crate::prefs::change(app, |p| p.favorites.extend(dirs));
+    });
+}
+
 /// A pressed favourite left its row: it is being dragged.
 pub fn drag(app: &mut App, x: f32, y: f32) -> bool {
     let Hit::SideRow(k) = app.pressed else { return false };

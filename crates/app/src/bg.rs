@@ -101,6 +101,8 @@ pub fn arrived(w: WPARAM, l: LPARAM) {
     });
     let (Some((_, hwnd, done)), Some(r)) = (job, r) else { return };
     let Some(app) = window(hwnd) else { return };
+    // `done` may show a menu or a dialog: a close waits until it is over.
+    let _busy = crate::win::Busy::new();
     if app.busy() {
         READY.with(|q| q.borrow_mut().push((hwnd, done, r)));
     } else {

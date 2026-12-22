@@ -635,17 +635,37 @@ pub(super) fn view_items(app: &App, m: HMENU) {
 /// the one on the current path checked. Opens upward from the path bar.
 pub fn crumb_menu(app: &mut App, k: usize) {
     let Some(loc) = crate::paint::crumb_path(app, k) else { return };
-    let here = crate::paint::crumb_path(app, k + 1);
-    let mut items: Vec<(String, Loc)> = match &loc {
-        Loc::Computer => fsys::volumes().into_iter().map(|v| (v.label, Loc::Folder(v.root))).collect(),
-        Loc::Folder(p) => subfolders(p, app.prefs.show_hidden),
+    let hidden = app.prefs.show_hidden;
+    let work: Box<dyn FnOnce() -> Vec<(String, Loc)> + Send> = match loc.clone() {
+        Loc::Computer => {
+            let drives = fsys::volumes().into_iter().map(|v| (v.label, Loc::Folder(v.root)));
+            let items = drives.chain(crate::devices::found().into_iter().map(|f| (f.name, f.loc))).collect();
+            return show_crumb_menu(app, k, items);
+        }
+        Loc::Folder(p) if fsys::hung(&p) => return app.note(HUNG),
+        Loc::Folder(p) => Box::new(move || subfolders(&p, hidden)),
+        Loc::Shell { id, .. } => Box::new(move || crate::shellns::subfolders(&id, hidden)),
         _ => return,
     };
-    if !matches!(loc, Loc::Computer) {
-        items.sort_by(|a, b| fsys::name_cmp(&a.0, &b.0));
-    }
-    // shortcut: a native menu stays usable up to about a thousand items; Explorer scrolls further.
-    items.truncate(1000);
+    crate::bg::run(
+        app,
+        move || {
+            let mut items = work();
+            items.sort_by(|a, b| fsys::name_cmp(&a.0, &b.0));
+            // shortcut: a native menu stays usable up to about a thousand items; Explorer scrolls further.
+            items.truncate(1000);
+            items
+        },
+        move |app, items| {
+            if app.active && crate::paint::crumb_path(app, k) == Some(loc) {
+                show_crumb_menu(app, k, items);
+            }
+        },
+    );
+}
+
+fn show_crumb_menu(app: &mut App, k: usize, items: Vec<(String, Loc)>) {
+    let here = crate::paint::crumb_path(app, k + 1);
     let Some((x, y)) = crate::paint::chevron_anchor(app, k) else { return };
     let pt = crate::win::to_screen(app, x, y);
     unsafe {

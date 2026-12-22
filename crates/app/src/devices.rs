@@ -211,6 +211,18 @@ unsafe extern "system" fn plugged(_: HCMNOTIFICATION, hub: *const core::ffi::c_v
     0
 }
 
+/// Folders the user pinned in Explorer's Quick access, in their order. On a worker.
+pub fn quick_access() -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
+    let mut key = Default::default();
+    let (Some(id), Ok(())) = (ShellId::parse("shell:::{3936E9E4-D92C-4EEE-A85A-BC16D5EA0819}"), unsafe { PSGetPropertyKeyFromName(windows::core::w!("System.Home.IsPinned"), &mut key) }) else {
+        return Vec::new();
+    };
+    let pinned = |id: &ShellId| unsafe { SHCreateItemFromIDList::<IShellItem2>(id.as_ptr()).and_then(|i| i.GetBool(&key)).is_ok_and(|b| b.as_bool()) };
+    let items = shellns::list(HWND::default(), &id, false).unwrap_or_default();
+    items.into_iter().filter(|e| e.is_dir && e.shell.as_ref().is_some_and(pinned)).filter_map(|e| e.full).collect()
+}
+
 /// Windows shows Libraries in the navigation pane (Explorer's own switch).
 pub fn libraries() -> Option<Loc> {
     use windows::Win32::System::Registry::*;
@@ -246,6 +258,17 @@ mod tests {
         .join()
         .unwrap();
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn quick_access_gives_folders() {
+        std::thread::spawn(|| unsafe {
+            let _ = OleInitialize(None);
+            let v = quick_access();
+            assert!(v.iter().all(|p| p.is_absolute()));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

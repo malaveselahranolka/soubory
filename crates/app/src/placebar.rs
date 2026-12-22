@@ -242,9 +242,10 @@ fn open_elevated(app: &App, p: &Path) {
     let (owner, p) = (app.hwnd.0 as isize, p.to_path_buf());
     let Ok(exe) = std::env::current_exe() else { return };
     std::thread::spawn(move || unsafe {
-        // A closing backslash would escape the quote after it.
+        // On its own: otherwise it would hand the folder over to the fm that runs without the
+        // rights. A closing backslash would escape the quote after it.
         let dir = p.to_string_lossy().into_owned();
-        let args = crate::fsys::wide(&format!("\"{}{}\"", dir, if dir.ends_with('\\') { "\\" } else { "" }));
+        let args = crate::fsys::wide(&format!("\"{}{}\" --new-instance", dir, if dir.ends_with('\\') { "\\" } else { "" }));
         let exe = crate::fsys::wide(&exe.to_string_lossy());
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,

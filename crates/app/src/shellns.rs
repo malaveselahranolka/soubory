@@ -617,6 +617,17 @@ pub fn rename(app: &mut App, i: usize, name: &str) -> bool {
     true
 }
 
+/// The folders in a shell place. On a worker.
+pub fn subfolders(id: &ShellId, hidden: bool) -> Vec<(String, Loc)> {
+    let dirs = list(HWND::default(), id, hidden).unwrap_or_default().into_iter().filter(|e| e.is_dir);
+    dirs.filter_map(|e| match (e.full, e.shell) {
+        (Some(p), _) => Some((e.name, Loc::Folder(p))),
+        (None, Some(id)) => Some((e.name.clone(), Loc::Shell { id, name: e.name })),
+        _ => None,
+    })
+    .collect()
+}
+
 /// The context menu of a place's empty space.
 pub fn background(owner: HWND, id: &ShellId) -> Option<IContextMenu> {
     let f = folder(id)?;
