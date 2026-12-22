@@ -275,6 +275,7 @@ struct RowParts {
     ctl: Rect,
     /// Segments or pictures.
     parts: Vec<Rect>,
+    title: Rect,
     note: Rect,
 }
 
@@ -308,10 +309,14 @@ fn parts(app: &App) -> Parts {
         let at = y - s.scroll;
         if let Ctl::Looks(_) = r.ctl {
             let gap = 14.0;
-            let pw = (w - gap) / 2.0;
-            let pics = (0..2).map(|k| Rect::new(x + (pw + gap) * k as f32, at + 6.0, pw, LOOK_H + 44.0)).collect();
-            let row = Rect::new(x, at, w, LOOK_H + 62.0);
-            out.rows.push(RowParts { row, ctl: row, parts: pics, note: Rect::default() });
+            // Side by side, or one under the other in a small window; they keep their shape.
+            let side = w >= 320.0;
+            let pw = if side { (w - gap) / 2.0 } else { w };
+            let ph = LOOK_H.min(pw * 0.62);
+            let (dx, dy) = if side { (pw + gap, 0.0) } else { (0.0, ph + 44.0 + gap) };
+            let pics = (0..2).map(|k| Rect::new(x + dx * k as f32, at + 6.0 + dy * k as f32, pw, ph + 44.0)).collect();
+            let row = Rect::new(x, at, w, ph + 62.0 + dy);
+            out.rows.push(RowParts { row, ctl: row, parts: pics, title: Rect::default(), note: Rect::default() });
             y += row.h;
             continue;
         }
@@ -323,21 +328,28 @@ fn parts(app: &App) -> Parts {
             Ctl::Text(v) => vec![g.measure(v, Font::Body).ceil() + 2.0],
             Ctl::Looks(_) => Vec::new(),
         };
-        let cw: f32 = widths.iter().sum();
-        let tw = w - cw - 20.0;
+        // What does not fit beside its title goes under it; a title beside a switch breaks.
+        let title_w = g.measure(&r.title, Font::Body);
+        let full: f32 = widths.iter().sum();
+        let under = full + 20.0 + title_w > w && !matches!(r.ctl, Ctl::Toggle(_));
+        let fit = (w / full).min(1.0);
+        let cw = full * fit;
+        let tw = if under { w } else { w - cw - 20.0 };
+        let th = if title_w > tw { g.measure_wrapped(&r.title, Font::Body, tw).ceil() } else { 18.0 };
         let nh = if r.note.is_empty() { 0.0 } else { g.measure_wrapped(r.note, Font::Small, tw).ceil() + 2.0 };
-        let h = (24.0 + 18.0 + nh).max(48.0);
-        let row = Rect::new(x, at, w, h);
         let ch = if matches!(r.ctl, Ctl::Toggle(_)) { 22.0 } else { CTL_H };
-        let ctl = Rect::new(row.r() - cw, row.cy() - ch / 2.0, cw, ch);
+        let below = if under { ch + 8.0 } else { 0.0 };
+        let h = (24.0 + th + nh + below).max(48.0);
+        let row = Rect::new(x, at, w, h);
+        let ctl = if under { Rect::new(x, row.b() - 12.0 - ch, cw, ch) } else { Rect::new(row.r() - cw, row.cy() - ch / 2.0, cw, ch) };
         let mut px = ctl.x;
         let segs = if matches!(r.ctl, Ctl::Pick(..)) {
-            widths.iter().map(|&w| { px += w; Rect::new(px - w, ctl.y, w, ch) }).collect()
+            widths.iter().map(|w| { let w = w * fit; px += w; Rect::new(px - w, ctl.y, w, ch) }).collect()
         } else {
             Vec::new()
         };
-        let text_y = row.cy() - (18.0 + nh) / 2.0;
-        out.rows.push(RowParts { row, ctl, parts: segs, note: Rect::new(x, text_y + 19.0, tw, nh) });
+        let text_y = row.cy() - (th + nh + below) / 2.0;
+        out.rows.push(RowParts { row, ctl, parts: segs, title: Rect::new(x, text_y, tw, th), note: Rect::new(x, text_y + th + 1.0, tw, nh) });
         y += h;
     }
     out.height = y - y0 + 12.0;
@@ -579,9 +591,11 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         if i > 0 {
             c.hline(q.row.x, q.row.r(), q.row.y, t.edge);
         }
-        let text_w = q.ctl.x - q.row.x - 20.0;
-        let ty = if r.note.is_empty() { q.row.cy() - 9.0 } else { q.note.y - 19.0 };
-        c.text(&r.title, Rect::new(q.row.x, ty, text_w, 18.0), Font::Body, t.ink, Align::Start);
+        if q.title.h > 18.0 {
+            c.text_wrapped(&r.title, q.title, Font::Body, t.ink, Align::Start);
+        } else {
+            c.text(&r.title, q.title, Font::Body, t.ink, Align::Start);
+        }
         if !r.note.is_empty() {
             c.text_wrapped(r.note, q.note, Font::Small, t.ink3, Align::Start);
         }
@@ -671,7 +685,7 @@ fn well(c: &mut Canvas, t: &Theme, r: Rect, rad: f32) {
 
 /// One look: a small window in it, its name, and a ring around the one in use.
 fn look_card(app: &App, c: &mut Canvas, t: &Theme, r: Rect, k: usize, on: bool, focus: bool) {
-    let pic = r.top(LOOK_H);
+    let pic = r.cut_bottom(44.0);
     let hot = matches!(app.hover, Hit::Settings(_)) && app.hover == Hit::Settings(code(0, k));
     let look = [Look::Classic, Look::Glass][k];
     let th = Theme::of(Style { look, ..app.prefs.style });

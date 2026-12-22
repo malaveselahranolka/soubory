@@ -793,7 +793,20 @@ pub fn format_count(n: usize) -> String {
     }
 }
 
+/// "1 bajt", "3 bajty", "512 bajtů".
+pub fn bytes_word(n: u64) -> &'static str {
+    match n {
+        1 => "bajt",
+        2..=4 => "bajty",
+        _ => "bajtů",
+    }
+}
+
 pub fn format_size(bytes: u64) -> String {
+    // Windows says "2 bajtů".
+    if bytes < 1024 {
+        return format!("{bytes} {}", bytes_word(bytes));
+    }
     let mut buf = [0u16; 64];
     unsafe {
         if StrFormatByteSizeEx(bytes, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, &mut buf).is_ok()

@@ -835,12 +835,10 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     let dates = [("Vytvořeno", e.created), (crate::columns::title(&app.tab().loc, fsys::SortKey::Modified), e.modified)];
     let mut rows: Vec<(&str, String)> = dates.into_iter().filter(|d| d.1 != 0).map(|d| (d.0, fsys::format_date_long(d.1))).collect();
     if e.size_known() {
-        let bytes = match e.size {
-            1 => "bajt",
-            2..=4 => "bajty",
-            _ => "bajtů",
-        };
-        rows.push((if crate::facts::drive(path).is_some() { "Kapacita" } else { "Velikost" }, format!("{} ({} {bytes})", fsys::format_size(e.size), group_digits(e.size))));
+        let size = fsys::format_size(e.size);
+        // A small one is in bytes already.
+        let exact = if e.size < 1024 { size } else { format!("{size} ({} {})", group_digits(e.size), fsys::bytes_word(e.size)) };
+        rows.push((if crate::facts::drive(path).is_some() { "Kapacita" } else { "Velikost" }, exact));
     }
     if let Some(free) = crate::facts::free(path) {
         rows.push(("Volné místo", fsys::format_size(free)));
