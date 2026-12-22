@@ -54,6 +54,12 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             app.reload(None);
             *log += &format!("reload: {:.1} ms, waiting {}\n", s.elapsed().as_secs_f32() * 1000.0, app.tab().loading);
         }
+        // The window goes under the resting pointer: what a real hover does, without moving it.
+        ("under", [x, y]) => unsafe {
+            let (at, mut pt, mut r) = (crate::win::to_screen(app, *x, *y), Default::default(), Default::default());
+            let _ = (GetCursorPos(&mut pt), GetWindowRect(app.hwnd, &mut r));
+            let _ = SetWindowPos(app.hwnd, None, r.left + pt.x - at.x, r.top + pt.y - at.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        },
         ("fold", [g]) => app.fold(*g as usize),
         ("all", _) => {
             app.tab_mut().sel.select_all();
