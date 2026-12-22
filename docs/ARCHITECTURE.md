@@ -253,6 +253,8 @@ Reported only, in `docs/search-bench.md`: query p50 (target <15 ms), refining ke
 
 ## 6. Milestones
 
+History: the plan as it was written, with statuses of their day. `app-core` was never split off; its parts are modules of `app`. What works now is in `FEATURES.md`.
+
 Each milestone uses the `.ai/work/TASK.md` format.
 - **[A]** = checked automatically (`cargo test` or a script).
 - **[M]** = manual check by the lead from screenshots, or a step the user runs.
