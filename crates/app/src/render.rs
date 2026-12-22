@@ -1,5 +1,5 @@
 //! Offscreen rendering for visual checks: the real paint code into a PNG, no window and no screen
-//! capture. `fm --render out.png --path C:\x [--w 1100 --h 700 --scale 1.5 --theme dark
+//! capture. `fm --render out.png --path C:\x [--w 1100 --h 700 --scale 1.5 --text 1.5 --theme dark
 //! --view icons --select 0,2 --hover 3 --tabs 2 --kb --inactive --nosidebar --preview
 //! --pick [--ok Nahrát] --settings 1 --palette]`
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.
@@ -36,6 +36,9 @@ pub fn cli(args: &[String]) -> i32 {
     let scale: f32 = arg(args, "--scale")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0);
+    // Windows' text size is never read here, so a picture is the same on every machine.
+    let text: f32 = arg(args, "--text").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let (w, h, scale) = (w / text, h / text, scale * text);
     if let Some(range) = arg(args, "--glyphs") {
         return glyph_sheet(&out, range, scale);
     }
@@ -191,6 +194,9 @@ pub fn cli(args: &[String]) -> i32 {
         app.tab_mut().scroll = y;
         app.clamp_scroll();
     }
+    if let Some(n) = arg(args, "--fail") {
+        app.fail(n);
+    }
     let Some(gfx) = app.gfx.take() else { return 1 };
     let g = std::rc::Rc::new(gfx);
     app.gfx_ref = Some(g.clone());
@@ -198,7 +204,7 @@ pub fn cli(args: &[String]) -> i32 {
         // The window's Mica would be behind the chrome; the PNG shows the opaque fallback.
         app.mica = false;
         // `--desktop picture`: what the glass look would have behind it (an already blurred one).
-        if let Some(b) = arg(args, "--desktop").and_then(|p| crate::quicklook::decode_image(std::path::Path::new(p), 4096)).and_then(|(w, h, px)| c.bitmap_from_bgra(w, h, &px)) {
+        if let Some(b) = arg(args, "--desktop").and_then(|p| crate::preview::decode_image(std::path::Path::new(p), 4096)).and_then(|(w, h, px)| c.bitmap_from_bgra(w, h, &px)) {
             app.see_through = true;
             c.bitmap(&b, Rect::new(0.0, 0.0, w, h), 1.0);
         }

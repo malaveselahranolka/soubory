@@ -196,7 +196,12 @@ pub fn pick(app: &mut App, k: usize) {
     }
 }
 
-fn rects(app: &App) -> Option<(Rect, Vec<Rect>)> {
+/// The rows for screen readers, and whether each is the picked one.
+pub fn labels(app: &App) -> Vec<(String, bool)> {
+    app.suggest.as_ref().map_or_else(Vec::new, |l| l.rows.iter().enumerate().map(|(k, r)| (r.text.clone(), l.sel == Some(k))).collect())
+}
+
+pub fn rects(app: &App) -> Option<(Rect, Vec<Rect>)> {
     let l = app.suggest.as_ref()?;
     let h = l.rows.len() as f32 * ROW + 2.0 * PAD;
     let card = match l.of {

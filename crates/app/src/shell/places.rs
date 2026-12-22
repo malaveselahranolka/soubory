@@ -203,7 +203,7 @@ fn forget_drive(app: &mut App, root: &Path) {
     let w = wide(root.to_string_lossy().trim_end_matches('\\'));
     crate::bg::run(app, move || unsafe { WNetCancelConnection2W(PCWSTR(w.as_ptr()), CONNECT_UPDATE_PROFILE, false).0 }, |app, code| {
         if code != 0 {
-            app.note(&format!("Odpojení se nepodařilo: {}.", crate::app::io_reason(&std::io::Error::from_raw_os_error(code as i32))));
+            app.fail(&format!("Odpojení se nepodařilo: {}.", crate::app::io_reason(&std::io::Error::from_raw_os_error(code as i32))));
         }
         crate::win::check_drives();
     });

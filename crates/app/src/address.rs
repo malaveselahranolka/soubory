@@ -129,7 +129,7 @@ fn arrive(app: &mut App, found: Found, text: &str, cwd: Option<&Path>, how: How)
             }
         }
         Found::Place(Target::Missing(m)) => {
-            app.note(&m);
+            app.fail(&m);
             // The text comes back to be corrected, unless the user is already doing something else.
             crate::win::edit_address_again(app, text);
         }
@@ -139,7 +139,7 @@ fn arrive(app: &mut App, found: Found, text: &str, cwd: Option<&Path>, how: How)
                 app.go_select(Loc::Folder(dir.to_path_buf()), Some(name.to_string_lossy().into_owned()));
             }
         }
-        _ if app.pick.is_some() => app.note("Tady lze zadat jen složku nebo soubor."),
+        _ if app.pick.is_some() => app.fail("Tady lze zadat jen složku nebo soubor."),
         Found::Place(Target::Explorer(args)) => crate::win::launch_explorer(&args),
         Found::File(p) => crate::shell::open_path(app.hwnd, &p),
         Found::Run(c) => {
@@ -299,10 +299,10 @@ pub fn hidden_parents(app: &App) -> Vec<Loc> {
 
 // ---- the field on the path bar ----------------------------------------------------------------
 
-/// The field's frame over the path bar; a message or a lookup under way keeps its place beside it.
+/// The field's frame over the path bar; a lookup under way keeps its place beside it.
 pub fn field_rect(app: &App) -> Rect {
     let s = app.lay.status;
-    let taken = match crate::paint::status_message(app) {
+    let taken = match waiting(app) {
         Some(m) => app.gfx().map_or(0.0, |g| g.measure(&m, crate::gfx::Font::Caption)).min(260.0) + 20.0,
         None => 0.0,
     };
@@ -323,7 +323,7 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) -> bool {
     let r = t.round(6.0, f.h);
     c.round(f, r, crate::win::address_ground(t));
     c.round_stroke(f, r, t.focus, 1.5);
-    if let Some(m) = crate::paint::status_message(app) {
+    if let Some(m) = waiting(app) {
         let s = app.lay.status;
         c.text(&m, Rect::new(s.r() - 272.0, s.y, 260.0, s.h), crate::gfx::Font::Caption, t.ink3, crate::gfx::Align::End);
     }
@@ -413,7 +413,7 @@ mod tests {
         enter(&mut app, "..", How::Here);
         assert_eq!(app.tab().loc, Loc::Folder(d.clone()));
         enter(&mut app, "neni", How::Here);
-        assert_eq!(app.status_note.as_ref().unwrap().0, "Cesta „neni“ neexistuje.");
+        assert_eq!(app.status_note.as_ref().unwrap().text, "Cesta „neni“ neexistuje.");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

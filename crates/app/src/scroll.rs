@@ -153,7 +153,7 @@ pub fn bars(app: &App) -> Vec<Bar> {
         let track = Rect::new(s.r() - 4.0 - STRIP, s.y, STRIP, s.h - if app.theme.glass.is_some() { 10.0 } else { 0.0 });
         add(Area::Side, true, track, crate::paint::sidebar_height(app), s.h, app.side_scroll);
     }
-    if let Some(p) = app.lay.preview {
+    if let Some(p) = app.lay.preview.map(|p| p.cut_top(app.preview_top)) {
         add(Area::Preview, true, right(p), app.preview_h, p.h, app.preview_scroll);
     }
     v
@@ -225,10 +225,17 @@ impl App {
     /// swipe (positive to the right), or Shift with the ordinary one.
     pub fn wheel_at(&mut self, x: f32, y: f32, delta: f32, across: bool) {
         let area = under(self, x, y, across);
+        let lines = crate::win::wheel_lines() as f32;
+        if area == Area::Preview && self.lay.preview.is_some_and(|p| y < p.y + self.preview_top) {
+            // The text of the file; a document's own window has the wheel itself.
+            if !across && self.pane.wheel(-delta / 120.0 * lines * row_h()) {
+                self.invalidate();
+            }
+            return;
+        }
         if across && matches!(area, Area::Side | Area::Preview) {
             return;
         }
-        let lines = crate::win::wheel_lines() as f32;
         // Tall tiles move by their own measure: three rows of text would be a crawl.
         let line = match self.tab().view {
             View::Icons | View::Tiles if area == Area::Main => (self.grid().tile_h.min(self.lay.body.h) / 3.0).max(row_h()),

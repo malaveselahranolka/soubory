@@ -32,6 +32,7 @@ mod history;
 mod facts;
 mod fileicons;
 mod icons;
+mod jumplist;
 mod keys;
 mod layout;
 mod open;
@@ -42,8 +43,10 @@ mod placebar;
 mod pick;
 mod media;
 mod overlay;
+mod pool;
 mod palette;
 mod prefs;
+mod preview;
 mod quicklook;
 mod removal;
 mod render;
@@ -117,6 +120,9 @@ fn main() {
         }
         // Nor its environment (a terminal's, an installer's).
         win::refresh_env();
+    }
+    if !solo {
+        jumplist::identify();
     }
     let code = win::run(&raw, &cwd, background, resident, pick.as_deref());
     // Everything is saved by now (prefs on close, the index in search::stop, the clipboard

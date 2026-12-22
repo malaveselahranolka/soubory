@@ -179,6 +179,12 @@ impl Theme {
         }
     }
 
+    /// The ring between overlapping tag dots on a surface painted `bg`: on glass there is no such
+    /// colour, so a real gap (transparent) stands for it.
+    pub fn ring(&self, bg: Color) -> Color {
+        if self.glass.is_some() { Color { a: 0.0, ..bg } } else { bg }
+    }
+
     /// Corner radius of a control that is `r` in the classic look and `h` high: a capsule in glass.
     pub fn round(&self, r: f32, h: f32) -> f32 {
         if self.glass.is_some() { h / 2.0 } else { r }
@@ -281,6 +287,20 @@ impl Theme {
     }
 }
 
+/// Whether the user allows UI animations (Settings → Accessibility → Animation effects).
+pub fn animations_enabled() -> bool {
+    let mut on = windows::core::BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut on as *mut windows::core::BOOL).cast()),
+            Default::default(),
+        );
+    }
+    on.as_bool()
+}
+
 /// Windows' accent ramp (Light3..Dark3), from the Explorer AccentPalette value.
 #[derive(Clone, Debug)]
 pub struct AccentPalette {
@@ -381,6 +401,28 @@ pub fn apps_use_dark() -> bool {
     r.is_ok() && value == 0
 }
 
+/// Windows' text size (Nastavení > Usnadnění přístupu > Velikost textu): 1 to 2.25.
+pub fn text_factor() -> f32 {
+    let (mut value, mut size) = (100u32, 4u32);
+    // Debug builds: FM_FAKE_TEXT=150.
+    if let Some(v) = cfg!(debug_assertions).then(|| std::env::var("FM_FAKE_TEXT").ok()).flatten() {
+        value = v.parse().unwrap_or(100);
+    } else {
+        unsafe {
+            let _ = RegGetValueW(
+                HKEY_CURRENT_USER,
+                windows::core::w!(r"Software\Microsoft\Accessibility"),
+                windows::core::w!("TextScaleFactor"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut value as *mut u32).cast()),
+                Some(&mut size),
+            );
+        }
+    }
+    (value as f32 / 100.0).clamp(1.0, 2.25)
+}
+
 pub fn high_contrast() -> bool {
     let mut hc = HIGHCONTRASTW {
         cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
@@ -396,20 +438,6 @@ pub fn high_contrast() -> bool {
         .is_ok()
             && (hc.dwFlags.0 & HCF_HIGHCONTRASTON.0) != 0
     }
-}
-
-/// Whether the user allows UI animations (Settings → Accessibility → Animation effects).
-pub fn animations_enabled() -> bool {
-    let mut on = windows::core::BOOL(1);
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETCLIENTAREAANIMATION,
-            0,
-            Some((&mut on as *mut windows::core::BOOL).cast()),
-            Default::default(),
-        );
-    }
-    on.as_bool()
 }
 
 #[cfg(test)]

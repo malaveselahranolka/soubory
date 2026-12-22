@@ -75,6 +75,14 @@ impl View {
     }
 }
 
+/// The short message over the bottom of the list (paint.rs `note`), until its timer or a click.
+#[derive(Clone, PartialEq)]
+pub struct Note {
+    pub text: String,
+    pub bad: bool,
+    pub at: Instant,
+}
+
 pub struct Tab {
     pub loc: Loc,
     pub entries: Vec<Entry>,
@@ -298,6 +306,8 @@ pub enum Hit {
     PathBar,
     /// Row k of the list under a text field (suggest.rs).
     Suggest(usize),
+    /// The short message; a click puts it away.
+    Note,
     /// Column view: (column index, row) outside the active column.
     ColRow(usize, usize),
     /// Column view: empty space in a column.
@@ -400,6 +410,8 @@ pub enum Release {
 #[derive(Clone, PartialEq)]
 pub struct Prefs {
     pub show_hidden: bool,
+    /// Windows' own hidden files too (fsys::left_out).
+    pub show_protected: bool,
     pub folders_first: bool,
     /// File name extensions of ordinary files (shortcuts never show theirs).
     pub show_ext: bool,
@@ -429,6 +441,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Prefs {
             show_hidden: false,
+            show_protected: false,
             folders_first: true,
             show_ext: true,
             ask_delete: false,
@@ -469,8 +482,10 @@ pub struct App {
     pub cur: usize,
     pub side_rows: Vec<Row>,
     pub side_scroll: f32,
-    /// The preview panel's scroll, and its content's height at the last paint.
+    /// The preview panel's scroll, and its content's height at the last paint. Its first
+    /// `preview_top` show the inside of the file, which scrolls by itself.
     pub preview_scroll: f32,
+    pub preview_top: f32,
     pub preview_h: f32,
     pub bars: crate::scroll::State,
     pub sidebar_w: f32,
@@ -485,6 +500,8 @@ pub struct App {
     /// Asked for while the window is too narrow; over when the window grows.
     pub side_peek: bool,
     pub preview_on: bool,
+    /// What the preview pane shows of the selected file.
+    pub pane: crate::preview::Preview,
     pub hover: Hit,
     /// Drop target under a drag: the rect, and whether it is the whole folder view.
     pub drop_hl: Option<(Rect, bool)>,
@@ -510,7 +527,7 @@ pub struct App {
     pub drag: Drag,
     pub tsel: TypeSelect,
     pub search_text: String,
-    pub status_note: Option<(String, Instant)>,
+    pub status_note: Option<Note>,
     /// The selection's size as the status bar last added it up, and what for (paint.rs).
     pub picked_sum: std::cell::Cell<(u64, u64)>,
     pub last_click: Option<(Instant, usize)>,
@@ -548,6 +565,7 @@ impl App {
             side_rows: sidebar::build(&prefs),
             side_scroll: 0.0,
             preview_scroll: 0.0,
+            preview_top: 0.0,
             preview_h: 0.0,
             bars: Default::default(),
             sidebar_w: DEFAULT_SIDEBAR,
@@ -557,6 +575,7 @@ impl App {
             side_pref: true,
             side_peek: false,
             preview_on: false,
+            pane: crate::preview::Preview::new(Default::default(), true, 0),
             hover: Hit::None,
             drop_hl: None,
             batch: None,
@@ -619,6 +638,9 @@ impl App {
             pick: self.pick.is_some(),
             glass: self.theme.glass.is_some(),
         });
+        if self.lay.preview.is_none() {
+            self.pane.clear();
+        }
         self.clamp_scroll();
         // A taller window may fit the whole sidebar again; Koš then goes back to the bottom.
         self.side_scroll = self.side_scroll.clamp(0.0, (crate::paint::sidebar_height(self) - self.lay.sidebar.h).max(0.0));
@@ -1240,7 +1262,7 @@ impl App {
         if !self.tab().view.shows_groups() {
             // Columns and gallery show no groups; the key applies when the view comes back.
             if key != GroupKey::None {
-                self.note("Skupiny se zobrazují v ikonách a v seznamu");
+                self.note("Skupiny se zobrazují v ikonách, seznamu a dlaždicích");
             }
             return;
         }
@@ -1278,9 +1300,24 @@ impl App {
         });
     }
 
+    /// A result worth a glance ("Cesta zkopírována").
     pub fn note(&mut self, s: &str) {
-        self.status_note = Some((s.to_string(), Instant::now()));
-        crate::win::arm_note_timer(self);
+        self.show_note(s, false, 3500);
+    }
+
+    /// Once, in the first window of a new user: where the rest is found.
+    pub fn welcome(&mut self) {
+        self.show_note("Vítejte v Souborech.\nMezerník ukáže náhled souboru, Ctrl+K najde každý příkaz.\nVzhled a to, co otevírá složky, určíte v Nastavení (nabídka ⋯).", false, 30000);
+    }
+
+    /// Something did not work: stays longer, in the warning's colour.
+    pub fn fail(&mut self, s: &str) {
+        self.show_note(s, true, 9000);
+    }
+
+    fn show_note(&mut self, s: &str, bad: bool, ms: u32) {
+        self.status_note = (!s.is_empty()).then(|| Note { text: s.to_string(), bad, at: Instant::now() });
+        crate::win::arm_note_timer(self, ms);
         self.invalidate();
     }
 
@@ -1677,10 +1714,10 @@ pub fn describe_io(e: &std::io::Error) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn test_entry(name: &str) -> Entry {
+    pub fn test_entry(name: &str) -> Entry {
         Entry {
             name: name.into(),
             is_dir: false,

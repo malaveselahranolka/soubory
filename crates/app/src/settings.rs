@@ -34,11 +34,15 @@ enum Opt {
     Rows,
     Windows,
     Hidden,
+    Protected,
     Ext,
     FoldersFirst,
     AskDelete,
     Side(usize),
     Info,
+    Releases,
+    Project,
+    Notices,
     Log,
 }
 
@@ -96,6 +100,7 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
         2 => vec![
             row(Opt::Ext, "Zobrazovat přípony souborů", "Například .docx nebo .jpg na konci názvu.", Ctl::Toggle(p.show_ext)),
             row(Opt::Hidden, "Zobrazovat skryté soubory", "", Ctl::Toggle(p.show_hidden)),
+            row(Opt::Protected, "Zobrazovat i chráněné soubory systému", "Jen spolu se skrytými. Windows je potřebují ke své práci.", Ctl::Toggle(p.show_protected)),
             row(Opt::FoldersFirst, "Složky vždy před soubory", "", Ctl::Toggle(p.folders_first)),
             row(Opt::AskDelete, "Ptát se před přesunem do koše", "Trvalé smazání se ptá vždy.", Ctl::Toggle(p.ask_delete)),
         ],
@@ -106,7 +111,10 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
             .collect(),
         _ => vec![
             row(Opt::Info, "Verze", "", Ctl::Text(env!("CARGO_PKG_VERSION").into())),
+            row(Opt::Releases, "Nové verze", "Soubory samy nic nezjišťují ani nestahují.", Ctl::Button("Zobrazit vydání")),
+            row(Opt::Project, "Stránka projektu", "Zdrojový kód a místo, kde nahlásit chybu.", Ctl::Button("Otevřít v prohlížeči")),
             row(Opt::Info, "Licence", "Svobodný software: můžete ho používat, zkoumat, upravovat i šířit.", Ctl::Text("GNU GPL 3".into())),
+            row(Opt::Notices, "Použité cizí knihovny", "Jejich autoři a licence.", Ctl::Button("Zobrazit seznam")),
             row(Opt::Log, "Záznam chyb", "Hodí se, když něco nefunguje. Zůstává jen v tomto počítači.", Ctl::Button("Zobrazit ve složce")),
         ],
     }
@@ -186,6 +194,12 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
         Opt::Rows => change(app, |p| p.rows = k as u8),
         Opt::Windows => crate::shell::open_path(app.hwnd, std::path::Path::new("ms-settings:colors")),
         Opt::Hidden => change(app, |p| p.show_hidden = !p.show_hidden),
+        Opt::Protected => {
+            let ask = "Tyto soubory potřebují Windows ke své práci. Když je změníte nebo smažete, počítač se nemusí spustit.\n\nZobrazovat je i tak?";
+            if app.prefs.show_protected || crate::win::confirm(app, ask) {
+                change(app, |p| p.show_protected = !p.show_protected)
+            }
+        }
         Opt::Ext => change(app, |p| p.show_ext = !p.show_ext),
         Opt::FoldersFirst => change(app, |p| p.folders_first = !p.folders_first),
         Opt::AskDelete => change(app, |p| p.ask_delete = !p.ask_delete),
@@ -198,6 +212,17 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
                 None => p.side_hidden.push(key.into()),
             })
         }
+        Opt::Releases => browse(app, concat!(env!("CARGO_PKG_REPOSITORY"), "/releases")),
+        Opt::Project => browse(app, env!("CARGO_PKG_REPOSITORY")),
+        Opt::Notices => {
+            // The installer puts it beside the program.
+            let file = std::env::current_exe().map(|e| e.with_file_name("THIRD-PARTY-NOTICES.txt")).unwrap_or_default();
+            if file.exists() {
+                crate::shell::open_path(app.hwnd, &file)
+            } else {
+                browse(app, concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/master/THIRD-PARTY-NOTICES.txt"))
+            }
+        }
         Opt::Log => {
             close(app);
             let dir = crate::prefs::data_dir();
@@ -207,6 +232,14 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
     }
     refresh(app);
     app.invalidate();
+}
+
+/// A page in the user's browser.
+fn browse(app: &App, url: &str) {
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    unsafe {
+        ShellExecuteW(Some(app.hwnd), None, &windows::core::HSTRING::from(url), None, None, SW_SHOWNORMAL);
+    }
 }
 
 fn start_menu(app: &mut App, i: usize) {

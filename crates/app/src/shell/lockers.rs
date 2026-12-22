@@ -128,7 +128,7 @@ pub fn ask_selected(app: &mut App) {
     let mut paths = if matches!(t.loc, crate::app::Loc::Computer) { Vec::new() } else { t.selected_paths() };
     paths.retain(|p| p.is_absolute());
     if paths.is_empty() {
-        return app.note("Nejdřív vyberte soubor nebo složku.");
+        return app.fail("Nejdřív vyberte soubor nebo složku.");
     }
     ask(app, paths);
 }
@@ -150,7 +150,7 @@ pub fn ask(app: &mut App, paths: Vec<PathBuf>) {
         let close_it: &[(i32, &str)] = if l.iter().any(|l| l.closable) { &[(100, "Ukončit ten program")] } else { &[] };
         let text = if close_it.is_empty() { "Ukončit ho odsud nejde." } else { "Neuloženou práci v něm si nejdřív uložte." };
         if super::ops::task_dialog(app.hwnd, &format!("{what} používá {}.", list(&l)), text, close_it, windows::Win32::UI::Controls::TD_INFORMATION_ICON) == 100 {
-            crate::bg::run(app, move || close(&l), |app, ok| app.note(if ok { "Program je ukončený." } else { "Program se ukončit nenechal." }));
+            crate::bg::run(app, move || close(&l), |app, ok| if ok { app.note("Program je ukončený.") } else { app.fail("Program se ukončit nenechal.") });
         }
     });
 }

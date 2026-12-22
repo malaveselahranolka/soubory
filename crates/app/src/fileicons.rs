@@ -75,13 +75,13 @@ pub fn ext_of(e: &Entry) -> String {
 }
 
 /// `own_at`, and a read-only or system folder whose shell icon is still the plain folder (its
-/// desktop.ini only renames it, as with Program Files or Users) is fm's too. The shell index is
-/// looked up once per path and cached, as the shell icon was before.
+/// desktop.ini only renames it, as with Program Files or Users) is fm's too, and so is one whose
+/// shell icon is still being looked up.
 pub fn own_in(icons: &mut crate::icons::Icons, e: &Entry, dir: &Path, virtual_place: bool) -> Option<Own> {
     let o = own_at(e, dir, virtual_place);
     let drive = e.full.as_deref().is_some_and(|p| p.parent().is_none());
     let shell_only = e.full.is_none() && e.shell.is_some();
-    if o.is_none() && e.is_dir && !virtual_place && !drive && !shell_only && icons.index(dir, e) == icons.folder_index() {
+    if o.is_none() && e.is_dir && !virtual_place && !drive && !shell_only && icons.index(dir, e).index == icons.folder_index() {
         return Some(Own::Folder(None));
     }
     o

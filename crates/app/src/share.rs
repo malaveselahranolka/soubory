@@ -18,7 +18,7 @@ pub fn can(app: &App) -> bool {
 
 pub fn share(app: &mut App) {
     if !can(app) {
-        return app.note("Sdílet lze jen soubory.");
+        return app.fail("Sdílet lze jen soubory.");
     }
     let paths = app.tab().selected_paths();
     crate::bg::run(
@@ -35,7 +35,7 @@ pub fn share(app: &mut App) {
         |app, items| {
             if let Err(e) = items.and_then(|i| show(app, i)) {
                 crate::prefs::log(&format!("sharing failed: {e}"));
-                app.note("Sdílení se nepodařilo otevřít.");
+                app.fail("Sdílení se nepodařilo otevřít.");
             }
         },
     );

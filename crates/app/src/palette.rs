@@ -91,7 +91,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Zpět", "Alt+←", Act::F(App::back)),
     ("Vpřed", "Alt+→", Act::F(App::forward)),
     ("Nahoru o úroveň", "Alt+↑", Act::F(App::up)),
-    ("Obnovit", "F5", Act::Own(cmd::REFRESH)),
+    ("Aktualizovat", "F5", Act::Own(cmd::REFRESH)),
     ("Otevřít v Terminálu", "", Act::Own(cmd::TERMINAL)),
     ("Otevřít v Průzkumníkovi", "", Act::F(crate::win::open_in_explorer)),
     ("Nastavení", "Ctrl+,", Act::F(crate::settings::open)),
@@ -173,11 +173,15 @@ pub fn close(app: &mut App) {
     }
 }
 
+/// What else a command is called: found by it, shown under its own name.
+const ALSO: &[(&str, &str)] = &[("Aktualizovat", "Obnovit")];
+
 /// The field changed.
 pub fn filter(app: &mut App, query: &str) {
     if let Some(p) = app.palette.as_mut() {
-        let labels: Vec<&str> = p.all.iter().map(|i| i.label.as_str()).collect();
-        p.shown = rank(&labels, query);
+        let also = |l: &str| ALSO.iter().find(|a| a.0 == l).map_or(String::new(), |a| format!(" {}", a.1));
+        let labels: Vec<String> = p.all.iter().map(|i| format!("{}{}", i.label, also(&i.label))).collect();
+        p.shown = rank(&labels.iter().map(String::as_str).collect::<Vec<_>>(), query);
         p.sel = 0;
         p.top = 0;
         app.invalidate();
@@ -261,6 +265,12 @@ pub fn edit_rect(app: &App) -> Rect {
     parts(app).field
 }
 
+/// The visible rows: label and whether Enter runs it (for screen readers).
+pub fn rows(app: &App) -> Vec<(String, bool)> {
+    let Some(p) = &app.palette else { return Vec::new() };
+    p.shown.iter().enumerate().skip(p.top).take(ROWS).map(|(i, &j)| (p.all[j].label.clone(), i == p.sel)).collect()
+}
+
 pub fn hit(app: &App, x: f32, y: f32) -> Hit {
     let p = parts(app);
     match p.rows.iter().position(|r| r.contains(x, y)) {
@@ -304,6 +314,15 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::rank;
+
+    #[test]
+    fn a_command_is_found_by_its_other_name() {
+        let mut app = crate::app::App::new(crate::app::Loc::Computer);
+        let all = super::items(&app);
+        app.palette = Some(super::Palette { shown: Vec::new(), sel: 0, top: 0, all });
+        super::filter(&mut app, "obnovit");
+        assert_eq!(super::rows(&app)[0], ("Aktualizovat".into(), true));
+    }
 
     #[test]
     fn ranks_prefix_then_word_starts_then_contains() {

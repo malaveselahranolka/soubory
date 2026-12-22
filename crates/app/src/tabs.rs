@@ -92,8 +92,9 @@ pub fn paint_list(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     }
 }
 
-pub fn list_hit(app: &App, r: Rect, x: f32, y: f32) -> bool {
-    strip(app, r).list.is_some_and(|b| b.contains(x, y))
+/// The button that lists the tabs, when they do not fit.
+pub fn list_rect(app: &App) -> Option<Rect> {
+    app.lay.tabs.and_then(|r| strip(app, r).list)
 }
 
 /// Where a tab's name goes. A narrow one gives it the whole width until the close button shows.
@@ -127,7 +128,7 @@ pub fn wheel(app: &mut App, x: f32, y: f32, delta: f32) -> bool {
 }
 
 pub fn list_menu(app: &mut App) {
-    let Some(b) = app.lay.tabs.and_then(|r| strip(app, r).list) else { return };
+    let Some(b) = list_rect(app) else { return };
     let items: Vec<(String, bool)> = app.tabs.iter().enumerate().map(|(k, t)| (t.loc.title(), k == app.cur)).collect();
     if let Some(k) = crate::shell::pick_menu(app, &items, crate::win::to_screen(app, b.x, b.b() + 2.0)) {
         app.switch_tab(k);
@@ -466,7 +467,7 @@ mod tests {
                 assert_eq!(crate::paint::tab_hit(&a, v[cur].x + 10.0, r.cy()), Hit::TabClose(cur));
                 assert_eq!(crate::paint::tab_hit(&a, v[cur].x + 30.0, r.cy()), Hit::Tab(cur));
             }
-            assert_eq!(list_hit(&a, r, r.r() - 40.0, r.cy()), n > 7, "{n}");
+            assert_eq!(list_rect(&a).is_some_and(|b| b.contains(r.r() - 40.0, r.cy())), n > 7, "{n}");
         }
         // The wheel reaches both ends and stops there.
         let mut a = app(40);

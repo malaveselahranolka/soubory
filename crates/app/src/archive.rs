@@ -55,10 +55,10 @@ fn stem(p: &Path) -> String {
 pub fn pack(app: &mut App) {
     // The palette offers it everywhere.
     let Some(paths) = shellns::selected_files(app).filter(|_| app.pick.is_none()) else {
-        return app.note("Nejdřív vyberte soubory nebo složky.");
+        return app.fail("Nejdřív vyberte soubory nebo složky.");
     };
     if paths.iter().any(|p| crate::fsys::hung(p)) {
-        return app.note(crate::shell::HUNG);
+        return app.fail(crate::shell::HUNG);
     }
     let Some(dir) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) else { return };
     let name = match &paths[..] {
@@ -83,7 +83,7 @@ pub fn pack(app: &mut App) {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => app.note(&e),
+                Err(e) => app.fail(&e),
             }
             app.invalidate();
         },
@@ -242,7 +242,7 @@ pub fn unpack(app: &mut App, zip: PathBuf) {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => app.note(&e),
+                Err(e) => app.fail(&e),
             }
             app.invalidate();
         },

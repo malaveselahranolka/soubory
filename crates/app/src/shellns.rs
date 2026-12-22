@@ -308,6 +308,9 @@ pub fn list(owner: HWND, id: &ShellId, hidden: bool) -> std::result::Result<Vec<
     let mut flags = SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0;
     if hidden {
         flags |= SHCONTF_INCLUDEHIDDEN.0;
+        if crate::fsys::SHOW_PROTECTED.load(std::sync::atomic::Ordering::Relaxed) {
+            flags |= SHCONTF_INCLUDESUPERHIDDEN.0;
+        }
     }
     let mut out = Vec::new();
     unsafe {
@@ -443,11 +446,11 @@ fn copy(app: &App, ids: Vec<ShellId>, cut: bool) {
     let (owner, me) = (app.hwnd.0 as isize, crate::shell::copy_begins(app));
     let done = crate::bg::reply(app, move |app, ok: bool| {
         crate::shell::copy_ends(me);
-        app.note(match (ok, cut) {
-            (true, false) => "Zkopírováno do schránky",
-            (true, true) => "Vyjmuto — vložte klávesami Ctrl+V",
-            _ => "Tyto položky nelze zkopírovat.",
-        });
+        match (ok, cut) {
+            (true, false) => app.note("Zkopírováno do schránky"),
+            (true, true) => app.note("Vyjmuto — vložte klávesami Ctrl+V"),
+            _ => app.fail("Tyto položky nelze zkopírovat."),
+        }
     });
     std::thread::spawn(move || unsafe {
         let _ = OleInitialize(None);
@@ -535,7 +538,7 @@ pub fn new_folder(app: &mut App) -> bool {
         },
         move |app, made| {
             if made.is_none() {
-                app.note("Tady nelze vytvořit složku.");
+                app.fail("Tady nelze vytvořit složku.");
                 return;
             }
             crate::undo::barrier("vytvoření složky");
@@ -593,7 +596,7 @@ pub fn rename(app: &mut App, i: usize, name: &str) -> bool {
             }
             // The user said no to Windows' own question.
             Err(e) if e.code().0 as u32 == 0x8007_04C7 || e.code() == E_ABORT => {}
-            Err(e) => app.note(&format!("Přejmenování se nepodařilo ({}).", e.message())),
+            Err(e) => app.fail(&format!("Přejmenování se nepodařilo ({}).", e.message())),
         },
     );
     true

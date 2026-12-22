@@ -38,7 +38,7 @@ fn read() -> String {
         match std::fs::read(file()) {
             Ok(b) if b.is_empty() => return String::new(),
             Ok(b) => {
-                if let Some(t) = crate::quicklook::decode_text(&b) {
+                if let Some(t) = crate::preview::decode_text(&b) {
                     return t;
                 }
                 break;
@@ -54,13 +54,27 @@ fn read() -> String {
     String::new()
 }
 
+/// Whether this is a new user's first window. Settings are saved at once, so it is said only once;
+/// where they cannot be saved, never.
+pub fn first_run(app: &App) -> bool {
+    if !matches!(file().try_exists(), Ok(false)) {
+        return false;
+    }
+    save(app);
+    file().exists()
+}
+
 /// The saved start place (`start=`), read when a window opens without a given one.
 pub fn start() -> String {
     read().lines().find_map(|l| l.strip_prefix("start=")).unwrap_or_default().to_string()
 }
 
 pub fn load(app: &mut App) {
-    let text = read();
+    parse(app, &read());
+    crate::fsys::SHOW_PROTECTED.store(app.prefs.show_protected, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn parse(app: &mut App, text: &str) {
     // Notepad and PowerShell write a BOM, which would hide the first key.
     for line in text.trim_start_matches('\u{feff}').lines() {
         let Some((k, v)) = line.split_once('=') else {
@@ -68,6 +82,7 @@ pub fn load(app: &mut App) {
         };
         match k {
             "show_hidden" => app.prefs.show_hidden = v == "1",
+            "show_protected" => app.prefs.show_protected = v == "1",
             "folders_first" => app.prefs.folders_first = v != "0",
             "show_ext" => app.prefs.show_ext = v != "0",
             "ask_delete" => app.prefs.ask_delete = v == "1",
@@ -134,12 +149,16 @@ pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
     if new == app.prefs {
         return;
     }
+    let favorites = new.favorites != app.prefs.favorites;
     adopt(app, new.clone());
     // A picker's changes are its own (save() skips it too).
     if app.pick.is_some() {
         return;
     }
     save(app);
+    if favorites {
+        crate::jumplist::refresh(new.favorites.clone());
+    }
     crate::win::for_each_other_app(app.hwnd, |a| {
         // Its own: the window's place, a picker's forced hidden files.
         let forced = a.pick.is_some() && a.prefs.show_hidden;
@@ -154,7 +173,8 @@ fn adopt(app: &mut App, new: Prefs) {
     let p = &app.prefs;
     let sidebar = p.side_hidden != old.side_hidden || p.favorites != old.favorites || p.saved != old.saved;
     let rows = p.rows != old.rows;
-    let list = p.show_hidden != old.show_hidden || p.folders_first != old.folders_first;
+    crate::fsys::SHOW_PROTECTED.store(p.show_protected, std::sync::atomic::Ordering::Relaxed);
+    let list = p.show_hidden != old.show_hidden || p.show_protected != old.show_protected || p.folders_first != old.folders_first;
     if p.style != old.style {
         crate::win::restyle(app);
     }
@@ -220,6 +240,16 @@ pub fn save(app: &App) {
     if app.pick.is_some() || app.offscreen || crate::win::dev_run() || UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    let s = text(app);
+    let path = file();
+    let _ = std::fs::create_dir_all(data_dir());
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, s).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn text(app: &App) -> String {
     let mut s = format!(
         "show_hidden={}\nfolders_first={}\nsidebar_w={}\nsidebar={}\npreview={}\n{}",
         app.prefs.show_hidden as u8,
@@ -231,7 +261,8 @@ pub fn save(app: &App) {
     );
     let p = &app.prefs;
     s.push_str(&format!(
-        "show_ext={}\nask_delete={}\nsingle_click={}\nrows={}\nopen_in_tab={}\nsearch_here={}\nlook={}\nshade={}\nclarity={}\n",
+        "show_protected={}\nshow_ext={}\nask_delete={}\nsingle_click={}\nrows={}\nopen_in_tab={}\nsearch_here={}\nlook={}\nshade={}\nclarity={}\n",
+        p.show_protected as u8,
         p.show_ext as u8,
         p.ask_delete as u8,
         p.single_click as u8,
@@ -268,10 +299,53 @@ pub fn save(app: &App) {
             None => s.push_str(&format!("search={text}\n")),
         }
     }
-    let path = file();
-    let _ = std::fs::create_dir_all(data_dir());
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, s).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Loc;
+
+    #[test]
+    fn what_is_saved_is_loaded() {
+        // No field may be left out here, nor in the file.
+        let prefs = Prefs {
+            show_hidden: true,
+            show_protected: true,
+            folders_first: false,
+            show_ext: false,
+            ask_delete: true,
+            single_click: true,
+            rows: 2,
+            open_in_tab: true,
+            search_here: true,
+            start: "recents".into(),
+            side_hidden: vec!["tags".into(), "bin".into()],
+            favorites: vec![r"C:\a b".into(), r"\\srv\share".into()],
+            saved: vec![("druh:pdf".into(), None), ("léto = 1".into(), Some(r"D:\x".into()))],
+            style: crate::theme::Style { look: Look::Glass, shade: Shade::Dark, clarity: Clarity::Clear },
+            window: Some(([-5, 6, 700, 800], true)),
+        };
+        let mut a = App::new(Loc::Computer);
+        a.prefs = prefs.clone();
+        (a.sidebar_w, a.side_pref, a.preview_on) = (222.0, false, true);
+        let mut b = App::new(Loc::Computer);
+        parse(&mut b, &text(&a));
+        assert!(b.prefs == prefs);
+        assert_eq!((b.sidebar_w, b.side_pref, b.preview_on), (222.0, false, true));
+        // One switch at a time: two that swapped their places in the file would pass above.
+        let switches: [fn(&mut Prefs) -> &mut bool; 8] = [
+            |p| &mut p.show_hidden, |p| &mut p.show_protected, |p| &mut p.folders_first, |p| &mut p.show_ext,
+            |p| &mut p.ask_delete, |p| &mut p.single_click, |p| &mut p.open_in_tab, |p| &mut p.search_here,
+        ];
+        for f in switches {
+            a.prefs = Prefs::default();
+            let on = f(&mut a.prefs);
+            *on = !*on;
+            b.prefs = Prefs::default();
+            parse(&mut b, &text(&a));
+            assert!(a.prefs == b.prefs);
+        }
     }
 }

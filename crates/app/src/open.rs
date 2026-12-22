@@ -189,7 +189,7 @@ pub fn browse(app: &mut App, p: PathBuf) {
         move |app, loc| match loc {
             Some(l) if app.tab().loc == from => app.go(l),
             Some(_) => {}
-            None => app.note("Windows tento archiv neumí otevřít jako složku."),
+            None => app.fail("Windows tento archiv neumí otevřít jako složku."),
         },
     );
 }

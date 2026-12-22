@@ -867,9 +867,9 @@ pub fn indexing() -> Option<String> {
             return None;
         }
         Some(if s.progress > 0 {
-            format!("Indexuji disk… {}", fsys::format_count(s.progress))
+            format!("Indexuje se disk… {}", fsys::format_count(s.progress))
         } else {
-            "Indexuji disk…".to_string()
+            "Indexuje se disk…".to_string()
         })
     })
 }
@@ -1069,6 +1069,8 @@ pub fn resort(app: &mut App) {
 /// Replaces the results, keeping the selection on the same paths (live updates).
 fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     let folders_first = app.prefs.folders_first;
+    // Hidden ones the index has left out already, where they were not wanted.
+    entries.retain(|e| !fsys::left_out(e.attrs, true));
     if let Some(f) = crate::pick::filter_of(app) {
         entries.retain(|e| crate::pick::shows(&f, e));
     }

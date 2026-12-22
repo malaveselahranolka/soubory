@@ -128,11 +128,11 @@ fn read_text(path: &Path) -> std::io::Result<Option<String>> {
     let mut b = vec![0; 4096];
     let n = f.read(&mut b)?;
     b.truncate(n);
-    if crate::quicklook::decode_text(&b).is_none() {
+    if crate::preview::decode_text(&b).is_none() {
         return Ok(None);
     }
     f.take(TEXT_MAX).read_to_end(&mut b)?;
-    Ok(crate::quicklook::decode_text(&b))
+    Ok(crate::preview::decode_text(&b))
 }
 
 // ---- the second process ----------------------------------------------------------------------

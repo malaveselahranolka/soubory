@@ -160,9 +160,10 @@ fn finish(d: Done, asking: Option<&mut App>) {
             }
         }
         Goal::Back(back, step) => {
+            let whole = d.kept.is_empty() && d.report.failed.is_empty() && (d.why.is_empty() || !d.report.facts.is_empty() || d.report.nuked > 0);
             let text = settle_back(back, step, &d.report, d.kept, &d.why);
             if let Some(app) = &mut app {
-                app.note(&text);
+                if whole { app.note(&text) } else { app.fail(&text) }
             }
         }
     }
@@ -257,7 +258,7 @@ pub fn redo(app: &mut App) {
 
 fn step(app: &mut App, back: bool) {
     if let Some(w) = RUNNING.with(|r| r.borrow().last().cloned()) {
-        app.note(&format!("Nejdřív počkejte, až doběhne {w}."));
+        app.fail(&format!("Nejdřív počkejte, až doběhne {w}."));
         return;
     }
     let (step, next) = S.with(|s| {
@@ -271,7 +272,7 @@ fn step(app: &mut App, back: bool) {
     };
     if step.facts.is_empty() {
         let next = next.map(|n| format!(" Další Ctrl+Z vrátí {n}.")).unwrap_or_default();
-        app.note(&format!("Nejde vrátit {} ({}).{next}", step.what, step.lost.as_deref().unwrap_or_default()));
+        app.fail(&format!("Nejde vrátit {} ({}).{next}", step.what, step.lost.as_deref().unwrap_or_default()));
         return;
     }
     let facts = step.facts.clone();

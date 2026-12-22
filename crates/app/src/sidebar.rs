@@ -197,9 +197,6 @@ fn place(fav: &mut Vec<std::path::PathBuf>, at: usize, dirs: Vec<std::path::Path
 
 /// The very first start: what the user pinned in Explorer is among the favourites here too.
 pub fn first_run(app: &mut App) {
-    if crate::win::dev_run() || app.pick.is_some() || crate::prefs::data_dir().join("prefs.txt").exists() {
-        return;
-    }
     crate::bg::run(app, crate::devices::quick_access, |app, mut dirs| {
         dirs.retain(|p| !has_row(app, p));
         crate::prefs::change(app, |p| p.favorites.extend(dirs));

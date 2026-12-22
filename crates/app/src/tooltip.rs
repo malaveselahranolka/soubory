@@ -217,8 +217,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
         Hit::Back => "Zpět (Alt+←)".into(),
         Hit::Fwd => "Vpřed (Alt+→)".into(),
         Hit::View(k) => format!("{} (Ctrl+{})", crate::uia::button_name(app, on), k + 1),
-        Hit::ViewMenu => "Zobrazení a řazení".into(),
-        Hit::More => "Další akce".into(),
+        Hit::ViewMenu | Hit::More => crate::uia::button_name(app, on),
         // The open field says so itself.
         Hit::Search if l.search_icon => "Hledat (Ctrl+F)".into(),
         Hit::NewTab => "Nová karta (Ctrl+T)".into(),

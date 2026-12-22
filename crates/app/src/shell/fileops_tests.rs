@@ -48,7 +48,7 @@ impl Bench {
         v
     }
     fn note(&mut self) -> String {
-        self.app.status_note.take().map(|n| n.0).unwrap_or_default()
+        self.app.status_note.take().map(|n| n.text).unwrap_or_default()
     }
     fn undo(&mut self) -> String {
         crate::undo::undo(&mut self.app);

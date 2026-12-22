@@ -41,8 +41,8 @@ fn with_alpha(c: Color, a: f32) -> Color {
 }
 
 /// Opaque colour of `top` composited over `bottom`.
-/// Finder's tag dots: overlapping circles ending at `right`, each ringed in `bg` so they read as
-/// separate chips. Returns the width taken.
+/// Finder's tag dots: overlapping circles ending at `right`, each ringed in `bg` (none: a gap, Theme::ring)
+/// so they read as separate chips. Returns the width taken.
 pub fn tag_dots(c: &mut Canvas, mask: u8, right: f32, cy: f32, bg: Color) -> f32 {
     const D: f32 = 10.0;
     const STEP: f32 = 6.0;
@@ -52,10 +52,18 @@ pub fn tag_dots(c: &mut Canvas, mask: u8, right: f32, cy: f32, bg: Color) -> f32
     }
     let w = D + (n - 1) as f32 * STEP;
     let mut x = right - w + D / 2.0;
+    let mut left = n;
     for (i, (hex, _)) in crate::theme::TAGS.iter().enumerate() {
         if mask & (1 << i) != 0 {
-            c.circle(x, cy, D / 2.0 + 1.25, bg);
-            c.circle(x, cy, D / 2.0, crate::theme::rgb(*hex));
+            left -= 1;
+            if bg.a > 0.0 {
+                c.circle(x, cy, D / 2.0 + 1.25, bg);
+            }
+            if bg.a > 0.0 || left == 0 {
+                c.circle(x, cy, D / 2.0, crate::theme::rgb(*hex));
+            } else {
+                c.moon(x, cy, D / 2.0, STEP, D / 2.0 + 1.25, crate::theme::rgb(*hex));
+            }
             x += STEP;
         }
     }
@@ -146,6 +154,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     crate::batch::paint(app, c, &t);
     crate::palette::paint(app, c, &t);
     crate::settings::paint(app, c, &t);
+    note(app, c, &t);
 }
 
 // ---- toolbar --------------------------------------------------------------------------------------
@@ -653,7 +662,7 @@ pub fn tab_hit(app: &App, x: f32, y: f32) -> Hit {
     if plus.contains(x, y) {
         return Hit::NewTab;
     }
-    if crate::tabs::list_hit(app, r, x, y) {
+    if crate::tabs::list_rect(app).is_some_and(|b| b.contains(x, y)) {
         return Hit::TabList;
     }
     for (k, tr) in rects.iter().enumerate() {
@@ -783,6 +792,13 @@ pub fn list_width(app: &App) -> f32 {
     (cols + 2.0 * INSET).max(app.lay.body.w)
 }
 
+/// Whether the list is sorted by this column, and then whether it ascends.
+pub fn sorted_by(app: &App, col: Col) -> Option<bool> {
+    let tab = app.tab();
+    let ranked = matches!(tab.loc, Loc::Search { .. }) && tab.by_rank;
+    (!ranked && tab.sort == col).then_some(tab.asc)
+}
+
 pub fn name_col_width(app: &App) -> f32 {
     columns::rects(app).first().map(|c| c.2).unwrap_or(200.0)
 }
@@ -792,15 +808,13 @@ fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
     c.hline(h.x, h.r(), h.b() - 1.0 / c.scale, t.edge);
     // Columns wider than the window scroll sideways under the card's edges.
     c.push_clip(h);
-    let ranked = matches!(tab.loc, Loc::Search { .. }) && tab.by_rank;
     let moving = columns::moving(app);
     for (k, (col, cx, cw)) in columns::rects(app).into_iter().enumerate() {
         let r = Rect::new(cx, h.y, cw, h.h);
         if app.hover == Hit::Header(col) {
             c.round(r.inset(2.0, 3.0), 5.0, t.hover);
         }
-        let sorted = !ranked && tab.sort == col;
-        header_cell(c, t, r, columns::title(&tab.loc, col), col, sorted.then_some(tab.asc), moving.is_some_and(|m| m.0 == col));
+        header_cell(c, t, r, columns::title(&tab.loc, col), col, sorted_by(app, col), moving.is_some_and(|m| m.0 == col));
         if k > 0 {
             c.vline(r.x, r.y + 8.0, r.b() - 8.0, t.edge);
         }
@@ -859,28 +873,28 @@ pub fn ensure_icon(app: &mut App, i: usize) -> i32 {
     }
     let dir = tab.dir();
     let e = tab.entries[i].clone();
-    let idx = match &e.full {
-        _ if matches!(tab.loc, Loc::Shell { .. } | Loc::Computer) && e.shell.is_some() => {
-            crate::shellns::icon_index(e.shell.as_ref().unwrap())
-        }
-        Some(p) if matches!(tab.loc, Loc::Computer) => crate::devices::icon(p).unwrap_or_else(|| app.icons.index_for_path(p)),
+    let icon = match &e.full {
+        _ if matches!(tab.loc, Loc::Shell { .. } | Loc::Computer) && e.shell.is_some() => app.icons.index_for_shell(e.shell.as_ref().unwrap(), &e),
+        Some(p) if matches!(tab.loc, Loc::Computer) => crate::devices::icon(p).map_or_else(|| app.icons.index_for_path(p), crate::icons::settled),
         Some(p) => {
             let parent = p.parent().map(|q| q.to_path_buf()).unwrap_or_default();
             app.icons.index(&parent, &e)
         }
         None => app.icons.index(&dir, &e),
     };
-    app.tabs[app.cur].icon_idx[i] = idx;
-    idx
+    if icon.settled {
+        app.tabs[app.cur].icon_idx[i] = icon.index;
+    }
+    icon.index
 }
 
 /// The thumbnail for an item at `px` DIPs. Items fm draws itself only take a real thumbnail (fm's
 /// folders never do); the rest fall back to the shell's large icon.
-pub fn thumb(app: &App, c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<crate::fileicons::Own>, px: f32) -> Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap, f32, f32, bool)> {
+pub fn thumb(c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<crate::fileicons::Own>, px: f32) -> Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap, f32, f32, bool)> {
     if matches!(own, Some(crate::fileicons::Own::Folder(_))) {
         return None;
     }
-    crate::thumbs::image(app, c, path, e.modified, e.attrs, px, own.is_some())
+    crate::thumbs::image(c, path, e.modified, e.attrs, px, own.is_some())
 }
 
 /// Entry `i`'s icon in `r`: fm's own, or the shell's.
@@ -992,7 +1006,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                         let w = 10.0 + 6.0 * (mask.count_ones() as f32 - 1.0);
                         let tw = c.measure(e.shown(app.prefs.show_ext), Font::Body);
                         let right = (nr.x + tw + 8.0 + w).min(nr.r() - 2.0);
-                        tag_dots(c, mask, right, r.cy(), bg);
+                        tag_dots(c, mask, right, r.cy(), t.ring(bg));
                         nr = Rect::new(nr.x, nr.y, (right - w - 6.0 - nr.x).max(0.0), nr.h);
                     }
                     if renaming != Some(i) {
@@ -1021,7 +1035,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
     group_headers(app, c, t);
 }
 
-/// Items are not painted under the pinned group header (the card is translucent over Mica, so
+/// Items are not painted under the pinned group header (the glass look's sheet is translucent, so
 /// covering them would not hide them). Returns whether a clip was pushed.
 fn pin_clip(app: &App, c: &mut Canvas) -> bool {
     let Some((_, r)) = app.pinned_header() else { return false };
@@ -1138,7 +1152,7 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
         ),
         (None, Loc::Shell { id, .. }) if crate::shellns::is_network(id) => (
             g::EMPTY,
-            "V síti nic nevidím".into(),
+            "V síti nebyla nalezena žádná zařízení".into(),
             "Zapněte zjišťování sítě v Nastavení › Síť a internet.".into(),
         ),
         (None, Loc::Shell { .. }) => (
@@ -1222,7 +1236,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let (icon, name) = tiles_parts(app, i);
         let own = own_icon(app, &e);
         let path = app.tab().path_of(i);
-        match thumb(app, c, &path, &e, own, icon.w) {
+        match thumb(c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
                 let is_thumb = is_thumb && !e.is_dir && !crate::overlay::is_link(&e);
                 let k = (icon.w / w).min(icon.h / h);
@@ -1243,7 +1257,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             let w = 10.0 + 6.0 * (mask.count_ones() as f32 - 1.0);
             let tw = c.measure(e.shown(app.prefs.show_ext), Font::Body);
             let right = (name.x + tw + 8.0 + w).min(name.r() - 2.0);
-            tag_dots(c, mask, right, name.cy(), if selected { sel_fill } else { t.card });
+            tag_dots(c, mask, right, name.cy(), t.ring(if selected { sel_fill } else { t.card }));
             name_r = Rect::new(name.x, name.y, (right - w - 6.0 - name.x).max(0.0), name.h);
         }
         if renaming != Some(i) {
@@ -1330,7 +1344,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let own = own_icon(app, &e);
         let (dim, faint) = crate::shell::dim(&e, || app.tab().path_of(i));
         let path = app.tab().path_of(i);
-        match thumb(app, c, &path, &e, own, icon.w) {
+        match thumb(c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
                 let is_thumb = is_thumb && !e.is_dir && !crate::overlay::is_link(&e);
                 let k = (icon.w / w).min(icon.h / h);
@@ -1359,7 +1373,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             } else {
                 name.x + 12.0 + 6.0 * (mask.count_ones() as f32 - 1.0)
             };
-            tag_dots(c, mask, right, name.y + 9.0, t.card);
+            tag_dots(c, mask, right, name.y + 9.0, t.ring(t.card));
         }
         if selected {
             let bw = (tw + 10.0).min(name.w);
@@ -1407,8 +1421,23 @@ fn band(app: &App, c: &mut Canvas, t: &Theme) {
 
 // ---- status / path bar -------------------------------------------------------------------------------------
 
+/// The crumbs end where the status text (and the icon-size slider) begin.
+fn path_end(app: &App, gfx: &crate::gfx::Gfx) -> f32 {
+    let text_w = gfx.measure(&status_line(app), Font::Caption).min(260.0);
+    let slider_w = if app.tab().view == View::Icons { slider_rect(app).w + 24.0 } else { 0.0 };
+    app.lay.status.r() - 12.0 - slider_w - text_w - 20.0
+}
+
+/// The empty part of the path bar, after the crumbs.
+pub fn path_rest(app: &App) -> Rect {
+    let s = app.lay.status;
+    let x = crumb_layout(app).last().map_or(s.x + 12.0, |c| c.0.r());
+    let end = app.gfx().map_or(x, |g| path_end(app, g)).max(x);
+    Rect::new(x, s.y, end - x, s.h)
+}
+
 /// Crumb rectangles and their locations, left to right.
-fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
+pub fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
     let s = app.lay.status;
     let mut out = Vec::new();
     let crumbs: Vec<(Loc, String)> = match &app.tab().loc {
@@ -1426,10 +1455,7 @@ fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
     };
     let Some(gfx) = app.gfx() else { return out };
     let mut x = s.x + 12.0;
-    // The crumbs end where the status text (and the icon-size slider) begin.
-    let text_w = gfx.measure(&status_line(app), Font::Caption).min(260.0);
-    let slider_w = if app.tab().view == View::Icons { slider_rect(app).w + 24.0 } else { 0.0 };
-    let max_x = s.r() - 12.0 - slider_w - text_w - 20.0;
+    let max_x = path_end(app, gfx);
     // Collapse leading crumbs when the bar is too narrow.
     let widths: Vec<f32> = crumbs
         .iter()
@@ -1460,7 +1486,7 @@ pub fn crumb_path(app: &App, k: usize) -> Option<Loc> {
     crumb_layout(app).into_iter().nth(k).map(|c| c.1)
 }
 
-fn slider_rect(app: &App) -> Rect {
+pub fn slider_rect(app: &App) -> Rect {
     app.lay.status.right(150.0).inset(16.0, 0.0)
 }
 
@@ -1548,7 +1574,7 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
             sr.cy(),
             7.0,
             if t.is_dark() {
-                crate::theme::rgb(0x454545)
+                if t.glass.is_some() { over(lifted(t), t.chrome) } else { crate::theme::rgb(0x454545) }
             } else {
                 crate::theme::rgb(0xFFFFFF)
             },
@@ -1568,14 +1594,41 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     );
 }
 
-/// The message or the item count.
-fn status_line(app: &App) -> String {
-    status_message(app).unwrap_or_else(|| status_text(app))
+/// A slow lookup under way, or the item count.
+pub fn status_line(app: &App) -> String {
+    crate::address::waiting(app).unwrap_or_else(|| status_text(app))
 }
 
-/// A slow lookup under way, or a note for three seconds after it is set.
-pub fn status_message(app: &App) -> Option<String> {
-    crate::address::waiting(app).or_else(|| app.status_note.as_ref().filter(|(_, at)| at.elapsed().as_secs_f32() < 3.0).map(|n| n.0.clone()))
+/// Where the short message lies: over the bottom of the list, as wide as its text needs.
+pub fn note_rect(app: &App) -> Option<Rect> {
+    let n = app.status_note.as_ref()?;
+    let gfx = app.gfx()?;
+    let b = app.lay.body;
+    let max = (b.w - 32.0).min(560.0);
+    let w = (gfx.measure(&n.text, Font::Small) + 1.0).min(max - 50.0);
+    let (_, h) = gfx.text_layout(&n.text, Font::Small, w)?;
+    let (w, h) = (w + 50.0, h + 20.0);
+    Some(Rect::new(b.cx() - w / 2.0, b.b() - h - 14.0, w, h))
+}
+
+/// A result or an error in a small card, above everything in the window.
+fn note(app: &App, c: &mut Canvas, t: &Theme) {
+    let (Some(r), Some(n)) = (note_rect(app).map(|r| r.snap(c.scale)), app.status_note.as_ref()) else { return };
+    if t.glass.is_some() {
+        popover(c, t, r);
+    } else {
+        // Lighter than a sheet: it only passes by.
+        if t.mode != Mode::HighContrast {
+            c.glow(r.offset(0.0, 2.0), 10.0, 12.0, 0.18);
+        }
+        c.round(r, 10.0, if t.mode == Mode::Dark { over(t.field, t.card) } else { t.card });
+        c.round_stroke(r, 10.0, t.edge, 0.0);
+    }
+    let (icon, ink) = if n.bad { (g::WARN, t.danger) } else { (g::PINNED, t.ink2) };
+    c.icon(icon, crate::phosphor::Weight::Bold, Rect::new(r.x + 14.0, r.y + 10.0, 16.0, 16.0), 15.0, ink);
+    if let Some((l, _)) = c.g.text_layout(&n.text, Font::Small, r.w - 50.0) {
+        c.draw_layout(&l, r.x + 38.0, r.y + 10.0, t.ink);
+    }
 }
 
 pub fn status_text(app: &App) -> String {

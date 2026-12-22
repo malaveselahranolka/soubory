@@ -328,7 +328,7 @@ fn accept(app: &mut App, items: &[usize]) {
         return;
     }
     if items.iter().any(|&i| !is_file(app, i)) {
-        app.note("Vyberte jen soubory.");
+        app.fail("Vyberte jen soubory.");
         return;
     }
     let paths: Vec<PathBuf> = items.iter().map(|&i| app.tab().path_of(i)).collect();
@@ -354,16 +354,16 @@ fn picked(app: &mut App, mut v: Vec<Picked>) {
         return;
     }
     if v.iter().any(|p| matches!(p, Picked::Folder(_))) {
-        app.note("Vyberte jen soubory.");
+        app.fail("Vyberte jen soubory.");
         return;
     }
     let files: Option<Vec<PathBuf>> = v.into_iter().map(|p| if let Picked::File(p) = p { Some(p) } else { None }).collect();
     let Some(paths) = files else {
-        app.note("Soubor (nebo cíl zástupce) neexistuje.");
+        app.fail("Soubor (nebo cíl zástupce) neexistuje.");
         return;
     };
     if paths.len() > 1 && app.pick.as_ref().is_some_and(|p| !p.req.multi) {
-        app.note("Vyberte jeden soubor.");
+        app.fail("Vyberte jeden soubor.");
         return;
     }
     if let Ok(mut last) = LAST.lock() {
@@ -745,7 +745,7 @@ mod tests {
         app.tab_mut().sel.select_only(1);
         std::fs::remove_file(dir.join("a.png")).unwrap();
         accept_selection(&mut app);
-        assert!(app.status_note.as_ref().is_some_and(|n| format!("{n:?}").contains("neexistuje")));
+        assert!(app.status_note.as_ref().is_some_and(|n| n.bad && n.text.contains("neexistuje")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

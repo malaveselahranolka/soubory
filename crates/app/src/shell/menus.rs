@@ -617,7 +617,7 @@ pub fn crumb_menu(app: &mut App, k: usize) {
             let items = drives.chain(crate::devices::found().into_iter().map(|f| (f.name, f.loc))).collect();
             return show_crumb_menu(app, k, items);
         }
-        Loc::Folder(p) if fsys::hung(&p) => return app.note(HUNG),
+        Loc::Folder(p) if fsys::hung(&p) => return app.fail(HUNG),
         Loc::Folder(p) => Box::new(move || subfolders(&p, hidden)),
         Loc::Shell { id, .. } => Box::new(move || crate::shellns::subfolders(&id, hidden)),
         _ => return,
@@ -670,7 +670,7 @@ pub(super) fn subfolders(dir: &Path, hidden: bool) -> Vec<(String, Loc)> {
         .filter(|e| {
             e.metadata().is_ok_and(|m| {
                 let a = m.file_attributes();
-                a & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && (hidden || a & FILE_ATTRIBUTE_HIDDEN.0 == 0)
+                a & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && !crate::fsys::left_out(a, hidden)
             })
         })
         .map(|e| (e.file_name().to_string_lossy().into_owned(), Loc::Folder(e.path())))

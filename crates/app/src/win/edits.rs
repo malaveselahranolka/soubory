@@ -130,6 +130,15 @@ pub(super) fn create_edit(
             Some(LPARAM(0)),
         );
         let _ = SetWindowSubclass(hwnd, Some(edit_proc), id, 0);
+        let batch = app.batch.as_ref().map_or(("", ""), |b| crate::batch::labels(b.mode));
+        crate::uia::name_field(hwnd, match kind {
+            EditKind::Search => "Hledat",
+            EditKind::Rename => "Nový název",
+            EditKind::Path => "Cesta",
+            EditKind::BatchA => batch.0.trim_end_matches(':'),
+            EditKind::BatchB => batch.1.trim_end_matches(':'),
+            EditKind::Palette => "Příkaz nebo místo",
+        });
         let brush = CreateSolidBrush(bgc);
         EDITS.with(|e| {
             e.borrow_mut().push(Edit {
@@ -382,14 +391,6 @@ pub fn rename_rect(app: &App) -> Option<crate::geom::Rect> {
     renaming_index(app).map(|i| edit_rect(app, EditKind::Rename, i))
 }
 
-/// Quick Look forwards navigation keys to its owner window's selection.
-pub fn forward_key(ql: HWND, vk: VIRTUAL_KEY) {
-    let owner = unsafe { GetWindow(ql, GW_OWNER) }.unwrap_or_default();
-    let Some(app) = (unsafe { app_of(owner).as_mut() }) else { return };
-    app.key(vk, false, false, false);
-    app.invalidate();
-}
-
 pub fn path_editing(app: &App) -> bool {
     edit_of(app.hwnd, EditKind::Path).is_some()
 }
@@ -607,7 +608,7 @@ fn close_rename(app: &mut App, cancel: bool, keep: bool) -> bool {
     let own = !matches!(app.tab().loc, Loc::Shell { .. } | Loc::Computer);
     let bad = row.filter(|_| !cancel && own).and_then(|i| name_problem(app, i, text.trim_end()));
     if let Some(msg) = &bad {
-        app.note(msg);
+        app.fail(msg);
         if keep {
             return false;
         }
@@ -625,7 +626,7 @@ fn close_rename(app: &mut App, cancel: bool, keep: bool) -> bool {
         match row {
             Some(i) => apply_rename(app, i, text),
             None if path.file_name().is_some_and(|n| *n != *text.trim_end()) => {
-                app.note("Položka mezitím zmizela, nic se nepřejmenovalo.")
+                app.fail("Položka mezitím zmizela, nic se nepřejmenovalo.")
             }
             None => {}
         }
@@ -676,7 +677,7 @@ pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
 fn renamed(app: &mut App, old: &Path, name: &str, r: std::result::Result<(), String>) {
     let row = (0..app.tab().entries.len()).find(|&k| app.tab().path_of(k) == old);
     if let Err(msg) = r {
-        app.note(&msg);
+        app.fail(&msg);
         // Not when a slow disk took so long that the user is doing something else.
         if let Some(i) = row
             && !app.busy()
@@ -1163,7 +1164,7 @@ mod tests {
         std::fs::write(dir.join("nový.txt"), "x").unwrap();
         apply_rename(&mut app, 2, "nový.txt".into());
         assert_eq!(names(&app), ["b.txt", "k.txt", "z.txt"]);
-        assert!(app.status_note.as_ref().unwrap().0.contains("už existuje"));
+        assert!(app.status_note.as_ref().unwrap().text.contains("už existuje"));
         assert!(dir.join("z.txt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

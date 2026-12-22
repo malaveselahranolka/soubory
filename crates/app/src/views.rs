@@ -592,7 +592,11 @@ fn cached_icon(app: &mut App, dir: &Path, e: &Entry, slot: Slot) -> i32 {
     if cur != i32::MIN {
         return cur;
     }
-    let idx = app.icons.index(dir, e);
+    let icon = app.icons.index(dir, e);
+    let idx = icon.index;
+    if !icon.settled {
+        return idx;
+    }
     let t = app.tab_mut();
     match slot {
         Slot::Left(k, i) => t.cols_left[k].icon_idx[i] = idx,
@@ -630,7 +634,7 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
     }
     let mut name_r = Rect::new(cap.x + 28.0, r.y, cap.w - 28.0 - if e.is_dir { 20.0 } else { 6.0 }, r.h);
     if tags != 0 {
-        let w = crate::paint::tag_dots(c, tags, name_r.r() - 2.0, r.cy(), bg);
+        let w = crate::paint::tag_dots(c, tags, name_r.r() - 2.0, r.cy(), t.ring(bg));
         name_r = name_r.cut_right(w + 6.0);
     }
     c.text(e.shown(app.prefs.show_ext), name_r, Font::Body, Color { a: ink.a * faint, ..ink }, Align::Start);
@@ -693,7 +697,7 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
         let selected = app.tab().sel.is(i);
         let path = app.tab().path_of(i);
         let own = crate::paint::own_icon(app, &e);
-        match crate::paint::thumb(app, c, &path, &e, own, TILE) {
+        match crate::paint::thumb(c, &path, &e, own, TILE) {
             Some((bmp, w, h, _)) => {
                 let k = (TILE / w).min(TILE / h);
                 c.bitmap(&bmp, r.center(w * k, h * k).snap(c.scale), 1.0);
@@ -726,7 +730,7 @@ fn kind_and_size(e: &Entry) -> String {
 fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry) {
     let side = r.w.min(r.h).max(32.0);
     let own = crate::paint::own_icon(app, e);
-    match crate::paint::thumb(app, c, path, e, own, side.min(1600.0 / c.scale)) {
+    match crate::paint::thumb(c, path, e, own, side.min(1600.0 / c.scale)) {
         Some((bmp, w, h, is_thumb)) => {
             let is_thumb = is_thumb && !e.is_dir;
             let k = if is_thumb { (r.w / w).min(r.h / h).min(4.0) } else { (side.min(256.0) / w.max(h)).min(r.w / w) };
@@ -744,28 +748,68 @@ fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e
             }
             let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
             let idx = match &e.shell {
-                Some(id) if e.full.is_none() => app.icons.index_for_shell(id),
+                Some(id) if e.full.is_none() => app.icons.index_for_shell(id, e),
                 _ if e.full.is_some() && e.is_dir => app.icons.index_for_path(path),
                 _ => app.icons.index(&dir, e),
             };
-            app.icons.draw(c, idx, r.center(s, s), 1.0);
+            app.icons.draw(c, idx.index, r.center(s, s), 1.0);
         }
     }
+}
+
+/// Height of the pane's text or document: all but what the facts below it need.
+fn pane_content_h(r: Rect) -> f32 {
+    (r.h - 270.0).max(r.h * 0.5).max(0.0)
+}
+
+/// The inside of the file at the top of the pane (text, or the type's preview handler). False
+/// where the picture or icon shows: pictures, folders, types without a preview.
+fn pane_content(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry) -> bool {
+    use crate::preview::Content;
+    // Asked to be removed: the file would hold its drive (removal.rs).
+    if crate::removal::away(path) {
+        app.pane.clear();
+        return false;
+    }
+    let area = Rect::new(r.x + 1.0, r.y, r.w - 1.0, pane_content_h(r)).snap(c.scale);
+    let hwnd = app.hwnd;
+    let px = |v: f32| (v * c.scale).round() as i32;
+    let sheet = app.sheet_open();
+    app.pane.in_window(hwnd);
+    app.pane.cover(sheet);
+    app.pane.ground = t.card;
+    // A handler's window is square: in the glass look it keeps clear of the sheet's round corner.
+    let page = if t.glass.is_some() { area.inset(10.0, 10.0) } else { area };
+    app.pane.put(windows::Win32::Foundation::RECT { left: px(page.x), top: px(page.y), right: px(page.r()), bottom: px(page.b()) });
+    app.pane.show(path, e);
+    let shown = app.pane.draw(c, t, area, (12.0, 12.0)) || matches!(app.pane.content, Content::Handler);
+    if shown {
+        c.hline(r.x, r.r(), area.b(), t.edge);
+    }
+    shown
 }
 
 // ---- preview card (preview column, inspector) ------------------------------------------------------------------
 
 pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry, column: bool) {
     let pad = 20.0;
-    // The panel scrolls when its content is taller; the column shows what fits.
-    let scroll = if column { 0.0 } else { app.preview_scroll };
-    let inner = r.inset(pad, pad).offset(0.0, -scroll);
-    if inner.w < 60.0 {
+    if r.w - 2.0 * pad < 60.0 {
         return;
     }
-    let img_h = (inner.w * if column { 0.75 } else { 0.8 }).min(inner.h * 0.5).min(320.0);
-    big_preview(app, c, t, inner.top(img_h), path, e);
-    let mut y = inner.y + img_h + 16.0;
+    // The inside of the file keeps its place (a handler's window cannot be cut off by a scroll),
+    // the facts scroll below it. Without it the panel scrolls whole; the column shows what fits.
+    let content = !column && pane_content(app, c, t, r, path, e);
+    let scroll = if column { 0.0 } else { app.preview_scroll };
+    let r = if content { r.cut_top(pane_content_h(r) + 1.0) } else { r };
+    let inner = r.inset(pad, if content { 12.0 } else { pad }).offset(0.0, -scroll);
+    c.push_clip(r);
+    let mut y = if content {
+        inner.y
+    } else {
+        let img_h = (inner.w * if column { 0.75 } else { 0.8 }).min(inner.h * 0.5).min(320.0);
+        big_preview(app, c, t, inner.top(img_h), path, e);
+        inner.y + img_h + 16.0
+    };
     let name_h = c.g.measure_wrapped(e.shown(app.prefs.show_ext), Font::BodyStrong, inner.w).min(60.0);
     c.text_wrapped(e.shown(app.prefs.show_ext), Rect::new(inner.x, y, inner.w, name_h + 2.0), Font::BodyStrong, t.ink, Align::Center);
     y += name_h + 4.0;
@@ -788,10 +832,15 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     c.text("Informace", Rect::new(inner.x, y, inner.w, 20.0), Font::CaptionStrong, t.ink3, Align::Start);
     y += 22.0;
     // Drives and items of shell places may have no dates.
-    let dates = [("Vytvořeno", e.created), ("Změněno", e.modified)];
+    let dates = [("Vytvořeno", e.created), (crate::columns::title(&app.tab().loc, fsys::SortKey::Modified), e.modified)];
     let mut rows: Vec<(&str, String)> = dates.into_iter().filter(|d| d.1 != 0).map(|d| (d.0, fsys::format_date_long(d.1))).collect();
     if e.size_known() {
-        rows.push((if crate::facts::drive(path).is_some() { "Kapacita" } else { "Velikost" }, format!("{} ({} bajtů)", fsys::format_size(e.size), group_digits(e.size))));
+        let bytes = match e.size {
+            1 => "bajt",
+            2..=4 => "bajty",
+            _ => "bajtů",
+        };
+        rows.push((if crate::facts::drive(path).is_some() { "Kapacita" } else { "Velikost" }, format!("{} ({} {bytes})", fsys::format_size(e.size), group_digits(e.size))));
     }
     if let Some(free) = crate::facts::free(path) {
         rows.push(("Volné místo", fsys::format_size(free)));
@@ -812,8 +861,10 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
         c.text(&value, Rect::new(inner.x + lw, y, inner.w - lw, 18.0), Font::Small, t.ink, Align::End);
         y += 20.0;
     }
+    c.pop_clip();
     if !column {
-        app.preview_h = y - inner.y + 2.0 * pad;
+        app.preview_top = if content { app.lay.preview.map_or(0.0, |p| r.y - p.y) } else { 0.0 };
+        app.preview_h = y - inner.y + 2.0 * (inner.y + scroll - r.y);
         app.preview_scroll = scroll.min((app.preview_h - r.h).max(0.0));
     }
 }
@@ -856,6 +907,8 @@ pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
                     label: None,
                 };
                 preview_card(app, c, t, r, &dir, &e, false);
+            } else {
+                app.pane.clear();
             }
         }
     }

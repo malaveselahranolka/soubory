@@ -360,7 +360,7 @@ pub fn properties(app: &mut App) {
     }
     let paths = app.tab().selected_paths();
     if paths.iter().any(|p| fsys::hung(p)) {
-        app.note(HUNG);
+        app.fail(HUNG);
         return;
     }
     match paths.len() {
@@ -388,9 +388,9 @@ pub fn properties(app: &mut App) {
 /// Says when some of the selected items are gone (the rest was used).
 fn note_missing(app: &mut App, used: usize, asked: usize) {
     if used == 0 {
-        app.note("Vybrané položky tu už nejsou.");
+        app.fail("Vybrané položky tu už nejsou.");
     } else if used < asked {
-        app.note(&format!("Použito {} z {asked}, ostatní tu už nejsou.", ops::items(used)));
+        app.fail(&format!("Použito {} z {asked}, ostatní tu už nejsou.", ops::items(used)));
     }
 }
 
@@ -506,7 +506,7 @@ pub fn toggle_tag(app: &mut App, i: usize) {
 
 pub fn tags_changed(app: &mut App) {
     if crate::tags::failed() {
-        app.note("Štítky se teď nepodařilo uložit. Zkuste to za chvíli.");
+        app.fail("Štítky se teď nepodařilo uložit. Zkuste to za chvíli.");
     }
     fn refresh(a: &mut App) {
         // Hidden tabs list again when shown.
@@ -543,7 +543,7 @@ pub fn drag_out(app: &mut App, i: usize) {
                     found.data_object(app.hwnd)
                 }
                 None => {
-                    app.note(HUNG);
+                    app.fail(HUNG);
                     None
                 }
             }

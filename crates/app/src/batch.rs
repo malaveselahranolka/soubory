@@ -269,6 +269,31 @@ pub fn click(app: &mut App, code: u8) {
     }
 }
 
+/// The sheet's controls for screen readers: code, name, place, and whether it is the picked one
+/// of a set.
+pub fn controls(app: &App) -> Vec<(u8, &'static str, Rect, Option<bool>)> {
+    let Some(b) = &app.batch else { return Vec::new() };
+    let p = parts(app);
+    let mut v: Vec<_> = MODE.iter().enumerate().map(|(k, m)| (k as u8, m.0, p.modes[k], Some(m.1 == b.mode))).collect();
+    if b.mode == Mode::Add {
+        v.extend(["Za název", "Před název"].iter().enumerate().map(|(k, s)| (C_POS + k as u8, *s, p.pos[k], Some(b.before == (k == 1)))));
+    }
+    v.extend([(C_CANCEL, "Zrušit", p.cancel, None), (C_OK, "Přejmenovat", p.ok, None)]);
+    v
+}
+
+/// The control with the keyboard, for screen readers; None: a text field, which says so itself.
+pub fn focused(app: &App) -> Option<u8> {
+    let b = app.batch.as_ref()?;
+    match b.focus {
+        Control::Modes => MODE.iter().position(|m| m.1 == b.mode).map(|k| k as u8),
+        Control::B if b.mode == Mode::Add => Some(C_POS + b.before as u8),
+        Control::A | Control::B => None,
+        Control::Cancel => Some(C_CANCEL),
+        Control::Ok => Some(C_OK),
+    }
+}
+
 pub fn hit(app: &App, x: f32, y: f32) -> Hit {
     let Some(b) = &app.batch else { return Hit::None };
     let p = parts(app);
@@ -496,7 +521,7 @@ pub fn apply(app: &mut App) {
     let plan = match &*b.plan() {
         Ok(p) => p.clone(),
         Err(e) => {
-            app.note(e);
+            app.fail(e);
             return;
         }
     };
@@ -513,9 +538,9 @@ pub fn apply(app: &mut App) {
             (false, _) => app.note(&format!("Přejmenováno: {n}")),
             (true, Some(f)) => {
                 let rest = if r.facts.is_empty() { "nic se nepřejmenovalo" } else { "hotové vrátí Ctrl+Z" };
-                app.note(&format!("„{}“: {}, {rest}.", ops::name(&f.src), ops::reason(HRESULT(f.hr))));
+                app.fail(&format!("„{}“: {}, {rest}.", ops::name(&f.src), ops::reason(HRESULT(f.hr))));
             }
-            (true, None) => app.note("Nic se nepřejmenovalo."),
+            (true, None) => app.fail("Nic se nepřejmenovalo."),
         }
         if app.tab().loc.folder().is_some() && !r.cancelled {
             crate::shell::show(app, r.made.clone(), false);
@@ -643,6 +668,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_position_switch_does_what_it_says() {
+        let mut app = App::new(crate::app::Loc::Folder(r"C:\x".into()));
+        app.batch = Some(Batch { mode: Mode::Add, a: "2024 ".into(), b: String::new(), before: false, items: vec![r"C:\x\a.txt".into()], dirs: vec![false], focus: Control::A, taken: None, plan: RefCell::default() });
+        for (name, want) in [("Před název", "2024 a.txt"), ("Za název", "a2024 .txt")] {
+            let code = controls(&app).iter().find(|c| c.1 == name).unwrap().0;
+            click(&mut app, code);
+            assert_eq!(controls(&app).iter().filter(|c| c.0 >= C_POS && c.3 == Some(true)).map(|c| c.1).collect::<Vec<_>>(), [name]);
+            let plan = app.batch.as_ref().unwrap().plan();
+            assert_eq!(plan.as_ref().as_ref().unwrap()[0].1, PathBuf::from(r"C:\x").join(want));
+        }
     }
 
     #[test]

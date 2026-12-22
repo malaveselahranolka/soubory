@@ -168,6 +168,11 @@ const TIMER_DEVICES: usize = 0xE4;
 const TIMER_EXPLORER: usize = 0xE1;
 /// Hub timer: reads the Recent folder's shortcuts ahead of the first visit.
 const TIMER_RECENTS: usize = 0xE2;
+/// Hub: gives up thumbnails and icons that take too long (`watch_pools`).
+const TIMER_POOLS: usize = 0xF1;
+static POOLS_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Window: the next try to draw after a failure (`draw_failed`).
+const TIMER_DRAW: usize = 0xF2;
 const TIMER_FS: usize = 1;
 const TIMER_NOTE: usize = 2;
 /// A close that came during a menu, drag or shell dialog, tried again (nested()).
@@ -558,6 +563,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
             open_door(wide(&c));
         }
         if resident {
+            crate::defaultfm::heal_at_start();
             // Message-only windows get no broadcasts: this hidden one hears the session end.
             let _ = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -661,6 +667,10 @@ impl Drop for Busy {
 
 static RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub fn is_resident() -> bool {
+    RESIDENT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Command lines handed over by other launches (door thread), opened by WM_APP_OPEN on the UI
 /// thread: (sender's folder, line).
 static PENDING: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
@@ -744,7 +754,7 @@ pub fn navigate(app: &mut App, text: String) {
     crate::bg::run(app, move || crate::target::parse_soon(&text, &cwd), |app, t| match t {
         Target::Open { loc, select } => app.go_select(loc, select),
         Target::Explorer(a) => launch_explorer(&a),
-        Target::Missing(m) => app.note(&m),
+        Target::Missing(m) => app.fail(&m),
     });
 }
 
@@ -866,7 +876,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let s = dx as f32 / 96.0;
+        let (s, work) = (scale_on(mon, dx), work_area(mon));
         // A picker cannot be minimized, like the system dialog it replaces: its host stays
         // disabled until it answers, and a minimized picker left the host unusable.
         let style = if (*app_raw).pick.is_some() { WS_OVERLAPPEDWINDOW & !WS_MINIMIZEBOX } else { WS_OVERLAPPEDWINDOW };
@@ -877,8 +887,8 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             style | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            (1120.0 * s) as i32,
-            (720.0 * s) as i32,
+            ((1120.0 * s) as i32).min(work.right - work.left),
+            ((720.0 * s) as i32).min(work.bottom - work.top),
             None,
             None,
             Some(hinst.into()),
@@ -908,8 +918,6 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         }
         crate::win::trace("dwm_title_watch");
         crate::droptarget::register(hwnd);
-        crate::sidebar::first_run(app);
-        let mut near_rect = RECT::default();
         if app.pick.is_some() {
             if select.is_some() {
                 app.reload(select.as_deref());
@@ -922,27 +930,63 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             if app.pick.as_mut().is_some_and(|p| !p.ready(hwnd)) {
                 close(app);
             }
-        } else if near.is_some_and(|n| GetWindowRect(n, &mut near_rect).is_ok() && !IsIconic(n).as_bool()) {
-            // Explorer and Finder offset a new window down and right of the current one.
-            let off = (26.0 * app.scale) as i32;
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                near_rect.left + off,
-                near_rect.top + off,
-                near_rect.right - near_rect.left,
-                near_rect.bottom - near_rect.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+        } else if let Some(r) = near.filter(|&n| !IsIconic(n).as_bool()).and_then(beside) {
+            // Twice: a move to a monitor with another scale resizes the window by the ratio.
+            for _ in 0..2 {
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         } else {
             let restored = crate::prefs::restore_window(app);
             let maximized = restored && app.prefs.window.is_some_and(|w| w.1);
+            // Windows' own place for a first window does not ask whether a large one still fits.
+            let mut r = RECT::default();
+            if !restored && GetWindowRect(hwnd, &mut r).is_ok() {
+                let r = cascade(r, work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)), 0);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else if restored { SW_SHOWNORMAL } else { SW_SHOWDEFAULT });
         }
         crate::win::trace("shown");
+        crate::jumplist::refresh(app.prefs.favorites.clone());
+        if !dev_run() && app.pick.is_none() && crate::prefs::first_run(app) {
+            crate::sidebar::first_run(app);
+            app.welcome();
+        }
+        if std::env::args().any(|a| a == "--dev-first-run") {
+            app.welcome();
+        }
         Some(hwnd)
     }
+}
+
+/// Where a window opened from `near` goes: its size, a little down and right, on its monitor. A
+/// maximized or snapped neighbour counts with the place it would be restored to.
+fn beside(near: HWND) -> Option<RECT> {
+    unsafe {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(near, &mut wp).ok()?;
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(near, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return None;
+        }
+        // Workspace coordinates: a taskbar at the top or left shifts them.
+        let (dx, dy) = (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+        let n = wp.rcNormalPosition;
+        let off = 26 * GetDpiForWindow(near) as i32 / 96;
+        Some(cascade(RECT { left: n.left + dx, top: n.top + dy, right: n.right + dx, bottom: n.bottom + dy }, mi.rcWork, off))
+    }
+}
+
+/// `near` moved by `off`, whole inside `work`; past its edge a new cascade starts at the top left.
+fn cascade(near: RECT, work: RECT, off: i32) -> RECT {
+    let w = (near.right - near.left).min(work.right - work.left);
+    let h = (near.bottom - near.top).min(work.bottom - work.top);
+    let (mut x, mut y) = (near.left + off, near.top + off);
+    if x < work.left || y < work.top || x + w > work.right || y + h > work.bottom {
+        (x, y) = (work.left, work.top);
+    }
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
 /// A picker is dialog-sized and centred over its host's window, inside that monitor's work area.
@@ -962,7 +1006,7 @@ fn place_picker(app: &App) {
         }
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let s = dx as f32 / 96.0;
+        let s = scale_on(mon, dx);
         let w = ((940.0 * s) as i32).min(work.right - work.left);
         let h = ((620.0 * s) as i32).min(work.bottom - work.top);
         let x = ((r.left + r.right) / 2 - w / 2).clamp(work.left, work.right - w);
@@ -1091,6 +1135,16 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         match msg {
             WM_APP_THUMB => {
                 crate::thumbs::arrived(w, l);
+                invalidate_all();
+                crate::quicklook::repaint();
+                Some(LRESULT(0))
+            }
+            crate::preview::WM_APP_PREVIEW => {
+                crate::preview::arrived(l);
+                Some(LRESULT(0))
+            }
+            crate::icons::WM_APP_ICON => {
+                crate::icons::arrived(l);
                 invalidate_all();
                 Some(LRESULT(0))
             }
@@ -1246,6 +1300,13 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 crate::session::tick();
                 Some(LRESULT(0))
             }
+            WM_TIMER if w.0 == TIMER_POOLS => {
+                if !(crate::thumbs::watch() | crate::icons::watch() | crate::preview::watch()) {
+                    let _ = KillTimer(Some(hwnd), TIMER_POOLS);
+                    POOLS_WATCHED.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                Some(LRESULT(0))
+            }
             WM_TIMER => {
                 crate::search::tick(w.0);
                 Some(LRESULT(0))
@@ -1381,6 +1442,8 @@ fn dev_flags(app: &mut App) {
 fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
     let mut log = String::new();
     let hwnd = app.hwnd;
+    // The longest the UI thread spent on one message ("longest" logs and resets it).
+    let longest = std::cell::Cell::new((0, 0));
     // False when the window went away; the process's WM_QUIT is posted again for the main loop.
     let pump = |ms: u64| unsafe {
         let start = std::time::Instant::now();
@@ -1392,7 +1455,9 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                     return false;
                 }
                 let _ = TranslateMessage(&msg);
+                let t = std::time::Instant::now();
                 DispatchMessageW(&msg);
+                longest.set(longest.get().max((t.elapsed().as_millis(), msg.message)));
             }
             if !IsWindow(Some(hwnd)).as_bool() {
                 return false;
@@ -1418,6 +1483,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
         if let Some(n) = step.strip_prefix("sel:").and_then(|n| n.parse::<usize>().ok()) {
             if n < app.tab().entries.len() {
                 app.tab_mut().sel.select_only(n);
+                app.invalidate();
             }
         } else if let Some(ms) = step.strip_prefix("wait:").and_then(|n| n.parse::<u64>().ok()) {
             if !pump(ms) {
@@ -1508,6 +1574,52 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             batch_fields(app);
             app.invalidate();
         } else if crate::devlist::step(app, step, &mut log) {
+        } else if step == "longest" {
+            let (ms, msg) = longest.replace((0, 0));
+            log += &format!("longest message {ms} ms ({msg:#x})\n");
+        } else if let Some(text) = step.strip_prefix("fail:") {
+            app.fail(text);
+        } else if step == "pane" {
+            app.preview_on = !app.preview_on;
+            app.relayout();
+            app.invalidate();
+        } else if step == "pane?" {
+            let focus = unsafe { GetFocus() };
+            log += &format!("pane {} focus {}\n", app.pane.state(), if focus == app.hwnd { "fm" } else if focus.is_invalid() { "none here" } else { "other" });
+        } else if let (true, Some(v)) = (cfg!(debug_assertions), step.strip_prefix("textsize:")) {
+            // Another Windows text size, as the broadcast brings it.
+            unsafe {
+                std::env::set_var("FM_FAKE_TEXT", v);
+                SendMessageW(app.hwnd, WM_SETTINGCHANGE, None, None);
+            }
+        } else if step == "rects" {
+            let mut say = |h: HWND| {
+                let mut r = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(h, &mut r);
+                    log += &format!("{},{} {}x{} max={}\n", r.left, r.top, r.right - r.left, r.bottom - r.top, IsZoomed(h).as_bool());
+                }
+            };
+            say(hwnd);
+            for_each_other_app(hwnd, |a| say(a.hwnd));
+        } else if step == "settings" {
+            crate::settings::open(app);
+        } else if let Some(n) = step.strip_prefix("other:").and_then(|n| n.parse::<usize>().ok()) {
+            // Selects an item in the other windows.
+            for_each_other_app(hwnd, |a| {
+                let n = n.min(a.tab().entries.len().saturating_sub(1));
+                a.tab_mut().sel.select_only(n);
+                a.invalidate();
+            });
+        } else if step == "ql" {
+            crate::quicklook::toggle(app);
+        } else if let Some(what) = step.strip_prefix("ql:") {
+            let t = std::time::Instant::now();
+            let r = crate::quicklook::dev(what);
+            let ms = t.elapsed().as_millis();
+            if !r.is_empty() || ms > 300 {
+                log += &format!("ql {what} [{ms} ms]: {r}\n");
+            }
         } else if step == "batchok" {
             crate::batch::apply(app);
         } else if step == "selall" {
@@ -1524,7 +1636,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             let t = app.tab();
             let path: Vec<String> = (0..20).map_while(|k| crate::paint::crumb_path(app, k)).map(|l| l.title()).collect();
             let names: Vec<String> = t.entries.iter().take(12).map(|e| format!("{}{}", e.name, if e.is_dir { "/" } else { "" })).collect();
-            log += &format!("place {} | {} | {} položek: {} | sel {:?} | tabs {} | err {:?} | note {:?}\n", t.loc.title(), path.join(" > "), t.entries.len(), names.join(" ; "), t.focused_name(), app.tabs.len(), t.error, app.status_note.as_ref().map(|n| n.0.clone()));
+            log += &format!("place {} | {} | {} položek: {} | sel {:?} | tabs {} | err {:?} | note {:?}\n", t.loc.title(), path.join(" > "), t.entries.len(), names.join(" ; "), t.focused_name(), app.tabs.len(), t.error, app.status_note.as_ref().map(|n| n.text.clone()));
         } else if let Some(n) = step.strip_prefix("name:") {
             if let Some(i) = app.tab().entries.iter().position(|e| e.name == n) {
                 app.tab_mut().sel.select_only(i);
@@ -1595,7 +1707,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 break;
             }
             let names: Vec<String> = app.tab().entries.iter().map(|e| e.name.clone()).collect();
-            log += &format!("{} | note: {}\n", names.join(" ; "), app.status_note.as_ref().map(|n| n.0.clone()).unwrap_or_default());
+            log += &format!("{} | note: {}\n", names.join(" ; "), app.status_note.as_ref().map(|n| n.text.clone()).unwrap_or_default());
         } else {
             let vk = match key {
                 "del" => VK_DELETE,
@@ -1754,15 +1866,30 @@ fn wants_backdrop(app: &App) -> bool {
     app.theme.glass.is_some() && crate::glass::transparency_allowed()
 }
 
+/// Shell work started in a pool: watched until it ends.
+pub fn watch_pools() {
+    let hub = hub();
+    // Setting a running timer again would put it off for as long as work keeps coming.
+    if !hub.is_invalid() && !POOLS_WATCHED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        unsafe {
+            SetTimer(Some(hub), TIMER_POOLS, 1000, None);
+        }
+    }
+}
+
 /// Frees the window's device and what was made for it; the next paint attaches again.
 fn drop_device(app: &mut App) {
-    let Some(mut g) = app.gfx.take() else { return };
-    if let Some(dc) = g.dc() {
-        app.icons.forget_device(dc.as_raw() as usize);
+    forget_bitmaps(app);
+    if let Some(g) = app.gfx.as_mut() {
+        g.drop_device();
     }
-    crate::thumbs::forget_device(app);
-    g.drop_device();
-    app.gfx = Some(g);
+}
+
+fn forget_bitmaps(app: &mut App) {
+    if let Some(dc) = app.gfx.as_ref().and_then(|g| g.dc()).map(|dc| dc.as_raw() as usize) {
+        app.icons.forget_device(dc);
+        crate::thumbs::forget_dc(dc);
+    }
 }
 
 fn setup_dwm(app: &mut App) {
@@ -1926,10 +2053,33 @@ pub fn paint_for_dev(app: &mut App) {
     paint_now(app);
 }
 
+/// A frame that could not be drawn: tried again after a pause that grows. Only a lost device is
+/// made anew; after any other error the bitmaps are, in case one of them was the cause.
+fn draw_failed(app: &mut App, e: &Error) {
+    if crate::gfx::device_lost(e) {
+        drop_device(app);
+    } else {
+        forget_bitmaps(app);
+    }
+    let Some(g) = app.gfx.as_mut() else { return };
+    let wait = g.trouble.failed();
+    if g.trouble.first() {
+        crate::prefs::log(&format!("drawing failed: {e}"));
+    }
+    unsafe {
+        SetTimer(Some(app.hwnd), TIMER_DRAW, wait.as_millis() as u32, None);
+    }
+}
+
 fn paint_now(app: &mut App) {
     crate::scroll::step(app);
     let Some(mut g) = app.gfx.take() else { return };
     if !g.has_device() {
+        // Something else invalidated the window before the next try is due.
+        if g.trouble.waiting() {
+            app.gfx = Some(g);
+            return;
+        }
         let (w, h) = (
             (app.w * app.scale).round() as u32,
             (app.h * app.scale).round() as u32,
@@ -1937,8 +2087,9 @@ fn paint_now(app: &mut App) {
         crate::win::trace("paint_begin");
         let attached = g.attach(app.hwnd, w, h, wants_backdrop(app));
         crate::win::trace("gfx_attach");
-        if attached.is_err() {
+        if let Err(e) = attached {
             app.gfx = Some(g);
+            draw_failed(app, &e);
             return;
         }
     }
@@ -1951,13 +2102,13 @@ fn paint_now(app: &mut App) {
     app.gfx_ref = None;
     app.gfx = Rc::try_unwrap(g).ok();
     match painted {
-        Ok(true) => startup_probe(),
-        Ok(false) => {
-            drop_device(app);
-            unsafe {
-                let _ = InvalidateRect(Some(app.hwnd), None, false);
+        Ok(Ok(())) => {
+            if let Some(g) = app.gfx.as_mut() {
+                g.trouble.over();
             }
+            startup_probe();
         }
+        Ok(Err(e)) => draw_failed(app, &e),
         Err(e) => {
             // Logged and left at that frame: painting again at once would only panic again.
             crate::prefs::log(&format!("panic in paint: {}", panic_text(&e)));
@@ -1984,6 +2135,46 @@ pub fn mods() -> (bool, bool, bool) {
             GetKeyState(VK_MENU.0 as i32) < 0,
         )
     }
+}
+
+fn work_area(mon: HMONITOR) -> RECT {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetMonitorInfoW(mon, &mut mi);
+    }
+    mi.rcWork
+}
+
+/// Pixels per DIP: the monitor's DPI times Windows' text size. The whole window grows with the
+/// text, as web pages do, so rows, fields and sheets keep their proportions and nothing is cut
+/// off; only so far that the smallest window still fits the monitor.
+fn scale_on(mon: HMONITOR, dpi: u32) -> f32 {
+    let (s, r, min) = (dpi as f32 / 96.0, work_area(mon), crate::layout::WIN_MIN);
+    let fits = ((r.right - r.left) as f32 / (min.0 * s)).min((r.bottom - r.top) as f32 / (min.1 * s));
+    s * crate::theme::text_factor().min(fits).max(1.0)
+}
+
+/// The scale of a window that has just appeared or been told about a new `dpi`.
+pub fn scale_of(hwnd: HWND, dpi: Option<u32>) -> f32 {
+    unsafe { scale_on(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), dpi.unwrap_or_else(|| GetDpiForWindow(hwnd))) }
+}
+
+/// Another text size was set in Windows: the window stays, what is in it grows or shrinks.
+fn rescale(app: &mut App) {
+    let s = scale_of(app.hwnd, None);
+    if s == app.scale {
+        return;
+    }
+    let k = app.scale / s;
+    app.scale = s;
+    app.w *= k;
+    app.h *= k;
+    app.top_inset *= k;
+    app.caption_w *= k;
+    app.relayout();
+    rebuild_edits(app);
+    crate::quicklook::restyle(app);
+    app.invalidate();
 }
 
 fn frame_thickness(hwnd: HWND) -> (i32, i32) {
@@ -2023,7 +2214,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
             let app = cs.lpCreateParams as *mut App;
             (*app).hwnd = hwnd;
-            (*app).scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+            (*app).scale = scale_of(hwnd, None);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
             WINDOWS.with(|w| w.borrow_mut().push(hwnd.0 as isize));
             let _ = EnableNonClientDpiScaling(hwnd);
@@ -2176,7 +2367,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                app.scale = (wparam.0 & 0xFFFF) as f32 / 96.0;
+                app.scale = scale_of(hwnd, Some((wparam.0 & 0xFFFF) as u32));
                 let r = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
                     hwnd,
@@ -2202,6 +2393,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 app.active = (wparam.0 & 0xFFFF) != WA_INACTIVE as usize;
                 activated();
                 crate::overlay::stale();
+                if app.active {
+                    rescale(app); // back from Windows' Settings
+                }
                 app.invalidate();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2451,6 +2645,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     TIMER_FS => {}
                     TIMER_NOTE => {
                         let _ = KillTimer(Some(hwnd), TIMER_NOTE);
+                        app.status_note = None;
+                        app.invalidate();
+                    }
+                    TIMER_DRAW => {
+                        let _ = KillTimer(Some(hwnd), TIMER_DRAW);
+                        if let Some(g) = app.gfx.as_mut() {
+                            g.trouble.try_now();
+                        }
                         app.invalidate();
                     }
                     crate::shellwin::TIMER => crate::shellwin::replay(app),
@@ -2515,6 +2717,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             | WM_THEMECHANGED
             | WM_SYSCOLORCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                rescale(app);
                 restyle(app);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2534,7 +2737,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if crate::pick::closing(app) {
                     return LRESULT(0);
                 }
-                crate::quicklook::close();
+                crate::quicklook::owner_closed(hwnd);
+                app.pane.clear();
                 crate::prefs::save(app);
                 crate::tabs::window_closing(app);
                 crate::session::closing(app);
@@ -2550,6 +2754,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     destroy_edit(hwnd, k);
                 }
                 crate::search::forget(hwnd);
+                // fm stays resident: the window's device and bitmaps must not.
+                drop_device(app);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2574,10 +2780,28 @@ fn track_leave(hwnd: HWND, nc: bool) {
 }
 
 /// Note timer so the transient status text disappears on its own.
-pub fn arm_note_timer(app: &App) {
+pub fn arm_note_timer(app: &App, ms: u32) {
     if !app.offscreen {
         unsafe {
-            SetTimer(Some(app.hwnd), TIMER_NOTE, 3100, None);
+            SetTimer(Some(app.hwnd), TIMER_NOTE, ms, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_window_stays_on_the_screen() {
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let work = r(0, 0, 1920, 1040);
+        assert_eq!(cascade(r(100, 100, 1220, 820), work, 26), r(126, 126, 1246, 846));
+        // At the edge the next one starts over at the top left, never outside.
+        assert_eq!(cascade(r(790, 300, 1910, 1020), work, 26), r(0, 0, 1120, 720));
+        // Larger than the monitor (its settings changed, or another monitor): it is cut to it.
+        assert_eq!(cascade(r(-3000, 0, 1000, 2000), work, 26), r(0, 0, 1920, 1040));
+        // A monitor left of the primary one.
+        assert_eq!(cascade(r(-1900, 50, -900, 700), r(-1920, 0, 0, 1080), 26), r(-1874, 76, -874, 726));
     }
 }

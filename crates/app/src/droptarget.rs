@@ -404,7 +404,7 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
             if zip.is_some() && crate::archive::packing() {
                 // Windows would drop the second one without a word.
                 let _ = unsafe { t.DragLeave() };
-                app.note("Jiný archiv se ještě balí. Zkuste to za chvíli.");
+                app.fail("Jiný archiv se ještě balí. Zkuste to za chvíli.");
                 return 0;
             }
             let zip = zip.map(|z| (crate::archive::before(&z), z));

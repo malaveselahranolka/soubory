@@ -105,35 +105,35 @@ pub(super) fn paste_into(app: &mut App, place: Option<PathBuf>) {
     let dir = place.or_else(|| t.loc.folder().map(Path::to_path_buf)).or_else(one);
     let shell = if let Loc::Shell { id, .. } = &t.loc { Some(id.clone()).filter(|id| !crate::shellns::is_recycle_bin(id)) } else { None };
     if dir.is_none() && shell.is_none() {
-        app.note("Sem nelze vkládat. Otevřete složku.");
+        app.fail("Sem nelze vkládat. Otevřete složku.");
         return;
     }
     // What is on the clipboard is what was copied before. (Not when its window has closed or
     // another program copied something since.)
     let (n, hwnd, seq) = COPYING.with(|c| c.get());
     if n != 0 && seq == unsafe { GetClipboardSequenceNumber() } && crate::win::windows().iter().any(|h| h.0 as isize == hwnd) {
-        app.note("Kopírování do schránky ještě běží. Zkuste to za chvíli.");
+        app.fail("Kopírování do schránky ještě běží. Zkuste to za chvíli.");
         return;
     }
     let Some(what) = content() else {
-        app.note("Ve schránce není nic, co by šlo vložit.");
+        app.fail("Ve schránce není nic, co by šlo vložit.");
         return;
     };
     if dir.as_ref().is_some_and(|d| fsys::hung(d)) {
-        app.note("Jednotka neodpovídá.");
+        app.fail("Jednotka neodpovídá.");
         return;
     }
     match (what, dir) {
         (Content::Files, Some(dir)) => paste_files(app, dir),
         (Content::Files | Content::Virtual, dir) => paste_by_shell(app, dir, shell),
         (what, Some(dir)) => paste_new(app, dir, what == Content::Image),
-        (_, None) => app.note("Sem nelze vkládat. Otevřete složku."),
+        (_, None) => app.fail("Sem nelze vkládat. Otevřete složku."),
     }
 }
 
 fn paste_files(app: &mut App, dir: PathBuf) {
     let Some((paths, moving)) = clipboard_files(app.hwnd) else {
-        app.note("Schránku teď používá jiný program. Zkuste to znovu.");
+        app.fail("Schránku teď používá jiný program. Zkuste to znovu.");
         return;
     };
     let here = paths.iter().all(|p| p.parent().is_some_and(|d| ops::same(d, &dir)));
@@ -197,7 +197,7 @@ pub fn verb_on_selection(app: &mut App, verb: &'static str) {
         return;
     }
     if paths.iter().any(|p| fsys::hung(p)) {
-        app.note(HUNG);
+        app.fail(HUNG);
         return;
     }
     let (me, cut, asked) = (copy_begins(app), verb == "cut", paths.len());
@@ -210,7 +210,7 @@ pub fn verb_on_selection(app: &mut App, verb: &'static str) {
         if ok {
             app.note(if cut { "Vyjmuto — vložte klávesami Ctrl+V" } else { "Zkopírováno do schránky" });
         } else if found.count() > 0 {
-            app.note("Schránku teď používá jiný program. Zkuste to znovu.");
+            app.fail("Schránku teď používá jiný program. Zkuste to znovu.");
             return;
         }
         note_missing(app, found.count(), asked);
@@ -255,7 +255,7 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
         let Some(app) = app else { return };
         let made = made.lock().unwrap().take();
         if r.cancelled {
-            app.note(if place.is_some() { "Vložení se nepodařilo." } else { "Sem nelze vložit to, co je ve schránce." });
+            app.fail(if place.is_some() { "Vložení se nepodařilo." } else { "Sem nelze vložit to, co je ve schránce." });
         } else if app.tab().loc != from || app.busy() {
             // The user went on meanwhile.
         } else if let Some(p) = made.filter(|p| app.tab().loc.folder() == p.parent()) {
@@ -280,7 +280,7 @@ fn paste_new(app: &mut App, dir: PathBuf, image: bool) {
     })
     .flatten();
     let Some(data) = data else {
-        app.note("Vložení se nepodařilo.");
+        app.fail("Vložení se nepodařilo.");
         return;
     };
     let (stem, ext, label) = if image { ("Obrázek ze schránky", "png", "vložení obrázku") } else { ("Text ze schránky", "txt", "vložení textu") };

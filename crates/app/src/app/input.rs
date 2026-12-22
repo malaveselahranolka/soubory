@@ -4,6 +4,9 @@ use super::*;
 impl App {
     pub fn hit(&self, x: f32, y: f32) -> Hit {
         let l = &self.lay;
+        if crate::paint::note_rect(self).is_some_and(|r| r.contains(x, y)) {
+            return Hit::Note;
+        }
         if self.palette.is_some() {
             return crate::palette::hit(self, x, y);
         }
@@ -445,6 +448,7 @@ impl App {
             Hit::PathBar => crate::win::go_to_folder(self),
             Hit::Suggest(k) => crate::suggest::pick(self, k),
             Hit::Pick(k) => crate::pick::click(self, k),
+            Hit::Note => self.status_note = None,
             _ => {}
         }
         self.invalidate();

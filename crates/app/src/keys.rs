@@ -98,7 +98,7 @@ pub fn open_as_admin(app: &mut App) {
     if !dir && matches!(ext.as_str(), "exe" | "com" | "bat" | "cmd" | "msi" | "msc" | "lnk") {
         crate::commands::start(app.hwnd, &p.to_string_lossy(), "", p.parent(), true);
     } else {
-        app.note("Jako správce lze spustit jen program.");
+        app.fail("Jako správce lze spustit jen program.");
     }
 }
 

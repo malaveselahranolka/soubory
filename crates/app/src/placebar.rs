@@ -73,6 +73,11 @@ fn enabled(app: &App, a: Act) -> bool {
     !matches!(a, Act::Restore | Act::EmptyBin) || !app.tab().entries.is_empty()
 }
 
+/// The buttons for screen readers: name and whether it can be used.
+pub fn labels(app: &App) -> Vec<(&'static str, bool)> {
+    acts(app).into_iter().map(|(a, l)| (l, enabled(app, a))).collect()
+}
+
 pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     let mut rects = Vec::new();
     let mut x = bar.x + 16.0;
@@ -237,8 +242,8 @@ fn sign_in(app: &mut App, p: &Path, ask: bool) {
             0 if app.tab().loc == here => app.reload(None),
             // The user closed the dialog.
             0 | 1223 => {}
-            1219 => app.note("K tomuto serveru už jste připojeni pod jiným jménem. Nejdřív to připojení odpojte."),
-            _ if ask || again => app.note(&format!("Připojení se nepodařilo: {}.", crate::app::io_reason(&std::io::Error::from_raw_os_error(code as i32)))),
+            1219 => app.fail("K tomuto serveru už jste připojeni pod jiným jménem. Nejdřív to připojení odpojte."),
+            _ if ask || again => app.fail(&format!("Připojení se nepodařilo: {}.", crate::app::io_reason(&std::io::Error::from_raw_os_error(code as i32)))),
             _ => {}
         },
     );

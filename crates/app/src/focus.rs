@@ -106,15 +106,35 @@ fn go_round(app: &mut App, back: bool, parts: Vec<Vec<Hit>>) {
     set(app, h);
 }
 
+/// Tab and the arrows can come to it.
+pub fn reaches(app: &App, h: Hit) -> bool {
+    parts(app).iter().any(|p| p.contains(&h))
+}
+
+/// A sidebar row comes into view, with a little air.
+pub fn reveal_side(app: &mut App, k: usize) {
+    let (r, s) = (crate::paint::side_row_rect(app, k), app.lay.sidebar);
+    let over = (r.b() + 8.0 - s.b()).max(0.0) - (s.y + 8.0 - r.y).max(0.0);
+    app.side_scroll = (app.side_scroll + over).clamp(0.0, (crate::paint::sidebar_height(app) - s.h).max(0.0));
+}
+
+/// The keyboard goes to `h`.
+pub fn to(app: &mut App, h: Hit) {
+    if h == Hit::Search {
+        return crate::win::focus_search(app);
+    }
+    unsafe {
+        let _ = SetFocus(Some(app.hwnd));
+    }
+    set(app, h);
+}
+
 fn set(app: &mut App, h: Hit) {
     crate::win::end_field_focus(app);
     app.focus = Focus::Bar(h);
     app.kb = true;
     if let Hit::SideRow(k) = h {
-        // Into view, with a little air.
-        let (r, s) = (crate::paint::side_row_rect(app, k), app.lay.sidebar);
-        let over = (r.b() + 8.0 - s.b()).max(0.0) - (s.y + 8.0 - r.y).max(0.0);
-        app.side_scroll = (app.side_scroll + over).clamp(0.0, (crate::paint::sidebar_height(app) - s.h).max(0.0));
+        reveal_side(app, k);
     }
     if let Hit::Tab(k) = h {
         crate::tabs::reveal(app, k);

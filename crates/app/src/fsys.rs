@@ -349,6 +349,17 @@ pub fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+/// The setting "chráněné soubory systému", for every listing in the process (prefs.rs keeps it).
+pub static SHOW_PROTECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Windows' own files (hidden and system at once: pagefile.sys, desktop.ini) stay out of the lists
+/// even with hidden files shown, unless the user asks for them too.
+pub fn left_out(attrs: u32, show_hidden: bool) -> bool {
+    let hidden = attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0;
+    let protected = hidden && attrs & FILE_ATTRIBUTE_SYSTEM.0 != 0;
+    hidden && !show_hidden || protected && !SHOW_PROTECTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Lists a folder without opening any file (safe for OneDrive placeholders).
 pub fn list_dir(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
     if hung(dir) {
@@ -419,8 +430,7 @@ fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
         loop {
             let name = from_wide(&fd.cFileName);
             if name != "." && name != ".." {
-                let hidden = fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN.0) != 0;
-                if show_hidden || !hidden {
+                if !left_out(fd.dwFileAttributes, show_hidden) {
                     out.push(Entry {
                         is_dir: fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
                         size: ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64,
@@ -1744,6 +1754,12 @@ mod tests {
         assert_eq!(v.iter().find(|e| e.name == "a.txt").unwrap().size, 5);
         assert!(v.iter().find(|e| e.name == "sub").unwrap().is_dir);
         assert_eq!(list_dir(&dir, true).unwrap().len(), 3);
+        // Hidden and system: shown only with its own setting, never by it alone.
+        unsafe { SetFileAttributesW(PCWSTR(hw.as_ptr()), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM).unwrap() };
+        assert_eq!(list_dir(&dir, true).unwrap().len(), 2);
+        SHOW_PROTECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((list_dir(&dir, true).unwrap().len(), list_dir(&dir, false).unwrap().len()), (3, 2));
+        SHOW_PROTECTED.store(false, std::sync::atomic::Ordering::Relaxed);
         unsafe { SetFileAttributesW(PCWSTR(hw.as_ptr()), FILE_ATTRIBUTE_NORMAL).unwrap() };
         std::fs::remove_dir_all(&dir).unwrap();
     }

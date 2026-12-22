@@ -106,7 +106,7 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             if app.tab().hist.can_forward() { ">" } else { "" },
             app.tab().entries.len(),
             field.join(" "),
-            crate::paint::status_message(app),
+            crate::address::waiting(app).or_else(|| app.status_note.as_ref().map(|n| n.text.clone())),
             crate::search::status(app),
             app.suggest.is_some(),
             app.tab().entries.iter().take(3).map(|e| e.name.as_str()).collect::<Vec<_>>()

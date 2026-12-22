@@ -156,7 +156,7 @@ pub fn rename(app: &mut App, old: &Path, new_name: &str, then: fn(&mut App, &Pat
         return then(app, old, new_name, Err(e.to_string()));
     }
     if old.parent().is_none() {
-        app.note("Kořen disku nelze přejmenovat.");
+        app.fail("Kořen disku nelze přejmenovat.");
         return;
     }
     let (o, n) = (old.to_path_buf(), new_name.to_string());
@@ -202,7 +202,7 @@ pub(super) fn name_it(what: &'static str) -> After {
                 }
                 show(app, vec![p], true);
             }
-            (None, Some(f)) => app.note(&format!("{what} nelze vytvořit: {}.", ops::reason(HRESULT(f.hr)))),
+            (None, Some(f)) => app.fail(&format!("{what} nelze vytvořit: {}.", ops::reason(HRESULT(f.hr)))),
             _ => {}
         }
     })
@@ -213,7 +213,7 @@ pub fn new_folder(app: &mut App) {
         return;
     }
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
-        app.note("Tady nelze vytvořit složku.");
+        app.fail("Tady nelze vytvořit složku.");
         return;
     };
     run_quick(app, "vytvoření složky".into(), move |h| make_named_dir(h, &dir, "Nová složka"), name_it("Složku"));
@@ -257,7 +257,7 @@ pub fn make_dir(p: &Path) -> std::io::Result<()> {
 /// name is asked for once everything is inside.
 pub fn new_folder_with_selection(app: &mut App) {
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
-        app.note("Tady nelze vytvořit složku.");
+        app.fail("Tady nelze vytvořit složku.");
         return;
     };
     let paths = app.tab().selected_paths();
@@ -319,7 +319,7 @@ pub fn make_links(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, after: After) 
         r
     }, Box::new(move |app, r| match (app, r.failed.first()) {
         (Some(app), Some(f)) => {
-            app.note(&format!("Zástupce položky „{}“ nejde vytvořit: {}.", ops::name(&f.src), ops::reason(HRESULT(f.hr))));
+            app.fail(&format!("Zástupce položky „{}“ nejde vytvořit: {}.", ops::name(&f.src), ops::reason(HRESULT(f.hr))));
             after(Some(app), r);
         }
         (app, _) => after(app, r),
