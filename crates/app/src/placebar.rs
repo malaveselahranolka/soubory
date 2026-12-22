@@ -64,9 +64,9 @@ fn gone(p: &Path) -> bool {
     p.ancestors().last().is_some_and(|root| crate::devices::gone(root).is_some())
 }
 
-/// The bar has something to offer here (or the search has its scope).
+/// The bar has something to offer here.
 pub fn shown(app: &App) -> bool {
-    matches!(app.tab().loc, Loc::Search { .. }) || !acts(app).is_empty()
+    !acts(app).is_empty()
 }
 
 fn enabled(app: &App, a: Act) -> bool {

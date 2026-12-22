@@ -78,23 +78,32 @@ fn item(app: &App, i: usize) -> Option<Item> {
         return Some(Item::Known(What::Item(id.clone())));
     }
     let p = t.path_of(i);
-    let ask = has_ext(&p, &["lnk"]) || is_archive(&p) || is_image(&p) || has_ext(&p, &["library-ms"]);
-    Some(if ask { Item::Ask(p) } else { Item::Known(What::File(p)) })
+    Some(if asks(&p) { Item::Ask(p) } else { Item::Known(What::File(p)) })
 }
 
 fn resolve(i: Item) -> What {
-    let p = match i {
-        Item::Known(w) => return w,
-        Item::Ask(p) => p,
-    };
-    let place = if has_ext(&p, &["lnk"]) {
-        crate::shell::link_folder(&p).map(Loc::Folder)
-    } else if is_image(&p) {
-        mount(&p).map(Loc::Folder)
+    match i {
+        Item::Known(w) => w,
+        Item::Ask(p) => place(&p).map_or(What::File(p), What::Place),
+    }
+}
+
+/// Files that may open as a place: shortcuts, archives, disk images, libraries.
+fn asks(p: &Path) -> bool {
+    has_ext(p, &["lnk"]) || is_archive(p) || is_image(p) || has_ext(p, &["library-ms"])
+}
+
+/// Where a file leads when it opens in fm (a disk image is connected first). Waits for the disk.
+pub fn place(p: &Path) -> Option<Loc> {
+    if !asks(p) {
+        None
+    } else if has_ext(p, &["lnk"]) {
+        crate::shell::link_folder(p).map(Loc::Folder)
+    } else if is_image(p) {
+        mount(p).map(Loc::Folder)
     } else {
-        as_folder(&p)
-    };
-    place.map_or(What::File(p), What::Place)
+        as_folder(p)
+    }
 }
 
 fn act(app: &mut App, what: Vec<What>, tabs: bool) {

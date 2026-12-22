@@ -12,6 +12,7 @@ use crate::arena::{
     EXT_OVERFLOW, EntryId, FLAG_ALIVE, FLAG_EFFECTIVE_HIDDEN, Index, NONE, eq_case_insensitive,
     extract_ext, is_own_hidden,
 };
+use crate::filter::{self, Calendar, Key};
 use crate::rank::{
     RankEntry, make_filter_only_rank, rank_top_limit, rank_top_limit_entries, score_entry,
 };
@@ -34,6 +35,14 @@ pub struct Query {
     pub(crate) path_terms: Vec<String>,
     pub(crate) ext_groups: Vec<Vec<String>>,
     pub(crate) kind: Option<EntryKind>,
+    /// Whole-name wildcard patterns; the longest literal piece of each is a name term too.
+    pub(crate) patterns: Vec<String>,
+    /// File times `[from, to)`.
+    pub(crate) time: Option<(i64, i64)>,
+    /// Bytes `[from, to)`, files only.
+    pub(crate) size: Option<(u64, u64)>,
+    /// `obsah:` words as typed. The index knows no contents: the caller reads the files.
+    pub(crate) content: Vec<String>,
     pub(crate) impossible: bool,
 }
 
@@ -46,6 +55,50 @@ impl Query {
             && self.path_terms.is_empty()
             && self.ext_groups.is_empty()
             && self.kind.is_none()
+            && self.patterns.is_empty()
+            && self.time.is_none()
+            && self.size.is_none()
+    }
+
+    /// What the files must contain (`obsah:`), as typed.
+    #[must_use]
+    pub fn content(&self) -> &[String] {
+        &self.content
+    }
+
+    /// `true` if an item found outside the index fits: a folder walk asks this for everything
+    /// it lists. `path` is asked for only when the query has `path:`.
+    #[must_use]
+    pub fn matches(&self, name: &str, path: impl FnOnce() -> String, attrs: u32, size: u64, mtime: i64) -> bool {
+        if self.impossible || !self.passes(attrs, size, mtime) {
+            return false;
+        }
+        let folded = fold(name);
+        let ext = extract_ext(&folded).filter(|_| attrs & DIRECTORY == 0);
+        if !self.ext_groups.iter().all(|g| ext.is_some_and(|e| g.iter().any(|x| x == e)))
+            || !self.name_terms.iter().all(|t| folded.contains(t.as_str()))
+            || !self.fits_patterns(&folded)
+        {
+            return false;
+        }
+        if self.path_terms.is_empty() {
+            return true;
+        }
+        let path = fold(&path());
+        self.path_terms.iter().all(|t| path.contains(t.as_str()))
+    }
+
+    #[inline]
+    fn passes(&self, attrs: u32, size: u64, mtime: i64) -> bool {
+        let is_dir = (attrs & DIRECTORY) != 0;
+        self.kind.is_none_or(|k| (k == EntryKind::Dir) == is_dir)
+            && self.time.is_none_or(|(a, b)| (a..b).contains(&mtime))
+            && self.size.is_none_or(|(a, b)| !is_dir && (a..b).contains(&size))
+    }
+
+    #[inline]
+    fn fits_patterns(&self, folded: &str) -> bool {
+        self.patterns.iter().all(|p| filter::wildcard(p, folded))
     }
 
     /// Returns `true` if every entry matching `self` is guaranteed to also match `prev`.
@@ -56,6 +109,11 @@ impl Query {
         if let Some(prev_kind) = prev.kind
             && self.kind != Some(prev_kind)
         {
+            return false;
+        }
+        let within = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| b.is_none_or(|b| a.is_some_and(|a| a.0 >= b.0 && a.1 <= b.1));
+        let sizes = prev.size.is_none_or(|b| self.size.is_some_and(|a| a.0 >= b.0 && a.1 <= b.1));
+        if !within(self.time, prev.time) || !sizes || !prev.patterns.iter().all(|p| self.patterns.contains(p)) {
             return false;
         }
         for p_term in &prev.name_terms {
@@ -188,12 +246,27 @@ impl CancelToken {
 }
 
 /// Parses a search string into a [`Query`]. Never fails; unknown prefixes are plain terms.
+/// Dates are read by the user's clock and time zone.
 #[must_use]
 pub fn parse_query(s: &str) -> Query {
+    #[cfg(windows)]
+    let cal = Calendar::local();
+    #[cfg(not(windows))]
+    let cal = Calendar::utc(1970, 1, 1);
+    parse_query_at(s, &cal)
+}
+
+/// [`parse_query`] with a given calendar.
+#[must_use]
+pub fn parse_query_at(s: &str, cal: &Calendar) -> Query {
     let mut name_terms = Vec::new();
     let mut path_terms = Vec::new();
     let mut ext_groups = Vec::new();
     let mut kind: Option<EntryKind> = None;
+    let mut patterns = Vec::new();
+    let mut time: Option<(i64, i64)> = None;
+    let mut size: Option<(u64, u64)> = None;
+    let mut content = Vec::new();
     let mut impossible = false;
 
     for (raw, quoted) in tokenize(s) {
@@ -209,7 +282,57 @@ pub fn parse_query(s: &str) -> Query {
         }
 
         if let Some((prefix, rest)) = raw.split_once(':') {
-            if prefix.eq_ignore_ascii_case("ext") {
+            let key = filter::key(prefix);
+            // A filter still being typed ("druh:") filters nothing yet; one with a value that
+            // means nothing finds nothing, as a plain word that is in no name.
+            let value = fold(rest.trim());
+            match key {
+                Some(Key::Kind | Key::Date | Key::Size | Key::Content) if value.is_empty() => continue,
+                Some(Key::Kind) => {
+                    let mut exts: Vec<String> = Vec::new();
+                    let mut dir = false;
+                    let mut known = true;
+                    for v in value.split(';').map(str::trim).filter(|v| !v.is_empty()) {
+                        if v.len() >= 3 && ("slozka".starts_with(v) || "folder".starts_with(v)) || v == "slozky" {
+                            dir = true;
+                        } else if let Some(k) = filter::kind_exts(v) {
+                            exts.extend(k.iter().filter(|e| !exts.iter().any(|x| x == *e)).map(|e| (*e).to_owned()).collect::<Vec<_>>());
+                        } else {
+                            known = false;
+                        }
+                    }
+                    if known {
+                        if dir && kind == Some(EntryKind::File) || dir && !exts.is_empty() {
+                            impossible = true;
+                        } else if dir {
+                            kind = Some(EntryKind::Dir);
+                        } else {
+                            ext_groups.push(exts);
+                        }
+                        continue;
+                    }
+                }
+                Some(Key::Date) => {
+                    if let Some((a, b)) = filter::date_range(&value, cal) {
+                        let (c, d) = time.unwrap_or((i64::MIN, i64::MAX));
+                        time = Some((a.max(c), b.min(d)));
+                        continue;
+                    }
+                }
+                Some(Key::Size) => {
+                    if let Some((a, b)) = filter::size_range(&value) {
+                        let (c, d) = size.unwrap_or((0, u64::MAX));
+                        size = Some((a.max(c), b.min(d)));
+                        continue;
+                    }
+                }
+                Some(Key::Content) => {
+                    content.push(rest.trim().to_owned());
+                    continue;
+                }
+                _ => {}
+            }
+            if key == Some(Key::Ext) {
                 let mut exts = Vec::new();
                 for part in rest.split(';') {
                     let trimmed = part.trim_start_matches('.');
@@ -228,7 +351,7 @@ pub fn parse_query(s: &str) -> Query {
                 }
                 continue;
             }
-            if prefix.eq_ignore_ascii_case("path") {
+            if key == Some(Key::Path) {
                 if rest.is_empty() {
                     let folded = fold(&raw);
                     if !folded.is_empty() {
@@ -243,7 +366,7 @@ pub fn parse_query(s: &str) -> Query {
                 }
                 continue;
             }
-            if prefix.eq_ignore_ascii_case("folder") {
+            if key == Some(Key::Folder) {
                 if kind == Some(EntryKind::File) {
                     impossible = true;
                 } else {
@@ -257,7 +380,7 @@ pub fn parse_query(s: &str) -> Query {
                 }
                 continue;
             }
-            if prefix.eq_ignore_ascii_case("file") {
+            if key == Some(Key::File) {
                 if kind == Some(EntryKind::Dir) {
                     impossible = true;
                 } else {
@@ -274,6 +397,22 @@ pub fn parse_query(s: &str) -> Query {
         }
 
         let folded = fold(&raw);
+        if folded.contains(['*', '?']) {
+            match folded.strip_prefix("*.") {
+                // Every file with that extension; "*.*" is everything, as ever.
+                Some(ext) if !ext.is_empty() && !ext.contains(['*', '?', '.']) => ext_groups.push(vec![ext.to_owned()]),
+                Some("*") => patterns.push("*".to_owned()),
+                _ => {
+                    // The longest literal piece finds the candidates fast; the pattern decides.
+                    let piece = folded.split(['*', '?']).max_by_key(|p| p.len()).unwrap_or_default();
+                    if !piece.is_empty() {
+                        name_terms.push(piece.to_owned());
+                    }
+                    patterns.push(folded);
+                }
+            }
+            continue;
+        }
         if !folded.is_empty() {
             name_terms.push(folded);
         }
@@ -284,6 +423,10 @@ pub fn parse_query(s: &str) -> Query {
         path_terms,
         ext_groups,
         kind,
+        patterns,
+        time,
+        size,
+        content,
         impossible,
     }
 }
@@ -358,6 +501,31 @@ impl WorkerAcc {
     }
 }
 
+/// What an [`Order`] compares.
+#[derive(Debug, Clone, Copy)]
+pub struct SortEntry<'a> {
+    /// Name as displayed.
+    pub name: &'a str,
+    /// A folder.
+    pub is_dir: bool,
+    /// Bytes (0 for folders).
+    pub size: u64,
+    /// Last change, as a file time.
+    pub mtime: i64,
+}
+
+/// The caller's order of the results: the hits kept are the first `limit` in it.
+pub type Order<'a> = dyn Fn(&SortEntry<'_>, &SortEntry<'_>) -> std::cmp::Ordering + Sync + 'a;
+
+#[derive(Debug, Default)]
+pub(crate) struct Scoped {
+    pub(crate) hits: Vec<ScopedHit>,
+    /// All matches, before the limit.
+    pub(crate) total: usize,
+    /// The index knows the scope folder.
+    pub(crate) covered: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScopedHit {
     pub(crate) id: EntryId,
@@ -409,13 +577,16 @@ impl Index {
         q: &Query,
         scope: Option<&str>,
         opts: &SearchOptions,
+        order: Option<&Order<'_>>,
         cancel: &CancelToken,
-    ) -> Option<Vec<ScopedHit>> {
+    ) -> Option<Scoped> {
         if cancel.is_cancelled() {
             return None;
         }
+
         if q.is_empty() || q.impossible || opts.limit == 0 {
-            return Some(Vec::new());
+            let covered = scope.is_none_or(|s| self.covers(&normalize_scope_path(s)));
+            return Some(Scoped { covered, ..Scoped::default() });
         }
 
         let mut ranked = if let Some(raw_scope) = scope {
@@ -448,7 +619,7 @@ impl Index {
                     self.collect_subtree_candidates(&seeds, opts.include_hidden, cancel)?;
                 self.evaluate_candidate_slice(&sub_ids, false, q, opts, cancel)?
             } else {
-                return Some(Vec::new());
+                return Some(Scoped::default());
             }
         } else {
             self.collect_full_scan_matches(q, opts, None, cancel)?
@@ -457,19 +628,82 @@ impl Index {
         if cancel.is_cancelled() {
             return None;
         }
+        let total = ranked.len();
+        if let Some(order) = order
+            && total > opts.limit
+        {
+            ranked = self.first_in_order(ranked, order, opts.limit, cancel)?;
+        }
         let top = rank_top_limit_entries(self, &mut ranked, opts.limit);
         if cancel.is_cancelled() {
             return None;
         }
-        Some(
-            top.iter()
-                .map(|r| ScopedHit {
-                    id: r.id,
-                    tier: r.tier,
-                    name_chars: r.name_chars,
-                })
-                .collect(),
-        )
+        let hits = top
+            .iter()
+            .map(|r| ScopedHit {
+                id: r.id,
+                tier: r.tier,
+                name_chars: r.name_chars,
+            })
+            .collect();
+        // A folder whose contents stay out of the index (node_modules) is known by name only.
+        let covered = scope.is_none_or(|s| self.covers(&normalize_scope_path(s)));
+        Some(Scoped { hits, total, covered })
+    }
+
+    /// `true` if what lies under `scope` is in the index: it holds a root, or is a folder of it
+    /// that walks enter.
+    fn covers(&self, scope: &str) -> bool {
+        if self.roots.iter().any(|&r| path_strictly_under(self.display_str_unchecked(r), scope)) {
+            return true;
+        }
+        let Some(id) = self.lookup(scope).filter(|&id| self.is_dir(id)) else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            let mut up = id;
+            while self.parent[up as usize] != NONE {
+                up = self.parent[up as usize];
+            }
+            let rel = scope.get(self.display_str_unchecked(up).len()..).unwrap_or_default();
+            // A reparse point is listed but not entered.
+            self.attrs[id as usize] & 0x400 == 0 && !crate::win::walker::under_skipped_dir(rel.trim_start_matches('\\'))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = id;
+            true
+        }
+    }
+
+    /// The first `limit` of `found` in `order`, themselves in no order. Comparing names the
+    /// Explorer way is slow, so every core picks from its own part first.
+    fn first_in_order(&self, mut found: Vec<RankEntry>, order: &Order<'_>, limit: usize, cancel: &CancelToken) -> Option<Vec<RankEntry>> {
+        let entry = |r: &RankEntry| {
+            let i = r.id as usize;
+            SortEntry { name: self.display_str_unchecked(r.id), is_dir: (self.attrs[i] & DIRECTORY) != 0, size: self.size[i], mtime: self.mtime[i] }
+        };
+        let cmp = |a: &RankEntry, b: &RankEntry| order(&entry(a), &entry(b)).then_with(|| a.id.cmp(&b.id));
+        let part = (found.len() / rayon::current_num_threads()).max(limit * 2);
+        let mut best: Vec<RankEntry> = found
+            .par_chunks_mut(part)
+            .flat_map_iter(|c| {
+                let keep = limit.min(c.len());
+                if keep < c.len() && !cancel.is_cancelled() {
+                    c.select_nth_unstable_by(keep, cmp);
+                }
+                c[..keep].to_vec()
+            })
+            .collect();
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if best.len() > limit {
+            best.select_nth_unstable_by(limit, cmp);
+            best.truncate(limit);
+        }
+        Some(best)
     }
 
     fn collect_full_scan_matches(
@@ -536,13 +770,13 @@ impl Index {
                     if !opts.include_hidden && (flags & FLAG_EFFECTIVE_HIDDEN) != 0 {
                         continue;
                     }
-                    if let Some(kind) = q.kind {
-                        let is_dir = (self.attrs[raw_id] & DIRECTORY) != 0;
-                        if (kind == EntryKind::Dir) != is_dir {
-                            continue;
-                        }
+                    if !q.passes(self.attrs[raw_id], self.size[raw_id], self.mtime[raw_id]) {
+                        continue;
                     }
                     if !self.matches_ext_groups(id, &ext_groups) {
+                        continue;
+                    }
+                    if !q.patterns.is_empty() && finders.is_empty() && !q.fits_patterns(self.folded_str(id)) {
                         continue;
                     }
 
@@ -552,6 +786,9 @@ impl Index {
                             continue;
                         };
                         if !finders[1..].iter().all(|f| f.find(folded).is_some()) {
+                            continue;
+                        }
+                        if !q.patterns.is_empty() && !q.fits_patterns(self.folded_str(id)) {
                             continue;
                         }
                         if !lazy_path_checks.is_empty()
@@ -800,13 +1037,10 @@ impl Index {
         if filter_hidden && (self.flags[raw_id] & FLAG_EFFECTIVE_HIDDEN) != 0 {
             return None;
         }
-        if let Some(kind) = q.kind {
-            let is_dir = (self.attrs[raw_id] & DIRECTORY) != 0;
-            if (kind == EntryKind::Dir) != is_dir {
-                return None;
-            }
+        if !q.passes(self.attrs[raw_id], self.size[raw_id], self.mtime[raw_id]) || !self.matches_ext_groups(id, ext_groups) {
+            return None;
         }
-        if !self.matches_ext_groups(id, ext_groups) {
+        if !q.patterns.is_empty() && !q.fits_patterns(self.folded_str(id)) {
             return None;
         }
         if !finders.is_empty() {
@@ -1199,9 +1433,9 @@ mod tests {
         // Scoped to the hidden folder itself: visible children and visible subdirs ARE found,
         // while own-hidden items and children of nested hidden folders BELOW scope stay hidden.
         let scoped = idx
-            .search_scoped(&parse_query("txt"), Some("C:\\HiddenRoot"), &opts, &tok)
+            .search_scoped(&parse_query("txt"), Some("C:\\HiddenRoot"), &opts, None, &tok)
             .unwrap();
-        let scoped_ids: Vec<EntryId> = scoped.iter().map(|h| h.id).collect();
+        let scoped_ids: Vec<EntryId> = scoped.hits.iter().map(|h| h.id).collect();
         assert!(scoped_ids.contains(&vis_file));
         assert!(scoped_ids.contains(&deep_vis));
         assert_eq!(scoped_ids.len(), 2);
@@ -1212,10 +1446,133 @@ mod tests {
                 &parse_query("deep_visible"),
                 Some("C:\\HiddenRoot\\SubVisible"),
                 &opts,
+                None,
                 &tok,
             )
             .unwrap();
-        assert_eq!(inner.len(), 1);
-        assert_eq!(inner[0].id, deep_vis);
+        assert_eq!(inner.hits.len(), 1);
+        assert_eq!(inner.hits[0].id, deep_vis);
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    use crate::arena::Meta;
+
+    const MB: u64 = 1 << 20;
+
+    fn cal() -> Calendar {
+        Calendar::utc(2026, 12, 22)
+    }
+
+    /// Name, folder, size, day of December 2026.
+    const ITEMS: &[(&str, bool, u64, i32)] = &[
+        ("IMG_0001.jpg", false, 3 * MB, 22),
+        ("IMG_0002.JPG", false, 5 * MB, 21),
+        ("img_notes.txt", false, 100, 15),
+        ("report1.docx", false, 40_000, 22),
+        ("report12.docx", false, 0, 1),
+        ("Faktury", true, 0, 22),
+        ("Film.mkv", false, 900 * MB, 14),
+        ("tar.gz notes", false, 10, 10),
+        ("zaloha.tar.gz", false, 20 * MB, 2),
+    ];
+
+    fn index() -> Index {
+        let mut ix = Index::new();
+        let root = ix.add_root("C:\\");
+        for (k, &(name, dir, size, day)) in ITEMS.iter().enumerate() {
+            let mtime = (cal().midnight)(2026, 12, day) + 36_000_000_000;
+            ix.insert(root, name, Meta { attrs: if dir { DIRECTORY } else { 0 }, size, mtime, file_id: k as u64 + 2 });
+        }
+        ix
+    }
+
+    /// The names found; the index and [`Query::matches`] (a folder walk) must agree.
+    fn found(q: &str) -> Vec<&'static str> {
+        let q = parse_query_at(q, &cal());
+        let ix = index();
+        let r = ix.search(&q, &SearchOptions::default(), &CancelToken::new()).unwrap();
+        let names: Vec<&str> = r.ids.iter().map(|&i| ix.name(i)).collect();
+        let by_index: Vec<&'static str> = ITEMS.iter().map(|i| i.0).filter(|n| names.contains(n)).collect();
+        let mut by_walk = Vec::new();
+        for &(name, dir, size, day) in ITEMS {
+            let mtime = (cal().midnight)(2026, 12, day) + 36_000_000_000;
+            if !q.is_empty() && q.matches(name, || format!("C:\\{name}"), if dir { DIRECTORY } else { 0 }, size, mtime) {
+                by_walk.push(name);
+            }
+        }
+        assert_eq!(by_index, by_walk, "{q:?}");
+        by_index
+    }
+
+    #[test]
+    fn wildcards_in_names() {
+        assert_eq!(found("*.jpg"), ["IMG_0001.jpg", "IMG_0002.JPG"]);
+        assert_eq!(found("IMG_*"), ["IMG_0001.jpg", "IMG_0002.JPG", "img_notes.txt"]);
+        assert_eq!(found("report?.docx"), ["report1.docx"]);
+        assert_eq!(found("*.tar.gz"), ["zaloha.tar.gz"]);
+        assert_eq!(found("img_* *.txt"), ["img_notes.txt"]);
+        assert_eq!(found("*.*").len(), ITEMS.len());
+        assert_eq!(found("\"*.jpg\""), [""; 0]);
+    }
+
+    #[test]
+    fn filters_by_kind_date_and_size() {
+        assert_eq!(found("druh:obrázek"), ["IMG_0001.jpg", "IMG_0002.JPG"]);
+        assert_eq!(found("kind:picture;video"), ["IMG_0001.jpg", "IMG_0002.JPG", "Film.mkv"]);
+        assert_eq!(found("druh:složka"), ["Faktury"]);
+        assert_eq!(found("datum:dnes"), ["IMG_0001.jpg", "report1.docx", "Faktury"]);
+        assert_eq!(found("datum:\"minulý týden\""), ["img_notes.txt", "Film.mkv"]);
+        assert_eq!(found("datum:1.12.2026..2.12.2026"), ["report12.docx", "zaloha.tar.gz"]);
+        assert_eq!(found("velikost:>10MB"), ["Film.mkv", "zaloha.tar.gz"]);
+        assert_eq!(found("size:0"), ["report12.docx"]);
+        assert_eq!(found("img druh:obr velikost:<4MB"), ["IMG_0001.jpg"]);
+        // Two of a kind narrow; a value that means nothing finds nothing.
+        assert_eq!(found("datum:dnes datum:včera"), [""; 0]);
+        assert_eq!(found("druh:nesmysl"), [""; 0]);
+        // Still being typed.
+        assert_eq!(found("img druh:").len(), 3);
+        assert_eq!(parse_query("obsah:\"dvě slova\" *.txt").content(), ["dvě slova"]);
+    }
+
+    #[test]
+    fn typing_on_narrows_only_when_the_filters_do() {
+        let q = |s: &str| parse_query_at(s, &cal());
+        assert!(q("img datum:dnes").is_refinement_of(&q("img")));
+        assert!(q("img datum:dnes").is_refinement_of(&q("img datum:12.2026")));
+        assert!(!q("img datum:včera").is_refinement_of(&q("img datum:dnes")));
+        assert!(!q("img velikost:>1MB").is_refinement_of(&q("img velikost:>10MB")));
+        assert!(!q("img_*a").is_refinement_of(&q("img_*")));
+        assert!(!q("img").is_refinement_of(&q("img_*")));
+    }
+
+    #[test]
+    fn the_callers_order_picks_what_is_kept() {
+        let ix = index();
+        let opts = SearchOptions { include_hidden: false, limit: 2 };
+        let newest: &Order<'_> = &|a, b| b.size.cmp(&a.size);
+        let r = ix.search_scoped(&parse_query("*"), None, &opts, Some(newest), &CancelToken::new()).unwrap();
+        let mut names: Vec<&str> = r.hits.iter().map(|h| ix.name(h.id)).collect();
+        names.sort_unstable();
+        assert_eq!((names, r.total), (vec!["Film.mkv", "zaloha.tar.gz"], ITEMS.len() + 1));
+    }
+
+    #[test]
+    fn says_which_folders_it_does_not_know() {
+        let mut ix = index();
+        let root = ix.lookup("C:\\").unwrap();
+        let dir = |id| Meta { attrs: DIRECTORY, size: 0, mtime: 0, file_id: id };
+        let web = ix.insert(root, "web", dir(50));
+        let mods = ix.insert(web, "node_modules", dir(51));
+        ix.insert(mods, "react", dir(52));
+        let covered = |s: &str| ix.search_scoped(&parse_query("x"), Some(s), &SearchOptions::default(), None, &CancelToken::new()).unwrap().covered;
+        assert!(covered("C:\\") && covered("C:\\web"));
+        assert!(!covered("C:\\web\\node_modules"));
+        assert!(!covered("C:\\web\\node_modules\\react"));
+        assert!(!covered("E:\\") && !covered("\\\\server\\data") && !covered("C:\\nic"));
+        // The query itself does not matter.
+        assert!(!ix.search_scoped(&parse_query("druh:"), Some("E:\\"), &SearchOptions::default(), None, &CancelToken::new()).unwrap().covered);
     }
 }

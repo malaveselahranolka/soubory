@@ -27,7 +27,7 @@ pub fn doing(msg: u32) {
 const FROZEN: Duration = Duration::from_secs(2);
 
 /// Once, when the hub is up.
-pub fn start(hub: HWND, resident: bool) {
+pub fn start(hub: HWND) {
     std::panic::set_hook(Box::new(|p| {
         let text = p.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.payload().downcast_ref::<String>().cloned()).unwrap_or_default();
         let place = p.location().map(|l| l.to_string()).unwrap_or_default();
@@ -37,11 +37,6 @@ pub fn start(hub: HWND, resident: bool) {
     let _ = LOG.set(crate::fsys::wide(&log.to_string_lossy()));
     unsafe {
         SetUnhandledExceptionFilter(Some(crashed));
-        if resident {
-            // After a crash Windows starts the resident fm again (not after a restart or an update,
-            // which start it themselves).
-            RegisterApplicationRestart(windows::core::w!("--background").as_ptr(), 4 | 8);
-        }
     }
     let hub = hub.0 as isize;
     std::thread::spawn(move || {
@@ -98,7 +93,6 @@ struct Record {
 
 unsafe extern "system" {
     fn SetUnhandledExceptionFilter(f: Option<unsafe extern "system" fn(*const Pointers) -> i32>) -> *const c_void;
-    fn RegisterApplicationRestart(args: *const u16, flags: u32) -> i32;
 }
 
 /// The process is about to die (often in a shell extension or a driver): which module, and where

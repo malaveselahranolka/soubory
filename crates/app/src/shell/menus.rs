@@ -486,6 +486,11 @@ pub fn background_menu(app: &mut App, pt: POINT) {
         sep(m);
         append(m, C_REFRESH, "Aktualizovat\tF5", false, true);
         append(m, C_PASTE, paste_label(), false, can_paste());
+        for (id, back, name, key) in [(C_UNDO, true, "Vrátit zpět", "Ctrl+Z"), (C_REDO, false, "Znovu", "Ctrl+Y")] {
+            if let Some(what) = crate::undo::next(back) {
+                append(m, id, &format!("{name}: {}\t{key}", what.replace('&', "&&")), false, true);
+            }
+        }
         sep(m);
         if dir.is_some() {
             append(m, C_NEW_FOLDER, "Nová složka\tCtrl+Shift+N", false, true);
@@ -750,17 +755,18 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         append(
             m,
             C_PREVIEW,
-            "Náhledový panel\tCtrl+Shift+P",
+            "Náhledový panel\tAlt+P",
             app.preview_on,
             true,
         );
         append(
             m,
             C_SIDEBAR,
-            "Postranní panel\tCtrl+/",
+            "Postranní panel\tCtrl+Shift+S",
             app.sidebar_on,
             true,
         );
+        append(m, C_FULL, "Celá obrazovka\tF11", app.full.is_some(), app.pick.is_none());
         sep(m);
         if let Loc::Search { text, scope } = &app.tab().loc {
             let saved = app.prefs.saved.iter().any(|(t, s)| t == text.trim() && s == scope);
@@ -835,6 +841,9 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
             app.relayout();
             app.invalidate();
         }
+        C_FULL => crate::win::toggle_full(app),
+        C_UNDO => crate::undo::undo(app),
+        C_REDO => crate::undo::redo(app),
         C_GOTO => crate::win::go_to_folder(app),
         C_SETTINGS => crate::settings::open(app),
         C_SAVE_SEARCH => save_search(app),

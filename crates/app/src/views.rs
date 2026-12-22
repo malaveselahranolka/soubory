@@ -179,6 +179,11 @@ pub fn refresh_columns(app: &mut App) {
     load_panes(app);
 }
 
+/// The tab goes to another window, which gets no answer to what this one asked.
+pub fn forget_requests(t: &mut crate::app::Tab) {
+    panes_mut(t).for_each(|p| (p.req, p.waiting, p.due) = (0, false, true));
+}
+
 /// A drive that kept readers waiting answered (app::roots_answered).
 pub fn panes_answered(app: &mut App) {
     let silent = crate::app::describe_io(&std::io::Error::from_raw_os_error(1460));

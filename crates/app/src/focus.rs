@@ -1,6 +1,7 @@
-//! The keyboard outside the list: Tab and F6 go round the window's parts (list, path bar,
-//! sidebar, toolbar, search, tabs, the place's bar, column headers), arrows move inside one,
-//! Enter or Space does what a click would. The part in focus is `Focus::Bar`, a click target.
+//! The keyboard outside the list: Tab goes round the window's parts (list, path bar, sidebar,
+//! toolbar, search, tabs, the place's bar, column headers), F6 only between the four big ones
+//! (list, address, sidebar, search). Arrows move inside a part, Enter or Space does what a click
+//! would. The part in focus is `Focus::Bar`, a click target.
 use crate::app::{App, Focus, Hit};
 use crate::geom::Rect;
 use crate::gfx::Canvas;
@@ -53,15 +54,28 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
     }
 }
 
-/// Tab (or F6) from where the focus is; `back` with Shift.
+/// Tab from where the focus is; `back` with Shift.
 pub fn next(app: &mut App, back: bool) {
-    let parts = parts(app);
+    go_round(app, back, parts(app));
+}
+
+/// F6: the address opens for typing at once, the other parts as with Tab.
+pub fn next_area(app: &mut App, back: bool) {
+    let mut v = parts(app);
+    v.retain(|p| matches!(p[0], Hit::SideRow(_) | Hit::Search));
+    v.insert(0, vec![Hit::PathBar]);
+    go_round(app, back, v);
+}
+
+fn go_round(app: &mut App, back: bool, parts: Vec<Vec<Hit>>) {
     let n = parts.len();
     // 0 is the list, k + 1 the part k.
+    let path = |h: &Hit| matches!(h, Hit::PathBar | Hit::Crumb(_));
     let now = match app.focus {
+        _ if crate::win::path_editing(app) => parts.iter().position(|p| path(&p[0])).map_or(0, |k| k + 1),
         Focus::Content => 0,
         Focus::Search => parts.iter().position(|p| p[0] == Hit::Search).map_or(0, |k| k + 1),
-        Focus::Bar(h) => parts.iter().position(|p| p.contains(&h)).map_or(0, |k| k + 1),
+        Focus::Bar(h) => parts.iter().position(|p| p.contains(&h) || path(&p[0]) && path(&h)).map_or(0, |k| k + 1),
     };
     let to = if back { (now + n) % (n + 1) } else { (now + 1) % (n + 1) };
     if to == 0 {
@@ -72,6 +86,7 @@ pub fn next(app: &mut App, back: bool) {
     // Start at what is shown: the open place, the last folder of the path, the current tab.
     let h = match p[0] {
         Hit::Search => return crate::win::focus_search(app),
+        Hit::PathBar => return crate::win::go_to_folder(app),
         Hit::Crumb(_) => p[p.len() - 1],
         Hit::Tab(_) => Hit::Tab(app.cur),
         Hit::SideRow(_) => p
@@ -91,7 +106,7 @@ pub fn next(app: &mut App, back: bool) {
 }
 
 fn set(app: &mut App, h: Hit) {
-    crate::win::end_search_focus(app);
+    crate::win::end_field_focus(app);
     app.focus = Focus::Bar(h);
     app.kb = true;
     if let Hit::SideRow(k) = h {
@@ -100,11 +115,14 @@ fn set(app: &mut App, h: Hit) {
         let over = (r.b() + 8.0 - s.b()).max(0.0) - (s.y + 8.0 - r.y).max(0.0);
         app.side_scroll = (app.side_scroll + over).clamp(0.0, (crate::paint::sidebar_height(app) - s.h).max(0.0));
     }
+    if let Hit::Tab(k) = h {
+        crate::tabs::reveal(app, k);
+    }
     app.invalidate();
 }
 
 fn content(app: &mut App) {
-    crate::win::end_search_focus(app);
+    crate::win::end_field_focus(app);
     app.focus = Focus::Content;
     if app.tab().sel.focus.is_none() && !app.tab().entries.is_empty() {
         app.tab_mut().sel.focus = Some(0);
@@ -115,8 +133,8 @@ fn content(app: &mut App) {
 
 /// A key while no sheet is open. True: taken here.
 pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
-    if (vk == VK_TAB || vk == VK_F6) && !ctrl && !alt {
-        next(app, shift);
+    if matches!(vk, VK_TAB | VK_F6) && !ctrl && !alt {
+        if vk == VK_TAB { next(app, shift) } else { next_area(app, shift) }
         return true;
     }
     let Focus::Bar(h) = app.focus else { return false };
@@ -163,8 +181,7 @@ pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
             true
         }
         // What acts on the list's selection must not do so from here.
-        VK_DELETE | VK_F2 | VK_PRIOR | VK_NEXT => true,
-        VK_RETURN if alt => true,
+        VK_DELETE | VK_F2 | VK_PRIOR | VK_NEXT | VK_RETURN | VK_SPACE | VK_DOWN => true,
         // Shortcuts work everywhere; letters look for a name in the list again.
         _ => {
             if (VK_0.0..=VK_Z.0).contains(&vk.0) && !ctrl && !alt {
@@ -228,6 +245,30 @@ mod tests {
         assert!(seen.contains(&Hit::SidebarBtn) && seen.iter().any(|h| matches!(h, Hit::Header(_))), "{seen:?}");
         next(&mut app, true);
         assert!(matches!(app.focus, Focus::Bar(Hit::Header(_))));
+    }
+
+    #[test]
+    fn f6_goes_between_the_big_parts() {
+        let mut app = app();
+        // Without a window the two fields do not open; what F6 comes to is the sidebar and back.
+        app.focus = Focus::Bar(Hit::Crumb(0));
+        assert!(key(&mut app, VK_F6, false, false, false));
+        assert!(matches!(app.focus, Focus::Bar(Hit::SideRow(_))), "{:?}", app.focus);
+        key(&mut app, VK_F6, false, false, false);
+        assert_eq!(app.focus, Focus::Search);
+        key(&mut app, VK_F6, false, false, false);
+        assert_eq!(app.focus, Focus::Content);
+        key(&mut app, VK_F6, false, true, false);
+        assert_eq!(app.focus, Focus::Search);
+        // Nothing of the list is opened, renamed or deleted from elsewhere.
+        app.focus = Focus::Bar(Hit::SideRow(0));
+        for (vk, ctrl, shift, alt) in [(VK_RETURN, true, false, false), (VK_RETURN, true, true, false), (VK_RETURN, false, false, true), (VK_F2, false, false, false)] {
+            assert!(key(&mut app, vk, ctrl, shift, alt), "{vk:?}");
+        }
+        app.sidebar_on = false;
+        app.focus = Focus::Search;
+        key(&mut app, VK_F6, false, true, false);
+        assert_eq!(app.focus, Focus::Content, "past the address, which needs a window");
     }
 
     #[test]

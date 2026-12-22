@@ -5,6 +5,7 @@ use crate::geom::Rect;
 use crate::gfx::Gfx;
 use crate::groups::{self, GroupKey, Spot};
 use crate::icons::Icons;
+use crate::keys;
 use crate::layout::{self, Col, Layout, LayoutIn};
 use crate::sel::{History, Selection, TypeSelect};
 use crate::sidebar::{self, Row};
@@ -125,6 +126,7 @@ pub struct Tab {
     pub took: Duration,
     /// One-shot result handed back by `WM_APP_DIRLIST` for `reload` to consume.
     pub pending_list: Option<(PathBuf, std::io::Result<Vec<Entry>>)>,
+    pub find: crate::search::Find,
 }
 
 /// A folder listing on its way. `id` 0: made before the window existed, never answered.
@@ -179,6 +181,7 @@ impl Tab {
             since: None,
             took: Duration::ZERO,
             pending_list: None,
+            find: Default::default(),
         }
     }
     pub fn dir(&self) -> PathBuf {
@@ -248,6 +251,8 @@ pub enum Hit {
     Tab(usize),
     TabClose(usize),
     NewTab,
+    /// The list of all tabs, when they do not fit.
+    TabList,
     Header(Col),
     Row(usize),
     Empty,
@@ -255,11 +260,15 @@ pub enum Hit {
     /// The chevron after crumb k: a menu of that folder's subfolders (Explorer's address bar).
     CrumbMenu(usize),
     IconSlider,
+    /// The empty part of the path bar: a click edits the path as text.
+    PathBar,
+    /// Row k of the list under a text field (suggest.rs).
+    Suggest(usize),
     /// Column view: (column index, row) outside the active column.
     ColRow(usize, usize),
     /// Column view: empty space in a column.
     ColEmpty(usize),
-    /// Search scope bar: 0 = the whole computer, 1 = the folder the search started in.
+    /// Search scope bar: pill k (search::pills).
     Scope(usize),
     /// Batch rename sheet controls (see batch.rs codes).
     Batch(u8),
@@ -302,6 +311,14 @@ pub enum Drag {
     /// back into this window.
     Out,
     Slider,
+    /// Pressed on tab `i`, `grab` from its left edge; `to`: the pointer, once it is a drag (then
+    /// it is the current tab, which moves in the strip as it goes).
+    Tab {
+        i: usize,
+        at: (f32, f32),
+        grab: f32,
+        to: Option<(f32, f32)>,
+    },
 }
 
 /// The user's settings. One set for all windows ([`crate::prefs::change`]), except the icon size
@@ -318,6 +335,8 @@ pub struct Prefs {
     pub single_click: bool,
     /// Folders other apps open become a tab of the window in front instead of a new window.
     pub open_in_tab: bool,
+    /// The last search scope picked was the open folder, not the whole computer.
+    pub search_here: bool,
     /// Where a window without a given place starts (target::start_loc).
     pub start: String,
     /// Sidebar rows the user hid (sidebar::OPTIONAL keys).
@@ -340,6 +359,7 @@ impl Default for Prefs {
             ask_delete: false,
             single_click: false,
             open_in_tab: false,
+            search_here: false,
             start: String::new(),
             side_hidden: Vec::new(),
             icon_size: 64.0,
@@ -363,6 +383,14 @@ pub struct App {
     pub h: f32,
     pub lay: Layout,
     pub tabs: Vec<Tab>,
+    /// How far the strip is scrolled when the tabs do not fit (tabs.rs).
+    pub tabs_scroll: f32,
+    /// New tabs open behind the others (tabs::behind).
+    pub behind: bool,
+    /// The next search typed starts in the other scope than usual (keys::search_other).
+    pub search_other: bool,
+    /// Full screen, and what the window was before (win/full.rs).
+    pub full: Option<crate::win::Full>,
     pub cur: usize,
     pub side_rows: Vec<Row>,
     pub side_scroll: f32,
@@ -376,8 +404,6 @@ pub struct App {
     pub hover: Hit,
     /// Drop target under a drag: the rect, and whether it is the whole folder view.
     pub drop_hl: Option<(Rect, bool)>,
-    /// Where the tab was before typing into search (Esc goes back there).
-    pub search_prev: Option<Loc>,
     /// Open "Rename N items" sheet.
     pub batch: Option<crate::batch::Batch>,
     pub palette: Option<crate::palette::Palette>,
@@ -406,6 +432,9 @@ pub struct App {
     pub offscreen: bool,
     /// This window picks files for another app's Open dialog (pick.rs).
     pub pick: Option<crate::pick::Picker>,
+    pub address: crate::address::State,
+    pub suggest: Option<crate::suggest::List>,
+    pub children: crate::suggest::Children,
 }
 
 pub const DEFAULT_SIDEBAR: f32 = 208.0;
@@ -425,6 +454,10 @@ impl App {
             h: 700.0,
             lay: Layout::default(),
             tabs: vec![Tab::new(start, View::List)],
+            tabs_scroll: 0.0,
+            behind: false,
+            search_other: false,
+            full: None,
             cur: 0,
             side_rows: sidebar::build(&prefs),
             side_scroll: 0.0,
@@ -435,7 +468,6 @@ impl App {
             preview_on: false,
             hover: Hit::None,
             drop_hl: None,
-            search_prev: None,
             batch: None,
             palette: None,
             settings: None,
@@ -457,6 +489,9 @@ impl App {
             last_click: None,
             offscreen: false,
             pick: None,
+            address: Default::default(),
+            suggest: None,
+            children: None,
         };
         app.reload(None);
         app.relayout();
@@ -479,7 +514,7 @@ impl App {
             caption_w: self.caption_w,
             top: self.top_inset,
             tabs: self.tabs.len() > 1,
-            scope: crate::placebar::shown(self),
+            scope: crate::search::on(t) || crate::placebar::shown(self),
             header: matches!(t.view, View::List)
                 || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
@@ -685,6 +720,7 @@ impl App {
                     fsys::sort(&mut v, t.sort, t.asc, folders_first);
                 }
                 t.entries = v;
+                crate::search::narrow(t);
                 t.loaded_dir = list_key(&t.loc);
             }
             Err(e) => {
@@ -746,11 +782,8 @@ impl App {
 
     /// A saved search. The search field shows its text (reload syncs it). A scoped one offers
     /// its folder in the scope bar, and clearing the field goes to that folder; an unscoped one
-    /// returns to where the user was.
+    /// returns to where the user was (search::landed).
     pub fn open_search(&mut self, text: String, scope: Option<PathBuf>) {
-        if !matches!(self.tab().loc, Loc::Search { .. }) || scope.is_some() {
-            self.search_prev = Some(scope.clone().map_or_else(|| self.tab().loc.clone(), Loc::Folder));
-        }
         self.tab_mut().by_rank = true;
         self.go(Loc::Search { text, scope });
     }
@@ -763,6 +796,7 @@ impl App {
         }
         let t = self.tab_mut();
         t.loc = loc;
+        crate::search::landed(t);
         t.scroll = 0.0;
         t.pending_select = None;
         t.rename_on_load = false;
@@ -777,6 +811,12 @@ impl App {
     pub fn go_select(&mut self, loc: Loc, select: Option<String>) {
         let t = self.tab_mut();
         if t.loc == loc {
+            // Already here: an item asked for by name is still brought up.
+            if select.is_some() {
+                self.reload(select.as_deref());
+                self.focus = Focus::Content;
+                self.invalidate();
+            }
             return;
         }
         let from = (t.loc.clone(), t.focused_name());
@@ -789,26 +829,19 @@ impl App {
     }
 
     pub fn back(&mut self) {
-        // Mouse Back button, UIA: no click took focus from an open rename field.
-        crate::win::end_rename(self);
-        let t = self.tab_mut();
-        let cur = (t.loc.clone(), t.focused_name());
-        if let Some((loc, sel)) = t.hist.back(cur) {
-            if crate::views::step_to(self, &loc) {
-                return;
-            }
-            self.enter(loc);
-            crate::views::reset_columns(self);
-            self.reload(sel.as_deref());
-            self.invalidate();
-        }
+        self.travel(true, 1);
     }
 
     pub fn forward(&mut self) {
+        self.travel(false, 1);
+    }
+
+    /// `n` steps back or forward, as far as there are any.
+    pub fn travel(&mut self, back: bool, n: usize) {
+        // Mouse Back button, UIA: no click took focus from an open rename field.
         crate::win::end_rename(self);
         let t = self.tab_mut();
-        let cur = (t.loc.clone(), t.focused_name());
-        if let Some((loc, sel)) = t.hist.forward(cur) {
+        if let Some((loc, sel)) = t.hist.travel(back, n, (t.loc.clone(), t.focused_name())) {
             if crate::views::step_to(self, &loc) {
                 return;
             }
@@ -862,19 +895,32 @@ impl App {
     }
 
     pub fn new_tab(&mut self, loc: Loc) {
-        if let Loc::Search { scope, .. } = &loc {
-            if scope.is_some() || !matches!(self.tab().loc, Loc::Search { .. }) {
-                self.search_prev = Some(scope.clone().map_or_else(|| self.tab().loc.clone(), Loc::Folder));
-            }
-        }
         if let Loc::Folder(p) = &loc {
             fsys::retry(p);
         }
+        let from = match (&loc, &self.tab().loc) {
+            (Loc::Search { scope: Some(s), .. }, _) => Some(Loc::Folder(s.clone())),
+            (Loc::Search { .. }, Loc::Search { .. }) => self.tab().find.from.clone(),
+            (Loc::Search { .. }, here) => Some(here.clone()),
+            _ => None,
+        };
         let (view, group) = (self.tab().view, self.tab().group);
-        self.tabs.insert(self.cur + 1, Tab::new(loc, view));
+        let mut new = Tab::new(loc, view);
+        new.find.from = from;
+        new.group = group;
+        if self.behind {
+            // Listed when it is shown.
+            new.stale = true;
+            self.tabs.push(new);
+            crate::session::touch();
+            self.relayout();
+            self.invalidate();
+            return;
+        }
+        self.tabs.insert(self.cur + 1, new);
         self.cur += 1;
-        self.tab_mut().group = group;
         self.reload(None);
+        crate::tabs::reveal(self, self.cur);
         self.invalidate();
     }
 
@@ -883,6 +929,7 @@ impl App {
             crate::win::close(self);
             return;
         }
+        crate::tabs::closing(self, i);
         self.tabs.remove(i);
         if self.cur >= self.tabs.len() || self.cur > i {
             self.cur = self.cur.saturating_sub(1).min(self.tabs.len() - 1);
@@ -902,16 +949,20 @@ impl App {
         self.tab().group == GroupKey::Tags && self.tab().view.shows_groups()
     }
 
-    fn after_tab_switch(&mut self) {
-        // Stale: tags changed or a shell listing landed while hidden. A search runs again: its
-        // replies are per window, so one that landed meanwhile was dropped or would fill this tab
-        // with another tab's results (running bumps the window's generation and drops those).
+    pub fn after_tab_switch(&mut self) {
+        // Stale: tags changed or a shell listing landed while hidden. A search asks the index
+        // again (live updates reach only the shown tab); a walk went on and only shows its finds.
         // A tag place has no watcher (renames, deletes and moves of tagged items), so it lists
         // again too, as does a tab grouped by tags. A folder is watched only while its tab is
         // shown: it lists again as well, behind the rows it had (selection and scroll stay).
         let t = self.tab();
-        if t.stale || matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Tag(_)) || self.groups_by_tags() {
-            self.reload(None);
+        if crate::search::keeps(t) && !t.stale {
+            crate::search::show_walk(self);
+            self.flush_deferred();
+        } else if t.stale || matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Tag(_)) || self.groups_by_tags() {
+            // A tab that was closed or left while it was listed knows its item by name.
+            let sel = self.tab_mut().pending_select.take();
+            self.reload(sel.as_deref());
             crate::views::refresh_columns(self);
         } else {
             crate::search::request_sizes(self);
@@ -919,6 +970,7 @@ impl App {
         }
         crate::win::sync_search_field(self);
         self.relayout();
+        crate::tabs::reveal(self, self.cur);
         crate::win::watch_current(self);
         crate::win::set_title(self);
         self.invalidate();

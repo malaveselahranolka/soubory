@@ -6,15 +6,19 @@
 //! default for folders for the current user and undo it (`defaultfm.rs`; the installer runs them).
 //! `fm --pick <pipe>` is another app's Open dialog (`pick.rs`, started by fm_dialog_shim.dll).
 
+mod address;
 mod app;
 mod archive;
 mod batch;
 mod bg;
 mod brand;
+mod commands;
+mod contents;
 mod defaultfm;
 mod devices;
 mod droptarget;
 mod focus;
+mod filters;
 mod fsys;
 mod geom;
 mod gfx;
@@ -22,8 +26,10 @@ mod glass;
 mod groups;
 mod health;
 mod guard;
+mod history;
 mod fileicons;
 mod icons;
+mod keys;
 mod layout;
 mod open;
 mod paint;
@@ -37,13 +43,16 @@ mod removal;
 mod render;
 mod search;
 mod sel;
+mod session;
 mod settings;
 mod share;
 mod shell;
 mod shellns;
 mod shellwin;
 mod sidebar;
+mod suggest;
 mod svgpath;
+mod tabs;
 mod tags;
 mod target;
 mod uia;
@@ -51,6 +60,7 @@ mod undo;
 mod theme;
 mod thumbs;
 mod views;
+mod walk;
 mod win;
 
 fn main() {
@@ -64,6 +74,8 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("--set-default") => std::process::exit(defaultfm::cli(true)),
         Some("--restore-explorer") => std::process::exit(defaultfm::cli(false)),
+        // The reader of documents for a search in contents (contents.rs).
+        Some("--read-text") => std::process::exit(contents::serve()),
         _ => {}
     }
     if args.iter().any(|a| a == "--quit") {

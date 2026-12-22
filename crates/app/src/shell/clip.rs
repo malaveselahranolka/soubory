@@ -413,7 +413,7 @@ pub fn copy_path(app: &mut App) {
     }
 }
 
-pub(super) fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
+pub(crate) fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
     let w = wide(text);
     unsafe {
         if OpenClipboard(Some(hwnd)).is_err() {

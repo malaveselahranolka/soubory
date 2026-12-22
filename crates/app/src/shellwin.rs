@@ -345,12 +345,7 @@ pub fn handle(app: &mut App, w: WPARAM, l: LPARAM) {
         }
         NAVIGATE => {
             let text = *unsafe { Box::from_raw(l.0 as *mut String) };
-            let cwd = app.tab().loc.folder().map(std::path::Path::to_path_buf).unwrap_or_default();
-            crate::bg::run(app, move || crate::target::parse(&text, &cwd), |app, t| match t {
-                crate::target::Target::Open { loc, select } => app.go_select(loc, select),
-                crate::target::Target::Explorer(a) => crate::win::launch_explorer(&a),
-                crate::target::Target::Missing(m) => app.note(&m),
-            });
+            crate::win::navigate(app, text);
         }
         _ => {}
     }

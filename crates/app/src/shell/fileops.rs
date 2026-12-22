@@ -149,11 +149,11 @@ pub fn rename_now(owner: HWND, old: &Path, new_name: &str) -> Report {
     }
 }
 
-/// Renames `old`; `renamed` shows the new name in the window once it is true on the disk.
-pub fn rename(app: &mut App, old: &Path, new_name: &str, renamed: fn(&mut App, &Path, &str)) {
+/// Renames `old`; `then` gets the outcome in the window once the disk has answered. Nothing when
+/// the user turned down Windows' own question.
+pub fn rename(app: &mut App, old: &Path, new_name: &str, then: fn(&mut App, &Path, &str, std::result::Result<(), String>)) {
     if let Err(e) = fm_fs::validate_name(new_name) {
-        app.note(&e.to_string());
-        return;
+        return then(app, old, new_name, Err(e.to_string()));
     }
     if old.parent().is_none() {
         app.note("Kořen disku nelze přejmenovat.");
@@ -163,12 +163,13 @@ pub fn rename(app: &mut App, old: &Path, new_name: &str, renamed: fn(&mut App, &
     let (o2, n2) = (o.clone(), n.clone());
     run_quick(app, format!("přejmenování na „{n}“"), move |h| rename_now(h, &o, &n), Box::new(move |app, r| {
         let Some(app) = app else { return };
-        match r.failed.first() {
-            Some(f) if f.hr as u32 & 0xFFFF == 183 => app.note(&format!("Položka s názvem „{n2}“ už existuje.")),
-            Some(f) => app.note(&format!("Přejmenování se nepodařilo: {}.", ops::reason(HRESULT(f.hr)))),
-            None if !r.facts.is_empty() => renamed(app, &o2, &n2),
-            None => {}
-        }
+        let r = match r.failed.first() {
+            Some(f) if f.hr as u32 & 0xFFFF == 183 => Err(format!("Položka s názvem „{n2}“ už existuje.")),
+            Some(f) => Err(format!("Přejmenování se nepodařilo: {}.", ops::reason(HRESULT(f.hr)))),
+            None if !r.facts.is_empty() => Ok(()),
+            None => return,
+        };
+        then(app, &o2, &n2, r);
     }));
 }
 

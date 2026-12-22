@@ -1,10 +1,12 @@
 //! Search. The whole-disk index (fm-index) answers as you type; the scope bar picks the whole
-//! computer or the folder the search started from (Finder). Without the index (offscreen renders,
-//! test runs) the scope folder's own listing is filtered instead.
-use crate::app::{App, Loc};
+//! computer, the folder the search started from, or the contents of its files. Folders the index
+//! does not know are read one by one (walk.rs). In the Recycle Bin, tags and other places without
+//! a folder the field narrows the shown items themselves.
+use crate::app::{App, Loc, Tab};
 use crate::fsys::{self, Entry};
-use fm_index::CancelToken;
-use fm_index::win::service::{Event, Hit, Service};
+use crate::walk::{self, Progress};
+use fm_index::win::service::{Event, Found, Service};
+use fm_index::{CancelToken, SortEntry, parse_query};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -19,15 +21,53 @@ use windows::Win32::{
 /// Ranked results kept per query; Finder shows everything, but past this nobody scrolls.
 pub const LIMIT: usize = 2000;
 pub const TIMER_RERUN: usize = 0x5E;
+/// Folder sizes follow changes on the disk at most this often: something writes all the time.
+const SIZES_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A tab's search.
+#[derive(Default)]
+pub struct Find {
+    /// The place it started in: Esc goes back there and the scope bar offers it.
+    pub from: Option<Loc>,
+    running: Option<Running>,
+    /// Everything that matches; the list holds the first LIMIT.
+    pub total: usize,
+    /// Text narrowing the shown place itself (see [`narrows`]), and all of that place's items.
+    pub filter: String,
+    all: Vec<Entry>,
+}
+
+/// The query a tab is showing. Dropped (typed on, left, tab or window closed), it is cancelled.
+struct Running {
+    token: CancelToken,
+    generation: u64,
+    walk: Option<Walk>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.token.cancel();
+    }
+}
+
+#[derive(Default)]
+struct Walk {
+    found: Vec<Entry>,
+    progress: Progress,
+    /// Hits the list does not have yet: the tab was hidden or the rows were held.
+    fresh: bool,
+}
 const SERVICE_READY: usize = 1;
-/// No disk to index: searches filter listings.
+/// No disk to index: folders are walked.
 const NO_SERVICE: usize = 2;
+/// Which folders the index covers, known before the snapshot is read.
+const ROOTS: usize = 3;
 
 #[derive(Default)]
 struct State {
     svc: Option<Arc<Service>>,
-    /// Per window: the running query's token (a newer query cancels it) and its generation.
-    tokens: HashMap<isize, (CancelToken, u64)>,
+    /// Folders the index covers.
+    roots: Vec<PathBuf>,
     next_gen: u64,
     scanning: bool,
     progress: usize,
@@ -36,6 +76,8 @@ struct State {
     sizes: HashMap<PathBuf, u64>,
     /// Per window: the running folder-size request's token.
     size_tokens: HashMap<isize, CancelToken>,
+    /// Per window: when it last asked for folder sizes.
+    sized_at: HashMap<isize, std::time::Instant>,
     /// Windows whose results arrived under an open rename field (run again once it closes).
     deferred: HashSet<isize>,
 }
@@ -50,11 +92,22 @@ thread_local! {
     static ST: RefCell<State> = RefCell::new(State::default());
 }
 
+/// Folders the index gives no size, by path: when last changed, and whether empty. Looking again
+/// at every change on the disk would keep an external drive awake.
+static EMPTY: std::sync::Mutex<Option<HashMap<PathBuf, (u64, bool)>>> = std::sync::Mutex::new(None);
+
+/// From a search thread to the hub: WM_APP_RESULTS.
 struct Reply {
     generation: u64,
-    hits: Vec<Hit>,
-    /// Creation times by hit (the index has none), fetched when the tab sorts or groups by them.
-    created: Vec<u64>,
+    kind: Results,
+}
+
+enum Results {
+    /// The index's answer, and creation times by hit (the index has none), fetched when the tab
+    /// sorts or groups by them.
+    Index(Found, Vec<u64>),
+    /// More from a walk.
+    Walk(Vec<Entry>, Progress),
 }
 
 /// The running index (a drive to be removed is let go of and taken back, removal.rs).
@@ -81,7 +134,10 @@ pub fn start() {
     let data = crate::prefs::data_dir().join(if dev_root.is_some() { "index-dev" } else { "index" });
     let _ = std::fs::create_dir_all(&data);
     let hub = crate::win::hub().0 as isize;
-    ST.with(|s| s.borrow_mut().scanning = true);
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.scanning = true;
+    });
     std::thread::spawn(move || {
         // Asks every disk for its file system, which a failing one answers slowly.
         let roots = dev_root.map_or_else(fm_index::win::service::default_roots, |r| vec![r]);
@@ -89,6 +145,7 @@ pub fn start() {
             post(hub, NO_SERVICE, Box::new(()));
             return;
         }
+        post(hub, ROOTS, Box::new(roots.clone()));
         let svc = Service::start(
             roots,
             data,
@@ -117,11 +174,12 @@ fn post<T>(hub: isize, kind: usize, v: Box<T>) {
 /// At exit: stops the watchers and writes the snapshot. A query or size request still running
 /// holds the service; it is cancelled and given up to two seconds to let go.
 pub fn stop() {
-    let (svc, tokens, size_tokens) = ST.with(|s| {
+    let (svc, size_tokens) = ST.with(|s| {
         let mut s = s.borrow_mut();
-        (s.svc.take(), std::mem::take(&mut s.tokens), std::mem::take(&mut s.size_tokens))
+        (s.svc.take(), std::mem::take(&mut s.size_tokens))
     });
-    tokens.values().for_each(|(t, _)| t.cancel());
+    // Windows still open (logging off) have searches running.
+    crate::win::for_each_app(|a| a.tabs.iter_mut().for_each(|t| t.find.running = None));
     size_tokens.values().for_each(CancelToken::cancel);
     let Some(mut svc) = svc else { return };
     for _ in 0..100 {
@@ -165,7 +223,7 @@ pub fn request_sizes(app: &App) {
     let paths: Vec<PathBuf> = dirs.iter().map(|e| e.path_in(&dir)).collect();
     // Never opened to check emptiness: links and junctions (they lead elsewhere, maybe a share)
     // and cloud placeholders (opening one can fetch it from the cloud).
-    let probe: Vec<bool> = dirs.iter().map(|e| e.attrs & 0x400 == 0 && !e.is_placeholder()).collect();
+    let probe: Vec<Option<u64>> = dirs.iter().map(|e| (e.attrs & 0x400 == 0 && !e.is_placeholder()).then_some(e.modified)).collect();
     if paths.is_empty() {
         return;
     }
@@ -177,6 +235,7 @@ pub fn request_sizes(app: &App) {
             None => CancelToken::new(),
         };
         s.size_tokens.insert(key, token.clone());
+        s.sized_at.insert(key, std::time::Instant::now());
         token
     });
     let loc = t.loc.clone();
@@ -194,7 +253,7 @@ pub fn request_sizes(app: &App) {
             }
             sizes.push(match f {
                 Some(n) if n > 0 => Some(n),
-                Some(_) if probe && std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_none()) => Some(0),
+                Some(_) if probe.is_some_and(|changed| is_empty(p, changed)) => Some(0),
                 _ => None,
             });
         }
@@ -208,6 +267,17 @@ pub fn request_sizes(app: &App) {
             }
         }
     });
+}
+
+/// Whether the folder lists as empty, looked up once per change of it.
+fn is_empty(dir: &Path, changed: u64) -> bool {
+    let known = |f: &dyn Fn(&mut HashMap<PathBuf, (u64, bool)>) -> Option<bool>| EMPTY.lock().ok().and_then(|mut m| f(m.get_or_insert_default()));
+    if let Some(e) = known(&|m| m.get(dir).filter(|k| k.0 == changed).map(|k| k.1)) {
+        return e;
+    }
+    let empty = std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_none());
+    known(&|m| m.insert(dir.to_path_buf(), (changed, empty)).map(|k| k.1));
+    empty
 }
 
 /// Folder sizes for a window: every tab still showing that place takes them.
@@ -280,10 +350,8 @@ pub fn forget(hwnd: HWND) {
     ST.with(|s| {
         let mut s = s.borrow_mut();
         let key = hwnd.0 as isize;
-        // A closed window's queries and size requests stop (closing the app waits for them).
-        if let Some((t, _)) = s.tokens.remove(&key) {
-            t.cancel();
-        }
+        // A closed window's size requests stop (closing the app waits for them).
+        s.sized_at.remove(&key);
         if let Some(t) = s.size_tokens.remove(&key) {
             t.cancel();
         }
@@ -291,29 +359,39 @@ pub fn forget(hwnd: HWND) {
     });
 }
 
-/// A rename was applied in place in a search tab. A reply already on its way, or a rerun due
-/// now, would still have the old name (the index sees the rename 50-100 ms later): drop it and
-/// query again later.
-pub fn after_rename(app: &App) {
-    let key = app.hwnd.0 as isize;
-    ST.with(|s| {
-        let mut s = s.borrow_mut();
-        s.next_gen += 1;
-        let generation = s.next_gen;
-        if let Some(e) = s.tokens.get_mut(&key) {
-            *e = (e.0.next(), generation);
+/// `from` was renamed in place in a search tab. A reply already on its way, or a rerun due now,
+/// would still have the old name (the index sees the rename 50-100 ms later): drop it and query
+/// again later. A walk goes on; what it has already found follows here.
+pub fn after_rename(app: &mut App, from: &Path, name: &str) {
+    let Some(r) = app.tab_mut().find.running.as_mut() else { return };
+    if let Some(w) = &mut r.walk {
+        for e in w.found.iter_mut().filter(|e| e.full.as_deref() == Some(from)) {
+            e.name = name.to_string();
+            e.full = Some(from.with_file_name(name));
         }
-        s.rerun_armed = true;
-    });
+        return;
+    }
+    r.token = r.token.next();
+    r.generation = next_gen();
+    ST.with(|s| s.borrow_mut().rerun_armed = true);
     unsafe {
         SetTimer(Some(crate::win::hub()), TIMER_RERUN, 500, None);
     }
+}
+
+fn next_gen() -> u64 {
+    ST.with(|s| {
+        let mut s = s.borrow_mut();
+        s.next_gen += 1;
+        s.next_gen
+    })
 }
 
 /// The window is no longer busy: run a query whose results arrived meanwhile. Through the
 /// rerun timer, not at once: a rename just applied reaches the index 50-100 ms later, and an
 /// earlier query would bring the old name back.
 pub fn replay(app: &mut App) {
+    show_walk(app);
     let key = app.hwnd.0 as isize;
     if ST.with(|s| {
         let mut s = s.borrow_mut();
@@ -332,6 +410,11 @@ pub fn replay(app: &mut App) {
 
 /// Hub message: the service came up, or an index event.
 pub fn index_event(w: WPARAM, l: LPARAM) {
+    if w.0 == ROOTS {
+        let roots = *unsafe { Box::from_raw(l.0 as *mut Vec<String>) };
+        ST.with(|s| s.borrow_mut().roots = roots.into_iter().map(PathBuf::from).collect());
+        return;
+    }
     if w.0 == NO_SERVICE {
         ST.with(|s| s.borrow_mut().scanning = false);
         rerun_all();
@@ -388,33 +471,392 @@ pub fn tick(id: usize) {
             let _ = KillTimer(Some(crate::win::hub()), TIMER_RERUN);
         }
         ST.with(|s| s.borrow_mut().rerun_armed = false);
-        rerun_all();
+        let mut later = None;
+        crate::win::for_each_app(|a| {
+            // Nobody sees a minimised window; the next change after it comes back brings it up
+            // to date.
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(a.hwnd).as_bool() } {
+                return;
+            }
+            if matches!(a.tab().loc, Loc::Search { .. }) {
+                rerun(a);
+                return;
+            }
+            let ago = ST.with(|s| s.borrow().sized_at.get(&(a.hwnd.0 as isize)).map(|t| t.elapsed()));
+            match ago.and_then(|t| SIZES_EVERY.checked_sub(t)) {
+                Some(left) if !left.is_zero() => later = later.max(Some(left)),
+                _ => request_sizes(a),
+            }
+        });
+        if let Some(left) = later {
+            ST.with(|s| s.borrow_mut().rerun_armed = true);
+            unsafe {
+                SetTimer(Some(crate::win::hub()), TIMER_RERUN, left.as_millis() as u32 + 1, None);
+            }
+        }
     }
 }
 
 fn rerun_all() {
     crate::win::for_each_app(|a| {
         if matches!(a.tab().loc, Loc::Search { .. }) {
-            run(a);
-            a.invalidate();
+            rerun(a);
         } else {
             request_sizes(a);
         }
     });
 }
 
-/// Where a new search looks first: the whole computer once the index is there (Finder),
-/// otherwise the folder it started from.
-pub fn default_scope(from: &Loc) -> Option<PathBuf> {
-    if indexed() { None } else { from.folder().map(Path::to_path_buf) }
+/// Live results. A walk is not started again: it would read every folder once more.
+fn rerun(app: &mut App) {
+    if app.tab().find.running.as_ref().is_none_or(|r| r.walk.is_none()) {
+        run(app);
+        app.invalidate();
+    }
 }
 
-pub fn indexed() -> bool {
-    ST.with(|s| s.borrow().svc.is_some())
+/// A file operation of fm's ended: walks have no index to tell them what is gone.
+pub fn after_operation(a: &mut App) {
+    let Some(r) = a.tab().find.running.as_ref().filter(|r| r.walk.as_ref().is_some_and(|w| w.progress.done)) else { return };
+    let (generation, paths) = (r.generation, a.tab().entries.iter().filter_map(|e| e.full.clone()).collect::<Vec<_>>());
+    let gone = move || paths.into_iter().filter(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)).collect::<HashSet<_>>();
+    crate::bg::run(a, gone, move |a, gone| {
+        let Some(w) = a.tab_mut().find.running.as_mut().filter(|r| r.generation == generation).and_then(|r| r.walk.as_mut()) else { return };
+        if !gone.is_empty() {
+            w.found.retain(|e| e.full.as_ref().is_none_or(|p| !gone.contains(p)));
+            w.fresh = true;
+            show_walk(a);
+        }
+    });
+}
+
+/// The index has what is in this folder, going by its name: on an indexed drive and in no folder
+/// whose contents stay out. (A folder behind a link is found out by asking it.)
+fn covered(dir: &Path) -> bool {
+    use fm_index::win::walker::{SKIPPED_DIRS, SKIPPED_IN_APPDATA};
+    let Some(rel) = ST.with(|s| s.borrow().roots.iter().find_map(|r| dir.strip_prefix(r).ok().map(Path::to_path_buf))) else { return false };
+    let mut appdata = false;
+    !rel.components().any(|c| {
+        let is = |n: &&str| c.as_os_str().eq_ignore_ascii_case(n);
+        let skipped = SKIPPED_DIRS.iter().any(is) || appdata && SKIPPED_IN_APPDATA.iter().any(is);
+        appdata |= is(&"AppData");
+        skipped
+    })
+}
+
+/// Where a new search looks first: where the last one did (Finder starts with the whole
+/// computer). A folder outside the index is searched itself: the index would not have it.
+pub fn default_scope(app: &App, from: &Loc) -> Option<PathBuf> {
+    let dir = from.folder()?;
+    (app.prefs.search_here != app.search_other || !covered(dir)).then(|| dir.to_path_buf())
+}
+
+/// Places whose items are not on a path of their own: the field narrows what is shown.
+fn narrows(loc: &Loc) -> bool {
+    matches!(loc, Loc::Shell { .. } | Loc::Tag(_))
+}
+
+/// The tab shows a search, or its own items narrowed by one.
+pub fn on(t: &Tab) -> bool {
+    matches!(t.loc, Loc::Search { .. }) || !t.find.filter.is_empty()
+}
+
+/// The search field's text for the shown tab.
+pub fn text_of(t: &Tab) -> &str {
+    match &t.loc {
+        Loc::Search { text, .. } => text,
+        _ => &t.find.filter,
+    }
+}
+
+/// The tab came to its place by itself (a click, Back, Forward), not by typing.
+pub fn landed(t: &mut Tab) {
+    let from = match &t.loc {
+        Loc::Search { scope: Some(s), .. } => Some(Loc::Folder(s.clone())),
+        Loc::Search { .. } => t.hist.entries_back().map(|h| &h.0).find(|l| !matches!(l, Loc::Search { .. })).cloned(),
+        _ => None,
+    };
+    t.find = Find { from, ..Default::default() };
+}
+
+/// The field's text changed.
+pub fn typed(app: &mut App, text: &str) {
+    if text.trim().is_empty() {
+        leave(app);
+        return;
+    }
+    let t = app.tab();
+    if !matches!(t.loc, Loc::Search { .. }) && narrows(&t.loc) {
+        narrow_to(app, text.to_string());
+        return;
+    }
+    if let Loc::Search { scope, .. } = &t.loc {
+        let scope = scope.clone();
+        app.tab_mut().loc = Loc::Search { text: text.to_string(), scope: contents_scope(app, text, scope) };
+        app.tab_mut().scroll = 0.0;
+        run(app);
+    } else {
+        let from = t.loc.clone();
+        let scope = default_scope(app, &from);
+        app.search_other = false;
+        begin(app, from, text.to_string(), scope);
+    }
+}
+
+/// From a place into a search of it: Back returns to the place, however much was typed.
+fn begin(app: &mut App, from: Loc, text: String, scope: Option<PathBuf>) {
+    let scope = scope.or_else(|| from.folder().filter(|_| !parse_query(&text).content().is_empty()).map(Path::to_path_buf));
+    let t = app.tab_mut();
+    // The place's rows stay until the first results: they must still know where they are.
+    let dir = t.dir();
+    t.entries.iter_mut().filter(|e| e.shell.is_none()).for_each(|e| e.full = Some(e.path_in(&dir)));
+    let was = (t.loc.clone(), t.focused_name());
+    t.hist.push(was);
+    t.find = Find { from: Some(from), ..Default::default() };
+    t.by_rank = true;
+    t.loc = Loc::Search { text, scope };
+    t.scroll = 0.0;
+    app.relayout();
+    run(app);
+}
+
+/// Contents are searched in a folder, never on the whole computer.
+fn contents_scope(app: &App, text: &str, scope: Option<PathBuf>) -> Option<PathBuf> {
+    match scope {
+        None if !parse_query(text).content().is_empty() => app.tab().find.from.as_ref().and_then(Loc::folder).map(Path::to_path_buf),
+        s => s,
+    }
+}
+
+/// Esc, or the field emptied: back to where the search started.
+pub fn leave(app: &mut App) {
+    let t = app.tab_mut();
+    if !t.find.filter.is_empty() {
+        t.find.filter.clear();
+        let all = std::mem::take(&mut t.find.all);
+        put(app, all);
+        app.relayout();
+        return;
+    }
+    if !matches!(t.loc, Loc::Search { .. }) {
+        return;
+    }
+    let from = t.find.from.clone().unwrap_or(Loc::Computer);
+    if t.hist.entries_back().next().is_some_and(|h| h.0 == from) {
+        app.back();
+    } else {
+        app.go(from);
+    }
+}
+
+fn narrow_to(app: &mut App, text: String) {
+    let t = app.tab_mut();
+    if t.find.filter.is_empty() {
+        t.find.all = t.entries.clone();
+    }
+    t.find.filter = text;
+    t.scroll = 0.0;
+    let mut v = t.find.all.clone();
+    fitting(&mut v, &t.find.filter);
+    put(app, v);
+    app.relayout();
+}
+
+fn fitting(v: &mut Vec<Entry>, text: &str) {
+    let q = parse_query(text);
+    v.retain(|e| q.matches(&e.name, || e.full.as_ref().map_or_else(String::new, |p| p.to_string_lossy().into_owned()), e.attrs, e.size, e.modified as i64));
+}
+
+/// A narrowed place was listed again (`t.entries` is all of it).
+pub fn narrow(t: &mut Tab) {
+    if !t.find.filter.is_empty() {
+        t.find.all = t.entries.clone();
+        fitting(&mut t.entries, &t.find.filter);
+    }
+}
+
+/// Puts `v` in a narrowed place's list, the selection on the same items.
+fn put(app: &mut App, v: Vec<Entry>) {
+    let folders_first = app.prefs.folders_first;
+    let t = app.tab_mut();
+    let id = |e: &Entry| (e.shell.clone(), e.full.clone(), e.name.clone());
+    let keep: Vec<_> = t.sel.indices().into_iter().filter_map(|i| t.entries.get(i).map(id)).collect();
+    let focus = t.sel.focus.and_then(|i| t.entries.get(i)).map(id);
+    t.entries = v;
+    fsys::sort(&mut t.entries, t.sort, t.asc, folders_first);
+    crate::groups::apply(t, folders_first);
+    t.icon_idx = vec![i32::MIN; t.entries.len()];
+    t.sel = crate::sel::Selection::new(t.entries.len());
+    if !keep.is_empty() {
+        let again: Vec<usize> = (0..t.entries.len()).filter(|&i| keep.contains(&id(&t.entries[i]))).collect();
+        t.sel.set_many(again, &[]);
+    }
+    t.sel.focus = focus.and_then(|f| t.entries.iter().position(|e| id(e) == f));
+    t.sel.anchor = t.sel.focus;
+    app.clamp_scroll();
+    app.invalidate();
+}
+
+/// One pill of the scope bar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pill {
+    Computer,
+    /// The place the search started in: its folder, or its own items.
+    Here,
+    Contents,
+    Filter,
+}
+
+/// The scope bar's pills with their labels; the bool marks the scope in force.
+pub fn pills(app: &App) -> Vec<(Pill, String, bool)> {
+    let t = app.tab();
+    let (scope, contents) = match &t.loc {
+        Loc::Search { text, scope } => (scope.as_deref(), crate::filters::has_contents(text)),
+        _ => (None, false),
+    };
+    let narrowed = !t.find.filter.is_empty();
+    let mut v = vec![(Pill::Computer, "Tento počítač".to_string(), scope.is_none() && !contents && !narrowed)];
+    if let Some(p) = scope.or_else(|| t.find.from.as_ref().and_then(Loc::folder)) {
+        v.push((Pill::Here, format!("„{}“", fsys::display_name(p)), scope.is_some() && !contents));
+        v.push((Pill::Contents, "Obsah souborů".into(), contents));
+    } else if let Some(l) = if narrowed { Some(&t.loc) } else { t.find.from.as_ref().filter(|l| narrows(l)) } {
+        v.push((Pill::Here, format!("„{}“", l.title()), narrowed));
+    }
+    v.push((Pill::Filter, "Filtr".into(), crate::filters::has_filters(text_of(t))));
+    v
+}
+
+/// A pill of the scope bar was clicked.
+pub fn pick_pill(app: &mut App, k: usize) {
+    let Some((pill, ..)) = pills(app).into_iter().nth(k) else { return };
+    let text = text_of(app.tab()).to_string();
+    match pill {
+        Pill::Filter => {
+            let Some(r) = app.scope_rects.borrow().get(k).copied() else { return };
+            let at = crate::win::to_screen(app, r.x, r.b() + 4.0);
+            crate::filters::menu(app, at);
+        }
+        Pill::Contents => {
+            let folder = scope_folder(app.tab());
+            set_scope(app, crate::filters::to_contents(&text), folder);
+        }
+        Pill::Computer | Pill::Here => {
+            let here = pill == Pill::Here;
+            if !app.offscreen && scope_folder(app.tab()).is_some() {
+                crate::prefs::change(app, |p| p.search_here = here);
+            }
+            let text = crate::filters::to_names(&text);
+            if here && let Some(from) = app.tab().find.from.clone().filter(narrows) {
+                // Back to the place itself, narrowed.
+                app.tab_mut().scroll = 0.0;
+                leave(app);
+                if app.tab().loc == from {
+                    app.tab_mut().find.filter = text;
+                    app.tab_mut().find.all = app.tab().entries.clone();
+                    app.reload(None);
+                }
+            } else {
+                let folder = if here { scope_folder(app.tab()) } else { None };
+                set_scope(app, text, folder);
+            }
+        }
+    }
+    app.invalidate();
+}
+
+/// The folder a search can be limited to.
+fn scope_folder(t: &Tab) -> Option<PathBuf> {
+    match &t.loc {
+        Loc::Search { scope: Some(s), .. } => Some(s.clone()),
+        _ => t.find.from.as_ref().and_then(Loc::folder).map(Path::to_path_buf),
+    }
+}
+
+fn set_scope(app: &mut App, text: String, scope: Option<PathBuf>) {
+    let t = app.tab_mut();
+    if matches!(t.loc, Loc::Search { .. }) {
+        t.loc = Loc::Search { text, scope };
+        t.scroll = 0.0;
+        app.reload(None);
+    } else {
+        // From a narrowed place to the whole computer.
+        let from = t.loc.clone();
+        let all = std::mem::take(&mut t.find.all);
+        t.find = Default::default();
+        t.entries = all;
+        begin(app, from, text, scope);
+        crate::win::sync_search_field(app);
+    }
+}
+
+/// The same search with other text (a filter picked from the menu, a recent search).
+pub fn retype(app: &mut App, text: String) {
+    typed(app, &text);
+    crate::win::sync_search_field(app);
+}
+
+/// What the scope bar says on its right: the index being built, or how far a walk is.
+pub fn status(app: &App) -> Option<String> {
+    let Some(p) = app.tab().find.running.as_ref().and_then(|r| r.walk.as_ref()).map(|w| &w.progress) else { return indexing() };
+    let count = |n: usize, forms: [&str; 3]| format!("{} {}", thousands(n), forms[match n { 1 => 0, 2..=4 => 1, _ => 2 }]);
+    let done = if p.files > 0 { count(p.files, ["soubor", "soubory", "souborů"]) } else { count(p.dirs, ["složka", "složky", "složek"]) };
+    if !p.done {
+        return Some(format!("Prohledávám „{}“… {done}", p.at));
+    }
+    let mut s = if p.cut { format!("Zobrazeno prvních {} výsledků", thousands(walk::LIMIT)) } else { format!("Prohledáno: {done}") };
+    if p.online > 0 {
+        s.push_str(&format!(", jen online: {}", thousands(p.online)));
+    }
+    if p.failed > 0 {
+        s.push_str(&format!(", nepřečteno: {}", thousands(p.failed)));
+    }
+    Some(s)
+}
+
+/// A walk is still reading folders.
+pub fn walking(t: &Tab) -> bool {
+    t.find.running.as_ref().and_then(|r| r.walk.as_ref()).is_some_and(|w| !w.progress.done)
+}
+
+/// The drive is about to be removed: walks on it end with what they have found, so that no open
+/// folder or file of theirs holds it.
+pub fn stop_walks_on(root: &str) {
+    crate::win::for_each_app(|a| {
+        a.tabs.iter_mut().for_each(|t| stop_walk(t, root));
+        a.invalidate();
+    });
+}
+
+fn stop_walk(t: &mut Tab, root: &str) {
+    let Loc::Search { scope: Some(s), .. } = &t.loc else { return };
+    if fsys::root_key(s).as_deref() != Some(root) {
+        return;
+    }
+    if let Some(r) = &mut t.find.running
+        && let Some(w) = &mut r.walk
+    {
+        r.token.cancel();
+        // A report already on its way must not say that it goes on.
+        r.generation = next_gen();
+        w.progress.done = true;
+    }
+}
+
+/// "48 312", with the space Czech uses.
+pub fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('\u{a0}');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Index state for the scope bar, while there is something to say.
-pub fn status() -> Option<String> {
+pub fn indexing() -> Option<String> {
     ST.with(|s| {
         let s = s.borrow();
         if !s.scanning {
@@ -428,16 +870,45 @@ pub fn status() -> Option<String> {
     })
 }
 
+/// The order the tab shows, for picking the first LIMIT of more matches. None: by relevance, or
+/// by creation time, which the index does not have. The same rules as fsys::sort.
+fn order(t: &Tab, folders_first: bool) -> Option<impl Fn(&SortEntry, &SortEntry) -> std::cmp::Ordering + Sync + Send + 'static> {
+    use fsys::SortKey;
+    let (key, asc) = (t.sort, t.asc);
+    let kind = |e: &SortEntry| {
+        fsys::kind_name(&Entry { name: e.name.to_string(), is_dir: e.is_dir, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None })
+    };
+    (!t.by_rank && key != SortKey::Created).then_some(move |a: &SortEntry, b: &SortEntry| {
+        if folders_first && a.is_dir != b.is_dir {
+            return b.is_dir.cmp(&a.is_dir);
+        }
+        let primary = match key {
+            SortKey::Modified => a.mtime.cmp(&b.mtime),
+            SortKey::Size => a.size.cmp(&b.size),
+            SortKey::Kind => kind(a).cmp(&kind(b)),
+            _ => std::cmp::Ordering::Equal,
+        };
+        let o = primary.then_with(|| fsys::name_cmp(a.name, b.name));
+        if asc { o } else { o.reverse() }
+    })
+}
+
+/// Runs the tab's search. The answer comes to [`arrived`].
 pub fn run(app: &mut App) {
     let Loc::Search { text, scope } = app.tab().loc.clone() else {
         return;
     };
-    let svc = ST.with(|s| s.borrow().svc.clone());
-    let Some(svc) = svc else {
+    // The old one is cancelled, whatever comes next.
+    app.tab_mut().find.running = None;
+    if app.offscreen {
         run_listing(app, &text, scope.as_deref());
         return;
-    };
-    if text.trim().is_empty() {
+    }
+    let q = parse_query(&text);
+    let contents = !q.content().is_empty();
+    // Contents without a folder: the empty state says to pick one.
+    if text.trim().is_empty() || contents && scope.is_none() {
+        app.tab_mut().find.total = 0;
         set_entries(app, Vec::new());
         return;
     }
@@ -445,97 +916,147 @@ pub fn run(app: &mut App) {
     if app.hwnd.is_invalid() {
         return;
     }
-    let key = app.hwnd.0 as isize;
-    let (token, generation) = ST.with(|s| {
-        let mut s = s.borrow_mut();
-        s.next_gen += 1;
-        let generation = s.next_gen;
-        let token = match s.tokens.get(&key) {
-            Some((t, _)) => t.next(),
-            None => CancelToken::new(),
-        };
-        s.tokens.insert(key, (token.clone(), generation));
-        (token, generation)
+    let svc = ST.with(|s| s.borrow().svc.clone());
+    let (token, generation) = (CancelToken::new(), next_gen());
+    // Known not to be in the index: the bar says so at once.
+    let walk = scope.as_deref().is_some_and(|p| contents || svc.is_none() || !covered(p)).then(|| Walk {
+        progress: Progress { at: fsys::display_name(scope.as_deref().unwrap_or(Path::new(""))), ..Default::default() },
+        ..Default::default()
     });
-    let hidden = app.prefs.show_hidden;
-    let scope = scope.map(|p| p.to_string_lossy().into_owned());
-    let t = app.tab();
+    let (hidden, folders_first) = (app.prefs.show_hidden, app.prefs.folders_first);
+    let t = app.tab_mut();
+    t.find.total = t.entries.len();
+    t.find.running = Some(Running { token: token.clone(), generation, walk });
     let want_created = t.sort == fsys::SortKey::Created || t.group == crate::groups::GroupKey::Created;
+    let order = order(t, folders_first);
+    let hub = crate::win::hub().0 as isize;
     std::thread::spawn(move || {
-        let found = svc.search(&text, scope.as_deref(), hidden, LIMIT, &token);
-        // Not held through the stats below: closing the app waits for every query's reference.
-        drop(svc);
-        if let Some(hits) = found {
-            // Attributes only (no file is opened, placeholders stay online), at most LIMIT.
-            let created = if want_created {
-                let mut v = Vec::with_capacity(hits.len());
-                for h in &hits {
-                    if token.is_cancelled() {
-                        return;
-                    }
-                    v.push(fsys::entry_of(Path::new(&h.path)).map_or(0, |e| e.created));
+        let send = |kind: Results| {
+            let r = Box::into_raw(Box::new(Reply { generation, kind }));
+            unsafe {
+                let sent = PostMessageW(Some(HWND(hub as *mut std::ffi::c_void)), crate::win::WM_APP_RESULTS, WPARAM(0), LPARAM(r as isize)).is_ok();
+                if !sent {
+                    drop(Box::from_raw(r));
                 }
-                v
-            } else {
-                Vec::new()
-            };
-            if !token.is_cancelled() {
-                let r = Box::into_raw(Box::new(Reply { generation, hits, created }));
-                unsafe {
-                    if PostMessageW(
-                        Some(HWND(key as *mut std::ffi::c_void)),
-                        crate::win::WM_APP_SEARCH,
-                        WPARAM(0),
-                        LPARAM(r as isize),
-                    )
-                    .is_err()
-                    {
-                        drop(Box::from_raw(r));
+                sent
+            }
+        };
+        if let Some(svc) = svc.filter(|_| !contents) {
+            let dir = scope.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let found = svc.find(&text, dir.as_deref(), hidden, LIMIT, order.as_ref().map(|o| o as &fm_index::Order), &token);
+            // Not held through the stats and the walk below: closing the app waits for every
+            // query's reference.
+            drop(svc);
+            let Some(found) = found else { return };
+            if found.covered || scope.is_none() {
+                // Attributes only (no file is opened, placeholders stay online), at most LIMIT.
+                let mut created = Vec::new();
+                if want_created {
+                    for h in &found.hits {
+                        if token.is_cancelled() {
+                            return;
+                        }
+                        created.push(fsys::entry_of(Path::new(&h.path)).map_or(0, |e| e.created));
                     }
                 }
+                if !token.is_cancelled() {
+                    send(Results::Index(found, created));
+                }
+                return;
+            }
+        }
+        if let Some(dir) = scope {
+            walk::run(&dir, &q, hidden, &token, |v, p| send(Results::Walk(v, p.clone())));
+        }
+    });
+}
+
+/// Hub message: results for the tab whose search asked, in whichever window it is now. Stale
+/// ones (typed on, left the search) have no such tab.
+pub fn arrived(l: LPARAM) {
+    let reply = unsafe { Box::from_raw(l.0 as *mut Reply) };
+    let mut reply = Some(*reply);
+    crate::win::for_each_app(|app| {
+        let mine = |t: &Tab| reply.as_ref().is_some_and(|r| t.find.running.as_ref().is_some_and(|x| x.generation == r.generation));
+        let Some(k) = app.tabs.iter().position(mine) else { return };
+        let Some(r) = reply.take() else { return };
+        match r.kind {
+            Results::Walk(v, p) => {
+                let w = app.tabs[k].find.running.as_mut().unwrap().walk.get_or_insert_default();
+                // The first report clears what the last query found.
+                w.fresh |= !v.is_empty() || p.done || w.progress == Progress { at: w.progress.at.clone(), ..Default::default() };
+                w.found.extend(v);
+                w.progress = p;
+                if k == app.cur {
+                    show_walk(app);
+                    app.invalidate();
+                }
+            }
+            // A hidden tab asks again when it is shown.
+            Results::Index(..) if k != app.cur => {}
+            // Never replace the list under a press, drag or open rename field: the drag, click
+            // or rename would act on whatever moved into that row. flush_deferred runs it again.
+            Results::Index(..) if app.busy() => ST.with(|s| {
+                s.borrow_mut().deferred.insert(app.hwnd.0 as isize);
+            }),
+            Results::Index(found, created) => {
+                app.tab_mut().find.total = found.total;
+                let entries = found
+                    .hits
+                    .into_iter()
+                    .enumerate()
+                    .map(|(k, h)| Entry {
+                        name: h.name,
+                        is_dir: h.is_dir,
+                        size: h.size,
+                        modified: h.mtime.max(0) as u64,
+                        created: created.get(k).copied().unwrap_or(0),
+                        attrs: h.attrs,
+                        full: Some(PathBuf::from(h.path)),
+                        shell: None,
+                        origin: None,
+                        sized: false,
+                        label: None,
+                    })
+                    .collect();
+                set_entries(app, entries);
+                app.invalidate();
             }
         }
     });
 }
 
-/// Results for a window. Stale ones (an older query, or the user left the search) are dropped.
-pub fn message(app: &mut App, _w: WPARAM, l: LPARAM) {
-    let reply = unsafe { Box::from_raw(l.0 as *mut Reply) };
-    let current = ST.with(|s| s.borrow().tokens.get(&(app.hwnd.0 as isize)).map(|t| t.1));
-    if current != Some(reply.generation) || !matches!(app.tab().loc, Loc::Search { .. }) {
-        return;
-    }
-    // Never replace the list under a press, drag or open rename field: the drag, click or
-    // rename would act on whatever moved into that row. flush_deferred runs it again.
+/// Brings the list up to what the shown tab's walk has found.
+pub fn show_walk(app: &mut App) {
     if app.busy() {
-        ST.with(|s| s.borrow_mut().deferred.insert(app.hwnd.0 as isize));
         return;
     }
-    let created = reply.created;
-    let entries = reply
-        .hits
-        .into_iter()
-        .enumerate()
-        .map(|(k, h)| Entry {
-            name: h.name,
-            is_dir: h.is_dir,
-            size: h.size,
-            modified: h.mtime.max(0) as u64,
-            created: created.get(k).copied().unwrap_or(0),
-            attrs: h.attrs,
-            full: Some(PathBuf::from(h.path)),
-            shell: None,
-            origin: None,
-            sized: false,
-            label: None,
-        })
-        .collect();
-    set_entries(app, entries);
+    let Some(w) = app.tab_mut().find.running.as_mut().and_then(|r| r.walk.as_mut()).filter(|w| w.fresh) else { return };
+    w.fresh = false;
+    let v = w.found.clone();
+    app.tab_mut().find.total = v.len();
+    set_entries(app, v);
     app.invalidate();
 }
 
-/// A column header was clicked: sort the results in place.
+/// The tab's walk goes on (or is done) while it is hidden: showing it must not start it again.
+pub fn keeps(t: &Tab) -> bool {
+    t.find.running.as_ref().is_some_and(|r| r.walk.is_some())
+}
+
+/// "2 000 z 48 312" when more matches than the list holds.
+pub fn cut(t: &Tab) -> Option<String> {
+    let n = t.entries.len();
+    (matches!(t.loc, Loc::Search { .. }) && n >= LIMIT && t.find.total > n && !keeps(t)).then(|| format!("{} z {}", thousands(n), thousands(t.find.total)))
+}
+
+/// A column header was clicked: sort the results in place, or pick the first ones anew when
+/// there are more than the list holds.
 pub fn resort(app: &mut App) {
+    if cut(app.tab()).is_some() {
+        run(app);
+        return;
+    }
     // A copy: set_entries maps the old selection through the old list.
     let entries = app.tab().entries.clone();
     set_entries(app, entries);
@@ -584,19 +1105,160 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     request_sizes(app);
 }
 
-/// Without the index: the scope folder's own entries whose folded name has every term.
+/// Offscreen renders: the scope folder's own items, without index and thread.
 fn run_listing(app: &mut App, text: &str, scope: Option<&Path>) {
-    let q = fm_fs::fold(text.trim());
-    let terms: Vec<&str> = q.split_whitespace().collect();
     let mut hits = Vec::new();
     if let Some(dir) = scope {
-        for mut e in fsys::list_dir(dir, app.prefs.show_hidden).unwrap_or_default() {
-            let f = fm_fs::fold(&e.name);
-            if !terms.is_empty() && terms.iter().all(|t| f.contains(t)) {
-                e.full = Some(dir.join(&e.name));
-                hits.push(e);
-            }
+        hits = fsys::list_dir(dir, app.prefs.show_hidden).unwrap_or_default();
+        hits.iter_mut().for_each(|e| e.full = Some(dir.join(&e.name)));
+        let q = parse_query(text);
+        hits.retain(|e| !q.is_empty() && q.matches(&e.name, String::new, e.attrs, e.size, e.modified as i64));
+    }
+    app.tab_mut().find.total = hits.len();
+    set_entries(app, hits);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::View;
+
+    fn folder(p: &str) -> Loc {
+        Loc::Folder(PathBuf::from(p))
+    }
+
+    fn query(app: &App) -> Option<(&str, Option<&Path>)> {
+        match &app.tab().loc {
+            Loc::Search { text, scope } => Some((text, scope.as_deref())),
+            _ => None,
         }
     }
-    set_entries(app, hits);
+
+    #[test]
+    fn each_tab_goes_back_to_where_its_own_search_began() {
+        let mut app = App::new(folder(r"X:\start"));
+        app.go(folder(r"X:\a"));
+        app.new_tab(folder(r"X:\b"));
+        // Letter by letter is one step for Back, however much was typed.
+        for s in ["f", "fa", "fak"] {
+            typed(&mut app, s);
+        }
+        app.switch_tab(0);
+        typed(&mut app, "x");
+        typed(&mut app, "xy");
+        assert_eq!(query(&app).unwrap().0, "xy");
+        assert_eq!(pills(&app)[1].1, "„a“");
+        app.switch_tab(1);
+        assert_eq!(pills(&app)[1].1, "„b“");
+        leave(&mut app);
+        assert_eq!(app.tab().loc, folder(r"X:\b"));
+        app.switch_tab(0);
+        app.back();
+        assert_eq!(app.tab().loc, folder(r"X:\a"));
+        // The results are one step forward, and know where they came from.
+        app.forward();
+        assert_eq!(query(&app).unwrap().0, "xy");
+        assert_eq!(app.tab().find.from, Some(folder(r"X:\a")));
+        typed(&mut app, "");
+        assert_eq!(app.tab().loc, folder(r"X:\a"));
+        app.back();
+        assert_eq!(app.tab().loc, folder(r"X:\start"));
+    }
+
+    #[test]
+    fn a_search_from_a_result_has_its_own_beginning() {
+        let mut app = App::new(folder(r"X:\a"));
+        typed(&mut app, "one");
+        app.go(folder(r"X:\a\found"));
+        typed(&mut app, "two");
+        leave(&mut app);
+        assert_eq!(app.tab().loc, folder(r"X:\a\found"));
+        app.back();
+        assert_eq!(query(&app).unwrap().0, "one");
+        leave(&mut app);
+        assert_eq!(app.tab().loc, folder(r"X:\a"));
+        // A saved search of a folder ends in that folder.
+        app.open_search("two".into(), Some(r"X:\saved".into()));
+        leave(&mut app);
+        assert_eq!(app.tab().loc, folder(r"X:\saved"));
+        // One opened in a new tab knows where it was opened.
+        app.new_tab(Loc::Search { text: "x".into(), scope: None });
+        assert_eq!(pills(&app)[1].1, "„saved“");
+    }
+
+    #[test]
+    fn scope_pills_change_the_search() {
+        let mut app = App::new(folder(r"X:\a"));
+        app.offscreen = true;
+        // Not on an indexed drive: the folder itself, not a computer that has no such files.
+        typed(&mut app, "faktura 2026");
+        assert_eq!(query(&app), Some(("faktura 2026", Some(Path::new(r"X:\a")))));
+        pick_pill(&mut app, 0);
+        assert_eq!(query(&app), Some(("faktura 2026", None)));
+        pick_pill(&mut app, 2);
+        assert_eq!(query(&app), Some(("obsah:\"faktura 2026\"", Some(Path::new(r"X:\a")))));
+        assert_eq!(pills(&app).iter().map(|p| p.2).collect::<Vec<_>>(), [false, false, true, false]);
+        pick_pill(&mut app, 1);
+        assert_eq!(query(&app), Some(("faktura 2026", Some(Path::new(r"X:\a")))));
+        // Contents typed by hand have to have a folder.
+        pick_pill(&mut app, 0);
+        typed(&mut app, "obsah:x");
+        assert_eq!(query(&app), Some(("obsah:x", Some(Path::new(r"X:\a")))));
+    }
+
+    #[test]
+    fn a_place_without_a_folder_is_narrowed_in_place() {
+        let mut app = App::new(folder(r"X:\a"));
+        app.offscreen = true;
+        app.go(Loc::Tag(0));
+        let file = |p: &str| Entry { name: p.rsplit('\\').next().unwrap().into(), is_dir: false, size: 1, modified: 0, created: 0, attrs: 0, full: Some(p.into()), shell: None, origin: None, sized: false, label: None };
+        app.tab_mut().entries = vec![file(r"X:\q\plán.txt"), file(r"X:\w\rozpočet.xlsx"), file(r"X:\e\Plány.docx")];
+        let names = |app: &App| app.tab().entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        typed(&mut app, "plan");
+        assert_eq!(names(&app), ["plán.txt", "Plány.docx"]);
+        typed(&mut app, "plan *.txt");
+        assert_eq!(names(&app), ["plán.txt"]);
+        assert!(on(app.tab()) && app.lay.scope.is_some());
+        assert_eq!(app.tab().loc, Loc::Tag(0));
+        // The whole computer, and Back to the place with everything in it.
+        pick_pill(&mut app, 0);
+        assert_eq!(query(&app), Some(("plan *.txt", None)));
+        leave(&mut app);
+        assert!(app.tab().loc == Loc::Tag(0) && !on(app.tab()));
+        // Leaving a narrowed place forgets the text.
+        app.tab_mut().entries = vec![file(r"X:\q\plán.txt")];
+        typed(&mut app, "nic");
+        assert!(names(&app).is_empty());
+        typed(&mut app, "");
+        assert_eq!(names(&app), ["plán.txt"]);
+        typed(&mut app, "nic");
+        app.back();
+        assert!(!on(app.tab()));
+        app.tab_mut().view = View::List;
+    }
+
+    #[test]
+    fn a_walk_ends_when_its_drive_is_removed() {
+        let mut t = Tab::new(Loc::Search { text: "a".into(), scope: Some(r"X:\a".into()) }, View::List);
+        let token = CancelToken::new();
+        t.find.running = Some(Running { token: token.clone(), generation: 99, walk: Some(Walk::default()) });
+        stop_walk(&mut t, r"Y:\");
+        assert!(walking(&t) && !token.is_cancelled());
+        stop_walk(&mut t, r"X:\");
+        assert!(!walking(&t) && token.is_cancelled());
+        assert_ne!(t.find.running.as_ref().unwrap().generation, 99, "late reports are not taken");
+    }
+
+    #[test]
+    fn numbers_and_cut_lists_read_as_czech() {
+        assert_eq!(thousands(48_312), "48\u{a0}312");
+        assert_eq!(thousands(1_234_567), "1\u{a0}234\u{a0}567");
+        assert_eq!(thousands(999), "999");
+        let mut t = Tab::new(Loc::Search { text: "a".into(), scope: None }, View::List);
+        t.entries = vec![Entry { name: "a".into(), is_dir: false, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None }; LIMIT];
+        t.find.total = LIMIT;
+        assert_eq!(cut(&t), None);
+        t.find.total = 48_312;
+        assert_eq!(cut(&t).unwrap(), "2\u{a0}000 z 48\u{a0}312");
+    }
 }

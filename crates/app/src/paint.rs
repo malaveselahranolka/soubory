@@ -138,6 +138,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     status(app, c, &t);
     crate::pick::paint(app, c, &t);
     crate::focus::draw(app, c, &t);
+    crate::suggest::paint(app, c, &t);
     crate::batch::paint(app, c, &t);
     crate::palette::paint(app, c, &t);
     crate::settings::paint(app, c, &t);
@@ -283,7 +284,7 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
     // Caption buttons: Windows draws its own (DwmDefWindowProc) under a window with Mica. A ground
     // of the app's own (glass, high contrast) covers those, so lookalikes are drawn, and also
     // offscreen, so screenshots stay whole. Clicks are Windows' in every case.
-    for (k, r) in l.caption.iter().enumerate().filter(|_| app.offscreen || !app.mica) {
+    for (k, r) in l.caption.iter().enumerate().filter(|_| app.full.is_none() && (app.offscreen || !app.mica)) {
         let cap = [Cap::Min, Cap::Max, Cap::Close][k];
         let hit = Hit::Caption(cap);
         let hot = app.hover == hit;
@@ -393,21 +394,16 @@ pub fn sidebar_height(app: &App) -> f32 {
 
 // ---- search scope bar ------------------------------------------------------------------------------
 
-/// The scope pills: "Tento počítač" and, when the search started in a folder, that folder.
-fn scope_pills(app: &App, c: Option<&Canvas>) -> Vec<(Rect, String, bool)> {
+/// The scope pills (search::pills); the filter menu's stands apart, with an arrow.
+fn scope_pills(app: &App, c: &Canvas) -> Vec<(Rect, String, bool)> {
     let Some(bar) = app.lay.scope else { return Vec::new() };
-    let Loc::Search { scope, .. } = &app.tab().loc else { return Vec::new() };
-    let mut labels = vec![("Tento počítač".to_string(), scope.is_none())];
-    if let Some(f) = app.search_prev.as_ref().and_then(|l| l.folder()) {
-        labels.push((format!("„{}“", fsys::display_name(f)), scope.as_deref() == Some(f)));
-    }
     let mut x = bar.x + 16.0 + 52.0;
-    labels
+    crate::search::pills(app)
         .into_iter()
-        .map(|(label, on)| {
-            // Without a canvas (hit testing) use a width estimate that matches Font::Small closely.
-            let tw = c.map(|c| c.measure(&label, Font::Small)).unwrap_or(label.chars().count() as f32 * 6.6);
-            let r = Rect::new(x, bar.cy() - 12.0, (tw + 20.0).min(320.0), 24.0);
+        .map(|(pill, label, on)| {
+            let menu = if pill == crate::search::Pill::Filter { 14.0 } else { 0.0 };
+            x += menu;
+            let r = Rect::new(x, bar.cy() - 12.0, (c.measure(&label, Font::Small) + 20.0).min(320.0) + menu, 24.0);
             x = r.r() + 6.0;
             (r, label, on)
         })
@@ -424,11 +420,11 @@ pub fn scope_hit(app: &App, x: f32, y: f32) -> Hit {
 }
 
 fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
-    if !matches!(app.tab().loc, Loc::Search { .. }) {
+    if !crate::search::on(app.tab()) {
         return crate::placebar::draw(app, c, t, bar);
     }
     c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
-    let pills = scope_pills(app, Some(c));
+    let pills = scope_pills(app, c);
     *app.scope_rects.borrow_mut() = pills.iter().map(|p| p.0).collect();
     for (k, (r, label, on)) in pills.iter().enumerate() {
         if *on {
@@ -437,10 +433,16 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
             c.round(*r, 6.0, t.hover);
         }
         let ink = if *on && t.mode == Mode::HighContrast { t.on_accent } else if *on { t.ink } else { t.ink2 };
-        c.text(label, r.inset(10.0, 0.0), Font::Small, ink, Align::Center);
+        if k + 1 == pills.len() {
+            c.text(label, Rect::new(r.x + 10.0, r.y, r.w - 24.0, r.h), Font::Small, ink, Align::Start);
+            c.icon(crate::phosphor::Ico::CaretDown, crate::phosphor::Weight::Bold, Rect::new(r.r() - 20.0, r.y, 12.0, r.h), 9.0, ink);
+        } else {
+            c.text(label, r.inset(10.0, 0.0), Font::Small, ink, Align::Center);
+        }
     }
-    if let Some(s) = crate::search::status() {
-        c.text(&s, Rect::new(bar.r() - 260.0, bar.y, 244.0, bar.h), Font::Caption, t.ink3, Align::End);
+    let left = pills.last().map_or(bar.x, |p| p.0.r()) + 12.0;
+    if let Some(s) = crate::search::status(app).filter(|_| bar.r() - 16.0 - left > 60.0) {
+        c.text(&s, Rect::new(left, bar.y, bar.r() - 16.0 - left, bar.h), Font::Caption, t.ink3, Align::End);
     }
     c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
 }
@@ -609,16 +611,7 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
 // ---- tabs -----------------------------------------------------------------------------------------
 
 fn tab_rects(app: &App, r: Rect) -> (Vec<Rect>, Rect) {
-    let plus = r.right(36.0);
-    let area = r.cut_right(36.0);
-    let n = app.tabs.len() as f32;
-    let w = area.w / n;
-    (
-        (0..app.tabs.len())
-            .map(|k| Rect::new(area.x + w * k as f32, r.y, w, r.h))
-            .collect(),
-        plus,
-    )
+    crate::tabs::rects(app, r)
 }
 
 pub fn tab_hit(app: &App, x: f32, y: f32) -> Hit {
@@ -628,6 +621,9 @@ pub fn tab_hit(app: &App, x: f32, y: f32) -> Hit {
     let (rects, plus) = tab_rects(app, r);
     if plus.contains(x, y) {
         return Hit::NewTab;
+    }
+    if crate::tabs::list_hit(app, r, x, y) {
+        return Hit::TabList;
     }
     for (k, tr) in rects.iter().enumerate() {
         if tr.contains(x, y) {
@@ -652,7 +648,8 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     };
     c.round_corners(r, [radius, 0.0, 0.0, 0.0], strip, None);
     let (rects, plus) = tab_rects(app, r);
-    for (k, tr) in rects.iter().enumerate() {
+    let clipped = crate::tabs::clip(app, c, r);
+    for (k, tr) in crate::tabs::shown(app, &rects) {
         let active = k == app.cur;
         if active {
             c.fill(*tr, t.card);
@@ -667,7 +664,7 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
         let title = app.tabs[k].loc.title();
         c.text(
             &title,
-            tr.inset(32.0, 0.0),
+            crate::tabs::label(*tr, app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k)),
             if active { Font::Small } else { Font::Small },
             if active { t.ink } else { t.ink2 },
             Align::Center,
@@ -680,6 +677,10 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
             c.icon(g::TAB_CLOSE, crate::phosphor::Weight::Bold, x, 10.0, t.ink2);
         }
     }
+    if clipped {
+        c.pop_clip();
+        crate::tabs::paint_list(app, c, t, r);
+    }
     if app.hover == Hit::NewTab {
         c.round(plus.center(26.0, 24.0), 5.0, t.hover);
     }
@@ -691,7 +692,8 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
 fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     let Some(g) = &t.glass else { return };
     let (rects, plus) = tab_rects(app, r);
-    for (k, tr) in rects.iter().enumerate() {
+    let clipped = crate::tabs::clip(app, c, r);
+    for (k, tr) in crate::tabs::shown(app, &rects) {
         let cap = Rect::new(tr.x + if k == 0 { 6.0 } else { 2.0 }, tr.y + 5.0, tr.w - if k == 0 { 8.0 } else { 4.0 }, tr.h - 7.0);
         let active = k == app.cur;
         let hot = app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k);
@@ -700,7 +702,7 @@ fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
         } else if hot {
             c.round(cap, cap.h / 2.0, t.hover);
         }
-        c.text(&app.tabs[k].loc.title(), cap.inset(30.0, 0.0), Font::Small, if active { t.ink } else { t.ink2 }, Align::Center);
+        c.text(&app.tabs[k].loc.title(), if tr.w < 180.0 { crate::tabs::label(cap, hot) } else { cap.inset(30.0, 0.0) }, Font::Small, if active { t.ink } else { t.ink2 }, Align::Center);
         if hot {
             let x = tr.left(28.0).center(18.0, 18.0).offset(6.0, 1.5);
             if app.hover == Hit::TabClose(k) {
@@ -708,6 +710,10 @@ fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
             }
             c.icon(g::TAB_CLOSE, crate::phosphor::Weight::Bold, x, 10.0, t.ink2);
         }
+    }
+    if clipped {
+        c.pop_clip();
+        crate::tabs::paint_list(app, c, t, r);
     }
     let p = plus.center(26.0, 26.0).offset(0.0, 1.5);
     if app.hover == Hit::NewTab {
@@ -1108,7 +1114,17 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Začněte psát".into(),
             "Hledá se v názvech všech souborů na discích.".into(),
         ),
-        (None, Loc::Search { scope: None, .. }) if crate::search::status().is_some() => (
+        (None, Loc::Search { scope: None, text }) if crate::filters::has_contents(text) => (
+            g::SEARCH,
+            "Vyberte složku".into(),
+            "Obsah souborů se prohledává vždy v jedné složce a jejích podsložkách.".into(),
+        ),
+        (None, Loc::Search { .. }) if crate::search::walking(tab) => (
+            g::SEARCH,
+            "Prohledávám…".into(),
+            "Co se najde, ukáže se hned.".into(),
+        ),
+        (None, Loc::Search { scope: None, .. }) if crate::search::indexing().is_some() => (
             g::SEARCH,
             "Zatím nic".into(),
             "Disk se ještě indexuje, výsledky se doplní samy.".into(),
@@ -1123,6 +1139,11 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             let (title, hint) = crate::app::waiting_text(tab);
             (g::SEARCH, title.into(), hint.into())
         }
+        (None, _) if crate::search::on(tab) => (
+            g::SEARCH,
+            "Nic nenalezeno".into(),
+            "Zkuste kratší nebo jiný výraz.".into(),
+        ),
         (None, Loc::Shell { id, .. }) if crate::shellns::is_recycle_bin(id) => (
             g::EMPTY,
             "Koš je prázdný".into(),
@@ -1436,6 +1457,9 @@ pub fn slider_set(app: &mut App, x: f32) {
 }
 
 pub fn status_hit(app: &App, x: f32, y: f32) -> Hit {
+    if crate::win::path_editing(app) {
+        return Hit::PathBar;
+    }
     if app.tab().view == View::Icons && slider_rect(app).inset(-4.0, 0.0).contains(x, y) {
         return Hit::IconSlider;
     }
@@ -1445,7 +1469,7 @@ pub fn status_hit(app: &App, x: f32, y: f32) -> Hit {
     }
     (0..crumbs.len().saturating_sub(1))
         .find(|&k| chevron_rect(crumbs[k].0).contains(x, y))
-        .map_or(Hit::None, Hit::CrumbMenu)
+        .map_or(Hit::PathBar, Hit::CrumbMenu)
 }
 
 /// The chevron after a crumb; it opens the folder's subfolders.
@@ -1464,6 +1488,9 @@ pub fn chevron_anchor(app: &App, k: usize) -> Option<(f32, f32)> {
 fn status(app: &App, c: &mut Canvas, t: &Theme) {
     let s = app.lay.status;
     c.hline(s.x, s.r(), s.y, t.edge);
+    if crate::address::paint(app, c, t) {
+        return;
+    }
     let crumbs = crumb_layout(app);
     let last = crumbs.len().saturating_sub(1);
     for (k, (r, _, name)) in crumbs.iter().enumerate() {
@@ -1521,12 +1548,14 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     );
 }
 
-/// A note for three seconds after it is set, the item count otherwise.
+/// The message or the item count.
 fn status_line(app: &App) -> String {
-    match &app.status_note {
-        Some((note, at)) if at.elapsed().as_secs_f32() < 3.0 => note.clone(),
-        _ => status_text(app),
-    }
+    status_message(app).unwrap_or_else(|| status_text(app))
+}
+
+/// A slow lookup under way, or a note for three seconds after it is set.
+pub fn status_message(app: &App) -> Option<String> {
+    crate::address::waiting(app).or_else(|| app.status_note.as_ref().filter(|(_, at)| at.elapsed().as_secs_f32() < 3.0).map(|n| n.0.clone()))
 }
 
 pub fn status_text(app: &App) -> String {
@@ -1565,7 +1594,7 @@ pub fn status_text(app: &App) -> String {
             format!("Vybráno {sel} z {n}")
         }
     } else {
-        items(n)
+        crate::search::cut(tab).map_or_else(|| items(n), |s| format!("{s} položek"))
     };
     // Free space is read on every paint: never for network paths, whose server may not answer.
     match tab.loc.folder().filter(|p| !fsys::is_remote(p)).and_then(fsys::disk_space) {

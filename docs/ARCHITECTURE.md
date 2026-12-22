@@ -398,7 +398,7 @@ Preconditions:
 - **Breadcrumb and known-folder resolver:** the hook gives the exact folder.
 - **Trigrams:** a memmem scan is enough. Revisit if the M4a numbers fail.
 - **`trash`, `notify`, `walkdir`, `jwalk`, `rkyv`, `bincode`, `memmap2`, `criterion`:** IFileOperation, Win32, std and ignored tests cover these.
-- **Content search, regex, `size:`/`date:`:** not requested.
+- **Regex in searches:** not requested. (Content search and the `size:`/`date:`/`kind:` filters came in 2026-12: `contents.rs`, `fm-index/src/query.rs`.)
 - **Ctrl+Z:** the Recycle Bin covers deletes.
 - **Dark mode, Mica, thumbnails, tags, icon/gallery views:** these come with the redesign.
 - **Network drives:** RDCW is unreliable over SMB.

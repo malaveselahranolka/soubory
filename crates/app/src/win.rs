@@ -21,14 +21,18 @@ use windows::{
     core::*,
 };
 
+mod dev;
 mod edits;
+mod full;
 mod watch;
 pub use edits::*;
+pub use full::*;
 pub use watch::*;
 
 pub const WM_APP_FS: u32 = WM_APP + 10;
 pub const WM_APP_THUMB: u32 = WM_APP + 11;
-pub const WM_APP_SEARCH: u32 = WM_APP + 12;
+/// Search results (hub, search.rs).
+pub const WM_APP_RESULTS: u32 = WM_APP + 56;
 /// Folder sizes from the index (search.rs).
 pub const WM_APP_SIZES: u32 = WM_APP + 18;
 /// An action a UI Automation client asked for (uia.rs).
@@ -41,9 +45,11 @@ pub const WM_APP_DRIVES: u32 = WM_APP + 16;
 const WM_APP_OPS_IDLE: u32 = WM_APP + 17;
 /// Open the command lines other launches handed over (PENDING).
 const WM_APP_OPEN: u32 = WM_APP + 20;
+/// What a handed-over command line names has been found (hub): lparam = (window asked for, target).
+const WM_APP_FOUND: u32 = WM_APP + 55;
 /// `fm --quit` from another process (hub).
 const WM_APP_QUIT: u32 = WM_APP + 22;
-/// Open the pickers other apps' Open dialogs asked for (PICKS).
+/// Open the picker another app's Open dialog asked for (lparam: pick::start_soon).
 const WM_APP_PICK: u32 = WM_APP + 23;
 /// Phones, network locations: 0 may have changed, 1 did.
 pub const WM_APP_DEVICES: u32 = WM_APP + 60;
@@ -167,7 +173,7 @@ const TIMER_NOTE: usize = 2;
 /// A close that came during a menu, drag or shell dialog, tried again (nested()).
 const TIMER_CLOSE: usize = 3;
 /// A picker checks that its host still waits (pick::tick).
-const TIMER_PICK: usize = 0xE3;
+pub const TIMER_PICK: usize = 0xE3;
 const EDIT_SEARCH: usize = 100;
 const EDIT_RENAME: usize = 101;
 const EDIT_PATH: usize = 102;
@@ -197,6 +203,8 @@ struct Edit {
     brush: HBRUSH,
     bg: COLORREF,
     fg: COLORREF,
+    /// The scale its font was made for.
+    scale: f32,
 }
 
 struct StopEvent(HANDLE);
@@ -252,6 +260,17 @@ pub fn app_of(hwnd: HWND) -> *mut App {
 
 pub fn windows() -> Vec<HWND> {
     WINDOWS.with(|w| w.borrow().iter().map(|&h| HWND(h as *mut c_void)).collect())
+}
+
+/// [`app_of`] for a window whose App nobody up the stack holds.
+pub fn app_at(hwnd: HWND) -> Option<&'static mut App> {
+    unsafe { app_of(hwnd).as_mut() }
+}
+
+/// The fm window at this point of the screen, if one is on top there.
+pub fn main_window_at(pt: POINT) -> Option<HWND> {
+    let h = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
+    windows().into_iter().find(|&w| w == h)
 }
 
 /// Runs `f` on every open window's App (prefs and favorites changes, index events).
@@ -466,12 +485,10 @@ unsafe extern "system" fn door_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2)
                 };
                 let Some(req) = fm_dialog_shim::proto::Request::decode(words) else { return LRESULT(0) };
-                let Ok(mut p) = PICKS.lock() else { return LRESULT(0) };
                 if QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
                     return LRESULT(0);
                 }
-                p.push(req.pipe);
-                let _ = PostMessageW(hub, WM_APP_PICK, WPARAM(0), LPARAM(0));
+                crate::pick::start_soon(req.pipe, HUB_ANY.load(std::sync::atomic::Ordering::SeqCst), WM_APP_PICK);
                 LRESULT(fm_dialog_shim::proto::ACK)
             }
             _ => LRESULT(0),
@@ -531,7 +548,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
             watch_drives(h);
             let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(h);
             crate::shell::clipboard_changed();
-            crate::health::start(h, resident);
+            crate::health::start(h);
         }
         // A test run may open a door under its own class: the resident's way into fm, tested.
         let dev_door = std::env::args().skip_while(|a| a != "--dev-door").nth(1);
@@ -561,9 +578,16 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         // After OleInitialize: shell places (`::{…}`, `shell:`) parse through COM.
         let first = match pick {
             Some(pipe) => crate::pick::start(pipe),
-            None if background => None,
-            None => open_target(crate::target::parse(raw, cwd), None),
+            None if background => crate::session::at_logon(),
+            None if raw.trim() == "--restore" => crate::session::resume(),
+            None => (raw.trim().is_empty() || crate::session::dev())
+                .then(crate::session::start)
+                .flatten()
+                .or_else(|| open_target(crate::target::parse_soon(raw, cwd), None)),
         };
+        if resident {
+            crate::session::register();
+        }
         if first.is_none() && !resident {
             return 1;
         }
@@ -641,8 +665,6 @@ static RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// thread: (sender's folder, line).
 static PENDING: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// Pipes of pick requests the door took (fm_dialog_shim), opened by WM_APP_PICK on the UI thread.
-static PICKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// The process ends once no window is left, unless resident; a copy or move still running keeps
 /// it (windowless) until it ends.
@@ -672,6 +694,7 @@ pub fn quit_all(_: &mut App) {
 
 fn quit_everything() {
     RESIDENT.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::session::end(false);
     let open = windows();
     for &h in &open {
         unsafe {
@@ -714,6 +737,17 @@ pub fn open_target(t: crate::target::Target, near: Option<HWND>) -> Option<HWND>
     }
 }
 
+/// Another program sends this window to a place (the shell's window list).
+pub fn navigate(app: &mut App, text: String) {
+    use crate::target::Target;
+    let cwd = app.tab().loc.folder().map(Path::to_path_buf).unwrap_or_default();
+    crate::bg::run(app, move || crate::target::parse_soon(&text, &cwd), |app, t| match t {
+        Target::Open { loc, select } => app.go_select(loc, select),
+        Target::Explorer(a) => launch_explorer(&a),
+        Target::Missing(m) => app.note(&m),
+    });
+}
+
 /// A folder another app opened, as a tab of `near` (the user's choice). False when it needs a
 /// window after all: nothing was named, or that window is a picker or inside a menu or a drag.
 fn open_as_tab(t: &crate::target::Target, near: Option<HWND>) -> bool {
@@ -722,7 +756,10 @@ fn open_as_tab(t: &crate::target::Target, near: Option<HWND>) -> bool {
     if !app.prefs.open_in_tab || app.pick.is_some() || app.sheet_open() || app.busy() || DEPTH.with(|d| d.get()) > 0 {
         return false;
     }
-    app.new_tab(loc.clone());
+    match app.tabs.iter().position(|t| t.loc == *loc) {
+        Some(i) => app.switch_tab(i),
+        None => app.new_tab(loc.clone()),
+    }
     if select.is_some() {
         app.reload(select.as_deref());
     }
@@ -803,6 +840,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         let mut app = Box::new(App::new(loc));
         crate::win::trace("app_new");
         crate::prefs::load(&mut app);
+        app.prefs.window = crate::session::place().or(app.prefs.window);
         // Its listing (file types, hidden files) and layout (bottom bar) follow from the request.
         let select = pick.as_ref().map(|p| p.req.name.clone()).filter(|n| !n.is_empty());
         if let Some(p) = pick {
@@ -1059,6 +1097,10 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 crate::search::index_event(w, l);
                 Some(LRESULT(0))
             }
+            WM_APP_RESULTS => {
+                crate::search::arrived(l);
+                Some(LRESULT(0))
+            }
             crate::bg::WM_APP_BG => {
                 crate::bg::arrived(w, l);
                 Some(LRESULT(0))
@@ -1072,15 +1114,40 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 Some(LRESULT(0))
             }
             WM_APP_OPEN => {
+                let mut pending = PENDING.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+                if pending.iter().any(|p| p.1.trim() == "--restore") {
+                    pending.retain(|p| p.1.trim() != "--restore");
+                    crate::session::resume();
+                }
+                // Looked up off this thread; the guard keeps a process without windows until the
+                // answer has been posted.
+                let guard = OpGuard::new();
+                std::thread::spawn(move || {
+                    let _guard = guard;
+                    let com = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).is_ok();
+                    for (cwd, raw) in pending {
+                        // Without a place (Win+E) a window is asked for.
+                        let found = Box::into_raw(Box::new((raw.trim().is_empty(), crate::target::parse_soon(&raw, &cwd))));
+                        let hub = HWND(HUB_ANY.load(std::sync::atomic::Ordering::SeqCst) as *mut c_void);
+                        if PostMessageW(Some(hub), WM_APP_FOUND, WPARAM(0), LPARAM(found as isize)).is_err() {
+                            drop(Box::from_raw(found));
+                        }
+                    }
+                    if com {
+                        windows::Win32::System::Com::CoUninitialize();
+                    }
+                });
+                Some(LRESULT(0))
+            }
+            WM_APP_FOUND => {
                 let near = GetForegroundWindow();
                 let near = if app_of(near).is_null() { windows().last().copied() } else { Some(near) };
-                let pending = PENDING.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
-                for (cwd, raw) in pending {
-                    let t = crate::target::parse(&raw, &cwd);
-                    // Without a place (Win+E) a window is asked for.
-                    if raw.trim().is_empty() || !open_as_tab(&t, near) {
-                        open_target(t, near);
-                    }
+                let (window, t) = *Box::from_raw(l.0 as *mut (bool, crate::target::Target));
+                if window && crate::session::start().is_some() {
+                    return Some(LRESULT(0));
+                }
+                if window || !open_as_tab(&t, near) {
+                    open_target(t, near);
                 }
                 Some(LRESULT(0))
             }
@@ -1096,10 +1163,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 Some(LRESULT(0))
             }
             WM_APP_PICK => {
-                let picks = PICKS.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
-                for pipe in picks {
-                    crate::pick::start(&pipe);
-                }
+                crate::pick::opened(l);
                 Some(LRESULT(0))
             }
             // Restart Manager (an installer) asks to close the app: not while a copy runs.
@@ -1119,6 +1183,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     for_each_app(|a| {
                         crate::prefs::save(a);
                     });
+                    crate::session::end(true);
                     crate::search::stop();
                     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
                     PostQuitMessage(0);
@@ -1174,6 +1239,10 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         windows::Win32::System::Com::CoUninitialize();
                     }
                 });
+                Some(LRESULT(0))
+            }
+            WM_TIMER if w.0 == crate::session::TIMER => {
+                crate::session::tick();
                 Some(LRESULT(0))
             }
             WM_TIMER => {
@@ -1336,6 +1405,13 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             None => ("", step),
         };
         let (ctrl, shift) = (mods.contains("ctrl"), mods.contains("shift"));
+        if dev::step(app, step, &mut log) {
+            if !pump(50) {
+                alive = false;
+                break;
+            }
+            continue;
+        }
         if let Some(n) = step.strip_prefix("sel:").and_then(|n| n.parse::<usize>().ok()) {
             if n < app.tab().entries.len() {
                 app.tab_mut().sel.select_only(n);
@@ -1374,7 +1450,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             let pane = |p: &crate::views::Pane| format!("{}:{}{}{}", p.dir.file_name().unwrap_or_default().to_string_lossy(), p.entries.len(), if p.since.is_some() { " loading" } else { "" }, p.error.as_deref().unwrap_or_default());
             log += &format!("{} {:?} n={} loading={} waiting={} says={:?} error={:?} left={:?} right={:?} title={} took={:?} req={:?} watch=[{}]\n", since_start_ms(), t.loc, t.entries.len(), t.loading, t.waiting, crate::app::waiting_text(t).0, t.error, t.cols_left.iter().map(pane).collect::<Vec<_>>(), t.col_right.as_ref().map(pane), t.loc.title(), t.took, t.req.as_ref().map(|r| r.id), watch_state(app));
         } else if cfg!(debug_assertions) && (step.starts_with("sidemenu:") || step.starts_with("tabmenu:") || step.starts_with("chevron:") || step.starts_with("crumbmenu:")) {
-            // sidemenu:LABEL:MS[:PICK], tabmenu:N:MS…, crumbmenu:N:MS…
+            // sidemenu:LABEL:MS[:PICK], tabmenu:N:MS…, crumbmenu:N:MS… (N "-": beside them)
             #[cfg(debug_assertions)]
             {
                 let mut it = step.splitn(3, ':');
@@ -1391,8 +1467,8 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                         crate::shell::sidebar_menu(app, k.unwrap_or(0), pt)
                     }
                     "chevron" => crate::shell::crumb_menu(app, what.parse().unwrap_or(0)),
-                    "tabmenu" => crate::shell::tab_menu(app, what.parse().unwrap_or(0), pt),
-                    _ => crate::shell::crumb_place_menu(app, what.parse().unwrap_or(0), pt),
+                    "tabmenu" => crate::tabs::menu(app, what.parse().ok(), pt),
+                    _ => crate::shell::path_menu(app, what.parse().ok(), pt),
                 }
                 log += &format!("{step}\n{}", crate::shell::menudev::log());
             }
@@ -1741,6 +1817,7 @@ pub fn set_title(app: &App) {
     }
     // Every navigation and tab switch passes here.
     crate::shellwin::sync(app);
+    crate::session::touch();
     let t = wide(&app.tab().loc.title());
     unsafe {
         let _ = SetWindowTextW(app.hwnd, PCWSTR(t.as_ptr()));
@@ -1761,6 +1838,7 @@ pub fn caption(app: &mut App, c: Cap) {
             Cap::Min => {
                 let _ = ShowWindow(app.hwnd, SW_MINIMIZE);
             }
+            Cap::Max if app.full.is_some() => toggle_full(app),
             Cap::Max => {
                 let _ = ShowWindow(
                     app.hwnd,
@@ -1798,6 +1876,26 @@ pub fn to_screen(app: &App, x: f32, y: f32) -> POINT {
         let _ = ClientToScreen(app.hwnd, &mut p);
     }
     p
+}
+
+pub fn to_client(app: &App, mut p: POINT) -> (f32, f32) {
+    unsafe {
+        let _ = ScreenToClient(app.hwnd, &mut p);
+    }
+    (p.x as f32 / app.scale, p.y as f32 / app.scale)
+}
+
+/// Puts a window made from a tab of `from` under the pointer, as big as that window is when not
+/// maximized, with its top edge on the monitor.
+pub fn place_at(from: &App, app: &App, p: POINT) {
+    let Some(([l, t, r, b], _)) = crate::prefs::placement(from) else { return };
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let (dx, dy) = ((160.0 * app.scale) as i32, (24.0 * app.scale) as i32);
+        let y = (p.y - dy).clamp(mi.rcWork.top, (mi.rcWork.bottom - 2 * dy).max(mi.rcWork.top));
+        let _ = SetWindowPos(app.hwnd, None, p.x - dx, y, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 /// Ctrl+N: a new window on the same folder (Explorer), in this process.
@@ -1868,7 +1966,7 @@ fn xy(l: LPARAM, scale: f32) -> (f32, f32) {
     (x / scale, y / scale)
 }
 
-fn mods() -> (bool, bool, bool) {
+pub fn mods() -> (bool, bool, bool) {
     unsafe {
         (
             GetKeyState(VK_CONTROL.0 as i32) < 0,
@@ -1980,6 +2078,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::shellwin::explorer_restarted(app);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            WM_NCCALCSIZE if wparam.0 != 0 && app.full.is_some() => LRESULT(0),
+            WM_NCHITTEST if app.full.is_some() => LRESULT(HTCLIENT as isize),
             WM_NCCALCSIZE if wparam.0 != 0 => {
                 // Keep the side and bottom resize frames, drop the caption: the client area
                 // starts at the window top, under Windows' caption buttons. Also when maximized:
@@ -2033,8 +2133,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     ((lparam.0 >> 16) & 0xFFFF) as u32,
                 );
                 if w > 0 && h > 0 {
-                    app.maximized = wparam.0 == SIZE_MAXIMIZED as usize;
-                    app.top_inset = if app.maximized { frame_thickness(hwnd).1 as f32 / app.scale } else { 0.0 };
+                    app.maximized = wparam.0 == SIZE_MAXIMIZED as usize || app.full.is_some();
+                    app.top_inset = if app.maximized && app.full.is_none() { frame_thickness(hwnd).1 as f32 / app.scale } else { 0.0 };
                     app.w = w as f32 / app.scale;
                     app.h = h as f32 / app.scale;
                     // Room for Windows' caption buttons, whose size depends on DPI and state.
@@ -2044,11 +2144,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     {
                         app.caption_w = (b.right - b.left) as f32 / app.scale;
                     }
+                    if app.full.is_some() {
+                        app.caption_w = 0.0;
+                    }
                     if let Some(g) = app.gfx.as_mut() {
                         g.resize(w, h);
                     }
                     if edit_of(app.hwnd, EditKind::Rename).is_some() {
-                        commit_rename(app, false);
+                        end_rename(app);
                     }
                     app.relayout();
                     paint_now(app);
@@ -2080,12 +2183,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_ACTIVATE => {
                 app.active = (wparam.0 & 0xFFFF) != WA_INACTIVE as usize;
+                activated();
                 app.invalidate();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_SETFOCUS => {
-                if app.focus == Focus::Search {
-                    if let Some((h, _)) = edit_of(app.hwnd, EditKind::Search) {
+                let field = if path_editing(app) { EditKind::Path } else { EditKind::Search };
+                if app.focus == Focus::Search || field == EditKind::Path {
+                    if let Some((h, _)) = edit_of(app.hwnd, field) {
                         let _ = SetFocus(Some(h));
                     }
                 }
@@ -2105,14 +2210,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let (ctrl, shift, _) = mods();
                 // Same for a click on an item (it would select or drag whatever moved there).
                 if renaming(app) && matches!(app.hit(x, y), Hit::Row(_) | Hit::Group(_) | Hit::Empty | Hit::ColRow(..) | Hit::ColEmpty(_)) {
-                    end_rename(app);
+                    // A name that cannot be used keeps its field: the click only says so.
+                    commit_rename(app, false);
                     // Nor does a double-click begun with it.
                     app.eat_dblclk = true;
                     return LRESULT(0);
                 }
                 app.down_on_row = matches!(app.hit(x, y), Hit::Row(_));
                 SetCapture(hwnd);
-                if !matches!(app.hit(x, y), Hit::Search)
+                if !matches!(app.hit(x, y), Hit::Search | Hit::Suggest(_)) && !(path_editing(app) && app.hit(x, y) == Hit::PathBar)
                     && GetFocus() != Some(hwnd).unwrap_or_default()
                 {
                     let _ = SetFocus(Some(hwnd));
@@ -2217,7 +2323,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let _ = ScreenToClient(hwnd, &mut p);
                 if msg == WM_MOUSEWHEEL {
                     if edit_of(app.hwnd, EditKind::Rename).is_some() {
-                        commit_rename(app, false);
+                        end_rename(app);
                     }
                     let (ctrl, _, _) = mods();
                     app.wheel(p.x as f32 / app.scale, p.y as f32 / app.scale, delta, ctrl);
@@ -2250,8 +2356,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 LRESULT(0)
             }
             WM_SYSCHAR => {
-                // Swallow Alt+letter beeps for our own shortcuts (Alt+D).
-                if wparam.0 as u8 as char == 'd' || wparam.0 as u8 as char == 'D' {
+                // No beeps for our own shortcuts (Alt+D, Alt+P); only Alt+Space is Windows'.
+                if wparam.0 != 32 {
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2275,10 +2381,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         crate::palette::filter(app, &t);
                     }
                 }
+                if id == EDIT_PATH && code == EN_CHANGE && !app.address.filling {
+                    let t = field_text(app, crate::history::Kind::Address);
+                    crate::suggest::typed(app, &t);
+                }
                 if id == EDIT_SEARCH && code == EN_CHANGE {
                     if let Some((h, _)) = edit_of(app.hwnd, EditKind::Search) {
                         let t = edit_text(h);
                         if t != app.search_text {
+                            crate::suggest::close(app);
                             search_changed(app, t);
                         }
                     }
@@ -2334,6 +2445,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         app.invalidate();
                     }
                     crate::droptarget::TIMER => crate::droptarget::tick(app),
+                    crate::address::TIMER => crate::address::tick(app),
+                    TIMER_SLOW => slow_tick(app),
+                    crate::tabs::TIMER => crate::tabs::held(app),
                     _ => crate::shell::timer(app, wparam.0),
                 }
                 LRESULT(0)
@@ -2352,10 +2466,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
                 rearm(app);
                 LRESULT(1)
-            }
-            WM_APP_SEARCH => {
-                crate::search::message(app, wparam, lparam);
-                LRESULT(0)
             }
             WM_APP_SIZES => {
                 crate::search::sizes_message(app, lparam);
@@ -2389,9 +2499,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     SetTimer(Some(hwnd), TIMER_CLOSE, 200, None);
                     return LRESULT(0);
                 }
+                if crate::pick::closing(app) {
+                    return LRESULT(0);
+                }
                 crate::quicklook::close();
                 crate::prefs::save(app);
-                crate::pick::closing(app);
+                crate::tabs::window_closing(app);
+                crate::session::closing(app);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }

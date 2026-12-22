@@ -31,11 +31,13 @@ pub fn sidebar_menu(app: &mut App, i: usize, pt: POINT) {
     }
 }
 
-/// Right-click on crumb `k` of the path bar.
-pub fn crumb_place_menu(app: &mut App, k: usize, pt: POINT) {
-    if let Some(loc) = crate::paint::crumb_path(app, k) {
-        place_menu(app, loc, false, None, pt);
+/// Right-click on crumb `k` of the path bar; None: on its free part, for the whole path.
+pub fn path_menu(app: &mut App, k: Option<usize>, pt: POINT) {
+    if crate::win::path_editing(app) {
+        return;
     }
+    let loc = k.and_then(|k| crate::paint::crumb_path(app, k)).unwrap_or_else(|| app.tab().loc.clone());
+    place_menu(app, loc, false, None, pt);
 }
 
 fn is_root(p: &Path) -> bool {
@@ -52,17 +54,25 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
     let network = gone || drive.as_ref().is_some_and(|p| fsys::is_remote(p));
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        append(m, C_OPEN, "Otevřít", false, true);
+        if side.is_some() || loc != app.tab().loc {
+            append(m, C_OPEN, "Otevřít", false, true);
+        }
         append(m, C_NEW_TAB, "Otevřít v nové kartě", false, true);
         if own {
             append(m, C_OPEN_WINDOW, "Otevřít v novém okně", false, true);
         }
         sep(m);
-        if let Some(p) = loc.folder() {
+        // As in Explorer: a path for other programs is quoted, an address is what the field takes.
+        let address = side.is_none().then(|| crate::address::of(&loc)).unwrap_or_default();
+        if !address.is_empty() {
+            append(m, C_COPY_PATH, "Kopírovat adresu", false, true);
+        } else if loc.folder().is_some() {
             append(m, C_COPY_PATH, "Kopírovat cestu", false, true);
-            if side.is_none() {
-                append(m, C_GOTO, "Upravit cestu\tCtrl+L", false, true);
-            }
+        }
+        if side.is_none() {
+            append(m, C_GOTO, "Upravit adresu\tCtrl+L", false, true);
+        }
+        if let Some(p) = loc.folder() {
             let fav = app.prefs.favorites.contains(&p.to_path_buf());
             // Any other row of the sidebar is there already.
             if fav || side.is_none() {
@@ -70,7 +80,7 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
             }
         }
         match &loc {
-            Loc::Search { .. } => append(m, C_REMOVE_SEARCH, "Odebrat z postranního panelu", false, own),
+            Loc::Search { .. } if side.is_some() => append(m, C_REMOVE_SEARCH, "Odebrat z postranního panelu", false, own),
             Loc::Recents => append(m, C_CLEAR_RECENT, "Vymazat historii…", false, own),
             _ if bin => append(m, C_EMPTY_BIN, "Vysypat koš…", false, own),
             _ => {}
@@ -94,6 +104,13 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
         if !gone && (loc.folder().is_some() || matches!(loc, Loc::Shell { .. })) {
             append(m, C_PROPS, "Vlastnosti", false, true);
         }
+        // Parents with no room on a narrow path bar, the nearest ones.
+        let mut hidden = if side.is_none() { crate::address::hidden_parents(app) } else { Vec::new() };
+        hidden.drain(..hidden.len().saturating_sub(HIDDEN_MAX));
+        sep(m);
+        for (i, l) in hidden.iter().enumerate() {
+            append(m, C_HIDDEN0 + i as u32, &l.title().replace('&', "&&"), false, true);
+        }
         menus::tidy_separators(m);
         let (cmd, shown) = track_shell(app, m, pt, TPM_TOPALIGN, slot.into_iter().collect());
         match cmd {
@@ -105,6 +122,11 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
             C_OPEN_WINDOW => {
                 crate::win::open_window(loc, Some(app.hwnd), None);
             }
+            C_COPY_PATH if !address.is_empty() => {
+                if set_clipboard_text(app.hwnd, &address) {
+                    app.note("Adresa zkopírována");
+                }
+            }
             C_COPY_PATH => {
                 if let Some(p) = loc.folder()
                     && set_clipboard_text(app.hwnd, &format!("\"{}\"", p.display()))
@@ -112,10 +134,8 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
                     app.note("Cesta zkopírována");
                 }
             }
-            C_GOTO => {
-                app.go(loc);
-                crate::win::go_to_folder(app);
-            }
+            C_GOTO => crate::win::go_to_folder(app),
+            c if (C_HIDDEN0..C_HIDDEN0 + hidden.len() as u32).contains(&c) => app.go(hidden.swap_remove((c - C_HIDDEN0) as usize)),
             C_FAVORITE => {
                 if let Some(p) = loc.folder() {
                     toggle_favorite(app, p);
@@ -157,41 +177,6 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
                 if let Some(s) = shown {
                     let dir = loc.folder().map(Path::to_path_buf);
                     run_shell(app, &s, c, dir, pt);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Right-click on tab `k`.
-pub fn tab_menu(app: &mut App, k: usize, pt: POINT) {
-    let Some(loc) = app.tabs.get(k).map(|t| t.loc.clone()) else { return };
-    let n = app.tabs.len();
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
-        append(m, C_NEW_TAB, "Duplikovat kartu", false, true);
-        append(m, C_OPEN_WINDOW, "Přesunout do nového okna", false, app.pick.is_none() && n > 1);
-        sep(m);
-        append(m, C_TAB_CLOSE, "Zavřít kartu\tCtrl+W", false, true);
-        append(m, C_TAB_OTHERS, "Zavřít ostatní karty", false, n > 1);
-        append(m, C_TAB_RIGHT, "Zavřít karty vpravo", false, k + 1 < n);
-        let cmd = track(app, m, pt);
-        let _ = DestroyMenu(m);
-        match cmd {
-            C_NEW_TAB => {
-                app.switch_tab(k);
-                app.new_tab(loc);
-            }
-            C_OPEN_WINDOW => {
-                if crate::win::open_window(loc, Some(app.hwnd), None).is_some() {
-                    app.close_tab(k);
-                }
-            }
-            C_TAB_CLOSE => app.close_tab(k),
-            C_TAB_OTHERS | C_TAB_RIGHT => {
-                for i in (0..n).rev().filter(|&i| i > k || (cmd == C_TAB_OTHERS && i != k)) {
-                    app.close_tab(i);
                 }
             }
             _ => {}

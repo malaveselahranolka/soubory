@@ -55,6 +55,15 @@ fn started_picker_answers_on_the_pipe() {
     assert_eq!(m, Msg::Picked(vec![path("a.png")]));
     let (_, m) = run(&mut req(false), HWND::default(), &hosts("esc")).unwrap();
     assert_eq!(m, Msg::Cancelled);
+    // A host that keeps its window disabled is waited for only briefly.
+    let owner = unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WS_POPUP | WS_DISABLED, 0, 0, 10, 10, None, None, None, None).unwrap()
+    };
+    let mut r = req(false);
+    r.owner = owner.0 as isize;
+    let (_, m) = run(&mut r, HWND::default(), &hosts("sel:0,enter")).unwrap();
+    assert_eq!(m, Msg::Picked(vec![path("a.png")]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

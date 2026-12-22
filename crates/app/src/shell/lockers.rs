@@ -122,6 +122,17 @@ pub fn close(l: &[Locker]) -> bool {
     }
 }
 
+/// The same question from the command palette, about the selection.
+pub fn ask_selected(app: &mut App) {
+    let t = app.tab();
+    let mut paths = if matches!(t.loc, crate::app::Loc::Computer) { Vec::new() } else { t.selected_paths() };
+    paths.retain(|p| p.is_absolute());
+    if paths.is_empty() {
+        return app.note("Nejdřív vyberte soubor nebo složku.");
+    }
+    ask(app, paths);
+}
+
 /// The menu's question: which programs have these items open, and an offer to close them.
 pub fn ask(app: &mut App, paths: Vec<PathBuf>) {
     app.note("Hledám programy…");

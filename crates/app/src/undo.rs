@@ -168,8 +168,8 @@ fn finish(d: Done, asking: Option<&mut App>) {
     }
     let owner = app.as_ref().map_or(here, |a| a.hwnd);
     (d.after)(app.as_deref_mut(), &d.report);
-    // Recents and tag places have no folder watcher: they list again after every operation, in
-    // every window (hidden tabs when they are shown).
+    // Recents, tag places and searches outside the index have no folder watcher: they follow every
+    // operation, in every window (hidden tabs when they are shown).
     if let Some(app) = app {
         refresh(app);
     }
@@ -211,6 +211,7 @@ fn refresh(a: &mut App) {
     if now {
         a.reload(None);
     }
+    crate::search::after_operation(a);
     a.invalidate();
 }
 
@@ -236,6 +237,14 @@ pub fn record(what: String, report: Report) {
 /// not reach past it to an older step without a word.
 pub fn barrier(what: &str) {
     push(Step { what: what.into(), facts: Vec::new(), lost: Some("udělaly to Windows samy".into()) });
+}
+
+/// What Ctrl+Z (`back`) or Ctrl+Y would act on, for menus.
+pub fn next(back: bool) -> Option<String> {
+    S.with(|s| {
+        let s = s.borrow();
+        if back { s.undo.last() } else { s.redo.last() }.map(|s| s.what.clone())
+    })
 }
 
 pub fn undo(app: &mut App) {

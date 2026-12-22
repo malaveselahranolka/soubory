@@ -41,6 +41,7 @@ pub(crate) mod site;
 pub use clip::*;
 pub use fileops::*;
 pub use ids::*;
+pub use lockers::ask_selected;
 pub use menus::*;
 pub use places::*;
 
@@ -102,9 +103,11 @@ pub(crate) const C_PACK: u32 = OWN + 139;
 const C_BROWSE: u32 = OWN + 140;
 const C_DISCONNECT: u32 = OWN + 141;
 const C_SHARE: u32 = OWN + 145;
-const C_TAB_CLOSE: u32 = OWN + 142;
-const C_TAB_OTHERS: u32 = OWN + 143;
-const C_TAB_RIGHT: u32 = OWN + 144;
+pub(crate) const C_FULL: u32 = OWN + 105;
+pub(crate) const C_UNDO: u32 = OWN + 106;
+pub(crate) const C_REDO: u32 = OWN + 107;
+const C_HIDDEN0: u32 = OWN + 108; // +0..15: parents with no room on the path bar
+const HIDDEN_MAX: usize = 16;
 
 /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
 /// hundreds of .lnk files is what made Recents slow; Windows rewrites one when it changes.
@@ -489,6 +492,18 @@ pub fn open_terminal(app: &mut App) {
 /// A tag location lists what carries the tag, so it reloads; elsewhere only the dots change.
 /// Tags live in one store for all windows: every window showing a tag place or grouped by tags
 /// lists again (background tabs do it when shown).
+pub fn can_tag(app: &App) -> bool {
+    app.tab().sel.count() > 0 && !matches!(app.tab().loc, crate::app::Loc::Shell { .. })
+}
+
+/// The palette's tag commands, as the item menu's.
+pub fn toggle_tag(app: &mut App, i: usize) {
+    let t = app.tab();
+    let paths: Vec<PathBuf> = t.sel.indices().into_iter().map(|k| t.path_of(k)).collect();
+    crate::tags::toggle(&paths, i);
+    tags_changed(app);
+}
+
 pub fn tags_changed(app: &mut App) {
     if crate::tags::failed() {
         app.note("Štítky se teď nepodařilo uložit. Zkuste to za chvíli.");

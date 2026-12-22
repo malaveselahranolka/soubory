@@ -205,9 +205,9 @@ fn renames_links_and_barriers() {
     let mut b = Bench::new("ren");
     let a = b.w("a.txt", "a");
     b.w("b.txt", "b");
-    rename(&mut b.app, &a, "b.txt", |_, _, _| panic!("renamed over another file"));
+    rename(&mut b.app, &a, "b.txt", |app, _, _, r| app.note(&r.unwrap_err()));
     assert_eq!(b.note(), "Položka s názvem „b.txt“ už existuje.");
-    rename(&mut b.app, &a, "c.txt", |_, _, _| {});
+    rename(&mut b.app, &a, "c.txt", |_, _, _, r| r.unwrap());
     make_links(HWND::default(), vec![b.p("c.txt"), b.root.clone()], b.root.clone(), nothing_after());
     assert_eq!(link_target(&b.p("c.txt – zástupce.lnk")), Some(b.p("c.txt")));
     b.undo();

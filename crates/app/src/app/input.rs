@@ -19,6 +19,9 @@ impl App {
             }
             return if l.toolbar.contains(x, y) { Hit::Drag } else { Hit::None };
         }
+        if let Some(h) = crate::suggest::hit(self, x, y) {
+            return h;
+        }
         if l.pick.is_some_and(|b| b.contains(x, y)) {
             return crate::pick::hit(self, x, y);
         }
@@ -122,6 +125,10 @@ impl App {
                 return;
             }
             Drag::Out => return,
+            Drag::Tab { .. } => {
+                crate::tabs::drag(self, x, y);
+                return;
+            }
             Drag::None => {}
         }
         if crate::sidebar::drag(self, x, y) {
@@ -174,6 +181,7 @@ impl App {
     }
 
     pub fn mouse_down(&mut self, x: f32, y: f32, ctrl: bool, shift: bool) {
+        crate::win::slow_off();
         let h = self.hit(x, y);
         if self.palette.is_some() {
             match h {
@@ -196,6 +204,9 @@ impl App {
                 }
             }
             Hit::Row(i) => {
+                if !ctrl && !shift {
+                    crate::win::slow_press(self, i, x, y);
+                }
                 self.focus = Focus::Content;
                 let t = self.tab_mut();
                 if shift {
@@ -249,6 +260,8 @@ impl App {
                 crate::paint::slider_set(self, x);
             }
             Hit::Search => crate::win::focus_search(self),
+            Hit::Tab(i) => crate::tabs::press(self, i, x, y),
+            Hit::Back | Hit::Fwd => crate::tabs::hold(self),
             _ => {}
         }
         crate::pick::clamp(self);
@@ -257,6 +270,9 @@ impl App {
     }
 
     pub fn mouse_up(&mut self, x: f32, y: f32, ctrl: bool, shift: bool) {
+        if crate::tabs::drop(self, x, y) {
+            return;
+        }
         let was = std::mem::replace(&mut self.drag, Drag::None);
         let h = self.hit(x, y);
         let pressed = std::mem::take(&mut self.pressed);
@@ -272,6 +288,9 @@ impl App {
             crate::removal::eject(self, &root);
         } else {
             self.activate(h);
+            if matches!(h, Hit::Row(_)) {
+                crate::win::slow_release(self);
+            }
             if self.prefs.single_click && matches!(h, Hit::Row(_)) && !ctrl && !shift {
                 self.eat_dblclk = true;
                 self.double_click(x, y);
@@ -343,6 +362,7 @@ impl App {
                 let loc = self.tab().loc.clone();
                 self.new_tab(loc);
             }
+            Hit::TabList => crate::tabs::list_menu(self),
             Hit::Header(c) => match c {
                 Col::Name => self.set_sort(SortKey::Name),
                 Col::Modified => self.set_sort(SortKey::Modified),
@@ -359,21 +379,16 @@ impl App {
                 self.eat_dblclk = true;
                 crate::palette::run(self, Some(k))
             }
-            Hit::Scope(k) if !matches!(self.tab().loc, Loc::Search { .. }) => crate::placebar::click(self, k),
-            Hit::Scope(k) => {
-                let folder = self.search_prev.as_ref().and_then(|l| l.folder()).map(Path::to_path_buf);
-                if let Loc::Search { scope, .. } = &mut self.tab_mut().loc {
-                    *scope = if k == 0 { None } else { folder };
-                }
-                self.tab_mut().scroll = 0.0;
-                crate::search::run(self);
-            }
+            Hit::Scope(k) if crate::search::on(self.tab()) => crate::search::pick_pill(self, k),
+            Hit::Scope(k) => crate::placebar::click(self, k),
             Hit::Crumb(k) => {
                 if let Some(p) = crate::paint::crumb_path(self, k) {
                     self.go(p);
                 }
             }
             Hit::CrumbMenu(k) => crate::shell::crumb_menu(self, k),
+            Hit::PathBar => crate::win::go_to_folder(self),
+            Hit::Suggest(k) => crate::suggest::pick(self, k),
             Hit::Pick(k) => crate::pick::click(self, k),
             _ => {}
         }
@@ -386,7 +401,8 @@ impl App {
                 crate::views::column_right(self, true);
                 self.invalidate();
             }
-            Hit::Row(i) => self.open(i, false),
+            // With Ctrl in a new tab, as Explorer.
+            Hit::Row(i) => self.open(i, !self.offscreen && crate::win::mods().0),
             Hit::Drag => crate::win::caption(self, Cap::Max),
             Hit::Empty if self.lay.tabs.is_some_and(|t| t.contains(x, y)) => {
                 let loc = self.tab().loc.clone();
@@ -398,13 +414,19 @@ impl App {
 
     pub fn middle_click(&mut self, x: f32, y: f32) {
         match self.hit(x, y) {
-            Hit::Row(i) => self.open(i, true),
+            Hit::Row(i) => crate::tabs::behind(self, |a| a.open(i, true)),
             Hit::Tab(i) | Hit::TabClose(i) => self.close_tab(i),
-            Hit::SideRow(i) => {
-                if let Some(Row::Item { loc, .. }) = self.side_rows.get(i).cloned() {
-                    self.new_tab(loc);
+            Hit::SideRow(i) => match self.side_rows.get(i).cloned() {
+                Some(Row::Item { loc, .. }) => crate::tabs::behind(self, |a| a.new_tab(loc)),
+                Some(Row::Tag(t)) => crate::tabs::behind(self, |a| a.new_tab(Loc::Tag(t))),
+                _ => {}
+            },
+            Hit::Crumb(k) => {
+                if let Some(l) = crate::paint::crumb_path(self, k) {
+                    crate::tabs::behind(self, |a| a.new_tab(l));
                 }
             }
+            h @ (Hit::Back | Hit::Fwd) => crate::tabs::step_behind(self, h == Hit::Back),
             _ => {}
         }
     }
@@ -424,8 +446,11 @@ impl App {
                 crate::shell::background_menu(self, screen);
             }
             Hit::SideRow(i) => crate::shell::sidebar_menu(self, i, screen),
-            Hit::Tab(k) | Hit::TabClose(k) => crate::shell::tab_menu(self, k, screen),
-            Hit::Crumb(k) => crate::shell::crumb_place_menu(self, k, screen),
+            Hit::Tab(i) | Hit::TabClose(i) => crate::tabs::menu(self, Some(i), screen),
+            Hit::NewTab | Hit::TabList => crate::tabs::menu(self, None, screen),
+            h @ (Hit::Back | Hit::Fwd) => crate::tabs::history_menu(self, h == Hit::Back),
+            Hit::Crumb(k) => crate::shell::path_menu(self, Some(k), screen),
+            Hit::CrumbMenu(_) | Hit::PathBar => crate::shell::path_menu(self, None, screen),
             _ => {}
         }
     }
@@ -449,6 +474,9 @@ impl App {
                 (self.prefs.icon_size + delta.signum() * 16.0).clamp(32.0, 256.0);
             self.relayout();
             self.invalidate();
+            return;
+        }
+        if crate::tabs::wheel(self, x, y, delta) {
             return;
         }
         let lines = crate::win::wheel_lines() as f32;
@@ -481,6 +509,12 @@ impl App {
         if matches!(self.drag, Drag::Pending { .. }) {
             return true;
         }
+        if matches!(self.drag, Drag::Tab { .. }) {
+            if vk == VK_ESCAPE {
+                crate::tabs::cancel(self);
+            }
+            return true;
+        }
         // Alt+F4 and Alt+Space are the window's, also under a sheet.
         if alt && !ctrl && self.sheet_open() {
             return false;
@@ -498,6 +532,7 @@ impl App {
             return true;
         }
         self.kb = true;
+        crate::win::slow_off();
         if crate::focus::key(self, vk, ctrl, shift, alt) {
             return true;
         }
@@ -512,11 +547,14 @@ impl App {
         match (vk, ctrl, shift, alt) {
             (VK_LEFT, false, _, true) | (VK_BROWSER_BACK, ..) => self.back(),
             (VK_RIGHT, false, _, true) | (VK_BROWSER_FORWARD, ..) => self.forward(),
-            (VK_OEM_4, true, false, false) => self.back(),
-            (VK_OEM_6, true, false, false) => self.forward(),
-            (VK_UP, false, _, true)
-            | (VK_UP, true, false, false)
-            | (VK_BACK, false, false, false) => self.up(),
+            // Finder's Ctrl+[ and Ctrl+], where the keyboard has such keys.
+            (VK_OEM_4, true, false, false) if keys::types(vk, '[') => self.back(),
+            (VK_OEM_6, true, false, false) if keys::types(vk, ']') => self.forward(),
+            (VK_BACK, false, false, false) => self.back(),
+            (VK_UP, false, _, true) | (VK_UP, true, false, false) => self.up(),
+            (VK_RETURN, true, false, false) => keys::open_apart(self, false),
+            (VK_RETURN, false, true, false) => keys::open_apart(self, true),
+            (VK_RETURN, true, true, false) => keys::open_as_admin(self),
             (VK_DOWN, true, false, false) | (VK_RETURN, false, false, false) => {
                 self.open_selection()
             }
@@ -592,7 +630,7 @@ impl App {
             (VK_F2, false, false, false) => crate::win::begin_rename(self),
             (VK_K, true, false, false) => crate::palette::open(self),
             (VK_OEM_COMMA, true, false, false) => crate::settings::open(self),
-            (VK_F5, false, false, false) => {
+            (VK_F5, false, false, false) | (VK_R, true, false, false) => {
                 self.ask_again();
                 self.side_rows = sidebar::build(&self.prefs);
                 self.reload(None);
@@ -604,6 +642,9 @@ impl App {
                 let loc = self.tab().loc.clone();
                 self.new_tab(loc);
             }
+            (VK_T, true, true, false) => crate::tabs::reopen(self),
+            (VK_F4, false, false, false) => keys::address_list(self),
+            (VK_F11, false, false, false) => crate::win::toggle_full(self),
             (VK_W, true, false, false) | (VK_F4, true, false, false) => self.close_tab(self.cur),
             (VK_TAB, true, s, false) => {
                 let n = self.tabs.len();
@@ -614,38 +655,43 @@ impl App {
                 };
                 self.switch_tab(i);
             }
+            (VIRTUAL_KEY(0x31..=0x38), true, true, false) => keys::explorer_view(self, vk.0 - 0x30),
             (VK_1, true, false, false) => self.set_view(View::Icons),
             (VK_2, true, false, false) => self.set_view(View::List),
             (VK_3, true, false, false) => self.set_view(View::Columns),
             (VK_4, true, false, false) => self.set_view(View::Gallery),
             (VK_5, true, false, false) => self.set_view(View::Tiles),
             (VK_OEM_PERIOD, true, true, false) => self.toggle_hidden(),
+            (VK_F, true, true, false) => keys::search_other(self),
             (VK_F, true, false, false)
             | (VK_E, true, false, false)
             | (VK_F3, false, false, false) => crate::win::focus_search(self),
             (VK_L, true, false, false) | (VK_D, false, false, true) | (VK_G, true, true, false) => {
                 crate::win::go_to_folder(self)
             }
-            (VK_P, true, true, false) => {
+            (VK_P, true, true, false) | (VK_P, false, false, true) => {
                 self.preview_on = !self.preview_on;
                 self.relayout();
                 self.invalidate();
             }
-            (VK_S, true, true, false) | (VK_OEM_2, true, false, false) => {
+            (VK_S, true, true, false) | (VK_OEM_2, true, false, false) if vk == VK_S || keys::types(vk, '/') => {
                 self.sidebar_on = !self.sidebar_on;
                 self.relayout();
                 self.invalidate();
             }
-            (VK_OEM_PLUS, true, ..) | (VK_ADD, true, ..) => self.wheel(0.0, 0.0, 120.0, true),
-            (VK_OEM_MINUS, true, ..) | (VK_SUBTRACT, true, ..) => {
-                self.wheel(0.0, 0.0, -120.0, true)
+            (_, true, _, false) if keys::zoom(vk).is_some() => {
+                self.wheel(0.0, 0.0, 120.0 * keys::zoom(vk).unwrap_or(0.0), true)
             }
             (VK_ESCAPE, ..) => {
-                if matches!(self.tab().loc, Loc::Search { .. }) {
+                if crate::search::on(self.tab()) {
                     crate::win::clear_search(self);
                 } else if self.pick.is_some() {
                     crate::pick::cancel(self);
-                } else if !crate::shell::cancel_cut(self) {
+                } else if crate::shell::cancel_cut(self) {
+                    // Only that.
+                } else if self.full.is_some() {
+                    crate::win::toggle_full(self);
+                } else {
                     self.tab_mut().sel.clear();
                     self.invalidate();
                 }
