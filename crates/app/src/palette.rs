@@ -35,6 +35,11 @@ const FIELD: f32 = 40.0;
 const ROW: f32 = 32.0;
 const ROWS: usize = 9;
 
+/// Rows that fit: a small window (or large text) shows fewer.
+fn fits(app: &App) -> usize {
+    ((app.h - app.lay.body.y - 12.0 - FIELD - 13.0 - 8.0) / ROW).clamp(1.0, ROWS as f32) as usize
+}
+
 const COMMANDS: &[(&str, &str, Act)] = &[
     ("Nová složka", "Ctrl+Shift+N", Act::Own(cmd::NEW_FOLDER)),
     ("Nová složka s výběrem", "", Act::F(crate::shell::new_folder_with_selection)),
@@ -191,6 +196,7 @@ pub fn filter(app: &mut App, query: &str) {
 /// Keys while the palette is open (from its field or the window). True when handled.
 pub fn key(app: &mut App, vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let page = fits(app);
     let Some(p) = app.palette.as_mut() else { return false };
     let n = p.shown.len();
     match vk {
@@ -200,15 +206,15 @@ pub fn key(app: &mut App, vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTU
             p.sel = match vk {
                 VK_DOWN => (p.sel + 1) % n,
                 VK_UP => (p.sel + n - 1) % n,
-                VK_NEXT => (p.sel + ROWS).min(n - 1),
-                VK_PRIOR => p.sel.saturating_sub(ROWS),
+                VK_NEXT => (p.sel + page).min(n - 1),
+                VK_PRIOR => p.sel.saturating_sub(page),
                 VK_HOME => 0,
                 _ => n - 1,
             };
             if p.sel < p.top {
                 p.top = p.sel;
-            } else if p.sel >= p.top + ROWS {
-                p.top = p.sel + 1 - ROWS;
+            } else if p.sel >= p.top + page {
+                p.top = p.sel + 1 - page;
             }
             app.invalidate();
         }
@@ -219,8 +225,9 @@ pub fn key(app: &mut App, vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTU
 
 /// Wheel over the card: moves the visible window, the selection stays put.
 pub fn scroll(app: &mut App, rows: isize) {
+    let page = fits(app);
     if let Some(p) = app.palette.as_mut() {
-        let max = p.shown.len().saturating_sub(ROWS);
+        let max = p.shown.len().saturating_sub(page);
         p.top = (p.top as isize + rows).clamp(0, max as isize) as usize;
         app.invalidate();
     }
@@ -253,7 +260,7 @@ pub struct Parts {
 
 pub fn parts(app: &App) -> Parts {
     let b = app.lay.body;
-    let n = app.palette.as_ref().map_or(0, |p| p.shown.len().min(ROWS));
+    let n = app.palette.as_ref().map_or(0, |p| p.shown.len().min(fits(app)));
     let list_h = if n == 0 { ROW } else { n as f32 * ROW };
     let card = Rect::new(b.cx() - W.min(b.w - 24.0) / 2.0, b.y + 12.0, W.min(b.w - 24.0), FIELD + 1.0 + 6.0 + list_h + 6.0);
     let field = Rect::new(card.x + 40.0, card.y + 8.0, card.w - 52.0, FIELD - 16.0);
@@ -268,7 +275,7 @@ pub fn edit_rect(app: &App) -> Rect {
 /// The visible rows: label and whether Enter runs it (for screen readers).
 pub fn rows(app: &App) -> Vec<(String, bool)> {
     let Some(p) = &app.palette else { return Vec::new() };
-    p.shown.iter().enumerate().skip(p.top).take(ROWS).map(|(i, &j)| (p.all[j].label.clone(), i == p.sel)).collect()
+    p.shown.iter().enumerate().skip(p.top).take(fits(app)).map(|(i, &j)| (p.all[j].label.clone(), i == p.sel)).collect()
 }
 
 pub fn hit(app: &App, x: f32, y: f32) -> Hit {

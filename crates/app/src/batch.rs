@@ -94,7 +94,8 @@ pub fn parts(app: &App) -> Parts {
     let b = app.lay.body;
     let h = PAD + 22.0 + 12.0 + ROW + 18.0 + ROW + 10.0 + ROW + 14.0 + 18.0 + 18.0 + ROW + PAD;
     let w = W.min(b.w - 16.0);
-    let sheet = Rect::new(b.cx() - w / 2.0, b.y + 10.0, w, h);
+    // A small window lifts it until its buttons fit.
+    let sheet = Rect::new(b.cx() - w / 2.0, (b.y + 10.0).min(app.h - h - 8.0).max(0.0), w, h);
     let inner = sheet.inset(PAD, PAD);
     let mut y = inner.y;
     let title = Rect::new(inner.x, y, inner.w, 22.0);
