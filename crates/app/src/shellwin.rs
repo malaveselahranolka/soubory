@@ -390,6 +390,9 @@ fn select(app: &mut App, id: &ShellId, flags: u32) {
     if flags & (SVSI_FOCUSED.0 as u32 | SVSI_ENSUREVISIBLE.0 as u32) != 0 || only {
         app.tab_mut().sel.focus = Some(i);
         app.reveal(i);
+    } else if app.shown_groups().get(app.geo().group_of(i)).is_some_and(|g| g.closed) {
+        // Another of several items: selected in a folded group it would not be seen.
+        app.reveal(i);
     }
     if flags & SVSI_EDIT.0 as u32 == SVSI_EDIT.0 as u32 {
         crate::win::begin_rename(app);
