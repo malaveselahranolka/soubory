@@ -122,6 +122,28 @@ pub fn close(l: &[Locker]) -> bool {
     }
 }
 
+/// The menu's question: which programs have these items open, and an offer to close them.
+pub fn ask(app: &mut App, paths: Vec<PathBuf>) {
+    app.note("Hledám programy…");
+    let what = match &paths[..] {
+        [p] => format!("Položku „{}“", super::ops::name(p)),
+        v => format!("Vybrané položky ({})", v.len()),
+    };
+    crate::bg::run(app, move || who(&paths), move |app, l| {
+        if l.is_empty() {
+            app.note("Nenašel se žádný program, který by to používal.");
+            return;
+        }
+        app.status_note = None;
+        app.invalidate();
+        let close_it: &[(i32, &str)] = if l.iter().any(|l| l.closable) { &[(100, "Ukončit ten program")] } else { &[] };
+        let text = if close_it.is_empty() { "Ukončit ho odsud nejde." } else { "Neuloženou práci v něm si nejdřív uložte." };
+        if super::ops::task_dialog(app.hwnd, &format!("{what} používá {}.", list(&l)), text, close_it, windows::Win32::UI::Controls::TD_INFORMATION_ICON) == 100 {
+            crate::bg::run(app, move || close(&l), |app, ok| app.note(if ok { "Program je ukončený." } else { "Program se ukončit nenechal." }));
+        }
+    });
+}
+
 /// "Microsoft Word a Excel", for the texts about a file in use.
 pub fn list(l: &[Locker]) -> String {
     let mut names: Vec<&str> = Vec::new();

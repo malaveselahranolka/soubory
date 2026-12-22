@@ -1230,6 +1230,10 @@ mod tests {
             describe_io(&err),
             "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu."
         );
+        // No Rust "(os error …)", and only one thing said once.
+        for (code, text) in [(19, "Složku nelze otevřít: disk je chráněný proti zápisu."), (1326, "Složku nelze otevřít: přihlášení k serveru se nezdařilo."), (64, "Složku nelze otevřít: spojení bylo přerušeno.")] {
+            assert_eq!(describe_io(&std::io::Error::from_raw_os_error(code)), text);
+        }
     }
 
     #[test]

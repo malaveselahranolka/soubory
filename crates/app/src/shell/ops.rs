@@ -711,7 +711,7 @@ fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize) -> bool {
         buttons.push((100, "Zkusit znovu"));
     }
     if closable {
-        buttons.push((101, "Zavřít ten program"));
+        buttons.push((101, "Ukončit ten program"));
     }
     match task_dialog(owner, &head, &text, &buttons, TD_WARNING_ICON) {
         100 => true,
@@ -732,9 +732,9 @@ fn confirm_nuke(owner: HWND, paths: &[PathBuf]) -> bool {
 }
 
 /// A message with our own buttons next to "Zavřít" (or "Zrušit"), which is the default. Dev runs
-/// only write it to the log.
+/// only write it to the log (FM_DEV_DIALOGS=1: they show it).
 pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)], icon: PCWSTR) -> i32 {
-    if crate::win::dev_run() || cfg!(test) {
+    if (crate::win::dev_run() && std::env::var_os("FM_DEV_DIALOGS").is_none()) || cfg!(test) {
         crate::prefs::log(&format!("dialog: {head} | {}", text.replace('\n', " | ")));
         return 0;
     }

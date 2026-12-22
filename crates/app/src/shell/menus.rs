@@ -53,6 +53,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             true,
         );
         append(top, C_DUPLICATE, "Duplikovat\tCtrl+D", false, true);
+        append(top, C_WHO_USES, "Který program tuto položku používá…", false, true);
         if paths.len() > 1 {
             append(
                 top,
@@ -105,6 +106,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_NEW_TAB => app.new_tab(Loc::Folder(paths[0].clone())),
             C_COPY_PATH => copy_path(app),
             C_DUPLICATE => duplicate(app),
+            C_WHO_USES => lockers::ask(app, paths),
             C_NEW_FOLDER_WITH => new_folder_with_selection(app),
             C_FAVORITE => toggle_favorite(app, &paths[0]),
             C_TAG_CLEAR => {

@@ -80,6 +80,7 @@ pub(crate) const C_SAVE_SEARCH: u32 = OWN + 59;
 pub(crate) const C_REMOVE_SEARCH: u32 = OWN + 60;
 pub(crate) const C_GROUP0: u32 = OWN + 61; // +0..6, groups::KEYS order
 pub(crate) const C_SETTINGS: u32 = OWN + 68;
+pub(crate) const C_WHO_USES: u32 = OWN + 70;
 
 thread_local! {
     /// Context menus that are being tracked; their owner-draw/init messages are forwarded.
