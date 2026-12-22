@@ -289,20 +289,28 @@ pub fn data_object(hwnd: HWND, paths: &[PathBuf]) -> Option<IDataObject> {
     ids(paths).data_object(hwnd)
 }
 
-/// The shell item an IFileOperation works with.
-pub(super) fn shell_item(p: &Path) -> Result<IShellItem> {
-    let gone = || Error::from_hresult(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0));
-    let id = match (p.parent(), find_data(p)) {
-        (_, None) => return Err(gone()),
+/// Shell items for an IFileOperation. The folder they share is looked up once: that is what
+/// takes the time with thousands of them.
+#[derive(Default)]
+pub(super) struct Items(Option<(PathBuf, Pidl, IShellFolder)>);
+
+impl Items {
+    pub fn get(&mut self, p: &Path) -> Result<IShellItem> {
         // The parent may forbid the look the parser takes, but not the operation itself.
-        (Some(dir), Some(d)) => pidl(dir).and_then(|dir| {
-            let c = child_id(&bind(&dir)?, p.file_name()?.to_str()?, d)?;
-            Some(Pidl(unsafe { ILCombine(Some(dir.0), Some(c.0)) }))
-        }),
-        (None, Some(_)) => pidl(p),
-    };
-    let id = id.ok_or_else(gone)?;
-    unsafe { SHCreateItemFromIDList(id.0) }
+        let id = find_data(p).and_then(|data| {
+            let Some(dir) = p.parent() else { return pidl(p) };
+            if self.0.as_ref().is_none_or(|c| c.0 != dir) {
+                let id = pidl(dir)?;
+                let folder = bind(&id)?;
+                self.0 = Some((dir.to_path_buf(), id, folder));
+            }
+            let (_, id, folder) = self.0.as_ref()?;
+            let c = child_id(folder, p.file_name()?.to_str()?, data)?;
+            Some(Pidl(unsafe { ILCombine(Some(id.0), Some(c.0)) }))
+        });
+        let id = id.ok_or_else(|| Error::from_hresult(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)))?;
+        unsafe { SHCreateItemFromIDList(id.0) }
+    }
 }
 
 #[cfg(test)]
@@ -359,7 +367,7 @@ mod tests {
         std::fs::create_dir_all(long(&deep)).unwrap();
         let f = deep.join("soubor.txt");
         std::fs::write(long(&f), "x").unwrap();
-        assert!(shell_item(&f).is_ok());
+        assert!(Items::default().get(&f).is_ok());
         assert_eq!(ids(&[f.clone(), root.join("neni")]).count(), 1);
         std::fs::remove_dir_all(long(&root)).unwrap();
     }

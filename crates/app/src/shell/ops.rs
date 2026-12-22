@@ -460,18 +460,19 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             }
             fo.SetOperationFlags(FILEOPERATION_FLAGS(flags))?;
             let mut dirs: HashMap<PathBuf, IShellItem> = HashMap::new();
+            let mut srcs = Items::default();
             for (n, it) in items.iter().enumerate() {
                 let dir = match kind {
                     Kind::Copy | Kind::Move => it.dir.clone(),
                     Kind::NewDir => it.src.parent().map(Path::to_path_buf),
                     _ => None,
                 };
-                let one = || -> Result<()> {
+                let mut one = || -> Result<()> {
                     let dest = match &dir {
                         Some(d) => Some(match dirs.get(d) {
                             Some(i) => i.clone(),
                             None => {
-                                let i = shell_item(d)?;
+                                let i = Items::default().get(d)?;
                                 dirs.insert(d.clone(), i.clone());
                                 i
                             }
@@ -481,17 +482,16 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                     let name = it.name.as_ref().map(|n| wide(n));
                     let name = name.as_ref().map(|n| PCWSTR(n.as_ptr())).unwrap_or(PCWSTR::null());
                     match kind {
-                        Kind::Recycle | Kind::Delete => fo.DeleteItem(&shell_item(&it.src)?, None),
-                        Kind::Copy => fo.CopyItem(&shell_item(&it.src)?, dest.as_ref(), name, None),
-                        Kind::Move => fo.MoveItem(&shell_item(&it.src)?, dest.as_ref(), name, None),
-                        Kind::Rename => fo.RenameItem(&shell_item(&it.src)?, name, None),
+                        Kind::Recycle | Kind::Delete => fo.DeleteItem(&srcs.get(&it.src)?, None),
+                        Kind::Copy => fo.CopyItem(&srcs.get(&it.src)?, dest.as_ref(), name, None),
+                        Kind::Move => fo.MoveItem(&srcs.get(&it.src)?, dest.as_ref(), name, None),
+                        Kind::Rename => fo.RenameItem(&srcs.get(&it.src)?, name, None),
                         Kind::NewDir => {
                             let n = wide(&it.src.file_name().unwrap_or_default().to_string_lossy());
                             fo.NewItem(dest.as_ref(), FILE_ATTRIBUTE_DIRECTORY.0, PCWSTR(n.as_ptr()), None, None)
                         }
                     }
                 };
-                let mut one = one;
                 match one() {
                     Ok(()) => queued.push(n),
                     Err(e) => failed.push(Failed { src: it.src.clone(), to: it.target(kind), hr: e.code().0 }),
