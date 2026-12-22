@@ -1,0 +1,249 @@
+//! The keyboard outside the list: Tab and F6 go round the window's parts (list, path bar,
+//! sidebar, toolbar, search, tabs, the place's bar, column headers), arrows move inside one,
+//! Enter or Space does what a click would. The part in focus is `Focus::Bar`, a click target.
+use crate::app::{App, Focus, Hit};
+use crate::geom::Rect;
+use crate::gfx::Canvas;
+use crate::sidebar::Row;
+use crate::theme::Theme;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+/// The parts after the list, each with what arrows step through. Buttons that do nothing now and
+/// parts not on screen are left out.
+fn parts(app: &App) -> Vec<Vec<Hit>> {
+    let l = &app.lay;
+    let hist = &app.tab().hist;
+    let mut v = vec![(0..).map(Hit::Crumb).take_while(|h| rect(app, *h).is_some()).collect::<Vec<_>>()];
+    if app.sidebar_on {
+        v.push((0..app.side_rows.len()).filter(|&k| matches!(app.side_rows[k], Row::Item { .. } | Row::Tag(_))).map(Hit::SideRow).collect());
+    }
+    let mut bar = vec![Hit::SidebarBtn];
+    bar.extend(hist.can_back().then_some(Hit::Back));
+    bar.extend(hist.can_forward().then_some(Hit::Fwd));
+    bar.extend((0..4).map(Hit::View));
+    bar.push(Hit::More);
+    v.push(bar);
+    v.push(vec![Hit::Search]);
+    v.push(if l.tabs.is_some() { (0..app.tabs.len()).map(Hit::Tab).collect() } else { Vec::new() });
+    v.push(if l.scope.is_some() { (0..app.scope_rects.borrow().len()).map(Hit::Scope).collect() } else { Vec::new() });
+    v.push(if l.header.is_some() { crate::paint::list_cols(app).into_iter().map(|c| Hit::Header(c.0)).collect() } else { Vec::new() });
+    v.push(if l.pick.is_some() { crate::pick::buttons(app).into_iter().filter(|&k| crate::pick::button_enabled(app, k)).map(Hit::Pick).collect() } else { Vec::new() });
+    v.retain(|p| !p.is_empty());
+    v
+}
+
+/// Where a target is; None when it is gone.
+pub fn rect(app: &App, h: Hit) -> Option<Rect> {
+    let l = &app.lay;
+    match h {
+        Hit::Crumb(k) => crate::paint::crumb_rect(app, k),
+        Hit::SideRow(k) if app.sidebar_on && k < app.side_rows.len() => Some(crate::paint::side_row_rect(app, k)),
+        Hit::SidebarBtn => Some(l.sidebar_btn),
+        Hit::Back => Some(l.back),
+        Hit::Fwd => Some(l.fwd),
+        Hit::View(k) => l.views.get(k).copied(),
+        Hit::More => Some(l.more),
+        Hit::Search => Some(l.search),
+        Hit::Tab(k) => crate::paint::tab_rect(app, k),
+        Hit::Scope(k) => app.scope_rects.borrow().get(k).copied(),
+        Hit::Header(c) => crate::paint::header_rect(app, c),
+        Hit::Pick(k) => crate::pick::button_rect(app, k),
+        _ => None,
+    }
+}
+
+/// Tab (or F6) from where the focus is; `back` with Shift.
+pub fn next(app: &mut App, back: bool) {
+    let parts = parts(app);
+    let n = parts.len();
+    // 0 is the list, k + 1 the part k.
+    let now = match app.focus {
+        Focus::Content => 0,
+        Focus::Search => parts.iter().position(|p| p[0] == Hit::Search).map_or(0, |k| k + 1),
+        Focus::Bar(h) => parts.iter().position(|p| p.contains(&h)).map_or(0, |k| k + 1),
+    };
+    let to = if back { (now + n) % (n + 1) } else { (now + 1) % (n + 1) };
+    if to == 0 {
+        return content(app);
+    }
+    let p = &parts[to - 1];
+    let tab = app.tab();
+    // Start at what is shown: the open place, the last folder of the path, the current tab.
+    let h = match p[0] {
+        Hit::Search => return crate::win::focus_search(app),
+        Hit::Crumb(_) => p[p.len() - 1],
+        Hit::Tab(_) => Hit::Tab(app.cur),
+        Hit::SideRow(_) => p
+            .iter()
+            .copied()
+            .find(|h| {
+                matches!(h, Hit::SideRow(k) if match &app.side_rows[*k] {
+                    Row::Item { loc, .. } => *loc == tab.loc,
+                    Row::Tag(i) => tab.loc == crate::app::Loc::Tag(*i),
+                    _ => false,
+                })
+            })
+            .unwrap_or(p[0]),
+        h => h,
+    };
+    set(app, h);
+}
+
+fn set(app: &mut App, h: Hit) {
+    crate::win::end_search_focus(app);
+    app.focus = Focus::Bar(h);
+    app.kb = true;
+    if let Hit::SideRow(k) = h {
+        // Into view, with a little air.
+        let (r, s) = (crate::paint::side_row_rect(app, k), app.lay.sidebar);
+        let over = (r.b() + 8.0 - s.b()).max(0.0) - (s.y + 8.0 - r.y).max(0.0);
+        app.side_scroll = (app.side_scroll + over).clamp(0.0, (crate::paint::sidebar_height(app) - s.h).max(0.0));
+    }
+    app.invalidate();
+}
+
+fn content(app: &mut App) {
+    crate::win::end_search_focus(app);
+    app.focus = Focus::Content;
+    if app.tab().sel.focus.is_none() && !app.tab().entries.is_empty() {
+        app.tab_mut().sel.focus = Some(0);
+    }
+    app.kb = true;
+    app.invalidate();
+}
+
+/// A key while no sheet is open. True: taken here.
+pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
+    if (vk == VK_TAB || vk == VK_F6) && !ctrl && !alt {
+        next(app, shift);
+        return true;
+    }
+    let Focus::Bar(h) = app.focus else { return false };
+    let Some(r) = rect(app, h) else {
+        app.focus = Focus::Content;
+        return false;
+    };
+    let step = match vk {
+        VK_UP | VK_LEFT => -1isize,
+        VK_DOWN | VK_RIGHT => 1,
+        VK_HOME => isize::MIN,
+        VK_END => isize::MAX,
+        _ => 0,
+    };
+    if !ctrl && !alt && step != 0 {
+        if let Some(p) = parts(app).into_iter().find(|p| p.contains(&h)) {
+            let at = p.iter().position(|x| *x == h).unwrap_or(0) as isize;
+            let to = p[at.saturating_add(step).clamp(0, p.len() as isize - 1) as usize];
+            set(app, to);
+        }
+        return true;
+    }
+    match vk {
+        VK_RETURN | VK_SPACE if !ctrl && !alt => {
+            app.activate(h);
+            // Going somewhere gives the focus to the list; here it stays with the part that sent it.
+            if app.focus == Focus::Content && rect(app, h).is_some() && !app.sheet_open() {
+                app.focus = Focus::Bar(h);
+            }
+            app.kb = true;
+            true
+        }
+        VK_APPS | VK_F10 if vk == VK_APPS || shift => {
+            let (x, y) = (r.x + r.w.min(40.0) / 2.0, r.cy());
+            let mut p = POINT { x: (x * app.scale) as i32, y: ((r.b() - 4.0) * app.scale) as i32 };
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(app.hwnd, &mut p);
+            }
+            app.right_click(x, y, p);
+            true
+        }
+        VK_ESCAPE => {
+            content(app);
+            true
+        }
+        // What acts on the list's selection must not do so from here.
+        VK_DELETE | VK_F2 | VK_PRIOR | VK_NEXT => true,
+        VK_RETURN if alt => true,
+        // Shortcuts work everywhere; letters look for a name in the list again.
+        _ => {
+            if (VK_0.0..=VK_Z.0).contains(&vk.0) && !ctrl && !alt {
+                app.focus = Focus::Content;
+            }
+            false
+        }
+    }
+}
+
+/// The ring around the part in focus.
+pub fn draw(app: &App, c: &mut Canvas, t: &Theme) {
+    let Focus::Bar(h) = app.focus else { return };
+    if !app.kb || !app.active {
+        return;
+    }
+    let Some(r) = rect(app, h) else { return };
+    let side = matches!(h, Hit::SideRow(_));
+    if side {
+        c.push_clip(app.lay.sidebar);
+    }
+    let r = match h {
+        Hit::Crumb(_) | Hit::Tab(_) | Hit::Header(_) => r.inset(1.0, 2.0),
+        _ => r.inset(1.0, 1.0),
+    };
+    c.round_stroke(r, 6.0, t.focus, 1.5);
+    if side {
+        c.pop_clip();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::Loc;
+
+    fn app() -> App {
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        (app.w, app.h) = (1100.0, 700.0);
+        app.reload(None);
+        app.relayout();
+        app
+    }
+
+    #[test]
+    fn tab_goes_round_the_window_and_back() {
+        let mut app = app();
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            // The search field needs a window; the round goes on after it.
+            next(&mut app, false);
+            match app.focus {
+                Focus::Content => break,
+                Focus::Search => seen.push(Hit::Search),
+                Focus::Bar(h) => seen.push(h),
+            }
+        }
+        assert_eq!(app.focus, Focus::Content);
+        assert!(seen.iter().any(|h| matches!(h, Hit::SideRow(k) if matches!(&app.side_rows[*k], Row::Item { loc: Loc::Computer, .. }))), "{seen:?}");
+        assert!(seen.contains(&Hit::SidebarBtn) && seen.iter().any(|h| matches!(h, Hit::Header(_))), "{seen:?}");
+        next(&mut app, true);
+        assert!(matches!(app.focus, Focus::Bar(Hit::Header(_))));
+    }
+
+    #[test]
+    fn arrows_and_enter_in_the_sidebar() {
+        let mut app = app();
+        app.focus = Focus::Bar(Hit::SideRow(0));
+        assert!(key(&mut app, VK_END, false, false, false));
+        let Focus::Bar(Hit::SideRow(k)) = app.focus else { panic!() };
+        assert!(matches!(app.side_rows[k], Row::Item { .. } | Row::Tag(_)));
+        assert!(key(&mut app, VK_DELETE, false, false, false), "the list's selection stays");
+        let home = app.side_rows.iter().position(|r| matches!(r, Row::Item { ico: crate::phosphor::Ico::House, .. })).unwrap();
+        app.focus = Focus::Bar(Hit::SideRow(home));
+        assert!(key(&mut app, VK_RETURN, false, false, false));
+        assert!(matches!(app.tab().loc, Loc::Folder(_)));
+        assert_eq!(app.focus, Focus::Bar(Hit::SideRow(home)));
+        assert!(key(&mut app, VK_ESCAPE, false, false, false));
+        assert_eq!(app.focus, Focus::Content);
+    }
+}

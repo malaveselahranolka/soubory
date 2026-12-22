@@ -26,12 +26,61 @@ thread_local! {
 /// while the user holds a press, drags or renames. It must check that what it was asked for is
 /// still wanted: the tab may show another place by then.
 pub fn run<T: Send + 'static>(app: &mut App, work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&mut App, T) + 'static) {
-    let hub = crate::win::hub();
     // Tests and offscreen renders have no message loop.
-    if app.offscreen || hub.is_invalid() {
+    if app.offscreen || crate::win::hub().is_invalid() {
         done(app, work());
         return;
     }
+    let reply = reply(app, done);
+    std::thread::spawn(move || {
+        if let Some(r) = in_com(work) {
+            reply.send(r);
+        }
+    });
+}
+
+/// [`run`] for what is mostly instant: the result is used at once when it comes within a moment.
+pub fn run_quick<T: Send + 'static>(app: &mut App, work: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&mut App, T) + Copy + 'static) {
+    let late = reply(app, done);
+    // Without a buffer the result is either taken here or comes back to the worker.
+    let (tx, rx) = std::sync::mpsc::sync_channel(0);
+    std::thread::spawn(move || {
+        if let Some(r) = in_com(work)
+            && let Err(e) = tx.send(r)
+        {
+            late.send(e.0);
+        }
+    });
+    let limit = if app.offscreen || crate::win::hub().is_invalid() { LONG } else { MOMENT };
+    if let Ok(r) = rx.recv_timeout(limit) {
+        done(app, r);
+    }
+}
+
+const MOMENT: std::time::Duration = std::time::Duration::from_millis(150);
+const LONG: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// `work` on a thread of its own for a caller that cannot go on without the result (a drag):
+/// None when it does not come within `limit`.
+pub fn within<T: Send + 'static>(limit: std::time::Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || in_com(work).map(|r| tx.send(r)));
+    rx.recv_timeout(limit).ok()
+}
+
+/// None when `work` panicked.
+fn in_com<T>(work: impl FnOnce() -> T) -> Option<T> {
+    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    r.inspect_err(|e| crate::prefs::log(&format!("panic in background work: {}", crate::win::panic_text(e)))).ok()
+}
+
+/// The way back for work that runs on a thread of somebody else's (the shell menu host): `done`
+/// as in [`run`], once [`Reply::send`] is called; never when the reply is dropped unsent.
+pub fn reply<T: Send + 'static>(app: &App, done: impl FnOnce(&mut App, T) + 'static) -> Reply<T> {
     let id = NEXT.with(|n| {
         let id = *n.borrow();
         *n.borrow_mut() += 1;
@@ -43,24 +92,37 @@ pub fn run<T: Send + 'static>(app: &mut App, work: impl FnOnce() -> T + Send + '
         }
     });
     WAITING.with(|w| w.borrow_mut().push((id, app.hwnd.0 as isize, done)));
-    let hub = hub.0 as isize;
-    std::thread::spawn(move || unsafe {
-        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
-        if com {
-            CoUninitialize();
-        }
-        let l = match r {
-            Ok(r) => Box::into_raw(Box::new(Box::new(r) as Payload)) as isize,
-            Err(e) => {
-                crate::prefs::log(&format!("panic in background work: {}", crate::win::panic_text(&e)));
-                0
+    Reply { id, hub: crate::win::hub().0 as isize, sent: false, _of: std::marker::PhantomData }
+}
+
+pub struct Reply<T> {
+    id: usize,
+    hub: isize,
+    sent: bool,
+    _of: std::marker::PhantomData<fn(T)>,
+}
+
+impl<T: Send + 'static> Reply<T> {
+    pub fn send(mut self, r: T) {
+        self.sent = true;
+        let l = Box::into_raw(Box::new(Box::new(r) as Payload)) as isize;
+        unsafe {
+            if PostMessageW(Some(HWND(self.hub as *mut _)), WM_APP_BG, WPARAM(self.id), LPARAM(l)).is_err() {
+                drop(Box::from_raw(l as *mut Payload));
             }
-        };
-        if PostMessageW(Some(HWND(hub as *mut _)), WM_APP_BG, WPARAM(id), LPARAM(l)).is_err() && l != 0 {
-            drop(Box::from_raw(l as *mut Payload));
         }
-    });
+    }
+}
+
+impl<T> Drop for Reply<T> {
+    fn drop(&mut self) {
+        // Nothing will come: the job is forgotten.
+        if !self.sent {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(self.hub as *mut _)), WM_APP_BG, WPARAM(self.id), LPARAM(0));
+            }
+        }
+    }
 }
 
 /// WM_APP_BG in the hub.

@@ -45,6 +45,8 @@ const WM_APP_OPEN: u32 = WM_APP + 20;
 const WM_APP_QUIT: u32 = WM_APP + 22;
 /// Open the pickers other apps' Open dialogs asked for (PICKS).
 const WM_APP_PICK: u32 = WM_APP + 23;
+/// Phones, network locations: 0 may have changed, 1 did.
+pub const WM_APP_DEVICES: u32 = WM_APP + 60;
 /// A late off-thread drive probe completed (fsys.rs).
 pub const WM_APP_DRIVES_READY: u32 = WM_APP + 24;
 /// A late off-thread folder listing completed (fsys.rs).
@@ -92,7 +94,7 @@ impl Drop for OpGuard {
 }
 
 /// The process reference shell threads take with `SHGetInstanceExplorer` (`CTF_PROCESS_REF`)
-/// and release when done. A static object: its count is [`OPS`].
+/// and release when done. A static object: its count is [`OPS`], and [`SHELL`] for those alone.
 #[repr(C)]
 struct ProcRef {
     vtbl: *const windows::core::IUnknown_Vtbl,
@@ -113,7 +115,7 @@ unsafe extern "system" fn proc_ref_qi(this: *mut c_void, iid: *const windows::co
     }
     unsafe {
         if !iid.is_null() && *iid == <windows::core::IUnknown as windows::core::Interface>::IID {
-            ops_add();
+            proc_ref_add(this);
             *out = this;
             return windows::Win32::Foundation::S_OK;
         }
@@ -123,11 +125,23 @@ unsafe extern "system" fn proc_ref_qi(this: *mut c_void, iid: *const windows::co
 }
 
 unsafe extern "system" fn proc_ref_add(_: *mut c_void) -> u32 {
+    SHELL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     OPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u32 + 1
 }
 
 unsafe extern "system" fn proc_ref_release(_: *mut c_void) -> u32 {
+    SHELL.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     ops_release()
+}
+
+static SHELL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// How many threads of the shell's hold this process.
+pub fn shell_threads() -> i32 {
+    // Tests have no window that offered it.
+    #[cfg(test)]
+    register_proc_ref();
+    SHELL.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Offers [`PROC_REF`] to shell threads started in this process.
@@ -143,6 +157,7 @@ fn register_proc_ref() {
 
 /// Hub timer that coalesces a burst of drive notifications (one USB stick sends several).
 const TIMER_DRIVES: usize = 0xD1;
+const TIMER_DEVICES: usize = 0xE4;
 /// Ends the window in which fm's own Explorer launch is let through (hub).
 const TIMER_EXPLORER: usize = 0xE1;
 /// Hub timer: reads the Recent folder's shortcuts ahead of the first visit.
@@ -854,6 +869,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         }
         crate::win::trace("dwm_title_watch");
         crate::droptarget::register(hwnd);
+        crate::sidebar::first_run(app);
         let mut near_rect = RECT::default();
         if app.pick.is_some() {
             if select.is_some() {
@@ -927,6 +943,14 @@ fn watch_drives(hub: HWND) {
     trace(if reg != 0 { "drive_watch" } else { "drive_watch_failed" });
     // The registration lives as long as the process; keep its ID list alive with it.
     std::mem::forget(pc);
+    crate::devices::watch(hub);
+}
+
+/// Drives may have changed, says a window's own work: all of them follow once it is finished.
+pub fn check_drives() {
+    unsafe {
+        let _ = PostMessageW(Some(hub()), WM_APP_DRIVES, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn drives_changed() {
@@ -945,6 +969,7 @@ fn follow_drives(left: impl Fn(&Path) -> bool) {
     let gone = |loc: &Loc| loc.folder().is_some_and(&left);
     for_each_app(|a| {
         a.side_rows = crate::sidebar::build(&a.prefs);
+        crate::placebar::drives_changed(a);
         // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
         // cancelled first so its edit does not outlive the item.
         let (cur, focus) = (a.cur, a.focus);
@@ -1104,6 +1129,19 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 SetTimer(Some(hwnd), TIMER_DRIVES, 300, None);
                 Some(LRESULT(0))
             }
+            WM_APP_DEVICES if w.0 == 1 && l.0 == 0 => {
+                drives_changed();
+                Some(LRESULT(0))
+            }
+            WM_APP_DEVICES => {
+                SetTimer(Some(hwnd), TIMER_DEVICES, 1500, None);
+                Some(LRESULT(0))
+            }
+            WM_TIMER if w.0 == TIMER_DEVICES => {
+                let _ = KillTimer(Some(hwnd), TIMER_DEVICES);
+                crate::devices::look(hwnd);
+                Some(LRESULT(0))
+            }
             WM_APP_DRIVES_READY => {
                 drives_ready();
                 Some(LRESULT(0))
@@ -1123,6 +1161,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_TIMER if w.0 == TIMER_DRIVES => {
                 let _ = KillTimer(Some(hwnd), TIMER_DRIVES);
+                crate::devices::look(hwnd);
                 drives_changed();
                 Some(LRESULT(0))
             }
@@ -1334,6 +1373,43 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             let t = app.tab();
             let pane = |p: &crate::views::Pane| format!("{}:{}{}{}", p.dir.file_name().unwrap_or_default().to_string_lossy(), p.entries.len(), if p.since.is_some() { " loading" } else { "" }, p.error.as_deref().unwrap_or_default());
             log += &format!("{} {:?} n={} loading={} waiting={} says={:?} error={:?} left={:?} right={:?} title={} took={:?} req={:?} watch=[{}]\n", since_start_ms(), t.loc, t.entries.len(), t.loading, t.waiting, crate::app::waiting_text(t).0, t.error, t.cols_left.iter().map(pane).collect::<Vec<_>>(), t.col_right.as_ref().map(pane), t.loc.title(), t.took, t.req.as_ref().map(|r| r.id), watch_state(app));
+        } else if cfg!(debug_assertions) && (step.starts_with("sidemenu:") || step.starts_with("tabmenu:") || step.starts_with("chevron:") || step.starts_with("crumbmenu:")) {
+            // sidemenu:LABEL:MS[:PICK], tabmenu:N:MS…, crumbmenu:N:MS…
+            #[cfg(debug_assertions)]
+            {
+                let mut it = step.splitn(3, ':');
+                let (kind, what, rest) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or("1000"));
+                crate::shell::menudev::arm(rest);
+                let pt = to_screen(app, 80.0, 80.0);
+                match kind {
+                    "sidemenu" => {
+                        let k = app.side_rows.iter().position(|r| match r {
+                            crate::sidebar::Row::Item { label, .. } => label.contains(what),
+                            crate::sidebar::Row::Tag(k) => crate::theme::TAGS[*k].1 == what,
+                            _ => false,
+                        });
+                        crate::shell::sidebar_menu(app, k.unwrap_or(0), pt)
+                    }
+                    "chevron" => crate::shell::crumb_menu(app, what.parse().unwrap_or(0)),
+                    "tabmenu" => crate::shell::tab_menu(app, what.parse().unwrap_or(0), pt),
+                    _ => crate::shell::crumb_place_menu(app, what.parse().unwrap_or(0), pt),
+                }
+                log += &format!("{step}\n{}", crate::shell::menudev::log());
+            }
+        } else if cfg!(debug_assertions) && (step.starts_with("menu:") || step.starts_with("bgmenu:")) {
+            // The context menu of the selection, of the folder: MS on screen, then written out.
+            #[cfg(debug_assertions)]
+            {
+                let (kind, rest) = step.split_once(':').unwrap_or_default();
+                crate::shell::menudev::arm(rest);
+                let mut pt = to_screen(app, app.lay.body.x + 60.0, app.lay.body.y + 60.0);
+                if std::env::var_os("FM_MENU_LOW").is_some() {
+                    pt.y = unsafe { GetSystemMetrics(SM_CYSCREEN) } - 300;
+                }
+                let t = std::time::Instant::now();
+                if kind == "menu" { crate::shell::item_menu(app, pt) } else { crate::shell::background_menu(app, pt) }
+                log += &format!("{step} {} ms\n{}", t.elapsed().as_millis(), crate::shell::menudev::log());
+            }
         } else if let Some(spec) = step.strip_prefix("batch:") {
             // batch:Mode:a:b — opens the sheet on the selection and fills it.
             let mut it = spec.splitn(3, ':');
@@ -1363,6 +1439,18 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             for e in t.entries.iter().filter(|e| e.origin.as_deref().unwrap_or("").contains("scratchpad")) {
                 log += &format!("  {} | from {} | deleted>0={} | shell={}\n", e.name, e.origin.clone().unwrap_or_default(), e.modified > 0, e.shell.is_some());
             }
+        } else if step == "place" {
+            // Where the tab is, its path bar and what it shows.
+            let t = app.tab();
+            let path: Vec<String> = (0..20).map_while(|k| crate::paint::crumb_path(app, k)).map(|l| l.title()).collect();
+            let names: Vec<String> = t.entries.iter().take(12).map(|e| format!("{}{}", e.name, if e.is_dir { "/" } else { "" })).collect();
+            log += &format!("place {} | {} | {} položek: {} | sel {:?} | tabs {} | err {:?} | note {:?}\n", t.loc.title(), path.join(" > "), t.entries.len(), names.join(" ; "), t.focused_name(), app.tabs.len(), t.error, app.status_note.as_ref().map(|n| n.0.clone()));
+        } else if let Some(n) = step.strip_prefix("name:") {
+            if let Some(i) = app.tab().entries.iter().position(|e| e.name == n) {
+                app.tab_mut().sel.select_only(i);
+            }
+        } else if step == "parent" {
+            app.up();
         } else if step == "groups" {
             // Labels and sizes, then a hit-test round trip over the real window geometry.
             let gs: Vec<String> = app.shown_groups().iter().map(|g| format!("{}:{}+{}", g.label, g.start, g.len)).collect();

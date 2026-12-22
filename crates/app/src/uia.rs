@@ -312,7 +312,8 @@ fn focused(app: &App) -> Option<Kind> {
             Some(f) => Some(item(app, f)),
             None => Some(Kind::Content),
         },
-        Focus::Sidebar if app.sidebar_on => Some(Kind::Sidebar),
+        Focus::Bar(Hit::SideRow(k)) => app.side_rows.get(k).and_then(place_key).map(|key| Kind::Place(k, key)),
+        Focus::Bar(h @ (Hit::SidebarBtn | Hit::Back | Hit::Fwd | Hit::View(_) | Hit::More | Hit::Pick(_))) => Some(Kind::Button(h)),
         _ => None,
     }
 }
@@ -557,7 +558,8 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Button(_), UIA_ControlTypePropertyId) => control(UIA_ButtonControlTypeId),
             (Kind::Button(Hit::Pick(k)), UIA_NamePropertyId) => VARIANT::from(crate::pick::button_name(app, *k).as_str()),
             (Kind::Button(h), UIA_NamePropertyId) => VARIANT::from(button_name(app, *h)),
-            (Kind::Button(_), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(false),
+            (Kind::Button(_) | Kind::Place(..), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
+            (Kind::Button(_) | Kind::Place(..), UIA_HasKeyboardFocusPropertyId) => VARIANT::from(has_focus(app) && focused(app).as_ref() == Some(&k)),
             (Kind::Sidebar, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
             (Kind::Sidebar, UIA_NamePropertyId) => VARIANT::from("Postranní panel"),
             (Kind::Place(..), UIA_ControlTypePropertyId) => control(UIA_ListItemControlTypeId),

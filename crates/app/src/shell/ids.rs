@@ -1,6 +1,7 @@
 //! Shell ID lists for files, and what the shell builds from them: data objects, menus, drop
 //! targets. Made without asking the disk per item, so thousands of items cost milliseconds.
 use super::*;
+use crate::shellns::ShellId;
 use std::cell::Cell;
 use std::collections::HashMap;
 use windows::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT, KEY_READ, RegCloseKey, RegOpenKeyExW};
@@ -221,14 +222,11 @@ impl Ids {
     }
 
     pub fn data_object(&self, hwnd: HWND) -> Option<IDataObject> {
-        if self.folders.len() < 2 {
-            return self.of_one_folder(hwnd);
-        }
-        // Items of several folders are given relative to the desktop, the empty ID list.
-        let abs = self.absolute();
-        let list: Vec<*const ITEMIDLIST> = abs.iter().map(|p| p.0 as *const _).collect();
-        let desktop = 0u32;
-        unsafe { SHCreateDataObject(Some(&desktop as *const u32 as *const ITEMIDLIST), Some(&list), None).ok() }
+        self.lists().data_object(hwnd)
+    }
+
+    pub fn lists(&self) -> Lists {
+        Lists { ids: self.absolute().iter().map(|p| ShellId::from_raw(p.0)).collect(), one: self.folders.len() < 2 }
     }
 
     pub fn menu(&self, hwnd: HWND, dirs: usize) -> Option<IContextMenu> {
@@ -271,6 +269,31 @@ impl Ids {
     }
 }
 
+/// The items as plain ID lists: a worker makes them, which takes a look at the disk, and the UI
+/// thread uses them without another one.
+#[derive(Clone)]
+pub(super) struct Lists {
+    ids: Vec<ShellId>,
+    /// All from one folder.
+    one: bool,
+}
+
+impl Lists {
+    pub fn count(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn data_object(&self, hwnd: HWND) -> Option<IDataObject> {
+        if self.one {
+            return crate::shellns::ui_object(hwnd, &self.ids);
+        }
+        // Items of several folders are given relative to the desktop, the empty ID list.
+        let list: Vec<*const ITEMIDLIST> = self.ids.iter().map(ShellId::as_ptr).collect();
+        let desktop = 0u32;
+        unsafe { SHCreateDataObject(Some(&desktop as *const u32 as *const ITEMIDLIST), Some(&list), None).ok() }
+    }
+}
+
 /// Explorer's menu for `paths`, wherever they live; items that are gone are left out.
 pub(super) fn item_cm(hwnd: HWND, paths: &[PathBuf]) -> Option<IContextMenu> {
     let i = ids(paths);
@@ -284,7 +307,6 @@ pub fn drop_target(hwnd: HWND, path: &Path) -> Option<IDropTarget> {
 }
 
 /// The shell's data object for `paths` (what the clipboard and a drag carry), from any folders.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn data_object(hwnd: HWND, paths: &[PathBuf]) -> Option<IDataObject> {
     ids(paths).data_object(hwnd)
 }

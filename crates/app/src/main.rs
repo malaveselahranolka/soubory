@@ -7,22 +7,28 @@
 //! `fm --pick <pipe>` is another app's Open dialog (`pick.rs`, started by fm_dialog_shim.dll).
 
 mod app;
+mod archive;
 mod batch;
 mod bg;
 mod brand;
 mod defaultfm;
+mod devices;
 mod droptarget;
+mod focus;
 mod fsys;
 mod geom;
 mod gfx;
 mod glass;
 mod groups;
 mod health;
+mod guard;
 mod fileicons;
 mod icons;
 mod layout;
+mod open;
 mod paint;
 mod phosphor;
+mod placebar;
 mod pick;
 mod palette;
 mod prefs;
@@ -32,6 +38,7 @@ mod render;
 mod search;
 mod sel;
 mod settings;
+mod share;
 mod shell;
 mod shellns;
 mod shellwin;
@@ -48,6 +55,7 @@ mod win;
 
 fn main() {
     win::trace("main");
+    guard::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--render") {
         std::process::exit(render::cli(&args[1..]));

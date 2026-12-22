@@ -274,10 +274,11 @@ pub enum Hit {
     Pick(u8),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Focus {
     Content,
-    Sidebar,
+    /// A part of the window other than the list, by keyboard (focus.rs).
+    Bar(Hit),
     Search,
 }
 
@@ -478,7 +479,7 @@ impl App {
             caption_w: self.caption_w,
             top: self.top_inset,
             tabs: self.tabs.len() > 1,
-            scope: matches!(t.loc, Loc::Search { .. }),
+            scope: crate::placebar::shown(self),
             header: matches!(t.view, View::List)
                 || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
@@ -560,7 +561,7 @@ impl App {
         if matches!(self.tab().loc, Loc::Shell { .. }) {
             let t = self.tab_mut();
             t.loaded_dir = None;
-            t.pending_select = None;
+            t.pending_select = select.map(str::to_string);
             t.pending_list = None;
             crate::shellns::start_list(self);
             return;
@@ -666,9 +667,11 @@ impl App {
                     sized: false,
                     label: None,
                 })
+                .chain(crate::devices::entries())
                 .collect()),
             Loc::Search { .. } | Loc::Shell { .. } => Ok(Vec::new()),
         };
+        let mut why = None;
         match res {
             Ok(mut v) => {
                 if let Some(f) = &file_types {
@@ -688,11 +691,16 @@ impl App {
                 t.entries.clear();
                 t.loaded_dir = None;
                 t.error = Some(describe_io(&e));
+                why = Some(e);
             }
         }
         groups::apply(t, folders_first);
         t.icon_idx = vec![i32::MIN; t.entries.len()];
         t.sel = Selection::new(t.entries.len());
+        if let Some(e) = why {
+            crate::placebar::failed(self, &e);
+        }
+        let t = &mut self.tabs[self.cur];
         let dir = t.dir();
         let mut hits = Vec::new();
         if select.is_none() && !keep.is_empty() {
@@ -828,6 +836,10 @@ impl App {
                 let s = s.clone();
                 self.go(Loc::Folder(s));
             }
+            Loc::Shell { id, name } => {
+                let (loc, name) = (crate::shellns::up_of(id), name.clone());
+                self.go_select(loc, Some(name));
+            }
             _ => {}
         }
     }
@@ -837,19 +849,7 @@ impl App {
         if self.pick.is_some() && crate::pick::open(self, i).is_some() {
             return;
         }
-        if matches!(self.tab().loc, Loc::Shell { .. }) {
-            crate::shellns::open(self, i, new_tab);
-            return;
-        }
-        let t = self.tab();
-        let Some(e) = t.entries.get(i) else { return };
-        let path = t.path_of(i);
-        let dir = if e.is_dir { Some(path.clone()) } else { crate::shell::link_folder(&path) };
-        match dir {
-            Some(d) if new_tab => self.new_tab(Loc::Folder(d)),
-            Some(d) => self.go(Loc::Folder(d)),
-            None => crate::shell::open_path(self.hwnd, &path),
-        }
+        crate::open::items(self, &[i], new_tab);
     }
 
     pub fn open_selection(&mut self) {
@@ -858,26 +858,7 @@ impl App {
             return;
         }
         let idx = self.tab().sel.indices();
-        if idx.len() == 1 {
-            self.open(idx[0], false);
-        } else {
-            // The indices are this tab's: it is current again before each item, and the new tabs
-            // line up behind it in the items' order.
-            let src = self.cur;
-            let mut last = src;
-            for i in idx {
-                self.cur = src;
-                let n = self.tabs.len();
-                self.open(i, true);
-                if self.tabs.len() > n {
-                    last += 1;
-                    let t = self.tabs.remove(src + 1);
-                    self.tabs.insert(last, t);
-                }
-            }
-            self.cur = src;
-            self.switch_tab(last);
-        }
+        crate::open::items(self, &idx, false);
     }
 
     pub fn new_tab(&mut self, loc: Loc) {
@@ -1349,12 +1330,19 @@ pub fn waiting_for(waited: Duration, remote: bool) -> (&'static str, &'static st
     }
 }
 
+/// The reason alone, for a sentence that says itself what did not go.
+pub fn io_reason(e: &std::io::Error) -> String {
+    e.raw_os_error().map_or_else(|| e.to_string(), |c| crate::shell::ops::reason(windows::core::HRESULT::from_win32(c as u32)))
+}
+
 pub fn describe_io(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(5) => "K této složce nemáte přístup.".into(),
         Some(2) | Some(3) => "Složka neexistuje nebo byla přesunuta.".into(),
         Some(21) => "Zařízení není připravené.".into(),
         Some(53) | Some(67) => "Síťové umístění není dostupné.".into(),
+        Some(crate::placebar::LOCKED) => "Jednotku zamkl nástroj BitLocker.".into(),
+        Some(86) | Some(1326) | Some(1327) | Some(1331) => "Server vyžaduje jméno a heslo.".into(),
         Some(1460) => "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu.".into(),
         Some(code) => format!("Složku nelze otevřít: {}.", crate::shell::ops::reason(windows::core::HRESULT::from_win32(code as u32))),
         None => format!("Složku nelze otevřít ({e})."),
@@ -1408,7 +1396,7 @@ mod tests {
             "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu."
         );
         // No Rust "(os error …)", and only one thing said once.
-        for (code, text) in [(19, "Složku nelze otevřít: disk je chráněný proti zápisu."), (1326, "Složku nelze otevřít: přihlášení k serveru se nezdařilo."), (64, "Složku nelze otevřít: spojení bylo přerušeno.")] {
+        for (code, text) in [(19, "Složku nelze otevřít: disk je chráněný proti zápisu."), (1326, "Server vyžaduje jméno a heslo."), (64, "Složku nelze otevřít: spojení bylo přerušeno.")] {
             assert_eq!(describe_io(&std::io::Error::from_raw_os_error(code)), text);
         }
     }

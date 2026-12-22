@@ -407,9 +407,9 @@ fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             Ok(h) => h,
             Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(out),
             Err(e) => {
-                return Err(std::io::Error::from_raw_os_error(
-                    (e.code().0 & 0xFFFF) as i32,
-                ));
+                // BitLocker's "locked" is an HRESULT of its own, not a Win32 code.
+                let c = e.code().0;
+                return Err(std::io::Error::from_raw_os_error(if c as u32 >> 16 == 0x8007 { c & 0xFFFF } else { c }));
             }
         };
         loop {
@@ -890,7 +890,7 @@ fn network_label(root: &str) -> String {
     net_label(if ok { from_wide(&buf) } else { String::new() }.as_str(), &root[..2])
 }
 
-fn net_label(remote: &str, drive: &str) -> String {
+pub fn net_label(remote: &str, drive: &str) -> String {
     match remote.trim_start_matches('\\').split_once('\\') {
         Some((server, share)) if !share.is_empty() => format!("{share} (\\\\{server}) ({drive})"),
         _ => format!("Síťová jednotka ({drive})"),

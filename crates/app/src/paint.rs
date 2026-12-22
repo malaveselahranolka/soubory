@@ -137,6 +137,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     drop_highlight(app, c, &t);
     status(app, c, &t);
     crate::pick::paint(app, c, &t);
+    crate::focus::draw(app, c, &t);
     crate::batch::paint(app, c, &t);
     crate::palette::paint(app, c, &t);
     crate::settings::paint(app, c, &t);
@@ -423,6 +424,9 @@ pub fn scope_hit(app: &App, x: f32, y: f32) -> Hit {
 }
 
 fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
+    if !matches!(app.tab().loc, Loc::Search { .. }) {
+        return crate::placebar::draw(app, c, t, bar);
+    }
     c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
     let pills = scope_pills(app, Some(c));
     *app.scope_rects.borrow_mut() = pills.iter().map(|p| p.0).collect();
@@ -462,6 +466,11 @@ fn drop_highlight(app: &App, c: &mut Canvas, t: &Theme) {
     if whole {
         c.push_clip(r);
         c.round_stroke(r.inset(2.0, 2.0), 6.0, ring, 2.0);
+        c.pop_clip();
+    } else if r.h < 4.0 {
+        // Between two favourites.
+        c.push_clip(app.lay.sidebar);
+        c.round(r, r.h / 2.0, ring);
         c.pop_clip();
     } else {
         // A row partly under the pinned group header is highlighted only below it.
@@ -764,6 +773,11 @@ pub fn name_col_width(app: &App) -> f32 {
     col_layout(app).first().map(|c| c.2).unwrap_or(200.0)
 }
 
+pub fn header_rect(app: &App, col: Col) -> Option<Rect> {
+    let h = app.lay.header?;
+    col_layout(app).into_iter().find(|c| c.0 == col).map(|(_, x, w)| Rect::new(x, h.y, w, h.h))
+}
+
 pub fn header_hit(app: &App, x: f32) -> Option<Col> {
     col_layout(app)
         .into_iter()
@@ -844,10 +858,10 @@ pub fn ensure_icon(app: &mut App, i: usize) -> i32 {
     let dir = tab.dir();
     let e = tab.entries[i].clone();
     let idx = match &e.full {
-        _ if matches!(tab.loc, Loc::Shell { .. }) && e.shell.is_some() => {
+        _ if matches!(tab.loc, Loc::Shell { .. } | Loc::Computer) && e.shell.is_some() => {
             crate::shellns::icon_index(e.shell.as_ref().unwrap())
         }
-        Some(p) if matches!(tab.loc, Loc::Computer) => app.icons.index_for_path(p),
+        Some(p) if matches!(tab.loc, Loc::Computer) => crate::devices::icon(p).unwrap_or_else(|| app.icons.index_for_path(p)),
         Some(p) => {
             let parent = p.parent().map(|q| q.to_path_buf()).unwrap_or_default();
             app.icons.index(&parent, &e)
@@ -1367,6 +1381,7 @@ fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
             );
             v
         }
+        Loc::Shell { id, name } => crate::shellns::crumbs(id, name),
         other => vec![(other.clone(), other.title())],
     };
     let Some(gfx) = app.gfx() else { return out };

@@ -11,6 +11,8 @@ use windows::{
         Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
         System::{
             Com::*,
+            DataExchange::GetClipboardSequenceNumber,
+            Ole::*,
             SystemServices::*,
             Variant::{PSTF_UTC, VARIANT, VariantToFileTime, VariantToString, VariantToUInt64},
         },
@@ -51,6 +53,20 @@ impl ShellId {
             Some(s)
         }
     }
+    /// What the shell's parser finds under a name (a path, `::{CLSID}`, `shell:Name`).
+    pub fn parse(s: &str) -> Option<ShellId> {
+        let w = crate::fsys::wide(s);
+        let mut p: *mut ITEMIDLIST = std::ptr::null_mut();
+        unsafe {
+            SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut p, 0, None).ok()?;
+            if p.is_null() {
+                return None;
+            }
+            let id = ShellId::from_raw(p);
+            ILFree(Some(p));
+            Some(id)
+        }
+    }
     /// The last item's own ID (relative to its parent folder).
     fn last(&self) -> *const ITEMIDLIST {
         unsafe { ILFindLastID(self.as_ptr()) }
@@ -88,6 +104,121 @@ pub fn fs_path(id: &ShellId) -> Option<PathBuf> {
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
         PathBuf::from(String::from_utf16_lossy(&buf[..n]))
     })
+}
+
+fn attributes(id: &ShellId, ask: SFGAO_FLAGS) -> SFGAO_FLAGS {
+    unsafe { SHCreateItemFromIDList::<IShellItem>(id.as_ptr()).and_then(|i| i.GetAttributes(ask)).unwrap_or_default() }
+}
+
+/// It can be entered: a folder, also an archive or a library.
+pub fn is_folder(id: &ShellId) -> bool {
+    attributes(id, SFGAO_FOLDER).contains(SFGAO_FOLDER)
+}
+
+/// The folder on a disk an ID stands for; None for an archive, whose insides have no path.
+fn disk_folder(id: &ShellId) -> Option<PathBuf> {
+    let a = attributes(id, SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_STREAM);
+    (a.contains(SFGAO_FOLDER | SFGAO_FILESYSTEM) && !a.contains(SFGAO_STREAM)).then(|| fs_path(id)).flatten()
+}
+
+/// The place an ID list stands for.
+pub fn loc(id: ShellId) -> Loc {
+    if ShellId::known(&FOLDERID_ComputerFolder).as_ref() == Some(&id) {
+        return Loc::Computer;
+    }
+    match disk_folder(&id) {
+        Some(p) => Loc::Folder(p),
+        None => Loc::Shell { name: id.name(), id },
+    }
+}
+
+/// The place above a shell place.
+pub fn up_of(id: &ShellId) -> Loc {
+    id.parent().map_or(Loc::Computer, loc)
+}
+
+/// What is known of a shell place: finding out asks the shell for every name.
+#[derive(Clone)]
+struct Place {
+    id: ShellId,
+    /// Everything above it and itself.
+    path: Vec<(Loc, String)>,
+    /// The archive it is or lies in.
+    archive: Option<PathBuf>,
+}
+
+static PLACES: std::sync::Mutex<Vec<Place>> = std::sync::Mutex::new(Vec::new());
+
+fn known_place(id: &ShellId) -> Option<Place> {
+    PLACES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.id == *id).cloned()
+}
+
+/// Finds out about `id` and remembers it. On a worker: a server may be asked.
+pub fn learn(id: &ShellId) {
+    let mut archive = None;
+    let mut at = Some(id.clone());
+    while let Some(i) = at.filter(|i| i.0.len() > 2) {
+        let a = attributes(&i, SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_STREAM);
+        if a.contains(SFGAO_FILESYSTEM) {
+            archive = fs_path(&i).filter(|p| a.contains(SFGAO_FOLDER | SFGAO_STREAM) && crate::open::archive_type(p));
+            break;
+        }
+        at = i.parent();
+    }
+    let place = Place { id: id.clone(), path: chain(id), archive };
+    let mut v = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|p| p.id != *id);
+    v.push(place);
+    // A few back and forth.
+    if v.len() > 50 {
+        v.remove(0);
+    }
+}
+
+/// Path bar of a shell place: a phone under Tento počítač, a ZIP under its folder. Only the place
+/// itself until its listing has brought the rest.
+pub fn crumbs(id: &ShellId, name: &str) -> Vec<(Loc, String)> {
+    known_place(id).map_or_else(|| vec![(Loc::Shell { id: id.clone(), name: name.into() }, name.into())], |p| p.path)
+}
+
+/// The archive a place is in; a folder inside one is as known as the folder above it.
+pub fn archive_of(id: &ShellId) -> Option<PathBuf> {
+    let mut at = Some(id.clone());
+    while let Some(i) = at.filter(|i| i.0.len() > 2) {
+        if let Some(p) = known_place(&i) {
+            return p.archive;
+        }
+        at = i.parent();
+    }
+    None
+}
+
+/// Everything above `id` and itself, from the root. What hangs on the desktop (Koš, Síť) starts
+/// its path there. On a worker: a server may be asked.
+fn chain(id: &ShellId) -> Vec<(Loc, String)> {
+    let mut out = Vec::new();
+    let mut at = Some(id.clone());
+    while let Some(i) = at.filter(|i| i.0.len() > 2) {
+        let up = i.parent();
+        match loc(i) {
+            Loc::Computer => {
+                out.push((Loc::Computer, "Tento počítač".to_string()));
+                break;
+            }
+            Loc::Folder(p) => {
+                out.extend(crate::fsys::crumbs(&p).into_iter().rev().map(|(p, n)| (Loc::Folder(p), n)));
+                out.push((Loc::Computer, "Tento počítač".to_string()));
+                break;
+            }
+            l => {
+                let n = l.title();
+                out.push((l, n));
+            }
+        }
+        at = up;
+    }
+    out.reverse();
+    out
 }
 
 /// The desktop-absolute parsing name (`::{CLSID}`, `\server`), which Explorer accepts.
@@ -244,6 +375,248 @@ struct Listed {
     result: std::result::Result<Vec<Entry>, String>,
 }
 
+/// The selected items as their commands need them: by path, or by shell ID where a path does not
+/// exist or is not the item (a phone's photo, a file in a ZIP, a deleted file's $R… name).
+pub enum Sel {
+    Paths(Vec<PathBuf>),
+    Ids(Vec<ShellId>),
+}
+
+pub fn selection(app: &App) -> Option<Sel> {
+    let t = app.tab();
+    let idx = t.sel.indices();
+    if idx.is_empty() {
+        return None;
+    }
+    if !matches!(t.loc, Loc::Shell { .. }) && idx.iter().all(|&i| t.entries[i].shell.is_none()) {
+        return Some(Sel::Paths(t.selected_paths()));
+    }
+    // A drive selected together with a phone in "Tento počítač" gets its ID too.
+    let id = |i: usize| t.entries[i].shell.clone().or_else(|| t.entries[i].full.as_ref().and_then(|p| ShellId::parse(&p.to_string_lossy())));
+    let ids: Vec<ShellId> = idx.into_iter().filter_map(id).collect();
+    (!ids.is_empty()).then_some(Sel::Ids(ids))
+}
+
+/// The selection as plain files and folders on a disk; None elsewhere (a phone, an archive, the
+/// Bin with its `$R…` names) and for drives.
+pub fn selected_files(app: &App) -> Option<Vec<PathBuf>> {
+    match selection(app)? {
+        Sel::Paths(p) if app.tab().loc != Loc::Computer => Some(p),
+        _ => None,
+    }
+}
+
+/// The shell's own object for items with one parent: their context menu, what a drag carries,
+/// where a drop on one goes.
+pub fn ui_object<T: Interface>(owner: HWND, ids: &[ShellId]) -> Option<T> {
+    let f = folder(&ids.first()?.parent()?)?;
+    let children: Vec<*const ITEMIDLIST> = ids.iter().map(ShellId::last).collect();
+    unsafe { f.GetUIObjectOf(owner, &children, None).ok() }
+}
+
+/// Where a drop onto a place goes: its icon takes it, or (a library, a device) the open folder.
+pub fn drop_target(owner: HWND, id: &ShellId) -> Option<IDropTarget> {
+    ui_object(owner, std::slice::from_ref(id)).or_else(|| unsafe { folder(id)?.CreateViewObject(owner).ok() })
+}
+
+/// What Ctrl+V in a shell place does: the data object dropped into it, moved when it was cut.
+pub unsafe fn put(target: &IDropTarget, data: &IDataObject, moving: bool) -> Result<()> {
+    unsafe {
+        let want = if moving { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+        // Ctrl or Shift held: the target would otherwise choose by drive.
+        let keys = MK_LBUTTON | if moving { MK_SHIFT } else { MK_CONTROL };
+        let pt = POINTL::default();
+        let mut e = want | DROPEFFECT_COPY;
+        target.DragEnter(data, keys, pt, &mut e)?;
+        if e == DROPEFFECT_NONE {
+            let _ = target.DragLeave();
+            return Err(E_ACCESSDENIED.into());
+        }
+        let mut e = want | DROPEFFECT_COPY;
+        target.Drop(data, keys, pt, &mut e)
+    }
+}
+
+/// Puts items on the clipboard. On a thread that lives as long as they are there: a phone's
+/// files are read through it when they are pasted, which would hold up the windows.
+fn copy(app: &App, ids: Vec<ShellId>, cut: bool) {
+    let owner = app.hwnd.0 as isize;
+    let done = crate::bg::reply(app, move |app, ok: bool| {
+        app.note(match (ok, cut) {
+            (true, false) => "Zkopírováno do schránky",
+            (true, true) => "Vyjmuto — vložte klávesami Ctrl+V",
+            _ => "Tyto položky nelze zkopírovat.",
+        });
+    });
+    std::thread::spawn(move || unsafe {
+        let _ = OleInitialize(None);
+        let data = ui_object::<IDataObject>(HWND(owner as *mut c_void), &ids);
+        let ok = data.as_ref().is_some_and(|d| {
+            if cut {
+                crate::shell::set_effect(d, CFSTR_PREFERREDDROPEFFECT, DROPEFFECT_MOVE);
+            }
+            OleSetClipboard(d).is_ok()
+        });
+        done.send(ok);
+        let Some(d) = data.filter(|_| ok) else { return };
+        SetTimer(None, 0, 2000, None);
+        let mine = GetClipboardSequenceNumber();
+        let mut msg = MSG::default();
+        while GetClipboardSequenceNumber() == mine && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+        drop(d);
+        OleUninitialize();
+    });
+}
+
+/// Lists the place again once a command on its items is done; not every one reports changes.
+pub fn relist(app: &App) -> crate::bg::Reply<Option<String>> {
+    let from = app.tab().loc.clone();
+    crate::bg::reply(app, move |app, select: Option<String>| {
+        if app.tab().loc == from {
+            app.reload(select.as_deref());
+        }
+    })
+}
+
+/// "copy", "cut", "delete", "properties" for a selection that has no paths. False when it has:
+/// those are the caller's.
+pub fn command(app: &mut App, verb: &'static str) -> bool {
+    let Some(Sel::Ids(ids)) = selection(app) else { return false };
+    if let "copy" | "cut" = verb {
+        copy(app, ids, verb == "cut");
+        return true;
+    }
+    invoke(app, ids, verb);
+    true
+}
+
+/// Runs a verb of the items' own menu.
+pub fn invoke(app: &App, ids: Vec<ShellId>, verb: &'static str) {
+    crate::shell::left_to_windows(verb);
+    let (owner, done) = (app.hwnd.0 as isize, matches!(verb, "delete" | "undelete").then(|| relist(app)));
+    crate::shell::on_menu_thread(move |_| {
+        let owner = HWND(owner as *mut c_void);
+        if let Some(cm) = ui_object::<IContextMenu>(owner, &ids) {
+            crate::shell::invoke_named(&cm, owner, verb);
+        }
+        if let Some(d) = done {
+            d.send(None);
+        }
+    });
+}
+
+/// "Kopírovat cestu" for items without a path: the names Explorer's address bar takes.
+pub fn paths_text(app: &App) -> Option<String> {
+    let Sel::Ids(ids) = selection(app)? else { return None };
+    let v: Vec<String> = ids.iter().filter_map(parsing_name).map(|p| format!("\"{p}\"")).collect();
+    (!v.is_empty()).then(|| v.join("\r\n"))
+}
+
+/// "Nová složka" in a shell place. False when the place is not one.
+pub fn new_folder(app: &mut App) -> bool {
+    let Loc::Shell { id, .. } = app.tab().loc.clone() else { return false };
+    let owner = app.hwnd.0 as isize;
+    let from = app.tab().loc.clone();
+    crate::bg::run(
+        app,
+        move || unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).ok()?;
+            op.SetOwnerWindow(HWND(owner as *mut c_void)).ok()?;
+            op.SetOperationFlags(FOF_RENAMEONCOLLISION).ok()?;
+            let at: IShellItem = SHCreateItemFromIDList(id.as_ptr()).ok()?;
+            op.NewItem(&at, 0x10, w!("Nová složka"), PCWSTR::null(), None).ok()?;
+            op.PerformOperations().ok()?;
+            // An archive accepts the request and makes nothing.
+            let made = !op.GetAnyOperationsAborted().ok()?.as_bool() && list(HWND::default(), &id, true).ok()?.iter().any(|e| e.is_dir && e.name.starts_with("Nová složka"));
+            made.then_some(())
+        },
+        move |app, made| {
+            if made.is_none() {
+                app.note("Tady nelze vytvořit složku.");
+                return;
+            }
+            crate::undo::barrier("vytvoření složky");
+            if app.tab().loc == from {
+                app.reload(Some("Nová složka"));
+            }
+        },
+    );
+    true
+}
+
+/// The name to edit for entry `i` where fm does not rename the file itself: a drive's label, an
+/// item of a phone. None when it cannot be renamed, or is a plain file.
+pub fn edit_name(app: &App, i: usize) -> Option<String> {
+    let id = rename_id(app, i)?;
+    if !attributes(&id, SFGAO_CANRENAME).contains(SFGAO_CANRENAME) {
+        return None;
+    }
+    unsafe { display(&folder(&id.parent()?)?, id.last(), SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FOREDITING.0)) }
+}
+
+fn rename_id(app: &App, i: usize) -> Option<ShellId> {
+    let t = app.tab();
+    let e = t.entries.get(i)?;
+    match (&t.loc, &e.shell, &e.full) {
+        (Loc::Shell { .. } | Loc::Computer, Some(id), _) => Some(id.clone()),
+        (Loc::Computer, None, Some(root)) if !crate::fsys::hung(root) => ShellId::parse(&root.to_string_lossy()),
+        _ => None,
+    }
+}
+
+/// Commits a rename begun with [`edit_name`]. False for a plain file.
+pub fn rename(app: &mut App, i: usize, name: &str) -> bool {
+    let Some(id) = rename_id(app, i) else { return false };
+    let name = name.trim_end().to_string();
+    let drive = matches!(app.tab().loc, Loc::Computer) && app.tab().entries[i].full.is_some();
+    if (name.is_empty() && !drive) || edit_name(app, i).as_deref() == Some(name.as_str()) {
+        return true;
+    }
+    let (owner, from) = (app.hwnd.0 as isize, app.tab().loc.clone());
+    crate::bg::run(
+        app,
+        move || unsafe {
+            let w = crate::fsys::wide(&name);
+            let f = id.parent().and_then(|p| folder(&p)).ok_or_else(|| Error::from(E_FAIL))?;
+            f.SetNameOf(Some(HWND(owner as *mut c_void)), id.last(), PCWSTR(w.as_ptr()), SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FOREDITING.0), None).map(|_| name)
+        },
+        move |app, r| match r {
+            Ok(_) if drive => crate::win::check_drives(),
+            Ok(name) => {
+                crate::undo::barrier("přejmenování");
+                if app.tab().loc == from {
+                    app.reload(Some(&name));
+                }
+            }
+            // The user said no to Windows' own question.
+            Err(e) if e.code().0 as u32 == 0x8007_04C7 || e.code() == E_ABORT => {}
+            Err(e) => app.note(&format!("Přejmenování se nepodařilo ({}).", e.message())),
+        },
+    );
+    true
+}
+
+/// The folders in a shell place. On a worker.
+pub fn subfolders(id: &ShellId, hidden: bool) -> Vec<(String, Loc)> {
+    let dirs = list(HWND::default(), id, hidden).unwrap_or_default().into_iter().filter(|e| e.is_dir);
+    dirs.filter_map(|e| match (e.full, e.shell) {
+        (Some(p), _) => Some((e.name, Loc::Folder(p))),
+        (None, Some(id)) => Some((e.name.clone(), Loc::Shell { id, name: e.name })),
+        _ => None,
+    })
+    .collect()
+}
+
+/// The context menu of a place's empty space.
+pub fn background(owner: HWND, id: &ShellId) -> Option<IContextMenu> {
+    let f = folder(id)?;
+    let cm = unsafe { f.CreateViewObject(owner).ok()? };
+    crate::shell::site::set(&cm, &f);
+    Some(cm)
+}
+
 /// Starts listing the tab's shell location; results arrive as WM_APP_SHELLLIST.
 pub fn start_list(app: &mut App) {
     let Loc::Shell { id, .. } = app.tab().loc.clone() else { return };
@@ -251,6 +624,7 @@ pub fn start_list(app: &mut App) {
     let hwnd = app.hwnd.0 as usize;
     if app.offscreen {
         let r = list(HWND::default(), &id, hidden);
+        learn(&id);
         finish(app, Listed { id, result: r });
         return;
     }
@@ -262,6 +636,7 @@ pub fn start_list(app: &mut App) {
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let result = list(HWND(hwnd as *mut c_void), &id, hidden);
+        learn(&id);
         let b = Box::into_raw(Box::new(Listed { id, result }));
         if PostMessageW(Some(HWND(hwnd as *mut c_void)), crate::win::WM_APP_SHELLLIST, WPARAM(0), LPARAM(b as isize)).is_err() {
             drop(Box::from_raw(b));
@@ -296,6 +671,8 @@ fn finish(app: &mut App, listed: Listed) {
     let folders_first = app.prefs.folders_first;
     let t = app.tab_mut();
     t.loading = false;
+    // Where the user came up from (App::up), by name.
+    let select = t.pending_select.take();
     // By shell ID: display names repeat (several deleted "report.docx" in the Bin).
     let keep: std::collections::HashSet<ShellId> = t.sel.indices().iter().filter_map(|&i| t.entries.get(i).and_then(|e| e.shell.clone())).collect();
     let focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.shell.clone());
@@ -321,78 +698,48 @@ fn finish(app: &mut App, listed: Listed) {
         t.sel.focus = Some(i);
         t.sel.anchor = Some(i);
     }
-    app.clamp_scroll();
+    if let Some(i) = select.and_then(|n| t.entries.iter().position(|e| e.name == n)) {
+        t.sel.select_only(i);
+        t.reveal_on_load = true;
+    }
+    // The bar of the Bin or an archive.
+    app.relayout();
     // Only after a regroup or view change, not on every watcher refresh.
     if std::mem::take(&mut app.tab_mut().reveal_on_load) {
         app.reveal_focus();
     }
 }
 
-/// Opens an item of a shell location: folders inside the app, anything else with its verb.
-pub fn open(app: &mut App, i: usize, new_tab: bool) {
-    let Some(e) = app.tab().entries.get(i).cloned() else { return };
-    if e.is_dir {
-        let loc = match &e.full {
-            Some(p) if p.is_dir() => Loc::Folder(p.clone()),
-            _ => match &e.shell {
-                Some(id) => Loc::Shell { id: id.clone(), name: e.name.clone() },
-                None => return,
-            },
-        };
-        if new_tab { app.new_tab(loc) } else { app.go(loc) }
-        return;
+/// The place entry `i` of the shown list is; None for what is not a folder.
+pub fn loc_of(app: &App, i: usize) -> Option<Loc> {
+    let t = app.tab();
+    let e = t.entries.get(i).filter(|e| e.is_dir)?;
+    match (&e.shell, &e.full) {
+        // An item of the disk seen through the shell (a network share, a library's folder).
+        (Some(_), Some(p)) => Some(Loc::Folder(p.clone())),
+        (Some(id), None) => Some(Loc::Shell { id: id.clone(), name: e.name.clone() }),
+        (None, _) => Some(Loc::Folder(t.path_of(i))),
     }
-    if let Some(id) = &e.shell {
+}
+
+/// Runs an item's default verb, on a thread of its own.
+pub fn launch(hwnd: HWND, id: ShellId) {
+    let (owner, op) = (hwnd.0 as isize, crate::win::OpGuard::new());
+    std::thread::spawn(move || unsafe {
+        let _op = op;
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_INVOKEIDLIST,
-            hwnd: app.hwnd,
+            fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC,
+            hwnd: HWND(owner as *mut c_void),
             lpIDList: id.as_ptr() as *mut c_void,
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        unsafe {
-            let _ = ShellExecuteExW(&mut sei);
-        }
-    }
-}
-
-/// The context menu of the selected items, from their folder (Restore, Delete, Properties…).
-pub fn item_menu(app: &mut App, pt: POINT) {
-    let ids: Vec<ShellId> = app.tab().sel.indices().iter().filter_map(|&i| app.tab().entries.get(i)?.shell.clone()).collect();
-    let Some(parent) = ids.first().and_then(ShellId::parent) else { return };
-    let Some(f) = folder(&parent) else { return };
-    let children: Vec<*const ITEMIDLIST> = ids.iter().map(ShellId::last).collect();
-    unsafe {
-        let Ok(cm) = f.GetUIObjectOf::<IContextMenu>(app.hwnd, &children, None) else { return };
-        show(app, &cm, pt, CMF_NORMAL);
-    }
-}
-
-/// Right-click on empty space: the folder's own background menu (Empty Recycle Bin, view…).
-pub fn background_menu(app: &mut App, pt: POINT) {
-    let Loc::Shell { id, .. } = app.tab().loc.clone() else { return };
-    let Some(f) = folder(&id) else { return };
-    unsafe {
-        let Ok(cm) = f.CreateViewObject::<IContextMenu>(app.hwnd) else { return };
-        show(app, &cm, pt, CMF_NORMAL | CMF_NODEFAULT);
-    }
-}
-
-unsafe fn show(app: &mut App, cm: &IContextMenu, pt: POINT, flags: u32) {
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
-        if cm.QueryContextMenu(m, 0, 1, 0x7FFF, flags).is_ok() {
-            let cmd = crate::shell::with_active(&[cm], || crate::shell::track(app, m, pt));
-            if cmd > 0 {
-                let verb = crate::shell::verb_of(cm, cmd - 1);
-                crate::shell::invoke(cm, app.hwnd, cmd - 1, None, Some(pt));
-                crate::shell::left_to_windows(&verb);
-            }
-        }
-        let _ = DestroyMenu(m);
-    }
-    app.reload(None);
+        let _ = ShellExecuteExW(&mut sei);
+        CoUninitialize();
+    });
 }
 
 /// Live refresh: the shell tells us when the location changes (items deleted to the bin, a
@@ -431,5 +778,41 @@ pub fn icon_index(id: &ShellId) -> i32 {
             SHGFI_PIDL | SHGFI_SYSICONINDEX,
         );
         if ok == 0 { -1 } else { sfi.iIcon }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Out of an archive and into it, the way Ctrl+C and Ctrl+V go (without the clipboard).
+    #[test]
+    fn files_go_out_of_a_zip_and_into_it() {
+        let d = std::env::temp_dir().join(format!("fm-zipin-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("ven")).unwrap();
+        let (z, f) = (d.join("a.zip"), d.join("ahoj.txt"));
+        std::fs::write(&z, [&b"PK\x05\x06"[..], &[0; 18]].concat()).unwrap();
+        std::fs::write(&f, "ahoj").unwrap();
+        std::thread::spawn({
+            let d = d.clone();
+            move || unsafe {
+                let _ = OleInitialize(None);
+                let none = HWND::default();
+                let zip = ShellId::parse(&z.to_string_lossy()).unwrap();
+                let file = ShellId::parse(&f.to_string_lossy()).unwrap();
+                let to = drop_target(none, &zip).unwrap();
+                assert!(crate::archive::hand_over(Some(&z), || put(&to, &ui_object(none, &[file]).unwrap(), false).is_ok()), "packed");
+                let inside = list(none, &zip, false).unwrap().remove(0);
+                assert_eq!((inside.name.as_str(), inside.full.clone()), ("ahoj.txt", None));
+                // Nothing taken: said so, and at once.
+                assert!(!crate::archive::hand_over(Some(&z), || false));
+                let to = crate::shell::folder_target(none, &d.join("ven")).unwrap();
+                assert!(crate::archive::hand_over(None, || put(&to, &ui_object(none, &[inside.shell.unwrap()]).unwrap(), false).is_ok()));
+                assert_eq!(std::fs::read(d.join(r"ven\ahoj.txt")).unwrap(), b"ahoj", "unpacked by the time it says so");
+            }
+        })
+        .join()
+        .unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

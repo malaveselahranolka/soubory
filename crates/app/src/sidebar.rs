@@ -1,6 +1,7 @@
 //! Sidebar model: places, then storage, then tags, with the Recycle Bin at the bottom. Groups are
 //! set apart by dividers instead of headers.
-use crate::app::Loc;
+use crate::app::{App, Hit, Loc};
+use crate::geom::Rect;
 use crate::fsys;
 use crate::phosphor::Ico;
 use windows::Win32::UI::Shell::*;
@@ -95,6 +96,13 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
         let usage = usage(v.total, v.free);
         rows.push(Row::Item { label: v.label, ico, loc: Loc::Folder(v.root), eject: v.eject, usage });
     }
+    for f in crate::devices::found() {
+        let ico = if f.kind == crate::devices::Kind::Device { Ico::Usb } else { Ico::Network };
+        rows.push(Row::item(f.name, ico, f.loc));
+    }
+    if let Some(loc) = crate::devices::libraries() {
+        rows.push(Row::item("Knihovny", Ico::Folder, loc));
+    }
     if let Some(loc) = crate::shellns::network().filter(|_| shown("network")) {
         rows.push(Row::item("Síť", Ico::Network, loc));
     }
@@ -108,6 +116,104 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
         rows.push(Row::item("Koš", Ico::Trash, loc));
     }
     rows
+}
+
+/// The favourites on show: (row, place in the saved list).
+fn favorites(app: &App) -> Vec<(usize, usize)> {
+    let fav = &app.prefs.favorites;
+    app.side_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(k, r)| match r {
+            Row::Item { loc: Loc::Folder(p), ico: Ico::Folder, .. } => fav.iter().position(|f| f == p).map(|i| (k, i)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The line above the `n`-th favourite shown, or under the last one; without any, under the
+/// known folders.
+pub fn pin_edge(app: &App, n: usize) -> Rect {
+    let fav = favorites(app);
+    let r = match fav.get(n).or(fav.last()) {
+        Some(f) => crate::paint::side_row_rect(app, f.0),
+        None => {
+            let end = app.side_rows.iter().position(|r| matches!(r, Row::Divider | Row::Item { loc: Loc::Search { .. }, .. })).unwrap_or(0);
+            crate::paint::side_row_rect(app, end.saturating_sub(1))
+        }
+    };
+    let y = if n < fav.len() { r.y } else { r.b() };
+    Rect::new(r.x + 8.0, y - 1.0, r.w - 16.0, 2.0)
+}
+
+thread_local! {
+    /// A favourite is being dragged (one drag at a time in a process).
+    static MOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A favourite on its way goes only among the others: a near miss must not leave a shortcut to
+/// it in some folder.
+pub fn moving() -> bool {
+    MOVING.get()
+}
+
+/// A dragged folder at (x, y) would be pinned there: the place in the saved list and the line to
+/// show. The middle of a row stays a drop into that folder.
+pub fn pin_slot(app: &App, x: f32, y: f32) -> Option<(usize, Rect)> {
+    if !app.sidebar_on || app.pick.is_some() || !app.lay.sidebar.contains(x, y) {
+        return None;
+    }
+    let fav = favorites(app);
+    let reach = if moving() { 24.0 } else { 6.0 };
+    let edges = (0..=fav.len()).map(|n| (n, pin_edge(app, n))).filter(|(_, l)| (l.cy() - y).abs() <= reach);
+    edges.min_by(|a, b| (a.1.cy() - y).abs().total_cmp(&(b.1.cy() - y).abs())).map(|(n, l)| {
+        let at = fav.get(n).map_or_else(|| fav.last().map_or(app.prefs.favorites.len(), |f| f.1 + 1), |f| f.1);
+        (at, l)
+    })
+}
+
+fn has_row(app: &App, p: &std::path::Path) -> bool {
+    app.side_rows.iter().any(|r| matches!(r, Row::Item { loc: Loc::Folder(q), .. } if q == p))
+}
+
+/// Pins `dirs` before the favourite `at`; those that are favourites already move there.
+pub fn pin(app: &mut App, at: usize, dirs: &[std::path::PathBuf]) {
+    let mut dirs = dirs.to_vec();
+    // Dokumenty or a drive have their row; twice would be of no use.
+    dirs.retain(|p| app.prefs.favorites.contains(p) || !has_row(app, p));
+    crate::prefs::change(app, move |p| place(&mut p.favorites, at, dirs));
+}
+
+fn place(fav: &mut Vec<std::path::PathBuf>, at: usize, dirs: Vec<std::path::PathBuf>) {
+    let at = at.min(fav.len());
+    let at = at - fav[..at].iter().filter(|f| dirs.contains(f)).count();
+    fav.retain(|f| !dirs.contains(f));
+    fav.splice(at..at, dirs);
+}
+
+/// The very first start: what the user pinned in Explorer is among the favourites here too.
+pub fn first_run(app: &mut App) {
+    if crate::win::dev_run() || app.pick.is_some() || crate::prefs::data_dir().join("prefs.txt").exists() {
+        return;
+    }
+    crate::bg::run(app, crate::devices::quick_access, |app, mut dirs| {
+        dirs.retain(|p| !has_row(app, p));
+        crate::prefs::change(app, |p| p.favorites.extend(dirs));
+    });
+}
+
+/// A pressed favourite left its row: it is being dragged.
+pub fn drag(app: &mut App, x: f32, y: f32) -> bool {
+    let Hit::SideRow(k) = app.pressed else { return false };
+    if app.pick.is_some() || app.hit(x, y) == app.pressed || !favorites(app).iter().any(|f| f.0 == k) {
+        return false;
+    }
+    if let Row::Item { loc: Loc::Folder(p), .. } = app.side_rows[k].clone() {
+        MOVING.set(true);
+        crate::shell::drag_favorite(app, &p);
+        MOVING.set(false);
+    }
+    true
 }
 
 /// Re-reads the drives' fill after a file operation (the drives build() measured).
@@ -125,6 +231,23 @@ pub fn refresh_usage(rows: &mut [Row]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favorites_are_placed_and_moved() {
+        let v = |s: &str| s.chars().map(|c| c.to_string().into()).collect::<Vec<std::path::PathBuf>>();
+        let after = |at: usize, add: &str| {
+            let mut f = v("abc");
+            place(&mut f, at, v(add));
+            f.iter().map(|p| p.to_string_lossy().into_owned()).collect::<String>()
+        };
+        assert_eq!(after(0, "x"), "xabc");
+        assert_eq!(after(3, "xy"), "abcxy");
+        assert_eq!(after(3, "a"), "bca");
+        assert_eq!(after(0, "c"), "cab");
+        assert_eq!(after(1, "a"), "abc");
+        assert_eq!(after(2, "a"), "bac");
+        assert_eq!(after(9, "a"), "bca");
+    }
 
     #[test]
     fn usage_is_the_used_share() {

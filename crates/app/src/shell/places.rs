@@ -1,0 +1,315 @@
+//! Menus of places rather than files: sidebar rows, tabs, the path bar; and what is done with a
+//! drive or with the list of recent files.
+use super::host::{Part, Src};
+use super::menus::{Slot, run_shell, toggle_favorite, track_shell};
+use super::*;
+use crate::sidebar::Row;
+
+/// Of a place in the sidebar or the path bar the shell's own rename, delete and cut are left
+/// out: they would move the user's folders from where nobody looks for that.
+fn shell_slot(loc: &Loc) -> Option<Slot> {
+    let src = match loc {
+        Loc::Folder(p) if !fsys::hung(p) => Src::Paths(vec![p.clone()]),
+        Loc::Shell { id, .. } => Src::Ids(vec![id.clone()]),
+        _ => return None,
+    };
+    Some(Slot { part: Part { src, first: SHELL_FIRST, last: SHELL_LAST, flags: CMF_NORMAL | CMF_ITEMMENU }, without: PLACE_OWN })
+}
+
+const PLACE_OWN: &[&str] = &[
+    // OWN_ITEM and what a place's own rows below do.
+    "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "cut", "copy", "delete", "rename", "properties", "copyaspath",
+    "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "eject", "disconnect", "empty", "link", "pastelink",
+];
+
+/// Right-click on row `i` of the sidebar.
+pub fn sidebar_menu(app: &mut App, i: usize, pt: POINT) {
+    match app.side_rows.get(i).cloned() {
+        Some(Row::Item { loc, eject, .. }) => place_menu(app, loc, eject, Some(i), pt),
+        Some(Row::Tag(k)) => place_menu(app, Loc::Tag(k), false, Some(i), pt),
+        _ => {}
+    }
+}
+
+/// Right-click on crumb `k` of the path bar.
+pub fn crumb_place_menu(app: &mut App, k: usize, pt: POINT) {
+    if let Some(loc) = crate::paint::crumb_path(app, k) {
+        place_menu(app, loc, false, None, pt);
+    }
+}
+
+fn is_root(p: &Path) -> bool {
+    p.parent().is_none()
+}
+
+pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usize>, pt: POINT) {
+    // A picker opens no windows and changes no lists of the user's.
+    let own = app.pick.is_none();
+    let bin = matches!(&loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id));
+    let drive = loc.folder().filter(|p| is_root(p)).map(Path::to_path_buf);
+    // A remembered drive that is not connected: only fm's own rows, nothing to ask the shell about.
+    let gone = drive.as_ref().is_some_and(|p| crate::devices::gone(p).is_some());
+    let network = gone || drive.as_ref().is_some_and(|p| fsys::is_remote(p));
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        append(m, C_OPEN, "Otevřít", false, true);
+        append(m, C_NEW_TAB, "Otevřít v nové kartě", false, true);
+        if own {
+            append(m, C_OPEN_WINDOW, "Otevřít v novém okně", false, true);
+        }
+        sep(m);
+        if let Some(p) = loc.folder() {
+            append(m, C_COPY_PATH, "Kopírovat cestu", false, true);
+            if side.is_none() {
+                append(m, C_GOTO, "Upravit cestu\tCtrl+L", false, true);
+            }
+            let fav = app.prefs.favorites.contains(&p.to_path_buf());
+            // Any other row of the sidebar is there already.
+            if fav || side.is_none() {
+                append(m, C_FAVORITE, if fav { "Odebrat z oblíbených" } else { "Přidat do oblíbených" }, false, own);
+            }
+        }
+        match &loc {
+            Loc::Search { .. } => append(m, C_REMOVE_SEARCH, "Odebrat z postranního panelu", false, own),
+            Loc::Recents => append(m, C_CLEAR_RECENT, "Vymazat historii…", false, own),
+            _ if bin => append(m, C_EMPTY_BIN, "Vysypat koš…", false, own),
+            _ => {}
+        }
+        if drive.is_some() {
+            sep(m);
+            if eject {
+                append(m, C_EJECT, "Vysunout", false, true);
+            }
+            if network {
+                append(m, C_DISCONNECT, "Odpojit síťovou jednotku", false, own);
+            }
+            append(m, C_RENAME, "Přejmenovat", false, own && !gone);
+        }
+        sep(m);
+        let slot = shell_slot(&loc).filter(|_| !gone);
+        if slot.is_some() {
+            append(m, C_LATE, "Další položky se načítají…", false, false);
+            sep(m);
+        }
+        if !gone && (loc.folder().is_some() || matches!(loc, Loc::Shell { .. })) {
+            append(m, C_PROPS, "Vlastnosti", false, true);
+        }
+        menus::tidy_separators(m);
+        let (cmd, shown) = track_shell(app, m, pt, TPM_TOPALIGN, slot.into_iter().collect());
+        match cmd {
+            C_OPEN => match loc {
+                Loc::Search { text, scope } => app.open_search(text, scope),
+                other => app.go(other),
+            },
+            C_NEW_TAB => app.new_tab(loc),
+            C_OPEN_WINDOW => {
+                crate::win::open_window(loc, Some(app.hwnd), None);
+            }
+            C_COPY_PATH => {
+                if let Some(p) = loc.folder()
+                    && set_clipboard_text(app.hwnd, &format!("\"{}\"", p.display()))
+                {
+                    app.note("Cesta zkopírována");
+                }
+            }
+            C_GOTO => {
+                app.go(loc);
+                crate::win::go_to_folder(app);
+            }
+            C_FAVORITE => {
+                if let Some(p) = loc.folder() {
+                    toggle_favorite(app, p);
+                }
+            }
+            C_REMOVE_SEARCH => {
+                if let Loc::Search { text, scope } = &loc {
+                    crate::prefs::change(app, |p| p.saved.retain(|(t, s)| !(t == text && s == scope)));
+                }
+            }
+            C_CLEAR_RECENT => clear_recent(app),
+            C_EMPTY_BIN => crate::placebar::empty_bin(app),
+            C_DISCONNECT if gone => {
+                if let Some(p) = &drive {
+                    forget_drive(app, p);
+                }
+            }
+            C_EJECT => {
+                if let Some(p) = &drive {
+                    crate::removal::eject(app, p);
+                }
+            }
+            C_DISCONNECT => {
+                if let Some(p) = &drive {
+                    drive_verb(app, p, "disconnect");
+                }
+            }
+            C_RENAME => {
+                if let Some(p) = &drive {
+                    rename_drive(app, p);
+                }
+            }
+            C_PROPS => match &loc {
+                Loc::Folder(p) => show_properties(app.hwnd, p),
+                Loc::Shell { id, .. } => crate::shellns::invoke(app, vec![id.clone()], "properties"),
+                _ => {}
+            },
+            c if (SHELL_FIRST..=SHELL_LAST).contains(&c) => {
+                if let Some(s) = shown {
+                    let dir = loc.folder().map(Path::to_path_buf);
+                    run_shell(app, &s, c, dir, pt);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Right-click on tab `k`.
+pub fn tab_menu(app: &mut App, k: usize, pt: POINT) {
+    let Some(loc) = app.tabs.get(k).map(|t| t.loc.clone()) else { return };
+    let n = app.tabs.len();
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        append(m, C_NEW_TAB, "Duplikovat kartu", false, true);
+        append(m, C_OPEN_WINDOW, "Přesunout do nového okna", false, app.pick.is_none() && n > 1);
+        sep(m);
+        append(m, C_TAB_CLOSE, "Zavřít kartu\tCtrl+W", false, true);
+        append(m, C_TAB_OTHERS, "Zavřít ostatní karty", false, n > 1);
+        append(m, C_TAB_RIGHT, "Zavřít karty vpravo", false, k + 1 < n);
+        let cmd = track(app, m, pt);
+        let _ = DestroyMenu(m);
+        match cmd {
+            C_NEW_TAB => {
+                app.switch_tab(k);
+                app.new_tab(loc);
+            }
+            C_OPEN_WINDOW => {
+                if crate::win::open_window(loc, Some(app.hwnd), None).is_some() {
+                    app.close_tab(k);
+                }
+            }
+            C_TAB_CLOSE => app.close_tab(k),
+            C_TAB_OTHERS | C_TAB_RIGHT => {
+                for i in (0..n).rev().filter(|&i| i > k || (cmd == C_TAB_OTHERS && i != k)) {
+                    app.close_tab(i);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- drives -----------------------------------------------------------------------------------------
+
+/// Runs a drive's own verb ("disconnect", "unlock-bde") off the UI thread; the drive
+/// watcher updates the windows afterwards.
+pub(crate) fn drive_verb(app: &App, root: &Path, verb: &'static str) {
+    let (p, owner) = (root.to_path_buf(), app.hwnd.0 as isize);
+    super::host::run(move |hwnd| {
+        if let Some(cm) = item_cm(hwnd, &[p]) {
+            invoke_named(&cm, HWND(owner as *mut c_void), verb);
+        }
+    });
+}
+
+/// A remembered drive is not to come back at the next sign-in.
+fn forget_drive(app: &mut App, root: &Path) {
+    use windows::Win32::NetworkManagement::WNet::{CONNECT_UPDATE_PROFILE, WNetCancelConnection2W};
+    let w = wide(root.to_string_lossy().trim_end_matches('\\'));
+    crate::bg::run(app, move || unsafe { WNetCancelConnection2W(PCWSTR(w.as_ptr()), CONNECT_UPDATE_PROFILE, false).0 }, |app, code| {
+        if code != 0 {
+            app.note(&format!("Odpojení se nepodařilo: {}.", crate::app::io_reason(&std::io::Error::from_raw_os_error(code as i32))));
+        }
+        crate::win::check_drives();
+    });
+}
+
+/// A drive is renamed where it is listed: in "Tento počítač".
+fn rename_drive(app: &mut App, root: &Path) {
+    app.go(Loc::Computer);
+    if matches!(app.tab().view, View::Columns | View::Gallery) {
+        app.set_view(View::List);
+    }
+    if let Some(i) = app.tab().entries.iter().position(|e| e.full.as_deref() == Some(root)) {
+        app.tab_mut().sel.select_only(i);
+        crate::win::begin_rename(app);
+    }
+}
+
+// ---- recent files -------------------------------------------------------------------------------------
+
+/// "Odebrat z nedávných": the selected files leave the list; the files stay.
+pub fn forget_recent(app: &mut App) {
+    let paths = app.tab().selected_paths();
+    let Some(dir) = fsys::known_folder(&FOLDERID_Recent) else { return };
+    crate::bg::run(
+        app,
+        move || forget_in(&dir, &paths),
+        |app, _| {
+            if matches!(app.tab().loc, Loc::Recents) {
+                app.reload(None);
+            }
+        },
+    );
+}
+
+/// Deletes the shortcuts in `dir` that lead to `paths`; how many.
+fn forget_in(dir: &Path, paths: &[PathBuf]) -> usize {
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let gone: HashSet<String> = paths.iter().map(|p| key(p)).collect();
+    let links = fsys::list_dir(dir, true).unwrap_or_default();
+    links
+        .iter()
+        .map(|e| dir.join(&e.name))
+        .filter(|lnk| link_target(lnk).is_some_and(|t| gone.contains(&key(&t))))
+        .filter(|lnk| std::fs::remove_file(lnk).is_ok())
+        .count()
+}
+
+/// "Vymazat historii": Windows' own list of recent files, for every program.
+fn clear_recent(app: &mut App) {
+    if !crate::win::confirm(app, "Vymazat historii nedávných souborů? Zmizí i z nabídky Start a z Průzkumníka. Samotné soubory zůstanou.") {
+        return;
+    }
+    crate::bg::run(
+        app,
+        || unsafe { SHAddToRecentDocs(SHARD_PIDL.0 as u32, None) },
+        |app, ()| {
+            if matches!(app.tab().loc, Loc::Recents) {
+                app.reload(None);
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forgetting_deletes_the_shortcut_and_not_the_file() {
+        let d = std::env::temp_dir().join(format!("fm-recent-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("Recent")).unwrap();
+        let (a, b) = (d.join("a.txt"), d.join("b.txt"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        std::thread::spawn({
+            let d = d.clone();
+            move || unsafe {
+                let _ = OleInitialize(None);
+                for f in [&a, &b] {
+                    let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                    sl.SetPath(PCWSTR(wide(&f.to_string_lossy()).as_ptr())).unwrap();
+                    let lnk = d.join("Recent").join(format!("{}.lnk", f.file_name().unwrap().to_string_lossy()));
+                    sl.cast::<IPersistFile>().unwrap().Save(PCWSTR(wide(&lnk.to_string_lossy()).as_ptr()), true).unwrap();
+                }
+                assert_eq!(forget_in(&d.join("Recent"), std::slice::from_ref(&a)), 1);
+                assert!(a.exists() && b.exists());
+                assert!(!d.join(r"Recent\a.txt.lnk").exists() && d.join(r"Recent\b.txt.lnk").exists());
+            }
+        })
+        .join()
+        .unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

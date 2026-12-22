@@ -48,12 +48,17 @@ pub fn cli(args: &[String]) -> i32 {
     let loc = arg(args, "--path")
         .map(|p| match p.strip_prefix("tag:").and_then(|n| n.parse::<usize>().ok()) {
             Some(n) => Loc::Tag(n),
+            // `::{…}` and archives: places of the shell.
+            None if p.starts_with("::") || crate::open::is_archive(std::path::Path::new(p)) => match crate::shellns::ShellId::parse(p) {
+                Some(id) => Loc::Shell { name: id.name(), id },
+                None => Loc::Folder(PathBuf::from(p)),
+            },
             None => Loc::Folder(PathBuf::from(p)),
         })
         .unwrap_or(Loc::Computer);
     let mut app = App::new(loc);
     app.offscreen = true;
-    if app.tab().loading {
+    if app.tab().loading || matches!(app.tab().loc, Loc::Shell { .. }) {
         app.reload(None);
     }
     app.w = w;
@@ -149,6 +154,11 @@ pub fn cli(args: &[String]) -> i32 {
     crate::views::sync_columns(&mut app);
     if let Some(f) = arg(args, "--focus-row").and_then(|v| v.parse::<usize>().ok()) {
         app.tab_mut().sel.focus = Some(f);
+    }
+    // How many times Tab was pressed.
+    if let Some(n) = arg(args, "--focus-part").and_then(|v| v.parse::<usize>().ok()) {
+        app.relayout();
+        (0..n).for_each(|_| crate::focus::next(&mut app, false));
     }
     if let Some(hv) = arg(args, "--hover").and_then(|v| v.parse::<usize>().ok()) {
         app.hover = Hit::Row(hv);

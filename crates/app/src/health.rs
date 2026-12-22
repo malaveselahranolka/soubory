@@ -109,6 +109,7 @@ unsafe extern "system" fn crashed(p: *const Pointers) -> i32 {
     use windows::core::PCWSTR;
     unsafe {
         let r = &*(*p).record;
+        crate::guard::contain(r.code as i32, r.address);
         let mut module = HMODULE::default();
         let mut name = [0u16; 260];
         let at = PCWSTR(r.address.cast());

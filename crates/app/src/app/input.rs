@@ -124,6 +124,9 @@ impl App {
             Drag::Out => return,
             Drag::None => {}
         }
+        if crate::sidebar::drag(self, x, y) {
+            return;
+        }
         let h = self.hit(x, y);
         if h != self.hover {
             self.hover = h;
@@ -182,6 +185,9 @@ impl App {
         }
         self.pressed = h;
         self.kb = false;
+        if matches!(self.focus, Focus::Bar(_)) {
+            self.focus = Focus::Content;
+        }
         match h {
             Hit::SideResize => {
                 self.drag = Drag::Sidebar {
@@ -323,7 +329,7 @@ impl App {
             }
             Hit::More => crate::shell::more_menu(self),
             Hit::SideRow(i) => {
-                self.focus = Focus::Sidebar;
+                self.focus = Focus::Content;
                 match self.side_rows.get(i).cloned() {
                     Some(Row::Item { loc: Loc::Search { text, scope }, .. }) => self.open_search(text, scope),
                     Some(Row::Item { loc, .. }) => self.go(loc),
@@ -353,6 +359,7 @@ impl App {
                 self.eat_dblclk = true;
                 crate::palette::run(self, Some(k))
             }
+            Hit::Scope(k) if !matches!(self.tab().loc, Loc::Search { .. }) => crate::placebar::click(self, k),
             Hit::Scope(k) => {
                 let folder = self.search_prev.as_ref().and_then(|l| l.folder()).map(Path::to_path_buf);
                 if let Loc::Search { scope, .. } = &mut self.tab_mut().loc {
@@ -417,6 +424,8 @@ impl App {
                 crate::shell::background_menu(self, screen);
             }
             Hit::SideRow(i) => crate::shell::sidebar_menu(self, i, screen),
+            Hit::Tab(k) | Hit::TabClose(k) => crate::shell::tab_menu(self, k, screen),
+            Hit::Crumb(k) => crate::shell::crumb_place_menu(self, k, screen),
             _ => {}
         }
     }
@@ -489,6 +498,9 @@ impl App {
             return true;
         }
         self.kb = true;
+        if crate::focus::key(self, vk, ctrl, shift, alt) {
+            return true;
+        }
         let n = self.tab().entries.len();
         let view = self.tab().view;
         let cols = if view.is_grid() { self.grid().cols as isize } else { 1 };

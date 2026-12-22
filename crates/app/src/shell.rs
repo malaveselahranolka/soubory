@@ -29,14 +29,20 @@ use windows::{
 
 mod clip;
 mod fileops;
+mod host;
 mod ids;
 mod lockers;
+#[cfg(debug_assertions)]
+pub(crate) mod menudev;
 mod menus;
 pub mod ops;
+mod places;
+pub(crate) mod site;
 pub use clip::*;
 pub use fileops::*;
 pub use ids::*;
 pub use menus::*;
+pub use places::*;
 
 const CLSID_NEW_MENU: GUID = GUID::from_u128(0xD969A300_E7FF_11d0_A93B_00A0C90F2719);
 const NEW_FIRST: u32 = 1;
@@ -68,7 +74,6 @@ pub(crate) const C_SORT0: u32 = OWN + 30; // +0..4
 pub(crate) const C_TAG0: u32 = OWN + 40; // +0..6
 pub(crate) const C_TAG_CLEAR: u32 = OWN + 47;
 pub(crate) const C_OPEN: u32 = OWN + 50;
-pub(crate) const C_REMOVE_FAV: u32 = OWN + 51;
 pub(crate) const C_EJECT: u32 = OWN + 52;
 pub(crate) const C_DUPLICATE: u32 = OWN + 53;
 pub(crate) const C_NEW_FOLDER_WITH: u32 = OWN + 54;
@@ -81,48 +86,29 @@ pub(crate) const C_REMOVE_SEARCH: u32 = OWN + 60;
 pub(crate) const C_GROUP0: u32 = OWN + 61; // +0..6, groups::KEYS order
 pub(crate) const C_SETTINGS: u32 = OWN + 68;
 pub(crate) const C_WHO_USES: u32 = OWN + 70;
-
-thread_local! {
-    /// Context menus that are being tracked; their owner-draw/init messages are forwarded.
-    static ACTIVE: RefCell<Vec<IContextMenu>> = const { RefCell::new(Vec::new()) };
-}
+const C_LATE: u32 = OWN + 125; // +0..2: rows standing in for a part of the shell's menu
+const C_CUT: u32 = OWN + 128;
+const C_COPY: u32 = OWN + 129;
+const C_RENAME: u32 = OWN + 130;
+const C_DELETE: u32 = OWN + 131;
+pub(crate) const C_OPEN_WINDOW: u32 = OWN + 132;
+pub(crate) const C_REVEAL: u32 = OWN + 133;
+const C_FORGET: u32 = OWN + 134;
+const C_CLEAR_RECENT: u32 = OWN + 135;
+pub(crate) const C_EMPTY_BIN: u32 = OWN + 136;
+const C_RESTORE: u32 = OWN + 137;
+const C_UNPACK: u32 = OWN + 138;
+pub(crate) const C_PACK: u32 = OWN + 139;
+const C_BROWSE: u32 = OWN + 140;
+const C_DISCONNECT: u32 = OWN + 141;
+const C_SHARE: u32 = OWN + 145;
+const C_TAB_CLOSE: u32 = OWN + 142;
+const C_TAB_OTHERS: u32 = OWN + 143;
+const C_TAB_RIGHT: u32 = OWN + 144;
 
 /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
 /// hundreds of .lnk files is what made Recents slow; Windows rewrites one when it changes.
 static LINKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, Option<PathBuf>)>>> = std::sync::LazyLock::new(Default::default);
-
-/// Forwards menu messages (icons, lazy "Send to"/"New" submenus) to the shell while a menu is open.
-pub fn menu_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
-    if !matches!(
-        msg,
-        WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR
-    ) {
-        return None;
-    }
-    ACTIVE.with(|a| {
-        for cm in a.borrow().iter() {
-            unsafe {
-                if let Ok(cm3) = cm.cast::<IContextMenu3>() {
-                    let mut r = LRESULT(0);
-                    if cm3
-                        .HandleMenuMsg2(msg, wparam, lparam, Some(&mut r))
-                        .is_ok()
-                        && msg != WM_INITMENUPOPUP
-                    {
-                        return Some(r);
-                    }
-                } else if let Ok(cm2) = cm.cast::<IContextMenu2>() {
-                    let _ = cm2.HandleMenuMsg(msg, wparam, lparam);
-                }
-            }
-        }
-        if msg == WM_INITMENUPOPUP {
-            Some(LRESULT(0))
-        } else {
-            None
-        }
-    })
-}
 
 fn folder_shellfolder(dir: &Path) -> Option<IShellFolder> {
     let p = pidl(dir)?;
@@ -136,7 +122,9 @@ pub fn folder_target(hwnd: HWND, dir: &Path) -> Option<IDropTarget> {
 
 fn background_cm(hwnd: HWND, dir: &Path) -> Option<IContextMenu> {
     let f = folder_shellfolder(dir)?;
-    unsafe { f.CreateViewObject(hwnd).ok() }
+    let cm = unsafe { f.CreateViewObject(hwnd).ok()? };
+    site::set(&cm, &f);
+    Some(cm)
 }
 
 fn new_menu(dir: &Path) -> Option<IContextMenu> {
@@ -189,6 +177,8 @@ pub(crate) fn track(app: &App, m: HMENU, pt: POINT) -> u32 {
 fn track_aligned(app: &App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) -> u32 {
     unsafe {
         let _ = SetForegroundWindow(app.hwnd);
+        #[cfg(debug_assertions)]
+        menudev::before(m);
         let r = TrackPopupMenuEx(
             m,
             (TPM_RETURNCMD | TPM_RIGHTBUTTON | align).0,
@@ -198,7 +188,10 @@ fn track_aligned(app: &App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) 
             None,
         );
         let _ = PostMessageW(Some(app.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        r.0 as u32
+        #[cfg(debug_assertions)]
+        return menudev::after(r.0 as u32);
+        #[cfg(not(debug_assertions))]
+        return r.0 as u32;
     }
 }
 
@@ -215,8 +208,8 @@ pub fn pick_menu(app: &App, items: &[(String, bool)], pt: POINT) -> Option<usize
     }
 }
 
-pub(crate) fn verb_of(cm: &IContextMenu, offset: u32) -> String {
-    let mut buf = [0u16; 128];
+fn verb_of(cm: &IContextMenu, offset: u32) -> String {
+    let mut buf = [0u16; 260];
     unsafe {
         if cm
             .GetCommandString(
@@ -235,7 +228,7 @@ pub(crate) fn verb_of(cm: &IContextMenu, offset: u32) -> String {
     String::new()
 }
 
-pub(crate) fn invoke(cm: &IContextMenu, hwnd: HWND, offset: u32, dir: Option<&Path>, pt: Option<POINT>) {
+fn invoke_with(cm: &IContextMenu, hwnd: HWND, offset: u32, dir: Option<&Path>, pt: Option<POINT>, (ctrl, shift): (bool, bool)) {
     let dir_w = dir.map(|d| wide(&d.to_string_lossy()));
     let dir_a: Option<Vec<u8>> = dir.map(|d| d.to_string_lossy().bytes().chain([0]).collect());
     let mut info = CMINVOKECOMMANDINFOEX {
@@ -255,10 +248,10 @@ pub(crate) fn invoke(cm: &IContextMenu, hwnd: HWND, offset: u32, dir: Option<&Pa
         info.fMask |= CMIC_MASK_PTINVOKE;
         info.ptInvoke = p;
     }
-    if unsafe { GetKeyState(0x11) } < 0 {
+    if ctrl {
         info.fMask |= CMIC_MASK_CONTROL_DOWN;
     }
-    if unsafe { GetKeyState(0x10) } < 0 {
+    if shift {
         info.fMask |= CMIC_MASK_SHIFT_DOWN;
     }
     unsafe {
@@ -285,34 +278,88 @@ pub fn invoke_verb(cm: &IContextMenu, hwnd: HWND, verb: &str) -> bool {
     }
 }
 
-pub(crate) fn with_active<R>(cms: &[&IContextMenu], f: impl FnOnce() -> R) -> R {
-    ACTIVE.with(|a| a.borrow_mut().extend(cms.iter().map(|c| (*c).clone())));
-    let r = f();
-    ACTIVE.with(|a| a.borrow_mut().clear());
-    r
+/// Runs `verb` of `cm` without showing the menu: extensions learn their verbs from being asked
+/// for their entries first.
+pub(crate) fn invoke_named(cm: &IContextMenu, owner: HWND, verb: &str) -> bool {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return false };
+        let _ = cm.QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, CMF_NORMAL);
+        let ok = invoke_verb(cm, owner, verb);
+        let _ = DestroyMenu(m);
+        ok
+    }
+}
+
+/// Runs `f` on the thread of the shell's menus.
+pub(crate) fn on_menu_thread(f: impl FnOnce(HWND) + Send + 'static) {
+    host::run(f);
 }
 
 // ---- public commands ---------------------------------------------------------------------------------------
 
+/// Opens a file with its program, on a thread of its own: the disk, a cloud download or the
+/// program's start may take long. Windows itself says what went wrong. A second call for a file
+/// that is still being opened does nothing.
 pub fn open_path(hwnd: HWND, path: &Path) {
-    let w = wide(&path.to_string_lossy());
-    let dir = path.parent().map(|d| wide(&d.to_string_lossy()));
-    unsafe {
-        ShellExecuteW(
-            Some(hwnd),
-            PCWSTR::null(),
-            PCWSTR(w.as_ptr()),
-            PCWSTR::null(),
-            dir.as_ref()
-                .map(|d| PCWSTR(d.as_ptr()))
-                .unwrap_or(PCWSTR::null()),
-            SW_SHOWNORMAL,
-        );
+    static OPENING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut v = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+        if v.iter().any(|p| p == path) {
+            return;
+        }
+        v.push(path.to_path_buf());
     }
+    let (path, owner, op) = (path.to_path_buf(), hwnd.0 as isize, crate::win::OpGuard::new());
+    std::thread::spawn(move || unsafe {
+        let _op = op;
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        // The program started may come to the front.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let w = wide(&path.to_string_lossy());
+        let dir = path.parent().map(|d| wide(&d.to_string_lossy()));
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            hwnd: HWND(owner as *mut c_void),
+            lpFile: PCWSTR(w.as_ptr()),
+            lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        let _ = ShellExecuteExW(&mut sei);
+        OPENING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != path);
+        CoUninitialize();
+    });
 }
 
+/// Several files of one type at once, through the default command of their menu: a player gets
+/// them as one playlist.
+pub fn open_together(hwnd: HWND, paths: Vec<PathBuf>) {
+    let owner = hwnd.0 as isize;
+    host::run(move |own| unsafe {
+        let Some(cm) = item_cm(own, &paths) else { return };
+        let Ok(m) = CreatePopupMenu() else { return };
+        if cm.QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, CMF_DEFAULTONLY).is_ok() {
+            let id = GetMenuDefaultItem(m, 0, GMDI_USEDISABLED);
+            if (SHELL_FIRST..=SHELL_LAST).contains(&id) {
+                invoke_with(&cm, HWND(owner as *mut c_void), id - SHELL_FIRST, paths[0].parent(), None, (false, false));
+            }
+        }
+        let _ = DestroyMenu(m);
+    });
+}
+
+pub(crate) const HUNG: &str = "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu.";
+
 pub fn properties(app: &mut App) {
+    if crate::shellns::command(app, "properties") {
+        return;
+    }
     let paths = app.tab().selected_paths();
+    if paths.iter().any(|p| fsys::hung(p)) {
+        app.note(HUNG);
+        return;
+    }
     match paths.len() {
         0 => {
             if let Some(d) = app.tab().loc.folder() {
@@ -320,62 +367,42 @@ pub fn properties(app: &mut App) {
             }
         }
         1 => show_properties(app.hwnd, &paths[0]),
-        n => {
-            let found = ids(&paths);
-            if let Some(d) = found.data_object(app.hwnd) {
-                let _ = unsafe { SHMultiFileProperties(&d, 0) };
+        asked => {
+            let told = crate::bg::reply(app, move |app, used| {
+                note_missing(app, used, asked);
+            });
+            host::run(move |hwnd| {
+                let found = ids(&paths);
+                if let Some(d) = found.data_object(hwnd) {
+                    let _ = unsafe { SHMultiFileProperties(&d, 0) };
             }
-            note_missing(app, &found, n);
+                told.send(found.count());
+            });
         }
     }
 }
 
-/// Says when some of the selected items are gone (the rest was used). False when all are.
-fn note_missing(app: &mut App, found: &Ids, asked: usize) -> bool {
-    if found.count() == 0 {
+/// Says when some of the selected items are gone (the rest was used).
+fn note_missing(app: &mut App, used: usize, asked: usize) {
+    if used == 0 {
         app.note("Vybrané položky tu už nejsou.");
-    } else if !found.missing.is_empty() {
-        app.note(&format!("Použito {} z {asked}, ostatní tu už nejsou.", ops::items(found.count())));
+    } else if used < asked {
+        app.note(&format!("Použito {} z {asked}, ostatní tu už nejsou.", ops::items(used)));
     }
-    found.count() > 0
 }
 
+/// On the menus' thread: pages of installed programs load with it.
 fn show_properties(hwnd: HWND, p: &Path) {
-    let w = wide(&p.to_string_lossy());
-    unsafe {
-        let _ = SHObjectProperties(
-            Some(hwnd),
-            SHOP_FILEPATH,
-            PCWSTR(w.as_ptr()),
-            PCWSTR::null(),
-        );
-    }
-}
-
-/// Copy ("copy") or cut ("cut") the selection, wherever its items live.
-pub fn verb_on_selection(app: &mut App, verb: &str) {
-    let paths = app.tab().selected_paths();
-    if paths.is_empty() || app.offscreen {
-        return;
-    }
-    let found = ids(&paths);
-    let cut = verb == "cut";
-    let ok = put(app.hwnd, &found, cut);
-    if ok {
-        app.note(if cut { "Vyjmuto — vložte klávesami Ctrl+V" } else { "Zkopírováno do schránky" });
-    } else if found.count() > 0 {
-        app.note("Schránku teď používá jiný program. Zkuste to znovu.");
-    }
-    if !ok || !found.missing.is_empty() {
-        note_missing(app, &found, paths.len());
-    }
+    let (w, owner) = (wide(&p.to_string_lossy()), hwnd.0 as isize);
+    host::run(move |_| unsafe {
+        let _ = SHObjectProperties(Some(HWND(owner as *mut c_void)), SHOP_FILEPATH, PCWSTR(w.as_ptr()), PCWSTR::null());
+    });
 }
 
 /// The menu's own commands that fm does itself, so that they are undoable and take items from
 /// any folder. False: the shell's.
 fn own_verb(app: &mut App, verb: &str, paths: &[PathBuf]) -> bool {
     match verb.to_ascii_lowercase().as_str() {
-        v @ ("copy" | "cut") => verb_on_selection(app, v),
         "link" => {
             let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else { return false };
             make_links(app.hwnd, paths.to_vec(), dir.clone(), Box::new(select_made(dir, std::time::Instant::now())));
@@ -483,17 +510,32 @@ pub fn tags_changed(app: &mut App) {
     crate::win::for_each_other_app(app.hwnd, refresh);
 }
 
+/// How long a drag waits for its disk before it is given up.
+const DRAG_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Drag the selection out (to Explorer, a browser, the desktop…) with the shell's own data object.
 pub fn drag_out(app: &mut App, i: usize) {
     if !app.tab().sel.is(i) {
         app.tab_mut().sel.select_only(i);
     }
-    let paths = app.tab().selected_paths();
-    let found = ids(&paths);
-    if !found.missing.is_empty() {
-        note_missing(app, &found, paths.len());
-    }
-    let Some(dobj) = found.data_object(app.hwnd) else {
+    let dobj = match crate::shellns::selection(app) {
+        Some(crate::shellns::Sel::Ids(ids)) => crate::shellns::ui_object::<IDataObject>(app.hwnd, &ids),
+        Some(crate::shellns::Sel::Paths(p)) => {
+            let asked = p.len();
+            match crate::bg::within(DRAG_WAIT, move || ids(&p).lists()) {
+                Some(found) => {
+                    note_missing(app, found.count(), asked);
+                    found.data_object(app.hwnd)
+                }
+                None => {
+                    app.note(HUNG);
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let Some(dobj) = dobj else {
         app.pressed = crate::app::Hit::None;
         return;
     };
@@ -512,16 +554,41 @@ pub fn drag_out(app: &mut App, i: usize) {
     app.invalidate();
 }
 
+/// Drags a favourite to another place among them. Only as a link: dropped elsewhere it makes a
+/// shortcut and never moves the folder.
+pub fn drag_favorite(app: &mut App, p: &Path) {
+    let p = p.to_path_buf();
+    let Some(dobj) = crate::bg::within(DRAG_WAIT, move || ids(&[p]).lists()).and_then(|f| f.data_object(app.hwnd)) else {
+        app.pressed = crate::app::Hit::None;
+        return;
+    };
+    unsafe {
+        app.drag = crate::app::Drag::Out;
+        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        let _ = SHDoDragDrop(Some(app.hwnd), &dobj, None, DROPEFFECT_LINK);
+    }
+    app.drag = crate::app::Drag::None;
+    app.pressed = crate::app::Hit::None;
+    app.flush_deferred();
+    app.invalidate();
+}
+
 pub fn timer(_app: &mut App, _id: usize) {}
 
 /// The folder a shortcut points to: Explorer opens it in the same window (a folder verb would
 /// start a new one). Not resolved (no search for a moved target), only read.
+/// Whether it is a folder the shortcut itself says: a disconnected server is not waited for.
 pub fn link_folder(lnk: &Path) -> Option<PathBuf> {
-    link_target(lnk).filter(|p| p.is_dir())
+    link_data(lnk).filter(|(p, attrs)| if *attrs == 0 { !fsys::hung(p) && p.is_dir() } else { attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 }).map(|(p, _)| p)
 }
 
 /// The file system path a shortcut (`.lnk`) points to, read as link_folder reads it.
 pub fn link_target(lnk: &Path) -> Option<PathBuf> {
+    link_data(lnk).map(|(p, _)| p)
+}
+
+/// Target and its attributes as stored in the shortcut (0: not stored).
+fn link_data(lnk: &Path) -> Option<(PathBuf, u32)> {
     if !lnk.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
         return None;
     }
@@ -530,9 +597,10 @@ pub fn link_target(lnk: &Path) -> Option<PathBuf> {
         let w = wide(&lnk.to_string_lossy());
         sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
         let mut buf = [0u16; 1024];
-        sl.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let mut data = WIN32_FIND_DATAW::default();
+        sl.GetPath(&mut buf, &mut data, 0).ok()?;
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        (n > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..n])))
+        (n > 0).then(|| (PathBuf::from(String::from_utf16_lossy(&buf[..n])), data.dwFileAttributes))
     }
 }
 

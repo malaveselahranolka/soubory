@@ -1,109 +1,405 @@
 //! The context menus, the "…" menu and the app's own commands in them.
+use super::host::{Filled, Menu, Part, Src};
 use super::*;
+use crate::shellns::Sel;
+use std::rc::Rc;
 
-/// Right-click on items: our Finder-style entries, then Explorer's full menu.
-pub fn item_menu(app: &mut App, pt: POINT) {
-    if matches!(app.tab().loc, Loc::Shell { .. }) {
-        crate::shellns::item_menu(app, pt);
-        return;
+/// How long a menu waits for the shell's entries before it opens with fm's own alone.
+const WAIT_MS: u64 = 180;
+/// When it says the shell's entries are not coming.
+const SLOW_MS: u32 = 3000;
+
+/// A part of the shell's menu: it takes the place of the row `C_LATE + its index`.
+pub(super) struct Slot {
+    pub part: Part,
+    /// Verbs fm offers itself.
+    pub without: &'static [&'static str],
+}
+
+/// The menu on screen and the shell's end of it. Behind an Rc, borrowed by nobody for long:
+/// adding entries to it already makes Windows ask for their size.
+pub(super) struct Shown {
+    host: Menu,
+    slots: Vec<&'static [&'static str]>,
+    verbs: RefCell<Vec<(u32, String)>>,
+    /// fm's own submenus: no extension fills those.
+    own: Vec<isize>,
+    /// The extensions stopped answering.
+    silent: std::cell::Cell<bool>,
+}
+
+fn shown() -> Option<Rc<Shown>> {
+    SHOWN.with(|s| s.borrow().clone())
+}
+
+thread_local! {
+    static SHOWN: RefCell<Option<Rc<Shown>>> = const { RefCell::new(None) };
+}
+
+fn info_of(m: HMENU, k: i32, mask: MENU_ITEM_MASK) -> Option<MENUITEMINFOW> {
+    let mut info = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: mask, ..Default::default() };
+    unsafe { GetMenuItemInfoW(m, k as u32, true, &mut info).ok()? };
+    Some(info)
+}
+
+fn count(m: HMENU) -> i32 {
+    unsafe { GetMenuItemCount(Some(m)).max(0) }
+}
+
+fn place_of(m: HMENU, id: u32) -> Option<i32> {
+    (0..count(m)).find(|&k| info_of(m, k, MIIM_ID).is_some_and(|i| i.wID == id))
+}
+
+fn submenus(m: HMENU, out: &mut Vec<isize>) {
+    for k in 0..count(m) {
+        if let Some(s) = info_of(m, k, MIIM_SUBMENU).map(|i| i.hSubMenu).filter(|s| !s.is_invalid()) {
+            out.push(s.0 as isize);
+            submenus(s, out);
+        }
     }
-    let paths = app.tab().selected_paths();
-    if paths.is_empty() {
-        return;
+}
+
+impl Shown {
+    /// The shell's entries take their places, in a menu not shown yet or already open.
+    fn merge(&self, filled: Vec<Filled>) {
+        let m = HMENU(self.host.shown as *mut c_void);
+        // Some of the shell's places name no verbs: there the text says what fm has already.
+        let mut own: Vec<String> = (0..count(m)).map(|k| text_of(m, k)).collect();
+        own.extend(["prozkoumat".into(), "explore".into()]);
+        for (k, (mut f, without)) in filled.into_iter().zip(&self.slots).enumerate() {
+            let Some(pos) = place_of(m, C_LATE + k as u32) else { continue };
+            unsafe {
+                let _ = DeleteMenu(m, pos as u32, MF_BYPOSITION);
+            }
+            f.move_into(m, pos as u32, |verb, text, sub| {
+                let verb = verb.to_lowercase();
+                !(without.contains(&verb.as_str()) || (verb.is_empty() && if sub { is_view_menu(text) } else { own.contains(&text.to_lowercase()) }))
+            });
+            self.verbs.borrow_mut().append(&mut f.verbs);
+        }
+        tidy_separators(m);
     }
-    let shift = unsafe { GetKeyState(0x10) } < 0;
-    let Some(cm) = item_cm(app.hwnd, &paths) else {
-        return;
+}
+
+/// An entry's text, without its key and in lower case.
+fn text_of(m: HMENU, k: i32) -> String {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetMenuStringW(m, k as u32, Some(&mut buf), MF_BYPOSITION) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n]).split('\t').next().unwrap_or("").replace('&', "").to_lowercase()
+}
+
+/// The view's own submenus in a folder's background menu; they carry no verb.
+fn is_view_menu(text: &str) -> bool {
+    ["zobrazit", "seřadit podle", "řadit podle", "seskupit podle", "nový", "nové", "view", "sort by", "group by", "new"].contains(&text.to_lowercase().as_str())
+}
+
+/// The popup window showing `m` and its rectangle.
+pub(super) fn popup_of(m: HMENU) -> Option<(HWND, RECT)> {
+    const MN_GETHMENU: u32 = 0x01E1;
+    unsafe {
+        let mut after = None;
+        while let Ok(h) = FindWindowExW(None, after, PCWSTR(32768 as _), None) {
+            let mut r = RECT::default();
+            // Only this thread's: another program's menu is not asked anything.
+            if GetWindowThreadProcessId(h, None) == windows::Win32::System::Threading::GetCurrentThreadId()
+                && SendMessageW(h, MN_GETHMENU, None, None).0 == m.0 as isize
+                && GetWindowRect(h, &mut r).is_ok()
+            {
+                return Some((h, r));
+            }
+            after = Some(h);
+        }
+        None
+    }
+}
+
+/// Entries added to an open menu let it grow downwards: back onto the screen with it.
+fn keep_on_screen(m: HMENU) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
+    let Some((h, r)) = popup_of(m) else { return };
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && r.bottom > mi.rcMonitor.bottom {
+            let y = (mi.rcMonitor.bottom - (r.bottom - r.top)).max(mi.rcMonitor.top);
+            let _ = SetWindowPos(h, None, r.left, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Late entries of the open menu.
+fn arrived(session: u32) {
+    if let Some(s) = shown().filter(|s| s.host.id() == session)
+        && let Some(f) = s.host.take(0)
+    {
+        s.merge(f);
+        keep_on_screen(HMENU(s.host.shown as *mut c_void));
+    }
+}
+
+unsafe extern "system" fn slow(_: HWND, _: u32, timer: usize, _: u32) {
+    unsafe {
+        let _ = KillTimer(None, timer);
+    }
+    let Some(s) = shown() else { return };
+    let m = HMENU(s.host.shown as *mut c_void);
+    if let Some(k) = place_of(m, C_LATE) {
+        let w = wide("Nabídka rozšíření neodpovídá");
+        let info = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_STRING, dwTypeData: PWSTR(w.as_ptr() as *mut u16), ..Default::default() };
+        unsafe {
+            let _ = SetMenuItemInfoW(m, k as u32, true, &info);
+        }
+    }
+}
+
+/// The canonical verb of the open menu's shell entry `id`.
+#[cfg(debug_assertions)]
+pub(super) fn shown_verb(id: u32) -> String {
+    shown().map(|s| s.verb(id)).unwrap_or_default()
+}
+
+/// Hands the messages of an open menu to the extensions (icons, submenus filled when they open).
+pub fn menu_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    if !matches!(msg, WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR) {
+        return None;
+    }
+    let s = shown()?;
+    let own = msg == WM_INITMENUPOPUP && (wparam.0 as isize == s.host.shown || s.own.contains(&(wparam.0 as isize)));
+    let mut answer = None;
+    if !own && !s.silent.get() {
+        answer = s.host.message(msg, wparam, lparam);
+        s.silent.set(answer.is_none());
+    }
+    if msg == WM_MENUCHAR {
+        return answer.filter(|a| a.0 != 0);
+    }
+    if msg == WM_INITMENUPOPUP && !own {
+        let m = HMENU(wparam.0 as *mut c_void);
+        if count(m) == 0 {
+            append(m, 0, if s.silent.get() { "Nabídka rozšíření neodpovídá" } else { "Žádné položky" }, false, false);
+        }
+    }
+    Some(LRESULT((msg != WM_INITMENUPOPUP) as isize))
+}
+
+/// Shows `m` with the shell's parts in it. The chosen command, and the shell's end to run it.
+pub(super) fn track_shell(app: &mut App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS, slots: Vec<Slot>) -> (u32, Option<Rc<Shown>>) {
+    let mut own = Vec::new();
+    submenus(m, &mut own);
+    let without = slots.iter().map(|s| s.without).collect();
+    let n = slots.len();
+    let id = Rc::new(std::cell::Cell::new(0));
+    let host = if n == 0 {
+        None
+    } else {
+        let id = id.clone();
+        super::host::build(slots.into_iter().map(|s| s.part).collect(), crate::bg::reply(app, move |_, ()| arrived(id.get())))
     };
-    let single_dir = paths.len() == 1 && paths[0].is_dir();
+    let Some(mut host) = host else {
+        for k in 0..n as u32 {
+            if let Some(pos) = place_of(m, C_LATE + k) {
+                unsafe {
+                    let _ = DeleteMenu(m, pos as u32, MF_BYPOSITION);
+                }
+            }
+        }
+        tidy_separators(m);
+        let cmd = track_aligned(app, m, pt, align);
+        unsafe {
+            let _ = DestroyMenu(m);
+        }
+        return (cmd, None);
+    };
+    id.set(host.id());
+    host.shown = m.0 as isize;
+    let s = Rc::new(Shown { host, slots: without, verbs: RefCell::default(), own, silent: false.into() });
+    let late = match s.host.take(WAIT_MS) {
+        Some(f) => {
+            s.merge(f);
+            false
+        }
+        None => true,
+    };
+    SHOWN.with(|c| *c.borrow_mut() = Some(s.clone()));
+    let timer = if late { unsafe { SetTimer(None, 0, SLOW_MS, Some(slow)) } } else { 0 };
+    let cmd = track_aligned(app, m, pt, align);
+    SHOWN.with(|c| c.borrow_mut().take());
+    unsafe {
+        if timer != 0 {
+            let _ = KillTimer(None, timer);
+        }
+    }
+    (cmd, Some(s))
+}
+
+impl Shown {
+    fn verb(&self, id: u32) -> String {
+        self.verbs.borrow().iter().find(|v| v.0 == id).map(|v| v.1.to_lowercase()).unwrap_or_default()
+    }
+}
+
+/// A command the shell runs itself; a shell place (which may not report changes) lists again
+/// when it is done.
+pub(super) fn run_shell(app: &mut App, s: &Shown, id: u32, dir: Option<PathBuf>, pt: POINT) {
+    let place = app.tab().loc.clone();
+    let again = matches!(place, Loc::Shell { .. } | Loc::Computer).then(|| {
+        crate::bg::reply(app, move |app, ()| {
+            if app.tab().loc == place {
+                app.reload(None);
+            }
+        })
+    });
+    left_to_windows(&s.verb(id));
+    s.host.invoke(id, app.hwnd, dir, Some(pt), move || {
+        if let Some(r) = again {
+            r.send(());
+        }
+    });
+}
+
+/// Verbs of a menu for items that fm offers itself, or does its own way.
+pub(super) const OWN_ITEM: &[&str] = &[
+    "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "cut", "copy", "delete", "rename", "properties", "copyaspath",
+    "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "extract", "windows.modernshare",
+];
+/// In a shell place (a phone, a ZIP) the shell says what its items can do.
+const OWN_SHELL: &[&str] = &["open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete"];
+/// A folder's background.
+const OWN_FOLDER: &[&str] = &[
+    "paste", "refresh", "properties", "view", "arrange", "groupby", "new", "opennewwindow", "opennewtab", "pintohome", "unpinfromhome",
+    // Terminal's "Otevřít v Terminálu".
+    "{9f156763-7844-4dc4-b2b1-901f640f5155}",
+];
+
+/// Right-click on items: fm's own entries at once, then what the shell and its extensions add.
+pub fn item_menu(app: &mut App, pt: POINT) {
+    let Some(sel) = crate::shellns::selection(app) else { return };
+    let shift = unsafe { GetKeyState(0x10) } < 0;
+    let t = app.tab();
+    let idx = t.sel.indices();
+    let n = idx.len();
+    let dirs = idx.iter().all(|&i| t.entries[i].is_dir);
+    let first = idx[0];
+    let bin = matches!(&t.loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id));
+    let paths = match &sel {
+        Sel::Paths(p) => p.clone(),
+        Sel::Ids(_) => Vec::new(),
+    };
+    // Files and folders on a disk; drives in "Tento počítač" cannot be copied, moved or deleted.
+    let files = !paths.is_empty() && !matches!(t.loc, Loc::Computer);
+    // Nothing to ask the shell about.
+    if n == 1 && !files && paths.first().is_some_and(|p| crate::devices::gone(p).is_some()) {
+        return place_menu(app, Loc::Folder(paths[0].clone()), false, Some(0), pt);
+    }
+    let folder = t.loc.folder().map(Path::to_path_buf);
+    // A picker changes no lists of the user's (tags, favorites, saved searches): a `--pick`
+    // child runs in the host's file view, and the resident's picker saves no prefs.
+    let own = app.pick.is_none();
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let mut flags = CMF_NORMAL | CMF_CANRENAME;
-        if shift {
-            flags |= CMF_EXTENDEDVERBS;
+        if bin {
+            append(m, C_RESTORE, "Obnovit", false, true);
+        } else {
+            append(m, C_OPEN, "Otevřít\tEnter", false, true);
+            let _ = SetMenuDefaultItem(m, C_OPEN, 0);
+            if n == 1 && dirs && own {
+                append(m, C_NEW_TAB, "Otevřít v nové kartě", false, true);
+                append(m, C_OPEN_WINDOW, "Otevřít v novém okně", false, true);
+            }
+            if files && folder.is_none() && n == 1 {
+                append(m, C_REVEAL, "Otevřít umístění souboru", false, true);
+            }
+            if matches!(t.loc, Loc::Recents) {
+                append(m, C_FORGET, "Odebrat z nedávných", false, own);
+            }
         }
-        if cm
-            .QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, flags)
-            .is_err()
-        {
-            let _ = DestroyMenu(m);
-            return;
+        if !paths.is_empty() {
+            append(m, C_QUICKLOOK, "Rychlý náhled\tMezerník", false, true);
         }
-        // Our items at the top, Finder style.
-        let top = CreatePopupMenu().unwrap_or_default();
-        append(top, C_QUICKLOOK, "Rychlý náhled\tMezerník", false, true);
-        if single_dir {
-            append(top, C_NEW_TAB, "Otevřít v nové kartě", false, true);
+        sep(m);
+        if files {
+            append(m, C_CUT, "Vyjmout\tCtrl+X", false, true);
+            append(m, C_COPY, "Kopírovat\tCtrl+C", false, true);
         }
-        // A picker changes no lists of the user's (tags, favorites, saved searches): a `--pick`
-        // child runs in the host's file view, and the resident's picker saves no prefs.
-        let own = app.pick.is_none();
-        let tags = submenu(top, "Štítky");
-        let current = crate::tags::mask_of_all(&paths);
-        for (i, (_, name)) in crate::theme::TAGS.iter().enumerate() {
-            append(tags, C_TAG0 + i as u32, name, current & (1 << i) != 0, own);
+        if !paths.is_empty() {
+            append(m, C_COPY_PATH, "Kopírovat cestu\tCtrl+Shift+C", false, true);
         }
-        sep(tags);
-        append(tags, C_TAG_CLEAR, "Odebrat štítky", false, own && current != 0);
-        append(
-            top,
-            C_COPY_PATH,
-            "Kopírovat cestu\tCtrl+Shift+C",
-            false,
-            true,
-        );
-        append(top, C_DUPLICATE, "Duplikovat\tCtrl+D", false, true);
-        append(top, C_WHO_USES, "Který program tuto položku používá…", false, true);
-        if paths.len() > 1 {
-            append(
-                top,
-                C_NEW_FOLDER_WITH,
-                &format!("Nová složka s výběrem ({} položek)", paths.len()),
-                false,
-                true,
-            );
+        if files && folder.is_some() {
+            append(m, C_DUPLICATE, "Duplikovat\tCtrl+D", false, true);
+            if n > 1 {
+                append(m, C_NEW_FOLDER_WITH, &format!("Nová složka s výběrem ({})", items_text(n)), false, true);
+            }
         }
-        if single_dir {
-            let fav = app.prefs.favorites.iter().any(|f| f == &paths[0]);
-            append(
-                top,
-                C_FAVORITE,
-                if fav {
-                    "Odebrat z oblíbených"
-                } else {
-                    "Přidat do oblíbených"
-                },
-                false,
-                own,
-            );
+        if files {
+            append(m, C_WHO_USES, "Který program tuto položku používá…", false, true);
         }
-        // Move our items before the shell's.
-        let n = GetMenuItemCount(Some(top));
-        for k in (0..n).rev() {
-            let mut info = MENUITEMINFOW {
-                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-                fMask: MIIM_ID | MIIM_SUBMENU | MIIM_STRING | MIIM_STATE | MIIM_FTYPE,
-                ..Default::default()
-            };
-            let mut buf = [0u16; 256];
-            info.dwTypeData = PWSTR(buf.as_mut_ptr());
-            info.cch = buf.len() as u32;
-            let _ = GetMenuItemInfoW(top, k as u32, true, &mut info);
-            let _ = InsertMenuItemW(m, 0, true, &info);
+        sep(m);
+        if files {
+            append(m, C_RENAME, "Přejmenovat\tF2", false, true);
+            append(m, C_DELETE, if shift { "Trvale odstranit\tShift+Delete" } else { "Přesunout do koše\tDelete" }, false, true);
         }
-        let _ = InsertMenuW(m, n as u32, MF_BYPOSITION | MF_SEPARATOR, 0, None);
-        // The submenu now belongs to `m`; detach it from `top` before destroying `top`.
-        while GetMenuItemCount(Some(top)) > 0 {
-            let _ = RemoveMenu(top, 0, MF_BYPOSITION);
+        sep(m);
+        if files {
+            let tags = submenu(m, "Štítky");
+            let current = crate::tags::mask_of_all(&paths);
+            for (i, (_, name)) in crate::theme::TAGS.iter().enumerate() {
+                append(tags, C_TAG0 + i as u32, name, current & (1 << i) != 0, own);
+            }
+            sep(tags);
+            append(tags, C_TAG_CLEAR, "Odebrat štítky", false, own && current != 0);
         }
-        let _ = DestroyMenu(top);
-
-        let cmd = with_active(&[&cm], || track(app, m, pt));
-        let _ = DestroyMenu(m);
+        if !paths.is_empty() && n == 1 && dirs {
+            let fav = app.prefs.favorites.contains(&paths[0]);
+            append(m, C_FAVORITE, if fav { "Odebrat z oblíbených" } else { "Přidat do oblíbených" }, false, own);
+        }
+        let zips = own && files && !dirs && n == 1 && crate::open::archive_type(&paths[0]);
+        if own && files {
+            sep(m);
+            // Another program opens archives by default: fm can still look inside.
+            if zips && !crate::open::is_archive(&paths[0]) {
+                append(m, C_BROWSE, "Procházet jako složku", false, true);
+            }
+            if zips {
+                append(m, C_UNPACK, "Rozbalit vše", false, true);
+            }
+            append(m, C_PACK, "Zabalit do ZIP", false, true);
+            if crate::share::can(app) {
+                append(m, C_SHARE, "Sdílet…", false, true);
+            }
+        }
+        sep(m);
+        let hung = paths.iter().any(|p| fsys::hung(p));
+        append(m, C_LATE, if hung { "Jednotka neodpovídá" } else { "Další položky se načítají…" }, false, false);
+        if !paths.is_empty() {
+            sep(m);
+            append(m, C_PROPS, "Vlastnosti\tAlt+Enter", false, !hung);
+        }
+        tidy_separators(m);
+        let flags = CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU | if shift { CMF_EXTENDEDVERBS } else { 0 };
+        let without = if files { OWN_ITEM } else { OWN_SHELL };
+        let slots = if hung {
+            Vec::new()
+        } else {
+            vec![Slot { part: Part { src: sel.into(), first: SHELL_FIRST, last: SHELL_LAST, flags }, without }]
+        };
+        let (cmd, shown) = if hung { (track_plain(app, m, pt), None) } else { track_shell(app, m, pt, TPM_TOPALIGN, slots) };
         match cmd {
             0 => {}
+            C_OPEN => app.open_selection(),
+            C_NEW_TAB => app.open(first, true),
+            C_OPEN_WINDOW => open_in_window(app, first),
+            C_REVEAL => reveal(app),
+            C_FORGET => forget_recent(app),
+            C_RESTORE => crate::placebar::restore(app),
+            C_BROWSE => crate::open::browse(app, paths[0].clone()),
+            C_UNPACK => crate::archive::unpack(app, paths[0].clone()),
+            C_PACK => crate::archive::pack(app),
+            C_SHARE => crate::share::share(app),
             C_QUICKLOOK => crate::quicklook::toggle(app),
-            C_NEW_TAB => app.new_tab(Loc::Folder(paths[0].clone())),
+            C_CUT => verb_on_selection(app, "cut"),
+            C_COPY => verb_on_selection(app, "copy"),
+            C_RENAME => crate::win::begin_rename(app),
+            C_DELETE => delete(app, shift),
+            C_PROPS => properties(app),
             C_COPY_PATH => copy_path(app),
             C_DUPLICATE => duplicate(app),
             C_WHO_USES => lockers::ask(app, paths),
@@ -118,19 +414,19 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                 tags_changed(app);
             }
             c if (SHELL_FIRST..=SHELL_LAST).contains(&c) => {
-                let off = c - SHELL_FIRST;
-                let verb = verb_of(&cm, off);
-                if verb.eq_ignore_ascii_case("rename") {
-                    crate::win::begin_rename(app);
-                } else if verb.eq_ignore_ascii_case("delete") {
-                    delete(app, shift);
-                } else if verb.eq_ignore_ascii_case("eject") {
-                    // The shell's own would run on this thread, which holds the drive.
-                    crate::removal::eject(app, &paths[0]);
-                } else if !own_verb(app, &verb, &paths) {
-                    let dir = app.tab().loc.folder().map(Path::to_path_buf);
-                    invoke(&cm, app.hwnd, off, dir.as_deref(), Some(pt));
-                    left_to_windows(&verb);
+                let Some(s) = shown else { return };
+                match s.verb(c).as_str() {
+                    "rename" => crate::win::begin_rename(app),
+                    "delete" => delete(app, shift),
+                    v @ ("copy" | "cut") => verb_on_selection(app, if v == "cut" { "cut" } else { "copy" }),
+                    // The shell's own would hold the drive.
+                    "eject" if !paths.is_empty() => crate::removal::eject(app, &paths[0]),
+                    v if !paths.is_empty() && own_verb(app, v, &paths) => {}
+                    _ => {
+                        // A single folder is its own working folder: a verb may take it from there.
+                        let dir = if paths.len() == 1 && dirs { Some(paths[0].clone()) } else { paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) };
+                        run_shell(app, &s, c, dir, pt);
+                    }
                 }
             }
             _ => {}
@@ -138,67 +434,97 @@ pub fn item_menu(app: &mut App, pt: POINT) {
     }
 }
 
+pub(crate) fn items_text(n: usize) -> String {
+    match n {
+        1 => "1 položka".into(),
+        2..=4 => format!("{n} položky"),
+        _ => format!("{n} položek"),
+    }
+}
+
+/// A menu of fm's own entries alone; it is gone afterwards.
+fn track_plain(app: &App, m: HMENU, pt: POINT) -> u32 {
+    let cmd = track(app, m, pt);
+    unsafe {
+        let _ = DestroyMenu(m);
+    }
+    cmd
+}
+
+/// "Otevřít v novém okně" for entry `i`.
+pub fn open_in_window(app: &mut App, i: usize) {
+    if let Some(loc) = crate::shellns::loc_of(app, i) {
+        crate::win::open_window(loc, Some(app.hwnd), None);
+    }
+}
+
+/// "Otevřít umístění souboru": the folder of the focused result, with it selected.
+pub fn reveal(app: &mut App) {
+    let t = app.tab();
+    let Some(i) = t.sel.focus.filter(|&f| t.sel.is(f)).or_else(|| t.sel.first()) else { return };
+    let Some(p) = t.entries.get(i).and_then(|e| e.full.clone()).filter(|_| t.loc.folder().is_none()) else { return };
+    if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
+        app.go_select(Loc::Folder(parent.to_path_buf()), Some(name.to_string_lossy().into_owned()));
+    }
+}
+
 /// Right-click on empty space: New, Paste, view options, then the folder's shell extensions.
 pub fn background_menu(app: &mut App, pt: POINT) {
-    if matches!(app.tab().loc, Loc::Shell { .. }) {
-        crate::shellns::background_menu(app, pt);
-        return;
-    }
-    let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
-        more_menu_at(app, pt);
-        return;
+    let loc = app.tab().loc.clone();
+    let (dir, src) = match &loc {
+        Loc::Folder(p) => (Some(p.clone()), Src::Folder(p.clone())),
+        Loc::Shell { id, .. } => (None, Src::FolderId(id.clone())),
+        _ => {
+            more_menu_at(app, pt);
+            return;
+        }
     };
+    let hung = dir.as_ref().is_some_and(|d| fsys::hung(d));
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        // View and sort.
         view_items(app, m);
         sep(m);
         append(m, C_REFRESH, "Aktualizovat\tF5", false, true);
         append(m, C_PASTE, paste_label(), false, can_paste());
         sep(m);
-        let newcm = add_new_items(m, &dir);
-        sep(m);
-        append(m, C_TERMINAL, "Otevřít v Terminálu", false, true);
-        append(
-            m,
-            C_SELECT_ALL,
-            "Vybrat vše\tCtrl+A",
-            false,
-            !app.tab().entries.is_empty(),
-        );
-        // Shell background extensions ("Open with Code", "Git Bash here"…).
-        let bg = background_cm(app.hwnd, &dir);
-        let mut bg_ok = false;
-        if let Some(b) = &bg {
+        if dir.is_some() {
+            append(m, C_NEW_FOLDER, "Nová složka\tCtrl+Shift+N", false, true);
+            append(m, C_LATE + 1, "Nový", false, false);
             sep(m);
-            let pos = GetMenuItemCount(Some(m)) as u32;
-            bg_ok = b
-                .QueryContextMenu(m, pos, SHELL_FIRST, SHELL_LAST, CMF_NORMAL | CMF_NODEFAULT)
-                .is_ok();
-            dedupe_background(m, pos);
+            append(m, C_TERMINAL, "Otevřít v Terminálu", false, true);
+        }
+        append(m, C_SELECT_ALL, "Vybrat vše\tCtrl+A", false, !app.tab().entries.is_empty());
+        sep(m);
+        if let Loc::Shell { id, .. } = &loc {
+            if crate::shellns::is_recycle_bin(id) {
+                append(m, C_RESTORE, "Obnovit vše…", false, !app.tab().entries.is_empty());
+                append(m, C_EMPTY_BIN, "Vysypat koš…", false, app.pick.is_none());
+            } else if app.pick.is_none() && crate::shellns::archive_of(id).is_some() {
+                append(m, C_UNPACK, "Rozbalit vše", false, true);
+            }
         }
         sep(m);
-        append(m, C_PROPS, "Vlastnosti\tAlt+Enter", false, true);
-        tidy_separators(m);
-
-        let mut active: Vec<&IContextMenu> = Vec::new();
-        if let Some(nc) = &newcm {
-            active.push(nc);
+        append(m, C_LATE, if hung { "Jednotka neodpovídá" } else { "Další položky se načítají…" }, false, false);
+        if dir.is_some() {
+            sep(m);
+            append(m, C_PROPS, "Vlastnosti\tAlt+Enter", false, true);
         }
-        if let (Some(b), true) = (&bg, bg_ok) {
-            active.push(b);
+        let without = if dir.is_some() { OWN_FOLDER } else { &["paste", "refresh", "open", "empty", "extract"] };
+        let mut slots = vec![Slot { part: Part { src, first: SHELL_FIRST, last: SHELL_LAST, flags: CMF_NORMAL | CMF_NODEFAULT }, without }];
+        if let Some(d) = &dir {
+            slots.push(new_slot(d));
         }
-        let before = names(&dir);
-        let cmd = with_active(&active, || track(app, m, pt));
-        let _ = DestroyMenu(m);
+        if hung {
+            slots.clear();
+            let _ = DeleteMenu(m, C_LATE + 1, MF_BYCOMMAND);
+        }
+        let (cmd, shown) = track_shell(app, m, pt, TPM_TOPALIGN, slots);
         match cmd {
             0 => {}
-            c if c == C_NEW_FOLDER || (NEW_FIRST..=NEW_LAST).contains(&c) => run_new_item(app, newcm.as_ref(), &dir, &before, c),
+            c if (NEW_FIRST..=NEW_LAST).contains(&c) => run_new_item(app, shown.as_deref(), c),
             c if (SHELL_FIRST..=SHELL_LAST).contains(&c) => {
-                if let Some(b) = &bg {
-                    let verb = verb_of(b, c - SHELL_FIRST);
-                    invoke(b, app.hwnd, c - SHELL_FIRST, Some(&dir), Some(pt));
-                    left_to_windows(&verb);
+                if let Some(s) = shown {
+                    run_shell(app, &s, c, dir, pt);
                 }
             }
             c => own_command(app, c),
@@ -206,29 +532,34 @@ pub fn background_menu(app: &mut App, pt: POINT) {
     }
 }
 
-/// The background menu's New part: "Nová složka", then the shell's New submenu (left out when it
-/// fails). Also the whole menu of a picker's Nový button.
-pub(super) fn add_new_items(m: HMENU, dir: &Path) -> Option<IContextMenu> {
-    append(m, C_NEW_FOLDER, "Nová složka\tCtrl+Shift+N", false, true);
-    let nc = new_menu(dir)?;
-    let added = unsafe { nc.QueryContextMenu(m, GetMenuItemCount(Some(m)) as u32, NEW_FIRST, NEW_LAST, CMF_NORMAL) }.is_ok();
-    added.then_some(nc)
+fn new_slot(dir: &Path) -> Slot {
+    Slot { part: Part { src: Src::New(dir.to_path_buf()), first: NEW_FIRST, last: NEW_LAST, flags: CMF_NORMAL }, without: &[] }
 }
 
-/// A command from [`add_new_items`]: the created item is selected and renamed, like Explorer.
-pub(super) fn run_new_item(app: &mut App, nc: Option<&IContextMenu>, dir: &Path, before: &HashSet<String>, cmd: u32) {
-    if cmd == C_NEW_FOLDER {
-        new_folder(app);
-        return;
-    }
-    let Some(nc) = nc.filter(|_| (NEW_FIRST..=NEW_LAST).contains(&cmd)) else { return };
-    invoke(nc, app.hwnd, cmd - NEW_FIRST, Some(dir), None);
-    if let Some(name) = created_since(dir, before) {
-        new_item_made(app, dir.join(&name));
-        if app.tab().sel.count() == 0 && app.pick.is_some() {
-            app.note(&format!("„{name}“ je vytvořený, ale zvolený typ souboru ho skrývá."));
+/// A command of the shell's New submenu: the created item is selected and renamed, like Explorer.
+fn run_new_item(app: &mut App, s: Option<&Shown>, cmd: u32) {
+    let (Some(s), Some(dir)) = (s, app.tab().loc.folder().map(Path::to_path_buf)) else { return };
+    let made = crate::bg::reply(app, |app, made: Option<(PathBuf, bool)>| {
+        if let Some((p, is_dir)) = made {
+            new_item_made(app, p, is_dir);
         }
-    }
+    });
+    let before = std::sync::Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let (b, d) = (before.clone(), dir.clone());
+    s.host.invoke_between(
+        cmd,
+        app.hwnd,
+        Some(dir.clone()),
+        None,
+        move || *b.lock().unwrap() = names(&d),
+        move || {
+            made.send(created_since(&dir, &before.lock().unwrap()).map(|n| {
+                let p = dir.join(n);
+                let is_dir = p.is_dir();
+                (p, is_dir)
+            }))
+        },
+    );
 }
 
 /// A picker's Nový button: the New items alone, opening upwards from `pt` (the button's top).
@@ -236,70 +567,35 @@ pub fn new_items_menu(app: &mut App, pt: POINT) {
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else { return };
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let newcm = add_new_items(m, &dir);
-        let active: Vec<&IContextMenu> = newcm.iter().collect();
-        let before = names(&dir);
-        let cmd = with_active(&active, || track_aligned(app, m, pt, TPM_BOTTOMALIGN));
-        let _ = DestroyMenu(m);
-        run_new_item(app, newcm.as_ref(), &dir, &before, cmd);
-    }
-}
-
-/// Removes background entries we already offer ourselves (View, Sort, Refresh, Paste, New, Properties).
-pub(super) fn dedupe_background(m: HMENU, from: u32) {
-    unsafe {
-        let mut k = GetMenuItemCount(Some(m)) - 1;
-        while k >= from as i32 {
-            let id = GetMenuItemID(m, k);
-            let mut buf = [0u16; 128];
-            let n = GetMenuStringW(m, k as u32, Some(&mut buf), MF_BYPOSITION);
-            let text = String::from_utf16_lossy(&buf[..n.max(0) as usize])
-                .replace('&', "")
-                .to_lowercase();
-            let dup = [
-                "zobrazit",
-                "seřadit",
-                "řadit",
-                "seskupit",
-                "aktualizovat",
-                "vložit",
-                "nový",
-                "vlastnosti",
-                "view",
-                "sort",
-                "group",
-                "refresh",
-                "paste",
-                "new",
-                "properties",
-                "přizpůsobit",
-            ]
-            .iter()
-            .any(|d| text.starts_with(d));
-            if dup && (id == u32::MAX || (SHELL_FIRST..=SHELL_LAST).contains(&id)) {
-                let _ = DeleteMenu(m, k as u32, MF_BYPOSITION);
-            }
-            k -= 1;
+        append(m, C_NEW_FOLDER, "Nová složka\tCtrl+Shift+N", false, true);
+        append(m, C_LATE, "Další položky se načítají…", false, false);
+        let (cmd, shown) = track_shell(app, m, pt, TPM_BOTTOMALIGN, vec![new_slot(&dir)]);
+        match cmd {
+            C_NEW_FOLDER => new_folder(app),
+            c if (NEW_FIRST..=NEW_LAST).contains(&c) => run_new_item(app, shown.as_deref(), c),
+            _ => {}
         }
     }
 }
 
-/// No leading, trailing or doubled separators.
+/// No leading, trailing or doubled separators. By item type: GetMenuState puts a submenu's item
+/// count where its separator flag would be.
 pub(super) fn tidy_separators(m: HMENU) {
+    let is_sep = |k: i32| info_of(m, k, MIIM_FTYPE).is_some_and(|i| i.fType.0 & MFT_SEPARATOR.0 != 0);
     unsafe {
         let mut prev_sep = true;
         let mut k = 0;
         while k < GetMenuItemCount(Some(m)) {
-            let is_sep = GetMenuState(m, k as u32, MF_BYPOSITION) & MF_SEPARATOR.0 != 0;
-            if is_sep && prev_sep {
+            let sep = is_sep(k);
+            if sep && prev_sep {
                 let _ = DeleteMenu(m, k as u32, MF_BYPOSITION);
                 continue;
             }
-            prev_sep = is_sep;
+            prev_sep = sep;
             k += 1;
         }
         let n = GetMenuItemCount(Some(m));
-        if n > 0 && GetMenuState(m, (n - 1) as u32, MF_BYPOSITION) & MF_SEPARATOR.0 != 0 {
+        if n > 0 && is_sep(n - 1) {
             let _ = DeleteMenu(m, (n - 1) as u32, MF_BYPOSITION);
         }
     }
@@ -356,30 +652,37 @@ pub(super) fn view_items(app: &App, m: HMENU) {
 /// the one on the current path checked. Opens upward from the path bar.
 pub fn crumb_menu(app: &mut App, k: usize) {
     let Some(loc) = crate::paint::crumb_path(app, k) else { return };
-    match loc.clone() {
-        Loc::Computer => show_crumbs(app, k, fsys::volumes().into_iter().map(|v| (v.label, Loc::Folder(v.root))).collect()),
-        Loc::Folder(p) => {
-            let hidden = app.prefs.show_hidden;
-            let read = move || {
-                let mut items = subfolders(&p, hidden);
-                items.sort_by(|a, b| fsys::name_cmp(&a.0, &b.0));
-                items
-            };
-            // Only if the user did not go elsewhere while a slow drive answered.
-            crate::bg::run(app, read, move |app, items| {
-                if crate::paint::crumb_path(app, k).as_ref() == Some(&loc) {
-                    show_crumbs(app, k, items);
-                }
-            });
+    let hidden = app.prefs.show_hidden;
+    let work: Box<dyn FnOnce() -> Vec<(String, Loc)> + Send> = match loc.clone() {
+        Loc::Computer => {
+            let drives = fsys::volumes().into_iter().map(|v| (v.label, Loc::Folder(v.root)));
+            let items = drives.chain(crate::devices::found().into_iter().map(|f| (f.name, f.loc))).collect();
+            return show_crumb_menu(app, k, items);
         }
-        _ => {}
-    }
+        Loc::Folder(p) if fsys::hung(&p) => return app.note(HUNG),
+        Loc::Folder(p) => Box::new(move || subfolders(&p, hidden)),
+        Loc::Shell { id, .. } => Box::new(move || crate::shellns::subfolders(&id, hidden)),
+        _ => return,
+    };
+    crate::bg::run(
+        app,
+        move || {
+            let mut items = work();
+            items.sort_by(|a, b| fsys::name_cmp(&a.0, &b.0));
+            // shortcut: a native menu stays usable up to about a thousand items; Explorer scrolls further.
+            items.truncate(1000);
+            items
+        },
+        move |app, items| {
+            if app.active && crate::paint::crumb_path(app, k) == Some(loc) {
+                show_crumb_menu(app, k, items);
+            }
+        },
+    );
 }
 
-fn show_crumbs(app: &mut App, k: usize, mut items: Vec<(String, Loc)>) {
+fn show_crumb_menu(app: &mut App, k: usize, items: Vec<(String, Loc)>) {
     let here = crate::paint::crumb_path(app, k + 1);
-    // shortcut: a native menu stays usable up to about a thousand items; Explorer scrolls further.
-    items.truncate(1000);
     let Some((x, y)) = crate::paint::chevron_anchor(app, k) else { return };
     let pt = crate::win::to_screen(app, x, y);
     unsafe {
@@ -468,6 +771,11 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         append(m, C_EXPLORER, "Otevřít v Průzkumníkovi", false, true);
         append(m, C_PROPS, "Vlastnosti složky", false, in_folder);
         sep(m);
+        if matches!(&app.tab().loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)) {
+            append(m, C_RESTORE, if app.tab().sel.count() > 0 { "Obnovit vybrané" } else { "Obnovit vše…" }, false, !app.tab().entries.is_empty());
+        }
+        append(m, C_EMPTY_BIN, "Vysypat koš…", false, app.pick.is_none());
+        sep(m);
         append(m, C_MAP_DRIVE, "Připojit síťovou jednotku…", false, true);
         append(m, C_UNMAP_DRIVE, "Odpojit síťovou jednotku…", false, true);
         sep(m);
@@ -484,7 +792,7 @@ pub(crate) mod cmd {
         C_GOTO as GOTO, C_HIDDEN as HIDDEN, C_MAP_DRIVE as MAP_DRIVE, C_NEW_FOLDER as NEW_FOLDER, C_NEW_TAB as NEW_TAB,
         C_NEW_WINDOW as NEW_WINDOW, C_PREVIEW as PREVIEW, C_PROPS as PROPS, C_REFRESH as REFRESH, C_SAVE_SEARCH as SAVE_SEARCH,
         C_SELECT_ALL as SELECT_ALL, C_SIDEBAR as SIDEBAR, C_SORT0 as SORT0, C_TERMINAL as TERMINAL, C_UNMAP_DRIVE as UNMAP_DRIVE,
-        C_VIEW0 as VIEW0, C_GROUP0 as GROUP0,
+        C_VIEW0 as VIEW0, C_GROUP0 as GROUP0, C_EMPTY_BIN as EMPTY_BIN, C_REVEAL as REVEAL, C_PACK as PACK,
     };
 }
 
@@ -495,6 +803,11 @@ pub fn run_command(app: &mut App, cmd: u32) {
 pub(super) fn own_command(app: &mut App, cmd: u32) {
     match cmd {
         C_NEW_FOLDER => new_folder(app),
+        C_EMPTY_BIN => crate::placebar::empty_bin(app),
+        C_RESTORE => crate::placebar::restore(app),
+        C_REVEAL => reveal(app),
+        C_PACK => crate::archive::pack(app),
+        C_UNPACK => crate::placebar::unpack(app),
         C_NEW_TAB => {
             let loc = app.tab().loc.clone();
             app.new_tab(loc);
@@ -560,61 +873,6 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
     }
 }
 
-pub fn sidebar_menu(app: &mut App, i: usize, pt: POINT) {
-    let Some(crate::sidebar::Row::Item { loc, eject, .. }) = app.side_rows.get(i).cloned() else {
-        return;
-    };
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
-        append(m, C_OPEN, "Otevřít", false, true);
-        append(m, C_NEW_TAB, "Otevřít v nové kartě", false, true);
-        let is_fav = matches!(&loc, Loc::Folder(p) if app.prefs.favorites.contains(p));
-        if is_fav {
-            append(m, C_REMOVE_FAV, "Odebrat z oblíbených", false, app.pick.is_none());
-        }
-        if matches!(loc, Loc::Search { .. }) {
-            append(m, C_REMOVE_SEARCH, "Odebrat z postranního panelu", false, app.pick.is_none());
-        }
-        if eject {
-            append(m, C_EJECT, "Vysunout", false, true);
-        }
-        if loc.folder().is_some() {
-            sep(m);
-            append(m, C_PROPS, "Vlastnosti", false, true);
-        }
-        let cmd = track(app, m, pt);
-        let _ = DestroyMenu(m);
-        match cmd {
-            C_OPEN => match loc {
-                Loc::Search { text, scope } => app.open_search(text, scope),
-                other => app.go(other),
-            },
-            C_NEW_TAB => app.new_tab(loc),
-            C_REMOVE_FAV => {
-                if let Loc::Folder(p) = &loc {
-                    toggle_favorite(app, p);
-                }
-            }
-            C_REMOVE_SEARCH => {
-                if let Loc::Search { text, scope } = &loc {
-                    crate::prefs::change(app, |p| p.saved.retain(|(t, s)| !(t == text && s == scope)));
-                }
-            }
-            C_EJECT => {
-                if let Loc::Folder(p) = &loc {
-                    crate::removal::eject(app, p);
-                }
-            }
-            C_PROPS => {
-                if let Some(p) = loc.folder() {
-                    show_properties(app.hwnd, p);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 pub(super) fn toggle_favorite(app: &mut App, p: &Path) {
     if app.pick.is_some() {
         return;
@@ -639,4 +897,28 @@ pub fn save_search(app: &mut App) {
     }
     crate::prefs::change(app, |p| p.saved.push(item));
     app.note("Hledání je uložené v postranním panelu.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_submenu_of_eight_is_no_separator() {
+        unsafe {
+            let m = CreatePopupMenu().unwrap();
+            sep(m);
+            append(m, 1, "a", false, true);
+            sep(m);
+            sep(m);
+            let s = submenu(m, "Štítky");
+            for i in 0..9 {
+                append(s, 10 + i, "x", false, true);
+            }
+            sep(m);
+            tidy_separators(m);
+            assert_eq!(count(m), 3, "a, one separator, the submenu");
+            let _ = DestroyMenu(m);
+        }
+    }
 }

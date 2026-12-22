@@ -65,6 +65,9 @@ pub fn select_made(dir: PathBuf, since: Instant) -> impl FnOnce(Option<&mut App>
 /// Deletes the selection to the Recycle Bin (or permanently with Shift), on a worker thread with
 /// the shell's own progress and confirmation UI.
 pub fn delete(app: &mut App, permanent: bool) {
+    if crate::shellns::command(app, "delete") {
+        return;
+    }
     let paths = app.tab().selected_paths();
     if paths.is_empty()
         || !matches!(
@@ -205,6 +208,9 @@ pub(super) fn name_it(what: &'static str) -> After {
 }
 
 pub fn new_folder(app: &mut App) {
+    if crate::shellns::new_folder(app) {
+        return;
+    }
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         app.note("Tady nelze vytvořit složku.");
         return;
@@ -213,14 +219,21 @@ pub fn new_folder(app: &mut App) {
 }
 
 /// Something new from the shell's Nový menu: one step for undo, selected and renamed.
-pub(super) fn new_item_made(app: &mut App, p: PathBuf) {
+pub(super) fn new_item_made(app: &mut App, p: PathBuf, is_dir: bool) {
     let label = what("vytvoření", std::slice::from_ref(&p));
-    let fact = if p.is_dir() { ops::Fact::NewDir(p.clone()) } else { ops::Fact::Created(p.clone()) };
+    let fact = if is_dir { ops::Fact::NewDir(p.clone()) } else { ops::Fact::Created(p.clone()) };
     crate::undo::record(label, Report { facts: vec![fact], ..Default::default() });
+    if app.tab().loc.folder() != p.parent() {
+        return;
+    }
+    let name = ops::name(&p);
     show(app, vec![p], true);
+    if app.pick.is_some() && !app.tab().loading && !app.tab().entries.iter().any(|e| e.name == name) {
+        app.note(&format!("„{name}“ je vytvořený, ale zvolený typ souboru ho skrývá."));
+    }
 }
 
-pub(super) fn notify_created(p: &Path, dir: bool) {
+pub(crate) fn notify_created(p: &Path, dir: bool) {
     notify(p, if dir { SHCNE_MKDIR } else { SHCNE_CREATE });
 }
 

@@ -108,6 +108,10 @@ pub(super) fn paste_into(app: &mut App, place: Option<PathBuf>) {
         app.note("Sem nelze vkládat. Otevřete složku.");
         return;
     }
+    if COPYING.with(|c| c.get()) != 0 {
+        app.note("Kopírování do schránky ještě běží. Zkuste to za chvíli.");
+        return;
+    }
     let Some(what) = content() else {
         app.note("Ve schránce není nic, co by šlo vložit.");
         return;
@@ -155,36 +159,85 @@ fn use_up_cut(seq: u32, cut: &[PathBuf]) {
     if left.len() == cut.len() {
         return;
     }
-    if left.is_empty() || !put(crate::win::hub(), &ids(&left), true) {
+    if left.is_empty() || !put(crate::win::hub(), &ids(&left).lists(), true) {
         open(crate::win::hub(), || {
             let _ = unsafe { EmptyClipboard() };
         });
     }
 }
 
+thread_local! {
+    /// The copy that waits for a slow drive (its number, 0: none). Ctrl+V would paste what was
+    /// copied before it.
+    static COPYING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Copy ("copy") or cut ("cut") the selection, wherever its items live.
+pub fn verb_on_selection(app: &mut App, verb: &'static str) {
+    if app.offscreen || crate::shellns::command(app, verb) {
+        return;
+    }
+    let paths = app.tab().selected_paths();
+    if paths.is_empty() {
+        return;
+    }
+    if paths.iter().any(|p| fsys::hung(p)) {
+        app.note(HUNG);
+        return;
+    }
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let (me, seq) = (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), unsafe { GetClipboardSequenceNumber() });
+    COPYING.with(|c| c.set(me));
+    let (cut, asked) = (verb == "cut", paths.len());
+    crate::bg::run_quick(app, move || ids(&paths).lists(), move |app, found| {
+        // Another copy came meanwhile, here or in another program: that one stays.
+        if COPYING.with(|c| c.get()) != me {
+            return;
+        }
+        COPYING.with(|c| c.set(0));
+        if unsafe { GetClipboardSequenceNumber() } != seq {
+            return;
+        }
+        let ok = put(app.hwnd, &found, cut);
+        if ok {
+            app.note(if cut { "Vyjmuto — vložte klávesami Ctrl+V" } else { "Zkopírováno do schránky" });
+        } else if found.count() > 0 {
+            app.note("Schránku teď používá jiný program. Zkuste to znovu.");
+            return;
+        }
+        note_missing(app, found.count(), asked);
+    });
+}
+
 /// Puts items on the clipboard as copied or cut.
-pub(super) fn put(hwnd: HWND, found: &Ids, cut: bool) -> bool {
+pub(super) fn put(hwnd: HWND, found: &Lists, cut: bool) -> bool {
     found.data_object(hwnd).is_some_and(|d| {
         let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY | DROPEFFECT_LINK };
         set_effect(&d, CFSTR_PREFERREDDROPEFFECT, effect) && unsafe { OleSetClipboard(&d) }.is_ok()
     })
 }
 
-/// Items without paths (and any paste into a phone or another shell place) are made by the
-/// place's own drop target, exactly as when they are dropped there.
+/// Items without paths (and any paste into a phone, an archive or another shell place) are made
+/// by the place's own drop target, exactly as when they are dropped there.
 fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shellns::ShellId>) {
-    let before = dir.as_ref().map(|d| names(d)).unwrap_or_default();
     let place = dir.clone();
+    let from = app.tab().loc.clone();
+    let made = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+    let made2 = made.clone();
     run(app.hwnd, "vložení".into(), move |h| {
         let ok = (|| unsafe {
             OleInitialize(None).ok()?;
             let r = OleGetClipboard().ok().and_then(|d| {
-                let t: IDropTarget = match (&dir, &shell) {
-                    (Some(p), _) => folder_shellfolder(p)?.CreateViewObject(h).ok()?,
-                    (None, Some(id)) => crate::shellns::folder(id)?.CreateViewObject(h).ok()?,
-                    _ => return None,
+                let before = dir.as_ref().map(|d| names(d)).unwrap_or_default();
+                let target = match (&dir, &shell) {
+                    (Some(p), _) => folder_target(h, p)?,
+                    (None, id) => crate::shellns::drop_target(h, id.as_ref()?)?,
                 };
-                drop_on(&t, &d)
+                let cut = effect_of(&d, CFSTR_PREFERREDDROPEFFECT).is_some_and(|e| e.0 & DROPEFFECT_MOVE.0 != 0);
+                let zip = shell.as_ref().and_then(crate::shellns::archive_of);
+                let done = crate::archive::hand_over(zip.as_deref(), || crate::shellns::put(&target, &d, cut).is_ok());
+                *made2.lock().unwrap() = dir.as_ref().and_then(|d| created_since(d, &before).map(|n| d.join(n)));
+                done.then_some(())
             });
             OleUninitialize();
             r
@@ -192,30 +245,18 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
         Report { unsure: ok.is_some(), cancelled: ok.is_none(), ..Default::default() }
     }, Box::new(move |app, r| {
         let Some(app) = app else { return };
+        let made = made.lock().unwrap().take();
         if r.cancelled {
-            app.note("Vložení se nepodařilo.");
-        } else if let Some(p) = place.as_ref().and_then(|d| created_since(d, &before).map(|n| d.join(n))) {
-            if app.tab().loc.folder() == p.parent() && !app.busy() {
-                show(app, vec![p], false);
-            }
+            app.note(if place.is_some() { "Vložení se nepodařilo." } else { "Sem nelze vložit to, co je ve schránce." });
+        } else if app.tab().loc != from || app.busy() {
+            // The user went on meanwhile.
+        } else if let Some(p) = made.filter(|p| app.tab().loc.folder() == p.parent()) {
+            show(app, vec![p], false);
+        } else if place.is_none() {
+            // Not every place reports its changes.
+            app.reload(None);
         }
     }));
-}
-
-/// Drops `d` on `t` with no keys held: the target picks what it does by itself.
-unsafe fn drop_on(t: &IDropTarget, d: &IDataObject) -> Option<()> {
-    unsafe {
-        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-        let keys = windows::Win32::System::SystemServices::MK_LBUTTON;
-        let mut e = effect_of(d, CFSTR_PREFERREDDROPEFFECT).filter(|e| *e != DROPEFFECT_NONE).unwrap_or(all);
-        t.DragEnter(d, keys, POINTL::default(), &mut e).ok()?;
-        if e == DROPEFFECT_NONE {
-            let _ = t.DragLeave();
-            return None;
-        }
-        e = all;
-        t.Drop(d, keys, POINTL::default(), &mut e).ok()
-    }
 }
 
 /// Text or a picture becomes a new file, which is renamed right away.
@@ -344,7 +385,9 @@ pub fn cancel_cut(app: &mut App) -> bool {
 /// Explorer's "Copy as path": quoted full paths, one per line.
 pub fn copy_path(app: &mut App) {
     let paths = app.tab().selected_paths();
-    let text = if paths.is_empty() {
+    let text = if let Some(t) = crate::shellns::paths_text(app) {
+        t
+    } else if paths.is_empty() {
         app.tab()
             .loc
             .folder()

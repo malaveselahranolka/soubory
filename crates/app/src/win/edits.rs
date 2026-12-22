@@ -398,6 +398,16 @@ pub fn focus_search(app: &mut App) {
     app.invalidate();
 }
 
+/// Another part of the window takes the keyboard from the search field.
+pub fn end_search_focus(app: &mut App) {
+    if app.focus == Focus::Search {
+        app.focus = Focus::Content;
+        unsafe {
+            let _ = SetFocus(Some(app.hwnd));
+        }
+    }
+}
+
 pub fn clear_search(app: &mut App) {
     destroy_edit(app.hwnd, EditKind::Search);
     app.search_text.clear();
@@ -543,10 +553,7 @@ pub fn begin_rename(app: &mut App) {
         return;
     }
     let t = app.tab();
-    if !matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Recents) {
-        return;
-    }
-    if t.loading && t.pending_select.is_some() {
+    if t.loading && t.pending_select.is_some() && !matches!(t.loc, Loc::Shell { .. }) {
         // The new item is not listed yet (a slow drive): renamed once it is.
         app.tab_mut().rename_on_load = true;
         return;
@@ -560,7 +567,11 @@ pub fn begin_rename(app: &mut App) {
         return;
     };
     let e = &t.entries[i];
-    let name = e.name.clone();
+    let name = match crate::shellns::edit_name(app, i) {
+        Some(n) => n,
+        None if matches!(t.loc, Loc::Shell { .. } | Loc::Computer) => return,
+        None => e.name.clone(),
+    };
     let stem = if e.is_dir {
         name.encode_utf16().count()
     } else {
@@ -610,6 +621,9 @@ pub(super) fn commit_rename(app: &mut App, cancel: bool) {
 }
 
 pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
+    if crate::shellns::rename(app, i, &text) {
+        return;
+    }
     let old = app.tab().path_of(i);
     let old_name = app.tab().entries[i].name.clone();
     let new_name = text.trim_end().to_string();
@@ -706,7 +720,11 @@ pub(super) unsafe fn edit_proc_inner(
                         app.invalidate();
                         return LRESULT(0);
                     }
-                    if is_char && (w.0 == 13 || w.0 == 27) {
+                    if !is_char && (vk == VK_TAB || vk == VK_F6) {
+                        crate::focus::next(app, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+                        return LRESULT(0);
+                    }
+                    if is_char && (w.0 == 13 || w.0 == 27 || w.0 == 9) {
                         return LRESULT(0);
                     }
                 }

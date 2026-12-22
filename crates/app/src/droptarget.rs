@@ -53,6 +53,8 @@ enum Want {
     /// Into a place without a path (a phone): its own drop target does it.
     Shell(ShellId),
     Tag(usize),
+    /// Folders among the favourites, before this one.
+    Pin(usize),
 }
 
 struct Cur {
@@ -75,6 +77,8 @@ struct State {
     at: (f32, f32),
     keys: u32,
     allowed: u32,
+    /// The dragged folders, once somebody asked (a disk is).
+    dirs: Option<Vec<PathBuf>>,
 }
 
 /// What is being dragged.
@@ -225,6 +229,7 @@ impl IDropTarget_Impl for Target_Impl {
             s.tip = Default::default();
             s.helper = helper.clone();
             s.cur = None;
+            s.dirs = None;
             s.allowed = allowed;
         });
         app.hover = Hit::None;
@@ -350,6 +355,11 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
             }
             LINK & allowed
         }
+        (Want::Pin(at), _) => {
+            let dirs = ST.with(|s| s.borrow_mut().dirs.take()).unwrap_or_default();
+            crate::sidebar::pin(app, *at, &dirs);
+            effect
+        }
         (Want::Bin, _) => {
             if app.prefs.ask_delete && !crate::shell::sure(app, &files) {
                 return 0;
@@ -386,6 +396,18 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
                 _ => inner,
             };
             let Some(t) = place else { return 0 };
+            let zip = match want {
+                Want::Item(p) if crate::open::archive_type(p) => Some(p.clone()),
+                Want::Shell(id) => crate::shellns::archive_of(id),
+                _ => None,
+            };
+            if zip.is_some() && crate::archive::packing() {
+                // Windows would drop the second one without a word.
+                let _ = unsafe { t.DragLeave() };
+                app.note("Jiný archiv se ještě balí. Zkuste to za chvíli.");
+                return 0;
+            }
+            let zip = zip.map(|z| (crate::archive::before(&z), z));
             let mut e = DROPEFFECT(allowed);
             let ok = unsafe {
                 if matches!(want, Want::Path(_)) {
@@ -401,6 +423,10 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
             let opens = matches!(want, Want::Item(p) if ["exe", "bat", "cmd"].contains(&ext(p).as_str()));
             if !opens && e.0 != 0 {
                 crate::undo::barrier("přetažení");
+            }
+            if let (Some((before, z)), true) = (zip, e.0 != 0) {
+                let shown = crate::shellns::relist(app);
+                crate::archive::dropped(z, before, move || shown.send(None));
             }
             e.0
         }
@@ -487,6 +513,7 @@ fn tip(app: Option<&App>, data: Option<&IDataObject>, e: u32, want: &Want) {
     let (kind, text, arg) = match (want, e) {
         (_, 0) => (DROPIMAGE_INVALID, "", String::new()),
         (Want::Tag(i), _) => (DROPIMAGE_LABEL, "Přidat štítek %1", crate::theme::TAGS[*i].0.to_string()),
+        (Want::Pin(_), _) => (DROPIMAGE_LINK, "Přidat do oblíbených", String::new()),
         (Want::Bin, _) => (DROPIMAGE_MOVE, "Přesunout do koše", String::new()),
         (Want::Path(p), COPY) => (DROPIMAGE_COPY, "Kopírovat do %1", place(p)),
         (Want::Path(p), MOVE) => (DROPIMAGE_MOVE, "Přesunout do %1", place(p)),
@@ -545,7 +572,7 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
         }
         let target = match &want {
             Want::Item(p) => crate::shell::drop_target(app.hwnd, p),
-            Want::Shell(id) => crate::shellns::folder(id).and_then(|f| unsafe { f.CreateViewObject(app.hwnd).ok() }),
+            Want::Shell(id) => crate::shellns::drop_target(app.hwnd, id),
             _ => None,
         };
         let inner = target.zip(data.as_ref()).and_then(|(t, d)| unsafe { t.DragEnter(d, MODIFIERKEYS_FLAGS(keys), *pt, &mut effect).ok().map(|_| t) });
@@ -562,8 +589,8 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
     let e = match &want {
         Want::None => 0,
         Want::Tag(_) if what.files.is_empty() => 0,
-        Want::Tag(_) if allowed & LINK != 0 => LINK,
-        Want::Tag(_) => allowed & COPY,
+        Want::Tag(_) | Want::Pin(_) if allowed & LINK != 0 => LINK,
+        Want::Tag(_) | Want::Pin(_) => allowed & COPY,
         Want::Bin if what.files.is_empty() || what.files.iter().any(|f| f.parent().is_none()) => 0,
         Want::Bin => allowed & MOVE,
         Want::Path(p) if crate::fsys::busy(p) => 0,
@@ -615,8 +642,9 @@ pub fn tick(app: &mut App) {
             crate::views::sync_columns(app);
         }
         Hit::Row(i) => {
-            let p = app.tab().path_of(i);
-            app.go(Loc::Folder(p));
+            if let Some(l) = crate::shellns::loc_of(app, i) {
+                app.go(l);
+            }
         }
         Hit::ColRow(k, r) => crate::views::column_click(app, k, Some(r)),
         Hit::SideRow(k) => {
@@ -700,16 +728,31 @@ fn takes_drops(p: &Path) -> bool {
 /// What is under (x, y): the hit, what a drop there does, and what to highlight (`true` = the
 /// whole folder view rather than one item).
 fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
-    let here = || match app.tab().loc.folder() {
-        Some(p) => (Hit::Empty, Want::Path(p.to_path_buf()), Some((app.lay.body, true))),
-        None => match &app.tab().loc {
-            Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id) => (Hit::Empty, Want::Bin, Some((app.lay.body, true))),
-            Loc::Shell { id, .. } => (Hit::Empty, Want::Shell(id.clone()), Some((app.lay.body, true))),
-            _ => (Hit::None, Want::None, None),
-        },
+    // Where a drop onto `loc` goes.
+    let into = |loc: &Loc| match loc {
+        Loc::Folder(p) => Want::Path(p.clone()),
+        Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id) => Want::Bin,
+        Loc::Shell { id, .. } => Want::Shell(id.clone()),
+        _ => Want::None,
     };
     // A sheet over the window has the mouse.
     if app.sheet_open() {
+        return (Hit::None, Want::None, None);
+    }
+    let here = || match into(&app.tab().loc) {
+        Want::None => (Hit::None, Want::None, None),
+        w => (Hit::Empty, w, Some((app.lay.body, true))),
+    };
+    if let Some((at, line)) = crate::sidebar::pin_slot(app, x, y)
+        && !ST.with(|s| {
+            let mut s = s.borrow_mut();
+            let files = s.what.files.clone();
+            s.dirs.get_or_insert_with(|| dragged_dirs(&files)).is_empty()
+        })
+    {
+        return (Hit::None, Want::Pin(at), Some((line, false)));
+    }
+    if crate::sidebar::moving() {
         return (Hit::None, Want::None, None);
     }
     let h = app.hit(x, y);
@@ -717,9 +760,12 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
         Hit::Row(i) => {
             let t = app.tab();
             let Some(e) = t.entries.get(i) else { return here() };
-            if let Some(id) = &e.shell {
-                let bin = matches!(&t.loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id));
-                return if e.is_dir && !bin { (h, Want::Shell(id.clone()), Some((app.item_rect(i), false))) } else { here() };
+            // Deleted items have paths too, of the Bin's own files: nothing goes into those.
+            if into(&t.loc) == Want::Bin {
+                return here();
+            }
+            if let (Some(id), None) = (&e.shell, &e.full) {
+                return if e.is_dir { (h, Want::Shell(id.clone()), Some((app.item_rect(i), false))) } else { here() };
             }
             let p = t.path_of(i);
             if e.is_dir || takes_drops(&p) {
@@ -749,19 +795,18 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
         },
         Hit::SideRow(k) => {
             let r = crate::paint::side_row_rect(app, k);
-            match &app.side_rows[k] {
-                Row::Item { loc: Loc::Folder(p), .. } => (h, Want::Path(p.clone()), Some((r, false))),
-                Row::Item { loc: Loc::Shell { id, .. }, .. } if crate::shellns::is_recycle_bin(id) => (h, Want::Bin, Some((r, false))),
-                Row::Tag(i) => (h, Want::Tag(*i), Some((r, false))),
+            match app.side_rows.get(k) {
+                Some(Row::Item { loc: loc @ (Loc::Folder(_) | Loc::Shell { .. }), .. }) => (h, into(loc), Some((r, false))),
+                Some(Row::Tag(i)) => (h, Want::Tag(*i), Some((r, false))),
                 _ => (Hit::None, Want::None, None),
             }
         }
-        Hit::Tab(k) | Hit::TabClose(k) => match app.tabs[k].loc.folder() {
-            Some(p) => (Hit::Tab(k), Want::Path(p.to_path_buf()), crate::paint::tab_rect(app, k).map(|r| (r, false))),
-            None => (Hit::Tab(k), Want::None, None),
+        Hit::Tab(k) | Hit::TabClose(k) => match app.tabs.get(k).map_or(Want::None, |t| into(&t.loc)) {
+            Want::None => (Hit::Tab(k), Want::None, None),
+            w => (Hit::Tab(k), w, crate::paint::tab_rect(app, k).map(|r| (r, false))),
         },
         Hit::Crumb(k) => match crate::paint::crumb_path(app, k) {
-            Some(Loc::Folder(p)) => (h, Want::Path(p), crate::paint::crumb_rect(app, k).map(|r| (r, false))),
+            Some(l @ (Loc::Folder(_) | Loc::Shell { .. })) => (h, into(&l), crate::paint::crumb_rect(app, k).map(|r| (r, false))),
             _ => (Hit::None, Want::None, None),
         },
         Hit::Empty | Hit::Header(_) => here(),
@@ -778,6 +823,18 @@ const HDROP_FORMAT: FORMATETC = FORMATETC {
     tymed: TYMED_HGLOBAL.0 as u32,
 };
 
+/// The folders among what is dragged; none when it is a lot or their disk takes its time.
+fn dragged_dirs(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut v = files.to_vec();
+    if v.len() > 20 || v.iter().any(|p| crate::fsys::busy(p)) {
+        return Vec::new();
+    }
+    crate::bg::within(Duration::from_millis(300), move || {
+        v.retain(|p| p.is_dir());
+        v
+    })
+    .unwrap_or_default()
+}
 /// File paths in a data object (CF_HDROP); empty for virtual items such as a browser's image.
 pub fn hdrop_paths(d: &IDataObject) -> Vec<PathBuf> {
     unsafe {
@@ -869,9 +926,9 @@ pub fn right_up() -> bool {
 
 /// `--dev-drop SRC WHERE HOLD_MS drop|leave [--dev-out FILE]`: drives this drop target the way
 /// OLE would (DragEnter, DragOver every 50 ms, Drop or DragLeave) without synthesizing input.
-/// WHERE is `row:N`, `tag:N`, `side:LABEL`, `bin` or `empty`; SRC may name more files, split by `|`, or be `clipboard`; `menu:N`
-/// instead of `drop` drops with the right button and picks the Nth choice. `--dev-mods N` holds
-/// MK_ keys. Results go to FILE.
+/// WHERE is `row:N`, `tag:N`, `fav:N`, `side:LABEL`, `bin` or `empty`; SRC may name more files, split by `|`, or be `clipboard`
+/// or `zip:ARCHIVE` (what is inside it); `menu:N` instead of `drop` drops with the right button and picks the Nth choice.
+/// `--dev-mods N` holds MK_ keys. Results go to FILE.
 pub fn dev(app: &mut App, args: &[String]) {
     let val = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let Some(i) = args.iter().position(|a| a == "--dev-drop") else { return };
@@ -898,6 +955,10 @@ pub fn dev(app: &mut App, args: &[String]) {
         let k = app.side_rows.iter().position(|r| matches!(r, Row::Item { label, .. } if label.contains(n))).unwrap_or(0);
         let r = crate::paint::side_row_rect(app, k);
         (r.cx(), r.cy())
+    } else if let Some(n) = at.strip_prefix("fav:").and_then(|n| n.parse::<usize>().ok()) {
+        // The edge above the N-th favourite, or below the last place.
+        let r = crate::sidebar::pin_edge(app, n);
+        (r.cx(), r.y)
     } else {
         let b = app.lay.body;
         (b.cx(), b.b() - 8.0)
@@ -907,7 +968,11 @@ pub fn dev(app: &mut App, args: &[String]) {
         let _ = windows::Win32::Graphics::Gdi::ClientToScreen(app.hwnd, &mut sp);
     }
     let pt = POINTL { x: sp.x, y: sp.y };
-    let data = if src == "clipboard" { unsafe { OleGetClipboard() }.ok() } else { crate::shell::data_object(app.hwnd, &src.split('|').map(PathBuf::from).collect::<Vec<_>>()) };
+    let inside = |zip: &str| {
+        let ids: Vec<ShellId> = crate::shellns::list(app.hwnd, &ShellId::parse(zip)?, false).ok()?.into_iter().filter_map(|e| e.shell).collect();
+        crate::shellns::ui_object(app.hwnd, &ids)
+    };
+    let data = if src == "clipboard" { unsafe { OleGetClipboard() }.ok() } else if let Some(z) = src.strip_prefix("zip:") { inside(z) } else { crate::shell::data_object(app.hwnd, &src.split('|').map(PathBuf::from).collect::<Vec<_>>()) };
     let Some(data) = data else {
         log += "no data object\n";
         if let Some(o) = out { let _ = std::fs::write(o, log); }
