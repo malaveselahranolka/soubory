@@ -53,6 +53,9 @@ pub fn items(app: &mut App, idx: &[usize], new_tab: bool) {
         app,
         move || items.into_iter().map(resolve).collect::<Vec<_>>(),
         move |app, what| {
+            if mount {
+                app.status_note = None;
+            }
             // The user went on in the meantime: programs still start, places no longer interest.
             let here = app.tab().loc == from;
             act(app, what.into_iter().filter(|w| here || !matches!(w, What::Place(_))).collect(), tabs);
@@ -187,16 +190,22 @@ fn mount(p: &Path) -> Option<PathBuf> {
         if OpenVirtualDisk(&kind, PCWSTR(w.as_ptr()), VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO, OPEN_VIRTUAL_DISK_FLAG_NONE, None, &mut h).is_err() {
             return None;
         }
-        // Fails when it is connected already.
-        let flags = ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME;
-        let _ = AttachVirtualDisk(h, None, flags, 0, None, None);
-        let mut buf = [0u16; 260];
-        let mut n = std::mem::size_of_val(&buf) as u32;
-        let ok = GetVirtualDiskPhysicalPath(h, &mut n, PWSTR(buf.as_mut_ptr())).is_ok();
+        let path = || {
+            let mut buf = [0u16; 260];
+            let mut n = std::mem::size_of_val(&buf) as u32;
+            let ok = GetVirtualDiskPhysicalPath(h, &mut n, PWSTR(buf.as_mut_ptr())).is_ok();
+            ok.then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]).to_uppercase())
+        };
+        // Connected already: Windows would connect it a second time.
+        let mut dev = path();
+        if dev.is_none() {
+            let flags = ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY | ATTACH_VIRTUAL_DISK_FLAG_PERMANENT_LIFETIME;
+            let _ = AttachVirtualDisk(h, None, flags, 0, None, None);
+            dev = path();
+        }
         let _ = CloseHandle(h);
         // "\\.\CDROM1"
-        let dev = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]).to_uppercase();
-        let number = dev.strip_prefix(r"\\.\CDROM").and_then(|n| n.parse().ok()).filter(|_| ok)?;
+        let number = dev?.strip_prefix(r"\\.\CDROM").and_then(|n| n.parse().ok())?;
         // Its letter comes a moment later.
         for _ in 0..50 {
             if let Some(root) = cd_drive(number) {
