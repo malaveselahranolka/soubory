@@ -148,7 +148,7 @@ pub fn set_default(r: &Roots, exe: &str) -> Result<Report, String> {
                     del_value(&r.backup, n);
                 }
             }
-            warn.push(format!(r"Klíč HKCU\{verb_key} už vytvořila jiná aplikace; nechávám ho být."));
+            warn.push(format!(r"Klíč HKCU\{verb_key} už vytvořila jiná aplikace; zůstává beze změny."));
             skipped.push(*name);
             continue;
         }
@@ -244,7 +244,7 @@ pub fn restore(r: &Roots) -> Result<Report, String> {
             if is_fm_verb(&k, text(get(&r.backup, &n)).as_deref()) {
                 del_tree(&k)?;
             } else {
-                warn.push(format!(r"Klíč HKCU\{k} teď patří jiné aplikaci; nechávám ho být."));
+                warn.push(format!(r"Klíč HKCU\{k} teď patří jiné aplikaci; zůstává beze změny."));
             }
         }
         // An "open" verb still there now is another app's. A deleted default (the emergency lines) is
@@ -257,7 +257,7 @@ pub fn restore(r: &Roots) -> Result<Report, String> {
             }
             let cur = text(get(&k, ""));
             if get(&k, "").is_some() && !cur.is_some_and(|t| t.eq_ignore_ascii_case("open")) || exists(&format!(r"{k}\open")) {
-                warn.push(format!(r"Výchozí akci HKCU\{k} teď určuje jiná aplikace; nechávám ji být."));
+                warn.push(format!(r"Výchozí akci HKCU\{k} teď určuje jiná aplikace; zůstává beze změny."));
             } else if let Some(n) = saved {
                 if let Some(v) = get(&r.backup, &n) {
                     set(&k, "", &v)?;

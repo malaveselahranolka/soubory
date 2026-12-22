@@ -74,6 +74,14 @@ impl View {
     }
 }
 
+/// The short message over the bottom of the list (paint.rs `note`), until its timer or a click.
+#[derive(Clone, PartialEq)]
+pub struct Note {
+    pub text: String,
+    pub bad: bool,
+    pub at: Instant,
+}
+
 pub struct Tab {
     pub loc: Loc,
     pub entries: Vec<Entry>,
@@ -216,6 +224,8 @@ pub enum Hit {
     /// The chevron after crumb k: a menu of that folder's subfolders (Explorer's address bar).
     CrumbMenu(usize),
     IconSlider,
+    /// The short message; a click puts it away.
+    Note,
     /// Column view: (column index, row) outside the active column.
     ColRow(usize, usize),
     /// Column view: empty space in a column.
@@ -362,7 +372,7 @@ pub struct App {
     pub drag: Drag,
     pub tsel: TypeSelect,
     pub search_text: String,
-    pub status_note: Option<(String, Instant)>,
+    pub status_note: Option<Note>,
     pub last_click: Option<(Instant, usize)>,
     /// Set by `--render`: paint without a window.
     pub offscreen: bool,
@@ -879,7 +889,7 @@ impl App {
         if !self.tab().view.shows_groups() {
             // Columns and gallery show no groups; the key applies when the view comes back.
             if key != GroupKey::None {
-                self.note("Skupiny se zobrazují v ikonách a v seznamu");
+                self.note("Skupiny se zobrazují v ikonách, seznamu a dlaždicích");
             }
             return;
         }
@@ -917,9 +927,27 @@ impl App {
         });
     }
 
+    /// What the list's date is: the Recycle Bin gives the day an item was deleted.
+    pub fn date_word(&self) -> &'static str {
+        match &self.tab().loc {
+            Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id) => "Odstraněno",
+            _ => Col::Modified.title(),
+        }
+    }
+
+    /// A result worth a glance ("Cesta zkopírována").
     pub fn note(&mut self, s: &str) {
-        self.status_note = Some((s.to_string(), Instant::now()));
-        crate::win::arm_note_timer(self);
+        self.show_note(s, false);
+    }
+
+    /// Something did not work: stays longer, in the warning's colour.
+    pub fn fail(&mut self, s: &str) {
+        self.show_note(s, true);
+    }
+
+    fn show_note(&mut self, s: &str, bad: bool) {
+        self.status_note = (!s.is_empty()).then(|| Note { text: s.to_string(), bad, at: Instant::now() });
+        crate::win::arm_note_timer(self, if bad { 9000 } else { 3500 });
         self.invalidate();
     }
 

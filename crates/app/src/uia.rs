@@ -331,9 +331,10 @@ fn button_name(app: &App, h: Hit) -> String {
         Hit::Tab(i) => return app.tabs.get(i).map(|t| t.loc.title()).unwrap_or_default(),
         Hit::Scope(k) => return crate::paint::scope_pills(app, None).get(k).map(|p| format!("Hledat: {}", p.1)).unwrap_or_default(),
         Hit::Header(c) => {
+            let title = if c == crate::layout::Col::Modified { app.date_word() } else { c.title() };
             return match crate::paint::sorted_by(app, c) {
-                Some(asc) => format!("{}, seřazeno {}", c.title(), if asc { "vzestupně" } else { "sestupně" }),
-                None => c.title().to_string(),
+                Some(asc) => format!("{title}, seřazeno {}", if asc { "vzestupně" } else { "sestupně" }),
+                None => title.to_string(),
             };
         }
         Hit::Crumb(k) => return crate::paint::crumb_layout(app).into_iter().nth(k).map(|c| c.2).unwrap_or_default(),
@@ -754,7 +755,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Item(..), UIA_ControlTypePropertyId) => control(UIA_ListItemControlTypeId),
             (Kind::Item(i, _), UIA_NamePropertyId) => VARIANT::from(app.tab().entries[*i].shown(app.prefs.show_ext)),
             (Kind::Item(i, _), UIA_ItemTypePropertyId) => VARIANT::from(crate::fsys::kind_name(&app.tab().entries[*i]).as_str()),
-            (Kind::Item(i, _), UIA_HelpTextPropertyId) => VARIANT::from(describe(&app.tab().entries[*i]).as_str()),
+            (Kind::Item(i, _), UIA_HelpTextPropertyId) => VARIANT::from(describe(app, &app.tab().entries[*i]).as_str()),
             (Kind::Item(i, _), UIA_PositionInSetPropertyId) => VARIANT::from(*i as i32 + 1),
             (Kind::Item(..), UIA_SizeOfSetPropertyId) => VARIANT::from(app.tab().entries.len() as i32),
             (Kind::Item(..), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
@@ -771,14 +772,14 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
 }
 
 /// "Dokument PDF, 48,0 kB, změněno Dnes 4:35" (what a reader adds after the name).
-fn describe(e: &crate::fsys::Entry) -> String {
+fn describe(app: &App, e: &crate::fsys::Entry) -> String {
     let mut parts = vec![crate::fsys::kind_name(e)];
     if e.size_known() {
         parts.push(crate::fsys::format_size(e.size));
     }
     let date = crate::fsys::format_date(e.modified);
     if !date.is_empty() {
-        parts.push(format!("změněno {date}"));
+        parts.push(format!("{} {date}", app.date_word().to_lowercase()));
     }
     parts.join(", ")
 }
@@ -787,7 +788,7 @@ fn describe(e: &crate::fsys::Entry) -> String {
 fn pane_text(app: &App) -> String {
     let t = app.tab();
     match t.sel.focus.filter(|&f| t.sel.is(f)).or(t.sel.first()).and_then(|i| t.entries.get(i)) {
-        Some(e) => format!("Náhled: {}, {}", e.name, describe(e)),
+        Some(e) => format!("Náhled: {}, {}", e.name, describe(app, e)),
         None => "Náhled".into(),
     }
 }
@@ -1097,7 +1098,7 @@ struct Seen {
     focus: Option<Kind>,
     /// The short message in the status bar and the palette's picked row: focus never goes to
     /// either, so they are announced.
-    note: Option<String>,
+    note: Option<crate::app::Note>,
     row: Option<String>,
     /// Count and the first selected item's path (an index moves when the list reloads).
     selection: (usize, Option<PathBuf>),
@@ -1113,7 +1114,7 @@ fn seen(app: &App) -> Seen {
     Seen {
         list: (t.loc.title(), n, (n > 0).then(|| t.path_of(0)), (n > 0).then(|| t.path_of(n - 1))),
         focus: if has_focus(app) { focused(app) } else { None },
-        note: app.status_note.as_ref().map(|n| n.0.clone()),
+        note: app.status_note.clone(),
         row: crate::palette::rows(app).into_iter().find(|r| r.1).map(|r| r.0),
         selection: (t.sel.count(), t.sel.first().map(|i| t.path_of(i))),
     }
@@ -1135,11 +1136,15 @@ pub fn after_paint(app: &App) {
             let mut id = runtime_id(&Kind::Content);
             let _ = UiaRaiseStructureChangedEvent(&content, StructureChangeType_ChildrenInvalidated, id.as_mut_ptr(), id.len() as i32);
         }
-        for (was, is) in [(&prev.note, &now.note), (&prev.row, &now.row)] {
-            if let Some(text) = is.as_ref().filter(|_| was != is) {
-                let status: IRawElementProviderSimple = node(hwnd, Kind::Status).into();
-                let _ = UiaRaiseNotificationEvent(&status, NotificationKind_Other, NotificationProcessing_ImportantMostRecent, &BSTR::from(text.as_str()), &BSTR::from("fm"));
-            }
+        let say = |text: &str, kind| {
+            let status: IRawElementProviderSimple = node(hwnd, Kind::Status).into();
+            let _ = UiaRaiseNotificationEvent(&status, kind, NotificationProcessing_ImportantMostRecent, &BSTR::from(text), &BSTR::from("fm"));
+        };
+        if let Some(n) = now.note.as_ref().filter(|_| prev.note != now.note) {
+            say(&n.text, if n.bad { NotificationKind_ActionAborted } else { NotificationKind_ActionCompleted });
+        }
+        if let Some(r) = now.row.as_ref().filter(|_| prev.row != now.row) {
+            say(r, NotificationKind_Other);
         }
         // By identity: the same item at another row (a reload, a re-sort) did not change.
         if prev.focus.as_ref().map(runtime_id) != now.focus.as_ref().map(runtime_id) {

@@ -580,9 +580,13 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     y += 10.0;
     c.text("Informace", Rect::new(inner.x, y, inner.w, 20.0), Font::CaptionStrong, t.ink3, Align::Start);
     y += 22.0;
-    let mut rows: Vec<(&str, String)> = vec![("Vytvořeno", fsys::format_date_long(e.created)), ("Změněno", fsys::format_date_long(e.modified))];
+    let mut rows: Vec<(&str, String)> = vec![("Vytvořeno", fsys::format_date_long(e.created)), (app.date_word(), fsys::format_date_long(e.modified))];
     if e.size_known() {
-        rows.push(("Velikost", format!("{} ({} bajtů)", fsys::format_size(e.size), group_digits(e.size))));
+        rows.push(("Velikost", format!("{} ({} {})", fsys::format_size(e.size), group_digits(e.size), match e.size {
+            1 => "bajt",
+            2..=4 => "bajty",
+            _ => "bajtů",
+        })));
     }
     if let Some(parent) = path.parent() {
         rows.push(("Umístění", parent.to_string_lossy().into_owned()));

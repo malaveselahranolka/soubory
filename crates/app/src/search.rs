@@ -408,9 +408,9 @@ pub fn status() -> Option<String> {
             return None;
         }
         Some(if s.progress > 0 {
-            format!("Indexuji disk… {}", fsys::format_count(s.progress))
+            format!("Indexuje se disk… {}", fsys::format_count(s.progress))
         } else {
-            "Indexuji disk…".to_string()
+            "Indexuje se disk…".to_string()
         })
     })
 }

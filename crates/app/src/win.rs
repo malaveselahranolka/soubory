@@ -1291,6 +1291,8 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
         } else if step == "longest" {
             let (ms, msg) = longest.replace((0, 0));
             log += &format!("longest message {ms} ms ({msg:#x})\n");
+        } else if let Some(text) = step.strip_prefix("fail:") {
+            app.fail(text);
         } else if step == "pane" {
             app.preview_on = !app.preview_on;
             app.relayout();
@@ -1387,9 +1389,10 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
         } else if step == "dump" {
             app.reload(None);
             let names: Vec<String> = app.tab().entries.iter().map(|e| e.name.clone()).collect();
-            log += &format!("{} | note: {}\n", names.join(" ; "), app.status_note.as_ref().map(|n| n.0.clone()).unwrap_or_default());
+            log += &format!("{} | note: {}\n", names.join(" ; "), app.status_note.as_ref().map(|n| n.text.clone()).unwrap_or_default());
         } else {
             let vk = match key {
+                "f2" => VK_F2,
                 "del" => VK_DELETE,
                 "enter" => VK_RETURN,
                 "esc" => VK_ESCAPE,
@@ -2206,6 +2209,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     TIMER_FS => {}
                     TIMER_NOTE => {
                         let _ = KillTimer(Some(hwnd), TIMER_NOTE);
+                        app.status_note = None;
                         app.invalidate();
                     }
                     TIMER_DRAW => {
@@ -2309,10 +2313,10 @@ fn track_leave(hwnd: HWND, nc: bool) {
 }
 
 /// Note timer so the transient status text disappears on its own.
-pub fn arm_note_timer(app: &App) {
+pub fn arm_note_timer(app: &App, ms: u32) {
     if !app.offscreen {
         unsafe {
-            SetTimer(Some(app.hwnd), TIMER_NOTE, 3100, None);
+            SetTimer(Some(app.hwnd), TIMER_NOTE, ms, None);
         }
     }
 }

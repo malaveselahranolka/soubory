@@ -57,7 +57,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             append(
                 top,
                 C_NEW_FOLDER_WITH,
-                &format!("Nová složka s výběrem ({} položek)", paths.len()),
+                &format!("Nová složka s výběrem ({})", crate::fsys::format_count(paths.len())),
                 false,
                 true,
             );

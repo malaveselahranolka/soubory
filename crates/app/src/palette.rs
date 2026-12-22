@@ -73,7 +73,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Zpět", "Alt+←", Act::F(App::back)),
     ("Vpřed", "Alt+→", Act::F(App::forward)),
     ("O úroveň výš", "Alt+↑", Act::F(App::up)),
-    ("Obnovit", "F5", Act::Own(cmd::REFRESH)),
+    ("Aktualizovat", "F5", Act::Own(cmd::REFRESH)),
     ("Otevřít v Terminálu", "", Act::Own(cmd::TERMINAL)),
     ("Otevřít v Průzkumníkovi", "", Act::F(crate::win::open_in_explorer)),
     ("Nastavení", "Ctrl+,", Act::F(crate::settings::open)),

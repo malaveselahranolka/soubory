@@ -261,7 +261,7 @@ pub fn apply(app: &mut App) {
     let plan = match plan(&b.items, &b.dirs, b.mode, &b.a, &b.b, b.before) {
         Ok(p) => p,
         Err(e) => {
-            app.note(&e);
+            app.fail(&e);
             return;
         }
     };
@@ -304,7 +304,7 @@ pub fn apply(app: &mut App) {
     let n = plan.len();
     close(app);
     match failed {
-        Some(e) => app.note(&format!("Přejmenování se zastavilo: {e} (Ctrl+Z vrátí hotové)")),
+        Some(e) => app.fail(&format!("Přejmenování se zastavilo: {e} (Ctrl+Z vrátí hotové)")),
         None => app.note(&format!(
             "Přejmenováno: {}",
             match n {

@@ -500,7 +500,7 @@ pub(super) fn path_entered(app: &mut App, text: &str) {
             app.go_select(Loc::Folder(parent.to_path_buf()), name);
         }
     } else {
-        app.note(&format!("Složka „{raw}“ neexistuje."));
+        app.fail(&format!("Cesta „{raw}“ neexistuje."));
     }
 }
 
@@ -577,7 +577,7 @@ pub(super) fn commit_rename(app: &mut App, cancel: bool) {
         match row {
             Some(i) => apply_rename(app, i, text),
             None if path.file_name().is_some_and(|n| *n != *text.trim_end()) => {
-                app.note("Položka mezitím zmizela, nic se nepřejmenovalo.")
+                app.fail("Položka mezitím zmizela, nic se nepřejmenovalo.")
             }
             None => {}
         }
@@ -615,7 +615,7 @@ pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
                 }
             }
         }
-        Err(msg) => app.note(&msg),
+        Err(msg) => app.fail(&msg),
     }
 }
 

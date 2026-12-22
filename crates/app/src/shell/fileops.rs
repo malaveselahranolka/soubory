@@ -45,7 +45,7 @@ pub fn paste(app: &mut App) {
         return;
     };
     if !can_paste() {
-        app.note("Ve schránce nejsou žádné soubory.");
+        app.fail("Ve schránce nejsou žádné soubory.");
         return;
     }
     if let Some((paths, moving)) = clipboard_files(app.hwnd) {
@@ -72,7 +72,7 @@ pub fn paste(app: &mut App) {
             if let Ok(m) = CreatePopupMenu() {
                 let _ = bg.QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, CMF_NORMAL);
                 if !invoke_verb(&bg, app.hwnd, "paste") {
-                    app.note("Vložení se nepodařilo.");
+                    app.fail("Vložení se nepodařilo.");
                 }
                 let _ = DestroyMenu(m);
             }
@@ -289,7 +289,7 @@ pub fn rename(old: &Path, new_name: &str) -> std::result::Result<(), String> {
 
 pub fn new_folder(app: &mut App) {
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
-        app.note("Tady nelze vytvořit složku.");
+        app.fail("Tady nelze vytvořit složku.");
         return;
     };
     match fm_fs::create_new_dir(&dir, "Nová složka") {
@@ -303,7 +303,7 @@ pub fn new_folder(app: &mut App) {
             app.reload(name.as_deref());
             crate::win::begin_rename(app);
         }
-        Err(e) => app.note(&format!(
+        Err(e) => app.fail(&format!(
             "Složku nelze vytvořit: {}",
             crate::app::describe_io(&e)
         )),
@@ -345,7 +345,7 @@ pub fn new_folder_with_selection(app: &mut App) {
             app.reload(name.as_deref());
             crate::win::begin_rename(app);
         }
-        Err(e) => app.note(&crate::app::describe_io(&e)),
+        Err(e) => app.fail(&crate::app::describe_io(&e)),
     }
 }
 

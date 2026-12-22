@@ -264,7 +264,7 @@ pub fn handle(app: &mut App, w: WPARAM, l: LPARAM) {
             match crate::target::parse(&text, &cwd) {
                 crate::target::Target::Open { loc, select } => app.go_select(loc, select),
                 crate::target::Target::Explorer(a) => crate::win::launch_explorer(&a),
-                crate::target::Target::Missing(m) => app.note(&m),
+                crate::target::Target::Missing(m) => app.fail(&m),
             }
         }
         _ => {}

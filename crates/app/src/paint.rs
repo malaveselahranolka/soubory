@@ -140,6 +140,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     crate::batch::paint(app, c, &t);
     crate::palette::paint(app, c, &t);
     crate::settings::paint(app, c, &t);
+    note(app, c, &t);
 }
 
 // ---- toolbar --------------------------------------------------------------------------------------
@@ -786,7 +787,7 @@ fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
         let tr = Rect::new(r.x + pad, r.y, r.w - pad - 22.0, r.h);
         let ink = if sorted { t.ink } else { t.ink2 };
         c.text(
-            col.title(),
+            if col == Col::Modified { app.date_word() } else { col.title() },
             tr,
             if sorted { Font::Small } else { Font::Small },
             ink,
@@ -1111,7 +1112,7 @@ fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
         ),
         (None, Loc::Shell { id, .. }) if crate::shellns::is_network(id) => (
             g::EMPTY,
-            "V síti nic nevidím".into(),
+            "V síti nebyla nalezena žádná zařízení".into(),
             "Zapněte zjišťování sítě v Nastavení › Síť a internet.".into(),
         ),
         (None, Loc::Shell { .. }) => (
@@ -1367,7 +1368,7 @@ pub fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
     let Some(gfx) = app.gfx() else { return out };
     let mut x = s.x + 12.0;
     // The crumbs end where the status text (and the icon-size slider) begin.
-    let text_w = gfx.measure(&status_line(app), Font::Caption).min(260.0);
+    let text_w = gfx.measure(&status_text(app), Font::Caption).min(260.0);
     let slider_w = if app.tab().view == View::Icons { slider_rect(app).w + 24.0 } else { 0.0 };
     let max_x = s.r() - 12.0 - slider_w - text_w - 20.0;
     // Collapse leading crumbs when the bar is too narrow.
@@ -1491,7 +1492,7 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
         c.circle(kx, sr.cy(), 3.5, t.accent_glyph);
         right = right.cut_right(sr.w + 24.0);
     }
-    let text = status_line(app);
+    let text = status_text(app);
     c.text(
         &text,
         Rect::new(right.r() - 260.0, s.y, 260.0, s.h),
@@ -1501,11 +1502,35 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     );
 }
 
-/// A note for three seconds after it is set, the item count otherwise.
-fn status_line(app: &App) -> String {
-    match &app.status_note {
-        Some((note, at)) if at.elapsed().as_secs_f32() < 3.0 => note.clone(),
-        _ => status_text(app),
+/// Where the short message lies: over the bottom of the list, as wide as its text needs.
+pub fn note_rect(app: &App) -> Option<Rect> {
+    let n = app.status_note.as_ref()?;
+    let gfx = app.gfx()?;
+    let b = app.lay.body;
+    let max = (b.w - 32.0).min(560.0);
+    let w = (gfx.measure(&n.text, Font::Small) + 1.0).min(max - 50.0);
+    let (_, h) = gfx.text_layout(&n.text, Font::Small, w)?;
+    let (w, h) = (w + 50.0, h + 20.0);
+    Some(Rect::new(b.cx() - w / 2.0, b.b() - h - 14.0, w, h))
+}
+
+/// A result or an error in a small card, above everything in the window.
+fn note(app: &App, c: &mut Canvas, t: &Theme) {
+    let (Some(r), Some(n)) = (note_rect(app).map(|r| r.snap(c.scale)), app.status_note.as_ref()) else { return };
+    if t.glass.is_some() {
+        popover(c, t, r);
+    } else {
+        // Lighter than a sheet: it only passes by.
+        if t.mode != Mode::HighContrast {
+            c.glow(r.offset(0.0, 2.0), 10.0, 12.0, 0.18);
+        }
+        c.round(r, 10.0, if t.mode == Mode::Dark { over(t.field, t.card) } else { t.card });
+        c.round_stroke(r, 10.0, t.edge, 0.0);
+    }
+    let (icon, ink) = if n.bad { (g::WARN, t.danger) } else { (g::PINNED, t.ink2) };
+    c.icon(icon, crate::phosphor::Weight::Bold, Rect::new(r.x + 14.0, r.y + 10.0, 16.0, 16.0), 15.0, ink);
+    if let Some((l, _)) = c.g.text_layout(&n.text, Font::Small, r.w - 50.0) {
+        c.draw_layout(&l, r.x + 38.0, r.y + 10.0, t.ink);
     }
 }
 

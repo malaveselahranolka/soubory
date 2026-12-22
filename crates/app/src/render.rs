@@ -149,6 +149,9 @@ pub fn cli(args: &[String]) -> i32 {
     if let Some(n) = arg(args, "--note") {
         app.note(n);
     }
+    if let Some(n) = arg(args, "--fail") {
+        app.fail(n);
+    }
     let Some(gfx) = app.gfx.take() else { return 1 };
     let g = std::rc::Rc::new(gfx);
     app.gfx_ref = Some(g.clone());

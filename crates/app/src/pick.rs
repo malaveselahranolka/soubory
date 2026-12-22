@@ -295,7 +295,7 @@ fn accept(app: &mut App, items: &[usize]) {
         return;
     }
     if items.iter().any(|&i| !is_file(app, i)) {
-        app.note("Vyberte jen soubory.");
+        app.fail("Vyberte jen soubory.");
         return;
     }
     // A shortcut gives what it points to, as in the system dialog.
@@ -307,11 +307,11 @@ fn accept(app: &mut App, items: &[usize]) {
         })
         .collect();
     if paths.iter().any(|p| !p.is_file()) {
-        app.note("Soubor (nebo cíl zástupce) neexistuje.");
+        app.fail("Soubor (nebo cíl zástupce) neexistuje.");
         return;
     }
     if paths.len() > 1 && app.pick.as_ref().is_some_and(|p| !p.req.multi) {
-        app.note("Vyberte jeden soubor.");
+        app.fail("Vyberte jeden soubor.");
         return;
     }
     let Some(p) = app.pick.as_mut() else { return };

@@ -110,7 +110,7 @@ fn step(app: &mut App, back: bool) {
             });
             app.note(&format!("{}: {}", if back { "Vráceno" } else { "Opakováno" }, op.describe()));
         }
-        Err(msg) => app.note(&msg),
+        Err(msg) => app.fail(&msg),
     }
     app.reload(None);
     app.invalidate();
