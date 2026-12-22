@@ -487,12 +487,21 @@ pub fn background_menu(app: &mut App, pt: POINT) {
         }
         append(m, C_SELECT_ALL, "Vybrat vše\tCtrl+A", false, !app.tab().entries.is_empty());
         sep(m);
+        if let Loc::Shell { id, .. } = &loc {
+            if crate::shellns::is_recycle_bin(id) {
+                append(m, C_RESTORE, "Obnovit vše…", false, !app.tab().entries.is_empty());
+                append(m, C_EMPTY_BIN, "Vysypat koš…", false, true);
+            } else if app.pick.is_none() && crate::shellns::archive_of(id).is_some() {
+                append(m, C_UNPACK, "Rozbalit vše", false, true);
+            }
+        }
+        sep(m);
         append(m, C_LATE, if hung { "Jednotka neodpovídá" } else { "Další položky se načítají…" }, false, false);
         if dir.is_some() {
             sep(m);
             append(m, C_PROPS, "Vlastnosti\tAlt+Enter", false, true);
         }
-        let without = if dir.is_some() { OWN_FOLDER } else { &["paste", "refresh", "open"] };
+        let without = if dir.is_some() { OWN_FOLDER } else { &["paste", "refresh", "open", "empty", "extract"] };
         let mut slots = vec![Slot { part: Part { src, first: SHELL_FIRST, last: SHELL_LAST, flags: CMF_NORMAL | CMF_NODEFAULT }, without }];
         if let Some(d) = &dir {
             slots.push(new_slot(d));
@@ -790,6 +799,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_RESTORE => crate::placebar::restore(app),
         C_REVEAL => reveal(app),
         C_PACK => crate::archive::pack(app),
+        C_UNPACK => crate::placebar::unpack(app),
         C_NEW_TAB => {
             let loc = app.tab().loc.clone();
             app.new_tab(loc);

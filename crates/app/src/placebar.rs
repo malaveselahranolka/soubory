@@ -104,13 +104,7 @@ pub fn click(app: &mut App, k: usize) {
     match a {
         Act::Restore => restore(app),
         Act::EmptyBin => empty_bin(app),
-        Act::Unpack => {
-            if let Loc::Shell { id, .. } = &app.tab().loc
-                && let Some(zip) = crate::shellns::archive_of(id)
-            {
-                crate::archive::unpack(app, zip);
-            }
-        }
+        Act::Unpack => unpack(app),
         Act::Admin => {
             if let Some((p, _)) = error(app) {
                 open_elevated(app, &p);
@@ -126,6 +120,15 @@ pub fn click(app: &mut App, k: usize) {
                 crate::shell::drive_verb(app, &p, "unlock-bde");
             }
         }
+    }
+}
+
+/// Unpacks the archive on show.
+pub fn unpack(app: &mut App) {
+    if let Loc::Shell { id, .. } = &app.tab().loc
+        && let Some(zip) = crate::shellns::archive_of(id)
+    {
+        crate::archive::unpack(app, zip);
     }
 }
 
