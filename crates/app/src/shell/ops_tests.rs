@@ -25,6 +25,7 @@ impl Dir {
 }
 impl Drop for Dir {
     fn drop(&mut self) {
+        crate::undo::empty_bin_of(&long_form(&self.0));
         let _ = std::fs::remove_dir_all(format!(r"\\?\{}", self.0.display()));
     }
 }

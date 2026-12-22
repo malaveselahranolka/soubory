@@ -504,6 +504,23 @@ fn parse_info(d: &[u8]) -> Option<(PathBuf, u64)> {
     Some((PathBuf::from(String::from_utf16_lossy(&units[..end])), when))
 }
 
+/// Tests leave nothing in the user's bin: what came from `root` is removed from it.
+#[cfg(test)]
+pub fn empty_bin_of(root: &Path) {
+    let drive: PathBuf = root.components().take(2).collect();
+    for user in std::fs::read_dir(drive.join("$Recycle.Bin")).into_iter().flatten().flatten() {
+        for e in std::fs::read_dir(user.path()).into_iter().flatten().flatten() {
+            let Some(rest) = e.file_name().to_string_lossy().strip_prefix("$I").map(str::to_string) else { continue };
+            let from = std::fs::read(e.path()).ok().and_then(|d| parse_info(&d));
+            if from.is_some_and(|(p, _)| crate::shell::long_form(&p).starts_with(root)) {
+                let item = user.path().join(format!("$R{rest}"));
+                let _ = if item.is_dir() { std::fs::remove_dir_all(&item) } else { std::fs::remove_file(&item) };
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

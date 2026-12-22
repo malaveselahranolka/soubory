@@ -68,6 +68,7 @@ impl Bench {
 
 impl Drop for Bench {
     fn drop(&mut self) {
+        crate::undo::empty_bin_of(&self.root);
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
