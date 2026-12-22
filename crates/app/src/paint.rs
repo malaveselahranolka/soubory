@@ -283,7 +283,7 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
     // Caption buttons: Windows draws its own (DwmDefWindowProc) under a window with Mica. A ground
     // of the app's own (glass, high contrast) covers those, so lookalikes are drawn, and also
     // offscreen, so screenshots stay whole. Clicks are Windows' in every case.
-    for (k, r) in l.caption.iter().enumerate().filter(|_| app.offscreen || !app.mica) {
+    for (k, r) in l.caption.iter().enumerate().filter(|_| app.full.is_none() && (app.offscreen || !app.mica)) {
         let cap = [Cap::Min, Cap::Max, Cap::Close][k];
         let hit = Hit::Caption(cap);
         let hot = app.hover == hit;

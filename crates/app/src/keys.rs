@@ -134,9 +134,9 @@ mod tests {
 
     #[test]
     fn characters_decide_on_a_czech_keyboard() {
-        if let Some(cz) = layout(0x0405) {
+        // Not the Czech programmers' layout, which types digits.
+        if let Some(cz) = layout(0x0405).filter(|&cz| typed(VK_1, cz) == Some('+')) {
             // Ctrl+1 stays the icon view though its key types +.
-            assert_eq!(typed(VK_1, cz), Some('+'));
             assert_eq!(zoom_in(VK_1, cz), None);
             let minus = (0x30..=0xFE).map(VIRTUAL_KEY).find(|&v| v != VK_SUBTRACT && typed(v, cz) == Some('-')).unwrap();
             assert_eq!(zoom_in(minus, cz), Some(-1.0));
@@ -171,10 +171,26 @@ mod tests {
         let on = a.preview_on;
         key(&mut a, VK_P, false, false, true);
         assert_ne!(a.preview_on, on);
+        let c = Loc::Folder(r"X:\a\c".into());
         key(&mut a, VK_T, true, false, false);
+        a.go(c.clone());
         key(&mut a, VK_W, true, false, false);
+        assert_eq!((a.tabs.len(), a.tab().loc != c), (1, true));
         key(&mut a, VK_T, true, true, false);
-        assert_eq!(a.tabs.len(), 2);
-        key(&mut a, VK_R, true, false, false);
+        assert_eq!((a.tabs.len(), &a.tab().loc), (2, &c), "the closed tab, not a new one");
+    }
+
+    #[test]
+    fn enter_with_ctrl_opens_the_folder_in_a_tab() {
+        let dir = std::env::temp_dir().join(format!("fm-keys-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("uvnitř")).unwrap();
+        let mut a = App::new(Loc::Folder(dir.clone()));
+        a.offscreen = true;
+        a.reload(None);
+        a.tab_mut().sel.select_only(0);
+        assert!(a.key(VK_RETURN, true, false, false));
+        assert_eq!((a.tabs.len(), &a.tab().loc), (2, &Loc::Folder(dir.join("uvnitř"))));
+        assert_eq!(a.tabs[0].loc, Loc::Folder(dir.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
