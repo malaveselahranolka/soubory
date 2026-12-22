@@ -81,8 +81,34 @@ pub fn parse(raw: &str, cwd: &Path) -> Target {
     }
 }
 
+/// Where a window opens when nothing says where: the user's choice (Nastavení → Obecné), else home.
 fn default_loc() -> Loc {
-    crate::fsys::known_folder(&FOLDERID_Profile).map(Loc::Folder).unwrap_or(Loc::Computer)
+    start_loc(&crate::prefs::start())
+}
+
+/// The start places offered by name; any other `start` is a folder's path.
+pub const STARTS: [(&str, &str); 6] = [
+    ("home", "Domovská složka"),
+    ("computer", "Tento počítač"),
+    ("recents", "Nedávné"),
+    ("desktop", "Plocha"),
+    ("documents", "Dokumenty"),
+    ("downloads", "Stažené soubory"),
+];
+
+fn start_loc(start: &str) -> Loc {
+    let known = |id| crate::fsys::known_folder(id).map(Loc::Folder);
+    let home = || known(&FOLDERID_Profile).unwrap_or(Loc::Computer);
+    match start {
+        "computer" => Loc::Computer,
+        "recents" => Loc::Recents,
+        "desktop" => known(&FOLDERID_Desktop).unwrap_or_else(home),
+        "documents" => known(&FOLDERID_Documents).unwrap_or_else(home),
+        "downloads" => known(&FOLDERID_Downloads).unwrap_or_else(home),
+        "" | "home" => home(),
+        // Not checked here: a folder on a drive that is away shows its error, not a frozen start.
+        p => Loc::Folder(PathBuf::from(p)),
+    }
 }
 
 /// `s` as a place to open; `select`: open its parent with it selected (`/select,`).

@@ -1,5 +1,6 @@
 //! Persistent preferences in `%LOCALAPPDATA%\fm\prefs.txt` (simple key=value lines).
-use crate::app::{App, View};
+use crate::app::{App, Prefs, View};
+use crate::theme::{Clarity, Look, Shade};
 use std::path::PathBuf;
 
 /// Fixed at first use: a refreshed environment (win::refresh_env) never moves it mid-run.
@@ -26,10 +27,39 @@ fn file() -> PathBuf {
     data_dir().join("prefs.txt")
 }
 
+/// The file was there but could not be read: nothing is saved in this run, or the user's
+/// favourites and searches would be replaced by defaults.
+static UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The preferences file's text; "" when there is none. Edited in ANSI, it still reads.
+fn read() -> String {
+    for _ in 0..5 {
+        match std::fs::read(file()) {
+            Ok(b) if b.is_empty() => return String::new(),
+            Ok(b) => {
+                if let Some(t) = crate::quicklook::decode_text(&b) {
+                    return t;
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return String::new(),
+            // A backup or an antivirus has it open: gone in a moment.
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    if !UNREADABLE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        log("prefs.txt cannot be read; settings are not saved in this run");
+    }
+    String::new()
+}
+
+/// The saved start place (`start=`), read when a window opens without a given one.
+pub fn start() -> String {
+    read().lines().find_map(|l| l.strip_prefix("start=")).unwrap_or_default().to_string()
+}
+
 pub fn load(app: &mut App) {
-    let Ok(text) = std::fs::read_to_string(file()) else {
-        return;
-    };
+    let text = read();
     // Notepad and PowerShell write a BOM, which would hide the first key.
     for line in text.trim_start_matches('\u{feff}').lines() {
         let Some((k, v)) = line.split_once('=') else {
@@ -38,6 +68,27 @@ pub fn load(app: &mut App) {
         match k {
             "show_hidden" => app.prefs.show_hidden = v == "1",
             "folders_first" => app.prefs.folders_first = v != "0",
+            "show_ext" => app.prefs.show_ext = v != "0",
+            "ask_delete" => app.prefs.ask_delete = v == "1",
+            "single_click" => app.prefs.single_click = v == "1",
+            "open_in_tab" => app.prefs.open_in_tab = v == "1",
+            "start" => app.prefs.start = v.to_string(),
+            "side_hidden" => app.prefs.side_hidden = v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
+            "look" => app.prefs.style.look = if v == "glass" { Look::Glass } else { Look::Classic },
+            "shade" => {
+                app.prefs.style.shade = match v {
+                    "light" => Shade::Light,
+                    "dark" => Shade::Dark,
+                    _ => Shade::System,
+                }
+            }
+            "clarity" => {
+                app.prefs.style.clarity = match v {
+                    "calm" => Clarity::Calm,
+                    "clear" => Clarity::Clear,
+                    _ => Clarity::Balanced,
+                }
+            }
             "icon_size" => app.prefs.icon_size = v.parse().unwrap_or(64.0f32).clamp(32.0, 256.0),
             "sidebar_w" => {
                 app.sidebar_w = v
@@ -91,6 +142,46 @@ pub fn load(app: &mut App) {
     }
 }
 
+/// Changes the settings: this window and every other one follow at once, then they are saved.
+pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
+    let mut new = app.prefs.clone();
+    f(&mut new);
+    if new == app.prefs {
+        return;
+    }
+    adopt(app, new.clone());
+    // A picker's changes are its own (save() skips it too).
+    if app.pick.is_some() {
+        return;
+    }
+    save(app);
+    crate::win::for_each_other_app(app.hwnd, |a| {
+        // Its own: the icon size, the window's place, a picker's forced hidden files.
+        let forced = a.pick.is_some() && a.prefs.show_hidden;
+        let own = Prefs { icon_size: a.prefs.icon_size, window: a.prefs.window, show_hidden: new.show_hidden || forced, ..new.clone() };
+        adopt(a, own);
+    });
+}
+
+/// Puts `new` in force in one window and refreshes what it changes.
+fn adopt(app: &mut App, new: Prefs) {
+    let old = std::mem::replace(&mut app.prefs, new);
+    let p = &app.prefs;
+    let sidebar = p.side_hidden != old.side_hidden || p.favorites != old.favorites || p.saved != old.saved;
+    let list = p.show_hidden != old.show_hidden || p.folders_first != old.folders_first;
+    if p.style != old.style {
+        crate::win::restyle(app);
+    }
+    if sidebar {
+        app.side_rows = crate::sidebar::build(&app.prefs);
+        app.relayout();
+    }
+    if list {
+        app.reload(None);
+    }
+    app.invalidate();
+}
+
 /// The window's restored rect and maximized state, as Windows keeps them.
 fn placement(app: &App) -> Option<([i32; 4], bool)> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, SW_SHOWMAXIMIZED, WINDOWPLACEMENT};
@@ -126,7 +217,8 @@ pub fn restore_window(app: &App) -> bool {
 
 pub fn save(app: &App) {
     // A picker's size, place, forced hidden files and file type are not the user's defaults.
-    if app.pick.is_some() {
+    // Nor is what a test run or a run without the user's file shows.
+    if app.pick.is_some() || crate::win::dev_run() || UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     let view = match app.tab().view {
@@ -146,6 +238,31 @@ pub fn save(app: &App) {
         app.preview_on as u8,
         app.tab().group.pref()
     );
+    let p = &app.prefs;
+    s.push_str(&format!(
+        "show_ext={}\nask_delete={}\nsingle_click={}\nopen_in_tab={}\nlook={}\nshade={}\nclarity={}\n",
+        p.show_ext as u8,
+        p.ask_delete as u8,
+        p.single_click as u8,
+        p.open_in_tab as u8,
+        if p.style.look == Look::Glass { "glass" } else { "classic" },
+        match p.style.shade {
+            Shade::System => "system",
+            Shade::Light => "light",
+            Shade::Dark => "dark",
+        },
+        match p.style.clarity {
+            Clarity::Calm => "calm",
+            Clarity::Balanced => "balanced",
+            Clarity::Clear => "clear",
+        },
+    ));
+    if !p.start.is_empty() {
+        s.push_str(&format!("start={}\n", p.start));
+    }
+    if !p.side_hidden.is_empty() {
+        s.push_str(&format!("side_hidden={}\n", p.side_hidden.join(",")));
+    }
     if let Some(([l, t, r, b], max)) = placement(app).or(app.prefs.window) {
         s.push_str(&format!("window={l},{t},{r},{b},{}\n", max as u8));
     }

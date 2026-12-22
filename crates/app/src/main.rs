@@ -28,6 +28,7 @@ mod quicklook;
 mod render;
 mod search;
 mod sel;
+mod settings;
 mod shell;
 mod shellns;
 mod shellwin;

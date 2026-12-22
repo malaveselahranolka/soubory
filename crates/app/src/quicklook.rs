@@ -182,6 +182,18 @@ fn initial_size(app: &App, e: &Entry) -> (f32, f32) {
     }
 }
 
+/// The main window's theme changed: an open preview changes with it.
+pub fn restyle(app: &App) {
+    with_ql(|ql| {
+        ql.theme = app.theme.clone();
+        let dark = BOOL::from(ql.theme.is_dark());
+        unsafe {
+            let _ = DwmSetWindowAttribute(ql.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const BOOL).cast(), 4);
+            let _ = InvalidateRect(Some(ql.hwnd), None, false);
+        }
+    });
+}
+
 pub fn close() {
     let ql = QL.with(|q| q.borrow_mut().take());
     if let Some(ql) = ql {
@@ -385,7 +397,7 @@ fn read_text(path: &Path) -> Option<String> {
 
 /// UTF-8 (with or without BOM), UTF-16 LE/BE with BOM, else Windows-1250 (Czech ANSI).
 /// Binary content (NULs in the first 4 KB without a UTF-16 BOM) is rejected.
-fn decode_text(b: &[u8]) -> Option<String> {
+pub fn decode_text(b: &[u8]) -> Option<String> {
     if b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[0xFE, 0xFF]) {
         let le = b[0] == 0xFF;
         let units: Vec<u16> = b[2..].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();

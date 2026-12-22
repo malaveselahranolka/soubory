@@ -227,6 +227,8 @@ pub enum Hit {
     /// A group header (Group by): a click selects the group, as in Explorer.
     Group(usize),
     PaletteCard,
+    /// The settings sheet (settings.rs codes).
+    Settings(u16),
     /// The picker's bottom bar (pick.rs codes).
     Pick(u8),
 }
@@ -260,9 +262,24 @@ pub enum Drag {
     Slider,
 }
 
+/// The user's settings. One set for all windows ([`crate::prefs::change`]), except the icon size
+/// and the window's place.
+#[derive(Clone, PartialEq)]
 pub struct Prefs {
     pub show_hidden: bool,
     pub folders_first: bool,
+    /// File name extensions of ordinary files (shortcuts never show theirs).
+    pub show_ext: bool,
+    /// Ask before moving items to the Recycle Bin.
+    pub ask_delete: bool,
+    /// One click opens an item.
+    pub single_click: bool,
+    /// Folders other apps open become a tab of the window in front instead of a new window.
+    pub open_in_tab: bool,
+    /// Where a window without a given place starts (target::start_loc).
+    pub start: String,
+    /// Sidebar rows the user hid (sidebar::OPTIONAL keys).
+    pub side_hidden: Vec<String>,
     pub icon_size: f32,
     pub favorites: Vec<PathBuf>,
     /// Saved searches (Finder's smart folders): text and optional folder scope.
@@ -270,6 +287,26 @@ pub struct Prefs {
     pub style: crate::theme::Style,
     /// Normal (restored) window rect in workspace pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            show_hidden: false,
+            folders_first: true,
+            show_ext: true,
+            ask_delete: false,
+            single_click: false,
+            open_in_tab: false,
+            start: String::new(),
+            side_hidden: Vec::new(),
+            icon_size: 64.0,
+            favorites: Vec::new(),
+            saved: Vec::new(),
+            style: Default::default(),
+            window: None,
+        }
+    }
 }
 
 pub struct App {
@@ -302,6 +339,7 @@ pub struct App {
     /// Open "Rename N items" sheet.
     pub batch: Option<crate::batch::Batch>,
     pub palette: Option<crate::palette::Palette>,
+    pub settings: Option<crate::settings::Settings>,
     /// The click that just ran a palette row or sheet button: its double-click half is dropped.
     pub eat_dblclk: bool,
     /// The last button press was on an item row (a double-click needs both clicks there).
@@ -333,15 +371,7 @@ pub const DEFAULT_SIDEBAR: f32 = 208.0;
 impl App {
     pub fn new(start: Loc) -> App {
         let theme = Theme::of(Default::default());
-        let prefs = Prefs {
-            show_hidden: false,
-            folders_first: true,
-            icon_size: 64.0,
-            favorites: Vec::new(),
-            saved: Vec::new(),
-            style: Default::default(),
-            window: None,
-        };
+        let prefs = Prefs::default();
         let mut app = App {
             hwnd: HWND::default(),
             gfx: Gfx::new().ok(),
@@ -366,6 +396,7 @@ impl App {
             search_prev: None,
             batch: None,
             palette: None,
+            settings: None,
             eat_dblclk: false,
             down_on_row: false,
             scope_rects: std::cell::RefCell::new(Vec::new()),
@@ -866,13 +897,12 @@ impl App {
     }
 
     pub fn toggle_hidden(&mut self) {
-        self.prefs.show_hidden = !self.prefs.show_hidden;
+        crate::prefs::change(self, |p| p.show_hidden = !p.show_hidden);
         self.note(if self.prefs.show_hidden {
             "Skryté soubory jsou zobrazené"
         } else {
             "Skryté soubory jsou skryté"
         });
-        self.reload(None);
     }
 
     pub fn note(&mut self, s: &str) {
@@ -1113,6 +1143,10 @@ impl App {
         let l = &self.lay;
         if self.palette.is_some() {
             return crate::palette::hit(self, x, y);
+        }
+        if self.settings.is_some() {
+            let h = crate::settings::hit(self, x, y);
+            return if h == Hit::None && l.toolbar.contains(x, y) { Hit::Drag } else { h };
         }
         if self.batch.is_some() {
             // The sheet is modal for the window, as in Finder; the title bar still moves it.
@@ -1367,8 +1401,17 @@ impl App {
             self.invalidate();
         } else {
             self.activate(h);
+            if self.prefs.single_click && matches!(h, Hit::Row(_)) && !ctrl && !shift {
+                self.eat_dblclk = true;
+                self.double_click(x, y);
+            }
         }
         self.flush_deferred();
+    }
+
+    /// A sheet over the window (palette, batch rename, settings) has the mouse and the keyboard.
+    pub fn sheet_open(&self) -> bool {
+        self.palette.is_some() || self.batch.is_some() || self.settings.is_some()
     }
 
     /// A press, drag or rename holds the rows in place: nothing may move the item under the
@@ -1439,6 +1482,7 @@ impl App {
                 self.eat_dblclk = true;
                 crate::batch::click(self, code)
             }
+            Hit::Settings(code) => crate::settings::click(self, code),
             Hit::Palette(k) => {
                 self.eat_dblclk = true;
                 crate::palette::run(self, Some(k))
@@ -1518,6 +1562,13 @@ impl App {
             }
             return;
         }
+        if self.settings.is_some() {
+            crate::settings::wheel(self, delta);
+            return;
+        }
+        if self.batch.is_some() {
+            return;
+        }
         if ctrl && self.tab().view == View::Icons {
             self.prefs.icon_size =
                 (self.prefs.icon_size + delta.signum() * 16.0).clamp(32.0, 256.0);
@@ -1555,8 +1606,16 @@ impl App {
         if matches!(self.drag, Drag::Pending { .. }) {
             return true;
         }
+        // Alt+F4 and Alt+Space are the window's, also under a sheet.
+        if alt && !ctrl && self.sheet_open() {
+            return false;
+        }
         if self.palette.is_some() {
             crate::palette::key(self, vk);
+            return true;
+        }
+        if self.settings.is_some() {
+            crate::settings::key(self, vk, ctrl, shift);
             return true;
         }
         if self.batch.is_some() {
@@ -1658,6 +1717,7 @@ impl App {
             (VK_DELETE, false, s, false) => crate::shell::delete(self, s),
             (VK_F2, false, false, false) => crate::win::begin_rename(self),
             (VK_K, true, false, false) => crate::palette::open(self),
+            (VK_OEM_COMMA, true, false, false) => crate::settings::open(self),
             (VK_F5, false, false, false) => {
                 self.side_rows = sidebar::build(&self.prefs);
                 self.reload(None);
@@ -1732,7 +1792,7 @@ impl App {
 
     /// Printable character: type-to-select.
     pub fn char_typed(&mut self, ch: char) {
-        if self.palette.is_some() || matches!(self.drag, Drag::Pending { .. }) {
+        if self.sheet_open() || matches!(self.drag, Drag::Pending { .. }) {
             return;
         }
         if ch.is_control() || (ch == ' ' && !self.tsel.active(Instant::now())) {

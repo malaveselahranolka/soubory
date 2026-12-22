@@ -398,7 +398,7 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
         let w = crate::paint::tag_dots(c, tags, name_r.r() - 2.0, r.cy(), bg);
         name_r = name_r.cut_right(w + 6.0);
     }
-    c.text(&e.name, name_r, Font::Body, Color { a: ink.a * dim, ..ink }, Align::Start);
+    c.text(e.shown(app.prefs.show_ext), name_r, Font::Body, Color { a: ink.a * dim, ..ink }, Align::Start);
     if e.is_dir {
         c.icon(crate::paint::g::RIGHT, crate::phosphor::Weight::Bold, Rect::new(cap.r() - 20.0, r.y, 16.0, r.h), 10.0, if sel.is_some() { ink } else { t.ink3 });
     }
@@ -434,7 +434,7 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
         let path = app.tab().path_of(f);
         big_preview(app, c, t, main.inset(32.0, 24.0).cut_bottom(48.0), &path, &e);
         let cap = main.bottom(56.0).inset(32.0, 0.0);
-        c.text(&e.name, cap.top(28.0), Font::BodyStrong, t.ink, Align::Center);
+        c.text(e.shown(app.prefs.show_ext), cap.top(28.0), Font::BodyStrong, t.ink, Align::Center);
         c.text(&kind_and_size(&e), cap.cut_top(28.0).top(20.0), Font::Small, t.ink2, Align::Center);
     }
     c.push_clip(strip);
@@ -514,8 +514,8 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     let img_h = (inner.w * if column { 0.75 } else { 0.8 }).min(inner.h * 0.5).min(320.0);
     big_preview(app, c, t, inner.top(img_h), path, e);
     let mut y = inner.y + img_h + 16.0;
-    let name_h = c.g.measure_wrapped(&e.name, Font::BodyStrong, inner.w).min(60.0);
-    c.text_wrapped(&e.name, Rect::new(inner.x, y, inner.w, name_h + 2.0), Font::BodyStrong, t.ink, Align::Center);
+    let name_h = c.g.measure_wrapped(e.shown(app.prefs.show_ext), Font::BodyStrong, inner.w).min(60.0);
+    c.text_wrapped(e.shown(app.prefs.show_ext), Rect::new(inner.x, y, inner.w, name_h + 2.0), Font::BodyStrong, t.ink, Align::Center);
     y += name_h + 4.0;
     c.text(&kind_and_size(e), Rect::new(inner.x, y, inner.w, 18.0), Font::Small, t.ink2, Align::Center);
     y += 26.0;

@@ -34,7 +34,7 @@ pub fn cli(set: bool) -> i32 {
     let r = if crate::win::is_elevated() {
         Err("Soubory nesmějí běžet jako správce. Spusťte je bez práv správce.".to_string())
     } else {
-        let roots = Roots { classes: r"Software\Classes".into(), fm: r"Software\fm".into(), backup: r"Software\fm\Backup".into() };
+        let roots = real_roots();
         if set {
             std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| set_default(&roots, &exe.to_string_lossy()))
         } else {
@@ -54,6 +54,56 @@ pub fn cli(set: bool) -> i32 {
             1
         }
     }
+}
+
+fn real_roots() -> Roots {
+    Roots { classes: r"Software\Classes".into(), fm: r"Software\fm".into(), backup: r"Software\fm\Backup".into() }
+}
+
+/// Folders open in fm (what the dialogkit watcher reads too).
+pub fn is_default() -> bool {
+    get(&real_roots().fm, "Redirect").is_some()
+}
+
+/// The switch in Nastavení: what to tell the user, or why it failed.
+pub fn make_default(on: bool) -> Result<String, String> {
+    if crate::win::is_elevated() {
+        return Err("Soubory teď běží jako správce. Zavřete je a spusťte bez práv správce, pak to půjde nastavit.".into());
+    }
+    let (warn, said) = if on {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        set_default(&real_roots(), &exe.to_string_lossy())?
+    } else {
+        restore(&real_roots())?
+    };
+    for w in warn {
+        crate::prefs::log(&w);
+    }
+    // The way back is this same switch, not the command line.
+    Ok(said.split(" Zpět:").next().unwrap_or_default().to_string())
+}
+
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Task Manager's list of start-up apps: an odd first byte means the user switched it off there.
+const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+/// The installer's name for it (Soubory.iss).
+const RUN_NAME: &str = "Soubory";
+
+/// fm starts in the background at sign-in.
+pub fn autostart() -> bool {
+    get(RUN, RUN_NAME).is_some() && get(APPROVED, RUN_NAME).is_none_or(|v| v.data.first().is_none_or(|b| b & 1 == 0))
+}
+
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    if !on {
+        del_value(RUN, RUN_NAME);
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    create(RUN)?;
+    set(RUN, RUN_NAME, &sz(&format!(r#""{}" --background"#, exe.display())))?;
+    del_value(APPROVED, RUN_NAME);
+    Ok(())
 }
 
 pub fn set_default(r: &Roots, exe: &str) -> Result<Report, String> {

@@ -76,6 +76,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Obnovit", "F5", Act::Own(cmd::REFRESH)),
     ("Otevřít v Terminálu", "", Act::Own(cmd::TERMINAL)),
     ("Otevřít v Průzkumníkovi", "", Act::F(crate::win::open_in_explorer)),
+    ("Nastavení", "Ctrl+,", Act::F(crate::settings::open)),
     ("Ukončit Soubory", "", Act::F(crate::win::quit_all)),
     ("Vlastnosti složky", "", Act::Own(cmd::PROPS)),
     ("Připojit síťovou jednotku…", "", Act::Own(cmd::MAP_DRIVE)),
@@ -129,7 +130,7 @@ pub fn rank(labels: &[&str], query: &str) -> Vec<usize> {
 }
 
 pub fn open(app: &mut App) {
-    if app.palette.is_some() || app.batch.is_some() {
+    if app.sheet_open() {
         return;
     }
     let all = items(app);

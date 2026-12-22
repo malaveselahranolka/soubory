@@ -106,6 +106,9 @@ pub fn labels(mode: Mode) -> (&'static str, &'static str) {
 
 /// F2 or the menu with several items selected.
 pub fn open(app: &mut App) {
+    if app.sheet_open() {
+        return;
+    }
     let t = app.tab();
     if !matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Recents | Loc::Tag(_)) {
         return;

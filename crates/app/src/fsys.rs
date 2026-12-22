@@ -140,6 +140,17 @@ impl Entry {
             _ => "",
         }
     }
+    /// The name as lists show it. Shortcuts never show their extension, as in Explorer; other
+    /// files do when `ext` (the user's setting) is on.
+    pub fn shown(&self, ext: bool) -> &str {
+        let e = self.ext();
+        // A shell place's names are already the ones to show.
+        if e.is_empty() || self.shell.is_some() {
+            return &self.name;
+        }
+        let never = ["lnk", "url", "pif"].iter().any(|n| e.eq_ignore_ascii_case(n));
+        if ext && !never { &self.name } else { &self.name[..self.name.len() - e.len() - 1] }
+    }
     pub fn is_hidden(&self) -> bool {
         self.attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0
     }

@@ -458,7 +458,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         let _ = windows::Win32::System::Ole::OleInitialize(None);
         crate::win::trace("ole");
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        allow_dark_menus();
+        menu_mode(crate::theme::Shade::System);
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let (icon, small) = app_icons();
         let wc = WNDCLASSEXW {
@@ -678,6 +678,48 @@ pub fn open_target(t: crate::target::Target, near: Option<HWND>) -> Option<HWND>
     }
 }
 
+/// A folder another app opened, as a tab of `near` (the user's choice). False when it needs a
+/// window after all: nothing was named, or that window is a picker or inside a menu or a drag.
+fn open_as_tab(t: &crate::target::Target, near: Option<HWND>) -> bool {
+    let crate::target::Target::Open { loc, select } = t else { return false };
+    let Some(app) = near.and_then(|h| unsafe { app_of(h).as_mut() }) else { return false };
+    if !app.prefs.open_in_tab || app.pick.is_some() || app.sheet_open() || app.busy() || DEPTH.with(|d| d.get()) > 0 {
+        return false;
+    }
+    app.new_tab(loc.clone());
+    if select.is_some() {
+        app.reload(select.as_deref());
+    }
+    unsafe {
+        if IsIconic(app.hwnd).as_bool() {
+            let _ = ShowWindow(app.hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(app.hwnd);
+    }
+    true
+}
+
+/// A message that needs an answer or must not be missed.
+pub fn alert(app: &App, text: &str) {
+    unsafe {
+        MessageBoxW(Some(app.hwnd), &HSTRING::from(text), w!("Soubory"), MB_ICONWARNING);
+    }
+}
+
+/// Yes or no; No is the default.
+pub fn confirm(app: &App, text: &str) -> bool {
+    unsafe { MessageBoxW(Some(app.hwnd), &HSTRING::from(text), w!("Soubory"), MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES }
+}
+
+/// The keyboard goes to the window itself; open text fields see their focus end.
+pub fn focus_window(app: &App) {
+    if !app.offscreen {
+        unsafe {
+            let _ = SetFocus(Some(app.hwnd));
+        }
+    }
+}
+
 /// Signalled for a few seconds while fm itself starts Explorer, so the dialogkit watcher (which
 /// replaces new Explorer windows by fm) leaves that one alone.
 fn explorer_event() -> Option<HANDLE> {
@@ -731,9 +773,13 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             app.prefs.show_hidden |= p.req.hidden;
             app.pick = Some(p);
         }
-        // App::new built the sidebar from default prefs; only favorites and saved searches differ.
-        if !app.prefs.favorites.is_empty() || !app.prefs.saved.is_empty() {
+        // App::new built the sidebar and the theme from default prefs.
+        if !app.prefs.favorites.is_empty() || !app.prefs.saved.is_empty() || !app.prefs.side_hidden.is_empty() {
             app.side_rows = crate::sidebar::build(&app.prefs);
+        }
+        if app.prefs.style != Default::default() {
+            app.theme = crate::theme::Theme::of(app.prefs.style);
+            menu_mode(app.prefs.style.shade);
         }
         app.reload(None);
         let app_raw: *mut App = Box::into_raw(app);
@@ -947,7 +993,11 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 let near = if app_of(near).is_null() { windows().last().copied() } else { Some(near) };
                 let pending = PENDING.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
                 for (cwd, raw) in pending {
-                    open_target(crate::target::parse(&raw, &cwd), near);
+                    let t = crate::target::parse(&raw, &cwd);
+                    // Without a place (Win+E) a window is asked for.
+                    if raw.trim().is_empty() || !open_as_tab(&t, near) {
+                        open_target(t, near);
+                    }
                 }
                 Some(LRESULT(0))
             }
@@ -984,9 +1034,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 // (a logoff ends the process anyway; Restart Manager may not).
                 if w.0 != 0 {
                     for_each_app(|a| {
-                        if !dev_run() {
-                            crate::prefs::save(a);
-                        }
+                        crate::prefs::save(a);
                     });
                     crate::search::stop();
                     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1075,6 +1123,19 @@ fn dev_flags(app: &mut App) {
     if let Some(y) = val("--dev-scroll").and_then(|v| v.parse::<f32>().ok()) {
         app.tab_mut().scroll = y;
         app.clamp_scroll();
+    }
+    if let Some(p) = val("--dev-settings").and_then(|v| v.parse::<usize>().ok()) {
+        crate::settings::open(app);
+        crate::settings::show_page(app, p);
+    }
+    if let Some(l) = val("--dev-look") {
+        use crate::theme::{Clarity, Look, Shade};
+        let has = |s: &str| l.split(',').any(|x| x == s);
+        crate::prefs::change(app, |p| {
+            p.style.look = if has("glass") { Look::Glass } else { Look::Classic };
+            p.style.shade = if has("dark") { Shade::Dark } else if has("light") { Shade::Light } else { Shade::System };
+            p.style.clarity = if has("calm") { Clarity::Calm } else if has("clear") { Clarity::Clear } else { Clarity::Balanced };
+        });
     }
     if let Some(n) = val("--dev-select").and_then(|v| v.parse::<usize>().ok()) {
         if n < app.tab().entries.len() {
@@ -1335,7 +1396,7 @@ fn startup_probe() {
 }
 
 /// Dev/test runs (`--dev-*`) must not overwrite the user's saved window and view.
-fn dev_run() -> bool {
+pub fn dev_run() -> bool {
     std::env::args().any(|a| a.starts_with("--dev-"))
 }
 
@@ -1369,22 +1430,58 @@ fn folder_icon() -> HICON {
     }
 }
 
-/// Undocumented uxtheme ordinals 135/136 (SetPreferredAppMode, FlushMenuThemes): dark native
-/// menus in dark mode. Absent on old builds, then menus stay light.
-fn allow_dark_menus() {
+/// Undocumented uxtheme ordinals 135/136 (SetPreferredAppMode, FlushMenuThemes): native menus
+/// dark with Windows, or as the user fixed it. Absent on old builds, then menus stay light.
+fn menu_mode(shade: crate::theme::Shade) {
     unsafe {
         let Ok(ux) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
             return;
         };
         if let Some(f) = GetProcAddress(ux, PCSTR(135 as *const u8)) {
             let set: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
-            set(1); // AllowDark
+            set(match shade {
+                crate::theme::Shade::System => 1, // AllowDark
+                crate::theme::Shade::Dark => 2,   // ForceDark
+                crate::theme::Shade::Light => 3,  // ForceLight
+            });
         }
         if let Some(f) = GetProcAddress(ux, PCSTR(136 as *const u8)) {
             let flush: extern "system" fn() = std::mem::transmute(f);
             flush();
         }
     }
+}
+
+/// The theme again after the user's choice or Windows' colours changed, in one window.
+pub fn restyle(app: &mut App) {
+    app.theme = crate::theme::Theme::of(app.prefs.style);
+    menu_mode(app.prefs.style.shade);
+    // The backdrop is part of the device's composition tree: another kind needs a new one.
+    if app.gfx.as_ref().is_some_and(|g| g.has_device() && g.see_through() != wants_backdrop(app)) {
+        drop_device(app);
+    }
+    setup_dwm(app);
+    app.relayout();
+    rebuild_edits(app);
+    crate::quicklook::restyle(app);
+    app.invalidate();
+}
+
+/// Glass with the blurred desktop behind it; without it (transparency effects off, Remote
+/// Desktop) the same glass lies on a painted ground.
+fn wants_backdrop(app: &App) -> bool {
+    app.theme.glass.is_some() && crate::glass::transparency_allowed()
+}
+
+/// Frees the window's device and what was made for it; the next paint attaches again.
+fn drop_device(app: &mut App) {
+    let Some(mut g) = app.gfx.take() else { return };
+    if let Some(dc) = g.dc() {
+        app.icons.forget_device(dc.as_raw() as usize);
+    }
+    crate::thumbs::forget_device(app);
+    g.drop_device();
+    app.gfx = Some(g);
 }
 
 fn setup_dwm(app: &mut App) {
@@ -1404,8 +1501,13 @@ fn setup_dwm(app: &mut App) {
             4,
         );
         let hc = app.theme.mode == crate::theme::Mode::HighContrast;
-        let backdrop = if hc { DWMSBT_NONE } else { DWMSBT_MAINWINDOW };
+        let glass = app.theme.glass.is_some();
+        if !glass {
+            let _ = crate::glass::host_backdrop(app.hwnd, false);
+        }
+        let backdrop = if hc || glass { DWMSBT_NONE } else { DWMSBT_MAINWINDOW };
         app.mica = !hc
+            && !glass
             && DwmSetWindowAttribute(
                 app.hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE,
@@ -1524,7 +1626,7 @@ fn paint_now(app: &mut App) {
             (app.h * app.scale).round() as u32,
         );
         crate::win::trace("paint_begin");
-        let attached = g.attach(app.hwnd, w, h, app.theme.glass.is_some() && crate::glass::transparency_allowed());
+        let attached = g.attach(app.hwnd, w, h, wants_backdrop(app));
         crate::win::trace("gfx_attach");
         if attached.is_err() {
             app.gfx = Some(g);
@@ -1534,25 +1636,24 @@ fn paint_now(app: &mut App) {
     app.see_through = g.see_through();
     let g = Rc::new(g);
     app.gfx_ref = Some(g.clone());
-    let ok = g.frame(app.scale, |c| paint::paint(app, c));
+    // A panic while painting must not take the renderer with it (a blank window until the end).
+    let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.frame(app.scale, |c| paint::paint(app, c))));
     crate::win::trace("frame");
     app.gfx_ref = None;
-    let mut g = Rc::try_unwrap(g)
-        .ok()
-        .expect("gfx is shared only during a frame");
-    if !ok {
-        if let Some(dc) = g.dc() {
-            app.icons.forget_device(dc.as_raw() as usize);
+    app.gfx = Rc::try_unwrap(g).ok();
+    match painted {
+        Ok(true) => startup_probe(),
+        Ok(false) => {
+            drop_device(app);
+            unsafe {
+                let _ = InvalidateRect(Some(app.hwnd), None, false);
+            }
         }
-        crate::thumbs::forget_device(app);
-        g.drop_device();
-        unsafe {
-            let _ = InvalidateRect(Some(app.hwnd), None, false);
+        Err(e) => {
+            // Logged and left at that frame: painting again at once would only panic again.
+            crate::prefs::log(&format!("panic in paint: {}", panic_text(&e)));
+            drop_device(app);
         }
-    }
-    app.gfx = Some(g);
-    if ok {
-        startup_probe();
     }
     position_edits(app);
     crate::quicklook::follow(app);
@@ -1878,8 +1979,36 @@ fn rebuild_edits(app: &mut App) {
         row.map(|r| (r, edit_text(h), (a as i32, b as i32)))
     });
     let query = edit_of(app.hwnd, EditKind::Palette).map(|(h, _)| edit_text(h));
+    // So does what is being typed into search or the path, with the focus where it was.
+    let typed: Vec<(EditKind, String, (i32, i32), bool)> = [EditKind::Search, EditKind::Path]
+        .into_iter()
+        .filter_map(|k| {
+            let (h, _) = edit_of(app.hwnd, k)?;
+            let (mut a, mut b) = (0u32, 0u32);
+            unsafe {
+                SendMessageW(h, EM_GETSEL, Some(WPARAM(&mut a as *mut u32 as usize)), Some(LPARAM(&mut b as *mut u32 as isize)));
+                Some((k, edit_text(h), (a as i32, b as i32), GetFocus() == h))
+            }
+        })
+        .collect();
     for k in [EditKind::Search, EditKind::Rename, EditKind::Path, EditKind::Palette] {
         destroy_edit(app.hwnd, k);
+    }
+    for (k, text, sel, focused) in typed {
+        let focus = app.focus;
+        let before = unsafe { GetFocus() };
+        create_edit(app, k, 0, &text, sel);
+        if !focused {
+            unsafe {
+                let _ = SetFocus(Some(before));
+            }
+            app.focus = focus;
+        } else if k == EditKind::Search {
+            app.focus = Focus::Search;
+        }
+    }
+    if app.batch.is_some() {
+        batch_fields(app);
     }
     if let Some((row, text, sel)) = rename {
         create_edit(app, EditKind::Rename, row, &text, sel);
@@ -2487,6 +2616,25 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         let app = &mut *ptr;
+        // The caption button under the mouse, for windows that draw them (paint.rs).
+        if msg == WM_NCMOUSEMOVE {
+            let h = match wparam.0 as u32 {
+                HTMINBUTTON => Hit::Caption(Cap::Min),
+                HTMAXBUTTON => Hit::Caption(Cap::Max),
+                HTCLOSE => Hit::Caption(Cap::Close),
+                _ => Hit::None,
+            };
+            if app.hover != h {
+                app.hover = h;
+                app.invalidate();
+                let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut t);
+            }
+        }
+        if msg == WM_NCMOUSELEAVE && matches!(app.hover, Hit::Caption(_)) {
+            app.hover = Hit::None;
+            app.invalidate();
+        }
         // The frame covers the whole window (Mica), so Windows draws the minimize, maximize and
         // close buttons over the toolbar; DWM hit-tests, highlights and clicks them (Snap Layouts too).
         let mut dwm = LRESULT(0);
@@ -2541,13 +2689,6 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     Hit::Drag if !path_editing(app) => LRESULT(HTCAPTION as isize),
                     _ => LRESULT(HTCLIENT as isize),
                 }
-            }
-            WM_NCMOUSEMOVE => {
-                if app.hover != Hit::None {
-                    app.hover = Hit::None;
-                    app.invalidate();
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_NCMOUSELEAVE | WM_MOUSELEAVE => {
                 if !matches!(app.drag, Drag::None) {
@@ -2710,7 +2851,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_XBUTTONUP => {
                 // A live left press or drag owns the list: Back/Forward would swap its rows.
-                if !matches!(app.drag, Drag::None) {
+                // Under a sheet nothing moves.
+                if !matches!(app.drag, Drag::None) || app.sheet_open() {
                     return LRESULT(1);
                 }
                 if (wparam.0 >> 16) & 0xFFFF == XBUTTON1 as usize {
@@ -2881,10 +3023,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             | WM_THEMECHANGED
             | WM_SYSCOLORCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED => {
-                app.theme = crate::theme::Theme::of(app.prefs.style);
-                setup_dwm(app);
-                rebuild_edits(app);
-                app.invalidate();
+                restyle(app);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             // Alt+F4, the system and taskbar menus: closed from the message loop, never from
@@ -2901,9 +3040,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     return LRESULT(0);
                 }
                 crate::quicklook::close();
-                if !dev_run() {
-                    crate::prefs::save(app);
-                }
+                crate::prefs::save(app);
                 crate::pick::closing(app);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)

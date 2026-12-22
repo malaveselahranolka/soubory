@@ -68,6 +68,7 @@ pub(crate) const C_UNMAP_DRIVE: u32 = OWN + 58;
 pub(crate) const C_SAVE_SEARCH: u32 = OWN + 59;
 pub(crate) const C_REMOVE_SEARCH: u32 = OWN + 60;
 pub(crate) const C_GROUP0: u32 = OWN + 61; // +0..6, groups::KEYS order
+pub(crate) const C_SETTINGS: u32 = OWN + 68;
 
 thread_local! {
     /// Context menus that are being tracked; their owner-draw/init messages are forwarded.
@@ -229,6 +230,19 @@ fn track_aligned(app: &App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) 
         );
         let _ = PostMessageW(Some(app.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         r.0 as u32
+    }
+}
+
+/// A menu of plain choices (label, checked) at `pt`: the picked one's index.
+pub fn pick_menu(app: &App, items: &[(String, bool)], pt: POINT) -> Option<usize> {
+    unsafe {
+        let m = CreatePopupMenu().ok()?;
+        for (i, (label, on)) in items.iter().enumerate() {
+            append(m, i as u32 + 1, &label.replace('&', "&&"), *on, true);
+        }
+        let k = track(app, m, pt);
+        let _ = DestroyMenu(m);
+        (k as usize).checked_sub(1)
     }
 }
 
@@ -777,6 +791,8 @@ fn more_menu_at(app: &mut App, pt: POINT) {
         sep(m);
         append(m, C_MAP_DRIVE, "Připojit síťovou jednotku…", false, true);
         append(m, C_UNMAP_DRIVE, "Odpojit síťovou jednotku…", false, true);
+        sep(m);
+        append(m, C_SETTINGS, "Nastavení\tCtrl+,", false, app.pick.is_none());
         let cmd = track(app, m, pt);
         let _ = DestroyMenu(m);
         own_command(app, cmd);
@@ -815,9 +831,7 @@ fn own_command(app: &mut App, cmd: u32) {
         }
         C_HIDDEN => app.toggle_hidden(),
         C_FOLDERS_FIRST => {
-            app.prefs.folders_first = !app.prefs.folders_first;
-            app.reload(None);
-            app.invalidate();
+            crate::prefs::change(app, |p| p.folders_first = !p.folders_first);
         }
         C_PREVIEW => {
             app.preview_on = !app.preview_on;
@@ -830,6 +844,7 @@ fn own_command(app: &mut App, cmd: u32) {
             app.invalidate();
         }
         C_GOTO => crate::win::go_to_folder(app),
+        C_SETTINGS => crate::settings::open(app),
         C_SAVE_SEARCH => save_search(app),
         // Windows' own dialogs; the drive watcher updates every sidebar when a drive appears.
         C_MAP_DRIVE => unsafe {
@@ -903,9 +918,7 @@ pub fn sidebar_menu(app: &mut App, i: usize, pt: POINT) {
             }
             C_REMOVE_SEARCH => {
                 if let Loc::Search { text, scope } = &loc {
-                    app.prefs.saved.retain(|(t, s)| !(t == text && s == scope));
-                    crate::prefs::save(app);
-                    sidebar_changed(app);
+                    crate::prefs::change(app, |p| p.saved.retain(|(t, s)| !(t == text && s == scope)));
                 }
             }
             C_EJECT => {
@@ -935,23 +948,11 @@ fn toggle_favorite(app: &mut App, p: &Path) {
     if app.pick.is_some() {
         return;
     }
-    if let Some(k) = app.prefs.favorites.iter().position(|f| f == p) {
-        app.prefs.favorites.remove(k);
-    } else {
-        app.prefs.favorites.push(p.to_path_buf());
-    }
-    crate::prefs::save(app);
-    sidebar_changed(app);
-}
-
-/// Favorites and saved searches are shared by every window.
-fn sidebar_changed(app: &App) {
-    let (favs, saved) = (app.prefs.favorites.clone(), app.prefs.saved.clone());
-    crate::win::for_each_app(|a| {
-        a.prefs.favorites = favs.clone();
-        a.prefs.saved = saved.clone();
-        a.side_rows = crate::sidebar::build(&a.prefs);
-        a.invalidate();
+    crate::prefs::change(app, |prefs| match prefs.favorites.iter().position(|f| f == p) {
+        Some(k) => {
+            prefs.favorites.remove(k);
+        }
+        None => prefs.favorites.push(p.to_path_buf()),
     });
 }
 
@@ -965,9 +966,7 @@ pub fn save_search(app: &mut App) {
     if item.0.is_empty() || app.prefs.saved.contains(&item) {
         return;
     }
-    app.prefs.saved.push(item);
-    crate::prefs::save(app);
-    sidebar_changed(app);
+    crate::prefs::change(app, |p| p.saved.push(item));
     app.note("Hledání je uložené v postranním panelu.");
 }
 
@@ -1159,6 +1158,15 @@ pub fn delete(app: &mut App, permanent: bool) {
         )
     {
         return;
+    }
+    if !permanent && app.prefs.ask_delete {
+        let what = match &paths[..] {
+            [p] => format!("položku „{}“", p.file_name().unwrap_or(p.as_os_str()).to_string_lossy()),
+            v => format!("vybrané položky ({})", v.len()),
+        };
+        if !crate::win::confirm(app, &format!("Přesunout {what} do koše?")) {
+            return;
+        }
     }
     // Keep the cursor near where the deleted items were.
     let next = app.tab().sel.indices().last().map(|&i| i + 1);

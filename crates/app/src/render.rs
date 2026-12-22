@@ -1,7 +1,7 @@
 //! Offscreen rendering for visual checks: the real paint code into a PNG, no window and no screen
 //! capture. `fm --render out.png --path C:\x [--w 1100 --h 700 --scale 1.5 --theme dark
 //! --view icons --select 0,2 --hover 3 --tabs 2 --kb --inactive --nosidebar --preview
-//! --pick [--ok Nahrát]]`
+//! --pick [--ok Nahrát] --settings 1 --palette]`
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.
 //! `fm --render out.png --icons [--scale 1.25]` draws fm's own icons on light, dark and high contrast.
 //! `fm --render <dir> --brand` writes the app icon frames and the setup wizard's images (`brand.rs`).
@@ -67,11 +67,13 @@ pub fn cli(args: &[String]) -> i32 {
     }
     if let Some(v) = arg(args, "--glass") {
         use crate::theme::Clarity;
-        app.theme = app.theme.glassy(match v {
+        let clarity = match v {
             "calm" => Clarity::Calm,
             "clear" => Clarity::Clear,
             _ => Clarity::Balanced,
-        });
+        };
+        app.prefs.style = crate::theme::Style { look: crate::theme::Look::Glass, clarity, ..app.prefs.style };
+        app.theme = app.theme.glassy(clarity);
         app.relayout();
     }
     if let Some(v) = arg(args, "--view") {
@@ -113,7 +115,17 @@ pub fn cli(args: &[String]) -> i32 {
         }));
         app.reload(None);
     }
+    if let Some(t) = arg(args, "--theme") {
+        app.prefs.style.shade = if t == "dark" { crate::theme::Shade::Dark } else { crate::theme::Shade::Light };
+    }
     app.relayout();
+    if let Some(p) = arg(args, "--settings").and_then(|v| v.parse::<usize>().ok()) {
+        crate::settings::open(&mut app);
+        crate::settings::show_page(&mut app, p);
+    }
+    if args.iter().any(|a| a == "--palette") {
+        crate::palette::open(&mut app);
+    }
     if let Some(sel) = arg(args, "--select") {
         for i in sel.split(',').filter_map(|v| v.parse::<usize>().ok()) {
             if i < app.tab().entries.len() {

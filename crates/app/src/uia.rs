@@ -66,6 +66,9 @@ enum Kind {
     /// An item: index (a hint) and its path (the identity).
     Item(usize, PathBuf),
     Status,
+    /// The settings sheet over the window, and an element of it (settings::elements code).
+    Settings,
+    Setting(u16),
     /// A picker's bottom bar; its buttons are `Button(Hit::Pick(_))`.
     PickBar,
 }
@@ -125,6 +128,10 @@ fn item(app: &App, i: usize) -> Kind {
 }
 
 fn top_level(app: &App) -> Vec<Kind> {
+    // The sheet is modal: what it covers is out of reach for a reader too.
+    if app.settings.is_some() {
+        return vec![Kind::Settings];
+    }
     let mut v = vec![Kind::Toolbar];
     if app.sidebar_on {
         v.push(Kind::Sidebar);
@@ -141,6 +148,10 @@ fn pick_button(app: &App, k: Option<&u8>) -> Option<Kind> {
     k.filter(|k| crate::pick::buttons(app).contains(k)).map(|&k| Kind::Button(Hit::Pick(k)))
 }
 
+fn setting(app: &App, code: u16) -> Option<(String, crate::settings::Role, Rect)> {
+    crate::settings::elements(app).into_iter().find(|e| e.0 == code).map(|e| (e.1, e.2, e.3))
+}
+
 /// The element still exists; an item or place may have moved (its index is refreshed).
 fn resolve(app: &App, k: &Kind) -> Option<Kind> {
     match k {
@@ -148,6 +159,8 @@ fn resolve(app: &App, k: &Kind) -> Option<Kind> {
         Kind::Item(hint, path) => item_index(app, *hint, path).map(|i| Kind::Item(i, path.clone())),
         Kind::Sidebar if !app.sidebar_on => None,
         Kind::PickBar if app.pick.is_none() => None,
+        Kind::Settings if app.settings.is_none() => None,
+        Kind::Setting(c) => setting(app, *c).map(|_| Kind::Setting(*c)),
         Kind::Button(Hit::Pick(k)) => pick_button(app, Some(k)),
         other => Some(other.clone()),
     }
@@ -164,6 +177,10 @@ fn first_child(app: &App, k: &Kind, last: bool) -> Option<Kind> {
         Kind::Content => {
             let n = app.tab().entries.len();
             (n > 0).then(|| item(app, if last { n - 1 } else { 0 }))
+        }
+        Kind::Settings => {
+            let e = crate::settings::elements(app);
+            if last { e.last() } else { e.first() }.map(|e| Kind::Setting(e.0))
         }
         Kind::PickBar => {
             let b = crate::pick::buttons(app);
@@ -190,6 +207,11 @@ fn sibling(app: &App, k: &Kind, next: bool) -> Option<Kind> {
             let at = p.iter().position(|x| x == i)?;
             step(at, p.len()).map(|j| place(app, p[j]))
         }
+        Kind::Setting(c) => {
+            let e = crate::settings::elements(app);
+            let at = e.iter().position(|x| x.0 == *c)?;
+            step(at, e.len()).map(|j| Kind::Setting(e[j].0))
+        }
         Kind::Item(i, _) => step(*i, app.tab().entries.len()).map(|j| item(app, j)),
         top => {
             let v = top_level(app);
@@ -205,6 +227,7 @@ fn parent(k: &Kind) -> Option<Kind> {
         Kind::Button(_) => Some(Kind::Toolbar),
         Kind::Place(..) => Some(Kind::Sidebar),
         Kind::Item(..) => Some(Kind::Content),
+        Kind::Setting(_) => Some(Kind::Settings),
         _ => None, // the root
     }
 }
@@ -249,6 +272,8 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
         Kind::Content => l.body,
         Kind::Item(i, _) => app.item_rect(*i),
         Kind::Status => l.status,
+        Kind::Settings => crate::settings::card(app),
+        Kind::Setting(c) => setting(app, *c).map_or(Rect::default(), |e| e.2),
         Kind::PickBar => l.pick.unwrap_or_default(),
     }
 }
@@ -279,6 +304,9 @@ fn offscreen(app: &App, k: &Kind) -> bool {
 
 /// The element with keyboard focus inside the window (None: an edit field or nothing).
 fn focused(app: &App) -> Option<Kind> {
+    if app.settings.is_some() {
+        return crate::settings::focused(app).map(Kind::Setting);
+    }
     match app.focus {
         Focus::Content => match app.tab().sel.focus.filter(|&f| f < app.tab().entries.len()) {
             Some(f) => Some(item(app, f)),
@@ -316,6 +344,8 @@ fn runtime_id(k: &Kind) -> [i32; 3] {
         Kind::Item(_, p) => (6, hash(&p.to_string_lossy())),
         Kind::Status => (7, 0),
         Kind::PickBar => (9, 0),
+        Kind::Settings => (10, 0),
+        Kind::Setting(c) => (11, *c as i32),
     };
     [UiaAppendRuntimeId as i32, tag, id]
 }
@@ -360,6 +390,7 @@ struct Root {
     ISelectionProvider,
     ISelectionItemProvider,
     IInvokeProvider,
+    IToggleProvider,
     IScrollItemProvider
 )]
 struct Node {
@@ -440,6 +471,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
         let (cx, cy) = (p.x as f32 / app.scale, p.y as f32 / app.scale);
         let l = &app.lay;
         let k = match app.hit(cx, cy) {
+            Hit::Settings(c) => Some(if setting(app, c).is_some() { Kind::Setting(c) } else { Kind::Settings }),
             Hit::Row(i) => Some(item(app, i)),
             Hit::SideRow(k) => app.side_rows.get(k).and_then(place_key).map(|key| Kind::Place(k, key)),
             h @ (Hit::SidebarBtn | Hit::Back | Hit::Fwd | Hit::View(_) | Hit::More | Hit::Pick(_)) => Some(Kind::Button(h)),
@@ -475,8 +507,17 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
         Ok(OPTIONS)
     }
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
-        let (_, k) = self.live()?;
+        let (app, k) = self.live()?;
         let has = match k {
+            Kind::Setting(c) => {
+                use crate::settings::Role;
+                match setting(app, c).map(|e| e.1) {
+                    Some(Role::Radio(_)) => [UIA_SelectionItemPatternId, UIA_InvokePatternId].contains(&pattern),
+                    Some(Role::Check(_)) => pattern == UIA_TogglePatternId,
+                    Some(Role::Button) => pattern == UIA_InvokePatternId,
+                    _ => false,
+                }
+            }
             Kind::Content | Kind::Sidebar => pattern == UIA_SelectionPatternId,
             Kind::Item(..) => [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern),
             Kind::Place(..) => [UIA_SelectionItemPatternId, UIA_InvokePatternId].contains(&pattern),
@@ -495,6 +536,20 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 _ => true,
             }),
             (_, UIA_IsOffscreenPropertyId) => VARIANT::from(offscreen(app, &k)),
+            (Kind::Settings, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
+            (Kind::Settings, UIA_NamePropertyId) => VARIANT::from("Nastavení"),
+            (Kind::Setting(c), UIA_ControlTypePropertyId) => {
+                use crate::settings::Role;
+                control(match setting(app, *c).map(|e| e.1) {
+                    Some(Role::Radio(_)) => UIA_RadioButtonControlTypeId,
+                    Some(Role::Check(_)) => UIA_CheckBoxControlTypeId,
+                    Some(Role::Button) => UIA_ButtonControlTypeId,
+                    _ => UIA_TextControlTypeId,
+                })
+            }
+            (Kind::Setting(c), UIA_NamePropertyId) => VARIANT::from(setting(app, *c).map(|e| e.0).unwrap_or_default().as_str()),
+            (Kind::Setting(_), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
+            (Kind::Setting(_), UIA_HasKeyboardFocusPropertyId) => VARIANT::from(has_focus(app) && focused(app).as_ref() == Some(&k)),
             (Kind::Toolbar, UIA_ControlTypePropertyId) => control(UIA_ToolBarControlTypeId),
             (Kind::Toolbar, UIA_NamePropertyId) => VARIANT::from("Panel nástrojů"),
             (Kind::PickBar, UIA_ControlTypePropertyId) => control(UIA_ToolBarControlTypeId),
@@ -512,7 +567,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Content, UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
             (Kind::Content, UIA_HasKeyboardFocusPropertyId) => VARIANT::from(has_focus(app) && focused(app) == Some(Kind::Content)),
             (Kind::Item(..), UIA_ControlTypePropertyId) => control(UIA_ListItemControlTypeId),
-            (Kind::Item(i, _), UIA_NamePropertyId) => VARIANT::from(app.tab().entries[*i].name.as_str()),
+            (Kind::Item(i, _), UIA_NamePropertyId) => VARIANT::from(app.tab().entries[*i].shown(app.prefs.show_ext)),
             (Kind::Item(i, _), UIA_ItemTypePropertyId) => VARIANT::from(crate::fsys::kind_name(&app.tab().entries[*i]).as_str()),
             (Kind::Item(i, _), UIA_HelpTextPropertyId) => VARIANT::from(describe(&app.tab().entries[*i]).as_str()),
             (Kind::Item(..), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
@@ -637,6 +692,7 @@ impl ISelectionItemProvider_Impl for Node_Impl {
         Ok(match k {
             Kind::Item(i, _) => app.tab().sel.is(i),
             Kind::Place(i, _) => place_selected(app, i),
+            Kind::Setting(c) => matches!(setting(app, c), Some((_, crate::settings::Role::Radio(true), _))),
             _ => false,
         }
         .into())
@@ -646,6 +702,7 @@ impl ISelectionItemProvider_Impl for Node_Impl {
         match k {
             Kind::Item(..) => Ok(self.simple(Kind::Content)),
             Kind::Place(..) => Ok(self.simple(Kind::Sidebar)),
+            Kind::Setting(_) => Ok(self.simple(Kind::Settings)),
             _ => none(),
         }
     }
@@ -661,6 +718,19 @@ impl IInvokeProvider_Impl for Node_Impl {
         }
         post(self.hwnd, Action::Invoke(k));
         Ok(())
+    }
+}
+
+impl IToggleProvider_Impl for Node_Impl {
+    fn Toggle(&self) -> Result<()> {
+        let (_, k) = self.live()?;
+        post(self.hwnd, Action::Invoke(k));
+        Ok(())
+    }
+    fn ToggleState(&self) -> Result<ToggleState> {
+        let (app, k) = self.live()?;
+        let on = matches!(k, Kind::Setting(c) if matches!(setting(app, c), Some((_, crate::settings::Role::Check(true), _))));
+        Ok(if on { ToggleState_On } else { ToggleState_Off })
     }
 }
 
@@ -719,7 +789,12 @@ pub fn act(app: &mut App, l: LPARAM) {
         Action::Invoke(k) | Action::Select(k, _) | Action::Focus(k) | Action::Reveal(k) => resolve(app, k),
     };
     let Some(k) = k else { return };
+    // Under a sheet only its own elements answer.
+    if app.sheet_open() && !matches!(k, Kind::Setting(_)) {
+        return;
+    }
     match (*a, k) {
+        (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Setting(c)) => crate::settings::click(app, c),
         (Action::Invoke(_), Kind::Item(i, _)) => app.open(i, false),
         (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Place(i, _)) => app.activate(Hit::SideRow(i)),
         (Action::Invoke(_), Kind::Button(h)) => app.activate(h),

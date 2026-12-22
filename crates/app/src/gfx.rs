@@ -86,7 +86,7 @@ enum Comp {
     /// DirectComposition: the frame alone, over whatever DWM draws behind it (Mica).
     Plain { _dcomp: IDCompositionDevice, _target: IDCompositionTarget, _visual: IDCompositionVisual },
     /// The glass look: the frame over the live, blurred picture of what lies behind the window.
-    Glass(crate::glass::Tree),
+    Glass { _tree: crate::glass::Tree },
 }
 
 impl Gfx {
@@ -267,7 +267,7 @@ impl Gfx {
             crate::win::trace("swapchain");
             let tree = if glass { crate::glass::Tree::new(hwnd, &swap).ok() } else { None };
             let comp = match tree {
-                Some(t) => Comp::Glass(t),
+                Some(t) => Comp::Glass { _tree: t },
                 None => {
                     let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
                     // Not topmost: child EDITs (search, rename) must stay above the composition visual.
@@ -336,7 +336,7 @@ impl Gfx {
 
     /// The window shows the blurred desktop behind its frame.
     pub fn see_through(&self) -> bool {
-        matches!(self.dev, Some(Device { comp: Comp::Glass(_), .. }))
+        matches!(self.dev, Some(Device { comp: Comp::Glass { .. }, .. }))
     }
 
     pub fn has_device(&self) -> bool {

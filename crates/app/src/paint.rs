@@ -139,6 +139,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     crate::pick::paint(app, c, &t);
     crate::batch::paint(app, c, &t);
     crate::palette::paint(app, c, &t);
+    crate::settings::paint(app, c, &t);
 }
 
 // ---- toolbar --------------------------------------------------------------------------------------
@@ -278,9 +279,10 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
         );
     }
 
-    // Caption buttons: in a window Windows draws its own (DwmDefWindowProc); offscreen renders
-    // draw lookalikes so screenshots stay whole.
-    for (k, r) in l.caption.iter().enumerate().filter(|_| app.offscreen) {
+    // Caption buttons: Windows draws its own (DwmDefWindowProc) under a window with Mica. A ground
+    // of the app's own (glass, high contrast) covers those, so lookalikes are drawn, and also
+    // offscreen, so screenshots stay whole. Clicks are Windows' in every case.
+    for (k, r) in l.caption.iter().enumerate().filter(|_| app.offscreen || !app.mica) {
         let cap = [Cap::Min, Cap::Max, Cap::Close][k];
         let hit = Hit::Caption(cap);
         let hot = app.hover == hit;
@@ -954,13 +956,13 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                         };
                         // Right after the name (Finder), pulled in when the name is truncated.
                         let w = 10.0 + 6.0 * (mask.count_ones() as f32 - 1.0);
-                        let tw = c.measure(&e.name, Font::Body);
+                        let tw = c.measure(e.shown(app.prefs.show_ext), Font::Body);
                         let right = (nr.x + tw + 8.0 + w).min(nr.r() - 2.0);
                         tag_dots(c, mask, right, r.cy(), bg);
                         nr = Rect::new(nr.x, nr.y, (right - w - 6.0 - nr.x).max(0.0), nr.h);
                     }
                     if renaming != Some(i) {
-                        c.text(&e.name, nr, Font::Body, with_alpha(ink, dim), Align::Start);
+                        c.text(e.shown(app.prefs.show_ext), nr, Font::Body, with_alpha(ink, dim), Align::Start);
                     }
                 }
                 Col::Modified => c.text(
@@ -1189,13 +1191,13 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let mask = crate::tags::mask(&path);
         if mask != 0 {
             let w = 10.0 + 6.0 * (mask.count_ones() as f32 - 1.0);
-            let tw = c.measure(&e.name, Font::Body);
+            let tw = c.measure(e.shown(app.prefs.show_ext), Font::Body);
             let right = (name.x + tw + 8.0 + w).min(name.r() - 2.0);
             tag_dots(c, mask, right, name.cy(), if selected { sel_fill } else { t.card });
             name_r = Rect::new(name.x, name.y, (right - w - 6.0 - name.x).max(0.0), name.h);
         }
         if renaming != Some(i) {
-            c.text(&e.name, name_r, Font::Body, with_alpha(ink, dim), Align::Start);
+            c.text(e.shown(app.prefs.show_ext), name_r, Font::Body, with_alpha(ink, dim), Align::Start);
         }
         let line = |k: f32| Rect::new(name.x, name.y + 18.0 * k, name.w, 18.0);
         c.text(&fsys::kind_name(&e), line(1.0), Font::Small, with_alpha(ink2, dim), Align::Start);
@@ -1283,7 +1285,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         if renaming == Some(i) {
             continue;
         }
-        let tw = c.measure(&e.name, Font::Small);
+        let tw = c.measure(e.shown(app.prefs.show_ext), Font::Small);
         let one_line = tw <= name.w - 8.0;
         let text_r = if one_line { name.top(18.0) } else { name };
         let mask = crate::tags::mask(&path);
@@ -1308,7 +1310,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let ink = if selected { sel_ink } else { t.ink };
         if one_line {
             c.text(
-                &e.name,
+                e.shown(app.prefs.show_ext),
                 text_r,
                 Font::Small,
                 with_alpha(ink, dim),
@@ -1316,7 +1318,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             );
         } else {
             c.text_wrapped(
-                &e.name,
+                e.shown(app.prefs.show_ext),
                 text_r.inset(4.0, 1.0),
                 Font::Small,
                 with_alpha(ink, dim),
