@@ -19,6 +19,7 @@ mod glass;
 mod groups;
 mod fileicons;
 mod icons;
+mod jumplist;
 mod layout;
 mod paint;
 mod phosphor;
@@ -87,6 +88,9 @@ fn main() {
         }
         // Nor its environment (a terminal's, an installer's).
         win::refresh_env();
+    }
+    if !solo {
+        jumplist::identify();
     }
     let code = win::run(&raw, &cwd, background, resident, pick.as_deref());
     // Everything is saved by now (prefs on close, the index in search::stop, the clipboard

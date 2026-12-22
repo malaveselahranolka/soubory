@@ -611,6 +611,10 @@ impl Drop for Busy {
 
 static RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub fn is_resident() -> bool {
+    RESIDENT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Command lines handed over by other launches (door thread), opened by WM_APP_OPEN on the UI
 /// thread: (sender's folder, line).
 static PENDING: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
@@ -867,6 +871,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else if restored { SW_SHOWNORMAL } else { SW_SHOWDEFAULT });
         }
         crate::win::trace("shown");
+        crate::jumplist::refresh(app.prefs.favorites.clone());
         Some(hwnd)
     }
 }

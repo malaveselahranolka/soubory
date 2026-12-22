@@ -126,7 +126,7 @@ Type: files; Name: "{app}\setup\set-default-fm.ps1"
 Type: files; Name: "{app}\setup\restore-explorer.ps1"
 
 [Icons]
-Name: "{autoprograms}\Soubory"; Filename: "{app}\fm.exe"; Comment: "Správce souborů"
+Name: "{autoprograms}\Soubory"; Filename: "{app}\fm.exe"; Comment: "Správce souborů"; AppUserModelID: "Soubory.FileManager"
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Soubory"; ValueData: """{app}\fm.exe"" --background"; Flags: uninsdeletevalue
