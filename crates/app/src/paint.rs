@@ -414,6 +414,9 @@ pub fn scope_hit(app: &App, x: f32, y: f32) -> Hit {
 }
 
 fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
+    if !matches!(app.tab().loc, Loc::Search { .. }) {
+        return crate::placebar::draw(app, c, t, bar);
+    }
     c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
     let pills = scope_pills(app, Some(c));
     *app.scope_rects.borrow_mut() = pills.iter().map(|p| p.0).collect();

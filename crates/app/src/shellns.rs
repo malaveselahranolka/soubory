@@ -11,6 +11,9 @@ use windows::{
         Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES,
         System::{
             Com::*,
+            DataExchange::{GetClipboardSequenceNumber, RegisterClipboardFormatW},
+            Memory::*,
+            Ole::*,
             SystemServices::*,
             Variant::{PSTF_UTC, VARIANT, VariantToFileTime, VariantToString, VariantToUInt64},
         },
@@ -135,17 +138,60 @@ pub fn up_of(id: &ShellId) -> Loc {
     id.parent().map_or(Loc::Computer, loc)
 }
 
-thread_local! {
-    /// The path bar of the shell places shown last: finding out asks the shell for every name.
-    static CRUMBS: std::cell::RefCell<Vec<(ShellId, Vec<(Loc, String)>)>> = const { std::cell::RefCell::new(Vec::new()) };
+/// What is known of a shell place: finding out asks the shell for every name.
+#[derive(Clone)]
+struct Place {
+    id: ShellId,
+    /// Everything above it and itself.
+    path: Vec<(Loc, String)>,
+    /// The archive it is or lies in.
+    archive: Option<PathBuf>,
+}
+
+static PLACES: std::sync::Mutex<Vec<Place>> = std::sync::Mutex::new(Vec::new());
+
+fn known_place(id: &ShellId) -> Option<Place> {
+    PLACES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.id == *id).cloned()
+}
+
+/// Finds out about `id` and remembers it. On a worker: a server may be asked.
+pub fn learn(id: &ShellId) {
+    let mut archive = None;
+    let mut at = Some(id.clone());
+    while let Some(i) = at.filter(|i| i.0.len() > 2) {
+        let a = attributes(&i, SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_STREAM);
+        if a.contains(SFGAO_FILESYSTEM) {
+            archive = fs_path(&i).filter(|p| a.contains(SFGAO_FOLDER | SFGAO_STREAM) && crate::open::archive_type(p));
+            break;
+        }
+        at = i.parent();
+    }
+    let place = Place { id: id.clone(), path: chain(id), archive };
+    let mut v = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|p| p.id != *id);
+    v.push(place);
+    // A few back and forth.
+    if v.len() > 50 {
+        v.remove(0);
+    }
 }
 
 /// Path bar of a shell place: a phone under Tento počítač, a ZIP under its folder. Only the place
 /// itself until its listing has brought the rest.
 pub fn crumbs(id: &ShellId, name: &str) -> Vec<(Loc, String)> {
-    CRUMBS
-        .with(|c| c.borrow().iter().find(|c| c.0 == *id).map(|c| c.1.clone()))
-        .unwrap_or_else(|| vec![(Loc::Shell { id: id.clone(), name: name.into() }, name.into())])
+    known_place(id).map_or_else(|| vec![(Loc::Shell { id: id.clone(), name: name.into() }, name.into())], |p| p.path)
+}
+
+/// The archive a place is in; a folder inside one is as known as the folder above it.
+pub fn archive_of(id: &ShellId) -> Option<PathBuf> {
+    let mut at = Some(id.clone());
+    while let Some(i) = at.filter(|i| i.0.len() > 2) {
+        if let Some(p) = known_place(&i) {
+            return p.archive;
+        }
+        at = i.parent();
+    }
+    None
 }
 
 /// Everything above `id` and itself, from the root. What hangs on the desktop (Koš, Síť) starts
@@ -326,7 +372,6 @@ pub fn list(owner: HWND, id: &ShellId, hidden: bool) -> std::result::Result<Vec<
 
 struct Listed {
     id: ShellId,
-    path: Vec<(Loc, String)>,
     result: std::result::Result<Vec<Entry>, String>,
 }
 
@@ -360,6 +405,218 @@ pub fn ui_object<T: Interface>(owner: HWND, ids: &[ShellId]) -> Option<T> {
     unsafe { f.GetUIObjectOf(owner, &children, None).ok() }
 }
 
+/// Where a drop onto a place goes: its icon takes it, or (a library, a device) the open folder.
+pub fn drop_target(owner: HWND, id: &ShellId) -> Option<IDropTarget> {
+    ui_object(owner, std::slice::from_ref(id)).or_else(|| unsafe { folder(id)?.CreateViewObject(owner).ok() })
+}
+
+/// What Ctrl+V in a shell place does: the data object dropped into it, moved when it was cut.
+pub unsafe fn put(target: &IDropTarget, data: &IDataObject, moving: bool) -> Result<()> {
+    unsafe {
+        let want = if moving { DROPEFFECT_MOVE } else { DROPEFFECT_COPY };
+        // Ctrl or Shift held: the target would otherwise choose by drive.
+        let keys = MK_LBUTTON | if moving { MK_SHIFT } else { MK_CONTROL };
+        let pt = POINTL::default();
+        let mut e = want | DROPEFFECT_COPY;
+        target.DragEnter(data, keys, pt, &mut e)?;
+        if e == DROPEFFECT_NONE {
+            let _ = target.DragLeave();
+            return Err(E_ACCESSDENIED.into());
+        }
+        let mut e = want | DROPEFFECT_COPY;
+        target.Drop(data, keys, pt, &mut e)
+    }
+}
+
+fn preferred_effect() -> u16 {
+    unsafe { RegisterClipboardFormatW(w!("Preferred DropEffect")) as u16 }
+}
+
+/// Whether the clipboard's items were cut.
+unsafe fn was_cut(d: &IDataObject) -> bool {
+    let f = FORMATETC { cfFormat: preferred_effect(), ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+    unsafe {
+        let Ok(mut m) = d.GetData(&f) else { return false };
+        let p = GlobalLock(m.u.hGlobal) as *const u32;
+        let cut = !p.is_null() && *p & DROPEFFECT_MOVE.0 != 0;
+        let _ = GlobalUnlock(m.u.hGlobal);
+        ReleaseStgMedium(&mut m);
+        cut
+    }
+}
+
+/// Puts items on the clipboard. On a thread that lives as long as they are there: a phone's
+/// files are read through it when they are pasted, which would hold up the windows.
+fn copy(app: &App, ids: Vec<ShellId>, cut: bool) {
+    let owner = app.hwnd.0 as isize;
+    let done = crate::bg::reply(app, move |app, ok: bool| {
+        app.note(match (ok, cut) {
+            (true, false) => "Zkopírováno do schránky",
+            (true, true) => "Vyjmuto — vložte klávesami Ctrl+V",
+            _ => "Tyto položky nelze zkopírovat.",
+        });
+    });
+    std::thread::spawn(move || unsafe {
+        let _ = OleInitialize(None);
+        let data = ui_object::<IDataObject>(HWND(owner as *mut c_void), &ids);
+        let ok = data.as_ref().is_some_and(|d| {
+            if cut && let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, 4) {
+                let p = GlobalLock(h) as *mut u32;
+                if !p.is_null() {
+                    *p = DROPEFFECT_MOVE.0;
+                }
+                let _ = GlobalUnlock(h);
+                let f = FORMATETC { cfFormat: preferred_effect(), ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+                let m = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: h }, ..Default::default() };
+                let _ = d.SetData(&f, &m, true);
+            }
+            OleSetClipboard(d).is_ok()
+        });
+        done.send(ok);
+        let Some(d) = data.filter(|_| ok) else { return };
+        SetTimer(None, 0, 2000, None);
+        let mine = GetClipboardSequenceNumber();
+        let mut msg = MSG::default();
+        while GetClipboardSequenceNumber() == mine && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            DispatchMessageW(&msg);
+        }
+        drop(d);
+        OleUninitialize();
+    });
+}
+
+/// Lists the place again once a command on its items is done; not every one reports changes.
+fn relist(app: &App) -> crate::bg::Reply<Option<String>> {
+    let from = app.tab().loc.clone();
+    crate::bg::reply(app, move |app, select: Option<String>| {
+        if app.tab().loc == from {
+            app.reload(select.as_deref());
+        }
+    })
+}
+
+/// "copy", "cut", "delete", "properties" for a selection that has no paths. False when it has:
+/// those are the caller's.
+pub fn command(app: &mut App, verb: &'static str) -> bool {
+    let Some(Sel::Ids(ids)) = selection(app) else { return false };
+    if let "copy" | "cut" = verb {
+        copy(app, ids, verb == "cut");
+        return true;
+    }
+    invoke(app, ids, verb);
+    true
+}
+
+/// Runs a verb of the items' own menu.
+pub fn invoke(app: &App, ids: Vec<ShellId>, verb: &'static str) {
+    let (owner, done) = (app.hwnd.0 as isize, (verb != "properties").then(|| relist(app)));
+    crate::shell::on_menu_thread(move |_| {
+        let owner = HWND(owner as *mut c_void);
+        if let Some(cm) = ui_object::<IContextMenu>(owner, &ids) {
+            crate::shell::invoke_named(&cm, owner, verb);
+        }
+        if let Some(d) = done {
+            d.send(None);
+        }
+    });
+}
+
+/// "Kopírovat cestu" for items without a path: the names Explorer's address bar takes.
+pub fn paths_text(app: &App) -> Option<String> {
+    let Sel::Ids(ids) = selection(app)? else { return None };
+    let v: Vec<String> = ids.iter().filter_map(parsing_name).map(|p| format!("\"{p}\"")).collect();
+    (!v.is_empty()).then(|| v.join("\r\n"))
+}
+
+/// Ctrl+V into a shell place (a phone, an archive). False when the place is not one.
+pub fn paste(app: &mut App) -> bool {
+    let Loc::Shell { id, .. } = app.tab().loc.clone() else { return false };
+    let (owner, done) = (app.hwnd.0 as isize, relist(app));
+    let failed = crate::bg::reply(app, |app, ()| app.note("Sem nelze vložit to, co je ve schránce."));
+    crate::shell::on_menu_thread(move |_| unsafe {
+        let ok = OleGetClipboard().ok().zip(drop_target(HWND(owner as *mut c_void), &id)).is_some_and(|(d, t)| put(&t, &d, was_cut(&d)).is_ok());
+        if ok { done.send(None) } else { failed.send(()) }
+    });
+    true
+}
+
+/// "Nová složka" in a shell place. False when the place is not one.
+pub fn new_folder(app: &mut App) -> bool {
+    let Loc::Shell { id, .. } = app.tab().loc.clone() else { return false };
+    let owner = app.hwnd.0 as isize;
+    let from = app.tab().loc.clone();
+    crate::bg::run(
+        app,
+        move || unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).ok()?;
+            op.SetOwnerWindow(HWND(owner as *mut c_void)).ok()?;
+            op.SetOperationFlags(FOF_RENAMEONCOLLISION).ok()?;
+            let at: IShellItem = SHCreateItemFromIDList(id.as_ptr()).ok()?;
+            op.NewItem(&at, 0x10, w!("Nová složka"), PCWSTR::null(), None).ok()?;
+            op.PerformOperations().ok()?;
+            // An archive accepts the request and makes nothing.
+            let made = !op.GetAnyOperationsAborted().ok()?.as_bool() && list(HWND::default(), &id, true).ok()?.iter().any(|e| e.is_dir && e.name.starts_with("Nová složka"));
+            made.then_some(())
+        },
+        move |app, made| {
+            if made.is_none() {
+                app.note("Tady nelze vytvořit složku.");
+            } else if app.tab().loc == from {
+                app.reload(Some("Nová složka"));
+            }
+        },
+    );
+    true
+}
+
+/// The name to edit for entry `i` where fm does not rename the file itself: a drive's label, an
+/// item of a phone. None when it cannot be renamed, or is a plain file.
+pub fn edit_name(app: &App, i: usize) -> Option<String> {
+    let id = rename_id(app, i)?;
+    if !attributes(&id, SFGAO_CANRENAME).contains(SFGAO_CANRENAME) {
+        return None;
+    }
+    unsafe { display(&folder(&id.parent()?)?, id.last(), SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FOREDITING.0)) }
+}
+
+fn rename_id(app: &App, i: usize) -> Option<ShellId> {
+    let t = app.tab();
+    let e = t.entries.get(i)?;
+    match (&t.loc, &e.shell, &e.full) {
+        (Loc::Shell { .. } | Loc::Computer, Some(id), _) => Some(id.clone()),
+        (Loc::Computer, None, Some(root)) if !crate::fsys::hung(root) => ShellId::parse(&root.to_string_lossy()),
+        _ => None,
+    }
+}
+
+/// Commits a rename begun with [`edit_name`]. False for a plain file.
+pub fn rename(app: &mut App, i: usize, name: &str) -> bool {
+    let Some(id) = rename_id(app, i) else { return false };
+    let name = name.trim_end().to_string();
+    let drive = matches!(app.tab().loc, Loc::Computer) && app.tab().entries[i].full.is_some();
+    if (name.is_empty() && !drive) || edit_name(app, i).as_deref() == Some(name.as_str()) {
+        return true;
+    }
+    let (owner, from) = (app.hwnd.0 as isize, app.tab().loc.clone());
+    crate::bg::run(
+        app,
+        move || unsafe {
+            let w = crate::fsys::wide(&name);
+            let f = id.parent().and_then(|p| folder(&p)).ok_or_else(|| Error::from(E_FAIL))?;
+            f.SetNameOf(Some(HWND(owner as *mut c_void)), id.last(), PCWSTR(w.as_ptr()), SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FOREDITING.0), None).map(|_| name)
+        },
+        move |app, r| match r {
+            Ok(_) if drive => crate::win::drives_changed(),
+            Ok(name) if app.tab().loc == from => app.reload(Some(&name)),
+            Ok(_) => {}
+            // The user said no to Windows' own question.
+            Err(e) if e.code().0 as u32 == 0x8007_04C7 || e.code() == E_ABORT => {}
+            Err(e) => app.note(&format!("Přejmenování se nepodařilo ({}).", e.message())),
+        },
+    );
+    true
+}
+
 /// The context menu of a place's empty space.
 pub fn background(owner: HWND, id: &ShellId) -> Option<IContextMenu> {
     unsafe { folder(id)?.CreateViewObject(owner).ok() }
@@ -372,8 +629,8 @@ pub fn start_list(app: &mut App) {
     let hwnd = app.hwnd.0 as usize;
     if app.offscreen {
         let r = list(HWND::default(), &id, hidden);
-        let path = chain(&id);
-        finish(app, Listed { id, path, result: r });
+        learn(&id);
+        finish(app, Listed { id, result: r });
         return;
     }
     // No window yet: open_window lists again once it exists.
@@ -384,7 +641,8 @@ pub fn start_list(app: &mut App) {
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let result = list(HWND(hwnd as *mut c_void), &id, hidden);
-        let b = Box::into_raw(Box::new(Listed { path: chain(&id), id, result }));
+        learn(&id);
+        let b = Box::into_raw(Box::new(Listed { id, result }));
         if PostMessageW(Some(HWND(hwnd as *mut c_void)), crate::win::WM_APP_SHELLLIST, WPARAM(0), LPARAM(b as isize)).is_err() {
             drop(Box::from_raw(b));
         }
@@ -415,15 +673,6 @@ fn finish(app: &mut App, listed: Listed) {
         app.tab_mut().stale = true;
         return;
     }
-    CRUMBS.with(|c| {
-        let mut c = c.borrow_mut();
-        c.retain(|c| c.0 != listed.id);
-        c.push((listed.id.clone(), listed.path));
-        // A few back and forth.
-        if c.len() > 30 {
-            c.remove(0);
-        }
-    });
     let folders_first = app.prefs.folders_first;
     let t = app.tab_mut();
     t.loading = false;
@@ -458,7 +707,8 @@ fn finish(app: &mut App, listed: Listed) {
         t.sel.select_only(i);
         t.reveal_on_load = true;
     }
-    app.clamp_scroll();
+    // The bar of the Bin or an archive.
+    app.relayout();
     // Only after a regroup or view change, not on every watcher refresh.
     if std::mem::take(&mut app.tab_mut().reveal_on_load) {
         app.reveal_focus();
@@ -533,5 +783,51 @@ pub fn icon_index(id: &ShellId) -> i32 {
             SHGFI_PIDL | SHGFI_SYSICONINDEX,
         );
         if ok == 0 { -1 } else { sfi.iIcon }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Out of an archive and into it, the way Ctrl+C and Ctrl+V go (without the clipboard).
+    #[test]
+    fn files_go_out_of_a_zip_and_into_it() {
+        let d = std::env::temp_dir().join(format!("fm-ids-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("ven")).unwrap();
+        let (z, f) = (d.join("a.zip"), d.join("ahoj.txt"));
+        std::fs::write(&z, [&b"PK\x05\x06"[..], &[0; 18]].concat()).unwrap();
+        std::fs::write(&f, "ahoj").unwrap();
+        std::thread::spawn({
+            let d = d.clone();
+            move || unsafe {
+                let _ = OleInitialize(None);
+                let none = HWND::default();
+                let zip = ShellId::parse(&z.to_string_lossy()).unwrap();
+                let file = ShellId::parse(&f.to_string_lossy()).unwrap();
+                put(&drop_target(none, &zip).unwrap(), &ui_object(none, &[file]).unwrap(), false).unwrap();
+                // Windows packs on a thread of its own, which talks to this one.
+                let until = |done: &dyn Fn() -> bool| {
+                    let t = std::time::Instant::now();
+                    while !done() && t.elapsed().as_secs() < 30 {
+                        let mut m = MSG::default();
+                        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&m);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    done()
+                };
+                assert!(until(&|| list(none, &zip, false).is_ok_and(|v| v.len() == 1)), "packed");
+                let inside = list(none, &zip, false).unwrap().remove(0);
+                assert_eq!((inside.name.as_str(), inside.full.clone()), ("ahoj.txt", None));
+                let out = ShellId::parse(&d.join("ven").to_string_lossy()).unwrap();
+                put(&drop_target(none, &out).unwrap(), &ui_object(none, &[inside.shell.unwrap()]).unwrap(), false).unwrap();
+                assert!(until(&|| std::fs::read(d.join(r"ven\ahoj.txt")).is_ok_and(|b| b == b"ahoj")), "unpacked");
+            }
+        })
+        .join()
+        .unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -32,8 +32,10 @@ mod host;
 #[cfg(debug_assertions)]
 pub(crate) mod menudev;
 mod menus;
+mod places;
 pub use fileops::*;
 pub use menus::*;
+pub use places::*;
 
 const CLSID_NEW_MENU: GUID = GUID::from_u128(0xD969A300_E7FF_11d0_A93B_00A0C90F2719);
 const NEW_FIRST: u32 = 1;
@@ -65,7 +67,6 @@ pub(crate) const C_SORT0: u32 = OWN + 30; // +0..4
 pub(crate) const C_TAG0: u32 = OWN + 40; // +0..6
 pub(crate) const C_TAG_CLEAR: u32 = OWN + 47;
 pub(crate) const C_OPEN: u32 = OWN + 50;
-pub(crate) const C_REMOVE_FAV: u32 = OWN + 51;
 pub(crate) const C_EJECT: u32 = OWN + 52;
 pub(crate) const C_DUPLICATE: u32 = OWN + 53;
 pub(crate) const C_NEW_FOLDER_WITH: u32 = OWN + 54;
@@ -84,6 +85,17 @@ const C_RENAME: u32 = OWN + 130;
 const C_DELETE: u32 = OWN + 131;
 pub(crate) const C_OPEN_WINDOW: u32 = OWN + 132;
 pub(crate) const C_REVEAL: u32 = OWN + 133;
+const C_FORGET: u32 = OWN + 134;
+const C_CLEAR_RECENT: u32 = OWN + 135;
+pub(crate) const C_EMPTY_BIN: u32 = OWN + 136;
+const C_RESTORE: u32 = OWN + 137;
+const C_UNPACK: u32 = OWN + 138;
+pub(crate) const C_PACK: u32 = OWN + 139;
+const C_BROWSE: u32 = OWN + 140;
+const C_DISCONNECT: u32 = OWN + 141;
+const C_TAB_CLOSE: u32 = OWN + 142;
+const C_TAB_OTHERS: u32 = OWN + 143;
+const C_TAB_RIGHT: u32 = OWN + 144;
 
 thread_local! {
     /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
@@ -303,7 +315,7 @@ pub fn invoke_verb(cm: &IContextMenu, hwnd: HWND, verb: &str) -> bool {
 
 /// Runs `verb` of `cm` without showing the menu: extensions learn their verbs from being asked
 /// for their entries first.
-fn invoke_named(cm: &IContextMenu, owner: HWND, verb: &str) -> bool {
+pub(crate) fn invoke_named(cm: &IContextMenu, owner: HWND, verb: &str) -> bool {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return false };
         let _ = cm.QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, CMF_NORMAL);
@@ -311,6 +323,11 @@ fn invoke_named(cm: &IContextMenu, owner: HWND, verb: &str) -> bool {
         let _ = DestroyMenu(m);
         ok
     }
+}
+
+/// Runs `f` on the thread of the shell's menus.
+pub(crate) fn on_menu_thread(f: impl FnOnce(HWND) + Send + 'static) {
+    host::run(f);
 }
 
 // ---- public commands ---------------------------------------------------------------------------------------
@@ -367,8 +384,17 @@ pub fn open_together(hwnd: HWND, paths: Vec<PathBuf>) {
     });
 }
 
+const HUNG: &str = "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu.";
+
 pub fn properties(app: &mut App) {
+    if crate::shellns::command(app, "properties") {
+        return;
+    }
     let paths = app.tab().selected_paths();
+    if paths.iter().any(|p| fsys::hung(p)) {
+        app.note(HUNG);
+        return;
+    }
     match paths.len() {
         0 => {
             if let Some(d) = app.tab().loc.folder() {
@@ -376,31 +402,33 @@ pub fn properties(app: &mut App) {
             }
         }
         1 => show_properties(app.hwnd, &paths[0]),
-        _ => unsafe {
-            if let Some((folder, _o, children)) = parent_and_children(&paths) {
-                if let Ok(dobj) = folder.GetUIObjectOf::<IDataObject>(app.hwnd, &children, None) {
-                    let _ = SHMultiFileProperties(&dobj, 0);
-                }
+        _ => host::run(move |hwnd| unsafe {
+            if let Some(d) = data_object(hwnd, &paths) {
+                let _ = SHMultiFileProperties(&d, 0);
             }
-        },
+        }),
     }
 }
 
+/// On the menus' thread: pages of installed programs load with it.
 fn show_properties(hwnd: HWND, p: &Path) {
-    let w = wide(&p.to_string_lossy());
-    unsafe {
-        let _ = SHObjectProperties(
-            Some(hwnd),
-            SHOP_FILEPATH,
-            PCWSTR(w.as_ptr()),
-            PCWSTR::null(),
-        );
-    }
+    let (w, owner) = (wide(&p.to_string_lossy()), hwnd.0 as isize);
+    host::run(move |_| unsafe {
+        let _ = SHObjectProperties(Some(HWND(owner as *mut c_void)), SHOP_FILEPATH, PCWSTR(w.as_ptr()), PCWSTR::null());
+    });
 }
 
-pub fn verb_on_selection(app: &mut App, verb: &str) {
+/// "copy" or "cut" for the selection.
+pub fn verb_on_selection(app: &mut App, verb: &'static str) {
+    if crate::shellns::command(app, verb) {
+        return;
+    }
     let paths = app.tab().selected_paths();
     if paths.is_empty() {
+        return;
+    }
+    if paths.iter().any(|p| fsys::hung(p)) {
+        app.note(HUNG);
         return;
     }
     if let Some(cm) = item_cm(app.hwnd, &paths) {
@@ -472,14 +500,13 @@ pub fn drag_out(app: &mut App, i: usize) {
     if !app.tab().sel.is(i) {
         app.tab_mut().sel.select_only(i);
     }
-    let paths = app.tab().selected_paths();
-    let Some((folder, _o, children)) = parent_and_children(&paths) else {
-        return;
+    let dobj = match crate::shellns::selection(app) {
+        Some(crate::shellns::Sel::Ids(ids)) => crate::shellns::ui_object::<IDataObject>(app.hwnd, &ids),
+        Some(crate::shellns::Sel::Paths(p)) if !p.iter().any(|p| fsys::hung(p)) => data_object(app.hwnd, &p),
+        _ => None,
     };
+    let Some(dobj) = dobj else { return };
     unsafe {
-        let Ok(dobj) = folder.GetUIObjectOf::<IDataObject>(app.hwnd, &children, None) else {
-            return;
-        };
         app.drag = crate::app::Drag::Out;
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         let _ = SHDoDragDrop(

@@ -351,6 +351,7 @@ impl App {
                 self.eat_dblclk = true;
                 crate::palette::run(self, Some(k))
             }
+            Hit::Scope(k) if !matches!(self.tab().loc, Loc::Search { .. }) => crate::placebar::click(self, k),
             Hit::Scope(k) => {
                 let folder = self.search_prev.as_ref().and_then(|l| l.folder()).map(Path::to_path_buf);
                 if let Loc::Search { scope, .. } = &mut self.tab_mut().loc {
@@ -415,6 +416,8 @@ impl App {
                 crate::shell::background_menu(self, screen);
             }
             Hit::SideRow(i) => crate::shell::sidebar_menu(self, i, screen),
+            Hit::Tab(k) | Hit::TabClose(k) => crate::shell::tab_menu(self, k, screen),
+            Hit::Crumb(k) => crate::shell::crumb_place_menu(self, k, screen),
             _ => {}
         }
     }

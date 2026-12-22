@@ -913,7 +913,7 @@ fn watch_drives(hub: HWND) {
     std::mem::forget(pc);
 }
 
-fn drives_changed() {
+pub fn drives_changed() {
     crate::fsys::forget_volume_names();
     let roots: Vec<PathBuf> = crate::fsys::volumes().into_iter().map(|v| v.root).collect();
     let gone = |loc: &Loc| {
@@ -923,6 +923,7 @@ fn drives_changed() {
     };
     for_each_app(|a| {
         a.side_rows = crate::sidebar::build(&a.prefs);
+        crate::placebar::drives_changed(a);
         // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
         // cancelled first so its edit does not outlive the item.
         let (cur, focus) = (a.cur, a.focus);
@@ -1242,6 +1243,28 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             let loc = if step == "go:bin" { crate::shellns::recycle_bin() } else { crate::shellns::network() };
             if let Some(l) = loc {
                 app.go(l);
+            }
+        } else if cfg!(debug_assertions) && (step.starts_with("sidemenu:") || step.starts_with("tabmenu:") || step.starts_with("crumbmenu:")) {
+            // sidemenu:LABEL:MS[:PICK], tabmenu:N:MS…, crumbmenu:N:MS…
+            #[cfg(debug_assertions)]
+            {
+                let mut it = step.splitn(3, ':');
+                let (kind, what, rest) = (it.next().unwrap_or(""), it.next().unwrap_or(""), it.next().unwrap_or("1000"));
+                crate::shell::menudev::arm(rest);
+                let pt = to_screen(app, 80.0, 80.0);
+                match kind {
+                    "sidemenu" => {
+                        let k = app.side_rows.iter().position(|r| match r {
+                            crate::sidebar::Row::Item { label, .. } => label.contains(what),
+                            crate::sidebar::Row::Tag(k) => crate::theme::TAGS[*k].1 == what,
+                            _ => false,
+                        });
+                        crate::shell::sidebar_menu(app, k.unwrap_or(0), pt)
+                    }
+                    "tabmenu" => crate::shell::tab_menu(app, what.parse().unwrap_or(0), pt),
+                    _ => crate::shell::crumb_place_menu(app, what.parse().unwrap_or(0), pt),
+                }
+                log += &format!("{step}\n{}", crate::shell::menudev::log());
             }
         } else if cfg!(debug_assertions) && (step.starts_with("menu:") || step.starts_with("bgmenu:")) {
             // The context menu of the selection, of the folder: MS on screen, then written out.

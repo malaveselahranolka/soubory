@@ -4,6 +4,7 @@
 //! the way Finder does. Dropping onto a tag in the sidebar tags the items instead.
 use crate::app::{App, Hit, Loc, View};
 use crate::geom::Rect;
+use crate::shellns::ShellId;
 use crate::sidebar::Row;
 use std::{
     cell::RefCell,
@@ -36,6 +37,8 @@ enum Want {
     None,
     /// Into this folder, or onto this item (an app, a .zip).
     Path(PathBuf),
+    /// Into a place without a path: a phone's folder, an archive, the Bin.
+    Shell(ShellId),
     Tag(usize),
 }
 
@@ -276,12 +279,12 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
                 let _ = t.DragLeave();
             }
         }
-        let inner = match (&want, &data) {
-            (Want::Path(p), Some(d)) => crate::shell::drop_target(app.hwnd, p).and_then(|t| unsafe {
-                t.DragEnter(d, MODIFIERKEYS_FLAGS(keys), *pt, &mut effect).ok().map(|_| t)
-            }),
+        let target = match &want {
+            Want::Path(p) => crate::shell::drop_target(app.hwnd, p),
+            Want::Shell(id) => crate::shellns::drop_target(app.hwnd, id),
             _ => None,
         };
+        let inner = target.zip(data.as_ref()).and_then(|(t, d)| unsafe { t.DragEnter(d, MODIFIERKEYS_FLAGS(keys), *pt, &mut effect).ok().map(|_| t) });
         ST.with(|s| {
             s.borrow_mut().cur = Some(Cur {
                 hit,
@@ -296,7 +299,7 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
         Want::None => 0,
         Want::Tag(_) if allowed & DROPEFFECT_LINK.0 != 0 => DROPEFFECT_LINK.0,
         Want::Tag(_) => allowed & DROPEFFECT_COPY.0,
-        Want::Path(_) => {
+        Want::Path(_) | Want::Shell(_) => {
             if ST.with(|s| s.borrow().cur.as_ref().is_some_and(|c| c.inner.is_some())) {
                 effect.0
             } else {
@@ -330,8 +333,9 @@ pub fn tick(app: &mut App) {
             crate::views::sync_columns(app);
         }
         Hit::Row(i) => {
-            let p = app.tab().path_of(i);
-            app.go(Loc::Folder(p));
+            if let Some(l) = crate::shellns::loc_of(app, i) {
+                app.go(l);
+            }
         }
         Hit::ColRow(k, r) => crate::views::column_click(app, k, Some(r)),
         Hit::SideRow(k) => {
@@ -408,15 +412,24 @@ fn takes_drops(p: &std::path::Path) -> bool {
 /// What is under (x, y): the hit, what a drop there does, and what to highlight (`true` = the
 /// whole folder view rather than one item).
 fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
-    let here = || match app.tab().loc.folder() {
-        Some(p) => (Hit::Empty, Want::Path(p.to_path_buf()), Some((app.lay.body, true))),
-        None => (Hit::None, Want::None, None),
+    // Where a drop onto `loc` goes.
+    let into = |loc: &Loc| match loc {
+        Loc::Folder(p) => Want::Path(p.clone()),
+        Loc::Shell { id, .. } => Want::Shell(id.clone()),
+        _ => Want::None,
+    };
+    let here = || match into(&app.tab().loc) {
+        Want::None => (Hit::None, Want::None, None),
+        w => (Hit::Empty, w, Some((app.lay.body, true))),
     };
     let h = app.hit(x, y);
     match h {
         Hit::Row(i) => {
             let t = app.tab();
             let Some(e) = t.entries.get(i) else { return here() };
+            if let (Some(id), None) = (&e.shell, &e.full) {
+                return if e.is_dir { (h, Want::Shell(id.clone()), Some((app.item_rect(i), false))) } else { here() };
+            }
             let p = t.path_of(i);
             if e.is_dir || takes_drops(&p) {
                 (h, Want::Path(p), Some((app.item_rect(i), false)))
@@ -446,17 +459,17 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
         Hit::SideRow(k) => {
             let r = crate::paint::side_row_rect(app, k);
             match &app.side_rows[k] {
-                Row::Item { loc: Loc::Folder(p), .. } => (h, Want::Path(p.clone()), Some((r, false))),
+                Row::Item { loc: loc @ (Loc::Folder(_) | Loc::Shell { .. }), .. } => (h, into(loc), Some((r, false))),
                 Row::Tag(i) => (h, Want::Tag(*i), Some((r, false))),
                 _ => (Hit::None, Want::None, None),
             }
         }
-        Hit::Tab(k) | Hit::TabClose(k) => match app.tabs[k].loc.folder() {
-            Some(p) => (Hit::Tab(k), Want::Path(p.to_path_buf()), crate::paint::tab_rect(app, k).map(|r| (r, false))),
-            None => (Hit::Tab(k), Want::None, None),
+        Hit::Tab(k) | Hit::TabClose(k) => match into(&app.tabs[k].loc) {
+            Want::None => (Hit::Tab(k), Want::None, None),
+            w => (Hit::Tab(k), w, crate::paint::tab_rect(app, k).map(|r| (r, false))),
         },
         Hit::Crumb(k) => match crate::paint::crumb_path(app, k) {
-            Some(Loc::Folder(p)) => (h, Want::Path(p), crate::paint::crumb_rect(app, k).map(|r| (r, false))),
+            Some(l @ (Loc::Folder(_) | Loc::Shell { .. })) => (h, into(&l), crate::paint::crumb_rect(app, k).map(|r| (r, false))),
             _ => (Hit::None, Want::None, None),
         },
         Hit::Empty | Hit::Header(_) => here(),

@@ -7,6 +7,7 @@
 //! `fm --pick <pipe>` is another app's Open dialog (`pick.rs`, started by fm_dialog_shim.dll).
 
 mod app;
+mod archive;
 mod batch;
 mod bg;
 mod brand;
@@ -24,6 +25,7 @@ mod layout;
 mod open;
 mod paint;
 mod phosphor;
+mod placebar;
 mod pick;
 mod palette;
 mod prefs;

@@ -10,15 +10,15 @@ const WAIT_MS: u64 = 180;
 const SLOW_MS: u32 = 3000;
 
 /// A part of the shell's menu: it takes the place of the row `C_LATE + its index`.
-struct Slot {
-    part: Part,
+pub(super) struct Slot {
+    pub part: Part,
     /// Verbs fm offers itself.
-    without: &'static [&'static str],
+    pub without: &'static [&'static str],
 }
 
 /// The menu on screen and the shell's end of it. Behind an Rc, borrowed by nobody for long:
 /// adding entries to it already makes Windows ask for their size.
-struct Shown {
+pub(super) struct Shown {
     host: Menu,
     slots: Vec<&'static [&'static str]>,
     verbs: RefCell<Vec<(u32, String)>>,
@@ -63,6 +63,9 @@ impl Shown {
     /// The shell's entries take their places, in a menu not shown yet or already open.
     fn merge(&self, filled: Vec<Filled>) {
         let m = HMENU(self.host.shown as *mut c_void);
+        // Some of the shell's places name no verbs: there the text says what fm has already.
+        let mut own: Vec<String> = (0..count(m)).map(|k| text_of(m, k)).collect();
+        own.extend(["prozkoumat".into(), "explore".into()]);
         for (k, (mut f, without)) in filled.into_iter().zip(&self.slots).enumerate() {
             let Some(pos) = place_of(m, C_LATE + k as u32) else { continue };
             unsafe {
@@ -70,12 +73,19 @@ impl Shown {
             }
             f.move_into(m, pos as u32, |verb, text, sub| {
                 let verb = verb.to_lowercase();
-                !(without.contains(&verb.as_str()) || (sub && verb.is_empty() && is_view_menu(text)))
+                !(without.contains(&verb.as_str()) || (verb.is_empty() && if sub { is_view_menu(text) } else { own.contains(&text.to_lowercase()) }))
             });
             self.verbs.borrow_mut().append(&mut f.verbs);
         }
         tidy_separators(m);
     }
+}
+
+/// An entry's text, without its key and in lower case.
+fn text_of(m: HMENU, k: i32) -> String {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetMenuStringW(m, k as u32, Some(&mut buf), MF_BYPOSITION) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n]).split('\t').next().unwrap_or("").replace('&', "").to_lowercase()
 }
 
 /// The view's own submenus in a folder's background menu; they carry no verb.
@@ -172,7 +182,7 @@ pub fn menu_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
 }
 
 /// Shows `m` with the shell's parts in it. The chosen command, and the shell's end to run it.
-fn track_shell(app: &mut App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS, slots: Vec<Slot>) -> (u32, Option<Rc<Shown>>) {
+pub(super) fn track_shell(app: &mut App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS, slots: Vec<Slot>) -> (u32, Option<Rc<Shown>>) {
     let mut own = Vec::new();
     submenus(m, &mut own);
     let without = slots.iter().map(|s| s.without).collect();
@@ -229,7 +239,7 @@ impl Shown {
 
 /// A command the shell runs itself; a shell place (which may not report changes) lists again
 /// when it is done.
-fn run_shell(app: &mut App, s: &Shown, id: u32, dir: Option<PathBuf>, pt: POINT) {
+pub(super) fn run_shell(app: &mut App, s: &Shown, id: u32, dir: Option<PathBuf>, pt: POINT) {
     let place = app.tab().loc.clone();
     let again = matches!(place, Loc::Shell { .. } | Loc::Computer).then(|| {
         crate::bg::reply(app, move |app, ()| {
@@ -246,12 +256,12 @@ fn run_shell(app: &mut App, s: &Shown, id: u32, dir: Option<PathBuf>, pt: POINT)
 }
 
 /// Verbs of a menu for items that fm offers itself, or does its own way.
-const OWN_ITEM: &[&str] = &[
+pub(super) const OWN_ITEM: &[&str] = &[
     "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "cut", "copy", "delete", "rename", "properties", "copyaspath",
-    "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile",
+    "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "extract",
 ];
 /// In a shell place (a phone, a ZIP) the shell says what its items can do.
-const OWN_SHELL: &[&str] = &["open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile"];
+const OWN_SHELL: &[&str] = &["open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete"];
 /// A folder's background.
 const OWN_FOLDER: &[&str] = &[
     "paste", "refresh", "properties", "view", "arrange", "groupby", "new", "opennewwindow", "opennewtab", "pintohome", "unpinfromhome",
@@ -281,7 +291,9 @@ pub fn item_menu(app: &mut App, pt: POINT) {
     let own = app.pick.is_none();
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        if !bin {
+        if bin {
+            append(m, C_RESTORE, "Obnovit", false, true);
+        } else {
             append(m, C_OPEN, "Otevřít\tEnter", false, true);
             let _ = SetMenuDefaultItem(m, C_OPEN, 0);
             if n == 1 && dirs && own {
@@ -290,6 +302,9 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             }
             if files && folder.is_none() && n == 1 {
                 append(m, C_REVEAL, "Otevřít umístění souboru", false, true);
+            }
+            if matches!(t.loc, Loc::Recents) {
+                append(m, C_FORGET, "Odebrat z nedávných", false, own);
             }
         }
         if !paths.is_empty() {
@@ -328,6 +343,18 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             let fav = app.prefs.favorites.contains(&paths[0]);
             append(m, C_FAVORITE, if fav { "Odebrat z oblíbených" } else { "Přidat do oblíbených" }, false, own);
         }
+        let zips = own && files && !dirs && n == 1 && crate::open::archive_type(&paths[0]);
+        if own && files {
+            sep(m);
+            // Another program opens archives by default: fm can still look inside.
+            if zips && !crate::open::is_archive(&paths[0]) {
+                append(m, C_BROWSE, "Procházet jako složku", false, true);
+            }
+            if zips {
+                append(m, C_UNPACK, "Rozbalit vše", false, true);
+            }
+            append(m, C_PACK, "Zabalit do ZIP", false, true);
+        }
         sep(m);
         let hung = paths.iter().any(|p| fsys::hung(p));
         append(m, C_LATE, if hung { "Jednotka neodpovídá" } else { "Další položky se načítají…" }, false, false);
@@ -350,6 +377,11 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_NEW_TAB => app.open(first, true),
             C_OPEN_WINDOW => open_in_window(app, first),
             C_REVEAL => reveal(app),
+            C_FORGET => forget_recent(app),
+            C_RESTORE => crate::placebar::restore(app),
+            C_BROWSE => crate::open::browse(app, paths[0].clone()),
+            C_UNPACK => crate::archive::unpack(app, paths[0].clone()),
+            C_PACK => crate::archive::pack(app),
             C_QUICKLOOK => crate::quicklook::toggle(app),
             C_CUT => verb_on_selection(app, "cut"),
             C_COPY => verb_on_selection(app, "copy"),
@@ -373,6 +405,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                 match s.verb(c).as_str() {
                     "rename" => crate::win::begin_rename(app),
                     "delete" => delete(app, shift),
+                    v @ ("copy" | "cut") => verb_on_selection(app, if v == "cut" { "cut" } else { "copy" }),
                     _ => {
                         // A single folder is its own working folder: a verb may take it from there.
                         let dir = if paths.len() == 1 && dirs { Some(paths[0].clone()) } else { paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) };
@@ -451,7 +484,7 @@ pub fn background_menu(app: &mut App, pt: POINT) {
             sep(m);
             append(m, C_PROPS, "Vlastnosti\tAlt+Enter", false, true);
         }
-        let without = if dir.is_some() { OWN_FOLDER } else { &OWN_FOLDER[..2] };
+        let without = if dir.is_some() { OWN_FOLDER } else { &["paste", "refresh", "open"] };
         let mut slots = vec![Slot { part: Part { src, first: SHELL_FIRST, last: SHELL_LAST, flags: CMF_NORMAL | CMF_NODEFAULT }, without }];
         if let Some(d) = &dir {
             slots.push(new_slot(d));
@@ -693,6 +726,11 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         append(m, C_EXPLORER, "Otevřít v Průzkumníkovi", false, true);
         append(m, C_PROPS, "Vlastnosti složky", false, in_folder);
         sep(m);
+        if matches!(&app.tab().loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)) {
+            append(m, C_RESTORE, if app.tab().sel.count() > 0 { "Obnovit vybrané" } else { "Obnovit vše…" }, false, !app.tab().entries.is_empty());
+        }
+        append(m, C_EMPTY_BIN, "Vysypat koš…", false, true);
+        sep(m);
         append(m, C_MAP_DRIVE, "Připojit síťovou jednotku…", false, true);
         append(m, C_UNMAP_DRIVE, "Odpojit síťovou jednotku…", false, true);
         sep(m);
@@ -709,7 +747,7 @@ pub(crate) mod cmd {
         C_GOTO as GOTO, C_HIDDEN as HIDDEN, C_MAP_DRIVE as MAP_DRIVE, C_NEW_FOLDER as NEW_FOLDER, C_NEW_TAB as NEW_TAB,
         C_NEW_WINDOW as NEW_WINDOW, C_PREVIEW as PREVIEW, C_PROPS as PROPS, C_REFRESH as REFRESH, C_SAVE_SEARCH as SAVE_SEARCH,
         C_SELECT_ALL as SELECT_ALL, C_SIDEBAR as SIDEBAR, C_SORT0 as SORT0, C_TERMINAL as TERMINAL, C_UNMAP_DRIVE as UNMAP_DRIVE,
-        C_VIEW0 as VIEW0, C_GROUP0 as GROUP0,
+        C_VIEW0 as VIEW0, C_GROUP0 as GROUP0, C_EMPTY_BIN as EMPTY_BIN, C_REVEAL as REVEAL, C_PACK as PACK,
     };
 }
 
@@ -720,6 +758,10 @@ pub fn run_command(app: &mut App, cmd: u32) {
 pub(super) fn own_command(app: &mut App, cmd: u32) {
     match cmd {
         C_NEW_FOLDER => new_folder(app),
+        C_EMPTY_BIN => crate::placebar::empty_bin(app),
+        C_RESTORE => crate::placebar::restore(app),
+        C_REVEAL => reveal(app),
+        C_PACK => crate::archive::pack(app),
         C_NEW_TAB => {
             let loc = app.tab().loc.clone();
             app.new_tab(loc);
@@ -783,72 +825,6 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         }
         _ => {}
     }
-}
-
-pub fn sidebar_menu(app: &mut App, i: usize, pt: POINT) {
-    let Some(crate::sidebar::Row::Item { loc, eject, .. }) = app.side_rows.get(i).cloned() else {
-        return;
-    };
-    unsafe {
-        let Ok(m) = CreatePopupMenu() else { return };
-        append(m, C_OPEN, "Otevřít", false, true);
-        append(m, C_NEW_TAB, "Otevřít v nové kartě", false, true);
-        let is_fav = matches!(&loc, Loc::Folder(p) if app.prefs.favorites.contains(p));
-        if is_fav {
-            append(m, C_REMOVE_FAV, "Odebrat z oblíbených", false, app.pick.is_none());
-        }
-        if matches!(loc, Loc::Search { .. }) {
-            append(m, C_REMOVE_SEARCH, "Odebrat z postranního panelu", false, app.pick.is_none());
-        }
-        if eject {
-            append(m, C_EJECT, "Vysunout", false, true);
-        }
-        if loc.folder().is_some() {
-            sep(m);
-            append(m, C_PROPS, "Vlastnosti", false, true);
-        }
-        let cmd = track(app, m, pt);
-        let _ = DestroyMenu(m);
-        match cmd {
-            C_OPEN => match loc {
-                Loc::Search { text, scope } => app.open_search(text, scope),
-                other => app.go(other),
-            },
-            C_NEW_TAB => app.new_tab(loc),
-            C_REMOVE_FAV => {
-                if let Loc::Folder(p) = &loc {
-                    toggle_favorite(app, p);
-                }
-            }
-            C_REMOVE_SEARCH => {
-                if let Loc::Search { text, scope } = &loc {
-                    crate::prefs::change(app, |p| p.saved.retain(|(t, s)| !(t == text && s == scope)));
-                }
-            }
-            C_EJECT => {
-                if let Loc::Folder(p) = &loc {
-                    drive_verb(app, p, "eject");
-                }
-            }
-            C_PROPS => {
-                if let Some(p) = loc.folder() {
-                    show_properties(app.hwnd, p);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Runs a drive's own verb ("eject", "disconnect", "format") off the UI thread; the drive watcher
-/// updates the windows afterwards.
-fn drive_verb(app: &App, root: &Path, verb: &'static str) {
-    let (p, owner) = (root.to_path_buf(), app.hwnd.0 as isize);
-    super::host::run(move |hwnd| {
-        if let Some(cm) = item_cm(hwnd, &[p]) {
-            invoke_named(&cm, HWND(owner as *mut c_void), verb);
-        }
-    });
 }
 
 pub(super) fn toggle_favorite(app: &mut App, p: &Path) {

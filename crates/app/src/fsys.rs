@@ -250,9 +250,9 @@ fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
             Ok(h) => h,
             Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(out),
             Err(e) => {
-                return Err(std::io::Error::from_raw_os_error(
-                    (e.code().0 & 0xFFFF) as i32,
-                ));
+                // BitLocker's "locked" is an HRESULT of its own, not a Win32 code.
+                let c = e.code().0;
+                return Err(std::io::Error::from_raw_os_error(if c as u32 >> 16 == 0x8007 { c & 0xFFFF } else { c }));
             }
         };
         loop {

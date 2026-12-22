@@ -48,12 +48,17 @@ pub fn cli(args: &[String]) -> i32 {
     let loc = arg(args, "--path")
         .map(|p| match p.strip_prefix("tag:").and_then(|n| n.parse::<usize>().ok()) {
             Some(n) => Loc::Tag(n),
+            // `::{…}` and archives: places of the shell.
+            None if p.starts_with("::") || crate::open::is_archive(std::path::Path::new(p)) => match crate::shellns::ShellId::parse(p) {
+                Some(id) => Loc::Shell { name: id.name(), id },
+                None => Loc::Folder(PathBuf::from(p)),
+            },
             None => Loc::Folder(PathBuf::from(p)),
         })
         .unwrap_or(Loc::Computer);
     let mut app = App::new(loc);
     app.offscreen = true;
-    if app.tab().loading {
+    if app.tab().loading || matches!(app.tab().loc, Loc::Shell { .. }) {
         app.reload(None);
     }
     app.w = w;

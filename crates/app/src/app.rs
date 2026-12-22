@@ -439,7 +439,7 @@ impl App {
             caption_w: self.caption_w,
             top: self.top_inset,
             tabs: self.tabs.len() > 1,
-            scope: matches!(t.loc, Loc::Search { .. }),
+            scope: crate::placebar::shown(self),
             header: matches!(t.view, View::List)
                 || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
@@ -574,6 +574,7 @@ impl App {
                 .collect()),
             Loc::Search { .. } | Loc::Shell { .. } => Ok(Vec::new()),
         };
+        let mut why = None;
         match res {
             Ok(mut v) => {
                 if let Some(f) = &file_types {
@@ -595,11 +596,16 @@ impl App {
                 t.loaded_dir = None;
                 t.pending_select = None;
                 t.error = Some(describe_io(&e));
+                why = Some(e);
             }
         }
         groups::apply(t, folders_first);
         t.icon_idx = vec![i32::MIN; t.entries.len()];
         t.sel = Selection::new(t.entries.len());
+        if let Some(e) = why {
+            crate::placebar::failed(self, &e);
+        }
+        let t = &mut self.tabs[self.cur];
         let dir = t.dir();
         let mut hits = Vec::new();
         if select.is_none() && !keep.is_empty() {
@@ -1151,6 +1157,8 @@ pub fn describe_io(e: &std::io::Error) -> String {
         Some(2) | Some(3) => "Složka neexistuje nebo byla přesunuta.".into(),
         Some(21) => "Zařízení není připravené.".into(),
         Some(53) | Some(67) => "Síťové umístění není dostupné.".into(),
+        Some(crate::placebar::LOCKED) => "Jednotku zamkl nástroj BitLocker.".into(),
+        Some(86) | Some(1326) | Some(1327) | Some(1331) => "Server vyžaduje jméno a heslo.".into(),
         Some(1460) => "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu.".into(),
         _ => format!("Složku nelze otevřít ({e})."),
     }

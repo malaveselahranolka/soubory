@@ -41,6 +41,9 @@ pub(super) fn can_paste() -> bool {
 }
 
 pub fn paste(app: &mut App) {
+    if crate::shellns::paste(app) {
+        return;
+    }
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         return;
     };
@@ -83,7 +86,9 @@ pub fn paste(app: &mut App) {
 /// Explorer's "Copy as path": quoted full paths, one per line.
 pub fn copy_path(app: &mut App) {
     let paths = app.tab().selected_paths();
-    let text = if paths.is_empty() {
+    let text = if let Some(t) = crate::shellns::paths_text(app) {
+        t
+    } else if paths.is_empty() {
         app.tab()
             .loc
             .folder()
@@ -129,6 +134,9 @@ pub(super) fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
 /// Deletes the selection to the Recycle Bin (or permanently with Shift), on a worker thread with
 /// the shell's own progress and confirmation UI.
 pub fn delete(app: &mut App, permanent: bool) {
+    if crate::shellns::command(app, "delete") {
+        return;
+    }
     let paths = app.tab().selected_paths();
     if paths.is_empty()
         || !matches!(
@@ -288,6 +296,9 @@ pub fn rename(old: &Path, new_name: &str) -> std::result::Result<(), String> {
 }
 
 pub fn new_folder(app: &mut App) {
+    if crate::shellns::new_folder(app) {
+        return;
+    }
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         app.note("Tady nelze vytvořit složku.");
         return;
@@ -310,7 +321,7 @@ pub fn new_folder(app: &mut App) {
     }
 }
 
-pub(super) fn notify_created(p: &Path, dir: bool) {
+pub(crate) fn notify_created(p: &Path, dir: bool) {
     let w = wide(&p.to_string_lossy());
     unsafe {
         SHChangeNotify(

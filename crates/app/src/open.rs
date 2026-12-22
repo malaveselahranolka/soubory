@@ -163,7 +163,12 @@ fn is_image(p: &Path) -> bool {
 /// The shell's folder inside a file (an archive, a library), if it has one.
 pub fn as_folder(p: &Path) -> Option<Loc> {
     let id = ShellId::parse(&p.to_string_lossy())?;
-    crate::shellns::is_folder(&id).then(|| Loc::Shell { name: p.file_name().map_or_else(|| id.name(), |n| n.to_string_lossy().into_owned()), id })
+    if !crate::shellns::is_folder(&id) {
+        return None;
+    }
+    // Its bar and path are there from the first frame.
+    crate::shellns::learn(&id);
+    Some(Loc::Shell { name: p.file_name().map_or_else(|| id.name(), |n| n.to_string_lossy().into_owned()), id })
 }
 
 /// "Procházet jako složku": an archive opens in fm whatever program its type belongs to.

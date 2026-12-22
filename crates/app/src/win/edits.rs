@@ -524,9 +524,6 @@ pub fn begin_rename(app: &mut App) {
         return;
     }
     let t = app.tab();
-    if !matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Recents) {
-        return;
-    }
     let Some(i) = t
         .sel
         .focus
@@ -536,7 +533,11 @@ pub fn begin_rename(app: &mut App) {
         return;
     };
     let e = &t.entries[i];
-    let name = e.name.clone();
+    let name = match crate::shellns::edit_name(app, i) {
+        Some(n) => n,
+        None if matches!(t.loc, Loc::Shell { .. } | Loc::Computer) => return,
+        None => e.name.clone(),
+    };
     let stem = if e.is_dir {
         name.encode_utf16().count()
     } else {
@@ -586,6 +587,9 @@ pub(super) fn commit_rename(app: &mut App, cancel: bool) {
 }
 
 pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
+    if crate::shellns::rename(app, i, &text) {
+        return;
+    }
     let old = app.tab().path_of(i);
     let old_name = app.tab().entries[i].name.clone();
     let new_name = text.trim_end().to_string();
