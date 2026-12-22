@@ -64,6 +64,13 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             SendMessageW(app.hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(l));
             SendMessageW(app.hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(l));
         }
+    } else if let Some((x, y)) = step.strip_prefix("dclick:").and_then(point) {
+        let l = LPARAM((((y * app.scale) as isize) << 16) | (x * app.scale) as isize);
+        for m in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, WM_LBUTTONUP] {
+            unsafe {
+                SendMessageW(app.hwnd, m, Some(WPARAM(1)), Some(l));
+            }
+        }
     } else if let Some((x, y)) = step.strip_prefix("mclick:").and_then(point) {
         app.middle_click(x, y);
     } else if let Some((a, b)) = step.strip_prefix("tabdrag:").and_then(|s| s.split_once('>')).and_then(|(a, b)| Some((point(a)?, point(b)?))) {
@@ -74,6 +81,10 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         let mut all = Vec::new();
         for_each_app(|a| all.push(a.tabs.iter().map(|t| t.loc.title()).collect::<Vec<_>>().join("|")));
         *log += &format!("windows {all:?}\n");
+    } else if step == "active" {
+        // Windows gives a test window no focus while someone works elsewhere.
+        app.active = true;
+        app.invalidate();
     } else if step == "ui" {
         let field = EDITS.with(|e| e.borrow().iter().filter(|x| x.owner == app.hwnd).map(|x| (x.kind as u8, x.hwnd)).collect::<Vec<_>>());
         let focus = focused(app);

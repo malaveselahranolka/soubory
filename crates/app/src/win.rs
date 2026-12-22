@@ -1955,7 +1955,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         g.resize(w, h);
                     }
                     if edit_of(app.hwnd, EditKind::Rename).is_some() {
-                        commit_rename(app, false);
+                        end_rename(app);
                     }
                     app.relayout();
                     paint_now(app);
@@ -1987,6 +1987,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_ACTIVATE => {
                 app.active = (wparam.0 & 0xFFFF) != WA_INACTIVE as usize;
+                activated();
                 app.invalidate();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2011,7 +2012,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let (ctrl, shift, _) = mods();
                 // Same for a click on an item (it would select or drag whatever moved there).
                 if renaming(app) && matches!(app.hit(x, y), Hit::Row(_) | Hit::Group(_) | Hit::Empty | Hit::ColRow(..) | Hit::ColEmpty(_)) {
-                    end_rename(app);
+                    // A name that cannot be used keeps its field: the click only says so.
+                    commit_rename(app, false);
                     // Nor does a double-click begun with it.
                     app.eat_dblclk = true;
                     return LRESULT(0);
@@ -2115,7 +2117,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let _ = ScreenToClient(hwnd, &mut p);
                 if msg == WM_MOUSEWHEEL {
                     if edit_of(app.hwnd, EditKind::Rename).is_some() {
-                        commit_rename(app, false);
+                        end_rename(app);
                     }
                     let (ctrl, _, _) = mods();
                     app.wheel(p.x as f32 / app.scale, p.y as f32 / app.scale, delta, ctrl);
@@ -2228,6 +2230,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     TIMER_PICK => crate::pick::tick(app),
                     crate::droptarget::TIMER => crate::droptarget::tick(app),
                     crate::address::TIMER => crate::address::tick(app),
+                    TIMER_SLOW => slow_tick(app),
                     crate::tabs::TIMER => crate::tabs::held(app),
                     _ => crate::shell::timer(app, wparam.0),
                 }

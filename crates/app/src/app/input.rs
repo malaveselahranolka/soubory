@@ -178,6 +178,7 @@ impl App {
     }
 
     pub fn mouse_down(&mut self, x: f32, y: f32, ctrl: bool, shift: bool) {
+        crate::win::slow_off();
         let h = self.hit(x, y);
         if self.palette.is_some() {
             match h {
@@ -197,6 +198,9 @@ impl App {
                 }
             }
             Hit::Row(i) => {
+                if !ctrl && !shift {
+                    crate::win::slow_press(self, i, x, y);
+                }
                 self.focus = Focus::Content;
                 let t = self.tab_mut();
                 if shift {
@@ -276,6 +280,9 @@ impl App {
             self.invalidate();
         } else {
             self.activate(h);
+            if matches!(h, Hit::Row(_)) {
+                crate::win::slow_release(self);
+            }
             if self.prefs.single_click && matches!(h, Hit::Row(_)) && !ctrl && !shift {
                 self.eat_dblclk = true;
                 self.double_click(x, y);
@@ -518,6 +525,7 @@ impl App {
             return true;
         }
         self.kb = true;
+        crate::win::slow_off();
         let n = self.tab().entries.len();
         let view = self.tab().view;
         let cols = if view.is_grid() { self.grid().cols as isize } else { 1 };

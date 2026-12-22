@@ -537,32 +537,35 @@ pub fn begin_rename(app: &mut App) {
     };
     let e = &t.entries[i];
     let name = e.name.clone();
-    let stem = if e.is_dir {
-        name.encode_utf16().count()
-    } else {
-        name.rfind('.')
-            .filter(|&k| k > 0)
-            .map(|k| name[..k].encode_utf16().count())
-            .unwrap_or(name.encode_utf16().count())
-    };
+    let stem = stem_len(&name, e.is_dir);
     app.tab_mut().sel.select_only(i);
     app.reveal_focus();
-    create_edit(app, EditKind::Rename, i, &name, (0, stem as i32));
+    create_edit(app, EditKind::Rename, i, &name, (0, stem));
     app.invalidate();
 }
 
 /// Commits an open rename (before anything reorders the list under it).
 pub fn end_rename(app: &mut App) {
-    if edit_of(app.hwnd, EditKind::Rename).is_some() {
-        commit_rename(app, false);
-    }
+    close_rename(app, false, false);
 }
 
-pub(super) fn commit_rename(app: &mut App, cancel: bool) {
+/// Enter, Esc, a click in the list. False: the name cannot be used and the field stays open.
+pub(super) fn commit_rename(app: &mut App, cancel: bool) -> bool {
+    close_rename(app, cancel, true)
+}
+
+fn close_rename(app: &mut App, cancel: bool, keep: bool) -> bool {
     let Some((h, row, path)) = rename_edit(app) else {
-        return;
+        return true;
     };
     let text = edit_text(h);
+    let bad = row.filter(|_| !cancel).and_then(|i| name_problem(app, i, text.trim_end()));
+    if let Some(msg) = &bad {
+        app.note(msg);
+        if keep {
+            return false;
+        }
+    }
     // Only take focus back when the edit still has it (not when the user clicked into search).
     let had_focus = unsafe { GetFocus() } == h;
     destroy_edit(app.hwnd, EditKind::Rename);
@@ -572,7 +575,7 @@ pub(super) fn commit_rename(app: &mut App, cancel: bool) {
         }
     }
     app.invalidate();
-    if !cancel {
+    if !cancel && bad.is_none() {
         match row {
             Some(i) => apply_rename(app, i, text),
             None if path.file_name().is_some_and(|n| *n != *text.trim_end()) => {
@@ -583,38 +586,201 @@ pub(super) fn commit_rename(app: &mut App, cancel: bool) {
     }
     // What waited for the field to close: search results, a re-sort by folder size.
     app.flush_deferred();
+    true
+}
+
+/// Why item `i` cannot be called `name`, as far as the window knows without asking the disk.
+fn name_problem(app: &App, i: usize, name: &str) -> Option<String> {
+    let t = app.tab();
+    if name.is_empty() || name == t.entries[i].name {
+        return None;
+    }
+    if let Err(e) = fm_fs::validate_name(name) {
+        return Some(e.to_string());
+    }
+    let same = |e: &crate::fsys::Entry| e.name.to_lowercase() == name.to_lowercase();
+    let taken = matches!(t.loc, Loc::Folder(_)) && t.entries.iter().enumerate().any(|(k, e)| k != i && same(e));
+    taken.then(|| format!("Položka s názvem „{name}“ už existuje."))
+}
+
+/// A file that would stop opening in its program under the new name.
+fn loses_type(old: &str, new: &str) -> bool {
+    let ext = |n: &str| Path::new(n).extension().map(|e| e.to_string_lossy().to_lowercase());
+    ext(old).is_some() && ext(old) != ext(new)
 }
 
 pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
     let old = app.tab().path_of(i);
-    let old_name = app.tab().entries[i].name.clone();
+    let (old_name, is_dir) = (app.tab().entries[i].name.clone(), app.tab().entries[i].is_dir);
     let new_name = text.trim_end().to_string();
     if new_name == old_name || new_name.is_empty() {
         return;
     }
-    match crate::shell::rename(&old, &new_name) {
-        Ok(()) => {
-            if let Some(parent) = old.parent() {
-                crate::undo::push(crate::undo::Op::Rename { from: old.clone(), to: parent.join(&new_name) });
-            }
-            if matches!(app.tab().loc, Loc::Folder(_)) {
-                app.reload(Some(&new_name));
-            } else {
-                let folders_first = app.prefs.folders_first;
-                let t = app.tab_mut();
-                t.entries[i].name = new_name.clone();
-                if let Some(f) = &mut t.entries[i].full {
-                    f.set_file_name(&new_name);
-                }
-                // Search and Recents patch the item in place: its sort place and group follow.
-                t.resort(folders_first);
-                app.reveal_focus();
-                if matches!(app.tab().loc, Loc::Search { .. }) {
-                    crate::search::after_rename(app, &old, &new_name);
-                }
+    if !is_dir && loses_type(&old_name, &new_name) && !confirm(app, "Pokud změníte příponu názvu souboru, nemusí jít soubor otevřít.\n\nChcete ji opravdu změnit?") {
+        return;
+    }
+    // The question ran a message loop: the row may have moved.
+    let Some(i) = (0..app.tab().entries.len()).find(|&k| app.tab().path_of(k) == old) else { return };
+    // Shown at once; a disk that takes its time, or refuses, is told apart below.
+    set_name(app, i, &new_name);
+    let (loc, from, name) = (app.tab().loc.clone(), old.clone(), new_name.clone());
+    crate::bg::run(app, move || crate::shell::rename_on_disk(&from, &name), move |app, r| renamed(app, loc, old, new_name, r));
+}
+
+fn set_name(app: &mut App, i: usize, name: &str) {
+    let e = &mut app.tab_mut().entries[i];
+    e.name = name.to_string();
+    if let Some(f) = &mut e.full {
+        f.set_file_name(name);
+    }
+}
+
+fn renamed(app: &mut App, loc: Loc, old: PathBuf, name: String, r: std::result::Result<(), String>) {
+    let new = old.with_file_name(&name);
+    if r.is_ok() {
+        crate::tags::renamed(&old, &new);
+        crate::undo::push(crate::undo::Op::Rename { from: old.clone(), to: new.clone() });
+    }
+    if app.tab().loc != loc {
+        if let Err(msg) = r {
+            app.note(&msg);
+        }
+        return;
+    }
+    let row = (0..app.tab().entries.len()).find(|&k| app.tab().path_of(k) == new);
+    match (r, row) {
+        (Ok(()), row) if matches!(loc, Loc::Folder(_)) => {
+            // Its new place in the order; the selection only if it is still on it.
+            let here = row.is_none() || row == app.tab().sel.focus;
+            app.reload(here.then_some(name.as_str()));
+        }
+        (Ok(()), _) => {
+            // Search and Recents patch the item in place: its sort place and group follow.
+            let folders_first = app.prefs.folders_first;
+            app.tab_mut().resort(folders_first);
+            app.reveal_focus();
+            if matches!(loc, Loc::Search { .. }) {
+                crate::search::after_rename(app, &old, &name);
             }
         }
-        Err(msg) => app.note(&msg),
+        (Err(msg), row) => {
+            app.note(&msg);
+            // The old name again, and the typed one back in the field to be corrected.
+            if let Some(i) = row {
+                if let Some(n) = old.file_name() {
+                    set_name(app, i, &n.to_string_lossy());
+                }
+                app.tab_mut().sel.select_only(i);
+                app.reveal_focus();
+                create_edit(app, EditKind::Rename, i, &name, (0, stem_len(&name, app.tab().entries[i].is_dir)));
+            }
+        }
+    }
+    app.invalidate();
+}
+
+/// Tab and Shift+Tab: this name is done, the next or previous item gets the field.
+fn rename_next(app: &mut App, back: bool) {
+    let Some((_, Some(i), _)) = rename_edit(app) else {
+        commit_rename(app, false);
+        return;
+    };
+    let next = if back { i.checked_sub(1) } else { Some(i + 1).filter(|&k| k < app.tab().entries.len()) };
+    let path = next.map(|k| app.tab().path_of(k));
+    if !commit_rename(app, false) {
+        return;
+    }
+    // By path: closing the field may have let the list move.
+    let Some(k) = path.and_then(|p| (0..app.tab().entries.len()).find(|&k| app.tab().path_of(k) == p)) else { return };
+    app.tab_mut().sel.select_only(k);
+    begin_rename(app);
+}
+
+/// F2 in the field: the name, the extension, all of it, and round again.
+fn next_part(h: HWND, stem: i32) {
+    let len = edit_text(h).encode_utf16().count() as i32;
+    let (mut a, mut b) = (0u32, 0u32);
+    unsafe {
+        SendMessageW(h, EM_GETSEL, Some(WPARAM(&mut a as *mut u32 as usize)), Some(LPARAM(&mut b as *mut u32 as isize)));
+        let (a, b) = part_after((a as i32, b as i32), stem, len);
+        SendMessageW(h, EM_SETSEL, Some(WPARAM(a as usize)), Some(LPARAM(b as isize)));
+    }
+}
+
+fn part_after(sel: (i32, i32), stem: i32, len: i32) -> (i32, i32) {
+    if stem >= len {
+        (0, len)
+    } else if sel == (0, stem) {
+        (stem + 1, len)
+    } else if sel == (stem + 1, len) {
+        (0, len)
+    } else {
+        (0, stem)
+    }
+}
+
+/// How much of a name renaming usually changes: all but the extension.
+fn stem_len(name: &str, is_dir: bool) -> i32 {
+    let dot = name.rfind('.').filter(|&k| k > 0 && !is_dir);
+    dot.map_or(name, |k| &name[..k]).encode_utf16().count() as i32
+}
+
+// ---- the slow second click ----------------------------------------------------------------------
+
+/// After the time of a double-click.
+pub const TIMER_SLOW: usize = 0xD0A4;
+
+thread_local! {
+    /// The pressed item, when a second click on its name would rename it.
+    static SLOW: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static ACTIVATED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The click that brings the window forward only does that.
+pub fn activated() {
+    ACTIVATED.with(|a| a.set(Some(std::time::Instant::now())));
+}
+
+/// Any press or key: a rename waiting for its time is off.
+pub fn slow_off() {
+    SLOW.with(|s| s.borrow_mut().take());
+}
+
+/// A press on row `i` before it changes the selection.
+pub fn slow_press(app: &App, i: usize, x: f32, y: f32) {
+    let t = app.tab();
+    let alone = t.sel.is(i) && t.sel.count() == 1 && !app.prefs.single_click;
+    let fresh = ACTIVATED.with(|a| a.get()).is_some_and(|a| a.elapsed() < std::time::Duration::from_millis(400));
+    let on_name = || {
+        let r = edit_rect(app, EditKind::Rename, i);
+        let icons = app.tab().view == crate::app::View::Icons;
+        let w = app.gfx().map_or(r.w, |g| g.measure(&t.entries[i].name, crate::gfx::Font::Body) + 8.0);
+        // In a list the rest of the row is for selecting and dragging, not the name.
+        r.contains(x, y) && (icons || x < r.x + w)
+    };
+    if alone && !fresh && app.focus == Focus::Content && on_name() {
+        SLOW.with(|s| *s.borrow_mut() = Some(t.path_of(i)));
+    }
+}
+
+/// The button is up on the same row: rename unless a second click makes it a double one.
+pub fn slow_release(app: &App) {
+    if SLOW.with(|s| s.borrow().is_some()) {
+        unsafe {
+            SetTimer(Some(app.hwnd), TIMER_SLOW, GetDoubleClickTime() + 50, None);
+        }
+    }
+}
+
+pub fn slow_tick(app: &mut App) {
+    unsafe {
+        let _ = KillTimer(Some(app.hwnd), TIMER_SLOW);
+    }
+    let Some(p) = SLOW.with(|s| s.borrow_mut().take()) else { return };
+    let t = app.tab();
+    let there = t.sel.count() == 1 && t.sel.focus.is_some_and(|f| t.sel.is(f) && f < t.entries.len() && t.path_of(f) == p);
+    if there && app.active && !app.busy() && !app.sheet_open() {
+        begin_rename(app);
     }
 }
 
@@ -677,7 +843,16 @@ pub(super) unsafe fn edit_proc_inner(
                         commit_rename(app, true);
                         return LRESULT(0);
                     }
-                    if is_char && (w.0 == 13 || w.0 == 27) {
+                    if !is_char && vk == VK_TAB {
+                        rename_next(app, mods().1);
+                        return LRESULT(0);
+                    }
+                    if !is_char && vk == VK_F2 {
+                        let is_dir = rename_edit(app).and_then(|e| e.1).is_some_and(|i| app.tab().entries[i].is_dir);
+                        next_part(h, stem_len(&edit_text(h), is_dir));
+                        return LRESULT(0);
+                    }
+                    if is_char && matches!(w.0, 9 | 13 | 27) {
                         return LRESULT(0);
                     }
                 }
@@ -733,7 +908,7 @@ pub(super) unsafe fn edit_proc_inner(
         }
         (WM_KILLFOCUS, EDIT_RENAME) => {
             let r = unsafe { DefSubclassProc(h, m, w, l) };
-            commit_rename(app, false);
+            end_rename(app);
             return r;
         }
         (WM_KILLFOCUS, EDIT_PALETTE) => {
@@ -894,6 +1069,57 @@ mod tests {
         for (vk, c, s, a) in [(VK_T, true, false, false), (VK_W, true, false, false), (VK_TAB, true, false, false), (VK_1, true, false, false), (VK_C, true, true, false), (VK_LEFT, false, false, true), (VK_UP, false, false, true), (VK_F5, false, false, false), (VK_F11, false, false, false), (VK_K, true, false, false)] {
             assert!(k(vk, c, s, a), "{vk:?}");
         }
+    }
+
+    #[test]
+    fn a_name_and_its_parts() {
+        assert_eq!((stem_len("Žlutý.kůň.docx", false), stem_len(".gitignore", false), stem_len("v1.2", true)), (9, 10, 4));
+        let mut s = (0, 9);
+        for want in [(10, 14), (0, 14), (0, 9)] {
+            s = part_after(s, 9, 14);
+            assert_eq!(s, want);
+        }
+        assert_eq!(part_after((3, 3), 9, 14), (0, 9));
+        assert_eq!(part_after((0, 4), 4, 4), (0, 4));
+        assert!(loses_type("a.txt", "a.docx") && loses_type("a.txt", "a") && loses_type("a.b.txt", "a.b"));
+        assert!(!loses_type("a.txt", "b.TXT") && !loses_type("a", "a.txt") && !loses_type(".gitignore", "x"));
+    }
+
+    #[test]
+    fn a_bad_name_is_told_before_the_disk_is_asked() {
+        let mut app = App::new(Loc::Folder(r"X:\a".into()));
+        let e = |n: &str| crate::fsys::Entry { name: n.into(), is_dir: false, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false };
+        app.tab_mut().entries = vec![e("a.txt"), e("Účet.txt")];
+        assert!(name_problem(&app, 0, "a?.txt").is_some());
+        assert!(name_problem(&app, 0, "účet.TXT").unwrap().contains("už existuje"));
+        // Only the case of its own name, nothing, or the same.
+        for n in ["A.txt", "", "a.txt", "b.txt"] {
+            assert_eq!(name_problem(&app, 0, n), None);
+        }
+    }
+
+    #[test]
+    fn a_rename_shows_at_once_and_comes_back_when_refused() {
+        let dir = std::env::temp_dir().join(format!("fm-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.txt", "b.txt", "z.txt"] {
+            std::fs::write(dir.join(n), "x").unwrap();
+        }
+        let mut app = App::new(Loc::Folder(dir.clone()));
+        app.offscreen = true;
+        app.reload(Some("a.txt"));
+        let names = |a: &App| a.tab().entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        apply_rename(&mut app, 0, "k.txt ".into());
+        assert_eq!(names(&app), ["b.txt", "k.txt", "z.txt"]);
+        assert_eq!(app.tab().sel.focus, Some(1));
+        assert!(dir.join("k.txt").exists());
+        // Taken on the disk though the window does not know yet.
+        std::fs::write(dir.join("nový.txt"), "x").unwrap();
+        apply_rename(&mut app, 2, "nový.txt".into());
+        assert_eq!(names(&app), ["b.txt", "k.txt", "z.txt"]);
+        assert!(app.status_note.as_ref().unwrap().0.contains("už existuje"));
+        assert!(dir.join("z.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

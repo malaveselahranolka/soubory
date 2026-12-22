@@ -254,6 +254,13 @@ pub fn file_op_sync(owner: HWND, paths: &[PathBuf], dest: Option<&Path>, op: Op)
 }
 
 pub fn rename(old: &Path, new_name: &str) -> std::result::Result<(), String> {
+    rename_on_disk(old, new_name)?;
+    crate::tags::renamed(old, &old.with_file_name(new_name));
+    Ok(())
+}
+
+/// [`rename`] without the tags, which live on the UI thread: this may wait for the disk.
+pub fn rename_on_disk(old: &Path, new_name: &str) -> std::result::Result<(), String> {
     fm_fs::validate_name(new_name).map_err(|e| e.to_string())?;
     let Some(parent) = old.parent() else {
         return Err("Kořen disku nelze přejmenovat.".into());
@@ -283,7 +290,6 @@ pub fn rename(old: &Path, new_name: &str) -> std::result::Result<(), String> {
             Some(b.as_ptr() as *const c_void),
         );
     }
-    crate::tags::renamed(old, &new);
     Ok(())
 }
 
@@ -292,10 +298,19 @@ pub fn new_folder(app: &mut App) {
         app.note("Tady nelze vytvořit složku.");
         return;
     };
-    match fm_fs::create_new_dir(&dir, "Nová složka") {
+    let to = dir.clone();
+    crate::bg::run(app, move || fm_fs::create_new_dir(&to, "Nová složka"), move |app, made| folder_made(app, &dir, made));
+}
+
+fn folder_made(app: &mut App, dir: &Path, made: std::io::Result<PathBuf>) {
+    match made {
         Ok(p) => {
             notify_created(&p, true);
             crate::undo::push(crate::undo::Op::Created(vec![p.clone()]));
+            // A slow disk: the user went elsewhere meanwhile.
+            if app.tab().loc.folder() != Some(dir) {
+                return;
+            }
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
             if app.tab().view == View::Columns || app.tab().view == View::Gallery {
                 app.set_view(View::List);
