@@ -80,6 +80,8 @@ pub struct Tab {
     pub icon_idx: Vec<i32>,
     pub sel: Selection,
     pub scroll: f32,
+    /// List view: sideways scroll when the columns are wider than the window.
+    pub scroll_x: f32,
     pub hist: History<(Loc, Option<String>)>,
     pub view: View,
     pub sort: SortKey,
@@ -121,6 +123,7 @@ impl Tab {
             icon_idx: Vec::new(),
             sel: Selection::new(0),
             scroll: 0.0,
+            scroll_x: 0.0,
             hist: History::default(),
             view,
             sort: SortKey::Name,
@@ -235,6 +238,8 @@ pub enum Hit {
     Settings(u16),
     /// The picker's bottom bar (pick.rs codes).
     Pick(u8),
+    /// A scroll bar, thumb or track.
+    Scroll(crate::scroll::Area),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -256,14 +261,38 @@ pub enum Drag {
         keep: Vec<usize>,
     },
     /// Pressed on an item: a drag starts past 4 px. The item is the focus, which every list
-    /// replacement carries along (by path or shell ID), never a row number.
+    /// replacement carries along (by path or shell ID), never a row number. Beside the name the
+    /// drag is a rubber band that keeps the items of `band`.
     Pending {
         at: (f32, f32),
+        band: Option<Vec<usize>>,
+        up: Release,
     },
     /// Dragging items out (SHDoDragDrop's modal loop): the rows must not move under a drop
     /// back into this window.
     Out,
     Slider,
+    /// A scroll bar's thumb, held `grab` from its start.
+    Scroll {
+        area: crate::scroll::Area,
+        grab: f32,
+    },
+    /// The track of a scroll bar held down: pages on until the thumb is under the pointer.
+    Page {
+        area: crate::scroll::Area,
+        down: bool,
+        next: Instant,
+    },
+}
+
+/// What a press on an already selected item does to the selection once the button is up without a
+/// drag: until then the whole selection may be dragged, also with Ctrl (copy) or Shift (move) held.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Release {
+    Nothing,
+    SelectOnly,
+    Toggle,
+    Extend { ctrl: bool },
 }
 
 /// The user's settings. One set for all windows ([`crate::prefs::change`]), except the icon size
@@ -328,6 +357,10 @@ pub struct App {
     pub cur: usize,
     pub side_rows: Vec<Row>,
     pub side_scroll: f32,
+    /// The preview panel's scroll, and its content's height at the last paint.
+    pub preview_scroll: f32,
+    pub preview_h: f32,
+    pub bars: crate::scroll::State,
     pub sidebar_w: f32,
     /// Width of Windows' caption buttons at the top right (DIPs), kept free of toolbar items.
     pub caption_w: f32,
@@ -395,6 +428,9 @@ impl App {
             cur: 0,
             side_rows: sidebar::build(&prefs),
             side_scroll: 0.0,
+            preview_scroll: 0.0,
+            preview_h: 0.0,
+            bars: Default::default(),
             sidebar_w: DEFAULT_SIDEBAR,
             caption_w: 3.0 * layout::CAPTION_W,
             top_inset: 0.0,
@@ -462,6 +498,14 @@ impl App {
         self.clamp_scroll();
         // A taller window may fit the whole sidebar again; Koš then goes back to the bottom.
         self.side_scroll = self.side_scroll.clamp(0.0, (crate::paint::sidebar_height(self) - self.lay.sidebar.h).max(0.0));
+    }
+
+    pub fn icon_size(&self) -> f32 {
+        self.prefs.icon_size
+    }
+
+    pub fn set_icon_size(&mut self, px: f32) {
+        self.prefs.icon_size = px.clamp(32.0, 256.0);
     }
 
     /// The sidebar's width now: the content keeps its minimum in a narrow window.
@@ -1008,19 +1052,25 @@ impl App {
     /// Items whose rows intersect the view, in order.
     pub fn visible_items(&self) -> std::ops::Range<usize> {
         let b = self.lay.body;
-        let n = self.tab().entries.len();
-        // Rows only move down with the index, so both ends are binary searches.
-        let first_true = |pred: &dyn Fn(usize) -> bool| {
-            let (mut lo, mut hi) = (0, n);
+        if self.tab().view == View::Gallery {
+            return self.items_from(|r| r.r() > b.x, |r| r.x >= b.r());
+        }
+        self.items_from(|r| r.b() > b.y, |r| r.y >= b.b())
+    }
+
+    /// The items from the first whose rect is `in_` up to the first that is `out`. Rects only move
+    /// down (in the gallery's strip right) with the index, so both ends are binary searches.
+    fn items_from(&self, in_: impl Fn(Rect) -> bool, out: impl Fn(Rect) -> bool) -> std::ops::Range<usize> {
+        let first_true = |pred: &dyn Fn(Rect) -> bool| {
+            let (mut lo, mut hi) = (0, self.tab().entries.len());
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                if pred(mid) { hi = mid } else { lo = mid + 1 }
+                if pred(self.item_rect(mid)) { hi = mid } else { lo = mid + 1 }
             }
             lo
         };
-        let lo = first_true(&|i| self.item_rect(i).b() > b.y);
-        let hi = first_true(&|i| self.item_rect(i).y >= b.b());
-        lo..hi.max(lo)
+        let lo = first_true(&in_);
+        lo..first_true(&out).max(lo)
     }
 
     /// Row rectangle in list view, or in the active column of column view.
@@ -1031,7 +1081,7 @@ impl App {
             let x = crate::views::col_x(self, self.tab().cols_left.len());
             return Rect::new(x, y, layout::COL_W, layout::ROW_H);
         }
-        Rect::new(b.x, self.content_y0() + self.geo().pos(i).0, b.w, layout::ROW_H)
+        Rect::new(b.x - self.tab().scroll_x, self.content_y0() + self.geo().pos(i).0, crate::paint::list_width(self), layout::ROW_H)
     }
 
     pub fn grid(&self) -> layout::Grid {
@@ -1053,8 +1103,9 @@ impl App {
         match self.tab().view {
             View::Icons | View::Tiles => 16.0 + self.geo().height(),
             View::Gallery => crate::views::strip_width(self),
-            View::List => self.geo().height() + 8.0,
-            View::Columns => n as f32 * layout::ROW_H + 8.0,
+            // A free row at the end, where the folder itself can be reached.
+            View::List => self.geo().height() + 8.0 + layout::ROW_H,
+            View::Columns => crate::views::column_height(n),
         }
     }
 
@@ -1068,8 +1119,10 @@ impl App {
 
     pub fn clamp_scroll(&mut self) {
         let max = (self.content_height() - self.viewport()).max(0.0);
+        let across = (crate::paint::list_width(self) - self.lay.body.w).max(0.0);
         let t = self.tab_mut();
         t.scroll = t.scroll.clamp(0.0, max);
+        t.scroll_x = t.scroll_x.clamp(0.0, across);
     }
 
     pub fn item_rect(&self, i: usize) -> Rect {
@@ -1139,7 +1192,7 @@ impl App {
                     _ => None,
                 }
             }
-            View::Gallery => (0..t.entries.len()).find(|&i| crate::views::strip_tile(self, i).contains(x, y)),
+            View::Gallery => self.items_from(|r| r.r() > x, |r| r.x > x).find(|&i| self.item_rect(i).contains(x, y)),
             View::Columns => {
                 let cx = crate::views::col_x(self, t.cols_left.len());
                 if x < cx || x >= cx + layout::COL_W {
@@ -1157,7 +1210,12 @@ impl App {
     }
 
     pub fn items_in(&self, band: &Rect) -> Vec<usize> {
-        (0..self.tab().entries.len()).filter(|&i| self.item_rect(i).inset(layout::INSET, 2.0).intersects(band)).collect()
+        let near = if self.tab().view == View::Gallery {
+            self.items_from(|r| r.r() > band.x, |r| r.x > band.r())
+        } else {
+            self.items_from(|r| r.b() > band.y, |r| r.y > band.b())
+        };
+        near.filter(|&i| self.item_rect(i).inset(layout::INSET, 2.0).intersects(band)).collect()
     }
 
     pub fn page_rows(&self) -> isize {

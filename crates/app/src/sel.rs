@@ -178,7 +178,9 @@ impl TypeSelect {
     pub fn find(prefix: &str, names: &[&str], current: Option<usize>) -> Option<usize> {
         let p = fm_fs::fold(prefix);
         let chars: Vec<char> = p.chars().collect();
-        let cycling = chars.len() > 1 && chars.iter().all(|c| *c == chars[0]);
+        // The first letter already moves on: typed again after a pause it is a new search, which
+        // would otherwise find the current item once more.
+        let cycling = !chars.is_empty() && chars.iter().all(|c| *c == chars[0]);
         let (needle, start) = if cycling {
             (chars[0].to_string(), current.map(|c| c + 1).unwrap_or(0))
         } else {
@@ -239,6 +241,10 @@ mod tests {
         assert_eq!(TypeSelect::find("bo", &names, None), Some(2));
         assert_eq!(TypeSelect::find("ca", &names, None), Some(3)); // diacritics folded
         assert_eq!(TypeSelect::find("bb", &names, Some(1)), Some(2)); // cycle
+        assert_eq!(TypeSelect::find("b", &names, Some(1)), Some(2), "the same letter after a pause");
+        assert_eq!(TypeSelect::find("b", &names, Some(2)), Some(1));
+        assert_eq!(TypeSelect::find("a", &names, Some(0)), Some(0), "the only match stays");
+        assert_eq!(TypeSelect::find("be", &names, Some(1)), Some(1), "a longer prefix keeps its item");
         assert_eq!(TypeSelect::find("x", &names, None), None);
         let mut t = TypeSelect::default();
         let t0 = Instant::now();

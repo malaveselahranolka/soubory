@@ -1261,6 +1261,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             }
             batch_fields(app);
             app.invalidate();
+        } else if crate::devlist::step(app, step, &mut log) {
         } else if step == "batchok" {
             crate::batch::apply(app);
         } else if step == "selall" {
@@ -1627,7 +1628,13 @@ pub fn new_window(app: &App) {
 
 // ---- painting ------------------------------------------------------------------------------------------
 
+/// One frame now (devlist.rs measures it).
+pub fn paint_for_dev(app: &mut App) {
+    paint_now(app);
+}
+
 fn paint_now(app: &mut App) {
+    crate::scroll::step(app);
     let Some(mut g) = app.gfx.take() else { return };
     if !g.has_device() {
         let (w, h) = (
@@ -1822,6 +1829,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     return LRESULT(0);
                 }
                 app.hover = Hit::None;
+                app.bars_left();
                 app.invalidate();
                 LRESULT(0)
             }
@@ -1831,6 +1839,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 paint_now(app);
                 let _ = EndPaint(hwnd, &ps);
                 crate::uia::after_paint(app);
+                if crate::scroll::wants_frame(app) {
+                    app.invalidate();
+                }
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -2016,8 +2027,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     if edit_of(app.hwnd, EditKind::Rename).is_some() {
                         commit_rename(app, false);
                     }
-                    let (ctrl, _, _) = mods();
-                    app.wheel(p.x as f32 / app.scale, p.y as f32 / app.scale, delta, ctrl);
+                    let (ctrl, shift, _) = mods();
+                    let (x, y) = (p.x as f32 / app.scale, p.y as f32 / app.scale);
+                    if shift && !ctrl && !app.sheet_open() {
+                        app.wheel_at(x, y, -delta, true);
+                    } else {
+                        app.wheel(x, y, delta, ctrl);
+                    }
+                } else if !app.sheet_open() {
+                    app.wheel_at(p.x as f32 / app.scale, p.y as f32 / app.scale, delta, true);
                 }
                 LRESULT(0)
             }
@@ -2120,6 +2138,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
                     TIMER_PICK => crate::pick::tick(app),
+                    crate::scroll::TIMER_BARS => {
+                        let _ = KillTimer(Some(hwnd), crate::scroll::TIMER_BARS);
+                        app.invalidate();
+                    }
+                    crate::scroll::TIMER_HOLD => app.hold_tick(),
                     crate::droptarget::TIMER => crate::droptarget::tick(app),
                     _ => crate::shell::timer(app, wparam.0),
                 }

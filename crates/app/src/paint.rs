@@ -135,6 +135,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
         crate::views::paint_inspector(app, c, &t, p);
     }
     drop_highlight(app, c, &t);
+    crate::scroll::paint(app, c, &t);
     status(app, c, &t);
     crate::pick::paint(app, c, &t);
     crate::batch::paint(app, c, &t);
@@ -767,7 +768,13 @@ pub fn list_cols(app: &App) -> Vec<(Col, f32)> {
 
 fn col_layout(app: &App) -> Vec<(Col, f32, f32)> {
     let b = app.lay.body;
-    layout::columns(b.x, b.w, &list_cols(app))
+    layout::columns(b.x - app.tab().scroll_x, b.w, &list_cols(app))
+}
+
+/// The list's rows: at least the view's width, more when its columns need it.
+pub fn list_width(app: &App) -> f32 {
+    let cols: f32 = layout::columns(0.0, app.lay.body.w, &list_cols(app)).iter().map(|c| c.2).sum();
+    (cols + 2.0 * INSET).max(app.lay.body.w)
 }
 
 pub fn name_col_width(app: &App) -> f32 {

@@ -1,0 +1,63 @@
+//! `--dev-keys` steps for the list (scripts/dev only). They post window messages to fm's own
+//! window or call its handlers; the system's mouse and keyboard are never touched.
+use crate::app::{App, Drag};
+use std::time::Instant;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// `wheel:DELTA:X:Y`, `hwheel:…`, `down:X:Y`, `move:X:Y`, `up:X:Y` (DIPs), `state`, and `perf:N`
+/// (N frames, each scrolled a row further) or `frame`. False when the step is not one of these.
+pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
+    let mut it = step.split(':');
+    let name = it.next().unwrap_or("");
+    let v: Vec<f32> = it.filter_map(|p| p.parse().ok()).collect();
+    let at = |x: f32, y: f32| LPARAM((((y * app.scale) as i32 as u32) << 16 | ((x * app.scale) as i32 as u32 & 0xFFFF)) as i32 as isize);
+    let send = |m: u32, w: usize, l: LPARAM| unsafe {
+        SendMessageW(app.hwnd, m, Some(WPARAM(w)), Some(l));
+    };
+    match (name, v.as_slice()) {
+        ("wheel" | "hwheel", [d, x, y]) => {
+            let p = crate::win::to_screen(app, *x, *y);
+            let l = LPARAM(((p.y as u32) << 16 | (p.x as u32 & 0xFFFF)) as i32 as isize);
+            send(if name == "wheel" { WM_MOUSEWHEEL } else { WM_MOUSEHWHEEL }, ((*d as i32 as u32) << 16) as usize, l);
+        }
+        ("down", [x, y]) => send(WM_LBUTTONDOWN, 1, at(*x, *y)),
+        // Never a real drag out: without a button held, OLE would drop at the user's own pointer.
+        ("move", [x, y]) if matches!(app.drag, Drag::Pending { at, band: None, .. } if (x - at.0).hypot(y - at.1) > 4.0) => {
+            app.drag = Drag::None;
+            app.pressed = crate::app::Hit::None;
+            *log += &format!("would drag {} items out\n", app.tab().sel.count());
+        }
+        ("move", [x, y]) => send(WM_MOUSEMOVE, 1, at(*x, *y)),
+        ("up", [x, y]) => send(WM_LBUTTONUP, 0, at(*x, *y)),
+        ("state", _) => {
+            let t = app.tab();
+            let drag = match app.drag {
+                Drag::None => "none",
+                Drag::Band { .. } => "band",
+                Drag::Pending { .. } => "pending",
+                Drag::Scroll { .. } => "thumb",
+                Drag::Page { .. } => "page",
+                _ => "other",
+            };
+            *log += &format!("view {:?} scroll {:.2} across {:.2}/{:.2} selected {} drag {drag} hover {:?} sidebar {} animations {} body {:?}\n", t.view, t.scroll, t.scroll_x, t.col_scroll, t.sel.count(), app.hover, app.sidebar_on, crate::theme::animations_enabled(), app.lay.body);
+        }
+        // One frame alone: a glide or fade seen step by step.
+        ("frame", _) => crate::win::paint_for_dev(app),
+        ("perf", [n]) => {
+            let mut ms: Vec<f32> = (0..*n as usize)
+                .map(|_| {
+                    let s = Instant::now();
+                    app.tab_mut().scroll += crate::layout::ROW_H;
+                    app.clamp_scroll();
+                    crate::win::paint_for_dev(app);
+                    s.elapsed().as_secs_f32() * 1000.0
+                })
+                .collect();
+            ms.sort_by(f32::total_cmp);
+            *log += &format!("frames {} median {:.2} ms worst {:.2} ms\n", ms.len(), ms[ms.len() / 2], ms[ms.len() - 1]);
+        }
+        _ => return false,
+    }
+    true
+}

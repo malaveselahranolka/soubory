@@ -43,6 +43,17 @@ fn active_index(app: &App) -> usize {
     app.tab().cols_left.len()
 }
 
+/// A column's content: its rows and a free one at the end.
+pub fn column_height(n: usize) -> f32 {
+    (n + 1) as f32 * ROW_H + 8.0
+}
+
+/// All columns side by side, with the one right of the active column (or the preview there).
+pub fn columns_width(app: &App) -> f32 {
+    let right = if app.tab().col_right.is_some() { COL_W } else { PREVIEW_MIN };
+    (active_index(app) + 1) as f32 * COL_W + right
+}
+
 /// Keeps the active column and whatever is right of it on screen.
 pub fn reveal_columns(app: &mut App) {
     let b = app.lay.body;
@@ -246,24 +257,6 @@ pub fn column_click(app: &mut App, k: usize, row: Option<usize>) {
     sync_columns(app);
 }
 
-/// Mouse wheel over a column scrolls that column.
-pub fn column_wheel(app: &mut App, x: f32, step: f32) {
-    let body = app.lay.body;
-    let k = ((x - body.x + app.tab().col_scroll) / COL_W).floor().max(0.0) as usize;
-    let active = active_index(app);
-    let max = |n: usize| (n as f32 * ROW_H + 8.0 - body.h).max(0.0);
-    let t = app.tab_mut();
-    if k < active {
-        let p = &mut t.cols_left[k];
-        p.scroll = (p.scroll - step).clamp(0.0, max(p.entries.len()));
-    } else if k == active {
-        t.scroll -= step;
-        app.clamp_scroll();
-    } else if let Some(p) = &mut t.col_right {
-        p.scroll = (p.scroll - step).clamp(0.0, max(p.entries.len()));
-    }
-}
-
 // ---- column painting --------------------------------------------------------------------------------------
 
 fn sel_colors(app: &App, t: &Theme) -> (Color, Color) {
@@ -438,11 +431,8 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
         c.text(&kind_and_size(&e), cap.cut_top(28.0).top(20.0), Font::Small, t.ink2, Align::Center);
     }
     c.push_clip(strip);
-    for i in 0..n {
+    for i in app.visible_items() {
         let r = strip_tile(app, i);
-        if r.r() < strip.x || r.x > strip.r() {
-            continue;
-        }
         let e = app.tab().entries[i].clone();
         let selected = app.tab().sel.is(i);
         let path = app.tab().path_of(i);
@@ -507,7 +497,9 @@ fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e
 
 pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry, column: bool) {
     let pad = 20.0;
-    let inner = r.inset(pad, pad);
+    // The panel scrolls when its content is taller; the column shows what fits.
+    let scroll = if column { 0.0 } else { app.preview_scroll };
+    let inner = r.inset(pad, pad).offset(0.0, -scroll);
     if inner.w < 60.0 {
         return;
     }
@@ -546,7 +538,7 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
         rows.push(("Stav", "Jen online (OneDrive)".into()));
     }
     for (label, value) in rows {
-        if value.is_empty() || y + 18.0 > inner.b() {
+        if value.is_empty() || (column && y + 18.0 > inner.b()) {
             continue;
         }
         let lw = 76.0;
@@ -554,6 +546,10 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
         let value = if label == "Umístění" { c.fit_path(&value, Font::Small, inner.w - lw) } else { value };
         c.text(&value, Rect::new(inner.x + lw, y, inner.w - lw, 18.0), Font::Small, t.ink, Align::End);
         y += 20.0;
+    }
+    if !column {
+        app.preview_h = y - inner.y + 2.0 * pad;
+        app.preview_scroll = scroll.min((app.preview_h - r.h).max(0.0));
     }
 }
 
@@ -572,6 +568,7 @@ fn group_digits(n: u64) -> String {
 /// Inspector pane (Ctrl+Shift+P): the focused item, or the current folder.
 pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
     c.vline(r.x, r.y, r.b(), t.edge);
+    c.push_clip(r);
     let tab = app.tab();
     let item = tab.sel.focus.filter(|&f| tab.sel.is(f)).or(tab.sel.first()).map(|i| (tab.path_of(i), tab.entries[i].clone()));
     match item {
@@ -596,6 +593,7 @@ pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
             }
         }
     }
+    c.pop_clip();
 }
 
 #[cfg(test)]

@@ -51,6 +51,9 @@ impl App {
         if self.sidebar_on && l.side_resize.contains(x, y) {
             return Hit::SideResize;
         }
+        if let Some(a) = crate::scroll::hit(self, x, y) {
+            return Hit::Scroll(a);
+        }
         if self.sidebar_on && l.sidebar.contains(x, y) {
             return crate::paint::side_row_at(self, x, y)
                 .map(Hit::SideRow)
@@ -83,7 +86,8 @@ impl App {
             if let Some(g) = self.group_header_at(x, y) {
                 return Hit::Group(g);
             }
-            return self.item_at(x, y).map(Hit::Row).unwrap_or(Hit::Empty);
+            let i = self.item_at(x, y).filter(|&i| self.tab().view != View::List || x < self.row_rect(i).r() - crate::scroll::GUTTER);
+            return i.map(Hit::Row).unwrap_or(Hit::Empty);
         }
         Hit::None
     }
@@ -91,6 +95,7 @@ impl App {
     // ---- mouse --------------------------------------------------------------------------------
 
     pub fn mouse_move(&mut self, x: f32, y: f32) {
+        self.bars_near(x, y);
         match &mut self.drag {
             Drag::Sidebar { start_x, start_w } => {
                 let w = (*start_w + x - *start_x).clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX.min((self.w - layout::CONTENT_MIN).max(layout::SIDEBAR_MIN)));
@@ -104,13 +109,23 @@ impl App {
             Drag::Band { now, .. } => {
                 *now = (x, y);
                 self.update_band();
-                self.autoscroll(y);
+                crate::scroll::hold_band(self, x, y);
                 self.invalidate();
                 return;
             }
-            Drag::Pending { at } => {
+            Drag::Pending { at, band, .. } => {
+                let (at, band) = (*at, band.take());
                 let (dx, dy) = (x - at.0, y - at.1);
-                if dx * dx + dy * dy > 16.0 {
+                if dx * dx + dy * dy <= 16.0 {
+                    if let Drag::Pending { band: b, .. } = &mut self.drag {
+                        *b = band;
+                    }
+                } else if let Some(keep) = band {
+                    // The press selected the row; the band starts from what was selected before.
+                    self.pressed = Hit::Empty;
+                    self.begin_band(at, keep);
+                    self.mouse_move(x, y);
+                } else {
                     self.drag = Drag::None;
                     let Some(i) = self.tab().sel.focus else { return };
                     crate::shell::drag_out(self, i);
@@ -124,6 +139,8 @@ impl App {
                 crate::paint::slider_set(self, x);
                 return;
             }
+            Drag::Scroll { .. } => return self.bar_drag(x, y),
+            Drag::Page { .. } => return,
             Drag::Out => return,
             Drag::None => {}
         }
@@ -134,12 +151,13 @@ impl App {
         }
     }
 
-    pub(super) fn update_band(&mut self) {
+    pub fn update_band(&mut self) {
         if let Drag::Band { .. } = &self.drag {
             let band = self.band_rect().unwrap();
-            let Drag::Band { keep, .. } = &self.drag else {
+            let Drag::Band { keep, now, .. } = &mut self.drag else {
                 return;
             };
+            *now = self.bars.mouse;
             let keep = keep.clone();
             let items = self.items_in(&band);
             self.tab_mut().sel.set_many(items, &keep);
@@ -150,27 +168,39 @@ impl App {
     /// Rubber band in window coordinates.
     pub fn band_rect(&self) -> Option<Rect> {
         match &self.drag {
-            Drag::Band { origin, now, .. } => Some(Rect::from_points(
-                (origin.0, origin.1 - self.tab().scroll),
-                *now,
-            )),
+            Drag::Band { origin, now, .. } => {
+                let (sx, sy) = self.band_offset();
+                Some(Rect::from_points((origin.0 - sx, origin.1 - sy), *now))
+            }
             _ => None,
         }
     }
 
-    pub(super) fn autoscroll(&mut self, y: f32) {
-        let b = self.lay.body;
-        let d = if y < b.y {
-            y - b.y
-        } else if y > b.b() {
-            y - b.b()
-        } else {
-            0.0
-        };
-        if d != 0.0 {
-            self.tab_mut().scroll += d.clamp(-40.0, 40.0);
-            self.clamp_scroll();
+    /// How far the content is scrolled under a band, both ways.
+    fn band_offset(&self) -> (f32, f32) {
+        let t = self.tab();
+        match t.view {
+            View::Gallery => (t.scroll, 0.0),
+            View::Columns => (t.col_scroll, t.scroll),
+            View::List => (t.scroll_x, t.scroll),
+            _ => (0.0, t.scroll),
         }
+    }
+
+    /// The origin is kept in content space so it scrolls with the items.
+    fn begin_band(&mut self, at: (f32, f32), keep: Vec<usize>) {
+        let (sx, sy) = self.band_offset();
+        self.drag = Drag::Band { origin: (at.0 + sx, at.1 + sy), now: at, keep };
+    }
+
+    /// The part of row `i` that is the item itself: icon and name. In the list the rest of the row
+    /// selects on a click too, but a drag from there is a rubber band.
+    fn on_name(&self, i: usize, x: f32) -> bool {
+        if self.tab().view != View::List {
+            return true;
+        }
+        let w = self.gfx().map_or(f32::MAX, |g| g.measure(self.tab().entries[i].shown(self.prefs.show_ext), crate::gfx::Font::Body));
+        x < self.row_rect(i).x + layout::INSET + 28.0 + w.min(crate::paint::name_col_width(self) - 36.0) + 6.0
     }
 
     pub fn mouse_down(&mut self, x: f32, y: f32, ctrl: bool, shift: bool) {
@@ -194,19 +224,31 @@ impl App {
             }
             Hit::Row(i) => {
                 self.focus = Focus::Content;
-                let t = self.tab_mut();
-                if shift {
-                    t.sel.extend_to(i, ctrl);
-                } else if ctrl {
-                    t.sel.toggle(i);
-                } else if !t.sel.is(i) {
-                    t.sel.select_only(i);
-                } else {
-                    t.sel.focus = Some(i);
+                let was = self.tab().sel.is(i);
+                // A selected row carries the selection from anywhere, as in Explorer.
+                let band = (!was && !self.on_name(i, x)).then(|| if ctrl || shift { self.tab().sel.indices() } else { Vec::new() });
+                let sel = &mut self.tab_mut().sel;
+                let up = match (was, shift, ctrl) {
+                    (true, true, _) => Release::Extend { ctrl },
+                    (true, false, true) => Release::Toggle,
+                    (true, false, false) => Release::SelectOnly,
+                    (false, true, _) => {
+                        sel.extend_to(i, ctrl);
+                        Release::Nothing
+                    }
+                    (false, false, true) => {
+                        sel.toggle(i);
+                        Release::Nothing
+                    }
+                    (false, false, false) => {
+                        sel.select_only(i);
+                        Release::Nothing
+                    }
+                };
+                if was {
+                    sel.focus = Some(i);
                 }
-                if !shift && !ctrl {
-                    self.drag = Drag::Pending { at: (x, y) };
-                }
+                self.drag = Drag::Pending { at: (x, y), band, up };
             }
             Hit::Empty => {
                 self.focus = Focus::Content;
@@ -218,13 +260,7 @@ impl App {
                 if keep.is_empty() {
                     self.tab_mut().sel.clear();
                 }
-                // The origin is kept in content space so it scrolls with the items.
-                let sy = self.tab().scroll;
-                self.drag = Drag::Band {
-                    origin: (x, y + sy),
-                    now: (x, y),
-                    keep,
-                };
+                self.begin_band((x, y), keep);
             }
             Hit::Group(g) => {
                 // Explorer: a header click selects its group (Ctrl adds it).
@@ -239,13 +275,19 @@ impl App {
                     t.sel.focus = Some(gr.start);
                 }
             }
-            Hit::ColRow(k, r) => crate::views::column_click(self, k, Some(r)),
+            Hit::ColRow(k, r) => {
+                crate::views::column_click(self, k, Some(r));
+                // Its column is the active one now: the press goes on as on any row there.
+                self.pressed = Hit::Row(r);
+                self.drag = Drag::Pending { at: (x, y), band: None, up: Release::Nothing };
+            }
             Hit::ColEmpty(k) => crate::views::column_click(self, k, None),
             Hit::IconSlider => {
                 self.drag = Drag::Slider;
                 crate::paint::slider_set(self, x);
             }
             Hit::Search => crate::win::focus_search(self),
+            Hit::Scroll(a) => return self.bar_down(a, x, y, shift),
             _ => {}
         }
         crate::pick::clamp(self);
@@ -257,11 +299,17 @@ impl App {
         let was = std::mem::replace(&mut self.drag, Drag::None);
         let h = self.hit(x, y);
         let pressed = std::mem::take(&mut self.pressed);
-        if let (Drag::Pending { .. }, Some(f)) = (was, self.tab().sel.focus) {
-            // Plain click on an already selected item collapses the selection to it.
-            if !ctrl && !shift {
-                self.tab_mut().sel.select_only(f);
+        if let (Drag::Pending { up, .. }, Some(f)) = (was, self.tab().sel.focus) {
+            // No drag came of it: a click on an already selected item changes the selection now.
+            let sel = &mut self.tab_mut().sel;
+            match up {
+                Release::Nothing => {}
+                Release::SelectOnly => sel.select_only(f),
+                Release::Toggle => sel.toggle(f),
+                Release::Extend { ctrl } => sel.extend_to(f, ctrl),
             }
+            crate::pick::clamp(self);
+            crate::views::sync_columns(self);
         }
         if h != pressed {
             self.invalidate();
@@ -402,7 +450,20 @@ impl App {
     }
 
     pub fn right_click(&mut self, x: f32, y: f32, screen: POINT) {
-        match self.hit(x, y) {
+        let mut h = self.hit(x, y);
+        // Another column becomes the active one first, with the item (or nothing) selected in it.
+        match h {
+            Hit::ColRow(k, r) => {
+                crate::views::column_click(self, k, Some(r));
+                h = Hit::Row(r);
+            }
+            Hit::ColEmpty(k) => {
+                crate::views::column_click(self, k, None);
+                h = Hit::Empty;
+            }
+            _ => {}
+        }
+        match h {
             Hit::Row(i) => {
                 if !self.tab().sel.is(i) {
                     self.tab_mut().sel.select_only(i);
@@ -434,33 +495,10 @@ impl App {
         if self.batch.is_some() {
             return;
         }
-        if ctrl && self.tab().view == View::Icons {
-            self.prefs.icon_size =
-                (self.prefs.icon_size + delta.signum() * 16.0).clamp(32.0, 256.0);
-            self.relayout();
-            self.invalidate();
-            return;
+        if ctrl {
+            return self.zoom(x, y, delta);
         }
-        let lines = crate::win::wheel_lines() as f32;
-        let step = delta / 120.0 * lines * layout::ROW_H;
-        if self.sidebar_on && self.lay.sidebar.contains(x, y) {
-            let max = (crate::paint::sidebar_height(self) - self.lay.sidebar.h).max(0.0);
-            self.side_scroll = (self.side_scroll - step).clamp(0.0, max);
-        } else {
-            match self.tab().view {
-                View::Columns => {
-                    crate::views::column_wheel(self, x, step);
-                    self.invalidate();
-                    return;
-                }
-                _ => self.tab_mut().scroll -= step,
-            }
-            self.clamp_scroll();
-            if matches!(self.drag, Drag::Band { .. }) {
-                self.update_band();
-            }
-        }
-        self.invalidate();
+        self.wheel_at(x, y, delta, false);
     }
 
     // ---- keyboard -----------------------------------------------------------------------------
