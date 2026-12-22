@@ -152,7 +152,7 @@ impl Theme {
         let w = |a: f32| rgba(255, 255, 255, a);
         if self.is_dark() {
             let glass = Glass {
-                wash: rgba(17, 19, 27, k([0.74, 0.62, 0.52])),
+                wash: rgba(17, 19, 27, k([0.76, 0.66, 0.58])),
                 panel: rgba(38, 41, 54, k([0.62, 0.50, 0.42])),
                 sheet: rgba(22, 24, 32, k([0.86, 0.78, 0.70])),
                 pop: rgba(34, 36, 47, 0.80),
@@ -165,7 +165,7 @@ impl Theme {
             Theme { card: rgb(0x1D1F29), chrome: rgb(0x262936), stripe: w(0.0), hover: w(0.075), press: w(0.12), sel_inactive: w(0.13), glass: Some(glass), ..self }
         } else {
             let glass = Glass {
-                wash: rgba(232, 238, 248, k([0.72, 0.56, 0.44])),
+                wash: rgba(232, 238, 248, k([0.72, 0.60, 0.53])),
                 panel: w(k([0.62, 0.52, 0.46])),
                 sheet: w(k([0.88, 0.82, 0.75])),
                 pop: rgba(250, 251, 254, 0.80),
