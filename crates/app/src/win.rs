@@ -806,7 +806,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let s = dx as f32 / 96.0;
+        let (s, work) = (scale_on(mon, dx), work_area(mon));
         // A picker cannot be minimized, like the system dialog it replaces: its host stays
         // disabled until it answers, and a minimized picker left the host unusable.
         let style = if (*app_raw).pick.is_some() { WS_OVERLAPPEDWINDOW & !WS_MINIMIZEBOX } else { WS_OVERLAPPEDWINDOW };
@@ -817,8 +817,8 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             style | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            (1120.0 * s) as i32,
-            (720.0 * s) as i32,
+            ((1120.0 * s) as i32).min(work.right - work.left),
+            ((720.0 * s) as i32).min(work.bottom - work.top),
             None,
             None,
             Some(hinst.into()),
@@ -869,6 +869,12 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         } else {
             let restored = crate::prefs::restore_window(app);
             let maximized = restored && app.prefs.window.is_some_and(|w| w.1);
+            // Windows' own place for a first window does not ask whether a large one still fits.
+            let mut r = RECT::default();
+            if !restored && GetWindowRect(hwnd, &mut r).is_ok() {
+                let r = cascade(r, work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)), 0);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else if restored { SW_SHOWNORMAL } else { SW_SHOWDEFAULT });
         }
         crate::win::trace("shown");
@@ -923,7 +929,7 @@ fn place_picker(app: &App) {
         }
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-        let s = dx as f32 / 96.0;
+        let s = scale_on(mon, dx);
         let w = ((940.0 * s) as i32).min(work.right - work.left);
         let h = ((620.0 * s) as i32).min(work.bottom - work.top);
         let x = ((r.left + r.right) / 2 - w / 2).clamp(work.left, work.right - w);
@@ -1329,6 +1335,12 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             log += &format!("pane {} focus {}\n", app.pane.state(), if focus == app.hwnd { "fm" } else if focus.is_invalid() { "none here" } else { "other" });
         } else if step == "max" {
             caption(app, Cap::Max);
+        } else if let (true, Some(v)) = (cfg!(debug_assertions), step.strip_prefix("text:")) {
+            // Another Windows text size, as the broadcast brings it.
+            unsafe {
+                std::env::set_var("FM_FAKE_TEXT", v);
+                SendMessageW(app.hwnd, WM_SETTINGCHANGE, None, None);
+            }
         } else if step == "rects" {
             let mut say = |h: HWND| {
                 let mut r = RECT::default();
@@ -1822,6 +1834,49 @@ fn mods() -> (bool, bool, bool) {
     }
 }
 
+fn work_area(mon: HMONITOR) -> RECT {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetMonitorInfoW(mon, &mut mi);
+    }
+    mi.rcWork
+}
+
+/// Pixels per DIP: the monitor's DPI times Windows' text size. The whole window grows with the
+/// text, as web pages do, so rows, fields and sheets keep their proportions and nothing is cut
+/// off; only so far that the smallest window still fits the monitor.
+fn scale_on(mon: HMONITOR, dpi: u32) -> f32 {
+    let (s, r) = (dpi as f32 / 96.0, work_area(mon));
+    let fits = ((r.right - r.left) as f32 / (MIN_SIZE.0 * s)).min((r.bottom - r.top) as f32 / (MIN_SIZE.1 * s));
+    s * crate::theme::text_factor().min(fits).max(1.0)
+}
+
+/// The scale of a window that has just appeared or been told about a new `dpi`.
+pub fn scale_of(hwnd: HWND, dpi: Option<u32>) -> f32 {
+    unsafe { scale_on(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), dpi.unwrap_or_else(|| GetDpiForWindow(hwnd))) }
+}
+
+/// The smallest window in DIPs.
+const MIN_SIZE: (f32, f32) = (640.0, 420.0);
+
+/// Another text size was set in Windows: the window stays, what is in it grows or shrinks.
+fn rescale(app: &mut App) {
+    let s = scale_of(app.hwnd, None);
+    if s == app.scale {
+        return;
+    }
+    let k = app.scale / s;
+    app.scale = s;
+    app.w *= k;
+    app.h *= k;
+    app.top_inset *= k;
+    app.caption_w *= k;
+    app.relayout();
+    rebuild_edits(app);
+    crate::quicklook::restyle(app);
+    app.invalidate();
+}
+
 fn frame_thickness(hwnd: HWND) -> (i32, i32) {
     unsafe {
         let dpi = GetDpiForWindow(hwnd);
@@ -1857,7 +1912,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
             let app = cs.lpCreateParams as *mut App;
             (*app).hwnd = hwnd;
-            (*app).scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+            (*app).scale = scale_of(hwnd, None);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
             WINDOWS.with(|w| w.borrow_mut().push(hwnd.0 as isize));
             let _ = EnableNonClientDpiScaling(hwnd);
@@ -1999,7 +2054,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                app.scale = (wparam.0 & 0xFFFF) as f32 / 96.0;
+                app.scale = scale_of(hwnd, Some((wparam.0 & 0xFFFF) as u32));
                 let r = &*(lparam.0 as *const RECT);
                 let _ = SetWindowPos(
                     hwnd,
@@ -2016,13 +2071,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             WM_GETMINMAXINFO => {
                 let mi = &mut *(lparam.0 as *mut MINMAXINFO);
                 mi.ptMinTrackSize = POINT {
-                    x: (640.0 * app.scale) as i32,
-                    y: (420.0 * app.scale) as i32,
+                    x: (MIN_SIZE.0 * app.scale) as i32,
+                    y: (MIN_SIZE.1 * app.scale) as i32,
                 };
                 LRESULT(0)
             }
             WM_ACTIVATE => {
                 app.active = (wparam.0 & 0xFFFF) != WA_INACTIVE as usize;
+                if app.active {
+                    rescale(app); // back from Windows' Settings
+                }
                 app.invalidate();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2294,6 +2352,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             | WM_THEMECHANGED
             | WM_SYSCOLORCHANGE
             | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                rescale(app);
                 restyle(app);
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }

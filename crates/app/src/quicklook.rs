@@ -15,7 +15,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Direct2D::*, Dwm::*, Gdi::*},
-        UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
     core::*,
 };
@@ -115,7 +115,7 @@ fn open(app: &mut App) {
             path: PathBuf::new(),
             entry: entry.clone(),
             index,
-            scale: GetDpiForWindow(hwnd) as f32 / 96.0,
+            scale: crate::win::scale_of(hwnd, None),
             hover_open: false,
             theme: app.theme.clone(),
             own: None,
@@ -176,6 +176,12 @@ impl Ql {
 pub fn restyle(app: &App) {
     with_ql(|ql| {
         ql.theme = app.theme.clone();
+        let s = crate::win::scale_of(ql.hwnd, None);
+        if ql.scale != s {
+            ql.scale = s;
+            ql.drop_target();
+            ql.place_host();
+        }
         ql.dress();
     });
 }
@@ -462,7 +468,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_DPICHANGED => {
                 with_ql(|ql| {
-                    ql.scale = (w.0 & 0xFFFF) as f32 / 96.0;
+                    ql.scale = crate::win::scale_of(hwnd, Some((w.0 & 0xFFFF) as u32));
                     ql.drop_target();
                     ql.dress();
                 });

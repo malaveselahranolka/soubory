@@ -387,6 +387,28 @@ pub fn apps_use_dark() -> bool {
     r.is_ok() && value == 0
 }
 
+/// Windows' text size (Nastavení > Usnadnění přístupu > Velikost textu): 1 to 2.25.
+pub fn text_factor() -> f32 {
+    let (mut value, mut size) = (100u32, 4u32);
+    // Debug builds: FM_FAKE_TEXT=150.
+    if let Some(v) = cfg!(debug_assertions).then(|| std::env::var("FM_FAKE_TEXT").ok()).flatten() {
+        value = v.parse().unwrap_or(100);
+    } else {
+        unsafe {
+            let _ = RegGetValueW(
+                HKEY_CURRENT_USER,
+                windows::core::w!(r"Software\Microsoft\Accessibility"),
+                windows::core::w!("TextScaleFactor"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut value as *mut u32).cast()),
+                Some(&mut size),
+            );
+        }
+    }
+    (value as f32 / 100.0).clamp(1.0, 2.25)
+}
+
 pub fn high_contrast() -> bool {
     let mut hc = HIGHCONTRASTW {
         cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,

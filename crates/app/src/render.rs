@@ -1,5 +1,5 @@
 //! Offscreen rendering for visual checks: the real paint code into a PNG, no window and no screen
-//! capture. `fm --render out.png --path C:\x [--w 1100 --h 700 --scale 1.5 --theme dark
+//! capture. `fm --render out.png --path C:\x [--w 1100 --h 700 --scale 1.5 --text 1.5 --theme dark
 //! --view icons --select 0,2 --hover 3 --tabs 2 --kb --inactive --nosidebar --preview
 //! --pick [--ok Nahrát] --settings 1 --palette]`
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.
@@ -36,6 +36,9 @@ pub fn cli(args: &[String]) -> i32 {
     let scale: f32 = arg(args, "--scale")
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0);
+    // Windows' text size is never read here, so a picture is the same on every machine.
+    let text: f32 = arg(args, "--text").and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    let (w, h, scale) = (w / text, h / text, scale * text);
     if let Some(range) = arg(args, "--glyphs") {
         return glyph_sheet(&out, range, scale);
     }
