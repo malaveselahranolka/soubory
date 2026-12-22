@@ -17,6 +17,7 @@ mod geom;
 mod gfx;
 mod glass;
 mod groups;
+mod health;
 mod fileicons;
 mod icons;
 mod layout;

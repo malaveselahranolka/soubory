@@ -514,6 +514,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
             HUB_ANY.store(h.0 as isize, std::sync::atomic::Ordering::SeqCst);
             register_proc_ref();
             watch_drives(h);
+            crate::health::start(h, resident);
         }
         // A test run may open a door under its own class: the resident's way into fm, tested.
         let dev_door = std::env::args().skip_while(|a| a != "--dev-door").nth(1);
@@ -578,6 +579,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
         crate::search::stop();
+        crate::shellwin::finish();
         msg.wParam.0 as i32
     }
 }
@@ -1015,6 +1017,9 @@ fn known(what: usize) {
 }
 
 unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if msg != WM_NULL {
+        crate::health::doing(msg);
+    }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         match msg {
             WM_APP_THUMB => {
@@ -1309,6 +1314,10 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 log += &crate::removal::dev(p);
             }
             let _ = p;
+        } else if let Some(ms) = step.strip_prefix("stall:").and_then(|n| n.parse::<u64>().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        } else if step == "crash" && cfg!(debug_assertions) {
+            unsafe { std::ptr::read_volatile(8 as *const u8) };
         } else if step == "recents" {
             app.go(Loc::Recents);
         } else if let Some(n) = step.strip_prefix("tab:").and_then(|n| n.parse::<usize>().ok()) {
@@ -1784,6 +1793,7 @@ fn frame_thickness(hwnd: HWND) -> (i32, i32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::health::doing(msg);
     let r = {
         let _busy = Busy::new();
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { wndproc_inner(hwnd, msg, wparam, lparam) }))
