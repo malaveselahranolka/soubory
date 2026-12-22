@@ -131,6 +131,11 @@ fn take_active(app: &mut App) -> Pane {
 
 fn set_active(app: &mut App, p: Pane) {
     let t = app.tab_mut();
+    t.loading = false;
+    t.error = None;
+    t.pending_select = None;
+    t.pending_list = None;
+    t.loaded_dir = Some(p.dir.clone());
     t.loc = Loc::Folder(p.dir);
     t.entries = p.entries;
     t.groups.clear();
@@ -292,7 +297,13 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
     let n = app.tab().entries.len();
     let renaming = crate::win::renaming_index(app);
     if n == 0 {
-        let msg = if app.tab().error.is_some() { "Složku nelze otevřít" } else { "Prázdná složka" };
+        let msg = if app.tab().error.is_some() {
+            "Složku nelze otevřít"
+        } else if app.tab().loading {
+            "Načítání…"
+        } else {
+            "Prázdná složka"
+        };
         c.text(msg, Rect::new(x, b.y + 12.0, COL_W, 24.0), Font::Small, t.ink3, Align::Center);
     }
     for i in visible(app.tab().scroll, n, b.h) {

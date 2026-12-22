@@ -1574,7 +1574,7 @@ pub fn recent_items(limit: usize) -> Vec<Entry> {
             let Some(target) = target else {
                 continue;
             };
-            if !seen.insert(target.to_string_lossy().to_lowercase()) {
+            if !seen.insert(target.to_string_lossy().to_lowercase()) || fsys::hung(&target) {
                 continue;
             }
             let tw = wide(&target.to_string_lossy());

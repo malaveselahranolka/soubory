@@ -48,7 +48,7 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
             rows.push(Row::item(fsys::display_name(&p), ico, Loc::Folder(p)));
         }
     }
-    for p in prefs.favorites.iter().filter(|p| p.is_dir()) {
+    for p in prefs.favorites.iter().filter(|p| fsys::hung(p) || p.is_dir()) {
         rows.push(Row::item(fsys::display_name(p), Ico::Folder, Loc::Folder(p.clone())));
     }
     for (text, scope) in &prefs.saved {
@@ -91,10 +91,11 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
 /// Re-reads the drives' fill after a file operation (the drives build() measured).
 pub fn refresh_usage(rows: &mut [Row]) {
     for r in rows {
-        if let Row::Item { loc: Loc::Folder(root), usage: u @ Some(_), .. } = r {
-            if let Some((total, free)) = fsys::disk_space(root) {
-                *u = usage(total, free).or(*u);
-            }
+        if let Row::Item { loc: Loc::Folder(root), usage: u @ Some(_), .. } = r
+            && !fsys::hung(root)
+            && let Some((total, free)) = fsys::disk_space(root)
+        {
+            *u = usage(total, free).or(*u);
         }
     }
 }

@@ -66,9 +66,11 @@ impl Icons {
             if let Some(&i) = self.by_path.get(&p) {
                 return i;
             }
-            let i = sys_index(&p.to_string_lossy(), e.is_dir, false);
-            self.by_path.insert(p, i);
-            return i;
+            if !crate::fsys::hung(&p) {
+                let i = sys_index(&p.to_string_lossy(), e.is_dir, false);
+                self.by_path.insert(p, i);
+                return i;
+            }
         }
         let key = if e.is_dir {
             "\u{1}dir".to_string()
@@ -111,8 +113,19 @@ impl Icons {
 
     /// Index for a path (sidebar, drives, path bar).
     pub fn index_for_path(&mut self, p: &Path) -> i32 {
+        match crate::fsys::root_icon(p) {
+            Some(crate::fsys::RootIcon::Done(i)) if i >= 0 => return i,
+            // Still probing, or the probe got no icon (a dead drive).
+            Some(_) => {
+                return sys_index(&p.to_string_lossy(), true, true);
+            }
+            None => {}
+        }
         if let Some(&i) = self.by_path.get(p) {
             return i;
+        }
+        if crate::fsys::hung(p) {
+            return sys_index(&p.to_string_lossy(), true, true);
         }
         let i = sys_index(&p.to_string_lossy(), true, false);
         self.by_path.insert(p.to_path_buf(), i);

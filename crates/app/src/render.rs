@@ -53,6 +53,9 @@ pub fn cli(args: &[String]) -> i32 {
         .unwrap_or(Loc::Computer);
     let mut app = App::new(loc);
     app.offscreen = true;
+    if app.tab().loading {
+        app.reload(None);
+    }
     app.w = w;
     app.h = h;
     app.scale = scale;

@@ -68,6 +68,8 @@ fn shell_windows(fresh: bool) -> Option<IShellWindows> {
 /// The shell location `loc` shows, if Explorer could show it too.
 fn location(loc: &Loc) -> Option<ShellId> {
     match loc {
+        // Parsing the path reads the drive: not on one that does not answer.
+        Loc::Folder(p) if crate::fsys::busy(p) => None,
         Loc::Folder(p) => unsafe {
             let w = crate::fsys::wide(&p.to_string_lossy());
             let id = ILCreateFromPathW(PCWSTR(w.as_ptr()));

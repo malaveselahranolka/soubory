@@ -125,7 +125,7 @@ pub fn renamed(old: &Path, new: &Path) {
 pub fn items_with(i: usize) -> Vec<PathBuf> {
     with(|m| {
         m.values()
-            .filter(|(mask, p)| mask & (1 << i) != 0 && p.exists())
+            .filter(|(mask, p)| mask & (1 << i) != 0 && !crate::fsys::hung(p) && p.exists())
             .map(|(_, p)| p.clone())
             .collect()
     })
