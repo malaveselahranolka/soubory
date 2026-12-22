@@ -19,13 +19,17 @@ pub enum Row {
         eject: bool,
         /// A drive's used share (0..=1), shown as a bar under its name.
         usage: Option<f32>,
+        /// Where in the folder tree it is (tree.rs).
+        twig: crate::tree::Twig,
     },
+    /// What the tree says in place of the folders in `dir`: not a target of anything.
+    Note { text: &'static str, depth: usize, dir: std::path::PathBuf },
     Tag(usize),
 }
 
 impl Row {
     fn item(label: impl Into<String>, ico: Ico, loc: Loc) -> Row {
-        Row::Item { label: label.into(), ico, loc, eject: false, usage: None }
+        Row::Item { label: label.into(), ico, loc, eject: false, usage: None, twig: Default::default() }
     }
 }
 
@@ -98,7 +102,7 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
             crate::facts::set_space(&v.root, v.total, v.free);
         }
         let usage = usage(v.total, v.free);
-        rows.push(Row::Item { label: v.label, ico, loc: Loc::Folder(v.root), eject: v.eject, usage });
+        rows.push(Row::Item { label: v.label, ico, loc: Loc::Folder(v.root), eject: v.eject, usage, twig: Default::default() });
     }
     for f in crate::devices::found() {
         let ico = if f.kind == crate::devices::Kind::Device { Ico::Usb } else { Ico::Network };
@@ -122,6 +126,13 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
     rows
 }
 
+/// Builds the rows again, with the folder tree on them.
+pub fn rebuild(app: &mut App) {
+    let rows = build(&app.prefs);
+    crate::tree::put(app, rows);
+    crate::tree::refresh(app);
+}
+
 /// The favourites on show: (row, place in the saved list).
 fn favorites(app: &App) -> Vec<(usize, usize)> {
     let fav = &app.prefs.favorites;
@@ -129,7 +140,7 @@ fn favorites(app: &App) -> Vec<(usize, usize)> {
         .iter()
         .enumerate()
         .filter_map(|(k, r)| match r {
-            Row::Item { loc: Loc::Folder(p), ico: Ico::Folder, .. } => fav.iter().position(|f| f == p).map(|i| (k, i)),
+            Row::Item { loc: Loc::Folder(p), ico: Ico::Folder, .. } if !crate::tree::grown(r) => fav.iter().position(|f| f == p).map(|i| (k, i)),
             _ => None,
         })
         .collect()
@@ -140,6 +151,7 @@ fn favorites(app: &App) -> Vec<(usize, usize)> {
 pub fn pin_edge(app: &App, n: usize) -> Rect {
     let fav = favorites(app);
     let r = match fav.get(n).or(fav.last()) {
+        Some(f) if n >= fav.len() => crate::paint::side_row_rect(app, crate::tree::end(&app.side_rows, f.0)),
         Some(f) => crate::paint::side_row_rect(app, f.0),
         None => {
             let end = app.side_rows.iter().position(|r| matches!(r, Row::Divider | Row::Item { loc: Loc::Search { .. }, .. })).unwrap_or(0);
@@ -177,7 +189,7 @@ pub fn pin_slot(app: &App, x: f32, y: f32) -> Option<(usize, Rect)> {
 }
 
 fn has_row(app: &App, p: &std::path::Path) -> bool {
-    app.side_rows.iter().any(|r| matches!(r, Row::Item { loc: Loc::Folder(q), .. } if q == p))
+    app.side_rows.iter().any(|r| matches!(r, Row::Item { loc: Loc::Folder(q), .. } if q == p) && !crate::tree::grown(r))
 }
 
 /// Pins `dirs` before the favourite `at`; those that are favourites already move there.

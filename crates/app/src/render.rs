@@ -1,7 +1,7 @@
 //! Offscreen rendering for visual checks: the real paint code into a PNG, no window and no screen
 //! capture. `fm --render out.png --path C:\x [--w 1100 --h 700 --scale 1.5 --text 1.5 --theme dark
 //! --view icons --select 0,2 --hover 3 --tabs 2 --kb --inactive --nosidebar --preview
-//! --pick [--ok Nahrát] --settings 1 --palette]`
+//! --tree Projekty,Web --pick [--ok Nahrát] --settings 1 --palette]`
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.
 //! `fm --render out.png --icons [--scale 1.25]` draws fm's own icons on light, dark and high contrast.
 //! `fm --render <dir> --brand` writes the app icon frames and the setup wizard's images (`brand.rs`).
@@ -127,6 +127,16 @@ pub fn cli(args: &[String]) -> i32 {
         app.prefs.style.shade = if t == "dark" { crate::theme::Shade::Dark } else { crate::theme::Shade::Light };
     }
     app.relayout();
+    // The sidebar's folder tree, with these rows open.
+    if let Some(names) = arg(args, "--tree") {
+        app.prefs.side_tree = true;
+        app.prefs.favorites = arg(args, "--favorite").map(PathBuf::from).into_iter().collect();
+        crate::sidebar::rebuild(&mut app);
+        names.split(',').for_each(|n| {
+            crate::tree::dev(&mut app, &format!("fold:{n}"), &mut String::new());
+        });
+        app.relayout();
+    }
     if let Some(p) = arg(args, "--settings").and_then(|v| v.parse::<usize>().ok()) {
         crate::settings::open(&mut app);
         crate::settings::show_page(&mut app, p);

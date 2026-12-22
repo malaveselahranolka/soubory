@@ -74,8 +74,8 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
         }
         if let Some(p) = loc.folder() {
             let fav = app.prefs.favorites.contains(&p.to_path_buf());
-            // Any other row of the sidebar is there already.
-            if fav || side.is_none() {
+            // Any other place of the sidebar is there already, unlike a folder in its tree.
+            if fav || side.is_none_or(|i| app.side_rows.get(i).is_some_and(crate::tree::grown)) {
                 append(m, C_FAVORITE, if fav { "Odebrat z oblíbených" } else { "Přidat do oblíbených" }, false, own);
             }
         }

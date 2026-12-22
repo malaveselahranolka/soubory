@@ -694,6 +694,9 @@ fn springs(app: &App, hit: Hit) -> bool {
 }
 
 fn autoscroll(app: &mut App, x: f32, y: f32) {
+    if app.sidebar_on && app.lay.sidebar.contains(x, y) {
+        return crate::tree::drag_scroll(app, y);
+    }
     let b = app.lay.body;
     if !b.contains(x, y) || app.tab().view == View::Columns {
         return;

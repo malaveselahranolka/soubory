@@ -1421,6 +1421,37 @@ pub fn list_dir_timed(dir: &Path, show_hidden: bool, hwnd: usize, id: u64, wait:
     )
 }
 
+/// [`list_shown`] for a worker that waits for it, under the same guard as a window's listing: a
+/// drive that hangs is not asked, and while this one hangs nobody else joins it.
+pub fn list_guarded(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
+    let silent = || Err(std::io::Error::from_raw_os_error(1460));
+    if hung(dir) {
+        return silent();
+    }
+    let start = Instant::now();
+    let list = |d: &Path, hidden| {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let r = list_shown(d, hidden);
+        if com {
+            unsafe { CoUninitialize() };
+        }
+        r
+    };
+    let day = Duration::from_secs(24 * 3600);
+    let mut r = match list_dir_timed_with(dir_tracker(), dir, show_hidden, day, HUNG_AFTER, list, |_| {}) {
+        ListOutcome::Ready(r) => r,
+        _ => silent(),
+    };
+    if start.elapsed() >= HUNG_AFTER {
+        if r.as_ref().is_err_and(device_error) && mark_dead(dir) {
+            r = silent();
+        }
+        // For the windows that met this one on its way.
+        post_hub(crate::win::WM_APP_KNOWN, KNOWN_ANSWER);
+    }
+    r
+}
+
 /// A listing that is not a folder (Recents, a tag), made on a worker and delivered the same way.
 pub fn list_place(hwnd: usize, id: u64, wait: bool, list: impl FnOnce() -> Vec<Entry> + Send + 'static) -> ListOutcome {
     let wait = if wait { DIR_DEADLINE } else { Duration::ZERO };

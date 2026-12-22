@@ -97,15 +97,19 @@ fn place_label(row: &Row) -> Option<String> {
     match row {
         Row::Item { label, .. } => Some(label.clone()),
         Row::Tag(i) => Some(crate::theme::TAGS[*i].1.to_string()),
+        Row::Note { text, .. } => Some(text.to_string()),
         Row::Divider | Row::Spacer => None,
     }
 }
 
-/// A sidebar row's identity: where it goes (two favourites can both be called "src").
+/// A sidebar row's identity: where it goes (two favourites can both be called "src"), and in the
+/// folder tree the place it grows from (the same folder can be under two).
 fn place_key(row: &Row) -> Option<String> {
     match row {
+        Row::Item { loc, twig: crate::tree::Twig { root: Some(root), .. }, .. } => Some(format!("{loc:?} {root:?}")),
         Row::Item { loc, .. } => Some(format!("{loc:?}")),
         Row::Tag(i) => Some(format!("Tag({i})")),
+        Row::Note { dir, depth, .. } => Some(format!("Note({dir:?} {depth})")),
         Row::Divider | Row::Spacer => None,
     }
 }
@@ -126,7 +130,7 @@ fn places(app: &App) -> Vec<usize> {
     if !app.sidebar_on {
         return Vec::new();
     }
-    (0..app.side_rows.len()).filter(|&k| place_key(&app.side_rows[k]).is_some()).collect()
+    (0..app.side_rows.len()).filter(|&k| !matches!(app.side_rows[k], Row::Divider | Row::Spacer)).collect()
 }
 
 fn item_index(app: &App, hint: usize, path: &Path) -> Option<usize> {
@@ -512,6 +516,16 @@ fn focused(app: &App) -> Option<Kind> {
     }
 }
 
+/// The folder tree's part of a place: its level and its chevron. None for a note in the tree,
+/// which only says something.
+fn twig(app: &App, k: usize) -> Option<crate::tree::Twig> {
+    match app.side_rows.get(k)? {
+        Row::Item { twig, .. } => Some(twig.clone()),
+        Row::Note { .. } => None,
+        _ => Some(Default::default()),
+    }
+}
+
 fn place_selected(app: &App, k: usize) -> bool {
     match app.side_rows.get(k) {
         Some(Row::Item { loc, .. }) => &app.tab().loc == loc,
@@ -744,7 +758,9 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             Kind::Content | Kind::Sidebar | Kind::Tabs => pattern == UIA_SelectionPatternId,
             Kind::Group(..) => [UIA_ExpandCollapsePatternId, UIA_ScrollItemPatternId].contains(&pattern),
             Kind::Item(..) => [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern),
-            Kind::Place(..) => [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern),
+            Kind::Place(i, _) => twig(app, i).is_some_and(|t| {
+                [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern) || pattern == UIA_ExpandCollapsePatternId && t.open.is_some()
+            }),
             Kind::Button(Hit::IconSlider) => pattern == UIA_RangeValuePatternId,
             Kind::Button(h) => pattern == UIA_InvokePatternId || pattern == UIA_SelectionItemPatternId && button_picked(app, h).is_some(),
             _ => false,
@@ -805,11 +821,17 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Suggest, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
             (Kind::Suggest, UIA_NamePropertyId) => VARIANT::from("Návrhy"),
             (Kind::Button(h), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(matches!(h, Hit::Batch(_)) || crate::focus::reaches(app, *h)),
-            (Kind::Place(..), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
+            (Kind::Place(i, _), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(twig(app, *i).is_some()),
             (Kind::Button(_) | Kind::Place(..), UIA_HasKeyboardFocusPropertyId) => VARIANT::from(has_focus(app) && focused(app).as_ref() == Some(&k)),
-            (Kind::Sidebar, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
+            (Kind::Sidebar, UIA_ControlTypePropertyId) => control(if app.prefs.side_tree { UIA_TreeControlTypeId } else { UIA_ListControlTypeId }),
             (Kind::Sidebar, UIA_NamePropertyId) => VARIANT::from("Postranní panel"),
-            (Kind::Place(..), UIA_ControlTypePropertyId) => control(UIA_ListItemControlTypeId),
+            (Kind::Place(i, _), UIA_ControlTypePropertyId) => control(match twig(app, *i) {
+                None => UIA_TextControlTypeId,
+                _ if app.prefs.side_tree => UIA_TreeItemControlTypeId,
+                _ => UIA_ListItemControlTypeId,
+            }),
+            // The rows are one flat list; how deep each is tells its level.
+            (Kind::Place(i, _), UIA_LevelPropertyId) if app.prefs.side_tree => twig(app, *i).map_or_else(VARIANT::default, |t| VARIANT::from(t.depth as i32 + 1)),
             (Kind::Place(i, _), UIA_NamePropertyId) => VARIANT::from(app.side_rows.get(*i).and_then(place_label).unwrap_or_default().as_str()),
             (Kind::Content, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
             (Kind::Content, UIA_NamePropertyId) => VARIANT::from(app.tab().loc.title().as_str()),
@@ -1049,7 +1071,7 @@ impl IRangeValueProvider_Impl for Node_Impl {
     }
 }
 
-/// A group of items.
+/// A group of items, a folder of the sidebar's tree.
 impl IExpandCollapseProvider_Impl for Node_Impl {
     fn Expand(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
@@ -1063,7 +1085,14 @@ impl IExpandCollapseProvider_Impl for Node_Impl {
     }) }
     fn ExpandCollapseState(&self) -> Result<ExpandCollapseState> { crate::health::guard(|| {
         let (app, k) = self.live()?;
-        let closed = matches!(k, Kind::Group(g, _) if app.shown_groups()[g].closed);
+        let closed = match k {
+            Kind::Group(g, _) => app.shown_groups()[g].closed,
+            Kind::Place(i, _) => match twig(app, i).and_then(|t| t.open) {
+                Some(open) => !open,
+                None => return Ok(ExpandCollapseState_LeafNode),
+            },
+            _ => false,
+        };
         Ok(if closed { ExpandCollapseState_Collapsed } else { ExpandCollapseState_Expanded })
     }) }
 }
@@ -1147,7 +1176,7 @@ enum Action {
     Reveal(Kind),
     /// The slider's value.
     Set(Kind, f32),
-    /// A group folded (true) or opened.
+    /// A group or a folder of the tree folded (true) or opened.
     Fold(Kind, bool),
     /// Up and down (true) or sideways, to this position.
     Scroll(Kind, bool, f32),
@@ -1197,6 +1226,7 @@ pub fn act(app: &mut App, l: LPARAM) {
             app.relayout();
         }
         (Action::Fold(_, to), Kind::Group(g, _)) if app.shown_groups()[g].closed != to => app.fold(g),
+        (Action::Fold(_, to), Kind::Place(i, _)) => crate::tree::fold(app, i, !to),
         (Action::Scroll(_, vertical, v), k) => {
             if let Some(area) = scroll_bar(app, &k, vertical).map(|b| b.area) {
                 crate::scroll::set(app, area, v);
@@ -1276,6 +1306,8 @@ struct Seen {
     focus: Option<Kind>,
     /// The labels of the folded groups.
     folded: Vec<String>,
+    /// The sidebar's folder tree (Tree::stamp).
+    tree: (u64, u64),
     /// The short message in the status bar and the picked row of the palette or of a text field's list:
     /// focus never goes to either, so they are announced.
     note: Option<crate::app::Note>,
@@ -1297,6 +1329,7 @@ fn seen(app: &App) -> Seen {
         note: app.status_note.clone(),
         row: crate::palette::rows(app).into_iter().chain(crate::suggest::labels(app)).find(|r| r.1).map(|r| r.0),
         folded: app.shown_groups().iter().filter(|g| g.closed).map(|g| g.label.clone()).collect(),
+        tree: app.tree.stamp,
         selection: (t.sel.count(), t.sel.first().map(|i| t.path_of(i))),
     }
 }
@@ -1312,10 +1345,19 @@ pub fn after_paint(app: &App) {
     let Some(prev) = SEEN.with(|s| s.borrow_mut().insert(key, now.clone())) else { return };
     let hwnd = key;
     unsafe {
+        let state = |closed: bool| VARIANT::from(if closed { ExpandCollapseState_Collapsed.0 } else { ExpandCollapseState_Expanded.0 });
+        if prev.tree != now.tree {
+            let side: IRawElementProviderSimple = node(hwnd, Kind::Sidebar).into();
+            let mut id = runtime_id(&Kind::Sidebar);
+            let _ = UiaRaiseStructureChangedEvent(&side, StructureChangeType_ChildrenInvalidated, id.as_mut_ptr(), id.len() as i32);
+            if let Some((k, open)) = crate::tree::turned(app).filter(|_| prev.tree.1 != now.tree.1) {
+                let p: IRawElementProviderSimple = node(hwnd, place(app, k)).into();
+                let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ExpandCollapseExpandCollapseStatePropertyId, &state(open), &state(!open));
+            }
+        }
         if prev.list == now.list {
             for (g, x) in app.shown_groups().iter().enumerate().filter(|(_, x)| prev.folded.contains(&x.label) != x.closed) {
                 let p: IRawElementProviderSimple = node(hwnd, Kind::Group(g, x.label.clone())).into();
-                let state = |closed: bool| VARIANT::from(if closed { ExpandCollapseState_Collapsed.0 } else { ExpandCollapseState_Expanded.0 });
                 let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ExpandCollapseExpandCollapseStatePropertyId, &state(!x.closed), &state(x.closed));
             }
         }

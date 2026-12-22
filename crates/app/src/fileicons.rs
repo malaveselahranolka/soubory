@@ -119,7 +119,7 @@ pub fn known_folders() -> &'static [(PathBuf, Ico)] {
     })
 }
 
-fn emblem(p: &Path) -> Option<Ico> {
+pub fn emblem(p: &Path) -> Option<Ico> {
     let s = p.as_os_str().to_string_lossy();
     let s = s.trim_end_matches('\\');
     known_folders().iter().find(|(k, _)| k.as_os_str().to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(s)).map(|(_, g)| *g)

@@ -92,6 +92,7 @@ fn parse(app: &mut App, text: &str) {
             "search_here" => app.prefs.search_here = v == "1",
             "start" => app.prefs.start = v.to_string(),
             "side_hidden" => app.prefs.side_hidden = v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
+            "side_tree" => app.prefs.side_tree = v == "1",
             "look" => app.prefs.style.look = if v == "glass" { Look::Glass } else { Look::Classic },
             "shade" => {
                 app.prefs.style.shade = match v {
@@ -171,7 +172,7 @@ pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
 fn adopt(app: &mut App, new: Prefs) {
     let old = std::mem::replace(&mut app.prefs, new);
     let p = &app.prefs;
-    let sidebar = p.side_hidden != old.side_hidden || p.favorites != old.favorites || p.saved != old.saved;
+    let sidebar = p.side_hidden != old.side_hidden || p.side_tree != old.side_tree || p.favorites != old.favorites || p.saved != old.saved;
     let rows = p.rows != old.rows;
     crate::fsys::SHOW_PROTECTED.store(p.show_protected, std::sync::atomic::Ordering::Relaxed);
     let list = p.show_hidden != old.show_hidden || p.show_protected != old.show_protected || p.folders_first != old.folders_first;
@@ -179,7 +180,7 @@ fn adopt(app: &mut App, new: Prefs) {
         crate::win::restyle(app);
     }
     if sidebar {
-        app.side_rows = crate::sidebar::build(&app.prefs);
+        crate::sidebar::rebuild(app);
         app.relayout();
     }
     if rows {
@@ -193,6 +194,7 @@ fn adopt(app: &mut App, new: Prefs) {
     if list {
         app.reload(None);
         crate::views::refresh_columns(app);
+        crate::tree::refresh(app);
     }
     app.invalidate();
 }
@@ -261,7 +263,7 @@ fn text(app: &App) -> String {
     );
     let p = &app.prefs;
     s.push_str(&format!(
-        "show_protected={}\nshow_ext={}\nask_delete={}\nsingle_click={}\nrows={}\nopen_in_tab={}\nsearch_here={}\nlook={}\nshade={}\nclarity={}\n",
+        "show_protected={}\nshow_ext={}\nask_delete={}\nsingle_click={}\nrows={}\nopen_in_tab={}\nsearch_here={}\nside_tree={}\nlook={}\nshade={}\nclarity={}\n",
         p.show_protected as u8,
         p.show_ext as u8,
         p.ask_delete as u8,
@@ -269,6 +271,7 @@ fn text(app: &App) -> String {
         p.rows,
         p.open_in_tab as u8,
         p.search_here as u8,
+        p.side_tree as u8,
         if p.style.look == Look::Glass { "glass" } else { "classic" },
         match p.style.shade {
             Shade::System => "system",
@@ -322,6 +325,7 @@ mod tests {
             search_here: true,
             start: "recents".into(),
             side_hidden: vec!["tags".into(), "bin".into()],
+            side_tree: true,
             favorites: vec![r"C:\a b".into(), r"\\srv\share".into()],
             saved: vec![("druh:pdf".into(), None), ("léto = 1".into(), Some(r"D:\x".into()))],
             style: crate::theme::Style { look: Look::Glass, shade: Shade::Dark, clarity: Clarity::Clear },
@@ -335,9 +339,10 @@ mod tests {
         assert!(b.prefs == prefs);
         assert_eq!((b.sidebar_w, b.side_pref, b.preview_on), (222.0, false, true));
         // One switch at a time: two that swapped their places in the file would pass above.
-        let switches: [fn(&mut Prefs) -> &mut bool; 8] = [
+        let switches: [fn(&mut Prefs) -> &mut bool; 9] = [
             |p| &mut p.show_hidden, |p| &mut p.show_protected, |p| &mut p.folders_first, |p| &mut p.show_ext,
             |p| &mut p.ask_delete, |p| &mut p.single_click, |p| &mut p.open_in_tab, |p| &mut p.search_here,
+            |p| &mut p.side_tree,
         ];
         for f in switches {
             a.prefs = Prefs::default();

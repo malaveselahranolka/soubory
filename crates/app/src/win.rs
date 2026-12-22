@@ -859,8 +859,8 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             app.pick = Some(p);
         }
         // App::new built the sidebar and the theme from default prefs.
-        if !app.prefs.favorites.is_empty() || !app.prefs.saved.is_empty() || !app.prefs.side_hidden.is_empty() {
-            app.side_rows = crate::sidebar::build(&app.prefs);
+        if !app.prefs.favorites.is_empty() || !app.prefs.saved.is_empty() || !app.prefs.side_hidden.is_empty() || app.prefs.side_tree {
+            crate::sidebar::rebuild(&mut app);
         }
         if app.prefs.style != Default::default() {
             app.theme = crate::theme::Theme::of(app.prefs.style);
@@ -1051,7 +1051,7 @@ pub fn leave_drive(root: &str) {
 fn follow_drives(left: impl Fn(&Path) -> bool) {
     let gone = |loc: &Loc| loc.folder().is_some_and(&left);
     for_each_app(|a| {
-        a.side_rows = crate::sidebar::build(&a.prefs);
+        crate::sidebar::rebuild(a);
         crate::placebar::drives_changed(a);
         // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
         // cancelled first so its edit does not outlive the item.
@@ -1120,7 +1120,7 @@ fn known(what: usize) {
             }
         }
         _ => {
-            a.side_rows = crate::sidebar::build(&a.prefs);
+            crate::sidebar::rebuild(a);
             set_title(a);
             a.invalidate();
         }
@@ -1318,6 +1318,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     crate::sidebar::refresh_usage(&mut a.side_rows);
                     let here = a.tab().loc.folder().map(Path::to_path_buf);
                     crate::facts::ask(a, here.into_iter().collect());
+                    crate::tree::refresh(a);
                     a.invalidate();
                 });
                 Some(LRESULT(0))
@@ -1573,7 +1574,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             }
             batch_fields(app);
             app.invalidate();
-        } else if crate::devlist::step(app, step, &mut log) {
+        } else if crate::devlist::step(app, step, &mut log) || crate::tree::dev(app, step, &mut log) {
         } else if step == "longest" {
             let (ms, msg) = longest.replace((0, 0));
             log += &format!("longest message {ms} ms ({msg:#x})\n");
@@ -2395,6 +2396,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::overlay::stale();
                 if app.active {
                     rescale(app); // back from Windows' Settings
+                    crate::tree::refresh(app);
                 }
                 app.invalidate();
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2639,6 +2641,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         let _ = KillTimer(Some(hwnd), TIMER_FS);
                         changes_served(hwnd);
                         crate::thumbs::refresh();
+                        crate::tree::folder_changed(app);
                         app.reload(None);
                         app.invalidate();
                     }

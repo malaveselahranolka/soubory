@@ -429,6 +429,8 @@ pub struct Prefs {
     pub start: String,
     /// Sidebar rows the user hid (sidebar::OPTIONAL keys).
     pub side_hidden: Vec<String>,
+    /// Folders in the sidebar open in place (tree.rs).
+    pub side_tree: bool,
     pub favorites: Vec<PathBuf>,
     /// Saved searches (Finder's smart folders): text and optional folder scope.
     pub saved: Vec<(String, Option<PathBuf>)>,
@@ -451,6 +453,7 @@ impl Default for Prefs {
             search_here: false,
             start: String::new(),
             side_hidden: Vec::new(),
+            side_tree: false,
             favorites: Vec::new(),
             saved: Vec::new(),
             style: Default::default(),
@@ -482,6 +485,7 @@ pub struct App {
     pub cur: usize,
     pub side_rows: Vec<Row>,
     pub side_scroll: f32,
+    pub tree: crate::tree::Tree,
     /// The preview panel's scroll, and its content's height at the last paint. Its first
     /// `preview_top` show the inside of the file, which scrolls by itself.
     pub preview_scroll: f32,
@@ -564,6 +568,7 @@ impl App {
             cur: 0,
             side_rows: sidebar::build(&prefs),
             side_scroll: 0.0,
+            tree: Default::default(),
             preview_scroll: 0.0,
             preview_top: 0.0,
             preview_h: 0.0,
@@ -1673,6 +1678,7 @@ pub fn roots_answered(app: &mut App) {
         }
     }
     crate::views::panes_answered(app);
+    crate::tree::answered(app);
     app.invalidate();
 }
 

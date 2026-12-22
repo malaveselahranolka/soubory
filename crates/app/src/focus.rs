@@ -163,6 +163,9 @@ pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
         app.focus = Focus::Content;
         return false;
     };
+    if !ctrl && !alt && crate::tree::keys(app, h, vk) {
+        return true;
+    }
     let step = match vk {
         VK_UP | VK_LEFT => -1isize,
         VK_DOWN | VK_RIGHT => 1,
