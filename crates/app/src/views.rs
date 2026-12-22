@@ -336,10 +336,13 @@ pub fn step_to(app: &mut App, loc: &Loc) -> bool {
 
 /// Right arrow / click into the next column.
 pub fn column_right(app: &mut App, select_first: bool) -> bool {
-    if app.tab().col_right.as_ref().is_none_or(|r| r.entries.is_empty() && select_first) {
+    let Some(right) = &app.tab().col_right else { return false };
+    let loading = right.since.is_some();
+    if right.entries.is_empty() && select_first && !loading {
         return false;
     }
     remember(app);
+    app.tab_mut().first_on_load = select_first && loading;
     to_right(app);
     if select_first && !app.tab().entries.is_empty() {
         app.tab_mut().sel.select_only(0);
@@ -616,7 +619,18 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
     }
 }
 
+/// A column row's name, where it is renamed.
+pub fn column_name(r: Rect) -> Rect {
+    Rect::new(r.x + INSET / 2.0 + 25.0, r.cy() - 9.0, r.w - INSET - 31.0, 18.0)
+}
+
 // ---- gallery --------------------------------------------------------------------------------------------------
+
+/// The caption's name, where it is renamed.
+pub fn gallery_name(app: &App) -> Rect {
+    let line = gallery_parts(app).0.bottom(56.0).inset(32.0, 0.0).top(28.0);
+    line.center(line.w.min(360.0), 18.0)
+}
 
 const STRIP_H: f32 = 96.0;
 const TILE: f32 = 64.0;

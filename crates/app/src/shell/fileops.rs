@@ -297,9 +297,6 @@ pub fn new_folder(app: &mut App) {
             notify_created(&p, true);
             crate::undo::push(crate::undo::Op::Created(vec![p.clone()]));
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
-            if app.tab().view == View::Columns || app.tab().view == View::Gallery {
-                app.set_view(View::List);
-            }
             app.reload(name.as_deref());
             crate::win::begin_rename(app);
         }

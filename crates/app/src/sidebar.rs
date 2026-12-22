@@ -67,7 +67,8 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
             rows.push(Row::item(fsys::display_name(&p), ico, Loc::Folder(p)));
         }
     }
-    for p in prefs.favorites.iter().filter(|p| fsys::hung(p) || p.is_dir()) {
+    // Always there, also while its drive or server is away (dimmed then, fsys::missing).
+    for p in &prefs.favorites {
         rows.push(Row::item(fsys::display_name(p), Ico::Folder, Loc::Folder(p.clone())));
     }
     for (text, scope) in &prefs.saved {

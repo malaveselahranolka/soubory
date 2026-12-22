@@ -109,6 +109,10 @@ pub struct Tab {
     pub loaded_dir: Option<PathBuf>,
     /// Remembered `select` name while an async folder listing is in flight.
     pub pending_select: Option<String>,
+    /// That item is renamed once it is listed (a new folder on a slow drive).
+    pub rename_on_load: bool,
+    /// The first item is selected once listed: the Right key went into a column still loading.
+    pub first_on_load: bool,
     /// The listing under way for this tab; a reply to any other request is old news.
     pub req: Option<ListReq>,
     /// Something changed while `req` was running: list once more after it.
@@ -167,6 +171,8 @@ impl Tab {
             stale: false,
             loaded_dir: None,
             pending_select: None,
+            rename_on_load: false,
+            first_on_load: false,
             req: None,
             again: false,
             waiting: false,
@@ -709,6 +715,9 @@ impl App {
                 }
             }
         }
+        if std::mem::take(&mut t.first_on_load) && t.sel.focus.is_none() && !t.entries.is_empty() {
+            t.sel.select_only(0);
+        }
         t.loaded_at = Some(Instant::now());
         self.relayout();
         if self.tab().view == View::Columns {
@@ -747,6 +756,8 @@ impl App {
         t.loc = loc;
         t.scroll = 0.0;
         t.pending_select = None;
+        t.rename_on_load = false;
+        t.first_on_load = false;
         t.since = None;
     }
 
@@ -1291,6 +1302,9 @@ pub fn finish_dir_list(app: &mut App, listed: fsys::DirListed) {
         return;
     }
     app.reload(None);
+    if std::mem::take(&mut app.tab_mut().rename_on_load) && !app.offscreen && !app.hwnd.is_invalid() {
+        crate::win::begin_rename(app);
+    }
     app.invalidate();
 }
 

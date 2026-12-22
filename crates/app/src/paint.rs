@@ -534,14 +534,17 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
                     hover_tag = Some((*i, r));
                 }
             }
-            Row::Item { label, ico, eject, usage, .. } => {
+            Row::Item { label, ico, eject, usage, loc } => {
+                // A favourite that is not there now.
+                let away = matches!(loc, Loc::Folder(p) if crate::fsys::missing(p));
+                let ink = if away { with_alpha(ink, 0.5) } else { ink };
                 let (weight, ic) = match (selected, hc) {
                     (true, true) => (Weight::Fill, t.on_accent),
                     (true, false) => (Weight::Fill, t.accent_glyph),
                     (false, true) => (Weight::Bold, t.ink),
                     (false, false) => (Weight::Bold, t.ink2),
                 };
-                c.icon(*ico, weight, Rect::new(r.x + 8.0, r.y, 20.0, r.h), 18.0, ic);
+                c.icon(*ico, weight, Rect::new(r.x + 8.0, r.y, 20.0, r.h), 18.0, if away { with_alpha(ic, 0.5) } else { ic });
                 let mut lr = Rect::new(r.x + 36.0, r.y, r.w - 44.0, r.h);
                 if *eject {
                     c.icon(Ico::Eject, Weight::Bold, lr.right(20.0), 14.0, if selected && hc { ink } else { t.ink3 });
