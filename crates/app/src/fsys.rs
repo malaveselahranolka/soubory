@@ -274,13 +274,16 @@ fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
                     });
                 }
             }
-            if FindNextFileW(h, &mut fd).is_err() {
-                break;
+            if let Err(e) = FindNextFileW(h, &mut fd) {
+                let _ = FindClose(h);
+                if e.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                    return Ok(out);
+                }
+                // The drive or the share failed halfway: part of a folder must not pass for all of it.
+                return Err(std::io::Error::from_raw_os_error((e.code().0 & 0xFFFF) as i32));
             }
         }
-        let _ = FindClose(h);
     }
-    Ok(out)
 }
 
 fn ft(t: FILETIME) -> u64 {

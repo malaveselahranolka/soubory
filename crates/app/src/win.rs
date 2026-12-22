@@ -3050,7 +3050,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::uia::forget(hwnd);
                 crate::droptarget::revoke(hwnd);
                 stop_watch(hwnd);
-                for k in [EditKind::Search, EditKind::Rename, EditKind::Path, EditKind::BatchA, EditKind::BatchB] {
+                for k in [EditKind::Search, EditKind::Rename, EditKind::Path, EditKind::Palette, EditKind::BatchA, EditKind::BatchB] {
                     destroy_edit(hwnd, k);
                 }
                 crate::search::forget(hwnd);

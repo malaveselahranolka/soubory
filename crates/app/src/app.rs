@@ -740,18 +740,22 @@ impl App {
         if idx.len() == 1 {
             self.open(idx[0], false);
         } else {
+            // The indices are this tab's: it is current again before each item, and the new tabs
+            // line up behind it in the items' order.
+            let src = self.cur;
+            let mut last = src;
             for i in idx {
-                if matches!(self.tab().loc, Loc::Shell { .. }) {
-                    crate::shellns::open(self, i, true);
-                    continue;
-                }
-                let t = self.tab();
-                let path = t.path_of(i);
-                match if t.entries[i].is_dir { Some(path.clone()) } else { crate::shell::link_folder(&path) } {
-                    Some(d) => self.new_tab(Loc::Folder(d)),
-                    None => crate::shell::open_path(self.hwnd, &path),
+                self.cur = src;
+                let n = self.tabs.len();
+                self.open(i, true);
+                if self.tabs.len() > n {
+                    last += 1;
+                    let t = self.tabs.remove(src + 1);
+                    self.tabs.insert(last, t);
                 }
             }
+            self.cur = src;
+            self.switch_tab(last);
         }
     }
 
@@ -1866,6 +1870,25 @@ mod tests {
             origin: None,
             sized: false,
         }
+    }
+
+    /// Several folders open from the tab they are selected in, not from the one just opened.
+    #[test]
+    fn opens_exactly_the_selected_folders() {
+        let root = std::env::temp_dir().join(format!("fm-open-{}", std::process::id()));
+        for d in ["a", r"b\inside", "c"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let mut app = App::new(Loc::Folder(root.clone()));
+        app.offscreen = true;
+        app.reload(None);
+        assert_eq!(app.tab().entries.len(), 3);
+        app.tab_mut().sel.select_all();
+        app.open_selection();
+        let locs: Vec<_> = app.tabs.iter().map(|t| t.loc.folder().unwrap().to_path_buf()).collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(locs, [root.clone(), root.join("a"), root.join("b"), root.join("c")]);
+        assert_eq!(app.cur, 3);
     }
 
     #[test]
