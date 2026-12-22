@@ -215,6 +215,12 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
 
 // ---- how often to list again ------------------------------------------------------------------------------
 
+/// For the dev script's `state`.
+pub fn watch_state(app: &App) -> String {
+    let show = |w: &Watch| format!("{}{} first={:?} running={} id={}", w.dir.file_name().unwrap_or_default().to_string_lossy(), if w.pane { "*" } else { "" }, w.first.map(|f| f.elapsed()), w.thread.as_ref().is_some_and(|t| !t.is_finished()), w.id);
+    WATCHES.with(|v| v.borrow().iter().filter(|(h, _)| *h == app.hwnd.0 as isize).map(|(_, w)| show(w)).collect::<Vec<_>>().join(", ")) + if app.busy() { " BUSY" } else { "" }
+}
+
 /// When to list after a change: shortly after the last one, but no later than a while after the
 /// first one not served yet, so a stream that never pauses cannot hold the listing off. A folder
 /// that takes long to list is listed in proportion, not back to back.
@@ -228,7 +234,12 @@ pub fn folder_changed(app: &mut App) {
     let now = Instant::now();
     let hwnd = app.hwnd.0 as isize;
     let first = WATCHES.with(|v| v.borrow_mut().iter_mut().find(|(h, w)| *h == hwnd && !w.pane).map(|(_, w)| *w.first.get_or_insert(now)));
-    let d = delay(now - first.unwrap_or(now), app.tab().took);
+    let waited = now - first.unwrap_or(now);
+    // Overdue: the timer set before fires next. Setting it again and again would hold it off.
+    if waited > (app.tab().took * 4).clamp(AT_LEAST, AT_MOST) {
+        return;
+    }
+    let d = delay(waited, app.tab().took);
     unsafe {
         SetTimer(Some(app.hwnd), TIMER_FS, d.as_millis() as u32, None);
     }

@@ -1292,7 +1292,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             // What is on screen now, with nothing listed for it.
             let t = app.tab();
             let pane = |p: &crate::views::Pane| format!("{}:{}{}{}", p.dir.file_name().unwrap_or_default().to_string_lossy(), p.entries.len(), if p.since.is_some() { " loading" } else { "" }, p.error.as_deref().unwrap_or_default());
-            log += &format!("{} {:?} n={} loading={} waiting={} says={:?} error={:?} left={:?} right={:?} title={}\n", since_start_ms(), t.loc, t.entries.len(), t.loading, t.waiting, crate::app::waiting_text(t).0, t.error, t.cols_left.iter().map(pane).collect::<Vec<_>>(), t.col_right.as_ref().map(pane), t.loc.title());
+            log += &format!("{} {:?} n={} loading={} waiting={} says={:?} error={:?} left={:?} right={:?} title={} took={:?} req={:?} watch=[{}]\n", since_start_ms(), t.loc, t.entries.len(), t.loading, t.waiting, crate::app::waiting_text(t).0, t.error, t.cols_left.iter().map(pane).collect::<Vec<_>>(), t.col_right.as_ref().map(pane), t.loc.title(), t.took, t.req.as_ref().map(|r| r.id), watch_state(app));
         } else if let Some(spec) = step.strip_prefix("batch:") {
             // batch:Mode:a:b — opens the sheet on the selection and fills it.
             let mut it = spec.splitn(3, ':');
