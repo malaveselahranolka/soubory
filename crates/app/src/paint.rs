@@ -1491,7 +1491,7 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
             sr.cy(),
             7.0,
             if t.is_dark() {
-                if t.glass.is_some() { t.chrome } else { crate::theme::rgb(0x454545) }
+                if t.glass.is_some() { over(lifted(t), t.chrome) } else { crate::theme::rgb(0x454545) }
             } else {
                 crate::theme::rgb(0xFFFFFF)
             },

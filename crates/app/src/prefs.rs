@@ -163,13 +163,16 @@ pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
     if new == app.prefs {
         return;
     }
+    let favorites = new.favorites != app.prefs.favorites;
     adopt(app, new.clone());
     // A picker's changes are its own (save() skips it too).
     if app.pick.is_some() {
         return;
     }
     save(app);
-    crate::jumplist::refresh(new.favorites.clone());
+    if favorites {
+        crate::jumplist::refresh(new.favorites.clone());
+    }
     crate::win::for_each_other_app(app.hwnd, |a| {
         // Its own: the icon size, the window's place, a picker's forced hidden files.
         let forced = a.pick.is_some() && a.prefs.show_hidden;

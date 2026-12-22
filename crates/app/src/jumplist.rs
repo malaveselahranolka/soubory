@@ -60,7 +60,7 @@ fn write(favorites: &[PathBuf]) -> Result<()> {
         list.SetAppID(APP_ID)?;
         let mut slots = 0;
         let removed: IObjectArray = list.BeginList(&mut slots)?;
-        let removed: HashSet<String> = (0..removed.GetCount()?).filter_map(|i| removed.GetAt::<IShellLinkW>(i).ok()).map(|l| arguments(&l)).collect();
+        let removed = remember(&crate::prefs::data_dir().join("jumplist-removed.txt"), (0..removed.GetCount()?).filter_map(|i| removed.GetAt::<IShellLinkW>(i).ok()).map(|l| arguments(&l)));
         let (favorites, recent) = pick(favorites, &recent_folders(), &removed, slots as usize);
         let exe = std::env::current_exe().unwrap_or_default();
         for (name, folders) in [("Oblíbené složky", favorites), ("Nedávné složky", recent)] {
@@ -122,6 +122,18 @@ fn title(p: &Path) -> String {
     p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
+/// Folders the user has taken off the list. Windows names each only once, until the next list is
+/// written, so they are kept in a file: they must not come back by themselves.
+fn remember(file: &Path, new: impl Iterator<Item = String>) -> HashSet<String> {
+    let old = std::fs::read_to_string(file).unwrap_or_default();
+    let mut all: HashSet<String> = old.lines().map(str::to_string).collect();
+    let fresh: Vec<String> = new.filter(|a| all.insert(a.clone())).collect();
+    if !fresh.is_empty() {
+        let _ = std::fs::write(file, old + &fresh.join("\n") + "\n");
+    }
+    all
+}
+
 /// What goes in: no folder twice, none the user has removed from the list, not more than fit.
 fn pick(favorites: &[PathBuf], recent: &[PathBuf], removed: &HashSet<String>, slots: usize) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut seen = removed.clone();
@@ -167,6 +179,32 @@ mod tests {
         assert_eq!((title(Path::new(r"D:\")), title(Path::new(r"C:\Práce"))), (r"D:\".into(), "Práce".into()));
     }
 
+    #[test]
+    fn recent_shortcuts_to_folders_are_told_from_files_and_removals_stay() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::temp_dir().join(format!("fm-jump-{}", std::process::id()));
+        let (folder, file) = (dir.join("Složka"), dir.join("soubor.txt"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        for target in [&folder, &file] {
+            let lnk = dir.join("a.lnk");
+            unsafe {
+                let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                l.SetPath(&HSTRING::from(target.as_path())).unwrap();
+                l.cast::<IPersistFile>().unwrap().Save(&HSTRING::from(lnk.as_path()), true).unwrap();
+            }
+            let got = folder_of(&lnk);
+            assert_eq!(got.is_some(), target == &folder);
+            assert!(got.is_none_or(|p| p.ends_with("Složka")));
+        }
+        let list = dir.join("removed.txt");
+        remember(&list, ["\"c:\\a\"".to_string()].into_iter());
+        assert!(remember(&list, std::iter::empty()).contains("\"c:\\a\""));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Links only; the user's list is not opened.
     #[test]
     fn links_open_the_folder_in_fm() {
@@ -176,6 +214,8 @@ mod tests {
         for dir in [r"C:\Složka s mezerou", r"D:\"] {
             let l = link(Path::new(r"C:\fm.exe"), &quoted(Path::new(dir)), "Složka", true).unwrap();
             assert_eq!(arguments(&l), format!("\"{}\"", dir.to_lowercase()));
+            let shown = unsafe { l.cast::<IPropertyStore>().unwrap().GetValue(&PKEY_TITLE).unwrap() };
+            assert_eq!(shown.to_string(), "Složka");
         }
         assert_eq!(unsafe { array(&[link(Path::new(r"C:\fm.exe"), "", "Nové okno", false).unwrap()]).unwrap().GetCount().unwrap() }, 1);
         assert!(folder_of(Path::new(r"C:\neni.lnk")).is_none());
