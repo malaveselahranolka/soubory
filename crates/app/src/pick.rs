@@ -46,6 +46,8 @@ pub struct Picker {
     ready: bool,
     /// The file type shown (index into `req.filters`).
     pub filter: usize,
+    /// Answered: the window stays until the host's window can take the foreground, at most so long.
+    handing: Option<Instant>,
 }
 
 impl Drop for Picker {
@@ -66,7 +68,7 @@ impl Picker {
 
     fn new(req: Request, pipe: HANDLE) -> Picker {
         let filter = (req.index as usize).saturating_sub(1).min(req.filters.len().saturating_sub(1));
-        Picker { req, pipe, ready: false, filter }
+        Picker { req, pipe, ready: false, filter, handing: None }
     }
 
     pub fn title(&self) -> &str {
@@ -95,10 +97,8 @@ impl Picker {
         self.ready
     }
 
-    /// The one answer, and the foreground back to the host's window while ours still has it.
-    /// Chrome and Electron (Claude) run the dialog in a helper process that may not take the
-    /// foreground itself, and once our window is gone Windows activates some other app instead.
-    pub fn answer(&mut self, m: Msg) {
+    /// The one answer. The host's process may take the foreground now; see [`hand_back`].
+    fn answer(&mut self, m: Msg) {
         if self.pipe.is_invalid() {
             return;
         }
@@ -111,17 +111,6 @@ impl Picker {
             let _ = GetNamedPipeServerProcessId(self.pipe, &mut shim);
             for p in [pid, shim].into_iter().filter(|&p| p != 0) {
                 let _ = AllowSetForegroundWindow(p);
-            }
-            let mut fg = 0u32;
-            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut fg));
-            if pid != 0 && fg == GetCurrentProcessId() {
-                // The shim enables its owner when the answer arrives; a disabled window is not
-                // activated, so wait for that (briefly: a host may keep it disabled itself).
-                let until = Instant::now() + Duration::from_millis(300);
-                while !IsWindowEnabled(owner).as_bool() && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                let _ = SetForegroundWindow(owner);
             }
         }
         self.let_go();
@@ -144,8 +133,35 @@ impl Picker {
 
 /// Opens a picker for the request waiting on `pipe`. None when there is nothing to pick for (the
 /// host gave up, the request is unreadable, the window did not open); the host then shows the
-/// system dialog.
+/// system dialog. Only for the start of a process of its own: it waits for the host and the disk.
 pub fn start(pipe: &str) -> Option<HWND> {
+    open_ready(prepare(pipe)?)
+}
+
+/// The door's way: other windows live on, so the waiting happens on a thread and the hub opens the
+/// picker once everything is read ([`opened`]).
+pub fn start_soon(pipe: String, hub: isize, msg: u32) {
+    std::thread::spawn(move || {
+        let Some(r) = prepare(&pipe) else { return };
+        let l = Box::into_raw(Box::new(r));
+        unsafe {
+            if PostMessageW(Some(HWND(hub as *mut _)), msg, WPARAM(0), LPARAM(l as isize)).is_err() {
+                drop(Box::from_raw(l));
+            }
+        }
+    });
+}
+
+/// The hub got start_soon's message.
+pub fn opened(l: LPARAM) {
+    open_ready(*unsafe { Box::from_raw(l.0 as *mut (Loc, Picker)) });
+}
+
+fn open_ready((loc, p): (Loc, Picker)) -> Option<HWND> {
+    crate::win::open_window(loc, None, Some(p))
+}
+
+fn prepare(pipe: &str) -> Option<(Loc, Picker)> {
     if !proto::valid_pipe(pipe) {
         crate::prefs::log("pick: not a pick pipe");
         return None;
@@ -159,7 +175,7 @@ pub fn start(pipe: &str) -> Option<HWND> {
         return None;
     };
     let loc = start_loc(&req, LAST.lock().ok().and_then(|l| l.clone()));
-    crate::win::open_window(loc, None, Some(Picker::new(req, h)))
+    Some((loc, Picker::new(req, h)))
 }
 
 fn connect(pipe: &str) -> Option<HANDLE> {
@@ -199,12 +215,21 @@ fn read_request(h: HANDLE) -> Option<Request> {
     }
 }
 
+/// Whether the folder is there, as far as is known in a moment: the host's app waits too, and a
+/// server that is off may take half a minute to say so.
+fn is_dir_soon(p: &std::path::Path) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = p.to_path_buf();
+    std::thread::spawn(move || tx.send(p.is_dir()));
+    rx.recv_timeout(Duration::from_millis(1500)).unwrap_or(false)
+}
+
 /// SetFolder, else the last picker's folder, else SetDefaultFolder, else Documents (Windows' order).
 fn start_loc(req: &Request, last: Option<PathBuf>) -> Loc {
     [Some(PathBuf::from(&req.folder)), last, Some(PathBuf::from(&req.default_folder))]
         .into_iter()
         .flatten()
-        .find(|p| p.is_absolute() && p.is_dir())
+        .find(|p| p.is_absolute() && is_dir_soon(p))
         .or_else(|| crate::fsys::known_folder(&FOLDERID_Documents))
         .map_or(Loc::Computer, Loc::Folder)
 }
@@ -254,34 +279,42 @@ fn wild(p: &str, s: &str) -> bool {
 
 // ---- picking ---------------------------------------------------------------------------------------
 
-/// A file that can be handed back: on disk, not a folder or a shortcut to one, not a shell item.
+/// A file or shortcut on disk, as far as the listing says: not a folder, not a shell item.
 fn is_file(app: &App, i: usize) -> bool {
     let t = app.tab();
-    let Some(e) = t.entries.get(i) else { return false };
-    if e.is_dir || e.shell.is_some() || matches!(t.loc, Loc::Shell { .. }) {
-        return false;
-    }
-    let p = t.path_of(i);
-    p.is_absolute() && crate::shell::link_folder(&p).is_none()
+    t.entries.get(i).is_some_and(|e| !e.is_dir && e.shell.is_none()) && !matches!(t.loc, Loc::Shell { .. }) && t.path_of(i).is_absolute()
 }
 
-/// What App::open does in a picker: a file is picked; None leaves folders (and shortcuts to them)
-/// to App::open. Anything else (a phone's file, a Control Panel item) is neither picked nor launched.
+/// What App::open does in a picker: a file is picked; None leaves folders to App::open. Anything
+/// else (a phone's file, a Control Panel item) is neither picked nor launched.
 pub fn open(app: &mut App, i: usize) -> Option<()> {
     if is_file(app, i) {
         accept(app, &[i]);
         return Some(());
     }
-    let t = app.tab();
-    let e = t.entries.get(i)?;
-    let enters = e.is_dir || (!matches!(t.loc, Loc::Shell { .. }) && e.shell.is_none() && crate::shell::link_folder(&t.path_of(i)).is_some());
-    (!enters).then_some(())
+    (!app.tab().entries.get(i)?.is_dir).then_some(())
 }
 
 /// Enter and the OK button: the selected files, or into the one selected folder.
 pub fn accept_selection(app: &mut App) {
     let sel = app.tab().sel.indices();
     accept(app, &sel);
+}
+
+/// What a picked item is on disk; a shortcut gives what it points to, as in the system dialog.
+enum Picked {
+    File(PathBuf),
+    Folder(PathBuf),
+    Missing,
+}
+
+fn look(p: PathBuf) -> Picked {
+    let p = crate::shell::link_target(&p).unwrap_or(p);
+    match std::fs::metadata(&p) {
+        Ok(m) if m.is_dir() => Picked::Folder(p),
+        Ok(_) => Picked::File(p),
+        Err(_) => Picked::Missing,
+    }
 }
 
 fn accept(app: &mut App, items: &[usize]) {
@@ -298,45 +331,101 @@ fn accept(app: &mut App, items: &[usize]) {
         app.note("Vyberte jen soubory.");
         return;
     }
-    // A shortcut gives what it points to, as in the system dialog.
-    let paths: Vec<PathBuf> = items
-        .iter()
-        .map(|&i| {
-            let p = app.tab().path_of(i);
-            crate::shell::link_target(&p).unwrap_or(p)
-        })
-        .collect();
-    if paths.iter().any(|p| !p.is_file()) {
-        app.note("Soubor (nebo cíl zástupce) neexistuje.");
+    let paths: Vec<PathBuf> = items.iter().map(|&i| app.tab().path_of(i)).collect();
+    let loc = app.tab().loc.clone();
+    crate::bg::run(
+        app,
+        move || paths.into_iter().map(look).collect::<Vec<_>>(),
+        // The user went elsewhere before a slow disk answered: nothing is picked behind their back.
+        move |app, v| {
+            if app.tab().loc == loc {
+                picked(app, v);
+            }
+        },
+    );
+}
+
+fn picked(app: &mut App, mut v: Vec<Picked>) {
+    if v.len() == 1
+        && let Picked::Folder(d) = &mut v[0]
+    {
+        app.go(Loc::Folder(std::mem::take(d)));
+        app.invalidate();
         return;
     }
+    if v.iter().any(|p| matches!(p, Picked::Folder(_))) {
+        app.note("Vyberte jen soubory.");
+        return;
+    }
+    let files: Option<Vec<PathBuf>> = v.into_iter().map(|p| if let Picked::File(p) = p { Some(p) } else { None }).collect();
+    let Some(paths) = files else {
+        app.note("Soubor (nebo cíl zástupce) neexistuje.");
+        return;
+    };
     if paths.len() > 1 && app.pick.as_ref().is_some_and(|p| !p.req.multi) {
         app.note("Vyberte jeden soubor.");
         return;
     }
-    let Some(p) = app.pick.as_mut() else { return };
     if let Ok(mut last) = LAST.lock() {
         *last = paths[0].parent().map(PathBuf::from);
     }
-    p.answer(Msg::Picked(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()));
-    crate::win::close(app);
+    finish(app, Msg::Picked(paths.iter().map(|p| p.to_string_lossy().into_owned()).collect()));
 }
 
-/// Esc, "Zrušit", closing the window.
-pub fn cancel(app: &mut App) {
+/// Answers and closes the window, once the foreground is back with the host.
+fn finish(app: &mut App, m: Msg) {
+    let Some(p) = app.pick.as_mut() else { return };
+    if !p.pipe.is_invalid() {
+        p.answer(m);
+        p.handing = Some(Instant::now() + Duration::from_millis(300));
+    }
+    hand_back(app);
+}
+
+/// The foreground goes back to the host's window while ours still has it. Chrome and Electron
+/// (Claude) run the dialog in a helper process that may not take the foreground itself, and once
+/// our window is gone Windows activates some other app instead. The shim enables its owner when
+/// the answer arrives; a disabled window is not activated, so a timer waits for that (briefly: a
+/// host may keep it disabled itself).
+fn hand_back(app: &mut App) {
+    if let Some((until, p)) = app.pick.as_ref().and_then(|p| Some((p.handing?, p))) {
+        let owner = HWND(p.req.owner as *mut _);
+        unsafe {
+            let ours = |w: HWND| {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(w, Some(&mut pid));
+                pid == GetCurrentProcessId()
+            };
+            if IsWindow(Some(owner)).as_bool() && ours(GetForegroundWindow()) {
+                if !IsWindowEnabled(owner).as_bool() && Instant::now() < until {
+                    SetTimer(Some(app.hwnd), crate::win::TIMER_PICK, 10, None);
+                    return;
+                }
+                let _ = SetForegroundWindow(owner);
+            }
+        }
+    }
     if let Some(p) = app.pick.as_mut() {
-        p.answer(Msg::Cancelled);
+        p.handing = None;
     }
     crate::win::close(app);
 }
 
-/// The window is about to go (its X, Alt+F4): the answer goes first, while ours is still the
-/// foreground window and may hand that to the host's. From Drop, after DestroyWindow, Windows has
-/// already activated another app and the host's window stayed behind it.
-pub fn closing(app: &mut App) {
-    if let Some(p) = app.pick.as_mut().filter(|p| p.ready) {
-        p.answer(Msg::Cancelled);
+/// Esc, "Zrušit".
+pub fn cancel(app: &mut App) {
+    finish(app, Msg::Cancelled);
+}
+
+/// The window is about to go (its X, Alt+F4). True when it must stay a moment: the answer goes
+/// first, while ours is still the foreground window and may hand that to the host's. From Drop,
+/// after DestroyWindow, Windows has already activated another app and the host's window stayed
+/// behind it.
+pub fn closing(app: &mut App) -> bool {
+    if app.pick.as_ref().is_some_and(|p| p.handing.is_some() || (p.ready && !p.pipe.is_invalid())) {
+        finish(app, Msg::Cancelled);
+        return true;
     }
+    false
 }
 
 /// A single-select dialog keeps one item selected (Ctrl/Shift clicks, Ctrl+A, a band).
@@ -353,6 +442,10 @@ pub fn clamp(app: &mut App) {
 /// Once a second: the host may have gone (closed, crashed, gave up); its picker goes too. Not
 /// while a menu tracks (its caller still holds the window).
 pub fn tick(app: &mut App) {
+    if app.pick.as_ref().is_some_and(|p| p.handing.is_some()) {
+        hand_back(app);
+        return;
+    }
     if crate::uia::in_menu() {
         return;
     }
@@ -575,6 +668,10 @@ mod tests {
         assert_eq!(start_loc(&req(d(&dir.join("chybí")), d(&dir)), Some(other.clone())), Loc::Folder(other.clone()));
         assert_eq!(start_loc(&req(String::new(), d(&other)), None), Loc::Folder(other.clone()));
         assert!(matches!(start_loc(&req("relativní".into(), String::new()), None), Loc::Folder(_) | Loc::Computer));
+        // A server that is off (an address nobody has) is not waited for.
+        let t = Instant::now();
+        assert_eq!(start_loc(&req(r"\\192.0.2.1\nic".into(), d(&dir)), None), Loc::Folder(dir.clone()));
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
         // The file type index is 1-based and clamped; labels default to Czech.
         let mut r = Request { index: 2, filters: vec![("A".into(), "*.a".into()), ("B".into(), "*.b".into())], ..Default::default() };
         assert_eq!(Picker::offline(r.clone()).filter, 1);
@@ -642,6 +739,11 @@ mod tests {
         app.tab_mut().entries[3].shell = crate::shellns::ShellId::known(&windows::Win32::UI::Shell::FOLDERID_RecycleBinFolder);
         assert_eq!(open(&mut app, 3), Some(()));
         assert!(app.pick.is_some(), "nothing was answered");
+        // A file gone meanwhile keeps the picker open and says so.
+        app.tab_mut().sel.select_only(1);
+        std::fs::remove_file(dir.join("a.png")).unwrap();
+        accept_selection(&mut app);
+        assert!(app.status_note.as_ref().is_some_and(|n| format!("{n:?}").contains("neexistuje")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

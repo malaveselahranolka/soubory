@@ -49,7 +49,7 @@ const WM_APP_OPEN: u32 = WM_APP + 20;
 const WM_APP_FOUND: u32 = WM_APP + 55;
 /// `fm --quit` from another process (hub).
 const WM_APP_QUIT: u32 = WM_APP + 22;
-/// Open the pickers other apps' Open dialogs asked for (PICKS).
+/// Open the picker another app's Open dialog asked for (lparam: pick::start_soon).
 const WM_APP_PICK: u32 = WM_APP + 23;
 /// A late off-thread drive probe completed (fsys.rs).
 pub const WM_APP_DRIVES_READY: u32 = WM_APP + 24;
@@ -156,7 +156,7 @@ const TIMER_NOTE: usize = 2;
 /// A close that came during a menu, drag or shell dialog, tried again (nested()).
 const TIMER_CLOSE: usize = 3;
 /// A picker checks that its host still waits (pick::tick).
-const TIMER_PICK: usize = 0xE3;
+pub const TIMER_PICK: usize = 0xE3;
 const EDIT_SEARCH: usize = 100;
 const EDIT_RENAME: usize = 101;
 const EDIT_PATH: usize = 102;
@@ -460,12 +460,10 @@ unsafe extern "system" fn door_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2)
                 };
                 let Some(req) = fm_dialog_shim::proto::Request::decode(words) else { return LRESULT(0) };
-                let Ok(mut p) = PICKS.lock() else { return LRESULT(0) };
                 if QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
                     return LRESULT(0);
                 }
-                p.push(req.pipe);
-                let _ = PostMessageW(hub, WM_APP_PICK, WPARAM(0), LPARAM(0));
+                crate::pick::start_soon(req.pipe, HUB_ANY.load(std::sync::atomic::Ordering::SeqCst), WM_APP_PICK);
                 LRESULT(fm_dialog_shim::proto::ACK)
             }
             _ => LRESULT(0),
@@ -636,8 +634,6 @@ static RESIDENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// thread: (sender's folder, line).
 static PENDING: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
 
-/// Pipes of pick requests the door took (fm_dialog_shim), opened by WM_APP_PICK on the UI thread.
-static PICKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// The process ends once no window is left, unless resident; a copy or move still running keeps
 /// it (windowless) until it ends.
@@ -1090,10 +1086,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 Some(LRESULT(0))
             }
             WM_APP_PICK => {
-                let picks = PICKS.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
-                for pipe in picks {
-                    crate::pick::start(&pipe);
-                }
+                crate::pick::opened(l);
                 Some(LRESULT(0))
             }
             // Restart Manager (an installer) asks to close the app: not while a copy runs.
@@ -2281,9 +2274,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     SetTimer(Some(hwnd), TIMER_CLOSE, 200, None);
                     return LRESULT(0);
                 }
+                if crate::pick::closing(app) {
+                    return LRESULT(0);
+                }
                 crate::quicklook::close();
                 crate::prefs::save(app);
-                crate::pick::closing(app);
                 crate::tabs::window_closing(app);
                 crate::session::closing(app);
                 let _ = DestroyWindow(hwnd);
