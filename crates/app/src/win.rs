@@ -843,7 +843,6 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         }
         crate::win::trace("dwm_title_watch");
         crate::droptarget::register(hwnd);
-        let mut near_rect = RECT::default();
         if app.pick.is_some() {
             if select.is_some() {
                 app.reload(select.as_deref());
@@ -856,18 +855,11 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             if app.pick.as_mut().is_some_and(|p| !p.ready(hwnd)) {
                 close(app);
             }
-        } else if near.is_some_and(|n| GetWindowRect(n, &mut near_rect).is_ok() && !IsIconic(n).as_bool()) {
-            // Explorer and Finder offset a new window down and right of the current one.
-            let off = (26.0 * app.scale) as i32;
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                near_rect.left + off,
-                near_rect.top + off,
-                near_rect.right - near_rect.left,
-                near_rect.bottom - near_rect.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+        } else if let Some(r) = near.filter(|&n| !IsIconic(n).as_bool()).and_then(beside) {
+            // Twice: a move to a monitor with another scale resizes the window by the ratio.
+            for _ in 0..2 {
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         } else {
             let restored = crate::prefs::restore_window(app);
@@ -877,6 +869,35 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         crate::win::trace("shown");
         Some(hwnd)
     }
+}
+
+/// Where a window opened from `near` goes: its size, a little down and right, on its monitor. A
+/// maximized or snapped neighbour counts with the place it would be restored to.
+fn beside(near: HWND) -> Option<RECT> {
+    unsafe {
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(near, &mut wp).ok()?;
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(near, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return None;
+        }
+        // Workspace coordinates: a taskbar at the top or left shifts them.
+        let (dx, dy) = (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top);
+        let n = wp.rcNormalPosition;
+        let off = 26 * GetDpiForWindow(near) as i32 / 96;
+        Some(cascade(RECT { left: n.left + dx, top: n.top + dy, right: n.right + dx, bottom: n.bottom + dy }, mi.rcWork, off))
+    }
+}
+
+/// `near` moved by `off`, whole inside `work`; past its edge a new cascade starts at the top left.
+fn cascade(near: RECT, work: RECT, off: i32) -> RECT {
+    let w = (near.right - near.left).min(work.right - work.left);
+    let h = (near.bottom - near.top).min(work.bottom - work.top);
+    let (mut x, mut y) = (near.left + off, near.top + off);
+    if x < work.left || y < work.top || x + w > work.right || y + h > work.bottom {
+        (x, y) = (work.left, work.top);
+    }
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
 /// A picker is dialog-sized and centred over its host's window, inside that monitor's work area.
@@ -1300,6 +1321,18 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
         } else if step == "pane?" {
             let focus = unsafe { GetFocus() };
             log += &format!("pane {} focus {}\n", app.pane.state(), if focus == app.hwnd { "fm" } else if focus.is_invalid() { "none here" } else { "other" });
+        } else if step == "max" {
+            caption(app, Cap::Max);
+        } else if step == "rects" {
+            let mut say = |h: HWND| {
+                let mut r = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(h, &mut r);
+                    log += &format!("{},{} {}x{} max={}\n", r.left, r.top, r.right - r.left, r.bottom - r.top, IsZoomed(h).as_bool());
+                }
+            };
+            say(hwnd);
+            for_each_other_app(hwnd, |a| say(a.hwnd));
         } else if step == "settings" {
             crate::settings::open(app);
         } else if let Some(n) = step.strip_prefix("other:").and_then(|n| n.parse::<usize>().ok()) {
@@ -2318,5 +2351,23 @@ pub fn arm_note_timer(app: &App, ms: u32) {
         unsafe {
             SetTimer(Some(app.hwnd), TIMER_NOTE, ms, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_window_stays_on_the_screen() {
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let work = r(0, 0, 1920, 1040);
+        assert_eq!(cascade(r(100, 100, 1220, 820), work, 26), r(126, 126, 1246, 846));
+        // At the edge the next one starts over at the top left, never outside.
+        assert_eq!(cascade(r(790, 300, 1910, 1020), work, 26), r(0, 0, 1120, 720));
+        // Larger than the monitor (its settings changed, or another monitor): it is cut to it.
+        assert_eq!(cascade(r(-3000, 0, 1000, 2000), work, 26), r(0, 0, 1920, 1040));
+        // A monitor left of the primary one.
+        assert_eq!(cascade(r(-1900, 50, -900, 700), r(-1920, 0, 0, 1080), 26), r(-1874, 76, -874, 726));
     }
 }
