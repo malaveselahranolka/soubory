@@ -590,16 +590,7 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
 // ---- tabs -----------------------------------------------------------------------------------------
 
 fn tab_rects(app: &App, r: Rect) -> (Vec<Rect>, Rect) {
-    let plus = r.right(36.0);
-    let area = r.cut_right(36.0);
-    let n = app.tabs.len() as f32;
-    let w = area.w / n;
-    (
-        (0..app.tabs.len())
-            .map(|k| Rect::new(area.x + w * k as f32, r.y, w, r.h))
-            .collect(),
-        plus,
-    )
+    crate::tabs::rects(app, r)
 }
 
 pub fn tab_hit(app: &App, x: f32, y: f32) -> Hit {
@@ -609,6 +600,9 @@ pub fn tab_hit(app: &App, x: f32, y: f32) -> Hit {
     let (rects, plus) = tab_rects(app, r);
     if plus.contains(x, y) {
         return Hit::NewTab;
+    }
+    if crate::tabs::list_hit(app, r, x, y) {
+        return Hit::TabList;
     }
     for (k, tr) in rects.iter().enumerate() {
         if tr.contains(x, y) {
@@ -633,7 +627,8 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     };
     c.round_corners(r, [radius, 0.0, 0.0, 0.0], strip, None);
     let (rects, plus) = tab_rects(app, r);
-    for (k, tr) in rects.iter().enumerate() {
+    let clipped = crate::tabs::clip(app, c, r);
+    for (k, tr) in crate::tabs::shown(app, &rects) {
         let active = k == app.cur;
         if active {
             c.fill(*tr, t.card);
@@ -648,7 +643,7 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
         let title = app.tabs[k].loc.title();
         c.text(
             &title,
-            tr.inset(32.0, 0.0),
+            crate::tabs::label(*tr, app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k)),
             if active { Font::Small } else { Font::Small },
             if active { t.ink } else { t.ink2 },
             Align::Center,
@@ -661,6 +656,10 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
             c.icon(g::TAB_CLOSE, crate::phosphor::Weight::Bold, x, 10.0, t.ink2);
         }
     }
+    if clipped {
+        c.pop_clip();
+        crate::tabs::paint_list(app, c, t, r);
+    }
     if app.hover == Hit::NewTab {
         c.round(plus.center(26.0, 24.0), 5.0, t.hover);
     }
@@ -672,7 +671,8 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
 fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     let Some(g) = &t.glass else { return };
     let (rects, plus) = tab_rects(app, r);
-    for (k, tr) in rects.iter().enumerate() {
+    let clipped = crate::tabs::clip(app, c, r);
+    for (k, tr) in crate::tabs::shown(app, &rects) {
         let cap = Rect::new(tr.x + if k == 0 { 6.0 } else { 2.0 }, tr.y + 5.0, tr.w - if k == 0 { 8.0 } else { 4.0 }, tr.h - 7.0);
         let active = k == app.cur;
         let hot = app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k);
@@ -681,7 +681,7 @@ fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
         } else if hot {
             c.round(cap, cap.h / 2.0, t.hover);
         }
-        c.text(&app.tabs[k].loc.title(), cap.inset(30.0, 0.0), Font::Small, if active { t.ink } else { t.ink2 }, Align::Center);
+        c.text(&app.tabs[k].loc.title(), if tr.w < 180.0 { crate::tabs::label(cap, hot) } else { cap.inset(30.0, 0.0) }, Font::Small, if active { t.ink } else { t.ink2 }, Align::Center);
         if hot {
             let x = tr.left(28.0).center(18.0, 18.0).offset(6.0, 1.5);
             if app.hover == Hit::TabClose(k) {
@@ -689,6 +689,10 @@ fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
             }
             c.icon(g::TAB_CLOSE, crate::phosphor::Weight::Bold, x, 10.0, t.ink2);
         }
+    }
+    if clipped {
+        c.pop_clip();
+        crate::tabs::paint_list(app, c, t, r);
     }
     let p = plus.center(26.0, 26.0).offset(0.0, 1.5);
     if app.hover == Hit::NewTab {

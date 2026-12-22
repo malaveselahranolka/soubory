@@ -211,6 +211,8 @@ pub enum Hit {
     Tab(usize),
     TabClose(usize),
     NewTab,
+    /// The list of all tabs, when they do not fit.
+    TabList,
     Header(Col),
     Row(usize),
     Empty,
@@ -268,6 +270,14 @@ pub enum Drag {
     /// back into this window.
     Out,
     Slider,
+    /// Pressed on tab `i`, `grab` from its left edge; `to`: the pointer, once it is a drag (then
+    /// it is the current tab, which moves in the strip as it goes).
+    Tab {
+        i: usize,
+        at: (f32, f32),
+        grab: f32,
+        to: Option<(f32, f32)>,
+    },
 }
 
 /// The user's settings. One set for all windows ([`crate::prefs::change`]), except the icon size
@@ -332,6 +342,10 @@ pub struct App {
     pub h: f32,
     pub lay: Layout,
     pub tabs: Vec<Tab>,
+    /// How far the strip is scrolled when the tabs do not fit (tabs.rs).
+    pub tabs_scroll: f32,
+    /// New tabs open behind the others (tabs::behind).
+    pub behind: bool,
     pub cur: usize,
     pub side_rows: Vec<Row>,
     pub side_scroll: f32,
@@ -395,6 +409,8 @@ impl App {
             h: 700.0,
             lay: Layout::default(),
             tabs: vec![Tab::new(start, View::List)],
+            tabs_scroll: 0.0,
+            behind: false,
             cur: 0,
             side_rows: sidebar::build(&prefs),
             side_scroll: 0.0,
@@ -683,25 +699,19 @@ impl App {
     }
 
     pub fn back(&mut self) {
-        // Mouse Back button, UIA: no click took focus from an open rename field.
-        crate::win::end_rename(self);
-        let t = self.tab_mut();
-        let cur = (t.loc.clone(), t.focused_name());
-        if let Some((loc, sel)) = t.hist.back(cur) {
-            t.loc = loc;
-            crate::search::landed(t);
-            t.scroll = 0.0;
-            crate::views::reset_columns(self);
-            self.reload(sel.as_deref());
-            self.invalidate();
-        }
+        self.travel(true, 1);
     }
 
     pub fn forward(&mut self) {
+        self.travel(false, 1);
+    }
+
+    /// `n` steps back or forward, as far as there are any.
+    pub fn travel(&mut self, back: bool, n: usize) {
+        // Mouse Back button, UIA: no click took focus from an open rename field.
         crate::win::end_rename(self);
         let t = self.tab_mut();
-        let cur = (t.loc.clone(), t.focused_name());
-        if let Some((loc, sel)) = t.hist.forward(cur) {
+        if let Some((loc, sel)) = t.hist.travel(back, n, (t.loc.clone(), t.focused_name())) {
             t.loc = loc;
             crate::search::landed(t);
             t.scroll = 0.0;
@@ -790,10 +800,20 @@ impl App {
         let (view, group) = (self.tab().view, self.tab().group);
         let mut new = Tab::new(loc, view);
         new.find.from = from;
+        new.group = group;
+        if self.behind {
+            // Listed when it is shown.
+            new.stale = true;
+            self.tabs.push(new);
+            crate::session::touch();
+            self.relayout();
+            self.invalidate();
+            return;
+        }
         self.tabs.insert(self.cur + 1, new);
         self.cur += 1;
-        self.tab_mut().group = group;
         self.reload(None);
+        crate::tabs::reveal(self);
         self.invalidate();
     }
 
@@ -802,6 +822,7 @@ impl App {
             crate::win::close(self);
             return;
         }
+        crate::tabs::closing(self, i);
         self.tabs.remove(i);
         if self.cur >= self.tabs.len() || self.cur > i {
             self.cur = self.cur.saturating_sub(1).min(self.tabs.len() - 1);
@@ -821,7 +842,7 @@ impl App {
         self.tab().group == GroupKey::Tags && self.tab().view.shows_groups()
     }
 
-    fn after_tab_switch(&mut self) {
+    pub fn after_tab_switch(&mut self) {
         // Stale: tags changed or a shell listing landed while hidden. A search asks the index
         // again (live updates reach only the shown tab); a walk went on and only shows its finds.
         // A tag place has no watcher (renames, deletes and moves of tagged items), so it lists
@@ -839,6 +860,7 @@ impl App {
         }
         crate::win::sync_search_field(self);
         self.relayout();
+        crate::tabs::reveal(self);
         crate::win::watch_current(self);
         crate::win::set_title(self);
         self.invalidate();

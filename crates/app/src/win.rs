@@ -235,6 +235,17 @@ pub fn windows() -> Vec<HWND> {
     WINDOWS.with(|w| w.borrow().iter().map(|&h| HWND(h as *mut c_void)).collect())
 }
 
+/// [`app_of`] for a window whose App nobody up the stack holds.
+pub fn app_at(hwnd: HWND) -> Option<&'static mut App> {
+    unsafe { app_of(hwnd).as_mut() }
+}
+
+/// The fm window at this point of the screen, if one is on top there.
+pub fn main_window_at(pt: POINT) -> Option<HWND> {
+    let h = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) };
+    windows().into_iter().find(|&w| w == h)
+}
+
 /// Runs `f` on every open window's App (prefs and favorites changes, index events).
 pub fn for_each_app(mut f: impl FnMut(&mut App)) {
     for h in windows() {
@@ -539,9 +550,16 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         // After OleInitialize: shell places (`::{…}`, `shell:`) parse through COM.
         let first = match pick {
             Some(pipe) => crate::pick::start(pipe),
-            None if background => None,
-            None => open_target(crate::target::parse_soon(raw, cwd), None),
+            None if background => crate::session::at_logon(),
+            None if raw.trim() == "--restore" => crate::session::resume(),
+            None => (raw.trim().is_empty() || crate::session::dev())
+                .then(crate::session::start)
+                .flatten()
+                .or_else(|| open_target(crate::target::parse_soon(raw, cwd), None)),
         };
+        if resident {
+            crate::session::register();
+        }
         if first.is_none() && !resident {
             return 1;
         }
@@ -647,6 +665,7 @@ pub fn quit_all(_: &mut App) {
 
 fn quit_everything() {
     RESIDENT.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::session::end(false);
     let open = windows();
     for &h in &open {
         unsafe {
@@ -789,6 +808,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         let mut app = Box::new(App::new(loc));
         crate::win::trace("app_new");
         crate::prefs::load(&mut app);
+        app.prefs.window = crate::session::place().or(app.prefs.window);
         // Its listing (file types, hidden files) and layout (bottom bar) follow from the request.
         let select = pick.as_ref().map(|p| p.req.name.clone()).filter(|n| !n.is_empty());
         if let Some(p) = pick {
@@ -1019,7 +1039,11 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 Some(LRESULT(0))
             }
             WM_APP_OPEN => {
-                let pending = PENDING.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+                let mut pending = PENDING.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+                if pending.iter().any(|p| p.1.trim() == "--restore") {
+                    pending.retain(|p| p.1.trim() != "--restore");
+                    crate::session::resume();
+                }
                 // Looked up off this thread; the guard keeps a process without windows until the
                 // answer has been posted.
                 let guard = OpGuard::new();
@@ -1044,6 +1068,9 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 let near = GetForegroundWindow();
                 let near = if app_of(near).is_null() { windows().last().copied() } else { Some(near) };
                 let (window, t) = *Box::from_raw(l.0 as *mut (bool, crate::target::Target));
+                if window && crate::session::start().is_some() {
+                    return Some(LRESULT(0));
+                }
                 if window || !open_as_tab(&t, near) {
                     open_target(t, near);
                 }
@@ -1084,6 +1111,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     for_each_app(|a| {
                         crate::prefs::save(a);
                     });
+                    crate::session::end(true);
                     crate::search::stop();
                     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
                     PostQuitMessage(0);
@@ -1106,6 +1134,10 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             WM_TIMER if w.0 == TIMER_RECENTS => {
                 let _ = KillTimer(Some(hwnd), TIMER_RECENTS);
                 crate::shell::recent_items(200);
+                Some(LRESULT(0))
+            }
+            WM_TIMER if w.0 == crate::session::TIMER => {
+                crate::session::tick();
                 Some(LRESULT(0))
             }
             WM_TIMER => {
@@ -1596,6 +1628,7 @@ pub fn set_title(app: &App) {
     }
     // Every navigation and tab switch passes here.
     crate::shellwin::sync(app);
+    crate::session::touch();
     let t = wide(&app.tab().loc.title());
     unsafe {
         let _ = SetWindowTextW(app.hwnd, PCWSTR(t.as_ptr()));
@@ -1653,6 +1686,26 @@ pub fn to_screen(app: &App, x: f32, y: f32) -> POINT {
         let _ = ClientToScreen(app.hwnd, &mut p);
     }
     p
+}
+
+pub fn to_client(app: &App, mut p: POINT) -> (f32, f32) {
+    unsafe {
+        let _ = ScreenToClient(app.hwnd, &mut p);
+    }
+    (p.x as f32 / app.scale, p.y as f32 / app.scale)
+}
+
+/// Puts a window made from a tab of `from` under the pointer, as big as that window is when not
+/// maximized, with its top edge on the monitor.
+pub fn place_at(from: &App, app: &App, p: POINT) {
+    let Some(([l, t, r, b], _)) = crate::prefs::placement(from) else { return };
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut mi);
+        let (dx, dy) = ((160.0 * app.scale) as i32, (24.0 * app.scale) as i32);
+        let y = (p.y - dy).clamp(mi.rcWork.top, (mi.rcWork.bottom - 2 * dy).max(mi.rcWork.top));
+        let _ = SetWindowPos(app.hwnd, None, p.x - dx, y, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 /// Ctrl+N: a new window on the same folder (Explorer), in this process.
@@ -2175,6 +2228,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     TIMER_PICK => crate::pick::tick(app),
                     crate::droptarget::TIMER => crate::droptarget::tick(app),
                     crate::address::TIMER => crate::address::tick(app),
+                    crate::tabs::TIMER => crate::tabs::held(app),
                     _ => crate::shell::timer(app, wparam.0),
                 }
                 LRESULT(0)
@@ -2219,6 +2273,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::quicklook::close();
                 crate::prefs::save(app);
                 crate::pick::closing(app);
+                crate::tabs::window_closing(app);
+                crate::session::closing(app);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }

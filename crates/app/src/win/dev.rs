@@ -66,6 +66,14 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         }
     } else if let Some((x, y)) = step.strip_prefix("mclick:").and_then(point) {
         app.middle_click(x, y);
+    } else if let Some((a, b)) = step.strip_prefix("tabdrag:").and_then(|s| s.split_once('>')).and_then(|(a, b)| Some((point(a)?, point(b)?))) {
+        app.mouse_down(a.0, a.1, false, false);
+        app.mouse_move((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        app.mouse_move(b.0, b.1);
+        app.mouse_up(b.0, b.1, false, false);
+        let mut all = Vec::new();
+        for_each_app(|a| all.push(a.tabs.iter().map(|t| t.loc.title()).collect::<Vec<_>>().join("|")));
+        *log += &format!("windows {all:?}\n");
     } else if step == "ui" {
         let field = EDITS.with(|e| e.borrow().iter().filter(|x| x.owner == app.hwnd).map(|x| (x.kind as u8, x.hwnd)).collect::<Vec<_>>());
         let focus = focused(app);

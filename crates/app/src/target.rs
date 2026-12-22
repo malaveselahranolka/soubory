@@ -117,13 +117,14 @@ fn default_loc() -> Loc {
 }
 
 /// The start places offered by name; any other `start` is a folder's path.
-pub const STARTS: [(&str, &str); 6] = [
+pub const STARTS: [(&str, &str); 7] = [
     ("home", "Domovská složka"),
     ("computer", "Tento počítač"),
     ("recents", "Nedávné"),
     ("desktop", "Plocha"),
     ("documents", "Dokumenty"),
     ("downloads", "Stažené soubory"),
+    (crate::session::LAST, "Poslední otevřené karty"),
 ];
 
 pub fn start_loc(start: &str) -> Loc {
@@ -135,7 +136,8 @@ pub fn start_loc(start: &str) -> Loc {
         "desktop" => known(&FOLDERID_Desktop).unwrap_or_else(home),
         "documents" => known(&FOLDERID_Documents).unwrap_or_else(home),
         "downloads" => known(&FOLDERID_Downloads).unwrap_or_else(home),
-        "" | "home" => home(),
+        // The last tabs are open already (session.rs): one more window starts at home.
+        "" | "home" | crate::session::LAST => home(),
         // Not checked here: a folder on a drive that is away shows its error, not a frozen start.
         p => Loc::Folder(PathBuf::from(p)),
     }

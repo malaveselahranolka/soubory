@@ -247,7 +247,7 @@ fn named(s: &str) -> Option<Loc> {
     if s == "sit" {
         return crate::shellns::network();
     }
-    target::STARTS.iter().find(|(_, name)| fm_fs::fold(name) == s).map(|(key, _)| target::start_loc(key))
+    target::STARTS.iter().find(|(key, name)| fm_fs::fold(name) == s && *key != crate::session::LAST).map(|(key, _)| target::start_loc(key))
 }
 
 /// The path bar's menu, for the part under the pointer or the whole path. Parents that no longer

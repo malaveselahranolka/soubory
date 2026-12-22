@@ -184,7 +184,7 @@ fn adopt(app: &mut App, new: Prefs) {
 }
 
 /// The window's restored rect and maximized state, as Windows keeps them.
-fn placement(app: &App) -> Option<([i32; 4], bool)> {
+pub fn placement(app: &App) -> Option<([i32; 4], bool)> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, SW_SHOWMAXIMIZED, WINDOWPLACEMENT};
     if app.hwnd.is_invalid() {
         return None;

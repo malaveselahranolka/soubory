@@ -145,6 +145,22 @@ impl<T: Clone> History<T> {
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = &T> {
         self.back.iter().chain(self.fwd.iter().rev())
     }
+    /// `n` steps from `current` as far as there are any; None when there is none.
+    pub fn travel(&mut self, back: bool, n: usize, current: T) -> Option<T> {
+        let mut at = None;
+        for _ in 0..n {
+            let from = at.clone().unwrap_or_else(|| current.clone());
+            match if back { self.back(from) } else { self.forward(from) } {
+                Some(t) => at = Some(t),
+                None => break,
+            }
+        }
+        at
+    }
+    /// Places Forward leads to, nearest first.
+    pub fn entries_fwd(&self) -> impl Iterator<Item = &T> {
+        self.fwd.iter().rev()
+    }
     /// Places Back leads to, nearest first.
     pub fn entries_back(&self) -> impl Iterator<Item = &T> {
         self.back.iter().rev()

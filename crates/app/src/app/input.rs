@@ -125,6 +125,10 @@ impl App {
                 return;
             }
             Drag::Out => return,
+            Drag::Tab { .. } => {
+                crate::tabs::drag(self, x, y);
+                return;
+            }
             Drag::None => {}
         }
         let h = self.hit(x, y);
@@ -246,6 +250,8 @@ impl App {
                 crate::paint::slider_set(self, x);
             }
             Hit::Search => crate::win::focus_search(self),
+            Hit::Tab(i) => crate::tabs::press(self, i, x, y),
+            Hit::Back | Hit::Fwd => crate::tabs::hold(self),
             _ => {}
         }
         crate::pick::clamp(self);
@@ -254,6 +260,9 @@ impl App {
     }
 
     pub fn mouse_up(&mut self, x: f32, y: f32, ctrl: bool, shift: bool) {
+        if crate::tabs::drop(self, x, y) {
+            return;
+        }
         let was = std::mem::replace(&mut self.drag, Drag::None);
         let h = self.hit(x, y);
         let pressed = std::mem::take(&mut self.pressed);
@@ -338,6 +347,7 @@ impl App {
                 let loc = self.tab().loc.clone();
                 self.new_tab(loc);
             }
+            Hit::TabList => crate::tabs::list_menu(self),
             Hit::Header(c) => match c {
                 Col::Name => self.set_sort(SortKey::Name),
                 Col::Modified => self.set_sort(SortKey::Modified),
@@ -387,13 +397,19 @@ impl App {
 
     pub fn middle_click(&mut self, x: f32, y: f32) {
         match self.hit(x, y) {
-            Hit::Row(i) => self.open(i, true),
+            Hit::Row(i) => crate::tabs::behind(self, |a| a.open(i, true)),
             Hit::Tab(i) | Hit::TabClose(i) => self.close_tab(i),
-            Hit::SideRow(i) => {
-                if let Some(Row::Item { loc, .. }) = self.side_rows.get(i).cloned() {
-                    self.new_tab(loc);
+            Hit::SideRow(i) => match self.side_rows.get(i).cloned() {
+                Some(Row::Item { loc, .. }) => crate::tabs::behind(self, |a| a.new_tab(loc)),
+                Some(Row::Tag(t)) => crate::tabs::behind(self, |a| a.new_tab(Loc::Tag(t))),
+                _ => {}
+            },
+            Hit::Crumb(k) => {
+                if let Some(l) = crate::paint::crumb_path(self, k) {
+                    crate::tabs::behind(self, |a| a.new_tab(l));
                 }
             }
+            h @ (Hit::Back | Hit::Fwd) => crate::tabs::step_behind(self, h == Hit::Back),
             _ => {}
         }
     }
@@ -413,6 +429,9 @@ impl App {
                 crate::shell::background_menu(self, screen);
             }
             Hit::SideRow(i) => crate::shell::sidebar_menu(self, i, screen),
+            Hit::Tab(i) | Hit::TabClose(i) => crate::tabs::menu(self, Some(i), screen),
+            Hit::NewTab | Hit::TabList => crate::tabs::menu(self, None, screen),
+            h @ (Hit::Back | Hit::Fwd) => crate::tabs::history_menu(self, h == Hit::Back),
             h @ (Hit::Crumb(_) | Hit::CrumbMenu(_) | Hit::PathBar) => crate::address::menu(self, h, screen),
             _ => {}
         }
@@ -437,6 +456,9 @@ impl App {
                 (self.prefs.icon_size + delta.signum() * 16.0).clamp(32.0, 256.0);
             self.relayout();
             self.invalidate();
+            return;
+        }
+        if crate::tabs::wheel(self, x, y, delta) {
             return;
         }
         let lines = crate::win::wheel_lines() as f32;
@@ -467,6 +489,12 @@ impl App {
         // A row press may become a drag of the focused item: keys must not move the focus
         // (Explorer swallows them too). Ctrl and Shift still pick copy or move.
         if matches!(self.drag, Drag::Pending { .. }) {
+            return true;
+        }
+        if matches!(self.drag, Drag::Tab { .. }) {
+            if vk == VK_ESCAPE {
+                crate::tabs::cancel(self);
+            }
             return true;
         }
         // Alt+F4 and Alt+Space are the window's, also under a sheet.
