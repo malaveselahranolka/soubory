@@ -525,8 +525,9 @@ fn value_names(path: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    //! The scenarios of scripts\dev\test-default.ps1, against a sandbox key per test under
-    //! HKCU\Software\fm-test-rs (tests run in parallel), plus the real scripts undoing fm's
+    //! The scenarios of scripts\dev\test-default.ps1, against a sandbox key per test and process,
+    //! HKCU\Software\fm-test-rs-<pid>-<test> (tests run in parallel, and so may two cargo test
+    //! runs: with one key for both they deleted each other's), plus the real scripts undoing fm's
     //! install and the other way round. Fake roots prove the logic only; Windows never reads them.
     use super::*;
 
@@ -587,7 +588,7 @@ mod tests {
 
     impl Sb {
         fn new(name: &str) -> Sb {
-            let root = format!(r"Software\fm-test-rs\{name}");
+            let root = format!(r"Software\fm-test-rs-{}-{name}", std::process::id());
             assert!(root.starts_with(r"Software\fm-test"));
             del_tree(&root).unwrap();
             create(&format!(r"{root}\Classes")).unwrap();
@@ -663,7 +664,6 @@ mod tests {
     impl Drop for Sb {
         fn drop(&mut self) {
             let _ = del_tree(&self.root);
-            let _ = remove_if_empty(r"Software\fm-test-rs");
             if !std::thread::panicking() {
                 assert_eq!(real_state(), self.real, "real keys changed");
             }
@@ -955,7 +955,7 @@ mod tests {
         let sb = Sb::new("interop");
         sb.seed();
         // set-default-fm.ps1 wants an existing fm.exe.
-        let dir = std::env::temp_dir().join("fm-test-rs-interop");
+        let dir = std::env::temp_dir().join(format!("fm-test-rs-interop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("fm.exe");
         std::fs::write(&exe, b"").unwrap();
