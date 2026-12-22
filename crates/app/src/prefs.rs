@@ -223,8 +223,8 @@ pub fn restore_window(app: &App) -> bool {
 
 pub fn save(app: &App) {
     // A picker's size, place, forced hidden files and file type are not the user's defaults.
-    // Nor is what a test run or a run without the user's file shows.
-    if app.pick.is_some() || crate::win::dev_run() || UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
+    // Nor is what a test (also a unit test, which has no window) or a run without the user's file shows.
+    if app.pick.is_some() || app.offscreen || crate::win::dev_run() || UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     let view = match app.tab().view {
