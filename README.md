@@ -50,8 +50,10 @@ reg delete "HKCU\Software\fm" /v Redirect /f
 ## Co umí
 
 - Zobrazení ikony, seznam, sloupce, galerie a dlaždice; karty; postranní panel s disky a štítky.
-- Vyhledávání v názvech souborů na všech discích (vlastní index), uložená hledání.
+- Stažené soubory a snímky obrazovky od nejnovějších; každá složka si pamatuje své zobrazení.
+- Vyhledávání v názvech souborů na všech discích (vlastní index) i v obsahu souborů, uložená hledání.
 - Rychlý náhled (mezerník) obrázků, textu, PDF a dokumentů Office.
+- Archivy ZIP jako složky, telefony a síťová místa, bezpečné vysunutí disků.
 - Barevné štítky, kopírování a přesun s průběhem, Koš, zpět/znovu (Ctrl+Z / Ctrl+Y).
 - Volitelně tlačítko „Nový ▾“ v oknech Otevřít/Uložit ostatních aplikací (dialogkit).
 - Světlý, tmavý a vysoce kontrastní režim; čtečky obrazovky přes UI Automation.

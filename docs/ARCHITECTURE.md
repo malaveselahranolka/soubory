@@ -27,9 +27,12 @@ Coverage of "every dialog" in v1:
 - Native where Windows does it better: rename is a child `EDIT` (IME), context menus are the shell's `IContextMenu`, conflicts, progress and the administrator prompt are the shell's (`IFileOperation`), items without a path (a phone, an archive, a mail) are pasted and dropped by the place's own `IDropTarget`.
 - Mica (`DWMSBT_MAINWINDOW`) shows through transparent pixels of the composition swap chain (`WS_EX_NOREDIRECTIONBITMAP`). Nothing in the layout depends on it: the opaque fallback colour is a token.
 - Paint code takes an `ID2D1RenderTarget`, so `fm.exe --render` draws the same frame into a WIC bitmap and writes a PNG. That is the visual test harness; no screen capture is used.
-- Pure state (selection, layout rects, hit-testing, sorting, history, tabs, type-to-select) lives in `app-core` with unit tests; `fm.exe --act` drives the real window for E2E checks.
-- Accessibility: full keyboard operation, high-contrast tokens and a UI Automation provider for everything drawn (`uia.rs`: toolbar, sidebar, tabs, column headers with their sort, items and groups, path, preview pane, sheets, palette; notes are announced as notifications). Windows' text size multiplies the window's scale (`win::scale_on`).
-- **Foreign code never runs on the UI thread.** Thumbnails, shell icons, and reading for previews go through a `Pool` (`pool.rs`): a few STA threads, 10 s per file, a stuck thread is replaced and the file (for preview handlers its type) left alone until fm starts anew. A drawing asks, shows a placeholder and is repainted when the answer comes. Preview handlers run out of process, driven by one thread of their own (`preview.rs` `Host`), and become children of the window only once they have drawn; Quick Look and the preview pane share it.
+- Pure state (selection, layout rects, sorting, history, tabs, type-to-select) has modules and unit tests of its own; `fm.exe --dev-keys` drives a real window for end-to-end checks (see [Checking](#checking-without-hands)).
+- Accessibility: full keyboard operation, high-contrast tokens and a UI Automation provider for everything drawn (`uia.rs`: toolbar, sidebar, tabs and their list, column headers with their sort, items, groups that fold, the search and place bars, suggestions, path, preview pane, sheets, palette; scrolling through ScrollPattern; keyboard focus outside the list; notes are announced as notifications). What is not drawn is not in the tree: buttons folded away in a narrow window, items of a folded group. Windows' text size multiplies the window's scale (`win::scale_on`), at most until the smallest window (`layout::WIN_MIN`) fills the monitor.
+- **Foreign code never runs on the UI thread.** Thumbnails, shell icons, and reading for previews go through a `Pool` (`pool.rs`): a few STA threads, 10 s per file, a stuck thread is replaced and the file (for preview handlers its type) left alone until fm starts anew. When every thread waits for one dead drive, a job for another drive gets a thread of its own. A drawing asks, shows a placeholder and is repainted when the answer comes. Preview handlers run out of process, driven by one thread of their own (`preview.rs` `Host`), and become children of the window only once they have drawn; Quick Look and the preview pane share it. Whatever else waits for a disk or a server goes through `bg::run(app, work, done)`; `done` runs on the UI thread, in the window that asked.
+- **One way to list a folder.** `fsys::list_dir` lists off the UI thread; each request has a number and only the newest answer counts, so a slow drive never overwrites what came later. A drive that does not answer is marked hung and is not asked again until F5 or a device message. `fsys::left_out` drops protected system files from everything shown: folders, columns, search, suggestions, path-bar menus, pickers. Batch rename reads the raw folder instead, because a name it cannot see is still taken.
+- **Safe removal** (`removal.rs`): fm holds a registered handle on every drive that can be ejected and lets go of the drive (watches, index, Quick Look, preview pane and its handler, folders on screen) before Windows is asked. Disks on Thunderbolt or eSATA say they are NVMe or SATA and get no eject sign.
+- **Messages:** results go through `app.note`, everything that went wrong through `app.fail`, which stays longer and carries the warning sign.
 - Drawing errors: only a lost device is made again; other failures wait longer each time (`gfx::Trouble`) and the window repaints when it works. A closed window takes its device, bitmaps and thumbnails with it.
 - The taskbar: one app identity (`Soubory.FileManager`, also on the installer's shortcut) and a jump list with "Nové okno", favourites and Windows' own recent folders (`jumplist.rs`), written only by the resident fm.
 - Pivot rule: if the custom list is not navigable in time, a virtual ListView goes behind the same model.
@@ -44,11 +47,11 @@ Coverage of "every dialog" in v1:
 **File operations: shell verbs, `IFileOperation` and `MoveFileExW`.**
 - File operations (`shell/ops.rs`): every copy, move, delete, rename and new folder is one `IFileOperation` on a worker with a progress sink. The sink's per-item results (source, final path, HRESULT, replaced or merged) are the only truth: undo (`undo.rs`) is built from them, failures are listed in one message with "Zkusit znovu", and one vanished item stops nothing. Items refused for lack of rights run once more together, with the shell's administrator prompt. A file in use names the program (`shell/lockers.rs`, Restart Manager).
 - Undo touches exactly what a step reported: a moved item goes back only if it is still there, never over another file; a recycled one comes back by its own `$R…` file. Replaced and permanently deleted files are said to be gone, and what the shell did by itself is a barrier that Ctrl+Z names.
-- Clipboard (`shell/clip.rs`) and drops (`droptarget.rs`): items of any folders go out as one data object (`shell/ids.rs`). `CF_HDROP` coming in is run by fm's own operation; text and pictures become new files. While a drag hovers, the effect is worked out from paths and keys alone, so a dead network drive cannot freeze it. A drag source without `IDataObjectAsyncCapability` is held until the work ends, because archivers delete their temporary files when the drop returns. Cut items are drawn pale (clipboard listener on the hub window). The disk is asked about copied items on a worker; what it finds comes back as plain ID lists.
-- Shell menus, verbs and properties run on a thread of their own (`shell/host.rs`), which is replaced when an extension hangs or crashes (`guard.rs`, `health.rs`). The menu opens with fm's own entries (`shell/menus.rs`, `shell/places.rs`) and takes the shell's when they are ready. A command left to the shell sets the undo barrier on the UI thread when it is chosen, because undo is kept there.
-- Places without paths (`shellns.rs`: archives, phones, the Bin) keep ID lists. Paste, drop and packing go through the place's own drop target; `archive::hand_over` stays until the shell's thread is done, and one packing runs at a time because Windows drops a second one silently.
-- Delete: `IFileOperation` with `FOFX_RECYCLEONDELETE|FOF_ALLOWUNDO` (Recycle Bin) and `FOF_WANTNUKEWARNING` for permanent deletion, plus the shell's UAC elevation. Items that a place without a bin would delete for good are held back and asked about first. Explicit flags keep rule 1 testable and independent of the user's shell settings.
-- Rename: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, which fails with `ERROR_ALREADY_EXISTS` and never shows a prompt, then `SHChangeNotify`. A case-only rename (same file ID) is allowed.
+- Clipboard (`shell/clip.rs`) and drops (`droptarget.rs`): items of any folders go out as one data object (`shell/ids.rs`). `CF_HDROP` coming in is run by fm's own operation; text and pictures become new files. While a drag hovers, the effect is worked out from paths and keys alone, so a dead network drive cannot freeze it. A drag source without `IDataObjectAsyncCapability` is held until the work ends, because archivers delete their temporary files when the drop returns. A drop where the item already is does nothing without Ctrl. What is dropped on programs, archives and items without paths is Windows' work and fm cannot undo it. Cut items are drawn pale (clipboard listener on the hub window). The disk is asked about copied items on a worker; what it finds comes back as plain ID lists.
+- Shell menus, verbs and properties run on a thread of their own (`shell/host.rs`), which is replaced when an extension hangs or crashes (`guard.rs`, `health.rs`). The menu opens with fm's own entries (`shell/menus.rs`, `shell/places.rs`) and takes the shell's when they are ready. A command left to the shell sets the undo barrier on the UI thread when it is chosen, because undo is kept there. Only commands known just to open or show something set none, so an unknown harmless one costs an extra Ctrl+Z.
+- Places without paths (`shellns.rs`: archives, phones, the Bin) keep ID lists. Paste, drop and packing go through the place's own drop target; `archive::hand_over` stays until the shell's thread is done, and one packing runs at a time because Windows drops a second one silently. Disk images are attached through the Windows API, because the shell's verb opens Explorer; `.vhd` and `.vhdx` stay Windows'. Opening an item in the Bin shows its properties. A picker offers neither emptying the Bin nor packing.
+- Delete: `IFileOperation` with `FOFX_RECYCLEONDELETE|FOF_ALLOWUNDO` (Recycle Bin) and `FOF_WANTNUKEWARNING` for permanent deletion, plus the shell's UAC elevation. Items that a place without a bin would delete for good are held back and asked about first. For names too long for the bin Windows asks itself, also during undo; a yes there means redo is not offered. Explicit flags keep rule 1 testable and independent of the user's shell settings.
+- Rename: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, which fails with `ERROR_ALREADY_EXISTS` and never shows a prompt, then `SHChangeNotify`. A case-only rename (same file ID) is allowed. One that lacks the rights goes once more through `IFileOperation`, which can ask for the administrator. `shell::rename` stays on the UI thread because the tags live there; background code uses `rename_on_disk`.
 - New: Ctrl+Shift+N creates a folder (`fm-fs`, then in-place rename). Other types come from the New submenu of the shell's context menu.
 - Never `FOF_NOCONFIRMATION`. No `trash` crate.
 
@@ -124,9 +127,9 @@ Coverage of "every dialog" in v1:
 **Explorer replacement (2026-11-20, the user's answers):** folder windows only; the desktop, taskbar and Start stay Windows'. Control Panel and other places fm does not show stay Explorer's.
 - Per-user verbs (`fm --set-default` / `fm --restore-explorer` in `defaultfm.rs`, the installer's way; `scripts/set-default-fm.ps1` / `restore-explorer.ps1` write the same keys and backup, so either undoes the other; HKCU only, per-entry backup): Directory and Drive `open`, Folder `explore`, Win+E (`{52205fd8…}`), This PC, Recycle Bin and Network. Every command key carries an empty `DelegateExecute`, or HKLM's leaks through the merged view.
 - `target.rs` reads Explorer's command line from the raw `GetCommandLineW` tail (std's argv rules turn the shell's `"C:\"` into `C:"`). What fm cannot show goes to `explorer.exe` with the event `Local\fm.explorer-allow` signalled for 8 s, so nothing loops.
-- Each window registers in the shell's window list (`shellwin.rs`, IShellWindows), which is where "Show in folder" looks first. Calls arrive from other processes, also inside modal loops, so they only post to the window.
+- Each window registers in the shell's window list (`shellwin.rs`, IShellWindows), which is where "Show in folder" looks first. Calls arrive from other processes, also inside modal loops, so they only post to the window. fm's own calls into Explorer are made on a separate thread: a hung Explorer never holds fm.
 - `explorer.exe` started directly by an app cannot be redirected per user: the fm-dialogkit watcher closes such a window once fm has been started for the same place and fm's UI thread answers (only while `HKCU\Software\fm\Redirect` exists).
-- Resident like Explorer (old Q1: yes): instant opens and a warm index for ~450 MB. A hidden top-level window hears the session end and writes the index; "Ukončit Soubory" ends the process.
+- Resident like Explorer (old Q1: yes): instant opens and a warm index for ~450 MB. A hidden top-level window hears the session end and writes the index; "Ukončit Soubory" ends the process. At the resident start `defaultfm::heal_at_start` points the registration at the running fm when the registered `fm.exe` is gone and its drive is there. A folder opened as administrator is a process of its own, without the index.
 - Plan and research: `docs/explorer-replacement-plan.md`.
 
 **Process model:**
@@ -151,15 +154,58 @@ crates/
   fm-index/        lib    arena, query, ranking, snapshot (pure); win::{walker, watcher}
   dialog-hook/     cdylib+rlib  fm_dialog_hook.dll (x64 and i686): query folder, select and rename
   dialogkit/       bin    fm-dialogkit.exe: detect, inject, New menu, button, tray, --act, --inject; pure modules unit-tested in place
-  app-core/        lib    history, listing, sorting, type-to-select (no UI)
-  app/             bin    fm.exe: Win32 views, shell integration, search window, --pick
+  app/             bin    fm.exe: window, views, shell integration, search, --pick (modules below)
   dialog-shim/     cdylib depends only on `windows` (runs inside other processes)
 scripts/  install-/uninstall-dialogkit.ps1, install-/uninstall-dialog-shim.ps1 (each takes -InstallDir and -RegRoot),
           dev/test-dialogkit.ps1 (fixture and matrix: WinForms dialogs in own processes, own temp folder)
-docs/     ARCHITECTURE.md, search-bench.md, dialog-dumps/
+docs/     ARCHITECTURE.md, DESIGN.md, FEATURES.md, explorer-replacement-plan.md, search-bench.md, index-report.md
 ```
 
-Crate dependencies: `dialogkit` → `dialog-hook` (protocol constants), `fm-fs`; `fm-index` → `fm-fs`; `app-core` → `fm-fs`; `app` → `app-core`, `fm-index`, `fm-fs`. Library tests run without a GUI. Tests that need a desktop are marked `#[ignore]`.
+Crate dependencies: `dialogkit` → `dialog-hook` (protocol constants), `fm-fs`; `fm-index` → `fm-fs`; `app` → `fm-index`, `fm-fs`. Library tests run without a GUI. Tests that need a desktop are marked `#[ignore]`.
+
+### Modules of `crates/app/src`
+
+Every file starts with what it is for; this is the map.
+
+| Part | Modules |
+|---|---|
+| Window and input | `win` (messages, hub window, timers), `win/edits` (text fields), `win/watch` (folder watching), `win/full` (F11), `app` (state, navigation), `app/input` (mouse, keys), `keys` (keys by what they type), `focus` (Tab, F6, arrows outside the list), `scroll` (bars, wheel, held tracks), `tooltip`, `uia` |
+| Drawing | `gfx`, `glass`, `theme`, `layout`, `geom`, `paint`, `views` (columns, gallery, preview card), `icons`, `fileicons`, `overlay` (marks over icons), `phosphor`, `svgpath`, `thumbs`, `brand`, `render` |
+| Listing and how it looks | `fsys`, `listsort`, `groups`, `columns`, `media` (columns read from the files), `facts` (free space, last opened), `viewstore` (how each place was last shown), `viewmenu`, `sel` |
+| Places | `sidebar`, `devices` (phones, network), `shellns` (places without paths), `archive`, `placebar`, `tabs`, `session`, `address`, `suggest`, `history`, `commands`, `target` (Explorer's command line), `open`, `tags`, `removal` |
+| Search | `search`, `filters` (words of the field), `walk` (folders outside the index), `contents` (inside files) |
+| Shell and file operations | `shell`, `shell/ops` (the engine and its results), `shell/fileops`, `shell/clip`, `shell/ids`, `shell/lockers`, `shell/host` (menus on their own thread), `shell/menus`, `shell/places`, `shell/site`, `droptarget`, `undo`, `batch`, `share` |
+| Previews | `preview` (file contents, handlers), `quicklook` |
+| Sheets | `settings`, `palette`, `batch` |
+| Standing in for Explorer | `defaultfm`, `shellwin`, `jumplist`, `pick` |
+| Underneath | `bg` (work off the UI thread), `pool` (threads that may hang), `guard` (shell extensions), `health` (panics, crashes and freezes in `fm.log`), `prefs` |
+| Tests on a real window | `win/dev`, `devlist`, `shell/menudev` |
+
+Kept in `%LOCALAPPDATA%\fm\`: `prefs.txt`, `views.txt` (view, sort, groups and columns per place), `session.txt` (windows and tabs), `history.txt` (addresses and searches), `tags.tsv`, `fm.log`, the index snapshots.
+
+### Checking without hands
+
+- `fm --render out.png --path C:\x …` paints one frame (flags in `render.rs`).
+- `fm <folder> --new-instance --dev-keys "step,step" --dev-out log.txt` runs steps in a real window through its own message handlers; the system's mouse and keyboard are never touched (steps: `win::dev_keys`, `win/dev.rs`, `devlist.rs`, `shell/menudev.rs`). A dev run writes no settings; `--dev-views` and `--dev-session` give it files of its own, `--dev-first-run` shows the first start's note.
+- `scripts/dev/uia-test.ps1` reads a window through UI Automation, `scripts/dev/shot-app.ps1` saves a picture of fm's own window.
+- Debug builds only, as environment variables:
+
+| Variable | Effect |
+|---|---|
+| `FM_FAKE_HANG=D`, `FM_FAKE_HANG_MS` | listings on the drive take 60 s (or this long), then answer |
+| `FM_FAKE_DEAD=D:` | every read on the drive stalls 5 s and fails |
+| `FM_FAKE_EXTERNAL=D:` | the drive looks like one on a USB cable; ejecting only pretends |
+| `FM_FAKE_EJECT=busy`, `failed` | how the pretended eject ends |
+| `FM_FAKE_STUCK=<part of a name>` | thumbnails and previews of such files hang for a minute |
+| `FM_FAKE_DEVICE=1` | a phone and a disconnected network drive in Tento počítač |
+| `FM_FAKE_PLACES=<dir>` | Downloads, Pictures, Videos and theirs lie in that folder |
+| `FM_FAKE_TEXT=150` | Windows' text size in per cent |
+| `FM_FAKE_DRAW=attach:3`, `lost`, `error` | the first tries at drawing fail |
+| `FM_FAKE_CRASH_MENU=<dll>` | a shell menu extension that crashes |
+| `FM_MENU_LOW=1` | test menus open low on the screen |
+| `FM_REDIRECT_TEST=<fm.exe>` | dialogkit: the watcher for Explorer windows without the registry switch |
+
+  Also in release builds: `FM_DEV_DIALOGS=1` (dev runs show message boxes instead of only logging them), `FM_DIALOGKIT_TRACE` (dialogkit's log says more).
 
 ## 4. Safety rules
 
@@ -174,10 +220,10 @@ Crate dependencies: `dialogkit` → `dialog-hook` (protocol constants), `fm-fs`;
    - The walker only opens directories (checked by a mock test).
    - Hydration happens only on an explicit user action.
 3. **No silent system changes.**
-   - The registry and autostart are touched only by `scripts/*.ps1` run by the user, in HKCU only.
-   - Automated tests run the scripts only against a sandbox: `-RegRoot HKCU\Software\fm-test` and an `-InstallDir` in a temp dir. A guard test fails if the real `Run` value or CLSID key differs before and after the test run.
+   - The registry and autostart are touched only by the installer, by `scripts/*.ps1` run by the user and by the user's switches in Nastavení (`defaultfm.rs`), in HKCU only. The one exception repairs what was already set: `heal_at_start`, see Explorer replacement.
+   - Automated tests run the scripts only against a sandbox: `-RegRoot HKCU\Software\fm-test` (the Rust tests: `fm-test-rs-<process>-<test>`, so runs side by side do not meet) and an `-InstallDir` in a temp dir. A guard test fails if the real `Run` value or CLSID key differs before and after the test run.
    - Uninstall removes exactly what install added.
-   - The app never runs elevated. Elevation comes from the shell (IFileOperation).
+   - The app never raises itself. Elevation comes from the shell (IFileOperation), or from the user's "Otevřít jako správce" on a folder that refused access: a window of its own that never becomes the resident fm.
 4. **Install paths.**
    - One directory per component: `%LOCALAPPDATA%\Programs\fm\dialogkit\` (with `x86\`), `…\fm\shim\`, `…\fm\app\`. Never the target dir or OneDrive. A dangling override would break dialogs in every 64-bit process.
    - Each uninstaller deletes only its own directory. The dialogkit uninstaller stops `fm-dialogkit.exe` first. The shim uninstaller deletes the CLSID key and checks that it is gone before touching files.
@@ -393,7 +439,6 @@ Preconditions:
 | Slow scan of C:; index stale after the app was closed | M4a escalation, re-walk at start, Q1, USN service later |
 | Shell calls hydrating files (`.exe`/`.lnk` icons, menu handlers) | Rule 2, M6a and M7 attribute checks |
 | Option 2: legacy routing, antivirus vs the HKCU COM override, orphaned keys | M9 gate, per-component directories, kill switch, `RunOnce` cleanup |
-| ListView does not feel like Finder | Accepted. The redesign keeps `app-core` |
 
 ## 8. Deliberately skipped
 
@@ -402,15 +447,13 @@ Preconditions:
 - **Trigrams:** a memmem scan is enough. Revisit if the M4a numbers fail.
 - **`trash`, `notify`, `walkdir`, `jwalk`, `rkyv`, `bincode`, `memmap2`, `criterion`:** IFileOperation, Win32, std and ignored tests cover these.
 - **Regex in searches:** not requested. (Content search and the `size:`/`date:`/`kind:` filters came in 2026-12: `contents.rs`, `fm-index/src/query.rs`.)
-- **Ctrl+Z:** the Recycle Bin covers deletes.
-- **Dark mode, Mica, thumbnails, tags, icon/gallery views:** these come with the redesign.
-- **Network drives:** RDCW is unreliable over SMB.
+- **Network drives in the index:** RDCW is unreliable over SMB. Searches there read the folders (`walk.rs`).
 - **Option 2 Save, folder pickers, 32-bit and ARM64:** outside the experiment (multiselect is in since M10).
 - **`IExplorerBrowser`:** it brings Explorer's slowness and can't be reskinned.
 
 ## 9. Open questions for the user
 
-- **Q1.** Should `fm.exe` start hidden at sign-in, keeping the index live, with a global hotkey that opens search? It costs up to ~200 MB of RAM at 2M entries. Without it, search opens from the snapshot in ≤1 s and catches up in the background (up to ~90 s).
+- **Q1** (answered: yes, see Explorer replacement). Should `fm.exe` start hidden at sign-in, keeping the index live, with a global hotkey that opens search? It costs up to ~200 MB of RAM at 2M entries. Without it, search opens from the snapshot in ≤1 s and catches up in the background (up to ~90 s).
 - **Q2.** One **Nový** button with Windows' New menu (Složka, Textový dokument, Word…), as built in `5337897`, or two separate buttons, "Nová složka" and "Nový soubor", as originally asked? The mechanism is the same either way.
 
 ## Review log

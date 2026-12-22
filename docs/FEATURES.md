@@ -7,7 +7,10 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 ## From Explorer
 | Feature | How | Status |
 |---|---|---|
-| Navigation pane: Home, Desktop…Videos, OneDrive, This PC, drives, Network, Recycle Bin, tags; follows drives being plugged in, mapped or ejected | sidebar sections, shell drive notifications | ✅ (drive events not exercised) |
+| Navigation pane: Home, Desktop…Videos, OneDrive, This PC, drives, Network, Recycle Bin, tags; follows drives being plugged in, mapped or ejected; reached by keyboard | sidebar sections, shell drive notifications | ✅ (drive events not exercised) |
+| Vysunout for USB disks, sticks, cards and discs: fm lets go of the drive first, says when it can be unplugged or which program holds it | `removal.rs` | ✅ (simulated; no real drive ejected). Thunderbolt and eSATA disks get no sign |
+| Folder names in Windows' language (Dokumenty, Uživatelé), real names in paths | `Entry::label` | ✅ |
+| Listing a slow or dead drive never freezes a window: it says what it waits for, F5 asks again | `fsys.rs`, `win/watch.rs`, `bg.rs` | ✅ (simulated) |
 | Address bar: breadcrumb; a click on its empty part (or Ctrl+L, Alt+D, F4, Ctrl+Shift+G) edits the address: paths, `\\server\share`, `%VARS%`, `shell:` names, `::{CLSID}`, `file:` and web addresses, programs started in the shown folder; suggestions from what was typed before; right-click menu | `address.rs`, `commands.rs`, `suggest.rs`, `history.rs`; every lookup off the UI thread | ✅ (unit tests, harness, captures) |
 | Folder menus on the path-bar chevrons (subfolders, drives) | `crumb_menu` | 🔶 |
 | Back / Forward / Up, Alt+arrows, Backspace (Back); a right click or long press on Back or Forward lists the places | history per tab | ✅ (unit tests), 🔶 the menu by hand |
@@ -16,11 +19,18 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Full screen (F11) | `win/full.rs` | ✅ (harness, capture) |
 | Several windows (Ctrl+N), one process; a second launch opens a window in it | hub window, `WM_COPYDATA` | ✅ |
 | Views: details, icons (S–XL with slider), columns, gallery | Ctrl+1–4 | 🔶 |
-| Group by: name, kind, date modified/created, size, tags; Finder-style headers that stay on top while scrolling; a header click selects its group | `groups.rs`, View menus, palette | ✅ (geometry round-trip tests, harness hit-test over the real window, captures) |
+| Group by: name, kind, date modified/created, size, tags; Finder-style headers that stay on top while scrolling; a header click selects its group, its arrow or a double-click folds it, hidden items are never selected | `groups.rs`, View menus, palette | ✅ (geometry round-trip tests, harness hit-test over the real window, captures) |
 | Tiles view (Ctrl+5) | icon + name, kind, size in a grid; groups too | ✅ (harness hit-test, captures, UIA test) |
-| Sort by any column, folders first | header click, More menu | 🔶 |
+| Columns: choose, order and size them; also tags, extension, dimensions, length, artist and more, sorted by them too; folders first | header click and its menu, `columns.rs`, `media.rs` | ✅ (unit tests, harness), 🔶 real music and photo data |
+| Each folder opens the way it was left; "Použít pro všechny složky" | `viewstore.rs`, `views.txt` | ✅ |
+| Row height: Nízká, Běžná, Vysoká | Nastavení › Vzhled | ✅ |
+| Scroll bars that appear when needed, wheel glide, horizontal wheel | `scroll.rs` | ✅ (posted messages), 🔶 real touchpad |
+| Tooltips: buttons with their shortcut, cut names whole, kind, size and date of files | `tooltip.rs` | ✅ |
+| Marks over icons: links, and what TortoiseGit or a cloud drive says | `overlay.rs` | 🔶 (only Windows' own mark came up) |
+| Small windows, down to 420 × 320: the toolbar folds into menus, the sidebar hides | `layout.rs` | ✅ |
 | Newest first where people come for the newest: Downloads (grouped by date), Screenshots, Camera Roll, game and screen recordings, the Recycle Bin (by deletion); the user's own choice for a folder or "Použít pro všechny složky" wins | `viewstore.rs` | ✅ (unit tests, harness in a window and in the picker) |
 | Full shell context menu (Open with, Send to, Compress to ZIP, Extract all, 7-Zip, Git…) | fm's own entries at once, `IContextMenu` on a thread of its own; items of several folders too | ✅ (harness: slow, crashing and several-folder menus) |
+| The Bin, archives and folders that did not open have a slim bar with what can be done there (empty, unpack, sign in, unlock, open as administrator) | `placebar.rs` | ✅ (captures), 🔶 the commands themselves |
 | ZIP and other archives opened as folders; pack, unpack, copy out and paste in | the shell's archive folder, `archive.rs` | ✅ (end to end; unpacking not exercised) |
 | Phones, cameras, network locations, disconnected drives | `devices.rs`, `shellns.rs` | 🔶 (no phone tried) |
 | Sharing (Sdílet…) | Windows' share dialog, `share.rs` | 🔶 |
@@ -43,13 +53,15 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Open in Terminal, Copy as path (Ctrl+Shift+C) | | 🔶 |
 | Recycle Bin: original location, date deleted, Restore, Empty | shell namespace folder | ✅ |
 | Network | shell namespace folder (empty while network discovery is off) | 🔶 |
+| Disk images (`.iso`) open as a drive | Windows API, `open.rs` | 🔶 |
+| Drive menu: rename, format, unlock, properties | Windows' own dialogs | 🔶 (never run on a real drive) |
 | Map / disconnect network drive | More menu → Windows' own dialogs | 🔶 |
 | Open folders, drives, This PC, Recycle Bin and Network instead of Explorer; Win+E; Explorer windows other apps start with `explorer.exe` | `fm --set-default` (HKCU, undo with `fm --restore-explorer`; the scripts `set-default-fm.ps1` / `restore-explorer.ps1` do the same) and the fm-dialogkit watcher; Control Panel stays Explorer's | ✅ sandbox |
 | "Show in folder" (browsers' downloads, Office, Start's "Open file location") selects the item in fm | fm windows join the shell's window list (IShellWindows) like Explorer's; scripts see them in `Shell.Application.Windows()` (LocationURL, Navigate, Quit) | ✅ (window already open; a cold start is the user's check) |
 | Explorer's command line: a folder, a file (opens its folder, selects it), `/select,`, `/root,`, `::{CLSID}`, `shell:Name`, `file:///`, `\\server` | `target.rs`; what fm cannot show goes to Explorer | ✅ (unit tests, end-to-end runs) |
 | Open in Explorer (escape hatch) | More menu, palette | 🔶 |
 | Open/Save dialogs: New file / New folder button | fm-dialogkit | ✅ |
-| Replace the system Open dialog (Option 2) | `fm_dialog_shim.dll`, gate build: logs only | 🔶 gate |
+| Replace the system Open dialog (Option 2) | `fm_dialog_shim.dll` and fm's own picker (`pick.rs`), only for Claude and Chrome unless `shim-allow.txt` names more | ✅ (end-to-end tests with a host window, tried in both apps) |
 
 ## From Finder
 | Feature | Status |
@@ -80,7 +92,8 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Runs in the background like Explorer: opening a folder is instant, the index stays warm; "Ukončit Soubory" (palette) or `fm --quit` ends it | ✅ (resident test: hand-over 45 ms in a debug build) |
 | Folder shortcuts open in the same window | ✅ |
 | Filter the current folder as you type | 🔶 (search scoped to the folder) |
-| Command palette (Ctrl+K): every command plus every sidebar place, diacritics-insensitive | 🔶 (filtering tested and captured; running uses the menu handlers) |
+| Welcome note at the very first start; folders pinned in Explorer are taken over once | ✅ (empty profile) |
+| Command palette (Ctrl+K): every command (also by its other name: "obnovit" finds Aktualizovat) plus every sidebar place, diacritics-insensitive | 🔶 (filtering tested and captured; running uses the menu handlers) |
 
 ## Keyboard
 Policy (2026-12): keys that already work in fm stay as they are, except Backspace, which goes Back as in Explorer. Every other standard Explorer key gets Explorer's meaning. A shortcut shown in a menu must work on a Czech keyboard: one named by a character (`/`, `[`, `+`) asks the layout which key types it (`keys.rs`), and AltGr (Ctrl+Alt) is never a shortcut.
@@ -109,9 +122,10 @@ From the search and address fields every shortcut works that does not edit text.
 
 ## Not verified
 - By hand: real drags from Explorer, the desktop and a browser; the Mica look on the user's machine; idle CPU over hours.
-- Screen readers: the UI Automation tree (toolbar buttons, sidebar places, tabs, column headers with their sort, group headers, items with Select / Open / Scroll into view, path, preview pane, status bar, sheets, palette; focus, selection, structure and notification events) passes `scripts/dev/uia-test.ps1` in list, icons, tiles and columns, but nobody has used Narrator or NVDA with it. Not exposed yet: the column view's other columns.
+- Screen readers: the UI Automation tree (toolbar buttons, sidebar places, tabs and their list, column headers with their sort, group headers that expand and collapse, items with Select / Open / Scroll into view, search and place bars, suggestions, path, preview pane, status bar, sheets, palette, scrolling; focus also outside the list, selection, structure and notification events) passes `scripts/dev/uia-test.ps1` in list, icons, tiles and columns, but nobody has used Narrator or NVDA with it. Not exposed yet: the column view's other columns, and events while something scrolls.
 - The switch to fm on the real account (the user's own run of the scripts): Win+E, double-clicked drives, the desktop's This PC and Recycle Bin icons, "Show in folder" when no fm window shows that folder yet, the watcher replacing a window an app opened with `explorer.exe`, "Otevřít v Průzkumníkovi" opening Explorer rather than coming back to fm, the index saved at logoff.
-- Option 2 needs the user's gate run (`docs/ARCHITECTURE.md`, M9) before any picker is built.
+- Hardware and services nobody had at hand: ejecting a real drive, phones, a NAS or a server that is off, a locked BitLocker drive, cloud files that are only online, sleep and resume, a second monitor with another scale.
+- Windows' administrator prompt, for file operations and for "Otevřít jako správce".
 - Busy rule (a row press, a drag in or out, an open rename): live search results, file-change and shell reloads, size re-sorts and UI Automation actions wait until it ends. Traced by four review rounds, not exercised with real mouse timing.
-- Explorer replacement, known limits: fm tells the shell's window list about every navigation with a direct call into explorer.exe, so a hung Explorer can stall fm's navigation until it recovers; scripts get a window's folder (`.LocationURL`, `.Document.Folder`) but not its selection (`.Document.SelectedItems()` fails on fm windows); the watcher leaves alone Explorer windows open before it started, windows with several tabs, places it cannot read within about 3 s, Fonts and other virtual folders backed by a real folder, and any window while fm itself is not responding (a dropped network share).
-- Known limits: a folder holding only empty folders shows — (its 0 is not trusted, because a folder of unreadable folders also sums to 0).
+- Explorer replacement, known limits: scripts get a window's folder (`.LocationURL`, `.Document.Folder`) but not its selection (`.Document.SelectedItems()` fails on fm windows); the watcher leaves alone Explorer windows open before it started, windows with several tabs, places it cannot read within about 3 s, Fonts and other virtual folders backed by a real folder, and any window while fm itself is not responding (a dropped network share).
+- Known limits: when the window is narrower than 900 px at 100 % (sooner with a larger text size) the preview pane stays hidden; numbers and dates follow the region set in Windows, so an English region shows 15.4 GB and 22 December in the Czech window; a folder holding only empty folders shows — (its 0 is not trusted, because a folder of unreadable folders also sums to 0).

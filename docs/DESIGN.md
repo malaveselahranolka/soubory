@@ -30,6 +30,10 @@ Brief: "sleek, modern, mainly like macOS Finder, with a Windows touch". Finder g
 - Tabs appear between toolbar and card only with ≥2 tabs (Finder).
 - The glass look (Nastavení › Vzhled) keeps this structure and changes the material, see [Glass](#glass-look).
 
+- **Small windows:** the smallest is 420 × 320. Below 600 px the sidebar hides; as the toolbar gets tight the search field becomes an icon, the four view buttons one menu button, and at the smallest width that one goes too (views stay in ⋯). The title always keeps room. In sheets a control that does not fit beside its text goes under it.
+- **Slim bar:** a place with something to do as a whole (Koš, an open archive, a folder that refused access) has one 36 px bar over the list, in the slot of the search scope bar.
+- **Groups** fold by the arrow after their count; the header stays.
+
 ## Signature
 Colour moves from the chrome into the content ("Vlastní tvář", chosen 2026-11-20). The sidebar is neutral: Phosphor bold icons in `ink2`, no section headers, three groups (places · storage · tags) set apart by hairline dividers, Koš at the bottom. The selected place is a quiet accent tint (14 % light, 20 % dark, radius 6) with a semibold label and its icon switched to Phosphor fill in `accent_glyph`. Drives show how full they are as a 3 px bar (accent; #D13438 from 90 %). Tags are a row of 14 px dots (24 px targets, name on hover). Content rows select as a solid accent capsule with white text (grey when the window is inactive); small type glyphs turn white on it.
 
@@ -81,14 +85,16 @@ High contrast: system colours (`COLOR_WINDOW`, `COLOR_WINDOWTEXT`, `COLOR_HIGHLI
 
 **Type:** Segoe UI Variable (Text ≤ 14 px, Display above), fallback Segoe UI; Phosphor Icons 2.1.1 (MIT, bold; fill for the selected place) for every glyph except the caption buttons, which stay Segoe Fluent; Cascadia Mono for text previews. Scale (≈1.2): 11 caption · 12 small · 13 body · 14 sidebar · 15 title · 20 heading · 28 display; page labels 12/96 of the icon, semibold. Weights 400 / 600 only. Grayscale antialiasing everywhere (Finder-like, works on Mica).
 
-**Metrics (at 100 %):** spacing base 4. Toolbar 52. Sidebar 208 (160–320, resizable), rows 32 (drives 40), icons 18, text 14, dividers 17 (1 px line, 16 px side margins), pill radius 6, inset 8. Toolbar glyphs 16, search 14. List rows 26, icon 16, capsule inset 8, radius 6. Column header 28. Path/status bar 28. Icon view tiles 64/96/128 px icons. Card radius 8. Buttons 32×28, radius 6. Hit areas ≥ 28 × 28, tag dots 24 × 24.
+**Metrics (at 100 %):** spacing base 4. Toolbar 52. Sidebar 208 (160–320, resizable), rows 32 (drives 40), icons 18, text 14, dividers 17 (1 px line, 16 px side margins), pill radius 6, inset 8. Toolbar glyphs 16, search 14. List rows 26 (Nízká 22, Vysoká 34), icon 16, capsule inset 8, radius 6. Column header 28. Path/status bar 28. Icon view tiles 64/96/128 px icons. Card radius 8. Buttons 32×28, radius 6. Hit areas ≥ 28 × 28, tag dots 24 × 24.
 
-**Text size:** Windows' setting (100–225 %) enlarges everything in the window, as web pages do, so rows, fields and sheets keep their proportions; at most until the smallest window (640 × 420) fills the monitor. `--render` never reads it; `--text 1.5` shows it.
+**Text size:** Windows' setting (100–225 %) enlarges everything in the window, as web pages do, so rows, fields and sheets keep their proportions; at most until the smallest window (420 × 320) fills the monitor. `--render` never reads it; `--text 1.5` shows it.
 
 **Results and errors:** a small card over the bottom of the list, 3.5 s for a result, 9 s with a warning sign for an error, a click puts it away. Screen readers are told. The status bar keeps to counts.
 
 **Depth:** borders-only plus tonal surfaces (Windows 11). In the classic look only sheets, menus and notes cast a shadow inside the window; DWM supplies window and Quick Look shadows.
 
-**Motion:** none; every action shows its result in the next frame. Sheets do not fade in either: their text fields are native windows, which cannot fade along with the drawing.
+**Scroll bars:** drawn over the content, so they take no room: thin while their area scrolls or the pointer comes near, wider under it, gone 1.2 s later. High contrast keeps them solid.
+
+**Motion:** every action shows its result in the next frame. Only a whole notch of the wheel glides (120 ms) and scroll bars fade (180 ms); neither when animations are off in Windows. Sheets do not fade in either: their text fields are native windows, which cannot fade along with the drawing.
 
 **Words:** Czech, sentence case, verbs on actions ("Nová složka", "Přesunout do koše"), Windows names for Windows things ("Koš", "Vlastnosti").
