@@ -106,6 +106,45 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// At the resident's start: fm was moved, so folders and sign-in still name a file that is gone.
+/// They are pointed at this one. A registered fm that exists is another install and keeps them.
+pub fn heal_at_start() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    if crate::win::is_elevated() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let exe = exe.to_string_lossy();
+        match heal(&real_roots(), &exe) {
+            None => {}
+            Some(Ok((warn, _))) => {
+                crate::prefs::log(&format!("the default file manager was gone, now {exe}"));
+                warn.iter().for_each(|w| crate::prefs::log(w));
+            }
+            Some(Err(e)) => crate::prefs::log(&format!("default file manager not repaired: {e}")),
+        }
+        heal_run(RUN, &exe);
+    });
+}
+
+/// None: nothing to repair.
+fn heal(r: &Roots, exe: &str) -> Option<Result<Report, String>> {
+    text(get(&r.fm, "Redirect")).filter(|old| gone(old)).map(|_| set_default(r, exe))
+}
+
+fn heal_run(run: &str, exe: &str) {
+    let old = text(get(run, RUN_NAME)).unwrap_or_default();
+    if old.strip_prefix('"').and_then(|s| s.split_once('"')).is_some_and(|(p, _)| gone(p)) {
+        let _ = set(run, RUN_NAME, &sz(&format!(r#""{exe}" --background"#)));
+    }
+}
+
+/// Really deleted or moved: a drive that is not there now, or does not answer, proves nothing.
+fn gone(exe: &str) -> bool {
+    let p = std::path::Path::new(exe);
+    p.ancestors().last().is_some_and(|root| root.has_root() && root.exists()) && matches!(p.try_exists(), Ok(false))
+}
+
 pub fn set_default(r: &Roots, exe: &str) -> Result<Report, String> {
     let cls = |rel: &str| format!(r"{}\{rel}", r.classes);
     // The previous version kept one all-or-nothing backup ("WinE.existed"); undo that install first
@@ -662,6 +701,35 @@ mod tests {
         assert!(!exists(&sb.c(r"Folder\shell\open")), "Folder\\shell\\open created");
         assert!(!exists(&sb.c(r"Directory\shell\fm.open")) && !exists(&sb.c(r"Drive\shell\fm.open")), "old fm.open verb left");
         assert_eq!(text(get(&sb.r.fm, "Redirect")).as_deref(), Some(EXE));
+    }
+
+    #[test]
+    fn a_moved_fm_repairs_its_registration() {
+        let sb = Sb::new("heal");
+        sb.seed();
+        let p1 = sb.dump();
+        assert!(heal(&sb.r, EXE).is_none(), "not the default, nothing to repair");
+        let here = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        set_default(&sb.r, &here).unwrap();
+        let installed = sb.dump();
+        assert!(heal(&sb.r, EXE).is_none(), "the registered fm exists");
+        assert_eq!(sb.dump(), installed);
+        set_default(&sb.r, r"C:\Pryč Souborů\fm.exe").unwrap();
+        assert!(heal(&sb.r, EXE).unwrap().unwrap().0.is_empty());
+        check_layout(&sb, &[]);
+        sb.restore();
+        assert_eq!(sb.dump(), p1, "the way back stays whole");
+        // A drive that is not connected now proves nothing.
+        assert!(!gone(r"Q:\fm\fm.exe") && !gone(r"\\neni-tu\sdileni\fm.exe") && !gone(""));
+
+        let run = format!(r"{}\Run", sb.root);
+        create(&run).unwrap();
+        set(&run, RUN_NAME, &sz(r#""C:\Pryč Souborů\fm.exe" --background"#)).unwrap();
+        heal_run(&run, EXE);
+        assert_eq!(text(get(&run, RUN_NAME)), Some(format!(r#""{EXE}" --background"#)));
+        set(&run, RUN_NAME, &sz(&format!(r#""{here}" --background"#))).unwrap();
+        heal_run(&run, EXE);
+        assert_eq!(text(get(&run, RUN_NAME)), Some(format!(r#""{here}" --background"#)));
     }
 
     #[test]

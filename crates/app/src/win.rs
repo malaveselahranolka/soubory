@@ -518,6 +518,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
             open_door(wide(&c));
         }
         if resident {
+            crate::defaultfm::heal_at_start();
             // Message-only windows get no broadcasts: this hidden one hears the session end.
             let _ = CreateWindowExW(
                 WS_EX_TOOLWINDOW,

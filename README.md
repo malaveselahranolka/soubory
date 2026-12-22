@@ -24,6 +24,28 @@ aby se složky, disky a Win+E otevíraly v Souborech místo Průzkumníka.
 - Zpět na Průzkumník souborů: odinstaluj Soubory v Nastavení › Aplikace, nebo spusť instalátor znovu
   a volbu zruš.
 
+### Když se složky přestanou otevírat
+
+Může se to stát, když `fm.exe` zmizí bez odinstalace, třeba ho smaže antivirus. Nejjednodušší je
+spustit instalátor znovu. Když to nejde, stiskni Win+R, spusť `cmd` a vlož tyto příkazy; složky pak
+zase otevírá Průzkumník. Příkaz, který ohlásí chybu, nenašel co mazat, a nevadí to.
+
+```bat
+reg delete "HKCU\Software\Classes\Directory\shell\open" /f
+reg delete "HKCU\Software\Classes\Directory\shell" /ve /f
+reg delete "HKCU\Software\Classes\Drive\shell\open" /f
+reg delete "HKCU\Software\Classes\Drive\shell" /ve /f
+reg delete "HKCU\Software\Classes\Folder\shell\explore" /f
+reg delete "HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell" /f
+reg delete "HKCU\Software\Classes\CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\shell\open" /f
+reg delete "HKCU\Software\Classes\CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\shell" /ve /f
+reg delete "HKCU\Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open" /f
+reg delete "HKCU\Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell" /ve /f
+reg delete "HKCU\Software\Classes\CLSID\{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}\shell\open" /f
+reg delete "HKCU\Software\Classes\CLSID\{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}\shell" /ve /f
+reg delete "HKCU\Software\fm" /v Redirect /f
+```
+
 ## Co umí
 
 - Zobrazení ikony, seznam, sloupce, galerie a dlaždice; karty; postranní panel s disky a štítky.
