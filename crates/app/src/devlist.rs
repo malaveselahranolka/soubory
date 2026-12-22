@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// `wheel:DELTA:X:Y`, `hwheel:…`, `down:X:Y`, `move:X:Y`, `up:X:Y` (DIPs), `state`, and `perf:N`
-/// (N frames, each scrolled a row further) or `frame`, `sortby:K`, `reload`, `all`. False when the step is not one of these.
+/// `tip:X:Y`, (N frames, each scrolled a row further) or `frame`, `sortby:K`, `reload`, `all`. False when the step is not one of these.
 pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     let mut it = step.split(':');
     let name = it.next().unwrap_or("");
@@ -56,6 +56,15 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         }
         ("all", _) => app.tab_mut().sel.select_all(),
         // One frame alone: a glide or fade seen step by step.
+        // The tip of what lies there: its text in the log, and on the screen for shot-app -Class.
+        ("tip", [x, y]) => {
+            let h = app.hit(*x, *y);
+            let t = crate::tooltip::text(app, h, !matches!(h, crate::app::Hit::Row(i) if !app.on_name(i, *x)));
+            *log += &format!("tip {h:?}: {t:?}\n");
+            if let Some(t) = t {
+                crate::tooltip::show(app, &t, crate::win::to_screen(app, *x, *y));
+            }
+        }
         ("frame", _) => crate::win::paint_for_dev(app),
         ("perf", [n]) => {
             let mut ms: Vec<f32> = (0..*n as usize)

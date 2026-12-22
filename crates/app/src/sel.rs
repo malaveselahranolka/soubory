@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 pub struct Selection {
     sel: Vec<bool>,
     count: usize,
+    rev: u64,
     pub anchor: Option<usize>,
     pub focus: Option<usize>,
 }
@@ -36,17 +37,30 @@ impl Selection {
     pub fn first(&self) -> Option<usize> {
         self.sel.iter().position(|s| *s)
     }
+    /// Changes with every change of the selection, and no two selections share it.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+    fn touch(&mut self) {
+        thread_local!(static REV: std::cell::Cell<u64> = const { std::cell::Cell::new(1) });
+        self.rev = REV.with(|r| {
+            r.set(r.get() + 1);
+            r.get()
+        });
+    }
     fn set(&mut self, i: usize, v: bool) {
         if let Some(s) = self.sel.get_mut(i) {
             if *s != v {
                 *s = v;
                 if v { self.count += 1 } else { self.count -= 1 }
+                self.touch();
             }
         }
     }
     pub fn clear(&mut self) {
         self.sel.iter_mut().for_each(|s| *s = false);
         self.count = 0;
+        self.touch();
     }
     /// Plain click / arrow key.
     pub fn select_only(&mut self, i: usize) {

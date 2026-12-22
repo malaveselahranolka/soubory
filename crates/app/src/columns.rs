@@ -164,7 +164,7 @@ pub fn text(e: &Entry, col: Col) -> String {
         // Folders: their size from the index once it has reported it.
         Col::Size if !e.size_known() => "—".into(),
         Col::Size => fsys::format_size(e.size),
-        Col::Kind => fsys::kind_name(e),
+        Col::Kind => e.full.as_deref().filter(|_| e.is_dir).and_then(crate::facts::drive_kind).map_or_else(|| fsys::kind_name(e), str::to_string),
         Col::Ext => e.ext().to_lowercase(),
         Col::Location => location(e),
         Col::Opened => e.full.as_ref().map_or_else(String::new, |p| fsys::format_date(crate::facts::opened(p))),

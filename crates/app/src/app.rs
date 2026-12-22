@@ -427,6 +427,8 @@ pub struct App {
     pub tsel: TypeSelect,
     pub search_text: String,
     pub status_note: Option<(String, Instant)>,
+    /// The selection's size as the status bar last added it up, and what for (paint.rs).
+    pub picked_sum: std::cell::Cell<(u64, u64)>,
     pub last_click: Option<(Instant, usize)>,
     /// Set by `--render`: paint without a window.
     pub offscreen: bool,
@@ -485,6 +487,7 @@ impl App {
             tsel: TypeSelect::default(),
             search_text: String::new(),
             status_note: None,
+            picked_sum: Default::default(),
             last_click: None,
             offscreen: false,
             pick: None,
@@ -658,10 +661,16 @@ impl App {
             Loc::Folder(_) => folder_res.unwrap(),
             Loc::Computer => Ok(fsys::volumes()
                 .into_iter()
+                .inspect(|v| {
+                    if v.total > 0 {
+                        crate::facts::set_space(&v.root, v.total, v.free);
+                    }
+                })
                 .map(|v| Entry {
                     name: v.label,
                     is_dir: true,
-                    size: v.total,
+                    // A network drive's is known once its server has answered (facts::ask).
+                    size: if v.total > 0 { v.total } else { crate::facts::drive(&v.root).map_or(0, |d| d.0) },
                     modified: 0,
                     created: 0,
                     attrs: 0x10,
@@ -739,6 +748,12 @@ impl App {
         }
         crate::win::watch_current(self);
         crate::search::request_sizes(self);
+        let ask = match &self.tab().loc {
+            Loc::Folder(p) => vec![p.clone()],
+            Loc::Computer => self.tab().entries.iter().filter_map(|e| e.full.clone()).collect(),
+            _ => Vec::new(),
+        };
+        crate::facts::ask(self, ask);
     }
 
     /// A saved search. The search field shows its text (reload syncs it). A scoped one offers

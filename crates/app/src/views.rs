@@ -290,8 +290,10 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
     let n = app.tab().entries.len();
     let renaming = crate::win::renaming_index(app);
     if n == 0 {
-        let msg = if app.tab().error.is_some() {
-            "Složku nelze otevřít"
+        let msg = if let Some(e) = &app.tab().error {
+            // The reason in full, as the other views say it.
+            c.text_wrapped(e, Rect::new(x + 16.0, b.y + 12.0, COL_W - 32.0, 80.0), Font::Small, t.ink3, Align::Center);
+            ""
         } else if app.tab().loading {
             "Načítání…"
         } else {
@@ -421,6 +423,9 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
     let (main, strip) = gallery_parts(app);
     c.hline(strip.x, strip.r(), strip.y, t.edge);
     let n = app.tab().entries.len();
+    if n == 0 {
+        crate::paint::empty_state(app, c, t, main);
+    }
     let focus = app.tab().sel.focus.filter(|&f| f < n).or((n > 0).then_some(0));
     if let Some(f) = focus {
         let e = app.tab().entries[f].clone();
@@ -459,6 +464,9 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
 }
 
 fn kind_and_size(e: &Entry) -> String {
+    if let Some(d) = e.full.as_deref().and_then(crate::facts::drive_text) {
+        return d;
+    }
     if !e.size_known() { fsys::kind_name(e) } else { format!("{} – {}", fsys::kind_name(e), fsys::format_size(e.size)) }
 }
 
@@ -529,7 +537,7 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     y += 22.0;
     let mut rows: Vec<(&str, String)> = vec![("Vytvořeno", fsys::format_date_long(e.created)), ("Změněno", fsys::format_date_long(e.modified))];
     if e.size_known() {
-        rows.push(("Velikost", format!("{} ({} bajtů)", fsys::format_size(e.size), group_digits(e.size))));
+        rows.push((if crate::facts::drive(path).is_some() { "Kapacita" } else { "Velikost" }, format!("{} ({} bajtů)", fsys::format_size(e.size), group_digits(e.size))));
     }
     if let Some(parent) = path.parent() {
         rows.push(("Umístění", parent.to_string_lossy().into_owned()));

@@ -42,6 +42,7 @@ mod sidebar;
 mod svgpath;
 mod tags;
 mod target;
+mod tooltip;
 mod uia;
 mod undo;
 mod theme;

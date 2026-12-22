@@ -148,6 +148,7 @@ impl App {
             self.hover = h;
             self.invalidate();
         }
+        crate::tooltip::moved(self, x);
     }
 
     pub fn update_band(&mut self) {
@@ -194,7 +195,7 @@ impl App {
 
     /// The part of row `i` that is the item itself: icon and name. In the list the rest of the row
     /// selects on a click too, but a drag from there is a rubber band.
-    fn on_name(&self, i: usize, x: f32) -> bool {
+    pub fn on_name(&self, i: usize, x: f32) -> bool {
         if self.tab().view != View::List {
             return true;
         }

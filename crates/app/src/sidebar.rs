@@ -92,6 +92,7 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
         };
         // volumes() leaves network drives at 0: their capacity is not read on the UI thread.
         let usage = usage(v.total, v.free);
+        crate::facts::set_space(&v.root, v.total, v.free);
         rows.push(Row::Item { label: v.label, ico, loc: Loc::Folder(v.root), eject: v.removable, usage });
     }
     if let Some(loc) = crate::shellns::network().filter(|_| shown("network")) {

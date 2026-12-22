@@ -524,6 +524,19 @@ fn side_tint(t: &Theme) -> Color {
     }
 }
 
+/// How full a drive is, `u` 0..=1; red when nearly full, as in Explorer.
+fn drive_bar(c: &mut Canvas, t: &Theme, bar: Rect, u: f32, ink: Color, selected: bool) {
+    let (track, fill) = if t.mode == Mode::HighContrast {
+        (with_alpha(ink, 0.35), if selected { ink } else { t.accent })
+    } else if u >= 0.9 {
+        (with_alpha(t.ink, 0.10), crate::theme::rgb(0xD13438))
+    } else {
+        (with_alpha(t.ink, 0.10), t.accent_glyph)
+    };
+    c.round(bar, bar.h / 2.0, track);
+    c.round(Rect::new(bar.x, bar.y, (bar.w * u).max(bar.h), bar.h), bar.h / 2.0, fill);
+}
+
 fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
     use crate::phosphor::{Ico, Weight};
     let s = app.lay.sidebar;
@@ -577,15 +590,7 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
                         // Name and bar as one centred block: 19 px line, 6 px gap, 3 px bar.
                         c.text(label, Rect::new(lr.x, r.y + 6.0, lr.w, 19.0), font, ink, Align::Start);
                         let bar = Rect::new(lr.x, r.y + 31.0, lr.w, 3.0);
-                        let (track, fill) = if hc {
-                            (with_alpha(ink, 0.35), if selected { ink } else { t.accent })
-                        } else if *u >= 0.9 {
-                            (with_alpha(t.ink, 0.10), crate::theme::rgb(0xD13438))
-                        } else {
-                            (with_alpha(t.ink, 0.10), t.accent_glyph)
-                        };
-                        c.round(bar, 1.5, track);
-                        c.round(Rect::new(bar.x, bar.y, (bar.w * u).max(3.0), bar.h), 1.5, fill);
+                        drive_bar(c, t, bar, *u, ink, selected);
                     }
                     None => c.text(label, lr, font, ink, Align::Start),
                 }
@@ -1036,7 +1041,7 @@ pub fn cloud_glyph(e: &fsys::Entry) -> Option<crate::phosphor::Ico> {
     }
 }
 
-fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
+pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
     let tab = app.tab();
     let (glyph, title, hint) = match (&tab.error, &tab.loc) {
         (Some(err), _) => (
@@ -1084,6 +1089,16 @@ fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Žádné soubory s tímto štítkem".into(),
             "Štítek přidáte z místní nabídky souboru.".into(),
         ),
+        (None, Loc::Recents) => (
+            g::EMPTY,
+            "Zatím žádné nedávné soubory".into(),
+            "Objeví se tu soubory, které otevřete.".into(),
+        ),
+        (None, Loc::Computer) => (
+            g::EMPTY,
+            "Žádné jednotky".into(),
+            "Zkuste to znovu (F5).".into(),
+        ),
         _ => (
             g::EMPTY,
             "Složka je prázdná".into(),
@@ -1116,6 +1131,11 @@ pub fn tiles_parts(app: &App, i: usize) -> (Rect, Rect) {
     let icon = Rect::new(r.x + 8.0, r.cy() - 24.0, 48.0, 48.0);
     let x = icon.r() + 10.0;
     (icon, Rect::new(x, r.cy() - 27.0, (r.r() - 10.0 - x).max(0.0), 18.0))
+}
+
+/// A drive in "Tento počítač" whose room is known.
+fn drive_of(app: &App, e: &fsys::Entry) -> Option<(u64, u64)> {
+    e.full.as_deref().filter(|_| app.tab().loc == Loc::Computer).and_then(crate::facts::drive)
 }
 
 fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
@@ -1167,7 +1187,16 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             c.text(e.shown(app.prefs.show_ext), name_r, Font::Body, with_alpha(ink, dim), Align::Start);
         }
         let line = |k: f32| Rect::new(name.x, name.y + 18.0 * k, name.w, 18.0);
-        c.text(&fsys::kind_name(&e), line(1.0), Font::Small, with_alpha(ink2, dim), Align::Start);
+        if let Some((total, free)) = drive_of(app, &e) {
+            let bar = Rect::new(name.x, name.y + 24.0, name.w, 4.0);
+            if selected && t.mode != Mode::HighContrast {
+                c.round(bar.inset(-2.0, -2.0), 4.0, t.card);
+            }
+            drive_bar(c, t, bar, 1.0 - free as f32 / total as f32, ink, selected);
+            c.text(&format!("Volné: {} z {}", fsys::format_size(free), fsys::format_size(total)), line(2.0), Font::Small, ink2, Align::Start);
+            continue;
+        }
+        c.text(&columns::text(&e, Col::Kind), line(1.0), Font::Small, with_alpha(ink2, dim), Align::Start);
         // Files show their size; folders theirs once the index has reported it.
         if e.size_known() {
             c.text(&fsys::format_size(e.size), line(2.0), Font::Small, with_alpha(ink2, dim * 0.8), Align::Start);
@@ -1208,7 +1237,10 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let (icon, name) = tile_parts(app, i);
         let selected = app.tab().sel.is(i);
         let e = app.tab().entries[i].clone();
-        if selected {
+        if selected && t.mode == Mode::HighContrast {
+            // A faint ground does not show on black: a frame in the system's selection colour.
+            c.round_stroke(icon.inset(-6.0, -6.0), 8.0, sel_fill, 2.0);
+        } else if selected {
             c.round(
                 icon.inset(-6.0, -6.0),
                 8.0,
@@ -1283,6 +1315,9 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                 with_alpha(ink, dim),
                 Align::Center,
             );
+            if let Some((_, free)) = drive_of(app, &e) {
+                c.text(&format!("{} volných", fsys::format_size(free)), Rect::new(name.x, name.y + 18.0, name.w, 16.0), Font::Caption, t.ink3, Align::Center);
+            }
         } else {
             c.text_wrapped(
                 e.shown(app.prefs.show_ext),
@@ -1479,22 +1514,10 @@ pub fn status_text(app: &App) -> String {
         _ => format!("{n} položek"),
     };
     let base = if sel > 0 {
-        let picked = tab.sel.indices();
-        let full = |i: usize| tab.entries[i].full.as_deref();
-        // Search and tag places list full paths: an item inside a selected folder is already
-        // counted in that folder's size.
-        let dirs: std::collections::HashSet<&std::path::Path> = if matches!(tab.loc, Loc::Search { .. } | Loc::Tag(_)) {
-            picked.iter().filter(|&&i| tab.entries[i].is_dir && tab.entries[i].size_known()).filter_map(|&i| full(i)).collect()
-        } else {
-            Default::default()
-        };
-        let bytes: u64 = picked
-            .iter()
-            // Folders count with their indexed size; drives in "Tento počítač" carry capacity.
-            .filter(|&&i| !tab.entries[i].is_dir || !matches!(tab.loc, Loc::Computer))
-            .filter(|&&i| dirs.is_empty() || !full(i).is_some_and(|p| p.ancestors().skip(1).any(|a| dirs.contains(a))))
-            .map(|&i| tab.entries[i].size)
-            .sum();
+        // Added up once: every frame and every move over the status bar comes here.
+        let (rev, sum) = app.picked_sum.get();
+        let bytes = if rev == tab.sel.rev() { sum } else { picked_bytes(tab) };
+        app.picked_sum.set((tab.sel.rev(), bytes));
         if bytes > 0 {
             format!("Vybráno {sel} z {n}, {}", fsys::format_size(bytes))
         } else {
@@ -1503,11 +1526,30 @@ pub fn status_text(app: &App) -> String {
     } else {
         items(n)
     };
-    // Free space is read on every paint: never for network paths, whose server may not answer.
-    match tab.loc.folder().filter(|p| !fsys::is_remote(p)).and_then(fsys::disk_space) {
-        Some((_, free)) if sel == 0 => format!("{base}, {} volných", fsys::format_size(free)),
+    match tab.loc.folder().and_then(crate::facts::free_in) {
+        Some(free) if sel == 0 => format!("{base}, {} volných", fsys::format_size(free)),
         _ => base,
     }
+}
+
+/// What the selected items take together.
+fn picked_bytes(tab: &crate::app::Tab) -> u64 {
+    let picked = tab.sel.indices();
+    let full = |i: usize| tab.entries[i].full.as_deref();
+    // Search and tag places list full paths: an item inside a selected folder is already
+    // counted in that folder's size.
+    let dirs: std::collections::HashSet<&std::path::Path> = if matches!(tab.loc, Loc::Search { .. } | Loc::Tag(_)) {
+        picked.iter().filter(|&&i| tab.entries[i].is_dir && tab.entries[i].size_known()).filter_map(|&i| full(i)).collect()
+    } else {
+        Default::default()
+    };
+    picked
+        .iter()
+        // Folders count with their indexed size; drives in "Tento počítač" carry capacity.
+        .filter(|&&i| !tab.entries[i].is_dir || !matches!(tab.loc, Loc::Computer))
+        .filter(|&&i| dirs.is_empty() || !full(i).is_some_and(|p| p.ancestors().skip(1).any(|a| dirs.contains(a))))
+        .map(|&i| tab.entries[i].size)
+        .sum()
 }
 
 pub fn menu_point_for_focus(app: &App) -> POINT {

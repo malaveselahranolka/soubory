@@ -1079,6 +1079,8 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 // The drives' fill bars follow what the operation wrote or freed.
                 for_each_app(|a| {
                     crate::sidebar::refresh_usage(&mut a.side_rows);
+                    let here = a.tab().loc.folder().map(Path::to_path_buf);
+                    crate::facts::ask(a, here.into_iter().collect());
                     a.invalidate();
                 });
                 Some(LRESULT(0))
@@ -1708,6 +1710,7 @@ fn frame_thickness(hwnd: HWND) -> (i32, i32) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let r = {
         let _busy = Busy::new();
+        crate::tooltip::message(hwnd, msg);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { wndproc_inner(hwnd, msg, wparam, lparam) }))
     };
     match r {
@@ -2144,6 +2147,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         app.invalidate();
                     }
                     crate::scroll::TIMER_HOLD => app.hold_tick(),
+                    crate::tooltip::TIMER_TIP => crate::tooltip::tick(app),
                     crate::viewstore::TIMER_VIEWS => crate::viewstore::flush(hwnd),
                     crate::droptarget::TIMER => crate::droptarget::tick(app),
                     _ => crate::shell::timer(app, wparam.0),

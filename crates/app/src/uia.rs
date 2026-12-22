@@ -232,7 +232,7 @@ fn parent(k: &Kind) -> Option<Kind> {
     }
 }
 
-fn button_name(app: &App, h: Hit) -> &'static str {
+pub fn button_name(app: &App, h: Hit) -> &'static str {
     match h {
         Hit::SidebarBtn if app.sidebar_on => "Skrýt postranní panel",
         Hit::SidebarBtn => "Zobrazit postranní panel",

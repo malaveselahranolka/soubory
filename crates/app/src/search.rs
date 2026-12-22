@@ -262,6 +262,7 @@ pub fn sizes_message(app: &mut App, l: LPARAM) {
             }
         }
     }
+    app.picked_sum.take();
     app.flush_deferred();
     if repaint {
         app.invalidate();
