@@ -47,7 +47,7 @@ impl<J: Clone + Send + 'static, R: 'static> Pool<J, R> {
         let mut s = self.0.state.lock().unwrap();
         s.waiting.push(job);
         let dropped = (s.waiting.len() > max).then(|| s.waiting.remove(0));
-        self.staff(&mut s);
+        staff(&self.0, &mut s);
         drop(s);
         self.0.cv.notify_one();
         dropped
@@ -73,7 +73,7 @@ impl<J: Clone + Send + 'static, R: 'static> Pool<J, R> {
                 i += 1;
             }
         }
-        self.staff(&mut s);
+        staff(&self.0, &mut s);
         out
     }
 
@@ -82,12 +82,15 @@ impl<J: Clone + Send + 'static, R: 'static> Pool<J, R> {
         s.waiting.is_empty() && s.running.is_empty()
     }
 
-    fn staff(&self, s: &mut State<J>) {
-        while s.live < self.0.threads && s.live < s.waiting.len() + s.running.len() {
-            s.live += 1;
-            let sh = self.0.clone();
-            std::thread::spawn(move || serve(&sh));
-        }
+}
+
+/// As many threads as there is work for. When all are taken, a drive nothing runs on gets one more
+/// for its jobs: the others may all hang on a dead one.
+fn staff<J: Clone + Send + 'static, R: 'static>(sh: &Arc<Shared<J, R>>, s: &mut State<J>) {
+    while s.live < sh.threads && s.live < s.waiting.len() + s.running.len() || s.live <= s.running.len() && free(s, sh.root).is_some() {
+        s.live += 1;
+        let sh = sh.clone();
+        std::thread::spawn(move || serve(&sh));
     }
 }
 
@@ -99,21 +102,26 @@ pub fn maybe_fake_stuck(p: &Path) {
     }
 }
 
-fn serve<J: Clone, R>(sh: &Shared<J, R>) {
+fn serve<J: Clone + Send + 'static, R: 'static>(sh: &Arc<Shared<J, R>>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
     loop {
         let (id, job) = {
             let mut s = sh.state.lock().unwrap();
+            if s.live > sh.threads && free(&s, sh.root).is_none() {
+                s.live -= 1;
+                return;
+            }
             while s.waiting.is_empty() {
                 s = sh.cv.wait(s).unwrap();
             }
-            let i = pick(&s, sh.root);
+            let i = free(&s, sh.root).unwrap_or(s.waiting.len() - 1);
             let job = s.waiting.remove(i);
             s.next += 1;
             let id = s.next;
             s.running.push((id, job.clone(), Instant::now()));
+            staff(sh, &mut s);
             (id, job)
         };
         // A panic in one file's provider must not take a thread out of service.
@@ -139,11 +147,11 @@ fn serve<J: Clone, R>(sh: &Shared<J, R>) {
     }
 }
 
-/// The newest waiting job on a drive nothing runs on, else the newest.
-fn pick<J>(s: &State<J>, root: fn(&J) -> &Path) -> usize {
+/// The newest waiting job on a drive nothing runs on.
+fn free<J>(s: &State<J>, root: fn(&J) -> &Path) -> Option<usize> {
     let drive = |j: &J| root(j).components().next().map(|c| c.as_os_str().to_ascii_lowercase());
     let busy: Vec<_> = s.running.iter().map(|r| drive(&r.1)).collect();
-    s.waiting.iter().rposition(|j| !busy.contains(&drive(j))).unwrap_or(s.waiting.len() - 1)
+    s.waiting.iter().rposition(|j| !busy.contains(&drive(j)))
 }
 
 #[cfg(test)]
@@ -154,13 +162,13 @@ mod tests {
 
     const SOON: Duration = Duration::from_secs(5);
 
-    /// A pool whose jobs on X: hang until the returned gate opens.
+    /// A pool whose jobs on X: (not ok.png) hang until the returned gate opens.
     fn hanging(threads: usize) -> (Pool<PathBuf, ()>, mpsc::Receiver<PathBuf>, Arc<(Mutex<bool>, Condvar)>) {
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let (tx, rx) = mpsc::channel();
         let (g, tx) = (gate.clone(), Mutex::new(tx));
         let work = move |j: &PathBuf| {
-            if j.starts_with("X:") {
+            if j.starts_with("X:") && !j.ends_with("ok.png") {
                 let open = g.0.lock().unwrap();
                 drop(g.1.wait_while(open, |o| !*o).unwrap());
             }
@@ -183,13 +191,13 @@ mod tests {
         p.push("X:\\a.mp4".into(), 9);
         p.push("X:\\b.mp4".into(), 9);
         until(|| p.0.state.lock().unwrap().running.len() == 2);
-        p.push("C:\\ok.png".into(), 9);
+        p.push("X:\\ok.png".into(), 9);
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "both threads hang");
         assert!(p.give_up(Duration::from_secs(60)).is_empty(), "within the limit");
         let mut lost = p.give_up(Duration::ZERO);
         lost.sort();
         assert_eq!(lost, [PathBuf::from("X:\\a.mp4"), PathBuf::from("X:\\b.mp4")]);
-        assert_eq!(rx.recv_timeout(SOON).unwrap(), PathBuf::from("C:\\ok.png"));
+        assert_eq!(rx.recv_timeout(SOON).unwrap(), PathBuf::from("X:\\ok.png"));
         // They come back: no result for them, and no more than the pool's threads stay.
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
@@ -230,13 +238,37 @@ mod tests {
             let mut s = p.0.state.lock().unwrap();
             s.waiting.push("C:\\ok".into());
             s.waiting.push("X:\\2".into());
-            p.staff(&mut s);
+            staff(&p.0, &mut s);
         }
         p.0.cv.notify_one();
         assert_eq!(rx.recv_timeout(SOON).unwrap(), PathBuf::from("C:\\ok"));
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
         until(|| p.idle());
+    }
+
+    #[test]
+    fn a_dead_drive_on_every_thread_does_not_stop_the_others() {
+        let (p, rx, gate) = hanging(2);
+        p.push("X:\\1".into(), 9);
+        p.push("X:\\2".into(), 9);
+        until(|| p.0.state.lock().unwrap().running.len() == 2);
+        // More of the same drive gets no thread of its own.
+        p.push("X:\\3".into(), 9);
+        assert_eq!(p.0.state.lock().unwrap().live, 2);
+        for i in 0..3 {
+            p.push(format!("C:\\{i}").into(), 9);
+            p.push(format!("D:\\{i}").into(), 9);
+        }
+        for _ in 0..6 {
+            rx.recv_timeout(SOON).unwrap();
+        }
+        // The threads for them went with their work.
+        until(|| p.0.state.lock().unwrap().live == 2);
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        until(|| p.idle());
+        assert_eq!(rx.try_iter().count(), 3);
     }
 
     #[test]
