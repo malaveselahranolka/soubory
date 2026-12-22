@@ -17,6 +17,16 @@ public static class Ev {
   public static void OnFocus(object s, AutomationFocusChangedEventArgs e) { try { var el = (AutomationElement)s; if (el.Current.ProcessId != Pid) return; var n = el.Current.Name; lock (Focus) Focus.Add(n); } catch { } }
 }
 '@
+# The name a text field has for readers. (.NET's old UIA client knows no EDIT and says "Pane".)
+Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class Acc {
+  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible a);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int hh, uint f);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  public static string Name(IntPtr h) { var g = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71"); Accessibility.IAccessible a; return AccessibleObjectFromWindow(h, 0xFFFFFFFC, ref g, out a) == 0 ? a.get_accName(0) : null; }
+}
+'@
 $d = (Resolve-Path $Path).Path
 $leaf = Split-Path $d -Leaf
 $p = Start-Process $Exe -ArgumentList @("`"$d`"", '--new-instance', '--dev-view', $View, '--dev-group', $Group, '--dev-keys', 'ctrl+t,wait:300,pane') -PassThru
@@ -132,21 +142,99 @@ try {
   }
   $crumbs = @(Kids (Bar $CT::ToolBar 'Cesta') | ForEach-Object { $_.Current.Name })
   "  path: " + ($crumbs -join ' > ')
-  Check 'path ends with the folder' ($crumbs[-1] -eq $leaf -and $crumbs[-2] -like 'Podsložky: *')
+  Check 'path ends with the folder' ($crumbs[-1] -eq 'Upravit cestu' -and $crumbs[-2] -eq $leaf -and $crumbs[-3] -like 'Podsložky: *')
   $pane = Bar $CT::Pane 'Náhled*'
   "  pane: '$($pane.Current.Name)'"
   Check 'preview pane' ($null -ne $pane)
   if ($Group -ne 'none') {
-    $g = Kids $list | Where-Object { $_.Current.ControlType -eq $CT::Text }
+    $g = @(Kids $list | Where-Object { $_.Current.ControlType -eq $CT::Group })
     "  groups: " + (($g | ForEach-Object { $_.Current.Name }) -join ' | ')
     Check 'group headers' (@($g).Count -gt 0 -and $g[0].Current.Name -match ', \d+ polož')
+    # A folded group: its items are gone from the tree, the numbers of the others follow.
+    $all = @(Kids $list | Where-Object { $_.Current.ControlType -eq $CT::ListItem })
+    $fold = $g[0].GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    $inside = [int]([regex]::Match($g[0].Current.Name, ', (\d+) ').Groups[1].Value)
+    $fold.Collapse(); Start-Sleep -Milliseconds 300
+    $left = @(Kids $list | Where-Object { $_.Current.ControlType -eq $CT::ListItem })
+    Check 'folded items leave' ($fold.Current.ExpandCollapseState -eq 'Collapsed' -and $left.Count -eq $all.Count - $inside)
+    if ($left.Count) { Check 'position without the folded' ($left[0].GetCurrentPropertyValue($A::PositionInSetProperty) -eq 1 -and $left[0].GetCurrentPropertyValue($A::SizeOfSetProperty) -eq $left.Count) }
+    $fold.Expand(); Start-Sleep -Milliseconds 300
+    Check 'unfolded items return' ($fold.Current.ExpandCollapseState -eq 'Expanded' -and @(Kids $list | Where-Object { $_.Current.ControlType -eq $CT::ListItem }).Count -eq $all.Count)
   }
   if ($View -eq 'icons') {
     $sl = Kids $status; $rv = $sl.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
     $rv.SetValue(96); Start-Sleep -Milliseconds 300
     Check 'icon size slider' ($rv.Current.Value -eq 96)
   }
+  # 9. Keyboard focus outside the list, and scrolling.
+  $place = (Kids $side)[2]; $place.SetFocus(); Start-Sleep -Milliseconds 300
+  Check 'focus in the sidebar' ($place.Current.HasKeyboardFocus -and [Ev]::Focus -contains $place.Current.Name)
+  $views0 = Kids $toolbar | Where-Object { $_.Current.Name -eq 'Další akce' }
+  $views0.SetFocus(); Start-Sleep -Milliseconds 300
+  Check 'focus on the toolbar' ($views0.Current.HasKeyboardFocus -and -not $place.Current.HasKeyboardFocus)
+  $Scroll = [System.Windows.Automation.ScrollPattern]::Pattern
+  # fm's own test window, narrow enough to fold the views.
+  $k = [Acc]::GetDpiForWindow($p.MainWindowHandle) / 96
+  [void][Acc]::SetWindowPos($p.MainWindowHandle, [IntPtr]::Zero, 0, 0, 520 * $k, 340 * $k, 0x16); Start-Sleep -Milliseconds 400
+  $names = @(Kids $toolbar | ForEach-Object { $_.Current.Name })
+  "  small toolbar: " + ($names -join ', ')
+  Check 'folded toolbar' ($names -contains 'Zobrazení a řazení' -and $names -notcontains 'Galerie' -and $names -contains 'Hledat')
+  1..8 | ForEach-Object { (Kids (Bar $CT::Tab 'Karty'))[-1].GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 120 }
+  $tabs = @(Kids (Bar $CT::Tab 'Karty'))
+  Check 'list of tabs' ($tabs[-2].Current.Name -eq 'Seznam karet' -and $tabs[-1].Current.Name -eq 'Nová karta' -and $tabs[0].Current.IsOffscreen)
+  $list = Kids $root | Where-Object { $_.Current.ControlType -eq $CT::List -and $_.Current.Name -eq $leaf } | Select-Object -First 1
+  $sp = $list.GetCurrentPattern($Scroll)
+  if ($sp.Current.VerticallyScrollable) { $sp.SetScrollPercent(-1, 100) } else { $sp.SetScrollPercent(100, -1) }
+  Start-Sleep -Milliseconds 300
+  "  scroll: $($sp.Current.HorizontalScrollPercent) $($sp.Current.VerticalScrollPercent)"
+  Check 'scrolled to the end' ([Math]::Max($sp.Current.VerticalScrollPercent, $sp.Current.HorizontalScrollPercent) -gt 99)
+  # The path as text: a field of its own with a name, and the list under it while there is one.
+  (Kids (Bar $CT::ToolBar 'Cesta'))[-1].GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 400
+  $edits = @(Kids $root | Where-Object { $_.Current.ClassName -eq 'Edit' } | ForEach-Object { [Acc]::Name($_.Current.NativeWindowHandle) })
+  "  fields: " + ($edits -join ', ')
+  Check 'path field' ($edits -contains 'Cesta')
   [System.Windows.Automation.Automation]::RemoveAllEventHandlers()
+
+  # 10. What only some places and commands show, each in a window of its own.
+  function Other($devArgs, $test) {
+    $q = Start-Process $Exe -ArgumentList (@("`"$d`"", '--new-instance') + $devArgs) -PassThru
+    try {
+      for ($i = 0; $i -lt 60 -and $q.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 100; $q.Refresh() }
+      Start-Sleep -Milliseconds 1500
+      & $test $A::FromHandle($q.MainWindowHandle)
+    } finally { if (-not $q.HasExited) { Stop-Process -Id $q.Id -Force } }
+  }
+  function Named($r, $type, $name) { Kids $r | Where-Object { $_.Current.ControlType -eq $type -and $_.Current.Name -like $name } | Select-Object -First 1 }
+  Other @('--dev-search', 'txt') {
+    param($r)
+    $pills = @(Kids (Named $r $CT::Group 'Kde hledat')); $t = ($pills | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)'" }) -join ', '
+    "  search places: $t"
+    Check 'search places' ($pills[0].Current.Name -eq 'Hledat: Tento počítač' -and $pills[-1].Current.Name -eq 'Filtr' -and $pills[-1].Current.ControlType -eq $CT::Button)
+    Check 'one search place picked' (@($pills | Where-Object { $_.Current.ControlType -eq $CT::RadioButton -and $_.GetCurrentPattern($Sel).Current.IsSelected }).Count -eq 1)
+  }
+  Other @('--dev-keys', 'go:bin,wait:300') {
+    param($r)
+    $b = @(Kids (Named $r $CT::Group 'Místo') | ForEach-Object { $_.Current.Name })
+    "  place bar: " + ($b -join ', ')
+    Check 'place bar of the bin' ($b -contains 'Vysypat koš')
+  }
+  Other @('--dev-palette', 'obnovit') {
+    param($r)
+    $c = @(Kids (Named $r $CT::List 'Příkazy'))
+    Check 'palette' ($c[0].Current.Name -eq 'Aktualizovat' -and $c[0].GetCurrentPattern($Sel).Current.IsSelected)
+  }
+  Other @('--dev-keys', "ctrl+l,wait:200,text:$d\,wait:600") {
+    param($r)
+    $c = @(Kids (Named $r $CT::List 'Návrhy') | ForEach-Object { $_.Current.Name })
+    "  suggestions: " + ($c -join ', ')
+    Check 'suggestions' ($c.Count -gt 0 -and $c[-1] -like "$d\*")
+  }
+  Other @('--dev-keys', 'selall,batch:Add,wait:200') {
+    param($r)
+    $c = @(Kids (Named $r $CT::Group 'Hromadné*') | Where-Object { $_.Current.ControlType -eq $CT::RadioButton -and $_.GetCurrentPattern($Sel).Current.IsSelected } | ForEach-Object { $_.Current.Name })
+    "  batch: " + ($c -join ', ')
+    Check 'batch rename' ($c.Count -eq 2 -and $c[1] -eq 'Za název')
+  }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
