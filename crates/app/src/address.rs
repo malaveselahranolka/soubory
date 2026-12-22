@@ -177,15 +177,21 @@ pub fn resolve(text: &str, cwd: Option<&Path>) -> Found {
     if is_link(raw) {
         return Found::Link(raw.to_string());
     }
-    let missing = || Found::Place(Target::Missing(format!("Cesta „{raw}“ neexistuje.")));
+    // A drive that keeps its readers waiting would keep this one too: nothing is looked for in a
+    // folder there.
+    let silent = cwd.is_some_and(crate::fsys::hung);
+    let cwd = cwd.filter(|_| !silent);
+    let missing = || {
+        let why = if silent && is_relative(raw) { "se nenašla, jednotka neodpovídá" } else { "neexistuje" };
+        Found::Place(Target::Missing(format!("Cesta „{raw}“ {why}.")))
+    };
     let expanded = crate::win::expand_env(&home(raw));
     // The name as given first: a folder can really be called `%APPDATA%`.
     for s in [raw, expanded.as_str()] {
         if cwd.is_none() && is_relative(s) {
             continue;
         }
-        // A drive that keeps its readers waiting would keep this one too: its folder opens as it
-        // was typed and says what is wrong.
+        // The folder there opens as it was typed and says what is wrong.
         let named = std::path::absolute(cwd.unwrap_or(Path::new("")).join(s)).unwrap_or_default();
         if crate::fsys::hung(&named) {
             return Found::Place(target::open_path(named.components().collect(), false));

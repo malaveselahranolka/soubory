@@ -87,7 +87,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | F4, Alt+D, Ctrl+L, Ctrl+Shift+G | Address (F4 with the ones used before) |
 | F3, Ctrl+F, Ctrl+E; Ctrl+Shift+F | Search; search starting in the other scope than last time |
 | F6, Shift+F6 | Items → address → sidebar → search and back |
-| Tab, Shift+Tab | Round every part of the window: items, path bar, sidebar, toolbar, search, tabs, the place's bar, column headers (`focus.rs`). Arrows, Home and End move inside a part, Enter or Space presses, the Menu key opens its menu, Esc returns to the items; keys that act on the selected items do nothing there |
+| Tab, Shift+Tab | Round every part of the window: items, path bar, sidebar, toolbar, search, tabs, the place's bar, column headers (`focus.rs`). Arrows, Home and End move inside a part, Enter or Space presses, the Menu key opens its menu, Esc returns to the items; Delete, F2, Enter with Ctrl, Shift or Alt and the page keys leave the items alone there |
 | Esc, one step at a time | Leaves the search; closes a picker; takes back Ctrl+X; leaves full screen; clears the selection |
 | F5, Ctrl+R | Refresh; a drive that failed is asked again |
 | F11 | Full screen |
