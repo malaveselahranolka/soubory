@@ -311,6 +311,23 @@ pub fn batch_fields(app: &mut App) {
     create_edit(app, EditKind::BatchA, 0, &a, (0, n));
 }
 
+/// The keyboard goes where the batch sheet's focus is: into a text field, or to the window.
+pub fn batch_focus(app: &mut App) {
+    use crate::batch::Control;
+    let Some(b) = &app.batch else { return };
+    let field = match b.focus {
+        Control::A => edit_of(app.hwnd, EditKind::BatchA),
+        Control::B => edit_of(app.hwnd, EditKind::BatchB),
+        _ => None,
+    };
+    unsafe {
+        let _ = SetFocus(Some(field.map_or(app.hwnd, |f| f.0)));
+        if let Some((h, _)) = field {
+            SendMessageW(h, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+}
+
 pub fn search_active(app: &App) -> bool {
     edit_of(app.hwnd, EditKind::Search).is_some()
 }
@@ -592,29 +609,29 @@ pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
     if new_name == old_name || new_name.is_empty() {
         return;
     }
-    match crate::shell::rename(&old, &new_name) {
-        Ok(()) => {
-            if let Some(parent) = old.parent() {
-                crate::undo::push(crate::undo::Op::Rename { from: old.clone(), to: parent.join(&new_name) });
-            }
-            if matches!(app.tab().loc, Loc::Folder(_)) {
-                app.reload(Some(&new_name));
-            } else {
-                let folders_first = app.prefs.folders_first;
-                let t = app.tab_mut();
-                t.entries[i].name = new_name.clone();
-                if let Some(f) = &mut t.entries[i].full {
-                    f.set_file_name(&new_name);
-                }
-                // Search and Recents patch the item in place: its sort place and group follow.
-                t.resort(folders_first);
-                app.reveal_focus();
-                if matches!(app.tab().loc, Loc::Search { .. }) {
-                    crate::search::after_rename(app);
-                }
-            }
+    crate::shell::rename(app, &old, &new_name, renamed);
+}
+
+/// The item is renamed on the disk: the list follows.
+fn renamed(app: &mut App, old: &Path, new_name: &str) {
+    if matches!(app.tab().loc, Loc::Folder(_)) {
+        if app.tab().loc.folder() == old.parent() {
+            app.reload(Some(new_name));
         }
-        Err(msg) => app.note(&msg),
+        return;
+    }
+    let Some(i) = (0..app.tab().entries.len()).find(|&i| app.tab().path_of(i) == old) else { return };
+    let folders_first = app.prefs.folders_first;
+    let t = app.tab_mut();
+    t.entries[i].name = new_name.to_string();
+    if let Some(f) = &mut t.entries[i].full {
+        f.set_file_name(new_name);
+    }
+    // Search and Recents patch the item in place: its sort place and group follow.
+    t.resort(folders_first);
+    app.reveal_focus();
+    if matches!(app.tab().loc, Loc::Search { .. }) {
+        crate::search::after_rename(app);
     }
 }
 
@@ -705,13 +722,7 @@ pub(super) unsafe fn edit_proc_inner(
                         return LRESULT(0);
                     }
                     if !is_char && vk == VK_TAB {
-                        let other = if id == EDIT_BATCH_A { EditKind::BatchB } else { EditKind::BatchA };
-                        if let Some((o, _)) = edit_of(app.hwnd, other) {
-                            unsafe {
-                                let _ = SetFocus(Some(o));
-                                SendMessageW(o, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-                            }
-                        }
+                        crate::batch::tab(app, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
                         return LRESULT(0);
                     }
                     if is_char && (w.0 == 13 || w.0 == 27 || w.0 == 9) {
@@ -751,6 +762,12 @@ pub(super) unsafe fn edit_proc_inner(
             let r = unsafe { DefSubclassProc(h, m, w, l) };
             commit_rename(app, false);
             return r;
+        }
+        (WM_SETFOCUS, EDIT_BATCH_A | EDIT_BATCH_B) => {
+            if let Some(b) = app.batch.as_mut() {
+                b.focus = if id == EDIT_BATCH_A { crate::batch::Control::A } else { crate::batch::Control::B };
+                app.invalidate();
+            }
         }
         (WM_KILLFOCUS, EDIT_PALETTE) => {
             // A click in the window keeps it open (the click decides); another app closes it.

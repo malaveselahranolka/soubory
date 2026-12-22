@@ -633,6 +633,7 @@ impl App {
         }
         crate::win::watch_current(self);
         crate::search::request_sizes(self);
+        crate::shell::listed(self);
     }
 
     /// A saved search. The search field shows its text (reload syncs it). A scoped one offers
@@ -1179,7 +1180,8 @@ pub fn describe_io(e: &std::io::Error) -> String {
         Some(21) => "Zařízení není připravené.".into(),
         Some(53) | Some(67) => "Síťové umístění není dostupné.".into(),
         Some(1460) => "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu.".into(),
-        _ => format!("Složku nelze otevřít ({e})."),
+        Some(code) => format!("Složku nelze otevřít: {}.", crate::shell::ops::reason(windows::core::HRESULT::from_win32(code as u32))),
+        None => format!("Složku nelze otevřít ({e})."),
     }
 }
 

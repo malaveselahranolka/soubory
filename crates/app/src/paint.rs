@@ -922,7 +922,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             c.round_stroke(cap, 6.0, t.focus, 1.5);
         }
         let e = app.tab().entries[i].clone();
-        let dim = if e.is_hidden() { 0.55 } else { 1.0 };
+        let dim = crate::shell::dim(&e, || app.tab().path_of(i));
         let ink = if selected { sel_ink } else { t.ink };
         let ink2 = if selected { sel_ink } else { t.ink2 };
         let own = own_icon(app, &e);
@@ -1169,7 +1169,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             c.round_stroke(r, 8.0, t.focus, 1.5);
         }
         let e = app.tab().entries[i].clone();
-        let dim = if e.is_hidden() { 0.55 } else { 1.0 };
+        let dim = crate::shell::dim(&e, || app.tab().path_of(i));
         let (icon, name) = tiles_parts(app, i);
         let own = own_icon(app, &e);
         let path = app.tab().path_of(i);
@@ -1266,7 +1266,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             c.round_stroke(icon.inset(-6.0, -6.0), 8.0, t.focus, 1.5);
         }
         let own = own_icon(app, &e);
-        let dim = if e.is_hidden() { 0.55 } else { 1.0 };
+        let dim = crate::shell::dim(&e, || app.tab().path_of(i));
         let path = app.tab().path_of(i);
         match thumb(app, c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {

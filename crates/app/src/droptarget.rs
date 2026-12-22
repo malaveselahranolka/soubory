@@ -476,18 +476,23 @@ pub fn hdrop_paths(d: &IDataObject) -> Vec<PathBuf> {
     };
     unsafe {
         let Ok(mut m) = d.GetData(&fmt) else { return Vec::new() };
-        let h = HDROP(m.u.hGlobal.0);
+        let out = drop_files(HDROP(m.u.hGlobal.0));
+        ReleaseStgMedium(&mut m);
+        out
+    }
+}
+
+pub fn drop_files(h: HDROP) -> Vec<PathBuf> {
+    unsafe {
         let n = DragQueryFileW(h, u32::MAX, None);
-        let out = (0..n)
+        (0..n)
             .map(|i| {
                 let len = DragQueryFileW(h, i, None) as usize;
                 let mut buf = vec![0u16; len + 1];
                 DragQueryFileW(h, i, Some(&mut buf));
                 crate::shell::long_form(std::path::Path::new(&OsString::from_wide(&buf[..len])))
             })
-            .collect();
-        ReleaseStgMedium(&mut m);
-        out
+            .collect()
     }
 }
 

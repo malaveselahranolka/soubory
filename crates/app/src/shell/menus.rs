@@ -122,7 +122,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                     crate::win::begin_rename(app);
                 } else if verb.eq_ignore_ascii_case("delete") {
                     delete(app, shift);
-                } else {
+                } else if !own_verb(app, &verb, &paths) {
                     let dir = app.tab().loc.folder().map(Path::to_path_buf);
                     invoke(&cm, app.hwnd, off, dir.as_deref(), Some(pt));
                 }
@@ -148,7 +148,7 @@ pub fn background_menu(app: &mut App, pt: POINT) {
         view_items(app, m);
         sep(m);
         append(m, C_REFRESH, "Aktualizovat\tF5", false, true);
-        append(m, C_PASTE, "Vložit\tCtrl+V", false, can_paste());
+        append(m, C_PASTE, paste_label(), false, can_paste());
         sep(m);
         let newcm = add_new_items(m, &dir);
         sep(m);
@@ -216,11 +216,10 @@ pub(super) fn run_new_item(app: &mut App, nc: Option<&IContextMenu>, dir: &Path,
     let Some(nc) = nc.filter(|_| (NEW_FIRST..=NEW_LAST).contains(&cmd)) else { return };
     invoke(nc, app.hwnd, cmd - NEW_FIRST, Some(dir), None);
     if let Some(name) = created_since(dir, before) {
-        app.reload(Some(&name));
+        new_item_made(app, dir.join(&name));
         if app.tab().sel.count() == 0 && app.pick.is_some() {
             app.note(&format!("„{name}“ je vytvořený, ale zvolený typ souboru ho skrývá."));
         }
-        crate::win::begin_rename(app);
     }
 }
 

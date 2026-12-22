@@ -90,9 +90,9 @@ pub struct Report {
     /// Where the asked-for items ended up.
     pub made: Vec<PathBuf>,
     /// Items this place has no bin for; nothing was done with them.
-    no_bin: Vec<PathBuf>,
+    pub no_bin: Vec<PathBuf>,
     /// Source folders of a move that are still there with what stayed behind.
-    left: Vec<PathBuf>,
+    pub left: Vec<PathBuf>,
 }
 
 impl Report {
@@ -446,6 +446,9 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
         #[cfg(test)]
         Ask::Silent(f) => (FOF_NOERRORUI.0 | FOF_SILENT.0) as u32 | f,
     };
+    if cfg!(test) {
+        flags |= FOF_SILENT.0 as u32;
+    }
     let before: Vec<Option<u32>> = items.iter().map(|i| i.target(kind).and_then(|t| attrs(&t))).collect();
     let mut failed = Vec::new();
     let mut queued = Vec::new();
@@ -526,6 +529,12 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     r
 }
 
+/// One pass with no windows at all, for the tests.
+#[cfg(test)]
+pub fn silent(kind: Kind, items: &[Item], flags: u32) -> Report {
+    pass(HWND::default(), kind, items, Ask::Silent(flags), true)
+}
+
 /// Runs the operation on the calling thread (a worker with COM set up) and stays until the user
 /// has settled what went wrong: no bin here, rights, a file in use, anything else.
 pub fn run(owner: HWND, kind: Kind, items: Vec<Item>) -> Report {
@@ -554,7 +563,7 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
         if how != Ask::All && !all.cancelled {
             let (denied, other): (Vec<Failed>, Vec<Failed>) = failed.into_iter().partition(|f| is_denied(f.hr));
             failed = other;
-            if !denied.is_empty() && !crate::win::dev_run() {
+            if !denied.is_empty() && !crate::win::dev_run() && !cfg!(test) {
                 let mut r = pass(owner, kind, &again(kind, &denied), Ask::All, true);
                 failed.append(&mut r.failed);
                 all.add(r);

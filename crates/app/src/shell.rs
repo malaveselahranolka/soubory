@@ -27,11 +27,13 @@ use windows::{
     core::*,
 };
 
+mod clip;
 mod fileops;
 mod ids;
 mod lockers;
 mod menus;
 pub mod ops;
+pub use clip::*;
 pub use fileops::*;
 pub use ids::*;
 pub use menus::*;
@@ -351,10 +353,7 @@ pub fn verb_on_selection(app: &mut App, verb: &str) {
     }
     let found = ids(&paths);
     let cut = verb == "cut";
-    let ok = found.data_object(app.hwnd).is_some_and(|d| {
-        let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY | DROPEFFECT_LINK };
-        set_effect(&d, CFSTR_PREFERREDDROPEFFECT, effect) && unsafe { OleSetClipboard(&d) }.is_ok()
-    });
+    let ok = put(app.hwnd, &found, cut);
     if ok {
         app.note(if cut { "Vyjmuto — vložte klávesami Ctrl+V" } else { "Zkopírováno do schránky" });
     } else if found.count() > 0 {
@@ -363,6 +362,21 @@ pub fn verb_on_selection(app: &mut App, verb: &str) {
     if !ok || !found.missing.is_empty() {
         note_missing(app, &found, paths.len());
     }
+}
+
+/// The menu's own commands that fm does itself, so that they are undoable and take items from
+/// any folder. False: the shell's.
+fn own_verb(app: &mut App, verb: &str, paths: &[PathBuf]) -> bool {
+    match verb.to_ascii_lowercase().as_str() {
+        v @ ("copy" | "cut") => verb_on_selection(app, v),
+        "link" => {
+            let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else { return false };
+            make_links(app.hwnd, paths.to_vec(), dir.clone(), Box::new(select_made(dir, std::time::Instant::now())));
+        }
+        "properties" => properties(app),
+        _ => return false,
+    }
+    true
 }
 
 /// Puts one of the shell's drop effect formats (preferred, performed…) into a data object.
@@ -423,6 +437,9 @@ pub fn open_terminal(app: &mut App) {
 /// Tags live in one store for all windows: every window showing a tag place or grouped by tags
 /// lists again (background tabs do it when shown).
 pub fn tags_changed(app: &mut App) {
+    if crate::tags::failed() {
+        app.note("Štítky se teď nepodařilo uložit. Zkuste to za chvíli.");
+    }
     fn refresh(a: &mut App) {
         // Hidden tabs list again when shown.
         let cur = a.cur;

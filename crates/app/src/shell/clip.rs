@@ -1,0 +1,384 @@
+//! The clipboard: files cut or copied here or elsewhere, and everything else that can become one.
+use super::ops::Report;
+use super::*;
+use crate::undo::{run, run_quick};
+use std::time::Instant;
+
+fn format(name: PCWSTR) -> u32 {
+    unsafe { RegisterClipboardFormatW(name) }
+}
+
+fn has(f: u32) -> bool {
+    unsafe { IsClipboardFormatAvailable(f).is_ok() }
+}
+
+/// Reads one clipboard format as bytes; the clipboard must be open.
+unsafe fn bytes(f: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let h = HGLOBAL(GetClipboardData(f).ok()?.0);
+        let n = GlobalSize(h);
+        let p = GlobalLock(h) as *const u8;
+        if p.is_null() {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(p, n).to_vec();
+        let _ = GlobalUnlock(h);
+        Some(v)
+    }
+}
+
+/// Opens the clipboard for `f`. Another program may hold it for a moment.
+fn open<R>(hwnd: HWND, f: impl FnOnce() -> R) -> Option<R> {
+    for wait in [0, 10, 30, 60] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        if unsafe { OpenClipboard(Some(hwnd)) }.is_ok() {
+            let r = f();
+            let _ = unsafe { CloseClipboard() };
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// File paths on the clipboard and whether they were cut (Preferred DropEffect = move).
+pub(super) fn clipboard_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
+    open(hwnd, || unsafe {
+        let effect = bytes(format(CFSTR_PREFERREDDROPEFFECT)).and_then(|b| Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))).unwrap_or(0);
+        let drop = HDROP(GetClipboardData(CF_HDROP.0 as u32).ok()?.0);
+        let paths = crate::droptarget::drop_files(drop);
+        (!paths.is_empty()).then_some((paths, effect & DROPEFFECT_MOVE.0 != 0))
+    })?
+}
+
+/// What Ctrl+V would do with the clipboard.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Content {
+    Files,
+    /// Items without a path: from an archive, a phone, a mail, a remote desktop.
+    Virtual,
+    Text,
+    Image,
+}
+
+fn content() -> Option<Content> {
+    if has(CF_HDROP.0 as u32) {
+        Some(Content::Files)
+    } else if has(format(CFSTR_SHELLIDLIST)) || has(format(CFSTR_FILEDESCRIPTORW)) || has(format(CFSTR_FILEDESCRIPTORA)) {
+        Some(Content::Virtual)
+    } else if has(CF_UNICODETEXT.0 as u32) {
+        Some(Content::Text)
+    } else if has(format(w!("PNG"))) || has(CF_BITMAP.0 as u32) {
+        Some(Content::Image)
+    } else {
+        None
+    }
+}
+
+pub(super) fn can_paste() -> bool {
+    content().is_some()
+}
+
+/// The menu's Vložit: says when it would make a new file.
+pub(super) fn paste_label() -> &'static str {
+    match content() {
+        Some(Content::Text) => "Vložit text jako soubor\tCtrl+V",
+        Some(Content::Image) => "Vložit obrázek jako soubor\tCtrl+V",
+        _ => "Vložit\tCtrl+V",
+    }
+}
+
+pub fn paste(app: &mut App) {
+    if app.offscreen {
+        return;
+    }
+    // Outside a folder, the one selected folder is the place (Explorer's menu of a folder).
+    let t = app.tab();
+    let one = || match &t.sel.indices()[..] {
+        [i] if t.entries.get(*i).is_some_and(|e| e.is_dir && e.shell.is_none()) => Some(t.path_of(*i)),
+        _ => None,
+    };
+    let dir = t.loc.folder().map(Path::to_path_buf).or_else(one);
+    let shell = if let Loc::Shell { id, .. } = &t.loc { Some(id.clone()).filter(|id| !crate::shellns::is_recycle_bin(id)) } else { None };
+    if dir.is_none() && shell.is_none() {
+        app.note("Sem nelze vkládat. Otevřete složku.");
+        return;
+    }
+    let Some(what) = content() else {
+        app.note("Ve schránce není nic, co by šlo vložit.");
+        return;
+    };
+    if dir.as_ref().is_some_and(|d| fsys::hung(d)) {
+        app.note("Jednotka neodpovídá.");
+        return;
+    }
+    match (what, dir) {
+        (Content::Files, Some(dir)) => paste_files(app, dir),
+        (Content::Files | Content::Virtual, dir) => paste_by_shell(app, dir, shell),
+        (what, Some(dir)) => paste_new(app, dir, what == Content::Image),
+        (_, None) => app.note("Sem nelze vkládat. Otevřete složku."),
+    }
+}
+
+fn paste_files(app: &mut App, dir: PathBuf) {
+    let Some((paths, moving)) = clipboard_files(app.hwnd) else {
+        app.note("Schránku teď používá jiný program. Zkuste to znovu.");
+        return;
+    };
+    let here = paths.iter().all(|p| p.parent().is_some_and(|d| ops::same(d, &dir)));
+    if moving && here {
+        // Cut and pasted back into the same folder: nothing to do.
+        return;
+    }
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    let select = select_made(dir.clone(), Instant::now());
+    let cut = if moving { paths.clone() } else { Vec::new() };
+    transfer(app.hwnd, paths, dir, moving, Box::new(move |app, r| {
+        if moving {
+            use_up_cut(seq, &cut);
+        }
+        select(app, r);
+    }));
+}
+
+/// A cut is used up by its paste (Explorer), but only once the files are really gone from where
+/// they were: what stayed behind can still be pasted elsewhere.
+fn use_up_cut(seq: u32, cut: &[PathBuf]) {
+    if unsafe { GetClipboardSequenceNumber() } != seq {
+        return; // Something newer is there.
+    }
+    let left: Vec<PathBuf> = cut.iter().filter(|p| ops::there(p)).cloned().collect();
+    if left.len() == cut.len() {
+        return;
+    }
+    if left.is_empty() || !put(crate::win::hub(), &ids(&left), true) {
+        open(crate::win::hub(), || {
+            let _ = unsafe { EmptyClipboard() };
+        });
+    }
+}
+
+/// Puts items on the clipboard as copied or cut.
+pub(super) fn put(hwnd: HWND, found: &Ids, cut: bool) -> bool {
+    found.data_object(hwnd).is_some_and(|d| {
+        let effect = if cut { DROPEFFECT_MOVE } else { DROPEFFECT_COPY | DROPEFFECT_LINK };
+        set_effect(&d, CFSTR_PREFERREDDROPEFFECT, effect) && unsafe { OleSetClipboard(&d) }.is_ok()
+    })
+}
+
+/// Items without paths (and any paste into a phone or another shell place) are made by the
+/// place's own drop target, exactly as when they are dropped there.
+fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shellns::ShellId>) {
+    let before = dir.as_ref().map(|d| names(d)).unwrap_or_default();
+    let place = dir.clone();
+    run(app.hwnd, "vložení".into(), move |h| {
+        let ok = (|| unsafe {
+            OleInitialize(None).ok()?;
+            let r = OleGetClipboard().ok().and_then(|d| {
+                let t: IDropTarget = match (&dir, &shell) {
+                    (Some(p), _) => folder_shellfolder(p)?.CreateViewObject(h).ok()?,
+                    (None, Some(id)) => crate::shellns::folder(id)?.CreateViewObject(h).ok()?,
+                    _ => return None,
+                };
+                drop_on(&t, &d)
+            });
+            OleUninitialize();
+            r
+        })();
+        Report { unsure: ok.is_some(), cancelled: ok.is_none(), ..Default::default() }
+    }, Box::new(move |app, r| {
+        let Some(app) = app else { return };
+        if r.cancelled {
+            app.note("Vložení se nepodařilo.");
+        } else if let Some(p) = place.as_ref().and_then(|d| created_since(d, &before).map(|n| d.join(n))) {
+            if app.tab().loc.folder() == p.parent() && !app.busy() {
+                show(app, vec![p], false);
+            }
+        }
+    }));
+}
+
+/// Drops `d` on `t` with no keys held: the target picks what it does by itself.
+unsafe fn drop_on(t: &IDropTarget, d: &IDataObject) -> Option<()> {
+    unsafe {
+        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let keys = windows::Win32::System::SystemServices::MK_LBUTTON;
+        let mut e = effect_of(d, CFSTR_PREFERREDDROPEFFECT).unwrap_or(all);
+        t.DragEnter(d, keys, POINTL::default(), &mut e).ok()?;
+        if e == DROPEFFECT_NONE {
+            let _ = t.DragLeave();
+            return None;
+        }
+        e = all;
+        t.Drop(d, keys, POINTL::default(), &mut e).ok()
+    }
+}
+
+/// Text or a picture becomes a new file, which is renamed right away.
+fn paste_new(app: &mut App, dir: PathBuf, image: bool) {
+    let data = open(app.hwnd, || unsafe {
+        if !image {
+            let b = bytes(CF_UNICODETEXT.0 as u32)?;
+            let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+            return Some(String::from_utf16_lossy(&w).into_bytes());
+        }
+        let png = bytes(format(w!("PNG"))).filter(|b| b.starts_with(b"\x89PNG"));
+        png.or_else(|| png_of(windows::Win32::Graphics::Gdi::HBITMAP(GetClipboardData(CF_BITMAP.0 as u32).ok()?.0)).ok())
+    })
+    .flatten();
+    let Some(data) = data else {
+        app.note("Vložení se nepodařilo.");
+        return;
+    };
+    let (stem, ext, label) = if image { ("Obrázek ze schránky", "png", "vložení obrázku") } else { ("Text ze schránky", "txt", "vložení textu") };
+    run_quick(app, label.into(), move |_| write_new(&dir, stem, ext, &data), name_it("Soubor"));
+}
+
+pub(super) fn write_new(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> Report {
+    let made = fm_fs::create_new_file(dir, stem, ext).and_then(|p| match std::fs::write(&p, data) {
+        Ok(()) => Ok(p),
+        Err(e) => {
+            let _ = std::fs::remove_file(&p);
+            Err(e)
+        }
+    });
+    match made {
+        Ok(p) => {
+            notify_created(&p, false);
+            Report { facts: vec![ops::Fact::Created(p.clone())], made: vec![p], ..Default::default() }
+        }
+        Err(e) => Report { failed: vec![ops::Failed { src: dir.join(stem), to: None, hr: HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32).0 }], ..Default::default() },
+    }
+}
+
+pub(super) unsafe fn png_of(b: windows::Win32::Graphics::Gdi::HBITMAP) -> Result<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::*;
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let bmp = wic.CreateBitmapFromHBITMAP(b, windows::Win32::Graphics::Gdi::HPALETTE::default(), WICBitmapIgnoreAlpha)?;
+        let out = SHCreateMemStream(None).ok_or_else(|| Error::from_hresult(E_OUTOFMEMORY))?;
+        let enc = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        enc.Initialize(&out, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.unwrap();
+        frame.Initialize(None)?;
+        frame.WriteSource(&bmp, std::ptr::null())?;
+        frame.Commit()?;
+        enc.Commit()?;
+        let mut end = 0;
+        out.Seek(0, STREAM_SEEK_END, Some(&mut end))?;
+        out.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut v = vec![0u8; end as usize];
+        out.Read(v.as_mut_ptr() as *mut c_void, end as u32, None).ok()?;
+        Ok(v)
+    }
+}
+
+// ---- cut items -----------------------------------------------------------------------------------
+
+thread_local! {
+    /// What is cut right now, in fm or elsewhere: drawn pale until it is pasted.
+    static CUT: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+pub fn is_cut(p: &Path) -> bool {
+    CUT.with(|c| {
+        let c = c.borrow();
+        !c.is_empty() && c.contains(&p.to_string_lossy().to_lowercase())
+    })
+}
+
+/// How strongly an item is drawn: hidden and cut ones are pale (a cut one is still selected
+/// then, so its name must stay readable on the accent colour).
+pub fn dim(e: &Entry, path: impl FnOnce() -> PathBuf) -> f32 {
+    if e.is_hidden() {
+        0.55
+    } else if CUT.with(|c| !c.borrow().is_empty()) && is_cut(&path()) {
+        0.65
+    } else {
+        1.0
+    }
+}
+
+pub fn set_cut(paths: &[PathBuf]) {
+    CUT.with(|c| *c.borrow_mut() = paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect());
+}
+
+/// WM_CLIPBOARDUPDATE in the hub.
+pub fn clipboard_changed() {
+    let cut = if has(CF_HDROP.0 as u32) && has(format(CFSTR_PREFERREDDROPEFFECT)) {
+        clipboard_files(crate::win::hub()).filter(|f| f.1).map(|f| f.0).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let was = CUT.with(|c| !c.borrow().is_empty());
+    set_cut(&cut);
+    if was || !cut.is_empty() {
+        crate::win::for_each_app(|a| a.invalidate());
+    }
+}
+
+/// Esc takes back a cut made in this process. False when there is none.
+pub fn cancel_cut(app: &mut App) -> bool {
+    let mut pid = 0;
+    unsafe {
+        if let Ok(o) = GetClipboardOwner() {
+            GetWindowThreadProcessId(o, Some(&mut pid));
+        }
+    }
+    if app.offscreen || pid != std::process::id() || CUT.with(|c| c.borrow().is_empty()) {
+        return false;
+    }
+    open(app.hwnd, || {
+        let _ = unsafe { EmptyClipboard() };
+    });
+    app.note("Vyjmutí zrušeno");
+    true
+}
+
+/// Explorer's "Copy as path": quoted full paths, one per line.
+pub fn copy_path(app: &mut App) {
+    let paths = app.tab().selected_paths();
+    let text = if paths.is_empty() {
+        app.tab()
+            .loc
+            .folder()
+            .map(|d| format!("\"{}\"", d.display()))
+            .unwrap_or_default()
+    } else {
+        paths
+            .iter()
+            .map(|p| format!("\"{}\"", p.display()))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    };
+    if set_clipboard_text(app.hwnd, &text) {
+        app.note("Cesta zkopírována");
+    }
+}
+
+pub(super) fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
+    let w = wide(text);
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let bytes = w.len() * 2;
+        let ok = (|| -> Option<()> {
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes).ok()?;
+            let p = GlobalLock(h) as *mut u16;
+            if p.is_null() {
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+            let _ = GlobalUnlock(h);
+            SetClipboardData(13, Some(HANDLE(h.0))).ok()?; // CF_UNICODETEXT
+            Some(())
+        })()
+        .is_some();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+

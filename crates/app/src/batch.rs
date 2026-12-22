@@ -6,7 +6,13 @@ use crate::app::{App, Hit, Loc};
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
 use crate::theme::{Color, Mode as ThemeMode, Theme};
-use std::path::PathBuf;
+use crate::shell::ops::{self, Fact, Item, Kind, Report};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::core::HRESULT;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -23,6 +29,41 @@ pub struct Batch {
     pub before: bool,
     pub items: Vec<PathBuf>,
     pub dirs: Vec<bool>,
+    /// The control with the keyboard; the text fields have the window's focus themselves.
+    pub focus: Control,
+    /// Lower-case paths already in the items' folders, once they were listed off the UI thread.
+    taken: Option<HashSet<String>>,
+    /// The plan for what the sheet says now: painting asks for it all the time.
+    plan: RefCell<Option<(Key, std::rc::Rc<Plan>)>>,
+}
+
+type Key = (Mode, String, String, bool, bool);
+type Plan = Result<Vec<(PathBuf, PathBuf)>, String>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Control {
+    Modes,
+    A,
+    B,
+    Cancel,
+    Ok,
+}
+const TABS: [Control; 5] = [Control::Modes, Control::A, Control::B, Control::Cancel, Control::Ok];
+
+impl Batch {
+    fn plan(&self) -> std::rc::Rc<Plan> {
+        let key: Key = (self.mode, self.a.clone(), self.b.clone(), self.before, self.taken.is_some());
+        let mut c = self.plan.borrow_mut();
+        if let Some((k, p)) = &*c {
+            if *k == key {
+                return p.clone();
+            }
+        }
+        let none = HashSet::new();
+        let p = std::rc::Rc::new(plan(&self.items, &self.dirs, self.mode, &self.a, &self.b, self.before, self.taken.as_ref().unwrap_or(&none)));
+        *c = Some((key, p.clone()));
+        p
+    }
 }
 
 pub const MODE: [(&str, Mode); 3] = [("Nahradit text", Mode::Replace), ("Přidat text", Mode::Add), ("Formát", Mode::Format)];
@@ -52,7 +93,8 @@ pub struct Parts {
 pub fn parts(app: &App) -> Parts {
     let b = app.lay.body;
     let h = PAD + 22.0 + 12.0 + ROW + 18.0 + ROW + 10.0 + ROW + 14.0 + 18.0 + 18.0 + ROW + PAD;
-    let sheet = Rect::new(b.cx() - W / 2.0, b.y + 10.0, W.min(b.w - 16.0), h);
+    let w = W.min(b.w - 16.0);
+    let sheet = Rect::new(b.cx() - w / 2.0, b.y + 10.0, w, h);
     let inner = sheet.inset(PAD, PAD);
     let mut y = inner.y;
     let title = Rect::new(inner.x, y, inner.w, 22.0);
@@ -118,10 +160,77 @@ pub fn open(app: &mut App) {
         return;
     }
     let items: Vec<PathBuf> = idx.iter().map(|&i| t.path_of(i)).collect();
+    let folders: HashSet<PathBuf> = items.iter().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
     let dirs = idx.iter().map(|&i| t.entries[i].is_dir).collect();
-    app.batch = Some(Batch { mode: Mode::Replace, a: String::new(), b: String::new(), before: false, items, dirs });
+    app.batch = Some(Batch { mode: Mode::Replace, a: String::new(), b: String::new(), before: false, items, dirs, focus: Control::A, taken: None, plan: RefCell::default() });
     crate::win::batch_fields(app);
     app.invalidate();
+    // Which names are taken is known a moment later; nothing is ever overwritten in any case.
+    crate::bg::run(
+        app,
+        move || {
+            let mut all = HashSet::new();
+            for d in folders {
+                all.extend(crate::shell::names(&d).into_iter().map(|n| lower(&d.join(n))));
+            }
+            all
+        },
+        |app, all| {
+            if let Some(b) = app.batch.as_mut() {
+                b.taken = Some(all);
+                app.invalidate();
+            }
+        },
+    );
+}
+
+fn lower(p: &Path) -> String {
+    p.to_string_lossy().to_lowercase()
+}
+
+/// Moves the keyboard to a control: a text field takes the window's focus.
+fn focus(app: &mut App, to: Control) {
+    let Some(b) = app.batch.as_mut() else { return };
+    b.focus = to;
+    app.kb = true;
+    crate::win::batch_focus(app);
+    app.invalidate();
+}
+
+/// Tab and Shift+Tab, from a text field or from the other controls.
+pub fn tab(app: &mut App, back: bool) {
+    let Some(b) = &app.batch else { return };
+    let at = TABS.iter().position(|&c| c == b.focus).unwrap_or(0);
+    focus(app, TABS[(at + if back { TABS.len() - 1 } else { 1 }) % TABS.len()]);
+}
+
+/// The window's keys while the sheet is open and no text field has the focus.
+pub fn key(app: &mut App, vk: VIRTUAL_KEY, shift: bool) {
+    let Some(b) = &app.batch else { return };
+    let (at, mode) = (b.focus, b.mode);
+    let step = match vk {
+        VK_LEFT | VK_UP => -1i32,
+        VK_RIGHT | VK_DOWN => 1,
+        _ => 0,
+    };
+    match (vk, at) {
+        (VK_ESCAPE, _) => close(app),
+        (VK_TAB, _) => tab(app, shift),
+        (VK_RETURN | VK_SPACE, Control::Cancel) => close(app),
+        (VK_RETURN, _) | (VK_SPACE, Control::Ok) => apply(app),
+        (_, Control::Modes) if step != 0 => {
+            let k = MODE.iter().position(|m| m.1 == mode).unwrap_or(0) as i32;
+            set_mode(app, MODE[(k + step).clamp(0, 2) as usize].1);
+            focus(app, Control::Modes);
+        }
+        (_, Control::B) if step != 0 || vk == VK_SPACE => {
+            if let Some(b) = app.batch.as_mut() {
+                b.before = if vk == VK_SPACE { !b.before } else { step > 0 };
+            }
+            app.invalidate();
+        }
+        _ => {}
+    }
 }
 
 pub fn close(app: &mut App) {
@@ -149,7 +258,8 @@ pub fn click(app: &mut App, code: u8) {
         0..=2 => set_mode(app, MODE[code as usize].1),
         C_POS | 11 => {
             if let Some(b) = app.batch.as_mut() {
-                b.before = code == C_POS;
+                // The first half says "Za název".
+                b.before = code != C_POS;
             }
             app.invalidate();
         }
@@ -215,27 +325,27 @@ pub fn new_names(names: &[String], dirs: &[bool], mode: Mode, a: &str, b: &str, 
         .collect()
 }
 
-/// What would happen, or why it cannot.
-pub fn plan(items: &[PathBuf], dirs: &[bool], mode: Mode, a: &str, b: &str, before: bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let names: Vec<String> = items.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
+/// What would happen, or why it cannot. `taken`: lower-case paths in the items' folders.
+fn plan(items: &[PathBuf], dirs: &[bool], mode: Mode, a: &str, b: &str, before: bool, taken: &HashSet<String>) -> Plan {
+    let names: Vec<String> = items.iter().map(|p| ops::name(p)).collect();
     let new = new_names(&names, dirs, mode, a, b, before);
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let own: std::collections::HashSet<String> = items.iter().map(|p| p.to_string_lossy().to_lowercase()).collect();
+    let mut seen = HashSet::new();
+    let own: HashSet<String> = items.iter().map(|p| lower(p)).collect();
     for ((p, old), n) in items.iter().zip(&names).zip(&new) {
         if let Err(e) = fm_fs::validate_name(n) {
             return Err(format!("„{n}“: {e}"));
         }
         let Some(parent) = p.parent() else { continue };
         let target = parent.join(n);
-        if !seen.insert(target.to_string_lossy().to_lowercase()) {
+        let key = lower(&target);
+        if !seen.insert(key.clone()) {
             return Err(format!("Dvě položky by se jmenovaly „{n}“."));
         }
         if n == old {
             continue;
         }
-        let key = target.to_string_lossy().to_lowercase();
-        if target.exists() && !own.contains(&key) {
+        if taken.contains(&key) && !own.contains(&key) {
             return Err(format!("Položka „{n}“ už v té složce je."));
         }
         out.push((p.clone(), target));
@@ -243,65 +353,176 @@ pub fn plan(items: &[PathBuf], dirs: &[bool], mode: Mode, a: &str, b: &str, befo
     Ok(out)
 }
 
+/// The renames one by one, in an order that never meets a name still in use: an item inside a
+/// folder before the folder, b → c before a → b, and only a true circle (a ↔ b) goes through a
+/// temporary name.
+fn steps(mut plan: Vec<(PathBuf, PathBuf)>, tag: u32) -> Vec<(PathBuf, PathBuf)> {
+    plan.sort_by_key(|(f, _)| std::cmp::Reverse(f.components().count()));
+    let at: HashMap<String, usize> = plan.iter().enumerate().map(|(i, (f, _))| (lower(f), i)).collect();
+    let mut done = vec![false; plan.len()];
+    let mut out = Vec::new();
+    for i in 0..plan.len() {
+        if done[i] {
+            continue;
+        }
+        // Whoever has the name this one wants goes first.
+        let mut chain = vec![i];
+        let mut aside = None;
+        while let Some(&j) = at.get(&lower(&plan[chain[chain.len() - 1]].1)) {
+            if done[j] || j == chain[chain.len() - 1] {
+                break;
+            }
+            if j == i {
+                let tmp = plan[i].0.with_file_name(format!(".fm-rename-{tag}-{i}"));
+                out.push((plan[i].0.clone(), tmp.clone()));
+                aside = Some(tmp);
+                break;
+            }
+            chain.push(j);
+        }
+        for &k in chain.iter().rev() {
+            done[k] = true;
+            let from = aside.clone().filter(|_| k == i).unwrap_or_else(|| plan[k].0.clone());
+            out.push((from, plan[k].1.clone()));
+        }
+    }
+    out
+}
+
+fn is_aside(p: &Path) -> bool {
+    ops::name(p).starts_with(".fm-rename-")
+}
+
+/// Runs the renames on a worker. All or nothing: when one fails (after the shell offered an
+/// administrator or another try), the finished ones are taken back.
+fn rename_all(owner: HWND, steps: &[(PathBuf, PathBuf)]) -> Report {
+    let journal = steps.iter().any(|s| is_aside(&s.1)).then(|| Journal::write(steps)).flatten();
+    let mut r = Report::default();
+    for (i, (from, to)) in steps.iter().enumerate() {
+        let one = match crate::shell::rename_raw(from, to) {
+            Ok(()) => Report { facts: vec![Fact::Moved(from.clone(), to.clone())], ..Default::default() },
+            // No rights here: the rest goes to the shell at once, with one administrator's prompt.
+            Err(hr) if hr.0 as u32 & 0xFFFF == 5 => {
+                let rest = steps[i..].iter().map(|(f, t)| Item { src: f.clone(), name: Some(ops::name(t)), dir: None }).collect();
+                let mut all = ops::run(owner, Kind::Rename, rest);
+                all.cancelled |= all.facts.len() < steps.len() - i;
+                r.facts.append(&mut all.facts);
+                r.failed = all.failed;
+                r.cancelled = all.cancelled;
+                break;
+            }
+            Err(_) => crate::shell::rename_now(owner, from, &ops::name(to)),
+        };
+        if one.facts.is_empty() {
+            r.failed = one.failed;
+            r.cancelled = true;
+            break;
+        }
+        r.facts.extend(one.facts);
+    }
+    if r.cancelled {
+        while let Some(Fact::Moved(from, to)) = r.facts.last() {
+            if crate::shell::rename_raw(to, from).is_err() {
+                break; // What is left stays on record, for Ctrl+Z.
+            }
+            r.facts.pop();
+        }
+    }
+    r.made = steps.iter().filter(|s| !is_aside(&s.1)).map(|s| s.1.clone()).collect();
+    if let Some(j) = journal.filter(|_| r.facts.iter().all(|f| !matches!(f, Fact::Moved(_, to) if is_aside(to) && ops::there(to)))) {
+        let _ = std::fs::remove_file(j.0);
+    }
+    r
+}
+
+/// The renames under way, on the disk before the first one: after a crash the temporary names
+/// can be told apart (`recover`).
+struct Journal(PathBuf);
+
+impl Journal {
+    fn write(steps: &[(PathBuf, PathBuf)]) -> Option<Journal> {
+        use std::io::Write;
+        let p = crate::prefs::data_dir().join(format!("rename-{}.journal", std::process::id()));
+        let text: Vec<String> = steps.iter().map(|(a, b)| format!("{}\t{}", a.display(), b.display())).collect();
+        let _ = std::fs::create_dir_all(p.parent()?);
+        let mut f = std::fs::File::create(&p).ok()?;
+        f.write_all(text.join("\n").as_bytes()).ok()?;
+        f.sync_all().ok()?;
+        Some(Journal(p))
+    }
+}
+
+/// At start: a batch rename that a crash cut off under temporary names is finished.
+pub fn recover() {
+    std::thread::spawn(|| {
+        for e in std::fs::read_dir(crate::prefs::data_dir()).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let Some(pid) = n.strip_prefix("rename-").and_then(|n| n.strip_suffix(".journal")).and_then(|n| n.parse::<u32>().ok()) else { continue };
+            if !alive(pid) {
+                if let Ok(t) = std::fs::read_to_string(e.path()) {
+                    if finish(&t) {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn alive(pid: u32) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+        true
+    }
+}
+
+/// Gives every item left under a temporary name its new name, or its old one when that is taken.
+fn finish(journal: &str) -> bool {
+    let steps: Vec<(&Path, &Path)> = journal.lines().filter_map(|l| l.split_once('\t')).map(|(a, b)| (Path::new(a), Path::new(b))).collect();
+    let mut all = true;
+    for (old, tmp) in steps.iter().filter(|s| is_aside(s.1) && ops::there(s.1)) {
+        let new = steps.iter().find(|s| s.0 == *tmp).map(|s| s.1);
+        let ok = new.is_some_and(|n| crate::shell::rename_raw(tmp, n).is_ok()) || crate::shell::rename_raw(tmp, old).is_ok();
+        crate::prefs::log(&format!("batch rename recovery: {} ok={ok}", tmp.display()));
+        all &= ok;
+    }
+    all
+}
+
 pub fn apply(app: &mut App) {
     let Some(b) = &app.batch else { return };
-    let plan = match plan(&b.items, &b.dirs, b.mode, &b.a, &b.b, b.before) {
-        Ok(p) => p,
+    let plan = match &*b.plan() {
+        Ok(p) => p.clone(),
         Err(e) => {
-            app.note(&e);
+            app.note(e);
             return;
         }
     };
+    close(app);
     if plan.is_empty() {
-        close(app);
         return;
     }
-    // A target that is another item's current name (a → b while b → c) needs a detour through a
-    // temporary name, or the second rename would collide with the first.
-    let sources: std::collections::HashSet<String> = plan.iter().map(|(f, _)| f.to_string_lossy().to_lowercase()).collect();
-    let chained = plan.iter().any(|(_, t)| sources.contains(&t.to_string_lossy().to_lowercase()));
-    let mut steps: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if chained {
-        for (k, (from, to)) in plan.iter().enumerate() {
-            let tmp = from.with_file_name(format!(".fm-rename-{}-{k}", std::process::id()));
-            steps.push((from.clone(), tmp.clone()));
-            steps.push((tmp, to.clone()));
-        }
-        // All to temporary names first, then all to the final ones.
-        let (first, second): (Vec<_>, Vec<_>) = steps.chunks(2).map(|c| (c[0].clone(), c[1].clone())).unzip();
-        steps = first.into_iter().chain(second).collect();
-    } else {
-        steps = plan.clone();
-    }
-    let mut done: Vec<crate::undo::Op> = Vec::new();
-    let mut failed = None;
-    for (from, to) in &steps {
-        let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match crate::shell::rename(from, &name) {
-            Ok(()) => done.push(crate::undo::Op::Rename { from: from.clone(), to: to.clone() }),
-            Err(e) => {
-                failed = Some(e);
-                break;
+    let n = ops::items(plan.len());
+    let steps = steps(plan, std::process::id());
+    app.note("Přejmenovávám…");
+    crate::undo::run_quick(app, format!("hromadné přejmenování ({n})"), move |h| rename_all(h, &steps), Box::new(move |app, r| {
+        let Some(app) = app else { return };
+        match (r.cancelled, r.failed.first()) {
+            (false, _) => app.note(&format!("Přejmenováno: {n}")),
+            (true, Some(f)) => {
+                let rest = if r.facts.is_empty() { "nic se nepřejmenovalo" } else { "hotové vrátí Ctrl+Z" };
+                app.note(&format!("„{}“: {}, {rest}.", ops::name(&f.src), ops::reason(HRESULT(f.hr))));
             }
+            (true, None) => app.note("Nic se nepřejmenovalo."),
         }
-    }
-    if !done.is_empty() {
-        crate::undo::push(crate::undo::Op::Group(done));
-    }
-    let n = plan.len();
-    close(app);
-    match failed {
-        Some(e) => app.note(&format!("Přejmenování se zastavilo: {e} (Ctrl+Z vrátí hotové)")),
-        None => app.note(&format!(
-            "Přejmenováno: {}",
-            match n {
-                1 => "1 položka".to_string(),
-                2..=4 => format!("{n} položky"),
-                _ => format!("{n} položek"),
-            }
-        )),
-    }
-    app.reload(None);
+        if app.tab().loc.folder().is_some() && !r.cancelled {
+            crate::shell::show(app, r.made.clone(), false);
+        } else {
+            app.reload(None);
+        }
+    }));
 }
 
 pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
@@ -318,10 +539,7 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         c.round_stroke(p.sheet, 12.0, t.edge, 0.0);
     }
     let n = b.items.len();
-    let count = match n {
-        2..=4 => format!("{n} položky"),
-        _ => format!("{n} položek"),
-    };
+    let count = ops::items(n);
     c.text(&format!("Přejmenovat {count}"), p.title, Font::BodyStrong, t.ink, Align::Start);
 
     // Mode switch (segmented, like the view switcher).
@@ -338,6 +556,13 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         let ink = if on && t.mode == ThemeMode::HighContrast { t.on_accent } else if on { t.ink } else { t.ink2 };
         c.text(MODE[k].0, *r, Font::Small, ink, Align::Center);
     }
+
+    let ring = |c: &mut Canvas, on: Control, r: Rect, rad: f32| {
+        if app.kb && b.focus == on {
+            c.round_stroke(r.inset(-3.0, -3.0), rad + 3.0, t.focus, 2.0);
+        }
+    };
+    ring(c, Control::Modes, seg, 7.0);
 
     let (la, lb) = labels(b.mode);
     let label = |c: &mut Canvas, r: Rect, s: &str| c.text(s, Rect::new(r.x, r.y, LABEL_W, r.h), Font::Body, t.ink2, Align::End);
@@ -363,12 +588,13 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
             }
             c.text(s, *r, Font::Small, if on { t.ink } else { t.ink2 }, Align::Center);
         }
+        ring(c, Control::B, seg, 7.0);
     }
 
     // Live example (or what is wrong).
     let first = b.items.first().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    let (text, ink) = match plan(&b.items, &b.dirs, b.mode, &b.a, &b.b, b.before) {
-        Err(e) => (e, t.danger),
+    let (text, ink) = match &*b.plan() {
+        Err(e) => (e.clone(), t.danger),
         Ok(_) => {
             let ex = first
                 .map(|f| new_names(&[f], &b.dirs[..1], b.mode, &b.a, &b.b, b.before).remove(0))
@@ -389,6 +615,8 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         c.round(p.ok, 6.0, Color { a: 0.12, ..t.on_accent });
     }
     c.text("Přejmenovat", p.ok, Font::BodyStrong, t.on_accent, Align::Center);
+    ring(c, Control::Cancel, p.cancel, 6.0);
+    ring(c, Control::Ok, p.ok, 6.0);
 }
 
 #[cfg(test)]
@@ -410,23 +638,70 @@ mod tests {
         assert_eq!(new_names(&n(&[".gitignore"]), &[false], Mode::Add, "x", "", true), n(&["x.gitignore"]));
     }
 
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fm-batch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn plan_rejects_collisions() {
-        let dir = std::env::temp_dir().join(format!("fm-batch-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        for f in ["a.txt", "b.txt", "keep.txt"] {
-            std::fs::write(dir.join(f), "x").unwrap();
-        }
+        let dir = PathBuf::from(r"C:\x");
+        let taken: HashSet<String> = ["a.txt", "b.txt", "keep.txt"].iter().map(|n| lower(&dir.join(n))).collect();
         let items = vec![dir.join("a.txt"), dir.join("b.txt")];
-        let dirs = [false, false];
-        assert!(plan(&items, &dirs, Mode::Format, "keep", "", false).is_ok()); // "keep 1", "keep 2"
-        assert!(plan(&items, &dirs, Mode::Replace, "a", "keep", false).unwrap_err().contains("už v té složce"));
-        assert!(plan(&items, &dirs, Mode::Replace, "b", "a", false).unwrap_err().contains("Dvě položky"));
-        assert!(plan(&items, &dirs, Mode::Add, "?", "", false).is_err());
-        // a → b while b → c is fine (handled with temporary names).
-        let swap = plan(&items, &dirs, Mode::Format, "", "1", false).unwrap();
-        assert_eq!(swap.len(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
+        let plan = |mode, a: &str, b: &str| plan(&items, &[false, false], mode, a, b, false, &taken);
+        assert!(plan(Mode::Format, "keep", "").is_ok()); // "keep 1", "keep 2"
+        assert!(plan(Mode::Replace, "a", "keep").unwrap_err().contains("už v té složce"));
+        assert!(plan(Mode::Replace, "b", "a").unwrap_err().contains("Dvě položky"));
+        assert!(plan(Mode::Add, "?", "").is_err());
+        assert_eq!(plan(Mode::Format, "", "1").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn steps_never_meet_a_used_name() {
+        let p = |v: &[(&str, &str)]| -> Vec<(PathBuf, PathBuf)> { v.iter().map(|(a, b)| (PathBuf::from(r"C:\x").join(a), PathBuf::from(r"C:\x").join(b))).collect() };
+        // A shift needs no temporary name, only the right order.
+        assert_eq!(steps(p(&[("1", "2"), ("2", "3"), ("3", "4")]), 7), p(&[("3", "4"), ("2", "3"), ("1", "2")]));
+        // A circle needs exactly one.
+        assert_eq!(steps(p(&[("a", "b"), ("b", "a")]), 7), p(&[("a", ".fm-rename-7-0"), ("b", "a"), (".fm-rename-7-0", "b")]));
+        // Only the case changes; an item goes before the folder it is in.
+        assert_eq!(steps(p(&[("d", "e"), (r"d\f", r"d\g"), ("k", "K")]), 7), p(&[(r"d\f", r"d\g"), ("d", "e"), ("k", "K")]));
+    }
+
+    #[test]
+    fn a_failed_batch_takes_back_what_it_did() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = dir("fail");
+        for n in 1..=5 {
+            std::fs::write(d.join(format!("{n}.txt")), n.to_string()).unwrap();
+        }
+        let plan: Vec<_> = (1..=5).map(|n| (d.join(format!("{n}.txt")), d.join(format!("{}.txt", n % 5 + 1)))).collect();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(d.join("3.txt")).unwrap();
+        let r = rename_all(HWND::default(), &steps(plan.clone(), 9));
+        assert!(r.cancelled && r.facts.is_empty());
+        assert_eq!(crate::shell::names(&d).len(), 5);
+        for n in 1..=5 {
+            assert_eq!(std::fs::read_to_string(d.join(format!("{n}.txt"))).unwrap(), n.to_string());
+        }
+        drop(held);
+        let r = rename_all(HWND::default(), &steps(plan, 9));
+        assert!(!r.cancelled);
+        assert_eq!(std::fs::read_to_string(d.join("1.txt")).unwrap(), "5");
+        assert_eq!(std::fs::read_to_string(d.join("4.txt")).unwrap(), "3");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_cut_off_batch_is_finished() {
+        let d = dir("crash");
+        std::fs::write(d.join(".fm-rename-9-0"), "a").unwrap();
+        std::fs::write(d.join("b"), "b").unwrap();
+        let line = |a: &str, b: &str| format!("{}\t{}", d.join(a).display(), d.join(b).display());
+        // Its new name is still taken by b: it gets the old one back.
+        assert!(finish(&[line("a", ".fm-rename-9-0"), line("b", "a"), line(".fm-rename-9-0", "b")].join("\n")));
+        assert_eq!(std::fs::read_to_string(d.join("a")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(d.join("b")).unwrap(), "b");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

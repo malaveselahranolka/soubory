@@ -118,7 +118,7 @@ pub fn is_recycle_bin(id: &ShellId) -> bool {
     ShellId::known(&FOLDERID_RecycleBinFolder).as_ref() == Some(id)
 }
 
-fn folder(id: &ShellId) -> Option<IShellFolder> {
+pub(crate) fn folder(id: &ShellId) -> Option<IShellFolder> {
     unsafe {
         let desktop = SHGetDesktopFolder().ok()?;
         if id.0.len() <= 2 {

@@ -133,6 +133,13 @@ pub fn cli(args: &[String]) -> i32 {
             }
         }
     }
+    if args.iter().any(|a| a == "--cut") {
+        crate::shell::set_cut(&app.tab().selected_paths());
+    }
+    if let Some(m) = arg(args, "--batch").and_then(|v| v.parse::<usize>().ok()) {
+        crate::batch::open(&mut app);
+        crate::batch::set_mode(&mut app, crate::batch::MODE[m].1);
+    }
     crate::views::sync_columns(&mut app);
     if let Some(f) = arg(args, "--focus-row").and_then(|v| v.parse::<usize>().ok()) {
         app.tab_mut().sel.focus = Some(f);

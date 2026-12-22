@@ -504,6 +504,8 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
             HUB_ANY.store(h.0 as isize, std::sync::atomic::Ordering::SeqCst);
             register_proc_ref();
             watch_drives(h);
+            let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(h);
+            crate::shell::clipboard_changed();
         }
         // A test run may open a door under its own class: the resident's way into fm, tested.
         let dev_door = std::env::args().skip_while(|a| a != "--dev-door").nth(1);
@@ -542,6 +544,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         // A started picker has no index: searches filter the folder's listing (search.rs).
         if pick.is_none() {
             crate::search::start();
+            crate::batch::recover();
         }
         // Recents reads every shortcut in Windows' Recent folder the first time; do that while
         // nobody waits for it.
@@ -991,6 +994,10 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             crate::bg::WM_APP_BG => {
                 crate::bg::arrived(w, l);
+                Some(LRESULT(0))
+            }
+            WM_CLIPBOARDUPDATE => {
+                crate::shell::clipboard_changed();
                 Some(LRESULT(0))
             }
             WM_APP_OPS_IDLE => {

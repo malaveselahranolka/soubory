@@ -483,11 +483,7 @@ impl App {
             return true;
         }
         if self.batch.is_some() {
-            match vk {
-                VK_ESCAPE => crate::batch::close(self),
-                VK_RETURN => crate::batch::apply(self),
-                _ => {}
-            }
+            crate::batch::key(self, vk, shift);
             return true;
         }
         self.kb = true;
@@ -634,7 +630,7 @@ impl App {
                     crate::win::clear_search(self);
                 } else if self.pick.is_some() {
                     crate::pick::cancel(self);
-                } else {
+                } else if !crate::shell::cancel_cut(self) {
                     self.tab_mut().sel.clear();
                     self.invalidate();
                 }

@@ -1,128 +1,64 @@
-//! Clipboard, copy, move, delete, rename, new and duplicate.
+//! Copy, move, delete, rename, new and duplicate: what the commands do before and after the
+//! shell's copy engine (`ops`) runs, each recorded for undo.
+use super::ops::{Item, Kind, Report};
 use super::*;
+use crate::undo::{After, run, run_quick};
+use std::time::Instant;
 
-/// File paths on the clipboard and whether they were cut (Preferred DropEffect = move).
-/// None for anything that is not plain files (the shell's paste handles those).
-pub(super) fn clipboard_files(hwnd: HWND) -> Option<(Vec<PathBuf>, bool)> {
-    unsafe {
-        OpenClipboard(Some(hwnd)).ok()?;
-        let read = || -> Option<(Vec<PathBuf>, bool)> {
-            let h = GetClipboardData(15).ok()?; // CF_HDROP
-            let drop = HDROP(h.0);
-            let n = DragQueryFileW(drop, u32::MAX, None);
-            let mut paths = Vec::new();
-            for i in 0..n {
-                let len = DragQueryFileW(drop, i, None) as usize;
-                let mut buf = vec![0u16; len + 1];
-                DragQueryFileW(drop, i, Some(&mut buf));
-                paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
-            }
-            let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
-            let moving = GetClipboardData(fmt)
-                .ok()
-                .map(|g| {
-                    let hg = HGLOBAL(g.0);
-                    let p = GlobalLock(hg) as *const u32;
-                    let v = if p.is_null() { 0 } else { *p };
-                    let _ = GlobalUnlock(hg);
-                    v & DROPEFFECT_MOVE.0 != 0
-                })
-                .unwrap_or(false);
-            (!paths.is_empty()).then_some((paths, moving))
-        };
-        let r = read();
-        let _ = CloseClipboard();
-        r
+fn nothing_after() -> After {
+    Box::new(|_, _| {})
+}
+
+/// "přesun „a.txt“", "kopírování 3 položek": an operation's name in notes, first case.
+fn what(verb: &str, paths: &[PathBuf]) -> String {
+    match paths {
+        [p] => format!("{verb} „{}“", ops::name(p)),
+        v => format!("{verb} {} položek", v.len()),
     }
 }
 
-pub(super) fn can_paste() -> bool {
-    unsafe { IsClipboardFormatAvailable(15).is_ok() } // CF_HDROP
+/// Copies or moves files into a folder (paste, drop), as one step for undo. Copies next to the
+/// original get a new name, a move to where the item already is does nothing.
+pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, after: After) {
+    let label = what(if moving { "přesun" } else { "kopírování" }, &paths);
+    run(owner, label, move |h| transfer_now(h, &paths, &dir, moving), after);
 }
 
-pub fn paste(app: &mut App) {
-    let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
-        return;
+fn transfer_now(owner: HWND, paths: &[PathBuf], dir: &Path, moving: bool) -> Report {
+    let here = |p: &PathBuf| p.parent().is_some_and(|d| ops::same(d, dir));
+    if moving {
+        let items: Vec<Item> = paths.iter().filter(|p| !here(p)).map(|p| Item::into(p, dir)).collect();
+        return if items.is_empty() { Report::default() } else { ops::run(owner, Kind::Move, items) };
+    }
+    let mut taken = if paths.iter().any(here) { names(dir) } else { HashSet::new() };
+    let items = paths
+        .iter()
+        .map(|p| Item { name: here(p).then(|| copy_name(p, &mut taken)), ..Item::into(p, dir) })
+        .collect();
+    ops::run(owner, Kind::Copy, items)
+}
+
+/// "name - kopie.ext" (", 2", …), which is what copying an item into its own folder does in
+/// Explorer.
+fn copy_name(p: &Path, taken: &mut HashSet<String>) -> String {
+    let name = ops::name(p);
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && !p.is_dir() => (&name[..i], &name[i + 1..]),
+        _ => (&name[..], ""),
     };
-    if !can_paste() {
-        app.note("Ve schránce nejsou žádné soubory.");
-        return;
-    }
-    if let Some((paths, moving)) = clipboard_files(app.hwnd) {
-        if !moving && paths.iter().all(|p| p.parent() == Some(dir.as_path())) {
-            duplicate_into(app, &dir, paths);
-        } else if moving && paths.iter().all(|p| p.parent() == Some(dir.as_path())) {
-            // Cut and pasted back into the same folder: nothing to do.
-        } else {
-            file_op(app.hwnd, paths, Some(dir), if moving { Op::Move } else { Op::Copy }, true);
-            if moving {
-                // A cut is used up by its paste (Explorer).
-                unsafe {
-                    if OpenClipboard(Some(app.hwnd)).is_ok() {
-                        let _ = EmptyClipboard();
-                        let _ = CloseClipboard();
-                    }
-                }
-            }
-        }
-        return;
-    }
-    if let Some(bg) = background_cm(app.hwnd, &dir) {
-        unsafe {
-            if let Ok(m) = CreatePopupMenu() {
-                let _ = bg.QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, CMF_NORMAL);
-                if !invoke_verb(&bg, app.hwnd, "paste") {
-                    app.note("Vložení se nepodařilo.");
-                }
-                let _ = DestroyMenu(m);
-            }
-        }
-    }
+    let new = fm_fs::unique_name(|n| taken.contains(&n.to_lowercase()), &format!("{stem} - kopie"), ext);
+    taken.insert(new.to_lowercase());
+    new
 }
 
-/// Explorer's "Copy as path": quoted full paths, one per line.
-pub fn copy_path(app: &mut App) {
-    let paths = app.tab().selected_paths();
-    let text = if paths.is_empty() {
-        app.tab()
-            .loc
-            .folder()
-            .map(|d| format!("\"{}\"", d.display()))
-            .unwrap_or_default()
-    } else {
-        paths
-            .iter()
-            .map(|p| format!("\"{}\"", p.display()))
-            .collect::<Vec<_>>()
-            .join("\r\n")
-    };
-    if set_clipboard_text(app.hwnd, &text) {
-        app.note("Cesta zkopírována");
-    }
-}
-
-pub(super) fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
-    let w = wide(text);
-    unsafe {
-        if OpenClipboard(Some(hwnd)).is_err() {
-            return false;
+/// The window may show the new items: selects them there, unless they took so long that the
+/// user is doing something else.
+pub(super) fn select_made(dir: PathBuf, since: Instant) -> impl FnOnce(Option<&mut App>, &Report) + Send {
+    move |app, r| {
+        let Some(app) = app else { return };
+        if app.tab().loc.folder() == Some(&dir) && !r.made.is_empty() && since.elapsed().as_secs() < 5 && !app.busy() {
+            show(app, r.made.clone(), false);
         }
-        let _ = EmptyClipboard();
-        let bytes = w.len() * 2;
-        let ok = (|| -> Option<()> {
-            let h = GlobalAlloc(GMEM_MOVEABLE, bytes).ok()?;
-            let p = GlobalLock(h) as *mut u16;
-            if p.is_null() {
-                return None;
-            }
-            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
-            let _ = GlobalUnlock(h);
-            SetClipboardData(13, Some(HANDLE(h.0))).ok()?; // CF_UNICODETEXT
-            Some(())
-        })()
-        .is_some();
-        let _ = CloseClipboard();
-        ok
     }
 }
 
@@ -152,17 +88,7 @@ pub fn delete(app: &mut App, permanent: bool) {
     let next_name = next
         .and_then(|i| app.tab().entries.get(i))
         .map(|e| e.name.clone());
-    file_op(
-        app.hwnd,
-        paths,
-        None,
-        if permanent {
-            Op::DeletePermanent
-        } else {
-            Op::Recycle
-        },
-        true,
-    );
+    discard(app.hwnd, paths, permanent);
     if let Some(n) = next_name {
         app.tab_mut().sel.clear();
         if let Some(i) = app.tab().entries.iter().position(|e| e.name == n) {
@@ -171,105 +97,20 @@ pub fn delete(app: &mut App, permanent: bool) {
     }
 }
 
-#[derive(Clone, Copy)]
-pub enum Op {
-    Recycle,
-    DeletePermanent,
-    Copy,
-    Move,
+/// Moves `paths` to the Recycle Bin, or deletes them for good.
+pub fn discard(owner: HWND, paths: Vec<PathBuf>, permanent: bool) {
+    let label = if permanent { what("trvalé odstranění", &paths) } else { what("přesun do koše", &paths) };
+    let kind = if permanent { Kind::Delete } else { Kind::Recycle };
+    run(owner, label, move |h| ops::run(h, kind, paths.iter().map(Item::new).collect()), nothing_after());
 }
 
-/// Runs an IFileOperation on its own STA thread; the shell shows progress, conflicts and errors.
-/// With `record`, what actually happened goes onto the undo stack when it finishes.
-pub fn file_op(owner: HWND, paths: Vec<PathBuf>, dest: Option<PathBuf>, op: Op, record: bool) {
-    let owner_raw = owner.0 as usize;
-    let hub = crate::win::hub().0 as usize;
-    let guard = crate::win::OpGuard::new();
-    std::thread::spawn(move || unsafe {
-        let _guard = guard;
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let done = file_op_sync(HWND(owner_raw as *mut c_void), &paths, dest.as_deref(), op);
-        if record {
-            if let Some(op) = done {
-                let b = Box::into_raw(Box::new(crate::undo::Done { op }));
-                if PostMessageW(Some(HWND(hub as *mut c_void)), crate::win::WM_APP_OPDONE, WPARAM(0), LPARAM(b as isize)).is_err() {
-                    drop(Box::from_raw(b));
-                }
-            }
-        }
-        CoUninitialize();
-    });
-}
+// ---- names ---------------------------------------------------------------------------------------
 
-/// The same, on the calling (STA) thread. Returns what happened, for undo.
-pub fn file_op_sync(owner: HWND, paths: &[PathBuf], dest: Option<&Path>, op: Op) -> Option<crate::undo::Op> {
-    let target = |p: &PathBuf| dest.zip(p.file_name()).map(|(d, n)| d.join(n));
-    let existed: Vec<bool> = paths.iter().map(|p| target(p).is_some_and(|t| t.exists())).collect();
-    let run = || -> Result<()> {
-        unsafe {
-            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            fo.SetOwnerWindow(owner)?;
-            let flags = match op {
-                Op::Recycle => FOF_ALLOWUNDO.0 as u32 | FOFX_RECYCLEONDELETE.0 | FOF_WANTNUKEWARNING.0 as u32,
-                Op::DeletePermanent => FOF_WANTNUKEWARNING.0 as u32,
-                Op::Copy | Op::Move => FOF_ALLOWUNDO.0 as u32 | FOF_NOCONFIRMMKDIR.0 as u32,
-            };
-            fo.SetOperationFlags(FILEOPERATION_FLAGS(flags))?;
-            let dest_item: Option<IShellItem> = match dest {
-                Some(d) => Some(SHCreateItemFromParsingName(PCWSTR(wide(&d.to_string_lossy()).as_ptr()), None)?),
-                None => None,
-            };
-            for p in paths {
-                let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(&p.to_string_lossy()).as_ptr()), None)?;
-                match op {
-                    Op::Recycle | Op::DeletePermanent => fo.DeleteItem(&item, None)?,
-                    Op::Copy => fo.CopyItem(&item, dest_item.as_ref(), PCWSTR::null(), None)?,
-                    Op::Move => fo.MoveItem(&item, dest_item.as_ref(), PCWSTR::null(), None)?,
-                }
-            }
-            fo.PerformOperations()
-        }
-    };
-    if let Err(e) = run() {
-        crate::prefs::log(&format!("file operation failed: {e}"));
-    }
-    match op {
-        Op::Recycle => Some(crate::undo::Op::Recycled(paths.iter().filter(|p| !p.exists()).cloned().collect())),
-        Op::DeletePermanent => None,
-        Op::Move => Some(crate::undo::Op::Moved(
-            paths
-                .iter()
-                .filter_map(|p| target(p).map(|t| (p.clone(), t)))
-                .filter(|(p, t)| !p.exists() && t.exists())
-                .collect(),
-        )),
-        Op::Copy => Some(crate::undo::Op::Created(
-            paths
-                .iter()
-                .zip(existed)
-                .filter_map(|(p, before)| target(p).filter(|t| !before && t.exists()))
-                .collect(),
-        )),
-    }
-}
-
-pub fn rename(old: &Path, new_name: &str) -> std::result::Result<(), String> {
-    fm_fs::validate_name(new_name).map_err(|e| e.to_string())?;
-    let Some(parent) = old.parent() else {
-        return Err("Kořen disku nelze přejmenovat.".into());
-    };
-    let new = parent.join(new_name);
-    let (wo, wn) = (fsys::wide_path(old), fsys::wide_path(&new));
+/// Renames within the folder and never over another item; the shell and its windows are told.
+pub fn rename_raw(old: &Path, new: &Path) -> std::result::Result<(), HRESULT> {
+    let (wo, wn) = (fsys::wide_path(old), fsys::wide_path(new));
     unsafe {
-        if let Err(e) = MoveFileExW(PCWSTR(wo.as_ptr()), PCWSTR(wn.as_ptr()), MOVE_FILE_FLAGS(0)) {
-            let code = (e.code().0 & 0xFFFF) as u32;
-            return Err(match code {
-                183 | 80 => format!("Položka s názvem „{new_name}“ už existuje."),
-                5 => "K přejmenování nemáte oprávnění.".into(),
-                32 => "Soubor je otevřený v jiné aplikaci.".into(),
-                _ => format!("Přejmenování se nepodařilo ({}).", e.message()),
-            });
-        }
+        MoveFileExW(PCWSTR(wo.as_ptr()), PCWSTR(wn.as_ptr()), MOVE_FILE_FLAGS(0)).map_err(|e| e.code())?;
         let event = if new.is_dir() {
             SHCNE_RENAMEFOLDER
         } else {
@@ -283,8 +124,82 @@ pub fn rename(old: &Path, new_name: &str) -> std::result::Result<(), String> {
             Some(b.as_ptr() as *const c_void),
         );
     }
-    crate::tags::renamed(old, &new);
     Ok(())
+}
+
+/// Renames on a worker thread. Without the rights for it, or while another program has the item
+/// open, the shell's engine takes over: it can ask for an administrator, and `ops` says who
+/// holds the file and offers another try.
+pub fn rename_now(owner: HWND, old: &Path, new_name: &str) -> Report {
+    let new = old.with_file_name(new_name);
+    match rename_raw(old, &new) {
+        Ok(()) => Report { facts: vec![ops::Fact::Moved(old.to_path_buf(), new.clone())], made: vec![new], ..Default::default() },
+        Err(hr) if matches!(hr.0 as u32 & 0xFFFF, 5 | 32 | 33) && (ops::same(old, &new) || !ops::there(&new)) => {
+            ops::run(owner, Kind::Rename, vec![Item { src: old.to_path_buf(), name: Some(new_name.into()), dir: None }])
+        }
+        Err(hr) => Report { failed: vec![ops::Failed { src: old.to_path_buf(), to: Some(new), hr: hr.0 }], ..Default::default() },
+    }
+}
+
+/// Renames `old`; `renamed` shows the new name in the window once it is true on the disk.
+pub fn rename(app: &mut App, old: &Path, new_name: &str, renamed: fn(&mut App, &Path, &str)) {
+    if let Err(e) = fm_fs::validate_name(new_name) {
+        app.note(&e.to_string());
+        return;
+    }
+    if old.parent().is_none() {
+        app.note("Kořen disku nelze přejmenovat.");
+        return;
+    }
+    let (o, n) = (old.to_path_buf(), new_name.to_string());
+    let (o2, n2) = (o.clone(), n.clone());
+    run_quick(app, format!("přejmenování na „{n}“"), move |h| rename_now(h, &o, &n), Box::new(move |app, r| {
+        let Some(app) = app else { return };
+        match r.failed.first() {
+            Some(f) if f.hr as u32 & 0xFFFF == 183 => app.note(&format!("Položka s názvem „{n2}“ už existuje.")),
+            Some(f) => app.note(&format!("Přejmenování se nepodařilo: {}.", ops::reason(HRESULT(f.hr)))),
+            None if !r.facts.is_empty() => renamed(app, &o2, &n2),
+            None => {}
+        }
+    }));
+}
+
+// ---- new items -----------------------------------------------------------------------------------
+
+/// A new folder called `stem` (or "stem (2)"…), by an administrator where that is needed.
+fn make_named_dir(owner: HWND, dir: &Path, stem: &str) -> Report {
+    match fm_fs::create_new_dir(dir, stem) {
+        Ok(p) => {
+            notify_created(&p, true);
+            Report { facts: vec![ops::Fact::NewDir(p.clone())], made: vec![p], ..Default::default() }
+        }
+        Err(e) if e.raw_os_error() == Some(5) => {
+            let name = fm_fs::unique_name(|n| ops::there(&dir.join(n)), stem, "");
+            ops::run(owner, Kind::NewDir, vec![Item::new(dir.join(name))])
+        }
+        Err(e) => Report { failed: vec![ops::Failed { src: dir.join(stem), to: None, hr: HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32).0 }], ..Default::default() },
+    }
+}
+
+/// Selects what was made and starts renaming it, or says why it could not be made.
+pub(super) fn name_it(what: &'static str) -> After {
+    Box::new(move |app, r| {
+        let Some(app) = app else { return };
+        match (r.made.first(), r.failed.first()) {
+            (Some(p), _) => {
+                let p = p.clone();
+                if app.tab().loc.folder() != p.parent() {
+                    return;
+                }
+                if app.tab().view == View::Columns || app.tab().view == View::Gallery {
+                    app.set_view(View::List);
+                }
+                show(app, vec![p], true);
+            }
+            (None, Some(f)) => app.note(&format!("{what} nelze vytvořit: {}.", ops::reason(HRESULT(f.hr)))),
+            _ => {}
+        }
+    })
 }
 
 pub fn new_folder(app: &mut App) {
@@ -292,122 +207,173 @@ pub fn new_folder(app: &mut App) {
         app.note("Tady nelze vytvořit složku.");
         return;
     };
-    match fm_fs::create_new_dir(&dir, "Nová složka") {
-        Ok(p) => {
-            notify_created(&p, true);
-            crate::undo::push(crate::undo::Op::Created(vec![p.clone()]));
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
-            if app.tab().view == View::Columns || app.tab().view == View::Gallery {
-                app.set_view(View::List);
-            }
-            app.reload(name.as_deref());
-            crate::win::begin_rename(app);
-        }
-        Err(e) => app.note(&format!(
-            "Složku nelze vytvořit: {}",
-            crate::app::describe_io(&e)
-        )),
-    }
+    run_quick(app, "vytvoření složky".into(), move |h| make_named_dir(h, &dir, "Nová složka"), name_it("Složku"));
+}
+
+/// Something new from the shell's Nový menu: one step for undo, selected and renamed.
+pub(super) fn new_item_made(app: &mut App, p: PathBuf) {
+    let label = what("vytvoření", std::slice::from_ref(&p));
+    let fact = if p.is_dir() { ops::Fact::NewDir(p.clone()) } else { ops::Fact::Created(p.clone()) };
+    crate::undo::record(label, Report { facts: vec![fact], ..Default::default() });
+    show(app, vec![p], true);
 }
 
 pub(super) fn notify_created(p: &Path, dir: bool) {
-    let w = wide(&p.to_string_lossy());
-    unsafe {
-        SHChangeNotify(
-            if dir { SHCNE_MKDIR } else { SHCNE_CREATE },
-            SHCNF_PATHW,
-            Some(w.as_ptr() as *const c_void),
-            None,
-        )
-    };
+    notify(p, if dir { SHCNE_MKDIR } else { SHCNE_CREATE });
 }
 
-/// Finder's "New Folder with Selection": creates a folder and moves the selection into it.
+pub fn notify_removed(p: &Path) {
+    notify(p, SHCNE_RMDIR);
+}
+
+fn notify(p: &Path, event: SHCNE_ID) {
+    let w = wide(&p.to_string_lossy());
+    unsafe { SHChangeNotify(event, SHCNF_PATHW, Some(w.as_ptr() as *const c_void), None) };
+}
+
+pub fn make_dir(p: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(p)?;
+    notify_created(p, true);
+    Ok(())
+}
+
+/// Finder's "New Folder with Selection": creates a folder and moves the selection into it. Its
+/// name is asked for once everything is inside.
 pub fn new_folder_with_selection(app: &mut App) {
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
+        app.note("Tady nelze vytvořit složku.");
         return;
     };
     let paths = app.tab().selected_paths();
     if paths.is_empty() {
         return;
     }
-    match fm_fs::create_new_dir(&dir, "Nová složka s položkami") {
-        Ok(p) => {
-            notify_created(&p, true);
-            crate::undo::push(crate::undo::Op::Group(vec![
-                crate::undo::Op::Created(vec![p.clone()]),
-                crate::undo::Op::Moved(
-                    paths.iter().filter_map(|s| s.file_name().map(|n| (s.clone(), p.join(n)))).collect(),
-                ),
-            ]));
-            file_op(app.hwnd, paths, Some(p.clone()), Op::Move, false);
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
-            app.reload(name.as_deref());
-            crate::win::begin_rename(app);
+    run_quick(app, "seskupení do nové složky".into(), move |h| {
+        let mut r = make_named_dir(h, &dir, "Nová složka s položkami");
+        let Some(new) = r.made.first().cloned() else { return r };
+        let moved = ops::run(h, Kind::Move, paths.iter().map(|p| Item::into(p, &new)).collect());
+        if moved.facts.is_empty() && ops::remove_empty(&new).is_ok() {
+            // Cancelled, or nothing could be moved: no empty folder stays behind.
+            notify_removed(&new);
+            return Report::default();
         }
-        Err(e) => app.note(&crate::app::describe_io(&e)),
-    }
+        r.facts.extend(moved.facts);
+        r
+    }, name_it("Složku"));
 }
 
 /// Finder's Duplicate (Ctrl+D): "name - kopie.ext" next to the original, via the shell copy engine.
 pub fn duplicate(app: &mut App) {
+    let paths = app.tab().selected_paths();
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         return;
     };
-    let paths = app.tab().selected_paths();
-    duplicate_into(app, &dir, paths);
+    if !paths.is_empty() {
+        transfer(app.hwnd, paths, dir.clone(), false, Box::new(select_made(dir, Instant::now())));
+    }
 }
 
-/// Copies `paths` into `dir` as "name - kopie" (", 2", …), which is what copying an item into
-/// its own folder does in Explorer. The copies go onto the undo stack.
-pub(super) fn duplicate_into(app: &mut App, dir: &Path, paths: Vec<PathBuf>) {
-    let mut made = Vec::new();
-    let mut taken = names(dir);
-    for p in paths {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let is_dir = p.is_dir();
-        let (stem, ext) = match name.rfind('.') {
-            Some(i) if i > 0 && !is_dir => (name[..i].to_string(), name[i + 1..].to_string()),
-            _ => (name.clone(), String::new()),
-        };
-        let target = fm_fs::unique_name(
-            |n| taken.contains(&n.to_lowercase()),
-            &format!("{stem} - kopie"),
-            &ext,
-        );
-        taken.insert(target.to_lowercase());
-        made.push(dir.join(&target));
-        std::thread::spawn({
-            let (p, dir, owner) = (p.clone(), dir.to_path_buf(), app.hwnd.0 as usize);
-            let guard = crate::win::OpGuard::new();
-            move || unsafe {
-                let _guard = guard;
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                let run = || -> Result<()> {
-                    let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-                    fo.SetOwnerWindow(HWND(owner as *mut c_void))?;
-                    fo.SetOperationFlags(FILEOPERATION_FLAGS(FOF_ALLOWUNDO.0 as u32))?;
-                    let item: IShellItem = SHCreateItemFromParsingName(
-                        PCWSTR(wide(&p.to_string_lossy()).as_ptr()),
-                        None,
-                    )?;
-                    let dest: IShellItem = SHCreateItemFromParsingName(
-                        PCWSTR(wide(&dir.to_string_lossy()).as_ptr()),
-                        None,
-                    )?;
-                    let tw = wide(&target);
-                    fo.CopyItem(&item, &dest, PCWSTR(tw.as_ptr()), None)?;
-                    fo.PerformOperations()
-                };
-                let _ = run();
-                CoUninitialize();
+/// Shortcuts to `paths` in `dir`. They are written aside first and moved in by the engine, which
+/// can ask for an administrator and never overwrites one of the same name.
+pub fn make_links(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, after: After) {
+    run(owner, what("vytvoření zástupce", &paths), move |h| {
+        let aside = std::env::temp_dir().join(format!("fm-zastupce-{}-{}", std::process::id(), unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }));
+        let mut r = Report::default();
+        let mut taken = names(&dir);
+        let mut items = Vec::new();
+        if std::fs::create_dir_all(&aside).is_ok() {
+            for p in &paths {
+                let stem = ops::name(p).trim_end_matches('\\').replace(':', "");
+                let name = fm_fs::unique_name(|n| taken.contains(&n.to_lowercase()), &format!("{stem} – zástupce"), "lnk");
+                taken.insert(name.to_lowercase());
+                match write_link(p, &aside.join(&name)) {
+                    Ok(()) => items.push(Item::into(aside.join(name), &dir)),
+                    Err(e) => r.failed.push(ops::Failed { src: p.clone(), to: None, hr: e.code().0 }),
+                }
             }
-        });
-    }
-    if !made.is_empty() {
-        crate::undo::push(crate::undo::Op::Created(made));
+        }
+        if !items.is_empty() {
+            let m = ops::run(h, Kind::Move, items);
+            r.made = m.made;
+            r.facts = m.facts.into_iter().map(|f| if let ops::Fact::Moved(_, to) = f { ops::Fact::Created(to) } else { f }).collect();
+        }
+        let _ = std::fs::remove_dir_all(&aside);
+        r
+    }, after);
+}
+
+fn write_link(target: &Path, lnk: &Path) -> Result<()> {
+    unsafe {
+        let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let id = pidl(target).ok_or_else(|| Error::from_hresult(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)))?;
+        sl.SetIDList(id.0)?;
+        if let Some(d) = target.parent().filter(|_| !target.is_dir()) {
+            let w = wide(&d.to_string_lossy());
+            let _ = sl.SetWorkingDirectory(PCWSTR(w.as_ptr()));
+        }
+        let w = wide(&lnk.to_string_lossy());
+        sl.cast::<IPersistFile>()?.Save(PCWSTR(w.as_ptr()), true)
     }
 }
+
+// ---- showing what was made -----------------------------------------------------------------------
+
+/// Items to select as soon as the window lists them, and whether to rename the one.
+struct Shown {
+    hwnd: isize,
+    paths: Vec<PathBuf>,
+    rename: bool,
+    since: Instant,
+}
+
+thread_local! {
+    static SHOWN: RefCell<Vec<Shown>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lists the place again and selects `paths` in it, now or when a slow folder has answered.
+pub fn show(app: &mut App, paths: Vec<PathBuf>, rename: bool) {
+    let hwnd = app.hwnd.0 as isize;
+    SHOWN.with(|s| {
+        let mut s = s.borrow_mut();
+        s.retain(|x| x.hwnd != hwnd);
+        s.push(Shown { hwnd, paths, rename, since: Instant::now() });
+    });
+    app.reload(None);
+}
+
+/// The end of every listing: only the item that was asked for is ever selected and renamed,
+/// never whatever was selected before.
+pub fn listed(app: &mut App) {
+    let hwnd = app.hwnd.0 as isize;
+    let Some(want) = SHOWN.with(|s| {
+        let mut s = s.borrow_mut();
+        s.iter().position(|x| x.hwnd == hwnd).map(|i| s.remove(i))
+    }) else {
+        return;
+    };
+    let dir = app.tab().loc.folder().map(Path::to_path_buf);
+    let set: HashSet<String> = want.paths.iter().filter(|p| p.parent() == dir.as_deref()).map(|p| ops::name(p).to_lowercase()).collect();
+    if set.is_empty() {
+        return;
+    }
+    let hits: Vec<usize> = (0..app.tab().entries.len()).filter(|&i| set.contains(&app.tab().entries[i].name.to_lowercase())).collect();
+    if hits.is_empty() {
+        // A listing from just before it was made: the next one has it.
+        if want.since.elapsed().as_secs() < 10 {
+            SHOWN.with(|s| s.borrow_mut().push(want));
+        }
+        return;
+    }
+    let first = hits[0];
+    app.tab_mut().sel.set_many(hits, &[]);
+    let sel = &mut app.tab_mut().sel;
+    (sel.focus, sel.anchor) = (Some(first), Some(first));
+    app.reveal_focus();
+    if want.rename {
+        crate::win::begin_rename(app);
+    }
+}
+
+#[cfg(test)]
+#[path = "fileops_tests.rs"]
+mod tests;

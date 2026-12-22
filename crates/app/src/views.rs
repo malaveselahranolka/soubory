@@ -287,7 +287,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             let dir = app.tab().cols_left[k].dir.clone();
             let idx = crate::fileicons::own_in(&mut app.icons, &e, &dir, false).ok_or_else(|| cached_icon(app, &dir, &e, Slot::Left(k, i)));
             let mask = crate::tags::mask(&e.path_in(&dir));
-            column_row(app, c, t, r, &e, idx, mask, if selected { Some((t.sel_inactive, t.ink)) } else { None });
+            column_row(app, c, t, r, &e, idx, mask, crate::shell::dim(&e, || e.path_in(&dir)), if selected { Some((t.sel_inactive, t.ink)) } else { None });
         }
         c.vline(x + COL_W, b.y, b.b(), t.edge);
     }
@@ -321,7 +321,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             e2.name.clear();
         }
         let mask = crate::tags::mask(&e.path_in(&dir));
-        column_row(app, c, t, r, &e2, idx, mask, selected.then_some((sel_fill, sel_ink)));
+        column_row(app, c, t, r, &e2, idx, mask, crate::shell::dim(&e2, || e2.path_in(&dir)), selected.then_some((sel_fill, sel_ink)));
     }
     c.vline(x + COL_W, b.y, b.b(), t.edge);
     // Right: the selected folder's contents, or a preview of the selected file.
@@ -337,7 +337,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             let (e, dir) = (p.entries[i].clone(), p.dir.clone());
             let idx = crate::fileicons::own_in(&mut app.icons, &e, &dir, false).ok_or_else(|| cached_icon(app, &dir, &e, Slot::Right(i)));
             let mask = crate::tags::mask(&e.path_in(&dir));
-            column_row(app, c, t, r, &e, idx, mask, None);
+            column_row(app, c, t, r, &e, idx, mask, crate::shell::dim(&e, || e.path_in(&dir)), None);
         }
         c.vline(rx + COL_W, b.y, b.b(), t.edge);
     } else if let Some(f) = app.tab().sel.focus.filter(|&f| app.tab().sel.count() == 1 && app.tab().sel.is(f)) {
@@ -377,7 +377,7 @@ fn visible(scroll: f32, n: usize, h: f32) -> std::ops::Range<usize> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon: Result<crate::fileicons::Own, i32>, tags: u8, sel: Option<(Color, Color)>) {
+fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon: Result<crate::fileicons::Own, i32>, tags: u8, dim: f32, sel: Option<(Color, Color)>) {
     let cap = r.inset(INSET / 2.0, 1.0);
     let (ink, bg) = match sel {
         Some((fill, ink)) => {
@@ -386,7 +386,6 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
         }
         None => (t.ink, t.card),
     };
-    let dim = if e.is_hidden() { 0.55 } else { 1.0 };
     let ir = Rect::new(cap.x + 6.0, r.cy() - 8.0, 16.0, 16.0);
     match icon {
         // Glyphs take the text colour on the accent fill, keep their own on the inactive one.

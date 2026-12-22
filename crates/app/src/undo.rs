@@ -1,87 +1,241 @@
-//! Undo (Ctrl+Z) and redo (Ctrl+Y) for what fm itself did: renames, new folders, duplicates,
-//! the moves and copies it ran (paste, "New Folder with Selection"), and moving to the Recycle
-//! Bin, which is undone by restoring the items from the bin (the bin's own Restore command).
+//! Undo (Ctrl+Z) and redo (Ctrl+Y) for what fm itself did: renames, new folders, copies, moves,
+//! drops, shortcuts and moving to the Recycle Bin. A step holds what the shell reported for each
+//! item (`ops::Fact`), so undo touches exactly those items; what cannot be taken back (replaced
+//! files, permanent deletion, work the shell did by itself) is said instead of guessed.
 //! Shared by all windows, like Explorer's.
-use crate::app::App;
+use crate::app::{App, Loc};
+use crate::shell::ops::{self, Fact, Item, Kind, Report};
 use std::{
     cell::RefCell,
-    collections::HashMap,
-    ffi::c_void,
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
-use windows::{
-    Win32::{
-        Foundation::HWND,
-        System::Com::CoTaskMemFree,
-        UI::{
-            Shell::{Common::*, *},
-            WindowsAndMessaging::{CreatePopupMenu, DestroyMenu},
-        },
-    },
-    core::*,
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, WPARAM},
+    System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
+    UI::WindowsAndMessaging::PostMessageW,
 };
+use windows::core::HRESULT;
 
 const DEPTH: usize = 100;
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Op {
-    Rename { from: PathBuf, to: PathBuf },
-    /// Items fm created; undone by moving them to the Recycle Bin.
-    Created(Vec<PathBuf>),
-    /// (from, to) pairs fm moved.
-    Moved(Vec<(PathBuf, PathBuf)>),
-    /// Items fm moved to the Recycle Bin (their original paths).
-    Recycled(Vec<PathBuf>),
-    /// Several steps undone together, last first.
-    Group(Vec<Op>),
-}
-
-impl Op {
-    fn inverse(&self) -> Op {
-        match self {
-            Op::Rename { from, to } => Op::Rename { from: to.clone(), to: from.clone() },
-            Op::Created(p) => Op::Recycled(p.clone()),
-            Op::Recycled(p) => Op::Created(p.clone()),
-            Op::Moved(v) => Op::Moved(v.iter().map(|(a, b)| (b.clone(), a.clone())).collect()),
-            Op::Group(v) => Op::Group(v.iter().rev().map(Op::inverse).collect()),
-        }
-    }
-
-    fn describe(&self) -> String {
-        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match self {
-            Op::Rename { to, .. } => format!("přejmenování na „{}“", name(to)),
-            Op::Created(p) if p.len() == 1 => format!("vytvoření „{}“", name(&p[0])),
-            Op::Created(p) => format!("vytvoření {} položek", p.len()),
-            Op::Recycled(p) if p.len() == 1 => format!("přesun „{}“ do koše", name(&p[0])),
-            Op::Recycled(p) => format!("přesun {} položek do koše", p.len()),
-            Op::Moved(v) if v.len() == 1 => format!("přesun „{}“", name(&v[0].0)),
-            Op::Moved(v) => format!("přesun {} položek", v.len()),
-            Op::Group(v) => v.first().map(Op::describe).unwrap_or_default(),
-        }
-    }
+/// One Ctrl+Z.
+#[derive(Clone, Debug, Default)]
+struct Step {
+    /// "přesun „a.txt“", for the notes.
+    what: String,
+    facts: Vec<Fact>,
+    /// What of it cannot be taken back.
+    lost: Option<String>,
 }
 
 #[derive(Default)]
 struct Stacks {
-    undo: Vec<Op>,
-    redo: Vec<Op>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
 }
 
 thread_local! {
     static S: RefCell<Stacks> = RefCell::new(Stacks::default());
+    /// What runs right now, by its name: Ctrl+Z would reach past it to an older step.
+    static RUNNING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Records something fm just did. A new action clears redo (as everywhere).
-pub fn push(op: Op) {
+
+/// Runs in the window that asked (None when it has closed), once the operation is over.
+pub type After = Box<dyn FnOnce(Option<&mut App>, &Report) + Send>;
+
+enum Goal {
+    New,
+    /// Undo (true) or redo of this step.
+    Back(bool, Step),
+}
+
+/// A finished operation on its way to the UI thread.
+pub struct Done {
+    owner: isize,
+    what: String,
+    goal: Goal,
+    report: Report,
+    /// Undo: what could not be taken back, and why.
+    kept: Vec<Fact>,
+    why: Vec<String>,
+    after: After,
+}
+
+/// Runs `work` on a thread of its own and records what it did as one step called `what`.
+pub fn run(owner: HWND, what: String, work: impl FnOnce(HWND) -> Report + Send + 'static, after: After) {
+    if let Some(d) = spawn(owner, what, Goal::New, move |h| (work(h), Vec::new(), Vec::new()), after, Duration::ZERO) {
+        finish(*d, None);
+    }
+}
+
+/// `run` for what is mostly instant (a rename, a new folder): the result is used right away when
+/// it comes within a moment, and only a slow disk or a question takes the longer way.
+pub fn run_quick(app: &mut App, what: String, work: impl FnOnce(HWND) -> Report + Send + 'static, after: After) {
+    if let Some(d) = spawn(app.hwnd, what, Goal::New, move |h| (work(h), Vec::new(), Vec::new()), after, MOMENT) {
+        finish(*d, Some(app));
+    }
+}
+
+/// How long the UI thread waits for something that is mostly instant.
+const MOMENT: Duration = Duration::from_millis(150);
+
+type Outcome = (Report, Vec<Fact>, Vec<String>);
+
+/// Where the worker leaves its result: with the waiting UI thread, or posted to the hub.
+#[derive(Default)]
+struct Slot {
+    done: Option<Box<Done>>,
+    late: bool,
+}
+
+/// Starts the worker. A result that comes within `wait` is returned, a later one is posted.
+fn spawn(owner: HWND, what: String, goal: Goal, work: impl FnOnce(HWND) -> Outcome + Send + 'static, after: After, wait: Duration) -> Option<Box<Done>> {
+    let hub = crate::win::hub();
+    let guard = crate::win::OpGuard::new();
+    let (owner, hub) = (owner.0 as isize, hub.0 as isize);
+    // Tests have no message loop: the result is waited for.
+    let wait = if hub == 0 { Duration::from_secs(600) } else { wait };
+    RUNNING.with(|r| r.borrow_mut().push(what.clone()));
+    let slot = Arc::new((Mutex::new(Slot { late: wait.is_zero(), ..Default::default() }), Condvar::new()));
+    let theirs = slot.clone();
+    std::thread::spawn(move || unsafe {
+        let _guard = guard;
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(HWND(owner as *mut _))));
+        let (report, kept, why) = r.unwrap_or_else(|e| {
+            crate::prefs::log(&format!("panic in a file operation: {}", crate::win::panic_text(&e)));
+            (Report { unsure: true, ..Default::default() }, Vec::new(), Vec::new())
+        });
+        CoUninitialize();
+        let done = Box::new(Done { owner, what, goal, report, kept, why, after });
+        let mut s = theirs.0.lock().unwrap();
+        if s.late {
+            let b = Box::into_raw(done);
+            if PostMessageW(Some(HWND(hub as *mut _)), crate::win::WM_APP_OPDONE, WPARAM(0), LPARAM(b as isize)).is_err() {
+                drop(Box::from_raw(b));
+            }
+        } else {
+            s.done = Some(done);
+            theirs.1.notify_one();
+        }
+    });
+    if wait.is_zero() {
+        return None;
+    }
+    let until = Instant::now() + wait;
+    let mut s = slot.0.lock().unwrap();
+    while s.done.is_none() && Instant::now() < until {
+        s = slot.1.wait_timeout(s, until - Instant::now()).unwrap().0;
+    }
+    let d = s.done.take();
+    s.late = d.is_none();
+    d
+}
+
+/// WM_APP_OPDONE in the hub: an operation ended.
+pub fn done(d: Box<Done>) {
+    finish(*d, None);
+}
+
+/// `asking`: the window that waited for it. The others are looked up.
+fn finish(d: Done, asking: Option<&mut App>) {
+    let here = asking.as_ref().map_or(HWND::default(), |a| a.hwnd);
+    let mut app = if asking.is_some() { asking } else { window(d.owner) };
+    RUNNING.with(|r| {
+        let mut r = r.borrow_mut();
+        if let Some(i) = r.iter().position(|w| *w == d.what) {
+            r.remove(i);
+        }
+    });
+    let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter_map(|f| if let Fact::Moved(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
+    crate::tags::moved(&moved);
+    match d.goal {
+        Goal::New => {
+            let lost = lost(&d.report);
+            if !d.report.facts.is_empty() || lost.is_some() {
+                push(Step { what: d.what, facts: d.report.facts.clone(), lost });
+            }
+        }
+        Goal::Back(back, step) => {
+            let text = settle_back(back, step, &d.report, d.kept, &d.why);
+            if let Some(app) = &mut app {
+                app.note(&text);
+            }
+        }
+    }
+    let owner = app.as_ref().map_or(here, |a| a.hwnd);
+    (d.after)(app.as_deref_mut(), &d.report);
+    // Recents and tag places have no folder watcher: they list again after every operation, in
+    // every window (hidden tabs when they are shown).
+    if let Some(app) = app {
+        refresh(app);
+    }
+    crate::win::for_each_other_app(owner, refresh);
+}
+
+/// What of an operation no undo brings back.
+fn lost(r: &Report) -> Option<String> {
+    let mut v = Vec::new();
+    if r.replaced > 0 {
+        v.push("nahrazené soubory vrátit nejde");
+    }
+    if r.nuked > 0 {
+        v.push("trvale odstraněné položky vrátit nejde");
+    }
+    if r.unsure {
+        v.push("udělaly to Windows samy");
+    }
+    (!v.is_empty()).then(|| v.join(", "))
+}
+
+fn window<'a>(owner: isize) -> Option<&'a mut App> {
+    let h = HWND(owner as *mut _);
+    if !crate::win::windows().contains(&h) {
+        return None;
+    }
+    unsafe { crate::win::app_of(h).as_mut() }
+}
+
+fn refresh(a: &mut App) {
+    let cur = a.cur;
+    let busy = a.busy();
+    let mut now = false;
+    for (k, t) in a.tabs.iter_mut().enumerate() {
+        if matches!(t.loc, Loc::Recents | Loc::Tag(_)) {
+            if k == cur && !busy { now = true } else { t.stale = true }
+        }
+    }
+    if now {
+        a.reload(None);
+    }
+    a.invalidate();
+}
+
+fn push(step: Step) {
     S.with(|s| {
         let mut s = s.borrow_mut();
+        // A new action clears redo (as everywhere).
         s.redo.clear();
-        s.undo.push(op);
+        s.undo.push(step);
         if s.undo.len() > DEPTH {
             s.undo.remove(0);
         }
     });
+}
+
+/// Records what was already done on the spot (no worker).
+pub fn record(what: String, report: Report) {
+    let lost = lost(&report);
+    push(Step { what, facts: report.facts, lost });
+}
+
+/// The shell did something by itself (virtual files, an archive, a program's drop): Ctrl+Z must
+/// not reach past it to an older step without a word.
+pub fn barrier(what: &str) {
+    push(Step { what: what.into(), facts: Vec::new(), lost: Some("udělaly to Windows samy".into()) });
 }
 
 pub fn undo(app: &mut App) {
@@ -93,195 +247,232 @@ pub fn redo(app: &mut App) {
 }
 
 fn step(app: &mut App, back: bool) {
-    let op = S.with(|s| {
+    if let Some(w) = RUNNING.with(|r| r.borrow().last().cloned()) {
+        app.note(&format!("Nejdřív počkejte, až doběhne {w}."));
+        return;
+    }
+    let (step, next) = S.with(|s| {
         let mut s = s.borrow_mut();
-        if back { s.undo.pop() } else { s.redo.pop() }
+        let from = if back { &mut s.undo } else { &mut s.redo };
+        (from.pop(), from.last().map(|s| s.what.clone()))
     });
-    let Some(op) = op else {
+    let Some(step) = step else {
         app.note(if back { "Není co vrátit." } else { "Není co opakovat." });
         return;
     };
-    let todo = if back { op.inverse() } else { op.clone() };
-    match perform(app.hwnd, &todo) {
-        Ok(()) => {
-            S.with(|s| {
-                let mut s = s.borrow_mut();
-                if back { s.redo.push(op.clone()) } else { s.undo.push(op.clone()) }
-            });
-            app.note(&format!("{}: {}", if back { "Vráceno" } else { "Opakováno" }, op.describe()));
+    if step.facts.is_empty() {
+        let next = next.map(|n| format!(" Další Ctrl+Z vrátí {n}.")).unwrap_or_default();
+        app.note(&format!("Nejde vrátit {} ({}).{next}", step.what, step.lost.as_deref().unwrap_or_default()));
+        return;
+    }
+    let facts = step.facts.clone();
+    let what = step.what.clone();
+    let after: After = Box::new(|app, _| {
+        if let Some(app) = app.filter(|a| !a.busy()) {
+            app.reload(None);
         }
-        Err(msg) => app.note(&msg),
-    }
-    app.reload(None);
-    app.invalidate();
-}
-
-/// Renames run right here (instant, errors shown at once). Everything else runs in order on one
-/// STA worker thread, so a group (move the items back, then remove their folder) never races
-/// itself; the shell shows progress and conflicts there.
-fn perform(owner: HWND, op: &Op) -> std::result::Result<(), String> {
-    if let Op::Rename { .. } = op {
-        return rename_step(op);
-    }
-    if !applies(op) {
-        return Err("Položky už na místě nejsou.".into());
-    }
-    let (op, owner) = (op.clone(), owner.0 as usize);
-    let guard = crate::win::OpGuard::new();
-    std::thread::spawn(move || unsafe {
-        let _guard = guard;
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
-        run_sync(HWND(owner as *mut c_void), &op);
-        windows::Win32::System::Com::CoUninitialize();
     });
-    Ok(())
-}
-
-fn rename_step(op: &Op) -> std::result::Result<(), String> {
-    let Op::Rename { from, to } = op else { return Ok(()) };
-    let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if from.parent() == to.parent() {
-        crate::shell::rename(from, &name)
-    } else {
-        Err("Tuto změnu už nelze vrátit.".into())
+    if let Some(d) = spawn(app.hwnd, what, Goal::Back(back, step), move |h| reverse(h, &facts), after, MOMENT) {
+        finish(*d, Some(app));
     }
 }
 
-/// Whether any part of `op` still has something to act on (bin contents are checked later).
-fn applies(op: &Op) -> bool {
-    match op {
-        Op::Rename { from, .. } => from.exists(),
-        Op::Recycled(p) => p.iter().any(|p| p.exists()),
-        Op::Created(_) => true,
-        Op::Moved(v) => v.iter().any(|(from, _)| from.exists()),
-        Op::Group(v) => v.iter().any(applies),
-    }
-}
-
-fn run_sync(owner: HWND, op: &Op) {
-    use crate::shell::{Op as F, file_op_sync};
-    match op {
-        Op::Rename { .. } => {
-            if let Err(e) = rename_step(op) {
-                crate::prefs::log(&format!("undo rename: {e}"));
-            }
+/// After an undo or redo: what really happened goes to the other stack, what did not stays here.
+fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[String]) -> String {
+    let some = !r.facts.is_empty();
+    S.with(|s| {
+        let mut s = s.borrow_mut();
+        let Stacks { undo, redo } = &mut *s;
+        let (from, to) = if back { (undo, redo) } else { (redo, undo) };
+        if !kept.is_empty() {
+            from.push(Step { what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone() });
         }
-        Op::Recycled(paths) => {
-            let live: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
-            if !live.is_empty() {
-                file_op_sync(owner, &live, None, F::Recycle);
-            }
+        if some {
+            to.push(Step { what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone() });
         }
-        Op::Created(paths) => {
-            if restore(owner, paths) == 0 {
-                crate::prefs::log("undo: nothing to restore from the Recycle Bin");
-            }
-        }
-        Op::Moved(pairs) => {
-            // Grouped by destination folder: one shell operation each.
-            let mut by_dest: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
-            for (from, to) in pairs {
-                if let (true, Some(d)) = (from.exists(), to.parent()) {
-                    by_dest.entry(d.to_path_buf()).or_default().push(from.clone());
-                }
-            }
-            for (dest, items) in by_dest {
-                file_op_sync(owner, &items, Some(&dest), F::Move);
-            }
-        }
-        Op::Group(v) => {
-            for o in v {
-                run_sync(owner, o);
-            }
-        }
-    }
-}
-
-/// What an IFileOperation fm ran actually did, reported from its thread (via the hub).
-pub struct Done {
-    pub op: Op,
-}
-
-pub fn done(d: Box<Done>) {
-    let empty = match &d.op {
-        Op::Created(v) | Op::Recycled(v) => v.is_empty(),
-        Op::Moved(v) => v.is_empty(),
-        _ => false,
+    });
+    let mut notes: Vec<&str> = why.iter().map(String::as_str).take(2).collect();
+    let all = if back { "Vráceno" } else { "Opakováno" };
+    let part = if back { "Vráceno jen zčásti" } else { "Opakováno jen zčásti" };
+    let head = match (some || r.nuked > 0, r.failed.is_empty() && kept.is_empty()) {
+        (true, true) => all,
+        (true, false) => part,
+        (false, true) if why.is_empty() => all,
+        _ if back => "Vrátit se nepodařilo",
+        _ => "Zopakovat se nepodařilo",
     };
-    if !empty {
-        push(d.op);
+    if back && some {
+        notes.extend(step.lost.as_deref());
+    }
+    if notes.is_empty() { format!("{head}: {}", step.what) } else { format!("{head}: {} ({})", step.what, notes.join(", ")) }
+}
+
+// ---- taking facts back ---------------------------------------------------------------------------
+
+/// Reverses `facts`, last first. Returns what was done (as facts of its own, for the way
+/// forward), the facts that still hold, and why.
+fn reverse(owner: HWND, facts: &[Fact]) -> Outcome {
+    let mut out = Report::default();
+    let mut kept: Vec<Fact> = Vec::new();
+    let mut why: Vec<String> = Vec::new();
+    let rev: Vec<&Fact> = facts.iter().rev().collect();
+    let mut i = 0;
+    while i < rev.len() {
+        if out.cancelled {
+            kept.extend(rev[i..].iter().map(|f| (*f).clone()));
+            break;
+        }
+        match rev[i] {
+            Fact::NewDir(p) => {
+                match ops::remove_empty(p) {
+                    Ok(()) => {
+                        crate::shell::notify_removed(p);
+                        out.facts.push(Fact::DirGone(p.clone()));
+                    }
+                    Err(_) if !ops::there(p) => {}
+                    Err(_) => {
+                        kept.push(rev[i].clone());
+                        why.push(format!("složka „{}“ zůstala, něco v ní je", ops::name(p)));
+                    }
+                }
+                i += 1;
+            }
+            Fact::DirGone(p) => {
+                make_dirs(p, &mut out.facts);
+                i += 1;
+            }
+            Fact::Moved(a, b) if a.parent() == b.parent() => {
+                rename_back(owner, b, a, &mut out, &mut kept, &mut why);
+                i += 1;
+            }
+            first => {
+                // A run of the same kind is one shell operation with one progress window.
+                let n = rev[i..].iter().take_while(|f| same_kind(f, first)).count();
+                run_back(owner, &rev[i..i + n], &mut out, &mut kept, &mut why);
+                i += n;
+            }
+        }
+    }
+    kept.reverse();
+    (out, kept, why)
+}
+
+fn same_kind(a: &Fact, b: &Fact) -> bool {
+    match (a, b) {
+        (Fact::Moved(x, y), Fact::Moved(..)) => x.parent() != y.parent(),
+        (Fact::Created(_), Fact::Created(_)) | (Fact::Recycled(..), Fact::Recycled(..)) => true,
+        _ => false,
     }
 }
 
-// ---- Recycle Bin restore ------------------------------------------------------------------------------
+fn make_dirs(p: &Path, facts: &mut Vec<Fact>) {
+    let mut missing: Vec<&Path> = p.ancestors().take_while(|d| !ops::there(d)).collect();
+    missing.reverse();
+    for d in missing {
+        if crate::shell::make_dir(d).is_err() {
+            return;
+        }
+        facts.push(Fact::NewDir(d.to_path_buf()));
+    }
+}
 
-/// Restores the most recently deleted bin item for each of `paths` with the bin's own Restore
-/// command (conflicts and progress as in Explorer). Returns how many were found.
-pub fn restore(owner: HWND, paths: &[PathBuf]) -> usize {
-    let wanted: HashMap<String, ()> = paths.iter().map(|p| (key(p), ())).collect();
-    unsafe {
-        let Ok(desktop) = SHGetDesktopFolder() else { return 0 };
-        let Ok(bin_id) = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None) else { return 0 };
-        let bin: Result<IShellFolder> = desktop.BindToObject(bin_id, None);
-        CoTaskMemFree(Some(bin_id as *const c_void));
-        let Ok(bin) = bin else { return 0 };
-        let mut en: Option<IEnumIDList> = None;
-        let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0 | SHCONTF_INCLUDEHIDDEN.0) as u32;
-        if bin.EnumObjects(owner, flags, &mut en).is_err() {
-            return 0;
-        }
-        let Some(en) = en else { return 0 };
-        // original path -> (deleted at, child id); the newest deletion wins.
-        let mut best: HashMap<String, (u64, *mut ITEMIDLIST)> = HashMap::new();
-        let mut all: Vec<*mut ITEMIDLIST> = Vec::new();
-        loop {
-            let mut ids = [std::ptr::null_mut::<ITEMIDLIST>(); 1];
-            let mut got = 0u32;
-            if en.Next(&mut ids, Some(&mut got)).0 != 0 || got == 0 {
-                break;
+/// A rename taken back in its place; never over another item.
+fn rename_back(owner: HWND, now: &Path, was: &Path, out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
+    let fact = Fact::Moved(was.to_path_buf(), now.to_path_buf());
+    if !ops::there(now) {
+        why.push(format!("„{}“ tu už není", ops::name(now)));
+        return;
+    }
+    let r = crate::shell::rename_now(owner, now, &ops::name(was));
+    if r.facts.is_empty() {
+        kept.push(fact);
+        why.extend(r.failed.first().map(|f| format!("„{}“: {}", ops::name(now), ops::reason(HRESULT(f.hr)))));
+    }
+    out.cancelled |= r.cancelled;
+    out.facts.extend(r.facts);
+}
+
+fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
+    let mut asked: Vec<(&Fact, Item)> = Vec::new();
+    let mut gone: Vec<&Path> = Vec::new();
+    for f in run {
+        let item = match f {
+            Fact::Moved(a, b) => Item::onto(b, a),
+            Fact::Created(p) => Item::new(p),
+            Fact::Recycled(a, bin) => Item::onto(bin, a),
+            _ => continue,
+        };
+        let ours = match f {
+            Fact::Recycled(a, bin) => ops::there(bin) && info_record(bin).is_some_and(|(p, _)| ops::same(&crate::shell::long_form(&p), a)),
+            _ => ops::there(&item.src),
+        };
+        if ours {
+            // The folder it came from may have been deleted since.
+            if let Some(d) = &item.dir {
+                make_dirs(d, &mut out.facts);
             }
-            let child = ids[0];
-            all.push(child);
-            let Some(parsing) = display(&bin, child, SHGDN_FORPARSING) else { continue };
-            let Some((orig, when)) = info_record(Path::new(&parsing)) else { continue };
-            let k = key(&orig);
-            if wanted.contains_key(&k) && best.get(&k).is_none_or(|b| when > b.0) {
-                best.insert(k, (when, child));
-            }
+            asked.push((f, item));
+        } else {
+            gone.push(match f {
+                Fact::Recycled(a, _) => a,
+                Fact::Moved(_, b) => b,
+                Fact::Created(p) => p,
+                _ => continue,
+            });
         }
-        let picked: Vec<*const ITEMIDLIST> = best.values().map(|b| b.1 as *const ITEMIDLIST).collect();
-        let mut n = 0;
-        if !picked.is_empty() {
-            if let Ok(cm) = bin.GetUIObjectOf::<IContextMenu>(owner, &picked, None) {
-                if let Ok(m) = CreatePopupMenu() {
-                    let _ = cm.QueryContextMenu(m, 0, 1, 0x7FFF, CMF_NORMAL);
-                    if crate::shell::invoke_verb(&cm, owner, "undelete") {
-                        n = picked.len();
+    }
+    let from_bin = matches!(run[0], Fact::Recycled(..));
+    match &gone[..] {
+        [] => {}
+        [p] => why.push(format!("„{}“ {}", ops::name(p), if from_bin { "už v koši není" } else { "tu už není" })),
+        v => why.push(format!("{} už {}", ops::items(v.len()), if from_bin { "v koši není" } else { "tu není" })),
+    }
+    if asked.is_empty() {
+        return;
+    }
+    let kind = if matches!(run[0], Fact::Created(_)) { Kind::Recycle } else { Kind::Move };
+    let r = ops::run_back(owner, kind, asked.iter().map(|a| a.1.clone()).collect());
+    for (f, item) in &asked {
+        let done = r.facts.iter().find_map(|d| match d {
+            Fact::Moved(from, to) if ops::same(from, &item.src) => Some(Some(to)),
+            Fact::Recycled(from, _) if ops::same(from, &item.src) => Some(None),
+            _ => None,
+        });
+        match done {
+            Some(Some(to)) => {
+                if from_bin {
+                    drop_record(&item.src);
+                }
+                if let (Some(d), Some(n)) = (&item.dir, &item.name) {
+                    if !ops::same(to, &d.join(n)) {
+                        why.push(format!("„{n}“ je teď „{}“, to jméno už tu bylo", ops::name(to)));
                     }
-                    let _ = DestroyMenu(m);
                 }
             }
+            Some(None) => {}
+            None if ops::there(&item.src) => {
+                kept.push((*f).clone());
+                if let Some(x) = r.failed.iter().find(|x| ops::same(&x.src, &item.src)) {
+                    why.push(format!("„{}“: {}", ops::name(item.name.as_ref().map(Path::new).unwrap_or(&item.src)), ops::reason(HRESULT(x.hr))));
+                }
+            }
+            None => {}
         }
-        for id in all {
-            CoTaskMemFree(Some(id as *const c_void));
-        }
-        n
     }
+    out.nuked += r.nuked;
+    out.cancelled |= r.cancelled;
+    out.facts.extend(r.facts.into_iter().map(|f| match f {
+        // Back from the bin it is a new item here: redo throws it away again.
+        Fact::Moved(_, to) if from_bin => Fact::Created(to),
+        f => f,
+    }));
 }
 
-fn key(p: &Path) -> String {
-    p.to_string_lossy().trim_end_matches('\\').to_lowercase()
-}
-
-unsafe fn display(f: &IShellFolder, id: *const ITEMIDLIST, flags: SHGDNF) -> Option<String> {
-    unsafe {
-        let mut sr = STRRET::default();
-        f.GetDisplayNameOf(id, flags, &mut sr).ok()?;
-        let mut out = PWSTR::null();
-        StrRetToStrW(&mut sr, Some(id), &mut out).ok()?;
-        let s = out.to_string().ok();
-        CoTaskMemFree(Some(out.0 as *const c_void));
-        s
+/// The bin's note about an item (`$I…`) once the item itself is out: nothing else removes it.
+fn drop_record(bin: &Path) {
+    let name = ops::name(bin);
+    if let (Some(rest), false) = (name.strip_prefix("$R"), ops::there(bin)) {
+        let _ = std::fs::remove_file(bin.with_file_name(format!("$I{rest}")));
     }
 }
 
@@ -343,18 +534,5 @@ mod tests {
         let mut bad = record_v2("C:\\x", 1);
         bad[24] = 0xFF; // length past the end
         assert!(parse_info(&bad).is_none());
-    }
-
-    #[test]
-    fn inverse_round_trips() {
-        let ops = [
-            Op::Rename { from: "a".into(), to: "b".into() },
-            Op::Created(vec!["x".into()]),
-            Op::Moved(vec![("a".into(), "d/a".into())]),
-            Op::Group(vec![Op::Created(vec!["f".into()]), Op::Moved(vec![("a".into(), "f/a".into())])]),
-        ];
-        for op in ops {
-            assert_eq!(op.inverse().inverse(), op);
-        }
     }
 }

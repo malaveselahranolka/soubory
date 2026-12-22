@@ -33,7 +33,7 @@ const KEEP: u32 = FOF_RENAMEONCOLLISION.0 as u32;
 const REPLACE: u32 = FOF_NOCONFIRMATION.0 as u32;
 
 fn go(kind: Kind, items: &[Item], flags: u32) -> Report {
-    pass(HWND::default(), kind, items, Ask::Silent(flags), true)
+    silent(kind, items, flags)
 }
 
 fn into(d: &Dir, names: &[&str], dir: &str) -> Vec<Item> {
