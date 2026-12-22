@@ -119,6 +119,8 @@ struct RewalkCoord {
     overflow_pending: bool,
     last_finished: Option<Instant>,
     stop: bool,
+    /// The volume was let go (see [`Service::release`]): no walk until it is taken back.
+    paused: bool,
     collecting: bool,
     during_walk: Vec<NotifyRecord>,
     overflowed_during_walk: bool,
@@ -173,6 +175,7 @@ fn note_watcher_restarted(coord: &(Mutex<RewalkCoord>, Condvar)) {
 }
 
 struct VolumeState {
+    root: String,
     volume_serial: u32,
     index: Arc<RwLock<Index>>,
     dirty: Arc<AtomicBool>,
@@ -181,7 +184,9 @@ struct VolumeState {
     partial: Arc<AtomicBool>,
     rewalk_cancel: Arc<AtomicBool>,
     rewalk_coord: Arc<(Mutex<RewalkCoord>, Condvar)>,
-    watcher: Option<VolumeWatcher>,
+    watcher: Mutex<Option<VolumeWatcher>>,
+    /// Starts the watcher, at first and after [`Service::release`].
+    start_watcher: Box<dyn Fn() -> Option<VolumeWatcher> + Send + Sync>,
     rewalk_thread: Option<JoinHandle<()>>,
 }
 
@@ -315,6 +320,7 @@ impl Service {
                     overflow_pending: false,
                     last_finished: None,
                     stop: false,
+                    paused: false,
                     collecting: false,
                     during_walk: Vec::new(),
                     overflowed_during_walk: false,
@@ -323,41 +329,51 @@ impl Service {
                 Condvar::new(),
             ));
 
-            let watcher = {
-                let coord_locked = Arc::clone(&rewalk_coord);
-                let dirty_applied = Arc::clone(&dirty);
-                let ev_applied = Arc::clone(&on_event);
-                let coord_overflow = Arc::clone(&rewalk_coord);
-                let coord_restarted = Arc::clone(&rewalk_coord);
-                let ev_err = Arc::clone(&on_event);
-                let root_err = root.clone();
+            let start_watcher: Box<dyn Fn() -> Option<VolumeWatcher> + Send + Sync> = {
+                let root = root.clone();
+                let index = Arc::clone(&index);
+                let apply_mu = Arc::clone(&apply_mu);
+                let denied_filter = Arc::clone(&denied_filter);
+                let coord = Arc::clone(&rewalk_coord);
+                let dirty = Arc::clone(&dirty);
+                let on_event = Arc::clone(&on_event);
+                Box::new(move || {
+                    let coord_locked = Arc::clone(&coord);
+                    let dirty_applied = Arc::clone(&dirty);
+                    let ev_applied = Arc::clone(&on_event);
+                    let coord_overflow = Arc::clone(&coord);
+                    let coord_restarted = Arc::clone(&coord);
+                    let ev_err = Arc::clone(&on_event);
+                    let root_err = root.clone();
 
-                VolumeWatcher::start_resilient(
-                    root.clone(),
-                    Arc::clone(&index),
-                    Arc::clone(&apply_mu),
-                    Arc::clone(&denied_filter),
-                    watcher_config,
-                    use_file_id,
-                    Box::new(move |records| capture_during_walk(&coord_locked.0, records)),
-                    Box::new(move |_records, changed| {
-                        if changed {
-                            dirty_applied.store(true, Ordering::Release);
-                            ev_applied(Event::Changed);
-                        }
-                    }),
-                    Box::new(move || note_watcher_gap(&coord_overflow)),
-                    // A restart is a gap too; routing it through the cooldown keeps a flapping
-                    // watcher from forcing back-to-back full re-walks.
-                    Box::new(move || note_watcher_restarted(&coord_restarted)),
-                    Box::new(move |msg| {
-                        ev_err(Event::Error {
-                            root: root_err.clone(),
-                            message: msg.to_owned(),
-                        });
-                    }),
-                )
+                    VolumeWatcher::start_resilient(
+                        root.clone(),
+                        Arc::clone(&index),
+                        Arc::clone(&apply_mu),
+                        Arc::clone(&denied_filter),
+                        watcher_config,
+                        use_file_id,
+                        Box::new(move |records| capture_during_walk(&coord_locked.0, records)),
+                        Box::new(move |_records, changed| {
+                            if changed {
+                                dirty_applied.store(true, Ordering::Release);
+                                ev_applied(Event::Changed);
+                            }
+                        }),
+                        Box::new(move || note_watcher_gap(&coord_overflow)),
+                        // A restart is a gap too; routing it through the cooldown keeps a flapping
+                        // watcher from forcing back-to-back full re-walks.
+                        Box::new(move || note_watcher_restarted(&coord_restarted)),
+                        Box::new(move |msg| {
+                            ev_err(Event::Error {
+                                root: root_err.clone(),
+                                message: msg.to_owned(),
+                            });
+                        }),
+                    )
+                })
             };
+            let watcher = Mutex::new(start_watcher());
 
             let rewalk_thread = {
                 let root_w = root.clone();
@@ -399,6 +415,7 @@ impl Service {
             }
 
             volumes.push(VolumeState {
+                root,
                 volume_serial,
                 index,
                 dirty,
@@ -407,6 +424,7 @@ impl Service {
                 rewalk_cancel,
                 rewalk_coord,
                 watcher,
+                start_watcher,
                 rewalk_thread,
             });
         }
@@ -594,6 +612,51 @@ impl Service {
         }
     }
 
+    /// Closes every handle on the drive `letter` (it is to be removed, locked or dismounted): its
+    /// watchers stop and a running walk is broken off. Its entries stay. Blocks until the handles
+    /// are closed, a walk for at most `within`; `false` when it still holds one.
+    pub fn release(&self, letter: char, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        let on_it = || self.volumes.iter().filter(|v| is_on(&v.root, letter));
+        for vol in on_it() {
+            let mut st = lock_or_recover(&vol.rewalk_coord.0);
+            st.paused = true;
+            vol.rewalk_cancel.store(true, Ordering::Release);
+        }
+        for vol in on_it() {
+            let watcher = lock_or_recover(&vol.watcher).take();
+            if let Some(w) = watcher {
+                w.stop();
+            }
+        }
+        on_it().all(|vol| {
+            while lock_or_recover(&vol.rewalk_coord.0).running {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            true
+        })
+    }
+
+    /// Takes the drive `letter` back after [`Service::release`]: watched again, and walked for
+    /// what changed meanwhile. Nothing happens for a drive that was not released.
+    pub fn resume(&self, letter: char) {
+        for vol in self.volumes.iter().filter(|v| is_on(&v.root, letter)) {
+            if self.stopped || !lock_or_recover(&vol.rewalk_coord.0).paused {
+                continue;
+            }
+            *lock_or_recover(&vol.watcher) = (vol.start_watcher)();
+            let (mu, cv) = &*vol.rewalk_coord;
+            let mut st = lock_or_recover(mu);
+            st.paused = false;
+            st.manual_or_timer_pending = true;
+            st.failed_streak = 0;
+            cv.notify_one();
+        }
+    }
+
     /// Stops all background threads cleanly and saves dirty/missing snapshots.
     pub fn stop(mut self) {
         self.stop_threads();
@@ -617,15 +680,16 @@ impl Service {
         }
 
         for vol in &mut self.volumes {
-            vol.rewalk_cancel.store(true, Ordering::Release);
-            if let Some(w) = vol.watcher.take() {
-                w.stop();
-            }
             {
+                // The cancel under the lock: the worker takes a pause's cancel back there.
                 let (mu, cv) = &*vol.rewalk_coord;
                 let mut st = lock_or_recover(mu);
                 st.stop = true;
+                vol.rewalk_cancel.store(true, Ordering::Release);
                 cv.notify_all();
+            }
+            if let Some(w) = lock_or_recover(&vol.watcher).take() {
+                w.stop();
             }
         }
         for vol in &mut self.volumes {
@@ -654,6 +718,13 @@ impl Service {
         }
     }
 }
+
+/// Is the watched root on the drive `letter`?
+fn is_on(root: &str, letter: char) -> bool {
+    let b = root.as_bytes();
+    b.len() >= 2 && b[1] == b':' && b[0].eq_ignore_ascii_case(&(letter as u8))
+}
+
 impl Drop for Service {
     fn drop(&mut self) {
         self.stop_threads();
@@ -748,6 +819,11 @@ fn rewalk_worker<S: DirSource>(
                     scanning.store(false, Ordering::Release);
                     return;
                 }
+                if st.paused {
+                    scanning.store(false, Ordering::Release);
+                    st = wait_or_recover(cv, st);
+                    continue;
+                }
                 if st.manual_or_timer_pending {
                     st.manual_or_timer_pending = false;
                     st.overflow_pending = false;
@@ -778,6 +854,8 @@ fn rewalk_worker<S: DirSource>(
                 scanning.store(false, Ordering::Release);
                 st = wait_or_recover(cv, st);
             }
+            // Set by a pause that is over (a stop would have ended the loop above).
+            cancel.store(false, Ordering::Release);
             st.running = true;
             st.collecting = true;
             st.during_walk.clear();
@@ -833,8 +911,19 @@ fn rewalk_worker<S: DirSource>(
             st.collecting = false;
             st.during_walk.clear();
             scanning.store(false, Ordering::Release);
-            if st.stop || cancel.load(Ordering::Acquire) {
+            if st.stop {
                 break;
+            }
+            if cancel.load(Ordering::Acquire) {
+                // Let go (Service::release); walked again once the volume is taken back.
+                drop(st);
+                emitted_initial_ready = true;
+                on_event(Event::Ready {
+                    root: root.to_owned(),
+                    entries: read_or_recover(&index).len(),
+                    millis: walk_started.elapsed().as_millis() as u64,
+                });
+                continue;
             }
             // Not cancelled: a walker worker panicked. Keep live as is and retry later.
             st.last_finished = Some(Instant::now());
@@ -1228,6 +1317,7 @@ mod tests {
             overflow_pending: false,
             last_finished: None,
             stop: false,
+            paused: false,
             collecting: true,
             during_walk: Vec::new(),
             overflowed_during_walk: false,
@@ -1306,6 +1396,7 @@ mod tests {
                 overflow_pending: false,
                 last_finished: None,
                 stop: false,
+                paused: false,
                 collecting,
                 during_walk: Vec::new(),
                 overflowed_during_walk: false,
@@ -2074,5 +2165,64 @@ mod tests {
         let path = snapshot_path(&data_dir, serial);
         assert!(load_snapshot_for_root(&path, serial, &root).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A drive that is to be removed: no handle stays on it, and once it is taken back what
+    /// changed meanwhile is found. Also when it is let go in the middle of its first walk.
+    #[test]
+    fn a_released_root_has_no_open_handle_and_comes_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        for mid_walk in [false, true] {
+            let base = std::env::temp_dir().join(format!("fm-release-{}-{mid_walk}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let root = base.join("root");
+            for d in 0..40 {
+                fs::create_dir_all(root.join(format!("d{d}"))).unwrap();
+                fs::write(root.join(format!("d{d}")).join(format!("pred{d}.txt")), "x").unwrap();
+            }
+            let letter = root.to_string_lossy().chars().next().unwrap();
+            // Fails while anybody has the folder open for reading (as every watch and walk does).
+            let alone = || {
+                OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .custom_flags(BACKUP_SEMANTICS)
+                    .open(&root)
+                    .is_ok()
+            };
+            let svc = Service::start(
+                vec![root.to_string_lossy().into_owned()],
+                base.join("data"),
+                Box::new(|_| {}),
+            );
+            let hits = |q: &str| {
+                svc.search(q, None, true, 100, &CancelToken::new())
+                    .unwrap()
+                    .len()
+            };
+            let wait = |what: &dyn Fn() -> bool| {
+                let end = Instant::now() + Duration::from_secs(20);
+                while !what() && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                what()
+            };
+            if !mid_walk {
+                assert!(wait(&|| hits("pred") == 40 && !svc.is_scanning()));
+                assert!(!alone(), "the watcher has it open");
+            }
+            assert!(svc.release(letter, Duration::from_secs(10)));
+            assert!(alone(), "mid_walk={mid_walk}");
+            assert!(!svc.is_scanning());
+            fs::write(root.join("mezitim.txt"), "x").unwrap();
+            svc.resume(letter);
+            assert!(wait(&|| hits("mezitim") == 1 && hits("pred") == 40), "mid_walk={mid_walk}");
+            assert!(wait(&|| !alone()), "watched again");
+            fs::write(root.join("potom.txt"), "x").unwrap();
+            assert!(wait(&|| hits("potom") == 1));
+            svc.stop();
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }
