@@ -988,6 +988,11 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 invalidate_all();
                 Some(LRESULT(0))
             }
+            crate::icons::WM_APP_ICON => {
+                crate::icons::arrived(l);
+                invalidate_all();
+                Some(LRESULT(0))
+            }
             WM_APP_INDEX => {
                 crate::search::index_event(w, l);
                 Some(LRESULT(0))
@@ -1073,7 +1078,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 Some(LRESULT(0))
             }
             WM_TIMER if w.0 == TIMER_POOLS => {
-                if !crate::thumbs::watch() {
+                if !(crate::thumbs::watch() | crate::icons::watch()) {
                     let _ = KillTimer(Some(hwnd), TIMER_POOLS);
                     POOLS_WATCHED.store(false, std::sync::atomic::Ordering::SeqCst);
                 }

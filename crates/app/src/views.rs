@@ -361,7 +361,11 @@ fn cached_icon(app: &mut App, dir: &Path, e: &Entry, slot: Slot) -> i32 {
     if cur != i32::MIN {
         return cur;
     }
-    let idx = app.icons.index(dir, e);
+    let icon = app.icons.index(dir, e);
+    let idx = icon.index;
+    if !icon.settled {
+        return idx;
+    }
     let t = app.tab_mut();
     match slot {
         Slot::Left(k, i) => t.cols_left[k].icon_idx[i] = idx,
@@ -494,11 +498,11 @@ fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e
             }
             let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
             let idx = match &e.shell {
-                Some(id) if e.full.is_none() => app.icons.index_for_shell(id),
+                Some(id) if e.full.is_none() => app.icons.index_for_shell(id, e),
                 _ if e.full.is_some() && e.is_dir => app.icons.index_for_path(path),
                 _ => app.icons.index(&dir, e),
             };
-            app.icons.draw(c, idx, r.center(s, s), 1.0);
+            app.icons.draw(c, idx.index, r.center(s, s), 1.0);
         }
     }
 }

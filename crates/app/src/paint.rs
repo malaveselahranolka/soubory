@@ -831,10 +831,8 @@ pub fn ensure_icon(app: &mut App, i: usize) -> i32 {
     }
     let dir = tab.dir();
     let e = tab.entries[i].clone();
-    let idx = match &e.full {
-        _ if matches!(tab.loc, Loc::Shell { .. }) && e.shell.is_some() => {
-            crate::shellns::icon_index(e.shell.as_ref().unwrap())
-        }
+    let icon = match &e.full {
+        _ if matches!(tab.loc, Loc::Shell { .. }) && e.shell.is_some() => app.icons.index_for_shell(e.shell.as_ref().unwrap(), &e),
         Some(p) if matches!(tab.loc, Loc::Computer) => app.icons.index_for_path(p),
         Some(p) => {
             let parent = p.parent().map(|q| q.to_path_buf()).unwrap_or_default();
@@ -842,8 +840,10 @@ pub fn ensure_icon(app: &mut App, i: usize) -> i32 {
         }
         None => app.icons.index(&dir, &e),
     };
-    app.tabs[app.cur].icon_idx[i] = idx;
-    idx
+    if icon.settled {
+        app.tabs[app.cur].icon_idx[i] = icon.index;
+    }
+    icon.index
 }
 
 /// The thumbnail for an item at `px` DIPs. Items fm draws itself only take a real thumbnail (fm's

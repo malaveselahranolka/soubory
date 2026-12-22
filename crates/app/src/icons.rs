@@ -2,16 +2,20 @@
 //!
 //! Icons are looked up by extension with SHGFI_USEFILEATTRIBUTES, which never touches the file.
 //! Only local, non-placeholder items whose icon lives in the file itself (exe, lnk, ico, folders
-//! customized by desktop.ini) are asked for by path.
+//! customized by desktop.ini) are asked for by path. That can wait for a disk or a server, so it
+//! runs in a pool and the general icon stands in until the answer comes (`Icon::settled`).
 use crate::fsys::{Entry, wide};
 use crate::gfx::Canvas;
+use crate::pool::Pool;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
 };
 use windows::{
     Win32::{
+        Foundation::{HWND, LPARAM, WPARAM},
         Graphics::{Direct2D::*, Imaging::*},
         Storage::FileSystem::*,
         UI::{Controls::*, Shell::*, WindowsAndMessaging::*},
@@ -27,11 +31,128 @@ struct Pixels {
     data: Vec<u8>,
 }
 
+/// What is asked of the shell off the UI thread.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Ask {
+    /// Path, folder, changed: an updated program is asked again.
+    Path(PathBuf, bool, u64),
+    Shell(crate::shellns::ShellId),
+}
+
+/// Answers kept; past it all are asked again (fm stays resident).
+const MAX_KNOWN: usize = 8192;
+const MAX_QUEUE: usize = 400;
+/// The answer to an `Ask` (hub): lparam = a boxed (Ask, index).
+pub const WM_APP_ICON: u32 = WM_APP + 65;
+
+#[derive(Default)]
+struct Lookups {
+    pool: Option<Pool<Ask, i32>>,
+    /// None while under way.
+    known: HashMap<Ask, Option<i32>>,
+}
+
+thread_local! {
+    static LOOKUPS: RefCell<Lookups> = RefCell::default();
+}
+
+/// An index in the system image list. Not `settled`: a stand-in while the shell is asked, not to
+/// be remembered by the caller.
+#[derive(Clone, Copy)]
+pub struct Icon {
+    pub index: i32,
+    pub settled: bool,
+}
+
+fn settled(index: i32) -> Icon {
+    Icon { index, settled: true }
+}
+
+/// The answer when it is known, else None and the shell is asked. Offscreen renders and tests
+/// have no message loop: they wait for it.
+fn look_up(ask: Ask) -> Option<i32> {
+    LOOKUPS.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(i) = l.known.get(&ask) {
+            return *i;
+        }
+        // Asked again once the drive answers.
+        if matches!(&ask, Ask::Path(p, ..) if crate::fsys::hung(p)) {
+            return None;
+        }
+        if l.known.len() >= MAX_KNOWN {
+            l.known.retain(|_, i| i.is_none());
+        }
+        let hub = crate::win::hub();
+        if hub.is_invalid() {
+            let i = answer(&ask);
+            l.known.insert(ask, Some(i));
+            return Some(i);
+        }
+        l.known.insert(ask.clone(), None);
+        let p = l.pool.get_or_insert_with(|| {
+            let h = hub.0 as usize;
+            Pool::new(2, path_of, answer, move |ask, i| unsafe {
+                let r = Box::into_raw(Box::new((ask, i)));
+                if PostMessageW(Some(HWND(h as *mut _)), WM_APP_ICON, WPARAM(0), LPARAM(r as isize)).is_err() {
+                    drop(Box::from_raw(r));
+                }
+            })
+        });
+        if let Some(old) = p.push(ask, MAX_QUEUE) {
+            l.known.remove(&old);
+        }
+        crate::win::watch_pools();
+        None
+    })
+}
+
+fn path_of(a: &Ask) -> &Path {
+    match a {
+        Ask::Path(p, ..) => p,
+        Ask::Shell(_) => Path::new(""),
+    }
+}
+
+fn answer(a: &Ask) -> i32 {
+    match a {
+        Ask::Path(p, is_dir, _) => {
+            crate::pool::maybe_fake_stuck(p);
+            sys_index(&p.to_string_lossy(), *is_dir, false)
+        }
+        Ask::Shell(id) => crate::shellns::icon_index(id),
+    }
+}
+
+/// WM_APP_ICON in the hub.
+pub fn arrived(l: LPARAM) {
+    let (ask, i) = *unsafe { Box::from_raw(l.0 as *mut (Ask, i32)) };
+    LOOKUPS.with(|l| {
+        let mut l = l.borrow_mut();
+        match &ask {
+            Ask::Path(p, ..) if i < 0 && crate::fsys::hung(p) => l.known.remove(&ask),
+            _ => l.known.insert(ask, Some(i)),
+        }
+    });
+}
+
+/// Gives up lookups that take too long; the stand-in stays. True while any is under way.
+pub fn watch() -> bool {
+    LOOKUPS.with(|l| {
+        let mut l = l.borrow_mut();
+        let Some(p) = &l.pool else { return false };
+        let late = p.give_up(crate::pool::LIMIT);
+        let busy = !p.idle();
+        for a in late {
+            l.known.insert(a, Some(-1));
+        }
+        busy
+    })
+}
+
 #[derive(Default)]
 pub struct Icons {
     by_ext: HashMap<String, i32>,
-    by_path: HashMap<PathBuf, i32>,
-    by_shell: HashMap<crate::shellns::ShellId, i32>,
     lists: Vec<(i32, u32)>, // (SHIL_*, px)
     pixels: HashMap<(i32, i32), Option<Rc<Pixels>>>,
     bitmaps: HashMap<(usize, i32, i32), ID2D1Bitmap>,
@@ -56,37 +177,25 @@ impl Icons {
     }
 
     /// System image list index for an entry in `dir`.
-    pub fn index(&mut self, dir: &Path, e: &Entry) -> i32 {
+    pub fn index(&mut self, dir: &Path, e: &Entry) -> Icon {
         let ext = e.ext().to_ascii_lowercase();
         let per_file = !e.is_placeholder()
             && ((e.is_dir && e.attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0)
                 || (!e.is_dir && PER_FILE_EXT.contains(&ext.as_str())));
-        if per_file {
-            let p = e.path_in(dir);
-            if let Some(&i) = self.by_path.get(&p) {
-                return i;
-            }
-            if !crate::fsys::hung(&p) {
-                let i = sys_index(&p.to_string_lossy(), e.is_dir, false);
-                self.by_path.insert(p, i);
-                return i;
-            }
+        let asked = if per_file { look_up(Ask::Path(e.path_in(dir), e.is_dir, e.modified)) } else { Some(-1) };
+        match asked {
+            Some(i) if i >= 0 => settled(i),
+            // -1: nothing of its own, or the shell could not say.
+            _ => Icon { index: if e.is_dir { self.folder_index() } else { self.ext_index(ext) }, settled: asked.is_some() },
         }
-        let key = if e.is_dir {
-            "\u{1}dir".to_string()
-        } else {
-            ext
-        };
-        if let Some(&i) = self.by_ext.get(&key) {
+    }
+
+    fn ext_index(&mut self, ext: String) -> i32 {
+        if let Some(&i) = self.by_ext.get(&ext) {
             return i;
         }
-        let probe = if e.is_dir {
-            "folder".to_string()
-        } else {
-            format!("x.{key}")
-        };
-        let i = sys_index(&probe, e.is_dir, true);
-        self.by_ext.insert(key, i);
+        let i = sys_index(&format!("x.{ext}"), false, true);
+        self.by_ext.insert(ext, i);
         i
     }
 
@@ -102,34 +211,25 @@ impl Icons {
     }
 
     /// Index for a shell item without a file-system path (a network computer, a phone).
-    pub fn index_for_shell(&mut self, id: &crate::shellns::ShellId) -> i32 {
-        if let Some(&i) = self.by_shell.get(id) {
-            return i;
+    pub fn index_for_shell(&mut self, id: &crate::shellns::ShellId, e: &Entry) -> Icon {
+        match look_up(Ask::Shell(id.clone())) {
+            Some(i) => settled(i),
+            None => Icon { index: if e.is_dir { self.folder_index() } else { self.ext_index(e.ext().to_ascii_lowercase()) }, settled: false },
         }
-        let i = crate::shellns::icon_index(id);
-        self.by_shell.insert(id.clone(), i);
-        i
     }
 
-    /// Index for a path (sidebar, drives, path bar).
-    pub fn index_for_path(&mut self, p: &Path) -> i32 {
+    /// Index for a path (drives, the current folder).
+    pub fn index_for_path(&mut self, p: &Path) -> Icon {
         match crate::fsys::root_icon(p) {
-            Some(crate::fsys::RootIcon::Done(i)) if i >= 0 => return i,
+            Some(crate::fsys::RootIcon::Done(i)) if i >= 0 => return settled(i),
             // Still probing, or the probe got no icon (a dead drive).
-            Some(_) => {
-                return sys_index(&p.to_string_lossy(), true, true);
-            }
+            Some(_) => return settled(sys_index(&p.to_string_lossy(), true, true)),
             None => {}
         }
-        if let Some(&i) = self.by_path.get(p) {
-            return i;
+        match look_up(Ask::Path(p.to_path_buf(), true, 0)) {
+            Some(i) if i >= 0 => settled(i),
+            asked => Icon { index: self.folder_index(), settled: asked.is_some() },
         }
-        if crate::fsys::hung(p) {
-            return sys_index(&p.to_string_lossy(), true, true);
-        }
-        let i = sys_index(&p.to_string_lossy(), true, false);
-        self.by_path.insert(p.to_path_buf(), i);
-        i
     }
 
     /// Draws icon `index` into `r` (DIPs), picking the image list closest to the physical size.
@@ -223,5 +323,35 @@ fn icon_pixels(list: i32, index: i32) -> Option<Pixels> {
         let mut data = vec![0u8; (w * h * 4) as usize];
         conv.CopyPixels(std::ptr::null(), w * 4, &mut data).ok()?;
         Some(Pixels { w, h, data })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_changed_program_is_asked_again_and_the_cache_is_bounded() {
+        let dir = std::env::temp_dir();
+        let mut e = crate::fsys::entry_of(&std::env::current_exe().unwrap()).unwrap();
+        e.full = None;
+        e.name = "fm-no-such-program.exe".into();
+        let mut icons = Icons::new();
+        let by_ext = icons.ext_index("exe".into());
+        assert_eq!((icons.index(&dir, &e).index, icons.index(&dir, &e).settled), (by_ext, true), "no such file: the general icon");
+        let n = || LOOKUPS.with(|l| l.borrow().known.len());
+        assert_eq!(n(), 1);
+        e.modified += 1;
+        icons.index(&dir, &e);
+        assert_eq!(n(), 2);
+        LOOKUPS.with(|l| {
+            let mut l = l.borrow_mut();
+            for i in 0..MAX_KNOWN as u64 {
+                l.known.insert(Ask::Path("x".into(), false, i), Some(0));
+            }
+        });
+        e.modified += 1;
+        icons.index(&dir, &e);
+        assert_eq!(n(), 1);
     }
 }
