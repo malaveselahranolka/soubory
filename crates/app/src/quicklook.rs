@@ -77,6 +77,8 @@ fn open(app: &mut App) {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: HICON(GetClassLongPtrW(app.hwnd, GCLP_HICON) as *mut _),
+            hIconSm: HICON(GetClassLongPtrW(app.hwnd, GCLP_HICONSM) as *mut _),
             lpszClassName: class,
             ..Default::default()
         };

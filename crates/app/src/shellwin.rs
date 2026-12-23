@@ -72,6 +72,12 @@ static LEFT: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
 /// Tells the worker where a window is, and starts it the first time.
 fn tell(hwnd: HWND, at: Option<Loc>) {
+    // Never as administrator: whoever finds the window in the list gets Shell.Application out of
+    // this process (`.Document.Application`), and what that starts would be elevated without UAC.
+    static ELEVATED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(crate::win::is_elevated);
+    if *ELEVATED {
+        return;
+    }
     static STARTED: AtomicBool = AtomicBool::new(false);
     let key = hwnd.0 as isize;
     {
