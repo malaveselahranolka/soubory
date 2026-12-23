@@ -7,7 +7,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 ## From Explorer
 | Feature | How | Status |
 |---|---|---|
-| Navigation pane: Home, Desktop…Videos, OneDrive and other sync folders that register there (`cloud.rs`), This PC, drives, Network, Linux (WSL), Recycle Bin, tags; follows drives being plugged in, mapped or ejected; reached by keyboard | sidebar sections, shell drive notifications | ✅ (drive events not exercised) |
+| Navigation pane: Home, Desktop…Videos, OneDrive and other sync folders that register there (`cloud.rs`), This PC, drives, Network, Linux (WSL), Recycle Bin, tags; follows drives being plugged in, mapped or ejected; reached by keyboard. Drives and folders open in place as a tree (`tree.rs`; Nastavení › Postranní panel, off by default) | sidebar sections, shell drive notifications | ✅ (drive events not exercised) |
 | Vysunout for USB disks, sticks, cards and discs: fm lets go of the drive first, says when it can be unplugged or which program holds it | `removal.rs` | ✅ (simulated; no real drive ejected). Thunderbolt and eSATA disks get no sign |
 | Folder names in Windows' language (Dokumenty, Uživatelé), real names in paths | `Entry::label` | ✅ |
 | Listing a slow or dead drive never freezes a window: it says what it waits for, F5 asks again | `fsys.rs`, `win/watch.rs`, `bg.rs` | ✅ (simulated) |
