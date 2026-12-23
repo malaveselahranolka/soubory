@@ -33,7 +33,7 @@ fn transfer_now(owner: HWND, paths: &[PathBuf], dir: &Path, moving: bool) -> Rep
     let mut taken = if paths.iter().any(here) { names(dir) } else { HashSet::new() };
     let items = paths
         .iter()
-        .map(|p| Item { name: here(p).then(|| copy_name(p, &mut taken)), ..Item::into(p, dir) })
+        .map(|p| Item { name: here(p).then(|| copy_name(p, &mut taken).into()), ..Item::into(p, dir) })
         .collect();
     ops::run(owner, Kind::Copy, items)
 }
@@ -124,7 +124,7 @@ pub fn rename_raw(old: &Path, new: &Path) -> std::result::Result<(), HRESULT> {
         } else {
             SHCNE_RENAMEITEM
         };
-        let (a, b) = (wide(&old.to_string_lossy()), wide(&new.to_string_lossy()));
+        let (a, b) = (fsys::wide_os(old), fsys::wide_os(new));
         SHChangeNotify(
             event,
             SHCNF_PATHW,
@@ -138,7 +138,8 @@ pub fn rename_raw(old: &Path, new: &Path) -> std::result::Result<(), HRESULT> {
 /// Renames on a worker thread. Without the rights for it, or while another program has the item
 /// open, the shell's engine takes over: it can ask for an administrator, and `ops` says who
 /// holds the file and offers another try.
-pub fn rename_now(owner: HWND, old: &Path, new_name: &str) -> Report {
+pub fn rename_now(owner: HWND, old: &Path, new_name: impl AsRef<std::ffi::OsStr>) -> Report {
+    let new_name = new_name.as_ref();
     let new = old.with_file_name(new_name);
     match rename_raw(old, &new) {
         Ok(()) => Report { facts: vec![ops::Fact::Moved(old.to_path_buf(), new.clone())], made: vec![new], ..Default::default() },
@@ -243,7 +244,7 @@ pub fn notify_removed(p: &Path) {
 }
 
 fn notify(p: &Path, event: SHCNE_ID) {
-    let w = wide(&p.to_string_lossy());
+    let w = fsys::wide_os(p);
     unsafe { SHChangeNotify(event, SHCNF_PATHW, Some(w.as_ptr() as *const c_void), None) };
 }
 

@@ -4,6 +4,8 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStringExt;
 use std::time::Instant;
 use windows::Win32::UI::Controls::*;
 use windows_core::implement;
@@ -26,7 +28,7 @@ pub struct Item {
     /// Copy and Move: the folder it goes to.
     pub dir: Option<PathBuf>,
     /// Its name there, when it changes.
-    pub name: Option<String>,
+    pub name: Option<OsString>,
 }
 
 impl Item {
@@ -38,11 +40,11 @@ impl Item {
     }
     /// The exact path `src` should end up at.
     pub fn onto(src: impl Into<PathBuf>, to: &Path) -> Item {
-        Item { src: src.into(), dir: to.parent().map(Path::to_path_buf), name: to.file_name().map(|n| n.to_string_lossy().into_owned()) }
+        Item { src: src.into(), dir: to.parent().map(Path::to_path_buf), name: to.file_name().map(OsStr::to_os_string) }
     }
 
     fn target(&self, kind: Kind) -> Option<PathBuf> {
-        let name = self.name.clone().or_else(|| self.src.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let name = self.name.clone().or_else(|| self.src.file_name().map(OsStr::to_os_string));
         match kind {
             Kind::Copy | Kind::Move => Some(self.dir.as_ref()?.join(name?)),
             Kind::Rename => Some(self.src.parent()?.join(name?)),
@@ -177,9 +179,9 @@ struct Sink {
 fn fs_path(i: &Ref<IShellItem>) -> Option<PathBuf> {
     unsafe {
         let p = i.as_ref()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = p.to_string().ok();
+        let s = OsString::from_wide(p.as_wide());
         CoTaskMemFree(Some(p.0 as *const c_void));
-        s.map(PathBuf::from)
+        Some(s.into())
     }
 }
 
@@ -187,7 +189,7 @@ impl Sink {
     fn pre(&self, i: &Ref<IShellItem>, dir: Option<PathBuf>, name: &PCWSTR) {
         let Some(raw) = fs_path(i) else { return };
         let src = long_form(&raw);
-        let name = if name.is_null() { String::new() } else { unsafe { name.to_string() }.unwrap_or_default() };
+        let name = if name.is_null() { OsString::new() } else { OsString::from_wide(unsafe { name.as_wide() }) };
         let want = dir.map(|d| {
             let d = long_form(&d);
             if name.is_empty() { d.join(src.file_name().unwrap_or_default()) } else { d.join(name) }
@@ -298,7 +300,11 @@ pub fn same(a: &Path, b: &Path) -> bool {
 }
 
 pub fn key(p: &Path) -> String {
-    p.to_string_lossy().trim_end_matches('\\').to_lowercase()
+    match p.to_str() {
+        Some(s) => s.trim_end_matches('\\').to_lowercase(),
+        // Names that only look alike are not the same (`fsys::odd_path`).
+        None => format!("{p:?}").trim_matches(['"', '\\']).replace(r"\\", r"\").to_lowercase(),
+    }
 }
 
 /// The engine's events as facts. Whole new folders stand for everything in them; a merged folder
@@ -505,7 +511,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                         }),
                         None => None,
                     };
-                    let name = it.name.as_ref().map(|n| wide(n));
+                    let name = it.name.as_ref().map(fsys::wide_os);
                     let name = name.as_ref().map(|n| PCWSTR(n.as_ptr())).unwrap_or(PCWSTR::null());
                     match kind {
                         Kind::Recycle => {
@@ -518,7 +524,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                         Kind::Move => fo.MoveItem(&srcs.get(&it.src)?, dest.as_ref(), name, None),
                         Kind::Rename => fo.RenameItem(&srcs.get(&it.src)?, name, None),
                         Kind::NewDir => {
-                            let n = wide(&it.src.file_name().unwrap_or_default().to_string_lossy());
+                            let n = fsys::wide_os(it.src.file_name().unwrap_or_default());
                             fo.NewItem(dest.as_ref(), FILE_ATTRIBUTE_DIRECTORY.0, PCWSTR(n.as_ptr()), None, None)
                         }
                     }

@@ -424,7 +424,7 @@ fn rename_back(owner: HWND, now: &Path, was: &Path, out: &mut Report, kept: &mut
         why.push(format!("„{}“ tu už není", ops::name(now)));
         return;
     }
-    let r = crate::shell::rename_now(owner, now, &ops::name(was));
+    let r = crate::shell::rename_now(owner, now, was.file_name().unwrap_or_default());
     if r.facts.is_empty() {
         kept.push(fact);
         why.extend(r.failed.first().map(|f| format!("„{}“: {}", ops::name(now), ops::reason(HRESULT(f.hr)))));
@@ -506,7 +506,7 @@ fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, 
                 }
                 if let (Some(d), Some(n)) = (&item.dir, &item.name) {
                     if !ops::same(to, &d.join(n)) {
-                        why.push(format!("„{n}“ je teď „{}“, to jméno už tu bylo", ops::name(to)));
+                        why.push(format!("„{}“ je teď „{}“, to jméno už tu bylo", ops::name(Path::new(n)), ops::name(to)));
                     }
                 }
             }
@@ -562,7 +562,7 @@ fn parse_info(d: &[u8]) -> Option<(PathBuf, u64)> {
         _ => return None,
     };
     let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
-    Some((PathBuf::from(String::from_utf16_lossy(&units[..end])), when))
+    Some((PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&units[..end])), when))
 }
 
 /// Tests leave nothing in the user's bin: what came from `root` is removed from it.

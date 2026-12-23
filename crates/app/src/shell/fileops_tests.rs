@@ -325,3 +325,58 @@ fn tags_go_to_the_bin_with_the_item_and_come_back() {
     run(HWND::default(), "zkouška".into(), move |_| ops::silent(Kind::Delete, &items, FOF_NOCONFIRMATION.0 as u32), nothing_after());
     assert_eq!((crate::tags::mask(&back), crate::tags::mask(&inside)), (0, 0));
 }
+
+/// A downloader cut a name inside an emoji; next to it lies a file that is really called the way
+/// that name looks. Each operation touches exactly the one it was asked for.
+#[test]
+fn a_name_that_is_no_valid_text_is_not_its_lookalike() {
+    use std::os::windows::ffi::OsStringExt;
+    let mut b = Bench::new("odd");
+    let half: std::ffi::OsString = [std::ffi::OsString::from("lone"), std::ffi::OsString::from_wide(&[0xD83D]), ".txt".into()].into_iter().collect();
+    let (odd, alike) = (b.root.join(half), b.p("lone\u{FFFD}.txt"));
+    std::fs::write(&odd, "half1").unwrap();
+    std::fs::write(&alike, "lookalike").unwrap();
+    b.app.reload(None);
+    let row = |b: &Bench, size: u64| b.app.tab().entries.iter().position(|e| e.size == size).unwrap();
+    for (size, path) in [(5, &odd), (9, &alike)] {
+        assert_eq!(&b.app.tab().path_of(row(&b, size)), path);
+        assert_eq!(crate::droptarget::hdrop_paths(&data_object(HWND::default(), &[path.clone()]).unwrap()), [path.clone()]);
+    }
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let i = row(&b, 5);
+    b.app.tab_mut().sel.select_only(i);
+    b.app.prefs.ask_delete = false;
+    delete(&mut b.app, false);
+    assert_eq!((odd.exists(), read(&alike).as_str()), (false, "lookalike"));
+    assert!(b.undo().starts_with("Vráceno: "));
+    assert_eq!((read(&odd).as_str(), read(&alike).as_str()), ("half1", "lookalike"));
+    b.app.reload(None);
+    let i = row(&b, 5);
+    b.app.tab_mut().sel.select_only(i);
+    duplicate(&mut b.app);
+    assert_eq!(read(&b.p("lone\u{FFFD} - kopie.txt")), "half1");
+    b.undo();
+    rename(&mut b.app, &odd, "celé.txt", |_, _, _, r| r.unwrap());
+    assert_eq!(read(&b.p("celé.txt")), "half1");
+    b.undo();
+    std::fs::create_dir(b.p("dst")).unwrap();
+    transfer(HWND::default(), vec![odd.clone(), alike.clone()], b.p("dst"), true, nothing_after());
+    assert_eq!((odd.exists(), alike.exists(), names(&b.p("dst")).len()), (false, false, 1), "both names read the same");
+    assert_eq!(std::fs::read_dir(b.p("dst")).unwrap().count(), 2);
+    b.undo();
+    assert_eq!((read(&odd).as_str(), read(&alike).as_str()), ("half1", "lookalike"));
+}
+
+/// Dokumenty, Plocha and Obrázky moved into OneDrive are found also while its client is off and
+/// the folder they are in cannot be opened. Only asks, changes nothing.
+#[test]
+fn known_folders_have_a_menu_and_can_be_a_destination() {
+    let _ = unsafe { OleInitialize(None) };
+    for g in [&FOLDERID_Documents, &FOLDERID_Desktop, &FOLDERID_Pictures, &FOLDERID_Music] {
+        let Some(p) = fsys::known_folder(g).filter(|p| p.is_dir()) else { continue };
+        let i = ids(&[p.clone()]);
+        assert_eq!((i.count(), &i.missing), (1, &vec![]), "{}", p.display());
+        assert!(item_cm(HWND::default(), &[p.clone()]).is_some());
+        assert!(Items::default().get(&p).is_ok());
+    }
+}

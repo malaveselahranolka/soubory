@@ -466,7 +466,7 @@ pub fn rename_all(owner: HWND, steps: &[(PathBuf, PathBuf)]) -> Report {
                 by_shell(&steps[i..], &mut r, |items| ops::run(owner, Kind::Rename, items));
                 break;
             }
-            Err(_) => crate::shell::rename_now(owner, from, &ops::name(to)),
+            Err(_) => crate::shell::rename_now(owner, from, to.file_name().unwrap_or_default()),
         };
         if one.facts.is_empty() {
             r.failed = one.failed;
@@ -493,7 +493,7 @@ pub fn rename_all(owner: HWND, steps: &[(PathBuf, PathBuf)]) -> Report {
 fn by_shell(mut rest: &[(PathBuf, PathBuf)], r: &mut Report, run: impl Fn(Vec<Item>) -> Report) {
     while !rest.is_empty() && !r.cancelled {
         let (now, later) = rest.split_at(at_once(rest));
-        let mut all = run(now.iter().map(|(f, t)| Item { src: f.clone(), name: Some(ops::name(t)), dir: None }).collect());
+        let mut all = run(now.iter().map(|(f, t)| Item { src: f.clone(), name: t.file_name().map(Into::into), dir: None }).collect());
         r.cancelled = all.cancelled || all.facts.len() < now.len();
         r.facts.append(&mut all.facts);
         r.failed = all.failed;
@@ -781,7 +781,7 @@ mod tests {
             ops::silent(Kind::Rename, &items, 0)
         };
         // All in one, as it used to be: the last step finds nothing.
-        let one = shell(steps.iter().map(|(f, t)| Item { src: f.clone(), name: Some(ops::name(t)), dir: None }).collect());
+        let one = shell(steps.iter().map(|(f, t)| Item { src: f.clone(), name: Some(ops::name(t).into()), dir: None }).collect());
         assert_eq!(one.facts.len(), 4);
         assert!(d.join(".fm-rename-5-0").exists());
         let mut r = Report::default();
