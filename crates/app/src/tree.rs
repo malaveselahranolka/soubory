@@ -329,20 +329,21 @@ pub fn fold(app: &mut App, k: usize, open: bool) {
     dirs.insert(0, p.clone());
     load(app, dirs);
     let n = app.tree.asked;
-    let waits = move |k: &&mut Kids| k.asked == n && k.shown < n && k.dirs.is_none();
-    if app.tree.kids.get_mut(&p).filter(waits).is_none() {
-        return;
-    }
     // Most answers come before the first would only flash by; the second when the list says so too.
-    for (ms, note) in [(400, "Načítání…"), (30_000, SILENT)] {
-        let p = p.clone();
-        crate::bg::run(app, move || std::thread::sleep(std::time::Duration::from_millis(ms)), move |app, ()| {
-            if let Some(k) = app.tree.kids.get_mut(&p).filter(waits) {
-                k.note = note;
-                regrow(app);
-            }
-        });
-    }
+    late(app, p, n, &[(400, "Načítání…"), (30_000, SILENT)]);
+}
+
+/// While request `n` for the folders in `p` waits, says each of `notes` after its time (ms).
+fn late(app: &mut App, p: PathBuf, n: u64, notes: &'static [(u64, &'static str)]) {
+    let waits = move |k: &&mut Kids| k.asked == n && k.shown < n && k.dirs.is_none();
+    let Some((&(ms, note), rest)) = notes.split_first().filter(|_| app.tree.kids.get_mut(&p).filter(waits).is_some()) else { return };
+    crate::bg::run(app, move || std::thread::sleep(std::time::Duration::from_millis(ms)), move |app, ()| {
+        if let Some(k) = app.tree.kids.get_mut(&p).filter(waits) {
+            k.note = note;
+            regrow(app);
+            late(app, p, n, rest);
+        }
+    });
 }
 
 // ---- mouse, keyboard, drawing ---------------------------------------------------------------------------
@@ -677,6 +678,40 @@ mod tests {
         assert!((last.y + 1.0 - crate::paint::side_row_rect(&app, row(&app, &d.join("b"))).b()).abs() < 0.01);
         crate::sidebar::pin(&mut app, 1, &[d.join("b")]);
         assert_eq!(app.prefs.favorites, [d.clone(), d.join("b")]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_name_cut_short_is_whole_in_the_tooltip() {
+        let long = "Fotografie z dronu a ze země";
+        let d = scratch("tip", &[&format!(r"a\{long}")]);
+        let mut app = window(&d);
+        for p in [d.clone(), d.join("a")] {
+            let k = row(&app, &p);
+            fold(&mut app, k, true);
+        }
+        let tip = |p: &Path| crate::tooltip::text(&app, Hit::SideRow(row(&app, p)), true);
+        assert_eq!((tip(&d.join("a").join(long)), tip(&d.join("a"))), (Some(long.into()), None));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A drive that keeps its answer to itself: first on its way, then silent; an answer ends it.
+    #[test]
+    fn a_long_wait_is_said() {
+        let d = scratch("wait", &[]);
+        let mut app = window(&d);
+        let fav = row(&app, &d);
+        fold(&mut app, fav, true);
+        let n = app.tree.asked + 1;
+        app.tree.kids.insert(d.clone(), Kids { asked: n, ..Default::default() });
+        late(&mut app, d.clone(), n, &[(1, "Načítání…")]);
+        assert_eq!(under(&app), ["(Načítání…)"]);
+        late(&mut app, d.clone(), n - 1, &[(1, "stará")]);
+        late(&mut app, d.clone(), n, &[(1, "Načítání…"), (1, SILENT)]);
+        assert_eq!(under(&app), ["(Neodpovídá)"]);
+        arrived(&mut app, n, vec![(Ok(Vec::new()), d.clone())]);
+        late(&mut app, d.clone(), n, &[(1, SILENT)]);
+        assert!(under(&app).is_empty());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
