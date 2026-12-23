@@ -187,7 +187,7 @@ fn lost(r: &Report) -> Option<String> {
         v.push("trvale odstraněné položky vrátit nejde");
     }
     if r.unsure {
-        v.push("udělaly to Windows samy");
+        v.push("udělal to systém Windows sám");
     }
     (!v.is_empty()).then(|| v.join(", "))
 }
@@ -237,7 +237,7 @@ pub fn record(what: String, report: Report) {
 /// The shell did something by itself (virtual files, an archive, a program's drop): Ctrl+Z must
 /// not reach past it to an older step without a word.
 pub fn barrier(what: &str) {
-    push(Step { what: what.into(), facts: Vec::new(), lost: Some("udělaly to Windows samy".into()) });
+    push(Step { what: what.into(), facts: Vec::new(), lost: Some("udělal to systém Windows sám".into()) });
 }
 
 /// What Ctrl+Z (`back`) or Ctrl+Y would act on, for menus.
