@@ -131,7 +131,7 @@ pub fn parts(app: &App) -> Parts {
 pub fn edit_rect(app: &App, which: usize) -> Rect {
     let p = parts(app);
     let f = if which == 0 { p.field_a } else { p.field_b };
-    f.inset(8.0, 5.0)
+    f.inset(if app.theme.glass.is_some() { 14.0 } else { 8.0 }, 5.0)
 }
 
 /// Whether field B is a text field in this mode (Add uses a before/after switch instead).
@@ -568,16 +568,22 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
     let count = ops::items(n);
     c.text(&format!("Přejmenovat {count}"), p.title, Font::BodyStrong, t.ink, Align::Start);
 
+    let glass = t.glass.is_some();
+    // A control's corners.
+    let (r7, r6) = (t.round(7.0, ROW), t.round(6.0, ROW));
     // Mode switch (segmented, like the view switcher).
     let seg = Rect::new(p.modes[0].x, p.modes[0].y, p.modes[2].r() - p.modes[0].x, ROW);
-    c.round(seg, 7.0, crate::paint::over(t.field, t.card));
+    let ground = |c: &mut Canvas, seg: Rect| if glass { crate::paint::track(c, t, seg) } else { c.round(seg, 7.0, crate::paint::over(t.field, t.card)) };
+    ground(c, seg);
     for (k, r) in p.modes.iter().enumerate() {
         let on = MODE[k].1 == b.mode;
-        if on {
+        if on && glass {
+            crate::paint::raised(c, t, r.inset(2.0, 2.0));
+        } else if on {
             c.round(r.inset(2.0, 2.0), 5.0, if t.mode == ThemeMode::HighContrast { t.accent } else { t.card });
             c.round_stroke(r.inset(2.0, 2.0), 5.0, t.edge, 0.0);
         } else if app.hover == Hit::Batch(k as u8) {
-            c.round(r.inset(2.0, 2.0), 5.0, t.hover);
+            c.round(r.inset(2.0, 2.0), t.round(5.0, ROW - 4.0), t.hover);
         }
         let ink = if on && t.mode == ThemeMode::HighContrast { t.on_accent } else if on { t.ink } else { t.ink2 };
         c.text(MODE[k].0, *r, Font::Small, ink, Align::Center);
@@ -588,33 +594,36 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
             c.round_stroke(r.inset(-3.0, -3.0), rad + 3.0, t.focus, 2.0);
         }
     };
-    ring(c, Control::Modes, seg, 7.0);
+    ring(c, Control::Modes, seg, r7);
 
     let (la, lb) = labels(b.mode);
     let label = |c: &mut Canvas, r: Rect, s: &str| c.text(s, Rect::new(r.x, r.y, LABEL_W, r.h), Font::Body, t.ink2, Align::End);
     label(c, p.row_a, la);
     label(c, p.row_b, lb);
     let field = |c: &mut Canvas, r: Rect| {
-        c.round(r, 6.0, crate::paint::over(t.field, t.card));
-        c.round_stroke(r, 6.0, t.edge, 0.0);
+        // Solid in both looks: the text box in it cannot be see-through.
+        c.round(r, r6, crate::win::field_ground(t, t.card));
+        c.round_stroke(r, r6, t.edge, 0.0);
     };
     field(c, p.field_a);
     if has_b(b.mode) {
         field(c, p.field_b);
     } else {
         let seg = p.field_b;
-        c.round(seg, 7.0, crate::paint::over(t.field, t.card));
+        ground(c, seg);
         for (k, (r, s)) in p.pos.iter().zip(["Za název", "Před název"]).enumerate() {
             let on = b.before == (k == 1);
-            if on {
+            if on && glass {
+                crate::paint::raised(c, t, r.inset(2.0, 2.0));
+            } else if on {
                 c.round(r.inset(2.0, 2.0), 5.0, t.card);
                 c.round_stroke(r.inset(2.0, 2.0), 5.0, t.edge, 0.0);
             } else if app.hover == Hit::Batch(C_POS + k as u8) {
-                c.round(r.inset(2.0, 2.0), 5.0, t.hover);
+                c.round(r.inset(2.0, 2.0), t.round(5.0, ROW - 4.0), t.hover);
             }
             c.text(s, *r, Font::Small, if on { t.ink } else { t.ink2 }, Align::Center);
         }
-        ring(c, Control::B, seg, 7.0);
+        ring(c, Control::B, seg, r7);
     }
 
     // Live example (or what is wrong).
@@ -633,16 +642,21 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
 
     // Buttons: Cancel, then the accent default.
     let hot = |h: u8| app.hover == Hit::Batch(h);
-    c.round(p.cancel, 6.0, if hot(C_CANCEL) { t.hover } else { crate::paint::over(t.field, t.card) });
-    c.round_stroke(p.cancel, 6.0, t.edge, 0.0);
+    let down = |h: u8| app.pressed == Hit::Batch(h);
+    if glass {
+        crate::paint::glass_button(c, t, p.cancel, hot(C_CANCEL), down(C_CANCEL));
+    } else {
+        c.round(p.cancel, 6.0, if hot(C_CANCEL) { t.hover } else { crate::paint::over(t.field, t.card) });
+        c.round_stroke(p.cancel, 6.0, t.edge, 0.0);
+    }
     c.text("Zrušit", p.cancel, Font::Body, t.ink, Align::Center);
-    c.round(p.ok, 6.0, t.accent);
+    c.round(p.ok, r6, t.accent);
     if hot(C_OK) {
-        c.round(p.ok, 6.0, Color { a: 0.12, ..t.on_accent });
+        c.round(p.ok, r6, Color { a: if glass && down(C_OK) { 0.22 } else { 0.12 }, ..t.on_accent });
     }
     c.text("Přejmenovat", p.ok, Font::BodyStrong, t.on_accent, Align::Center);
-    ring(c, Control::Cancel, p.cancel, 6.0);
-    ring(c, Control::Ok, p.ok, 6.0);
+    ring(c, Control::Cancel, p.cancel, r6);
+    ring(c, Control::Ok, p.ok, r6);
 }
 
 #[cfg(test)]

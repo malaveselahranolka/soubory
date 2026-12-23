@@ -596,37 +596,41 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
             c.round(r, 6.0, t.hover);
         }
     };
+    // Each button's ground, at rest and under the pointer.
+    let button = |c: &mut Canvas, r: Rect, k: u8, on: bool| {
+        if t.glass.is_some() {
+            return crate::paint::glass_button(c, t, r, on && hot(k), down(k));
+        }
+        c.round(r, 6.0, field);
+        if on {
+            state(c, r, k);
+        }
+        c.round_stroke(r, 6.0, t.edge, 0.0);
+    };
+    let pad = t.round(10.0, 28.0);
     // Nový: a dropdown button, greyed where nothing can be created.
     let new_on = can_create(app);
-    c.round(parts.new, 6.0, field);
-    if new_on {
-        state(c, parts.new, H_NEW);
-    }
-    c.round_stroke(parts.new, 6.0, t.edge, 0.0);
-    c.text("Nový", parts.new.cut_left(10.0).cut_right(26.0), Font::Body, if new_on { t.ink } else { t.ink4 }, Align::Start);
+    button(c, parts.new, H_NEW, new_on);
+    c.text("Nový", parts.new.cut_left(pad).cut_right(26.0), Font::Body, if new_on { t.ink } else { t.ink4 }, Align::Start);
     c.icon(crate::paint::g::DOWN, crate::phosphor::Weight::Bold, parts.new.right(26.0), 12.0, if new_on { t.ink2 } else { t.ink4 });
     if let (Some(r), Some((name, spec))) = (parts.types, p.req.filters.get(p.filter)) {
-        c.round(r, 6.0, field);
-        state(c, r, H_TYPES);
-        c.round_stroke(r, 6.0, t.edge, 0.0);
-        let label = c.fit_path(type_label(name, spec), Font::Body, r.w - 36.0);
-        c.text(&label, r.cut_left(10.0).cut_right(26.0), Font::Body, t.ink, Align::Start);
+        button(c, r, H_TYPES, true);
+        let label = c.fit_path(type_label(name, spec), Font::Body, r.w - 26.0 - pad);
+        c.text(&label, r.cut_left(pad).cut_right(26.0), Font::Body, t.ink, Align::Start);
         c.icon(crate::paint::g::DOWN, crate::phosphor::Weight::Bold, r.right(26.0), 12.0, t.ink2);
     }
-    c.round(parts.cancel, 6.0, field);
-    state(c, parts.cancel, H_CANCEL);
-    c.round_stroke(parts.cancel, 6.0, t.edge, 0.0);
+    button(c, parts.cancel, H_CANCEL, true);
     c.text("Zrušit", parts.cancel, Font::Body, t.ink, Align::Center);
     // The default button, dimmed until something is selected.
     let on = app.tab().sel.count() > 0;
     if on {
-        c.round(parts.ok, 6.0, t.accent);
+        let rad = t.round(6.0, parts.ok.h);
+        c.round(parts.ok, rad, t.accent);
         if hot(H_OK) {
-            c.round(parts.ok, 6.0, Color { a: if down(H_OK) { 0.22 } else { 0.12 }, ..t.on_accent });
+            c.round(parts.ok, rad, Color { a: if down(H_OK) { 0.22 } else { 0.12 }, ..t.on_accent });
         }
     } else {
-        c.round(parts.ok, 6.0, field);
-        c.round_stroke(parts.ok, 6.0, t.edge, 0.0);
+        button(c, parts.ok, H_OK, false);
     }
     c.text(p.ok_label(), parts.ok, Font::BodyStrong, if on { t.on_accent } else { t.ink4 }, Align::Center);
 }
