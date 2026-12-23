@@ -187,6 +187,13 @@ pub fn resolve(text: &str, cwd: Option<&Path>) -> Found {
         let why = if silent && is_relative(raw) { "se nenašla, jednotka neodpovídá" } else { "neexistuje" };
         Found::Place(Target::Missing(format!("Cesta „{raw}“ {why}.")))
     };
+    // No browser opens these any more; Windows still shows such a server as a folder.
+    if is_ftp(raw) {
+        return match target::shell_place(raw, false, "") {
+            Target::Missing(_) => Found::Place(Target::Missing(format!("Server „{raw}“ není dostupný."))),
+            t => Found::Place(t),
+        };
+    }
     let expanded = crate::win::expand_env(&home(raw));
     // The name as given first: a folder can really be called `%APPDATA%`.
     for s in [raw, expanded.as_str()] {
@@ -218,6 +225,7 @@ pub fn resolve(text: &str, cwd: Option<&Path>) -> Found {
     if let Some(loc) = named(raw) {
         return Found::Place(Target::Open { loc, select: None });
     }
+    let expanded = alias(raw).map_or(expanded, str::to_string);
     let shell = |s: &str| s.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("shell:")) || s.starts_with("::");
     if shell(&expanded) {
         return match target::shell_place(&expanded, false, "") {
@@ -234,7 +242,7 @@ pub fn resolve(text: &str, cwd: Option<&Path>) -> Found {
     if let Some(c) = commands::find(if raw == text.trim() { &expanded } else { text }, cwd) {
         return Found::Run(c);
     }
-    // Names only the shell knows: "Ovládací panely", "Tiskárny".
+    // Names only the shell knows.
     match target::shell_place(&expanded, false, "") {
         Target::Missing(_) => missing(),
         t => Found::Place(t),
@@ -256,7 +264,11 @@ fn unquoted(s: &str) -> &str {
 /// Web addresses go to the browser, `ms-settings:` to Windows.
 fn is_link(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
-    ["http://", "https://", "ftp://", "ms-settings:"].iter().any(|h| l.starts_with(h) && l.len() > h.len()) || (l.starts_with("www.") && !l.contains([' ', '\\']) && l.len() > 6)
+    ["http://", "https://", "ms-settings:"].iter().any(|h| l.starts_with(h) && l.len() > h.len()) || (l.starts_with("www.") && !l.contains([' ', '\\']) && l.len() > 6)
+}
+
+fn is_ftp(s: &str) -> bool {
+    s.len() > 6 && s.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("ftp://"))
 }
 
 fn home(s: &str) -> String {
@@ -279,6 +291,26 @@ fn share(s: &str) -> bool {
     s.strip_prefix(r"\\").is_some_and(|r| r.split('\\').filter(|p| !p.is_empty()).count() > 1)
 }
 
+/// Explorer's names of places, in Czech and in English, as the shell takes them. The sidebar may
+/// have these rows hidden or call them otherwise.
+fn alias(s: &str) -> Option<&'static str> {
+    Some(match fm_fs::fold(s).as_str() {
+        "domu" | "home" => "shell:Profile",
+        "desktop" => "shell:Desktop",
+        "documents" => "shell:Personal",
+        "downloads" => "shell:Downloads",
+        "obrazky" | "pictures" => "shell:My Pictures",
+        "hudba" | "music" => "shell:My Music",
+        "videa" | "videos" => "shell:My Video",
+        "knihovny" | "libraries" => "shell:Libraries",
+        "this pc" => "shell:MyComputerFolder",
+        "network" => "shell:NetworkPlacesFolder",
+        "recycle bin" => "shell:RecycleBinFolder",
+        "ovladaci panely" | "control panel" => "shell:ControlPanelFolder",
+        _ => return None,
+    })
+}
+
 /// The places fm shows under their own names.
 fn named(s: &str) -> Option<Loc> {
     let s = fm_fs::fold(s);
@@ -288,7 +320,13 @@ fn named(s: &str) -> Option<Loc> {
     if s == "sit" {
         return crate::shellns::network();
     }
-    target::STARTS.iter().find(|(key, name)| fm_fs::fold(name) == s && *key != crate::session::LAST).map(|(key, _)| target::start_loc(key))
+    target::STARTS.iter().find(|(key, name)| fm_fs::fold(name) == s && *key != crate::session::LAST).map(|(key, _)| target::start_loc(key)).or_else(|| {
+        // The rest of the sidebar: OneDrive, the drives, a phone.
+        crate::sidebar::build(&Default::default()).into_iter().find_map(|r| match r {
+            crate::sidebar::Row::Item { label, loc, .. } if fm_fs::fold(&label) == s => Some(loc),
+            _ => None,
+        })
+    })
 }
 
 /// Parents of the shown folder with no room on the path bar.
@@ -372,6 +410,8 @@ mod tests {
         assert!(matches!(resolve("cmd /k dir", None), Found::Run(c) if c.args == "/k dir" && c.exe.ends_with("cmd.exe")));
         assert!(matches!(resolve("notepad text.txt", here), Found::Run(c) if c.args == "text.txt" && !c.exe.starts_with(&d)));
         assert!(matches!(resolve("powershell", here), Found::Run(_)));
+        // Routed to the shell, not to a browser; not looked up here, that could ask a server.
+        assert!(is_ftp("FTP://server/a") && !is_ftp("ftp://") && !is_link("ftp://server/a"));
         for u in ["https://example.com/a?b", "www.example.com", "ms-settings:display"] {
             assert_eq!(resolve(u, here), Found::Link(u.into()));
         }
@@ -391,6 +431,21 @@ mod tests {
         assert!(matches!(resolve("::{645FF040-5081-101B-9F08-00AA002F954E}", None), Found::Place(Target::Open { loc: Loc::Shell { .. }, .. })));
         // Control Panel is Explorer's, under the name the shell reads it back by.
         assert!(matches!(resolve("::{26EE0668-A00A-44D7-9371-BEB064C98683}", None), Found::Place(Target::Explorer(a)) if a.contains("26EE0668")));
+        let folder = |id| place(Loc::Folder(crate::fsys::known_folder(id).unwrap()));
+        use windows::Win32::UI::Shell::*;
+        for (names, id) in [(["Hudba", "music"], &FOLDERID_Music), (["obrázky", "Pictures"], &FOLDERID_Pictures), (["Videa", "Videos"], &FOLDERID_Videos), (["Dokumenty", "Documents"], &FOLDERID_Documents), (["Plocha", "Desktop"], &FOLDERID_Desktop), (["Domů", "Home"], &FOLDERID_Profile)] {
+            for n in names {
+                assert_eq!(resolve(n, None), folder(id), "{n}");
+            }
+        }
+        assert_eq!(resolve("This PC", None), place(Loc::Computer));
+        assert!(matches!(resolve("Knihovny", None), Found::Place(Target::Open { loc: Loc::Shell { .. }, .. })));
+        for n in ["Ovládací panely", "Control Panel"] {
+            assert!(matches!(resolve(n, None), Found::Place(Target::Explorer(_))), "{n}");
+        }
+        // Any row of the sidebar by its name: the system drive ("Místní disk (C:)").
+        let c = crate::fsys::volumes().into_iter().find(|v| v.root == Path::new(r"C:\")).unwrap();
+        assert_eq!(resolve(&c.label, None), place(Loc::Folder(c.root)));
         assert!(share(r"\\s\a") && !share(r"\\s") && !share(r"\\s\") && !share(r"C:\a"));
         assert!(is_relative("a b") && is_relative(r"\Windows") && !is_relative("C:") && !is_relative(r"\\s"));
     }
