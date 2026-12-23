@@ -320,8 +320,8 @@ pub fn data_object(hwnd: HWND, paths: &[PathBuf]) -> Option<IDataObject> {
 #[derive(Default)]
 pub(super) struct Items {
     folder: Option<(PathBuf, Pidl, IShellFolder)>,
-    /// Of the last item; a folder's is not known and passes for a big file.
-    pub size: u64,
+    /// Of the last item; None: a folder.
+    pub size: Option<u64>,
 }
 
 impl Items {
@@ -329,7 +329,7 @@ impl Items {
         // The parent may forbid the look the parser takes, but not the operation itself.
         let id = find_data(p).and_then(|data| {
             let dir = data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-            self.size = if dir { 4 << 30 } else { (data.nFileSizeHigh as u64) << 32 | data.nFileSizeLow as u64 };
+            self.size = (!dir).then_some((data.nFileSizeHigh as u64) << 32 | data.nFileSizeLow as u64);
             let Some(dir) = p.parent() else { return pidl(p) };
             if self.folder.as_ref().is_none_or(|c| c.0 != dir) {
                 let Some((id, folder)) = pidl(dir).and_then(|id| bind(&id).map(|f| (id, f))) else { return pidl(p) };

@@ -204,3 +204,14 @@ fn only_what_is_too_big_for_the_bin_goes_for_good_and_is_not_called_recycled() {
     assert_eq!((r.facts.len(), r.nuked, r.no_bin), (2, vec![], vec![]));
     assert!(r.facts.iter().all(|f| matches!(f, Fact::Recycled(p, bin) if (*p == a || *p == c) && there(bin))));
 }
+
+/// The same with folders: the yes takes the first item, so the biggest has to be first.
+#[test]
+fn a_folder_too_big_for_the_bin_does_not_take_a_small_one_along() {
+    let d = Dir::new("bigdir");
+    let (small, big) = (d.w("a/x.txt", "x").parent().unwrap().to_path_buf(), d.w("b/in/y.txt", "y").parent().unwrap().parent().unwrap().to_path_buf());
+    too_big(&d.p("b/in/v.bin"));
+    let r = go(Kind::Recycle, &[&small, &big].map(Item::new), REPLACE);
+    assert_eq!((r.nuked, r.no_bin, r.facts, r.failed), (vec![big.clone()], vec![small.clone()], vec![], vec![]));
+    assert!(!there(&big) && there(&small.join("x.txt")));
+}

@@ -501,6 +501,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             let mut dirs: HashMap<PathBuf, IShellItem> = HashMap::new();
             let mut srcs = Items::default();
             let mut binned: Vec<(u64, IShellItem)> = Vec::new();
+            let count_until = Instant::now() + std::time::Duration::from_millis(500);
             for (n, it) in items.iter().enumerate() {
                 let dir = match kind {
                     Kind::Copy | Kind::Move => it.dir.clone(),
@@ -524,7 +525,8 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                     match kind {
                         Kind::Recycle => {
                             let i = srcs.get(&it.src)?;
-                            binned.push((srcs.size, i));
+                            let size = srcs.size.unwrap_or_else(|| if items.len() > 1 { weight(&it.src, count_until) } else { 0 });
+                            binned.push((size, i));
                             Ok(())
                         }
                         Kind::Delete => fo.DeleteItem(&srcs.get(&it.src)?, None),
@@ -638,6 +640,22 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
         }
     }
     all
+}
+
+/// The bytes in a folder, as far as they can be counted in time: only the order of a deletion
+/// depends on it.
+fn weight(dir: &Path, until: Instant) -> u64 {
+    let (mut sum, mut todo) = (0, vec![dir.to_path_buf()]);
+    while let Some(d) = todo.pop().filter(|_| Instant::now() < until) {
+        for e in fsys::list_dir(&d, true).unwrap_or_default() {
+            if !e.is_dir {
+                sum += e.size;
+            } else if !e.is_placeholder() && !crate::walk::is_link(&d, &e) {
+                todo.push(e.path_in(&d));
+            }
+        }
+    }
+    sum
 }
 
 /// One pass, and what the bin does not take: nothing goes for good without a question that says
