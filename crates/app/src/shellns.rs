@@ -443,7 +443,7 @@ pub unsafe fn put(target: &IDropTarget, data: &IDataObject, moving: bool) -> Res
 /// Puts items on the clipboard. On a thread that lives as long as they are there: a phone's
 /// files are read through it when they are pasted, which would hold up the windows.
 fn copy(app: &App, ids: Vec<ShellId>, cut: bool) {
-    let (owner, me) = (app.hwnd.0 as isize, crate::shell::copy_begins(app));
+    let (owner, me, began) = (app.hwnd.0 as isize, crate::shell::copy_begins(app), unsafe { GetClipboardSequenceNumber() });
     let done = crate::bg::reply(app, move |app, ok: bool| {
         crate::shell::copy_ends(me);
         match (ok, cut) {
@@ -455,6 +455,10 @@ fn copy(app: &App, ids: Vec<ShellId>, cut: bool) {
     std::thread::spawn(move || unsafe {
         let _ = OleInitialize(None);
         let data = ui_object::<IDataObject>(HWND(owner as *mut c_void), &ids);
+        // A phone takes its time; what was copied meanwhile, here or elsewhere, stays.
+        if !crate::shell::copy_is_last(me, began) {
+            return;
+        }
         let ok = data.as_ref().is_some_and(|d| {
             if cut {
                 crate::shell::set_effect(d, CFSTR_PREFERREDDROPEFFECT, DROPEFFECT_MOVE);
@@ -503,7 +507,8 @@ pub fn invoke(app: &App, ids: Vec<ShellId>, verb: &'static str) {
     crate::shell::on_menu_thread(move |_| {
         let owner = HWND(owner as *mut c_void);
         if let Some(cm) = ui_object::<IContextMenu>(owner, &ids) {
-            crate::shell::invoke_named(&cm, owner, verb);
+            let deleted: Vec<PathBuf> = if verb == "undelete" { ids.iter().filter_map(fs_path).collect() } else { Vec::new() };
+            crate::undo::out_of_bin(&deleted, None, || crate::shell::invoke_named(&cm, owner, verb));
         }
         if let Some(d) = done {
             d.send(None);
@@ -528,22 +533,24 @@ pub fn new_folder(app: &mut App) -> bool {
         move || unsafe {
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).ok()?;
             op.SetOwnerWindow(HWND(owner as *mut c_void)).ok()?;
-            op.SetOperationFlags(FOF_RENAMEONCOLLISION).ok()?;
+            // Its errors end in the message below, not in a dialog of Windows (an archive).
+            op.SetOperationFlags(FOF_RENAMEONCOLLISION | FOF_NOERRORUI).ok()?;
+            let dirs = || Some(list(HWND::default(), &id, true).ok()?.into_iter().filter(|e| e.is_dir).map(|e| e.name).collect::<Vec<_>>());
+            let before = dirs()?;
             let at: IShellItem = SHCreateItemFromIDList(id.as_ptr()).ok()?;
             op.NewItem(&at, 0x10, w!("Nová složka"), PCWSTR::null(), None).ok()?;
             op.PerformOperations().ok()?;
             // An archive accepts the request and makes nothing.
-            let made = !op.GetAnyOperationsAborted().ok()?.as_bool() && list(HWND::default(), &id, true).ok()?.iter().any(|e| e.is_dir && e.name.starts_with("Nová složka"));
-            made.then_some(())
+            dirs()?.into_iter().find(|n| !before.contains(n))
         },
         move |app, made| {
-            if made.is_none() {
+            let Some(made) = made else {
                 app.fail("Tady nelze vytvořit složku.");
                 return;
-            }
+            };
             crate::undo::barrier("vytvoření složky");
             if app.tab().loc == from {
-                app.reload(Some("Nová složka"));
+                app.reload(Some(&made));
             }
         },
     );

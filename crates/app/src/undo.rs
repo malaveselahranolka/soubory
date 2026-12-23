@@ -540,6 +540,24 @@ fn drop_record(bin: &Path) {
     }
 }
 
+/// `f` lets Windows take deleted items (`$R…`) out of the bin, to where they were or into `dir`:
+/// their tags go with them and nothing is left behind.
+pub fn out_of_bin<R>(items: &[PathBuf], dir: Option<&Path>, f: impl FnOnce() -> R) -> R {
+    let to = |bin: &PathBuf| {
+        let was = info_record(bin)?.0;
+        let to = if let Some(d) = dir { d.join(was.file_name()?) } else { was };
+        // Windows asks when the name is taken, and may pick another one.
+        Some((bin.clone(), Some(to).filter(|p| !ops::there(p))))
+    };
+    let mut pairs: Vec<(PathBuf, Option<PathBuf>)> = items.iter().filter_map(to).collect();
+    let r = f();
+    pairs.retain(|(bin, _)| !ops::there(bin));
+    pairs.iter().for_each(|(bin, _)| drop_record(bin));
+    let pairs: Vec<(PathBuf, PathBuf)> = pairs.into_iter().filter_map(|(bin, to)| Some((bin, to.filter(|p| ops::there(p))?))).collect();
+    crate::tags::moved(&pairs);
+    r
+}
+
 /// The bin keeps each item as `$R…` next to a `$I…` record: version, size, deletion time,
 /// then the original path (version 2: length-prefixed; version 1: fixed 260 chars).
 fn info_record(r_path: &Path) -> Option<(PathBuf, u64)> {

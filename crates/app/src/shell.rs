@@ -474,6 +474,12 @@ pub(crate) fn effect_of(d: &IDataObject, format: PCWSTR) -> Option<DROPEFFECT> {
     }
 }
 
+/// Whoever took a drop moved the items. The effect it returns does not tell: after a move that is
+/// complete it says "nothing".
+pub(crate) fn moved_away(d: &IDataObject) -> bool {
+    effect_of(d, CFSTR_LOGICALPERFORMEDDROPEFFECT) == Some(DROPEFFECT_MOVE)
+}
+
 pub fn open_terminal(app: &mut App) {
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         return;
@@ -557,12 +563,18 @@ pub fn drag_out(app: &mut App, i: usize) {
     unsafe {
         app.drag = crate::app::Drag::Out;
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        crate::droptarget::TOOK.set(false);
         let _ = SHDoDragDrop(
             Some(app.hwnd),
             &dobj,
             None,
             DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
         );
+        // Moved by another program (the desktop, Explorer): Ctrl+Z says so instead of taking back
+        // something older. A drop onto a window of ours has recorded itself.
+        if !crate::droptarget::TOOK.get() && moved_away(&dobj) {
+            crate::undo::barrier("přetažení");
+        }
     }
     app.drag = crate::app::Drag::None;
     app.pressed = crate::app::Hit::None;

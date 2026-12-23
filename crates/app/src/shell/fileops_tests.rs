@@ -380,3 +380,28 @@ fn known_folders_have_a_menu_and_can_be_a_destination() {
         assert!(Items::default().get(&p).is_ok());
     }
 }
+
+/// What of a cut stays on the clipboard comes from the operation's own report: the disk it was on
+/// may be slow or gone.
+#[test]
+fn what_stayed_of_a_cut_is_known_without_asking_the_disk() {
+    let p = |s: &str| PathBuf::from(format!(r"Q:\není\{s}"));
+    let cut = [p("a.txt"), p("Složka"), p("sloučená"), p("b.txt")];
+    let r = Report {
+        facts: vec![Fact::Moved(p("A.txt"), p("x")), Fact::Moved(p("složka"), p("y")), Fact::Moved(p(r"sloučená\in.txt"), p("z")), Fact::DirGone(p("sloučená"))],
+        ..Default::default()
+    };
+    assert_eq!(clip::stayed(&cut, &r), [p("b.txt")]);
+    assert_eq!(clip::stayed(&cut, &Report::default()), cut);
+}
+
+#[test]
+fn a_slow_copy_gives_way_to_a_newer_one() {
+    let b = Bench::new("copies");
+    let seq = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    let first = copy_begins(&b.app);
+    assert!(copy_is_last(first, seq));
+    assert!(!copy_is_last(first, seq.wrapping_sub(1)), "another program copied something");
+    let second = copy_begins(&b.app);
+    assert!(!copy_is_last(first, seq) && copy_is_last(second, seq));
+}
