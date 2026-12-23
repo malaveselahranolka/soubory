@@ -269,7 +269,9 @@ pub fn parts(app: &App) -> Parts {
 }
 
 pub fn edit_rect(app: &App) -> Rect {
-    parts(app).field
+    let f = parts(app).field;
+    // On glass the text box is as high as its text and in the middle of its capsule.
+    if app.theme.glass.is_some() { f.center(f.w, 18.0) } else { f }
 }
 
 /// The visible rows: label and whether Enter runs it (for screen readers).
@@ -292,8 +294,15 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
     let parts = parts(app);
     let card = parts.card;
     crate::paint::popover(c, t, card);
+    if t.glass.is_some() {
+        // A solid field of its own: the text box in it cannot be see-through.
+        let f = Rect::new(card.x + 6.0, card.y + 6.0, card.w - 12.0, FIELD - 12.0);
+        c.round(f, f.h / 2.0, crate::win::field_ground(t, t.card));
+        c.round_stroke(f, f.h / 2.0, t.edge, 0.0);
+    } else {
+        c.hline(card.x, card.r(), card.y + FIELD, t.edge);
+    }
     c.icon(crate::paint::g::SEARCH, crate::phosphor::Weight::Bold, Rect::new(card.x + 14.0, card.y, 20.0, FIELD), 14.0, t.ink3);
-    c.hline(card.x, card.r(), card.y + FIELD, t.edge);
     if p.shown.is_empty() {
         let r = Rect::new(card.x + 16.0, card.y + FIELD + 6.0, card.w - 32.0, ROW);
         c.text("Žádný příkaz neodpovídá", r, Font::Body, t.ink3, Align::Start);
@@ -304,9 +313,9 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         let Some(item) = p.shown.get(i).and_then(|&j| p.all.get(j)) else { break };
         let on = i == p.sel;
         if on {
-            c.round(*r, 6.0, t.accent);
+            c.round(*r, t.round(6.0, 20.0), t.accent);
         } else if app.hover == Hit::Palette(k) {
-            c.round(*r, 6.0, t.hover);
+            c.round(*r, t.round(6.0, 20.0), t.hover);
         }
         let (ink, ink2) = if on { (t.on_accent, t.on_accent) } else { (t.ink, t.ink3) };
         let text = r.inset(10.0, 0.0);
