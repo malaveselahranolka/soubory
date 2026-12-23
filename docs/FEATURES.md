@@ -101,7 +101,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | Keys | What they do |
 |---|---|
 | Ctrl+D; Ctrl+1–5; Ctrl+I | fm's own, different from Explorer: duplicate; icons, list, columns, gallery, tiles; properties |
-| Backspace, Alt+←, Alt+→, Alt+↑ or Ctrl+↑ | Back, Back, Forward, Up (also Ctrl+[ and Ctrl+] where the keyboard has them, and the browser keys) |
+| Backspace, Alt+←, Alt+→, Alt+↑ or Ctrl+↑ | Back, Back, Forward, Up (an Up arrow in the toolbar is an option in Nastavení › Vzhled; also Ctrl+[ and Ctrl+] where the keyboard has them, and the browser keys) |
 | F4, Alt+D, Ctrl+L, Ctrl+Shift+G | Address (F4 with the ones used before) |
 | F3, Ctrl+F, Ctrl+E; Ctrl+Shift+F | Search; search starting in the other scope than last time |
 | F6, Shift+F6 | Items → address → sidebar → search and back |
