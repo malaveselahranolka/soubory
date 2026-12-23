@@ -375,6 +375,8 @@ pub fn list(owner: HWND, id: &ShellId, hidden: bool) -> std::result::Result<Vec<
 
 struct Listed {
     id: ShellId,
+    /// Which listing this is ([`crate::app::Tab::shell_req`]).
+    req: u64,
     result: std::result::Result<Vec<Entry>, String>,
 }
 
@@ -626,10 +628,13 @@ pub fn start_list(app: &mut App) {
     let Loc::Shell { id, .. } = app.tab().loc.clone() else { return };
     let hidden = app.prefs.show_hidden;
     let hwnd = app.hwnd.0 as usize;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let req = LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    app.tab_mut().shell_req = req;
     if app.offscreen {
         let r = list(HWND::default(), &id, hidden);
         learn(&id);
-        finish(app, Listed { id, result: r });
+        finish(app, Listed { id, req, result: r });
         return;
     }
     // No window yet: open_window lists again once it exists.
@@ -641,12 +646,27 @@ pub fn start_list(app: &mut App) {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let result = list(HWND(hwnd as *mut c_void), &id, hidden);
         learn(&id);
-        let b = Box::into_raw(Box::new(Listed { id, result }));
+        #[cfg(debug_assertions)]
+        fake_slow();
+        let b = Box::into_raw(Box::new(Listed { id, req, result }));
         if PostMessageW(Some(HWND(hwnd as *mut c_void)), crate::win::WM_APP_SHELLLIST, WPARAM(0), LPARAM(b as isize)).is_err() {
             drop(Box::from_raw(b));
         }
         CoUninitialize();
     });
+}
+
+/// Debug builds: FM_FAKE_SLOW_PLACE=3000, the first shell place listed takes so many ms.
+#[cfg(debug_assertions)]
+fn fake_slow() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    if let Some(ms) = std::env::var("FM_FAKE_SLOW_PLACE").ok().and_then(|v| v.parse().ok()) {
+        let mut first = false;
+        ONCE.call_once(|| first = true);
+        if first {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
 }
 
 pub fn message(app: &mut App, l: LPARAM) {
@@ -663,8 +683,9 @@ fn finish(app: &mut App, listed: Listed) {
             t.stale = true;
         }
     }
-    let same = matches!(&app.tab().loc, Loc::Shell { id, .. } if *id == listed.id);
-    if !same {
+    // An older listing may take longer than the one after it: what it read is gone by now.
+    let wanted = app.tab().shell_req == listed.req && matches!(&app.tab().loc, Loc::Shell { id, .. } if *id == listed.id);
+    if !wanted {
         return;
     }
     // Not under a press or band (their rows would change): flush_deferred lists again.

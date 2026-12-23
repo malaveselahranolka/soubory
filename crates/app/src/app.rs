@@ -133,6 +133,8 @@ pub struct Tab {
     pub first_on_load: bool,
     /// The listing under way for this tab; a reply to any other request is old news.
     pub req: Option<ListReq>,
+    /// The same for a shell place (shellns.rs): the number of its newest listing.
+    pub shell_req: u64,
     /// Something changed while `req` was running: list once more after it.
     pub again: bool,
     /// The drive or share is stuck with another reader; listed once it answers (roots_answered).
@@ -202,6 +204,7 @@ impl Tab {
             rename_on_load: false,
             first_on_load: false,
             req: None,
+            shell_req: 0,
             again: false,
             waiting: false,
             since: None,
