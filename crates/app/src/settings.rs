@@ -307,7 +307,6 @@ fn parts(app: &App) -> Parts {
     let (Some(s), Some(g)) = (&app.settings, app.gfx()) else { return out };
     let (x, w) = (view.x + 12.0, view.w - 12.0 - PAD);
     let mut y = view.y + 4.0;
-    let y0 = y;
     for r in rows(app, s) {
         let at = y - s.scroll;
         if let Ctl::Looks(_) = r.ctl {
@@ -355,7 +354,8 @@ fn parts(app: &App) -> Parts {
         out.rows.push(RowParts { row, ctl, parts: segs, title: Rect::new(x, text_y, tw, th), note: Rect::new(x, text_y + th + 1.0, tw, nh) });
         y += h;
     }
-    out.height = y - y0 + 12.0;
+    // The last row has its own space below; more of it gave the longest page a scroll bar for nothing.
+    out.height = y - view.y;
     out
 }
 
@@ -793,6 +793,26 @@ mod tests {
                 if r.b() < parts(&app).view.b() && role != Role::Text {
                     assert_eq!(hit(&app, r.cx(), r.cy()), Hit::Settings(code), "{name}");
                 }
+            }
+        }
+    }
+
+    /// A page scrolls when a part of it is out of sight, not for a few pixels of nothing.
+    #[test]
+    fn no_page_has_a_scroll_bar_for_nothing() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        for look in [Look::Classic, Look::Glass] {
+            app.prefs.style.look = look;
+            for page in 0..PAGES.len() {
+                app.settings = Some(Settings { page, focus: None, scroll: 0.0, default: false, autostart: false });
+                let p = parts(&app);
+                assert_eq!(p.card.h, H);
+                let over = max_scroll(&p);
+                assert!(over == 0.0 || over > 24.0, "{look:?}, {}: {over}", PAGES[page]);
             }
         }
     }
