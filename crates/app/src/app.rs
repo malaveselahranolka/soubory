@@ -83,6 +83,54 @@ pub struct Note {
     pub at: Instant,
 }
 
+/// A place in a tab's history, as it was left.
+#[derive(Clone)]
+pub struct Step {
+    pub loc: Loc,
+    at: At,
+    /// How it was shown, where the place itself opens otherwise: walked to in Columns, sorted results.
+    look: Option<crate::viewstore::Look>,
+    by_rank: bool,
+    closed: std::collections::HashSet<String>,
+    /// The columns to the left of it.
+    chain: Vec<PathBuf>,
+}
+
+/// Where in a list the user was. Set back once the list is there (App::come_back).
+#[derive(Clone, Default)]
+pub struct At {
+    /// The focused item: names repeat in search results and in the Recycle Bin.
+    item: Option<(Option<crate::shellns::ShellId>, std::ffi::OsString)>,
+    scroll: f32,
+}
+
+impl At {
+    pub fn find(&self, v: &[Entry]) -> Option<usize> {
+        let (shell, id) = self.item.as_ref()?;
+        v.iter().position(|e| e.shell == *shell && e.id() == id).or_else(|| v.iter().position(|e| e.id() == id))
+    }
+}
+
+impl Step {
+    pub fn of(t: &Tab) -> Step {
+        let look = crate::viewstore::Look::of(t);
+        // Left before its list came: what was to be set back in it still is.
+        let at = t.back.clone().unwrap_or_else(|| At { item: t.sel.focus.and_then(|i| t.entries.get(i)).map(|e| (e.shell.clone(), e.id().to_os_string())), scroll: t.scroll });
+        let chain = if t.cols_left.is_empty() { t.chain.clone() } else { t.cols_left.iter().map(|p| p.dir.clone()).collect() };
+        Step { loc: t.loc.clone(), at, look: Some(look).filter(|l| *l != crate::viewstore::look(&t.loc)), by_rank: t.by_rank, closed: t.closed.clone(), chain }
+    }
+
+    pub fn look(&self) -> crate::viewstore::Look {
+        self.look.clone().unwrap_or_else(|| crate::viewstore::look(&self.loc))
+    }
+
+    /// The tab is at `loc` again: as it was left.
+    pub fn put(self, t: &mut Tab) {
+        self.look().put(t);
+        (t.by_rank, t.closed, t.chain, t.back) = (self.by_rank, self.closed, self.chain, Some(self.at));
+    }
+}
+
 pub struct Tab {
     pub loc: Loc,
     pub entries: Vec<Entry>,
@@ -91,7 +139,9 @@ pub struct Tab {
     pub scroll: f32,
     /// List view: sideways scroll when the columns are wider than the window.
     pub scroll_x: f32,
-    pub hist: History<(Loc, Option<String>)>,
+    pub hist: History<Step>,
+    /// Where the user was in this list when they left it.
+    pub back: Option<At>,
     pub view: View,
     pub sort: SortKey,
     pub asc: bool,
@@ -104,6 +154,10 @@ pub struct Tab {
     pub cols_left: Vec<crate::views::Pane>,
     /// Column view: contents of the folder selected in the active column.
     pub col_right: Option<crate::views::Pane>,
+    /// The left columns to build when the place is next shown in Columns.
+    pub chain: Vec<PathBuf>,
+    /// The other columns' order, while the active one has its own (viewstore::own_order).
+    pub shared: Option<(SortKey, bool)>,
     /// Column view: horizontal scroll.
     pub col_scroll: f32,
     /// Search results in relevance order until a column header is clicked.
@@ -178,6 +232,7 @@ impl Tab {
             scroll: 0.0,
             scroll_x: 0.0,
             hist: History::default(),
+            back: None,
             view,
             sort: SortKey::Name,
             asc: true,
@@ -187,6 +242,8 @@ impl Tab {
             loaded_at: None,
             cols_left: Vec::new(),
             col_right: None,
+            chain: Vec::new(),
+            shared: None,
             col_scroll: 0.0,
             by_rank: true,
             loading: false,
@@ -237,7 +294,7 @@ impl Tab {
         // A relevance-ordered search keeps its own order; only the groups move.
         let ranked = matches!(self.loc, Loc::Search { .. }) && self.by_rank;
         if !ranked {
-            crate::listsort::sort_in(&mut self.entries, &dir, self.sort, self.asc, folders_first);
+            crate::listsort::Order::of(self, folders_first).sort(&mut self.entries, &dir);
         }
         groups::apply(self, folders_first);
         let pos: std::collections::HashMap<_, usize> = self.entries.iter().enumerate().map(|(i, e)| (id(e), i)).collect();
@@ -255,6 +312,12 @@ impl Tab {
         for g in self.groups.iter().filter(|g| g.closed) {
             self.sel.deselect(g.start..(g.start + g.len).min(self.entries.len()));
         }
+    }
+
+    /// Rows of a folder that stay on screen after the tab has left it.
+    pub fn full_paths(&mut self) {
+        let dir = self.dir();
+        self.entries.iter_mut().filter(|e| e.shell.is_none()).for_each(|e| e.full = Some(e.path_in(&dir)));
     }
 
     pub fn focused_name(&self) -> Option<String> {
@@ -835,6 +898,7 @@ impl App {
         let at = |i: usize| old.get(i).map(Entry::id);
         let keep: std::collections::HashSet<&std::ffi::OsStr> = self.tab().sel.indices().into_iter().filter_map(at).collect();
         let focus_id = self.tab().sel.focus.and_then(at);
+        let was = self.tab().sel.focus.filter(|_| focus_id.is_some() && select.is_none());
         let t = &mut self.tabs[self.cur];
         t.error = None;
         t.since = None;
@@ -878,7 +942,7 @@ impl App {
                     crate::search::known_sizes(&mut v, &t.dir());
                 }
                 if ready.is_none() {
-                    crate::listsort::sort_in(&mut v, &t.dir(), t.sort, t.asc, folders_first);
+                    crate::listsort::Order::of(t, folders_first).sort(&mut v, &t.dir());
                 }
                 t.entries = v;
                 crate::search::narrow(t);
@@ -929,6 +993,10 @@ impl App {
         }
         t.loaded_at = Some(Instant::now());
         self.relayout();
+        if self.tab().error.is_none() {
+            self.come_back();
+            self.stay_near(was);
+        }
         if self.tab().view == View::Columns {
             crate::views::sync_columns(self);
         }
@@ -953,6 +1021,28 @@ impl App {
         }
     }
 
+    /// The list of a place the user returned to is there: the same item, the same rows on screen.
+    pub(crate) fn come_back(&mut self) {
+        let t = self.tab_mut();
+        let Some(at) = t.back.take() else { return };
+        t.scroll = at.scroll;
+        if let Some(i) = at.find(&t.entries) {
+            t.sel.select_only(i);
+        }
+        self.clamp_scroll();
+        self.reveal_focus();
+    }
+
+    /// The focused item is gone from the list (`was`: its place): the keyboard goes on from the
+    /// one that took it, not from the top.
+    pub(crate) fn stay_near(&mut self, was: Option<usize>) {
+        let n = self.tab().entries.len();
+        let Some(i) = was.filter(|_| n > 0 && self.tab().sel.focus.is_none()).map(|i| i.min(n - 1)) else { return };
+        let i = if self.shown_groups().is_empty() { Some(i) } else { self.geo().open_item(i, true).or_else(|| self.geo().open_item(i, false)) };
+        let t = self.tab_mut();
+        (t.sel.focus, t.sel.anchor) = (i, i);
+    }
+
     /// A saved search. The search field shows its text (reload syncs it). A scoped one offers
     /// its folder in the scope bar, and clearing the field goes to that folder; an unscoped one
     /// returns to where the user was (search::landed).
@@ -967,10 +1057,16 @@ impl App {
             fsys::retry(p);
         }
         let t = self.tab_mut();
+        if matches!(loc, Loc::Search { .. } | Loc::Shell { .. }) {
+            // The rows stay until the new ones come: they still know where they are.
+            t.full_paths();
+            t.sel = Selection::new(t.entries.len());
+        }
         t.loc = loc;
         crate::viewstore::enter(t, true);
         crate::search::landed(t);
         t.scroll = 0.0;
+        t.back = None;
         t.pending_select = None;
         t.rename_on_load = false;
         t.first_on_load = false;
@@ -992,11 +1088,18 @@ impl App {
             }
             return;
         }
-        let from = (t.loc.clone(), t.focused_name());
+        let from = Step::of(t);
         t.hist.push(from);
-        self.enter(loc);
-        crate::views::reset_columns(self);
-        self.reload(select.as_deref());
+        if crate::views::step_to(self, &loc) {
+            // The column has its own selection; only another item needs it listed.
+            if select.is_some() && self.tab().focused_name() != select {
+                self.reload(select.as_deref());
+            }
+        } else {
+            self.enter(loc);
+            crate::views::reset_columns(self);
+            self.reload(select.as_deref());
+        }
         self.focus = Focus::Content;
         self.invalidate();
     }
@@ -1014,13 +1117,22 @@ impl App {
         // Mouse Back button, UIA: no click took focus from an open rename field.
         crate::win::end_rename(self);
         let t = self.tab_mut();
-        if let Some((loc, sel)) = t.hist.travel(back, n, (t.loc.clone(), t.focused_name())) {
-            if crate::views::step_to(self, &loc) {
+        if let Some(step) = t.hist.travel(back, n, Step::of(t)) {
+            if step.look().view == View::Columns && crate::views::step_to(self, &step.loc) {
+                // A column that was only passed on the way has nothing selected of its own.
+                if self.tab().sel.focus.is_none() {
+                    self.tab_mut().back = Some(step.at);
+                    if !self.tab().loading {
+                        self.come_back();
+                        crate::views::sync_columns(self);
+                    }
+                }
                 return;
             }
-            self.enter(loc);
+            self.enter(step.loc.clone());
             crate::views::reset_columns(self);
-            self.reload(sel.as_deref());
+            step.put(self.tab_mut());
+            self.reload(None);
             self.invalidate();
         }
     }
@@ -1151,13 +1263,21 @@ impl App {
 
     pub fn set_view(&mut self, v: View) {
         crate::win::end_rename(self);
-        let shows_groups = |t: &Tab| t.group != GroupKey::None && t.view.shows_groups();
-        let before = shows_groups(self.tab());
-        self.tab_mut().view = v;
-        self.tab_mut().scroll = 0.0;
+        let (first, own) = (self.prefs.folders_first, self.pick.is_none());
+        let t = self.tab_mut();
+        let before = crate::listsort::Order::of(t, first);
+        if t.view == View::Columns {
+            t.chain = t.cols_left.iter().map(|p| p.dir.clone()).collect();
+            if v != t.view && own && t.loc.folder().is_some() {
+                // The order was the columns' common one: the folder's own is not lost for it.
+                crate::viewstore::look(&t.loc).put(t);
+            }
+        }
+        t.view = v;
+        t.scroll = 0.0;
         crate::viewstore::record(self);
         crate::views::reset_columns(self);
-        if before != shows_groups(self.tab()) {
+        if before != crate::listsort::Order::of(self.tab(), first) {
             // Columns and gallery show the plain sort order, icons and list the grouped one.
             self.reload_and_reveal();
         }
@@ -1750,6 +1870,228 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(locs, [root.clone(), root.join("a"), root.join("b"), root.join("c")]);
         assert_eq!(app.cur, 3);
+    }
+
+    /// A tree of its own, a window's tab in it, and helpers for the steps below.
+    struct Walk(PathBuf, App);
+    impl Walk {
+        fn new(name: &str, files: &[(&str, u64)]) -> Walk {
+            let root = std::env::temp_dir().join(format!("fm-nav-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            for (f, days) in files {
+                let p = root.join(f);
+                let at = std::time::SystemTime::now() - Duration::from_secs(days * 86_400);
+                // "x/" is a folder; it is dated after what is put in it.
+                if f.ends_with('/') {
+                    std::fs::create_dir_all(&p).unwrap();
+                } else {
+                    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    std::fs::write(&p, "x").unwrap();
+                }
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new().write(true).custom_flags(0x0200_0000).open(&p).unwrap().set_modified(at).unwrap();
+            }
+            crate::viewstore::fake_places(&root);
+            let mut app = App::new(Loc::Folder(root.clone()));
+            app.offscreen = true;
+            app.reload(None);
+            Walk(root, app)
+        }
+        fn at(&self, p: &str) -> Loc {
+            Loc::Folder(if p.is_empty() { self.0.clone() } else { self.0.join(p) })
+        }
+        fn go(&mut self, p: &str) {
+            let l = self.at(p);
+            self.1.go(l);
+        }
+        fn select(&mut self, name: &str) {
+            let i = self.1.tab().entries.iter().position(|e| e.name == name).unwrap();
+            self.1.tab_mut().sel.select_only(i);
+            crate::views::sync_columns(&mut self.1);
+        }
+        fn names(&self) -> Vec<&str> {
+            self.1.tab().entries.iter().map(|e| e.name.as_str()).collect()
+        }
+        fn left(&self) -> Vec<String> {
+            self.1.tab().cols_left.iter().map(|p| p.dir.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        }
+        fn order(&self) -> (SortKey, bool, GroupKey) {
+            (self.1.tab().sort, self.1.tab().asc, self.1.tab().group)
+        }
+    }
+    impl Drop for Walk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const NEWEST: (SortKey, bool, GroupKey) = (SortKey::Modified, false, GroupKey::Modified);
+    const BY_NAME: (SortKey, bool, GroupKey) = (SortKey::Name, true, GroupKey::None);
+
+    #[test]
+    fn the_newest_is_on_top_however_the_place_is_entered() {
+        let mut w = Walk::new("newest", &[
+            ("Downloads/zzz-new.txt", 0), ("Downloads/bbb-year.txt", 400), ("Downloads/old/x.txt", 0), ("Downloads/old/", 2000), ("Downloads/new/x.txt", 0), ("Downloads/new/", 0),
+            ("Pictures/Screenshots/zzz-new.png", 0), ("Pictures/Screenshots/aaa-old.png", 300), ("Pictures/Screenshots/old/", 2000), ("plain/b.txt", 1), ("plain/a.txt", 2),
+        ]);
+        let grouped = ["new", "zzz-new.txt", "bbb-year.txt", "old"];
+        // From a list, and Back and Forward.
+        w.go("Downloads");
+        assert_eq!((w.order(), w.names()), (NEWEST, grouped.to_vec()), "folders first inside a date");
+        w.go("plain");
+        assert_eq!(w.order(), BY_NAME);
+        w.1.back();
+        assert_eq!((w.order(), w.names()), (NEWEST, grouped.to_vec()));
+        // From Columns: by a jump, through the parent's column and back by Alt+Up. No groups are
+        // shown there, so the newest is above the folders.
+        w.go("plain");
+        w.1.set_view(View::Columns);
+        w.go("Downloads");
+        fn flat(w: &Walk) -> (bool, Vec<&str>, SortKey, bool) {
+            (w.1.tab().view == View::Columns, w.names()[2..].to_vec(), w.1.tab().sort, w.1.tab().asc)
+        }
+        let want = (true, vec!["bbb-year.txt", "old"], SortKey::Modified, false);
+        assert_eq!(flat(&w), want);
+        w.go("");
+        assert_eq!(w.order().0, SortKey::Name);
+        w.select("Downloads");
+        assert_eq!(w.1.tab().col_right.as_ref().unwrap().entries.last().unwrap().name, "old", "the next column too");
+        assert!(crate::views::column_right(&mut w.1, true));
+        assert_eq!(flat(&w), want);
+        w.select("new");
+        assert!(crate::views::column_right(&mut w.1, true));
+        assert_eq!(w.order().0, SortKey::Name, "folders in it do not take its order over");
+        w.1.up();
+        assert_eq!(flat(&w), want);
+        // Shown as a list again it is grouped, and that is what is remembered.
+        w.1.set_view(View::List);
+        assert_eq!((w.order(), w.names()), (NEWEST, grouped.to_vec()));
+        w.go("plain");
+        w.1.set_view(View::List);
+        assert_eq!((w.order(), w.names()), (BY_NAME, vec!["a.txt", "b.txt"]), "nor do others");
+        w.go("Downloads");
+        assert_eq!(w.order(), NEWEST);
+        // A new tab.
+        let l = w.at("Downloads");
+        w.1.new_tab(l);
+        assert_eq!((w.order(), w.names()), (NEWEST, grouped.to_vec()));
+        // Screenshots: the newest even above folders. The user's own order there still wins.
+        w.go("Pictures/Screenshots");
+        assert_eq!(w.names(), ["zzz-new.png", "aaa-old.png", "old"]);
+        w.1.sort_by(SortKey::Name, true);
+        assert_eq!(w.names(), ["old", "aaa-old.png", "zzz-new.png"]);
+        // The Recycle Bin (its list comes from the shell: only the order it asks for).
+        if let Some(bin) = crate::shellns::recycle_bin() {
+            let mut t = Tab::new(bin, View::List);
+            crate::viewstore::enter(&mut t, true);
+            let mut v = vec![Entry { is_dir: true, modified: 1, ..test_entry("old") }, Entry { modified: 2, ..test_entry("new") }];
+            crate::listsort::Order::of(&t, true).sort(&mut v, Path::new(""));
+            assert_eq!(v[0].name, "new");
+        }
+    }
+
+    #[test]
+    fn back_brings_the_list_as_it_was_left() {
+        let files: Vec<String> = (100..400).map(|i| format!("many/d{i}/")).collect();
+        let files: Vec<(&str, u64)> = files.iter().map(|f| (f.as_str(), 0)).chain([("empty/", 0)]).collect();
+        let mut w = Walk::new("back", &files);
+        w.go("many");
+        w.select("d250");
+        w.1.tab_mut().scroll = 3700.0;
+        w.1.go(Loc::Folder(w.0.join("many/d250")));
+        assert_eq!((w.1.tab().scroll, w.1.tab().sel.focus), (0.0, None));
+        w.1.back();
+        assert_eq!((w.1.tab().scroll, w.1.tab().focused_name().as_deref()), (3700.0, Some("d250")));
+        w.1.forward();
+        w.1.back();
+        assert_eq!(w.1.tab().scroll, 3700.0);
+        // Left before it was listed: still remembered.
+        let l = w.at("empty");
+        w.1.go(l);
+        w.1.tab_mut().back = Some(At { item: None, scroll: 5.0 });
+        assert_eq!(Step::of(w.1.tab()).at.scroll, 5.0);
+    }
+
+    #[test]
+    fn columns_stay_when_a_folder_in_them_is_opened() {
+        let mut w = Walk::new("columns", &[("a/x/y/deep.txt", 0), ("a/z.txt", 0), ("b/", 0)]);
+        w.1.set_view(View::Columns);
+        let root = w.0.file_name().unwrap().to_string_lossy().into_owned();
+        w.select("a");
+        w.1.open_selection();
+        assert_eq!((w.1.tab().loc.clone(), w.left()), (w.at("a"), vec![root.clone()]));
+        w.select("x");
+        w.1.open_selection();
+        assert_eq!((w.1.tab().loc.clone(), w.left()), (w.at("a/x"), vec![root.clone(), "a".into()]));
+        w.1.up();
+        assert_eq!((w.left(), w.1.tab().focused_name().as_deref()), (vec![root.clone()], Some("x")));
+        // Another view and back.
+        w.1.set_view(View::List);
+        assert!(w.left().is_empty());
+        w.1.set_view(View::Columns);
+        assert_eq!(w.left(), [root.clone()]);
+        assert_eq!(w.1.tab().cols_left[0].sel.first().map(|i| w.1.tab().cols_left[0].entries[i].name.clone()).as_deref(), Some("a"));
+        // A search from the middle, and a place shown its own way: Back is to the same columns.
+        crate::search::typed(&mut w.1, "z");
+        assert_eq!(w.1.tab().view, View::List);
+        crate::search::leave(&mut w.1);
+        assert_eq!((w.1.tab().view, w.left()), (View::Columns, vec![root.clone()]));
+        w.1.go(Loc::Computer);
+        assert_eq!(w.1.tab().view, View::Tiles);
+        w.1.back();
+        assert_eq!((w.1.tab().view, w.left(), w.1.tab().focused_name().as_deref()), (View::Columns, vec![root], Some("x")));
+        // A jump elsewhere starts anew.
+        w.go("b");
+        assert!(w.left().is_empty());
+        // Up from the first column, and Back: the column is there, with what was selected in it.
+        w.go("a");
+        w.select("z.txt");
+        w.1.up();
+        w.1.back();
+        assert_eq!((w.1.tab().loc.clone(), w.1.tab().focused_name().as_deref()), (w.at("a"), Some("z.txt")));
+    }
+
+    #[test]
+    fn back_to_results_keeps_their_order_and_the_item() {
+        // The same name in two folders: the one that was opened is selected.
+        let mut w = Walk::new("results", &[("s/found 1/", 1), ("s/found 2/", 2), ("s/found 3/", 3)]);
+        w.go("s");
+        crate::search::typed(&mut w.1, "found");
+        w.1.sort_by(SortKey::Modified, false);
+        assert_eq!(w.names(), ["found 1", "found 2", "found 3"]);
+        w.select("found 2");
+        w.go("s/found 2");
+        w.1.back();
+        let t = w.1.tab();
+        assert_eq!((t.sort, t.asc, t.by_rank, t.focused_name().as_deref()), (SortKey::Modified, false, false, Some("found 2")));
+        let twice = |d: &str| Entry { full: Some(PathBuf::from(format!(r"Q:\{d}\same"))), ..test_entry("same") };
+        let mut t = Tab::new(Loc::Search { text: "same".into(), scope: None }, View::List);
+        t.entries = vec![twice("a"), twice("b")];
+        t.sel = Selection::new(2);
+        t.sel.select_only(1);
+        assert_eq!(Step::of(&t).at.find(&t.entries), Some(1), "by path: names repeat");
+        // Another query starts by relevance again.
+        crate::search::typed(&mut w.1, "");
+        crate::search::typed(&mut w.1, "found");
+        assert!(w.1.tab().by_rank);
+    }
+
+    #[test]
+    fn the_keyboard_stays_where_an_item_disappeared() {
+        let files: Vec<String> = (10..40).map(|i| format!("f{i}.txt")).collect();
+        let mut w = Walk::new("gone", &files.iter().map(|f| (f.as_str(), 0)).collect::<Vec<_>>());
+        let gone = |w: &mut Walk, name: &str| {
+            w.select(name);
+            std::fs::remove_file(w.0.join(name)).unwrap();
+            w.1.reload(None);
+            (w.1.tab().sel.count(), w.1.tab().focused_name())
+        };
+        assert_eq!(gone(&mut w, "f20.txt"), (0, Some("f21.txt".into())));
+        assert_eq!(gone(&mut w, "f39.txt"), (0, Some("f38.txt".into())), "the last one");
+        // Another folder starts with nothing.
+        std::fs::create_dir(w.0.join("d")).unwrap();
+        w.go("d");
+        assert_eq!(w.1.tab().sel.focus, None);
     }
 
     #[test]

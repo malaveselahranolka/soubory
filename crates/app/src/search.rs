@@ -32,6 +32,8 @@ pub struct Find {
     running: Option<Running>,
     /// Everything that matches; the list holds the first LIMIT.
     pub total: usize,
+    /// The list shows this very query's results.
+    listed: bool,
     /// Text narrowing the shown place itself (see [`narrows`]), and all of that place's items.
     pub filter: String,
     pub all: Vec<Entry>,
@@ -574,7 +576,7 @@ pub fn text_of(t: &Tab) -> &str {
 pub fn landed(t: &mut Tab) {
     let from = match &t.loc {
         Loc::Search { scope: Some(s), .. } => Some(Loc::Folder(s.clone())),
-        Loc::Search { .. } => t.hist.entries_back().map(|h| &h.0).find(|l| !matches!(l, Loc::Search { .. })).cloned(),
+        Loc::Search { .. } => t.hist.entries_back().map(|h| &h.loc).find(|l| !matches!(l, Loc::Search { .. })).cloned(),
         _ => None,
     };
     t.find = Find { from, ..Default::default() };
@@ -594,7 +596,8 @@ pub fn typed(app: &mut App, text: &str) {
     if let Loc::Search { scope, .. } = &t.loc {
         let scope = scope.clone();
         app.tab_mut().loc = Loc::Search { text: text.to_string(), scope: contents_scope(app, text, scope) };
-        app.tab_mut().scroll = 0.0;
+        let t = app.tab_mut();
+        (t.scroll, t.back, t.find.listed) = (0.0, None, false);
         run(app);
     } else {
         let from = t.loc.clone();
@@ -608,11 +611,11 @@ pub fn typed(app: &mut App, text: &str) {
 fn begin(app: &mut App, from: Loc, text: String, scope: Option<PathBuf>) {
     let scope = scope.or_else(|| from.folder().filter(|_| !parse_query(&text).content().is_empty()).map(Path::to_path_buf));
     let t = app.tab_mut();
-    // The place's rows stay until the first results: they must still know where they are.
-    let dir = t.dir();
-    t.entries.iter_mut().filter(|e| e.shell.is_none()).for_each(|e| e.full = Some(e.path_in(&dir)));
-    let was = (t.loc.clone(), t.focused_name());
+    let was = crate::app::Step::of(t);
     t.hist.push(was);
+    // The place's rows stay until the first results: they must still know where they are.
+    t.full_paths();
+    t.back = None;
     t.find = Find { from: Some(from), ..Default::default() };
     t.loc = Loc::Search { text, scope };
     crate::viewstore::enter(t, false);
@@ -645,8 +648,10 @@ pub fn leave(app: &mut App) {
         return;
     }
     let from = t.find.from.clone().unwrap_or(Loc::Computer);
-    if t.hist.entries_back().next().is_some_and(|h| h.0 == from) {
-        app.back();
+    // Past other searches as well: the place is then as it was left.
+    let searches = t.hist.entries_back().take_while(|h| matches!(h.loc, Loc::Search { .. })).count();
+    if t.hist.entries_back().nth(searches).is_some_and(|h| h.loc == from) {
+        app.travel(true, searches + 1);
     } else {
         app.go(from);
     }
@@ -686,7 +691,7 @@ fn put(app: &mut App, v: Vec<Entry>) {
     let keep: Vec<_> = t.sel.indices().into_iter().filter_map(|i| t.entries.get(i).map(id)).collect();
     let focus = t.sel.focus.and_then(|i| t.entries.get(i)).map(id);
     t.entries = v;
-    fsys::sort(&mut t.entries, t.sort, t.asc, folders_first);
+    crate::listsort::Order::of(t, folders_first).sort(&mut t.entries, Path::new(""));
     crate::groups::apply(t, folders_first);
     t.icon_idx = vec![i32::MIN; t.entries.len()];
     t.sel = crate::sel::Selection::new(t.entries.len());
@@ -1085,6 +1090,7 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
         .into_iter()
         .filter_map(|i| t.entries.get(i).and_then(|e| e.full.clone()))
         .collect();
+    let was = t.sel.focus.filter(|_| std::mem::replace(&mut t.find.listed, true));
     let focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.full.clone());
     t.entries = entries;
     crate::groups::apply(t, folders_first);
@@ -1105,6 +1111,14 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
         t.sel.anchor = Some(i);
     }
     app.clamp_scroll();
+    app.stay_near(was);
+    let t = app.tab_mut();
+    if t.sel.focus.is_some() || t.scroll != 0.0 {
+        // The user is somewhere in these results already.
+        t.back = None;
+    } else if !walking(t) || t.back.as_ref().is_some_and(|b| b.find(&t.entries).is_some()) {
+        app.come_back();
+    }
     if std::mem::take(&mut app.tab_mut().reveal_on_load) {
         app.reveal_focus();
     }

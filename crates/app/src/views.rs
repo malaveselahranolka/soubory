@@ -27,16 +27,19 @@ pub struct Pane {
     pub due: bool,
     /// How long its last listing took.
     pub took: Duration,
+    /// Selected once it is listed: the next column's folder, in a chain built anew.
+    want: Option<String>,
 }
 
 impl Pane {
     fn new(dir: PathBuf) -> Pane {
-        Pane { dir, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, took: Duration::ZERO }
+        Pane { dir, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, took: Duration::ZERO, want: None }
     }
 
     /// The listing came: selection by name and scroll stay.
     fn take(&mut self, app: &App, listed: std::io::Result<Vec<Entry>>) {
         let selected = self.sel.first().and_then(|i| self.entries.get(i)).map(|e| e.name.clone());
+        let want = self.want.take();
         (self.since, self.waiting, self.error) = (None, false, None);
         self.entries = match listed {
             Ok(mut v) => {
@@ -45,7 +48,9 @@ impl Pane {
                 }
                 crate::search::known_sizes(&mut v, &self.dir);
                 let t = app.tab();
-                crate::listsort::sort_in(&mut v, &self.dir, t.sort, t.asc, app.prefs.folders_first);
+                let by = crate::viewstore::own_order(&self.dir).or(t.shared).unwrap_or((t.sort, t.asc));
+                let first = app.prefs.folders_first && !crate::viewstore::newest_first(&Loc::Folder(self.dir.clone()), by, false);
+                crate::listsort::sort_in(&mut v, &self.dir, by.0, by.1, first);
                 v
             }
             Err(e) => {
@@ -55,8 +60,13 @@ impl Pane {
         };
         let n = self.entries.len();
         self.sel = Selection::new(n);
-        if let Some(i) = selected.and_then(|s| self.entries.iter().position(|e| e.name == s)) {
+        if let Some(i) = selected.or(want.clone()).and_then(|s| self.entries.iter().position(|e| e.name == s)) {
             self.sel.select_only(i);
+            if want.is_some() {
+                // A row further down is brought to the middle.
+                let y = i as f32 * row_h();
+                self.scroll = if y + row_h() > app.lay.body.h { y - app.lay.body.h / 2.0 } else { 0.0 };
+            }
         }
         self.icon_idx = vec![i32::MIN; n];
         self.scroll = self.scroll.clamp(0.0, (column_height(n) - app.lay.body.h).max(0.0));
@@ -249,6 +259,13 @@ pub fn sync_columns(app: &mut App) {
     if app.tab().view != View::Columns {
         return;
     }
+    let t = app.tab_mut();
+    let chain = std::mem::take(&mut t.chain);
+    if t.cols_left.is_empty() && chain.last().is_some_and(|l| t.loc.folder().and_then(Path::parent) == Some(l)) {
+        let next = chain.iter().skip(1).cloned().chain([t.dir()]);
+        t.cols_left = chain.iter().zip(next).map(|(d, n)| Pane { want: n.file_name().map(|n| n.to_string_lossy().into_owned()), ..Pane::new(d.clone()) }).collect();
+        load_panes(app);
+    }
     let t = app.tab();
     let idx = t.sel.indices();
     let want = (idx.len() == 1)
@@ -299,6 +316,7 @@ fn take_active(app: &mut App) -> Pane {
         waiting: std::mem::take(&mut t.waiting),
         due: std::mem::take(&mut t.again) || sorting,
         took: t.took,
+        want: None,
     }
 }
 
@@ -314,7 +332,12 @@ fn set_active(app: &mut App, p: Pane) {
     t.again = p.due && p.req != 0;
     t.took = p.took;
     t.pending_select = None;
+    t.back = None;
     (t.pending_list, t.pending_order) = (None, None);
+    let others = t.shared.take().unwrap_or((t.sort, t.asc));
+    let own = crate::viewstore::own_order(&p.dir);
+    t.shared = own.map(|_| others);
+    (t.sort, t.asc) = own.unwrap_or(others);
     t.loc = Loc::Folder(p.dir);
     t.entries = p.entries;
     t.groups.clear();
@@ -336,12 +359,13 @@ fn remember(app: &mut App) {
     thread_local!(static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
     if !LAST.replace(Some(Instant::now())).is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
         let t = app.tab_mut();
-        let from = (t.loc.clone(), t.focused_name());
+        let from = crate::app::Step::of(t);
         t.hist.push(from);
     }
 }
 
-/// Back or Forward to a folder that is one of the columns: that column becomes the active one.
+/// Back, Forward, up, or opening a folder that is one of the columns: that column becomes the
+/// active one and the others stay.
 pub fn step_to(app: &mut App, loc: &Loc) -> bool {
     let (Some(p), View::Columns) = (loc.folder(), app.tab().view) else { return false };
     if let Some(k) = app.tab().cols_left.iter().position(|c| c.dir == p) {
@@ -351,6 +375,7 @@ pub fn step_to(app: &mut App, loc: &Loc) -> bool {
     } else {
         return false;
     }
+    sync_columns(app);
     app.invalidate();
     true
 }
