@@ -636,7 +636,8 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
         let ink = if selected && hc { t.on_accent } else { t.ink };
         let inset = crate::tree::indent(row, r.w);
         match row {
-            Row::Note { text, .. } => c.text(text, Rect::new(r.x + 36.0 + inset, r.y, r.w - 44.0 - inset, r.h), Font::Side, t.ink3, Align::Start),
+            // Glass over some desktops leaves `ink3` too weak for text here.
+            Row::Note { text, .. } => c.text(text, Rect::new(r.x + 36.0 + inset, r.y, r.w - 44.0 - inset, r.h), Font::Side, if t.glass.is_some() { t.ink2 } else { t.ink3 }, Align::Start),
             Row::Spacer => {}
             Row::Divider => c.hline(r.x + 16.0, r.r() - 16.0, c.px(r.cy()), t.edge),
             Row::Tag(i) => {

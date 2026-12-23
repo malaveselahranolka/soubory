@@ -498,7 +498,7 @@ mod tests {
                     check("the picked tab", over(lifted(&t), sheet), &[("ink", t.ink, 4.5)]);
                     check("an inactive selection", over(t.sel_inactive, sheet), &[("ink", t.ink, 4.5)]);
                     check("a button on the sheet", over(g.control, sheet), &[("ink", t.ink, 4.5)]);
-                    check("the sidebar", panel, &[("ink", t.ink, 4.5), ("ink2", t.ink2, 3.0), ("ink3", t.ink3, 3.0), ("accent", t.accent_glyph, 3.0)]);
+                    check("the sidebar", panel, &[("ink", t.ink, 4.5), ("ink2", t.ink2, 4.5), ("ink3", t.ink3, 3.0), ("accent", t.accent_glyph, 3.0)]);
                     check("the picked place", over(place_tint(&t), panel), &[("ink", t.ink, 4.5), ("accent", t.accent_glyph, 3.0)]);
                     check("the toolbar", wash, &[("ink", t.ink, 4.5), ("ink2", t.ink2, 3.0)]);
                     check("a capsule", over(g.control, wash), &[("ink", t.ink, 3.0), ("ink2", t.ink2, 3.0)]);
