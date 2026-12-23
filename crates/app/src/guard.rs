@@ -23,6 +23,29 @@ thread_local! {
     static EXPENDABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// The commands this thread runs. Out of their closures, where a crash would keep them for good
+    /// and fm would never end again.
+    static RUNS: std::cell::RefCell<Vec<crate::win::OpGuard>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `op` until this is dropped or the thread crashes, whichever comes first.
+pub struct Run(());
+
+impl Run {
+    pub fn new(op: crate::win::OpGuard) -> Run {
+        RUNS.with_borrow_mut(|r| r.push(op));
+        Run(())
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let op = RUNS.with_borrow_mut(|r| r.pop());
+        drop(op);
+    }
+}
+
 /// The calling thread serves the shell's menus (shell/host.rs).
 pub fn expendable() {
     EXPENDABLE.with(|e| e.set(true));
@@ -71,6 +94,7 @@ pub fn contain(code: i32, at: *const std::ffi::c_void) {
         let name = module_at(at);
         if foreign(&name) {
             crate::prefs::log(&format!("shell extension crashed: {name} ({code:#x})"));
+            drop(RUNS.take());
             loop {
                 unsafe { Sleep(u32::MAX) };
             }

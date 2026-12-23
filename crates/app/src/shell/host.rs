@@ -255,8 +255,13 @@ fn fake_slow(name: &str) {
     if let Some(ms) = std::env::var(name).ok().and_then(|v| v.parse().ok()) {
         std::thread::sleep(Duration::from_millis(ms));
     }
-    // An extension that crashes: a jump into the header of this library.
-    if let Some(dll) = std::env::var_os("FM_FAKE_CRASH_MENU") {
+    fake_crash("FM_FAKE_CRASH_MENU");
+}
+
+/// Debug builds: an extension that crashes: a jump into the header of the library `name` says.
+#[cfg(debug_assertions)]
+fn fake_crash(name: &str) {
+    if let Some(dll) = std::env::var_os(name) {
         unsafe {
             let m = windows::Win32::System::LibraryLoader::LoadLibraryW(PCWSTR(wide(&dll.to_string_lossy()).as_ptr())).unwrap();
             std::mem::transmute::<*mut c_void, extern "system" fn()>(m.0)();
@@ -373,8 +378,10 @@ impl Menu {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
         }
         self.host.post(Box::new(move || {
-            let _op = op;
+            let _op = crate::guard::Run::new(op);
             host.invoking.store(true, Ordering::SeqCst);
+            #[cfg(debug_assertions)]
+            fake_crash("FM_FAKE_CRASH_COMMAND");
             before();
             let cm = LIVE.with(|v| v.borrow_mut().remove(&session)).unwrap_or_default();
             if let Some((cm, first, _)) = cm.iter().find(|c| id >= c.1 && id <= c.2) {
@@ -390,17 +397,18 @@ impl Menu {
 impl Drop for Menu {
     fn drop(&mut self) {
         if !self.invoked.get() {
-            let id = self.id;
             destroy(self.shown);
-            self.host.post(Box::new(move || {
-                let gone = LIVE.with(|v| v.borrow_mut().remove(&id));
-                drop(gone);
-            }));
         }
-        // Never shown: its items go with it.
-        for f in self.slot.0.lock().unwrap_or_else(|e| e.into_inner()).take().into_iter().flatten() {
-            destroy(f.menu);
-        }
+        // After a menu still being built, whose items nobody shows any more. (A command that runs
+        // took the shell's objects itself.)
+        let (id, slot) = (self.id, self.slot.clone());
+        self.host.post(Box::new(move || {
+            let gone = LIVE.with(|v| v.borrow_mut().remove(&id));
+            drop(gone);
+            for f in slot.0.lock().unwrap_or_else(|e| e.into_inner()).take().into_iter().flatten() {
+                destroy(f.menu);
+            }
+        }));
     }
 }
 
@@ -420,7 +428,7 @@ pub(crate) fn run(f: impl FnOnce(HWND) + Send + 'static) {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
     host.clone().post(Box::new(move || {
-        let _op = op;
+        let _op = crate::guard::Run::new(op);
         host.invoking.store(true, Ordering::SeqCst);
         f(HWND(host.hwnd as *mut c_void));
     }));
