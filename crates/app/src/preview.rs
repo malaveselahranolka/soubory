@@ -55,7 +55,11 @@ pub enum Content {
     Cloud,
     /// The handler did not answer.
     Stuck,
+    /// Marked as coming from the internet: another program's handler does not get it.
+    Internet,
 }
+
+pub const INTERNET: &str = "Soubor je z internetu, náhled se proto neotevírá. Odblokujete ho ve Vlastnostech.";
 
 /// What a file is previewed with, by its type alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -276,6 +280,14 @@ impl Preview {
     /// Gives up a handler that takes too long. True while there is something to watch.
     fn tick(&mut self) -> bool {
         let Some(h) = &self.host else { return false };
+        // Its thread gave up a handler that hung with its file on show, and ended.
+        if h.shared.left.load(SeqCst) {
+            self.host = None;
+            if matches!(self.content, Content::Loading) {
+                self.start();
+            }
+            return true;
+        }
         let Some((since, ext)) = h.shared.busy.lock().unwrap().clone() else { return matches!(self.content, Content::Loading) };
         if since.elapsed() < HANDLER_LIMIT {
             return true;
@@ -336,6 +348,7 @@ impl Preview {
             Content::Icon => "icon",
             Content::Cloud => "cloud",
             Content::Stuck => "stuck",
+            Content::Internet => "internet",
         }
     }
 }
@@ -658,14 +671,15 @@ fn host_thread(s: &HostState, rx: &Receiver<Cmd>, hub: isize, composed: bool) {
                 }
                 let _ = SetWindowPos(hwnd, None, 0, 0, j.size.0.max(1), j.size.1.max(1), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
                 *s.busy.lock().unwrap() = Some((Instant::now(), j.ext.clone()));
-                let made = make_handler(&j, hwnd);
+                let internet = from_internet(&j.path);
+                let made = if internet { None } else { make_handler(&j, hwnd) };
                 *s.busy.lock().unwrap() = None;
                 if s.left.load(SeqCst) {
                     // Given up meanwhile; what became of the handler is not asked.
                     std::mem::forget(made);
                     return;
                 }
-                let content = if made.is_some() { Content::Handler } else { Content::Icon };
+                let content = if internet { Content::Internet } else if made.is_some() { Content::Handler } else { Content::Icon };
                 let (id, generation) = (j.id, j.generation);
                 shown = made.map(|h| (h, j));
                 size = client(hwnd);
@@ -691,7 +705,7 @@ fn host_thread(s: &HostState, rx: &Receiver<Cmd>, hub: isize, composed: bool) {
                 *s.busy.lock().unwrap() = None;
             }
             if asked.elapsed().as_millis() as u32 >= PING_EVERY {
-                if !answers(hwnd) {
+                if !answers(hwnd, &j.path) {
                     // Out of fm's window at once: while it is in, the window it is in hangs too.
                     detach(hwnd);
                     give_up_type(&j.ext);
@@ -730,7 +744,11 @@ fn finish(s: &HostState, shown: Option<(IPreviewHandler, Show)>) -> Option<(IPre
 }
 
 /// Whether what the handler put into `host` still takes messages.
-fn answers(host: HWND) -> bool {
+fn answers(host: HWND, path: &Path) -> bool {
+    // Debug builds: `FM_FAKE_SILENT=<part of a name>`, a handler that hangs once its file is shown.
+    if cfg!(debug_assertions) && std::env::var("FM_FAKE_SILENT").is_ok_and(|v| !v.is_empty() && path.to_string_lossy().contains(&v)) {
+        return false;
+    }
     unsafe {
         let mut next = GetWindow(host, GW_CHILD).ok();
         while let Some(h) = next {
@@ -741,6 +759,22 @@ fn answers(host: HWND) -> bool {
             next = GetWindow(h, GW_HWNDNEXT).ok();
         }
         true
+    }
+}
+
+/// The mark of a downloaded file, or a server Windows counts as the internet. A handler may follow
+/// a link inside the file to a server by itself and sign in there with the user's name and password
+/// hash; Explorer previews no such file either.
+fn from_internet(path: &Path) -> bool {
+    if fsys::hung(path) {
+        return false;
+    }
+    use windows::Win32::System::Com::Urlmon::*;
+    let (w, mut zone) = (wide(&path.to_string_lossy()), 0);
+    let mut zones = None;
+    unsafe {
+        let _ = CoInternetCreateSecurityManager(None, &mut zones, 0);
+        zones.is_some_and(|m| m.MapUrlToZone(PCWSTR(w.as_ptr()), &mut zone, MUTZ_ISFILE).is_ok()) && zone >= URLZONE_INTERNET.0 as u32
     }
 }
 
@@ -1026,6 +1060,26 @@ mod tests {
             drop(b);
         });
         assert!(released(&root, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_downloaded_file_is_told_from_an_own_one() {
+        let d = std::env::temp_dir().join(format!("fm-zone-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (name, zone) in [("own.rtf", None), ("intranet.rtf", Some(1)), ("web.rtf", Some(3)), ("bad.rtf", Some(4))] {
+            let f = d.join(name);
+            std::fs::write(&f, "x").unwrap();
+            if let Some(z) = zone {
+                std::fs::write(format!("{}:Zone.Identifier", f.display()), format!("[ZoneTransfer]\r\nZoneId={z}\r\n")).unwrap();
+            }
+            let f2 = f.clone();
+            let said = std::thread::spawn(move || {
+                let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                from_internet(&f2)
+            });
+            assert_eq!(said.join().unwrap(), zone.is_some_and(|z| z >= 3), "{name}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

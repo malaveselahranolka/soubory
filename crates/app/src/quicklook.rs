@@ -407,6 +407,7 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme, w: f32, h: f32) {
     let note = match ql.view.content {
         Content::Cloud => "Soubor je jen v OneDrivu. Tlačítkem Otevřít ho stáhnete.",
         Content::Loading => "Načítá se…",
+        Content::Internet => crate::preview::INTERNET,
         Content::Stuck => "Náhled neodpovídá. Soubor můžete otevřít v jeho programu.",
         _ if ql.entry.is_dir => "",
         _ => "Náhled tohoto typu souboru není k dispozici.",

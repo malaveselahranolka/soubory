@@ -815,6 +815,11 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     y += name_h + 4.0;
     c.text(&kind_and_size(e), Rect::new(inner.x, y, inner.w, 18.0), Font::Small, t.ink2, Align::Center);
     y += 26.0;
+    if !column && matches!(app.pane.content, crate::preview::Content::Internet) {
+        let h = c.g.measure_wrapped(crate::preview::INTERNET, Font::Caption, inner.w);
+        c.text_wrapped(crate::preview::INTERNET, Rect::new(inner.x, y, inner.w, h + 2.0), Font::Caption, t.ink3, Align::Center);
+        y += h + 10.0;
+    }
     let mask = crate::tags::mask(path);
     if mask != 0 {
         let count = mask.count_ones() as f32;
