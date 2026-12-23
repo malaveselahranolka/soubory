@@ -940,12 +940,7 @@ impl App {
         crate::win::watch_current(self);
         crate::search::request_sizes(self);
         crate::shell::listed(self);
-        let ask = match &self.tab().loc {
-            Loc::Folder(p) => vec![p.clone()],
-            Loc::Computer => self.tab().entries.iter().filter_map(|e| e.full.clone()).collect(),
-            _ => Vec::new(),
-        };
-        crate::facts::ask(self, ask);
+        crate::facts::ask(self, crate::facts::shown(self));
         let t = self.tab_mut();
         t.took = if delivered { t.took + started.elapsed() } else { started.elapsed() };
         if delivered && again {

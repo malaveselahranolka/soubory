@@ -101,6 +101,27 @@ pub fn ask(app: &mut App, places: Vec<PathBuf>) {
     });
 }
 
+/// The places whose free space the window shows.
+pub fn shown(app: &App) -> Vec<PathBuf> {
+    match &app.tab().loc {
+        Loc::Folder(p) => vec![p.clone()],
+        Loc::Computer => app.tab().entries.iter().filter_map(|e| e.full.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A disk or server said something new after [`ask`] had taken its last word. No disk is asked.
+pub fn follow(app: &mut App) {
+    for p in shown(app) {
+        if !fsys::hung(&p)
+            && let Some((total, free)) = fsys::disk_space(&p)
+        {
+            set_space(&p, total, free);
+        }
+    }
+    learned(app);
+}
+
 /// Network drives in "Tento počítač" get their capacity once the server has said it.
 fn learned(app: &mut App) {
     let t = app.tab_mut();

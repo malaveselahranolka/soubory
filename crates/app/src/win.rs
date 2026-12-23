@@ -1109,7 +1109,7 @@ fn known(what: usize) {
     for_each_app(|a| match what {
         crate::fsys::KNOWN_SPACE => {
             crate::sidebar::refresh_usage(&mut a.side_rows);
-            a.invalidate();
+            crate::facts::follow(a);
         }
         crate::fsys::KNOWN_ANSWER => crate::app::roots_answered(a),
         crate::fsys::KNOWN_ITEMS => {
