@@ -12,8 +12,10 @@ pub fn data_dir() -> PathBuf {
 /// Appends a line to `%LOCALAPPDATA%\\fm\\fm.log` (kept under 1 MB).
 pub fn log(line: &str) {
     use std::io::Write;
-    let path = data_dir().join("fm.log");
-    let _ = std::fs::create_dir_all(data_dir());
+    // Tests leave the user's log alone.
+    let dir = if cfg!(test) { std::env::temp_dir().join("fm-test-log") } else { data_dir() };
+    let path = dir.join("fm.log");
+    let _ = std::fs::create_dir_all(dir);
     if std::fs::metadata(&path).map(|m| m.len() > 1 << 20).unwrap_or(false) {
         let _ = std::fs::remove_file(&path);
     }
