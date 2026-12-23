@@ -123,9 +123,11 @@ fn save(file: &Path, notes: &Notes) -> std::io::Result<()> {
     std::fs::rename(&tmp, file)
 }
 
-/// The bin's folder on its disk that `p` is in, and the deleted item `p` is or is inside of.
+/// The bin's folder on its disk that `p` is in, and the deleted item `p` is or is inside of. The
+/// bin of a disk without owners of files may have no folder for each user.
 fn places(p: &Path) -> (PathBuf, PathBuf) {
-    (p.components().take(4).collect(), p.components().take(5).collect())
+    let deep = 3 + p.components().skip(3).take_while(|c| !c.as_os_str().to_string_lossy().starts_with("$R")).count();
+    (p.components().take(deep).collect(), p.components().take(deep + 1).collect())
 }
 
 /// Writes down the tagged items that are in the bin, gives the tags back to those that came out
@@ -216,6 +218,16 @@ pub fn deleted() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_deleted_item_in_the_bin() {
+        for bin in [r"C:\$Recycle.Bin\S-1-5-21-1", r"F:\$RECYCLE.BIN"] {
+            for tail in ["", r"d\$Rx.txt"] {
+                let item = Path::new(bin).join("$RABC123");
+                assert_eq!(places(&crate::tags::at(&item, Path::new(tail))), (bin.into(), item), "{tail}");
+            }
+        }
+    }
 
     #[test]
     fn a_file_is_known_again_by_its_number_or_by_its_looks() {
