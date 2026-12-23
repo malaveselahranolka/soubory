@@ -13,5 +13,5 @@ pub mod win;
 
 pub use arena::{EntryId, Index, Meta};
 pub use filter::Calendar;
-pub use query::{CancelToken, EntryKind, Order, Query, Results, SearchOptions, SortEntry, parse_query, parse_query_at};
+pub use query::{CancelToken, EntryKind, KindKey, Order, Query, Results, SearchOptions, SortEntry, parse_query, parse_query_at};
 pub use snapshot::SnapshotError;

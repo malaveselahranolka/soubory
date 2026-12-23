@@ -535,10 +535,31 @@ pub struct SortEntry<'a> {
     pub size: u64,
     /// Last change, as a file time.
     pub mtime: i64,
+    /// Place of its kind among the others ([`Order::kind`]).
+    pub kind: u32,
 }
 
+/// What a kind compares as, from the name of an item of it and whether that is a folder.
+pub type KindKey<'a> = dyn Fn(&str, bool) -> Vec<u8> + Sync + 'a;
+
 /// The caller's order of the results: the hits kept are the first `limit` in it.
-pub type Order<'a> = dyn Fn(&SortEntry<'_>, &SortEntry<'_>) -> std::cmp::Ordering + Sync + 'a;
+pub struct Order<'a> {
+    /// Compares two of them.
+    pub cmp: &'a (dyn Fn(&SortEntry<'_>, &SortEntry<'_>) -> std::cmp::Ordering + Sync),
+    /// For an order by kind: asked once for each extension.
+    pub kind: Option<&'a KindKey<'a>>,
+}
+
+/// Places of `keys` in their order; equal ones share one.
+pub(crate) fn ranks(keys: &[Vec<u8>]) -> Vec<u32> {
+    let mut v: Vec<&Vec<u8>> = keys.iter().collect();
+    v.sort_unstable();
+    v.dedup();
+    keys.iter().map(|k| v.partition_point(|x| *x < k) as u32).collect()
+}
+
+/// Folders in [`Index::kinds`], after the extensions' numbers.
+const FOLDER: usize = u16::MAX as usize + 1;
 
 #[derive(Debug, Default)]
 pub(crate) struct Scoped {
@@ -655,7 +676,7 @@ impl Index {
         if let Some(order) = order
             && total > opts.limit
         {
-            ranked = self.first_in_order(ranked, order, opts.limit, cancel)?;
+            ranked = self.first_in_order(&ranked, order, opts.limit, cancel)?;
         }
         let top = rank_top_limit_entries(self, &mut ranked, opts.limit);
         if cancel.is_cancelled() {
@@ -701,32 +722,68 @@ impl Index {
     }
 
     /// The first `limit` of `found` in `order`, themselves in no order. Comparing names the
-    /// Explorer way is slow, so every core picks from its own part first.
-    fn first_in_order(&self, mut found: Vec<RankEntry>, order: &Order<'_>, limit: usize, cancel: &CancelToken) -> Option<Vec<RankEntry>> {
+    /// Explorer way is slow, so every core goes through its own part once, and past the first few
+    /// each item is compared only with the worst one kept.
+    fn first_in_order(&self, found: &[RankEntry], order: &Order<'_>, limit: usize, cancel: &CancelToken) -> Option<Vec<RankEntry>> {
+        let kinds = order.kind.map(|key| self.kinds(found, key));
         let entry = |r: &RankEntry| {
             let i = r.id as usize;
-            SortEntry { name: self.display_str_unchecked(r.id), is_dir: (self.attrs[i] & DIRECTORY) != 0, size: self.size[i], mtime: self.mtime[i] }
+            let is_dir = (self.attrs[i] & DIRECTORY) != 0;
+            SortEntry { name: self.display_str_unchecked(r.id), is_dir, size: self.size[i], mtime: self.mtime[i], kind: kinds.as_ref().map_or(0, |k| if is_dir { k[FOLDER] } else { k[self.ext_id[i] as usize] }) }
         };
-        let cmp = |a: &RankEntry, b: &RankEntry| order(&entry(a), &entry(b)).then_with(|| a.id.cmp(&b.id));
-        let part = (found.len() / rayon::current_num_threads()).max(limit * 2);
+        let cmp = |a: &RankEntry, b: &RankEntry| (order.cmp)(&entry(a), &entry(b)).then_with(|| a.id.cmp(&b.id));
+        let cut = |v: &mut Vec<RankEntry>| {
+            if v.len() > limit {
+                v.select_nth_unstable_by(limit - 1, cmp);
+                v.truncate(limit);
+            }
+        };
+        let part = found.len().div_ceil(rayon::current_num_threads()).max(limit * 2);
         let mut best: Vec<RankEntry> = found
-            .par_chunks_mut(part)
+            .par_chunks(part)
             .flat_map_iter(|c| {
-                let keep = limit.min(c.len());
-                if keep < c.len() && !cancel.is_cancelled() {
-                    c.select_nth_unstable_by(keep, cmp);
+                let mut kept: Vec<RankEntry> = Vec::with_capacity(limit * 2);
+                let mut worst: Option<RankEntry> = None;
+                for (k, r) in c.iter().enumerate() {
+                    if k & 0xFFF == 0 && cancel.is_cancelled() {
+                        break;
+                    }
+                    if worst.is_some_and(|w| cmp(r, &w).is_gt()) {
+                        continue;
+                    }
+                    kept.push(*r);
+                    if kept.len() == limit * 2 {
+                        cut(&mut kept);
+                        worst = kept.last().copied();
+                    }
                 }
-                c[..keep].to_vec()
+                cut(&mut kept);
+                kept
             })
             .collect();
         if cancel.is_cancelled() {
             return None;
         }
-        if best.len() > limit {
-            best.select_nth_unstable_by(limit, cmp);
-            best.truncate(limit);
-        }
+        cut(&mut best);
         Some(best)
+    }
+
+    /// [`SortEntry::kind`] by extension number, and of folders: a million files have a few hundred
+    /// extensions. (Past 65 thousand of them the rest count as one kind.)
+    fn kinds(&self, found: &[RankEntry], key: &KindKey<'_>) -> Vec<u32> {
+        let mut at = vec![u32::MAX; FOLDER + 1];
+        let mut keys = Vec::new();
+        for r in found {
+            let is_dir = (self.attrs[r.id as usize] & DIRECTORY) != 0;
+            let slot = &mut at[if is_dir { FOLDER } else { self.ext_id[r.id as usize] as usize }];
+            if *slot == u32::MAX {
+                *slot = keys.len() as u32;
+                keys.push(key(self.display_str_unchecked(r.id), is_dir));
+            }
+        }
+        let ranks = ranks(&keys);
+        at.iter_mut().filter(|k| **k != u32::MAX).for_each(|k| *k = ranks[*k as usize]);
+        at
     }
 
     fn collect_full_scan_matches(
@@ -1640,11 +1697,51 @@ mod filter_tests {
     fn the_callers_order_picks_what_is_kept() {
         let ix = index();
         let opts = SearchOptions { include_hidden: false, limit: 2 };
-        let newest: &Order<'_> = &|a, b| b.size.cmp(&a.size);
-        let r = ix.search_scoped(&parse_query("*"), None, &opts, Some(newest), &CancelToken::new()).unwrap();
-        let mut names: Vec<&str> = r.hits.iter().map(|h| ix.name(h.id)).collect();
-        names.sort_unstable();
-        assert_eq!((names, r.total), (vec!["Film.mkv", "zaloha.tar.gz"], ITEMS.len() + 1));
+        let first = |order: Order<'_>| {
+            let r = ix.search_scoped(&parse_query("*"), None, &opts, Some(&order), &CancelToken::new()).unwrap();
+            let mut names: Vec<&str> = r.hits.iter().map(|h| ix.name(h.id)).collect();
+            names.sort_unstable();
+            assert_eq!(r.total, ITEMS.len() + 1);
+            names
+        };
+        assert_eq!(first(Order { cmp: &|a, b| b.size.cmp(&a.size), kind: None }), ["Film.mkv", "zaloha.tar.gz"]);
+        // By kind, as the caller names them.
+        let kind = |n: &str, dir: bool| if dir { b"z".to_vec() } else { vec![n.to_lowercase().ends_with(".jpg") as u8] };
+        assert_eq!(first(Order { cmp: &|a, b| (a.is_dir, b.kind, a.name).cmp(&(b.is_dir, a.kind, b.name)), kind: Some(&kind) }), ["IMG_0001.jpg", "IMG_0002.JPG"]);
+        assert_eq!(first(Order { cmp: &|a, b| b.kind.cmp(&a.kind), kind: Some(&kind) }).len(), 2);
+    }
+
+    /// Of many matches each is compared about once, and a kind is worked out once per extension.
+    #[test]
+    fn picking_the_first_of_many_is_cheap() {
+        let ix = crate::r#gen::generate(60_000, 7);
+        let opts = SearchOptions { include_hidden: true, limit: 50 };
+        let (n, kinds) = (AtomicU64::new(0), AtomicU64::new(0));
+        let pick = |order: &Order<'_>| {
+            let r = ix.search_scoped(&parse_query("*"), None, &opts, Some(order), &CancelToken::new()).unwrap();
+            let mut ids: Vec<EntryId> = r.hits.iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            (ids, r.total)
+        };
+        let ext = |n: &str, dir: bool| if dir { b"/".to_vec() } else { extract_ext(&fold(n)).unwrap_or_default().as_bytes().to_vec() };
+        let key = |n: &str, dir: bool| {
+            kinds.fetch_add(1, Ordering::Relaxed);
+            ext(n, dir)
+        };
+        let cmp = |a: &SortEntry<'_>, b: &SortEntry<'_>| {
+            n.fetch_add(1, Ordering::Relaxed);
+            a.kind.cmp(&b.kind).then_with(|| a.name.cmp(b.name))
+        };
+        let (got, total) = pick(&Order { cmp: &cmp, kind: Some(&key) });
+        let mut all: Vec<EntryId> = (0..ix.parent.len() as EntryId).filter(|&i| ix.is_alive(i)).collect();
+        assert_eq!(all.len(), total);
+        all.sort_by_cached_key(|&i| (ext(ix.name(i), ix.is_dir(i)), ix.name(i).to_owned(), i));
+        let mut want = all[..50].to_vec();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        let (n, kinds) = (n.into_inner(), kinds.into_inner());
+        assert!(n < total as u64 * 2, "{n} comparisons of {total}");
+        assert!(kinds <= ix.exts.len() as u64 + 1, "{kinds} kinds");
     }
 
     #[test]
