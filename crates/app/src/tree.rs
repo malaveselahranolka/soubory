@@ -329,11 +329,16 @@ pub fn fold(app: &mut App, k: usize, open: bool) {
     dirs.insert(0, p.clone());
     load(app, dirs);
     let n = app.tree.asked;
-    let waits = move |app: &mut App| app.tree.kids.get_mut(&p).filter(|k| k.asked == n && k.shown < n && k.dirs.is_none()).map(|k| k.note = "Načítání…").is_some();
-    if app.tree.kids.values().any(|k| k.asked == n && k.shown < n) {
-        // Most answers come before this would only flash by.
-        crate::bg::run(app, || std::thread::sleep(std::time::Duration::from_millis(400)), move |app, ()| {
-            if waits(app) {
+    let waits = move |k: &&mut Kids| k.asked == n && k.shown < n && k.dirs.is_none();
+    if app.tree.kids.get_mut(&p).filter(waits).is_none() {
+        return;
+    }
+    // Most answers come before the first would only flash by; the second when the list says so too.
+    for (ms, note) in [(400, "Načítání…"), (30_000, SILENT)] {
+        let p = p.clone();
+        crate::bg::run(app, move || std::thread::sleep(std::time::Duration::from_millis(ms)), move |app, ()| {
+            if let Some(k) = app.tree.kids.get_mut(&p).filter(waits) {
+                k.note = note;
                 regrow(app);
             }
         });
@@ -411,7 +416,7 @@ pub fn turned(app: &App) -> Option<(usize, bool)> {
 }
 
 /// Steps of `--dev-keys` and `--render --tree`: `tree` writes the rows out, `fold:NAME` turns the
-/// first row with that name.
+/// first row with that name, `drop:FILE>NAME` drops a file on it.
 pub fn dev(app: &mut App, step: &str, log: &mut String) -> bool {
     if let Some(name) = step.strip_prefix("fold:") {
         let row = app.side_rows.iter().enumerate().find_map(|(k, r)| match r {
@@ -424,10 +429,14 @@ pub fn dev(app: &mut App, step: &str, log: &mut String) -> bool {
         }
         return true;
     }
+    if let Some((src, name)) = step.strip_prefix("drop:").and_then(|s| s.split_once('>')) {
+        crate::droptarget::dev(app, &["--dev-drop", src, &format!("side:{name}"), "300", "drop"].map(String::from));
+        return true;
+    }
     if step != "tree" {
         return false;
     }
-    *log += &format!("tree scroll {:.1} focus {:?} hover {:?} at {:?}\n", app.side_scroll, app.focus, app.hover, app.tab().loc);
+    *log += &format!("tree asked {} scroll {:.1} focus {:?} hover {:?} at {:?}\n", app.tree.asked, app.side_scroll, app.focus, app.hover, app.tab().loc);
     for (k, r) in app.side_rows.iter().enumerate() {
         let at = crate::paint::side_row_rect(app, k);
         match r {
