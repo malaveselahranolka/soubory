@@ -314,19 +314,25 @@ pub fn data_object(hwnd: HWND, paths: &[PathBuf]) -> Option<IDataObject> {
 /// Shell items for an IFileOperation. The folder they share is looked up once: that is what
 /// takes the time with thousands of them.
 #[derive(Default)]
-pub(super) struct Items(Option<(PathBuf, Pidl, IShellFolder)>);
+pub(super) struct Items {
+    folder: Option<(PathBuf, Pidl, IShellFolder)>,
+    /// Of the last item; a folder's is not known and passes for a big file.
+    pub size: u64,
+}
 
 impl Items {
     pub fn get(&mut self, p: &Path) -> Result<IShellItem> {
         // The parent may forbid the look the parser takes, but not the operation itself.
         let id = find_data(p).and_then(|data| {
+            let dir = data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            self.size = if dir { 4 << 30 } else { (data.nFileSizeHigh as u64) << 32 | data.nFileSizeLow as u64 };
             let Some(dir) = p.parent() else { return pidl(p) };
-            if self.0.as_ref().is_none_or(|c| c.0 != dir) {
+            if self.folder.as_ref().is_none_or(|c| c.0 != dir) {
                 let id = pidl(dir)?;
                 let folder = bind(&id)?;
-                self.0 = Some((dir.to_path_buf(), id, folder));
+                self.folder = Some((dir.to_path_buf(), id, folder));
             }
-            let (_, id, folder) = self.0.as_ref()?;
+            let (_, id, folder) = self.folder.as_ref()?;
             let c = child_id(folder, p.file_name()?.to_str()?, data)?;
             Some(Pidl(unsafe { ILCombine(Some(id.0), Some(c.0)) }))
         });

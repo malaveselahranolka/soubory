@@ -248,3 +248,80 @@ fn text_and_pictures_become_files() {
     }
     b.note();
 }
+
+/// Taking a swap back is all or nothing, whichever of the two is held; the step waits for it.
+#[test]
+fn undo_of_swapped_names_never_leaves_a_temporary_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for held in ["1.jpg", "3.jpg"] {
+        let mut b = Bench::new(&format!("swap{}", &held[..1]));
+        b.w("1.jpg", "one");
+        b.w("3.jpg", "three");
+        let aside = b.p(".fm-rename-77-0");
+        let steps = [(b.p("1.jpg"), aside.clone()), (b.p("3.jpg"), b.p("1.jpg")), (aside, b.p("3.jpg"))];
+        let r = crate::batch::rename_all(HWND::default(), &steps);
+        assert_eq!(r.facts.len(), 3);
+        let swapped = b.tree();
+        assert_eq!(swapped, ["1.jpg=three", "3.jpg=one"]);
+        report(&mut b, r);
+        let h = std::fs::OpenOptions::new().read(true).share_mode(1).open(b.p(held)).unwrap();
+        let note = b.undo();
+        assert!(note.starts_with("Vrátit se nepodařilo: ") && note.contains("používá ji jiný program"), "{note}");
+        assert_eq!(b.tree(), swapped);
+        drop(h);
+        assert!(b.undo().starts_with("Vráceno: "));
+        assert_eq!(b.tree(), ["1.jpg=one", "3.jpg=three"]);
+        assert!(b.redo().starts_with("Opakováno: "));
+        assert_eq!(b.tree(), swapped);
+        // One of them was deleted since: the other gets its name back.
+        std::fs::remove_file(b.p(held)).unwrap();
+        let note = b.undo();
+        assert!(note.starts_with("Vráceno: ") && note.contains(&format!("„{held}“ tu už není")), "{note}");
+        assert_eq!(b.tree(), [if held == "1.jpg" { "1.jpg=one" } else { "3.jpg=three" }]);
+    }
+}
+
+#[test]
+fn a_step_that_cannot_be_taken_back_does_not_block_the_older_ones() {
+    let mut b = Bench::new("block");
+    let f = b.w("faktura.pdf", "f");
+    b.select(&["faktura.pdf"]);
+    discard(HWND::default(), vec![f], false, nothing_after());
+    new_folder(&mut b.app);
+    b.w("Nová složka/x.txt", "x");
+    let first = b.undo();
+    assert!(first.ends_with("něco v ní je)"), "{first}");
+    let second = b.undo();
+    assert!(second.ends_with("něco v ní je). Další Ctrl+Z vrátí přesun do koše „faktura.pdf“."), "{second}");
+    b.undo();
+    assert_eq!(b.tree(), ["Nová složka/", "Nová složka/x.txt=x", "faktura.pdf=f"]);
+    // The last one there is.
+    new_folder(&mut b.app);
+    b.w("Nová složka (2)/x.txt", "x");
+    b.undo();
+    assert!(b.undo().ends_with(". Znovu se to už zkoušet nebude."));
+    assert_eq!(b.undo(), "Není co vrátit.");
+}
+
+/// A new file at the path of a deleted one starts without its tags; undo gives them back to the
+/// item, also under another name.
+#[test]
+fn tags_go_to_the_bin_with_the_item_and_come_back() {
+    let mut b = Bench::new("tags");
+    let (a, dir) = (b.w("a.txt", "first"), b.p("d"));
+    let inside = b.w("d/in.txt", "in");
+    crate::tags::toggle(&[a.clone(), inside.clone()], 0);
+    discard(HWND::default(), vec![a.clone(), dir.clone()], false, nothing_after());
+    assert_eq!((crate::tags::mask(&a), crate::tags::mask(&inside)), (0, 0));
+    assert!(crate::tags::items_with(0).iter().all(|p| !p.to_string_lossy().contains("Recycle.Bin")));
+    b.w("a.txt", "second");
+    let note = b.undo();
+    assert!(note.contains("to jméno už tu bylo"), "{note}");
+    assert_eq!((crate::tags::mask(&a), crate::tags::mask(&inside)), (0, 1));
+    let back = std::fs::read_dir(&b.root).unwrap().flatten().map(|e| e.path()).find(|p| p.is_file() && *p != a).unwrap();
+    assert_eq!((crate::tags::mask(&back), std::fs::read_to_string(&back).unwrap().as_str()), (1, "first"));
+    // For good: nothing is left of them.
+    let items = [Item::new(&back), Item::new(&dir)];
+    run(HWND::default(), "zkouška".into(), move |_| ops::silent(Kind::Delete, &items, FOF_NOCONFIRMATION.0 as u32), nothing_after());
+    assert_eq!((crate::tags::mask(&back), crate::tags::mask(&inside)), (0, 0));
+}
