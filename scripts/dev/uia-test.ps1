@@ -115,7 +115,7 @@ try {
   $again = $false; try { $again = $held.Current.Name -eq $heldName } catch { }
   Check 'held item back' $again
   # 7. Sidebar places.
-  $side = $top | Where-Object { $_.Current.Name -eq 'Postranní panel' -and $_.Current.ControlType -eq [System.Windows.Automation.ControlType]::List }
+  $side = $top | Where-Object { $_.Current.Name -eq 'Postranní panel' -and $_.Current.ControlType -in [System.Windows.Automation.ControlType]::List, [System.Windows.Automation.ControlType]::Tree }
   "  places: " + ((Kids $side | Select-Object -First 6 | ForEach-Object { $_.Current.Name }) -join ', ')
   Check 'places' ((Kids $side).Count -ge 5)
   # 8. Focus: the focused element is an item of the list.
