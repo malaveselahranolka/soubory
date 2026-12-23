@@ -675,6 +675,7 @@ impl Index {
         let total = ranked.len();
         if let Some(order) = order
             && total > opts.limit
+            && opts.limit > 0
         {
             ranked = self.first_in_order(&ranked, order, opts.limit, cancel)?;
         }
@@ -722,8 +723,8 @@ impl Index {
     }
 
     /// The first `limit` of `found` in `order`, themselves in no order. Comparing names the
-    /// Explorer way is slow, so every core goes through its own part once, and past the first few
-    /// each item is compared only with the worst one kept.
+    /// Explorer way is slow, so most are compared just once, with one that surely is not among
+    /// them, and every core picks from its own part of the rest first.
     fn first_in_order(&self, found: &[RankEntry], order: &Order<'_>, limit: usize, cancel: &CancelToken) -> Option<Vec<RankEntry>> {
         let kinds = order.kind.map(|key| self.kinds(found, key));
         let entry = |r: &RankEntry| {
@@ -738,27 +739,18 @@ impl Index {
                 v.truncate(limit);
             }
         };
-        let part = found.len().div_ceil(rayon::current_num_threads()).max(limit * 2);
-        let mut best: Vec<RankEntry> = found
+        // Of a sample `limit` are before this one: so are all that are wanted.
+        let mut sample: Vec<RankEntry> = found.iter().step_by((found.len() / (limit * 8)).max(1)).copied().collect();
+        cut(&mut sample);
+        let bound = sample[limit.min(sample.len()) - 1];
+        let near: Vec<RankEntry> = found.par_iter().filter(|r| !cancel.is_cancelled() && cmp(r, &bound).is_le()).copied().collect();
+        let part = near.len().div_ceil(rayon::current_num_threads()).max(limit * 2);
+        let mut best: Vec<RankEntry> = near
             .par_chunks(part)
             .flat_map_iter(|c| {
-                let mut kept: Vec<RankEntry> = Vec::with_capacity(limit * 2);
-                let mut worst: Option<RankEntry> = None;
-                for (k, r) in c.iter().enumerate() {
-                    if k & 0xFFF == 0 && cancel.is_cancelled() {
-                        break;
-                    }
-                    if worst.is_some_and(|w| cmp(r, &w).is_gt()) {
-                        continue;
-                    }
-                    kept.push(*r);
-                    if kept.len() == limit * 2 {
-                        cut(&mut kept);
-                        worst = kept.last().copied();
-                    }
-                }
-                cut(&mut kept);
-                kept
+                let mut c = c.to_vec();
+                cut(&mut c);
+                c
             })
             .collect();
         if cancel.is_cancelled() {
