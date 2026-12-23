@@ -1,7 +1,7 @@
 //! The window's text fields: search, path, rename, batch rename and palette as child EDITs.
 use super::*;
 
-pub(super) fn colorref(c: crate::theme::Color) -> COLORREF {
+pub fn colorref(c: crate::theme::Color) -> COLORREF {
     COLORREF(
         (c.r * 255.0).round() as u32
             | (((c.g * 255.0).round() as u32) << 8)

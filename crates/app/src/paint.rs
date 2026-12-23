@@ -772,12 +772,18 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     c.hline(plus.x, plus.r(), plus.b() - 1.0 / c.scale, t.edge);
 }
 
+/// The capsule drawn for tab `k` in its slot of the glass look's strip.
+pub fn tab_capsule(slot: Rect, k: usize) -> Rect {
+    let first = k == 0;
+    Rect::new(slot.x + if first { 6.0 } else { 2.0 }, slot.y + 5.0, slot.w - if first { 8.0 } else { 4.0 }, slot.h - 7.0)
+}
+
 /// The glass look's tabs: capsules on the content panel, the picked one lifted.
 fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     let (rects, plus) = tab_rects(app, r);
     let clipped = crate::tabs::clip(app, c, r);
     for (k, tr) in crate::tabs::shown(app, &rects) {
-        let cap = Rect::new(tr.x + if k == 0 { 6.0 } else { 2.0 }, tr.y + 5.0, tr.w - if k == 0 { 8.0 } else { 4.0 }, tr.h - 7.0);
+        let cap = tab_capsule(*tr, k);
         let active = k == app.cur;
         let hot = app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k);
         if active {
