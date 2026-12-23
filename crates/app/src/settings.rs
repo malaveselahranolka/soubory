@@ -32,6 +32,7 @@ enum Opt {
     Shade,
     Clarity,
     Rows,
+    Up,
     Windows,
     Hidden,
     Protected,
@@ -95,6 +96,7 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
                 }
             }
             v.push(row(Opt::Rows, "Výška řádků", "V seznamu a ve sloupcích.", Ctl::Pick(&["Nízká", "Běžná", "Vysoká"], p.rows as usize)));
+            v.push(row(Opt::Up, "Tlačítko Nahoru v liště", "Vedle šipek Zpět a Vpřed otevře nadřazenou složku.", Ctl::Toggle(p.up_btn)));
             v
         }
         2 => vec![
@@ -192,6 +194,7 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
         Opt::Shade => change(app, |p| p.style.shade = [Shade::System, Shade::Light, Shade::Dark][k]),
         Opt::Clarity => change(app, |p| p.style.clarity = [Clarity::Calm, Clarity::Balanced, Clarity::Clear][k]),
         Opt::Rows => change(app, |p| p.rows = k as u8),
+        Opt::Up => change(app, |p| p.up_btn = !p.up_btn),
         Opt::Windows => crate::shell::open_path(app.hwnd, std::path::Path::new("ms-settings:colors")),
         Opt::Hidden => change(app, |p| p.show_hidden = !p.show_hidden),
         Opt::Protected => {

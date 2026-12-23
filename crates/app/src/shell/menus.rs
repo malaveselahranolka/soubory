@@ -727,7 +727,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
             let saved = app.prefs.saved.iter().any(|(t, s)| t == text.trim() && s == scope);
             append(m, C_SAVE_SEARCH, "Uložit hledání", saved, app.pick.is_none() && !text.trim().is_empty() && !saved);
         }
-        append(m, crate::viewmenu::C_UP, "Nahoru\tAlt+↑", false, matches!(app.tab().loc, Loc::Folder(_) | Loc::Shell { .. } | Loc::Search { scope: Some(_), .. }));
+        append(m, crate::viewmenu::C_UP, "Nahoru\tAlt+↑", false, app.can_up());
         append(m, C_GOTO, "Přejít na složku…\tCtrl+L", false, true);
         append(m, C_TERMINAL, "Otevřít v Terminálu", false, in_folder);
         append(m, C_EXPLORER, "Otevřít v Průzkumníkovi", false, true);

@@ -14,6 +14,7 @@ pub mod g {
     pub const PANE: Ico = Ico::SidebarSimple;
     pub const BACK: Ico = Ico::ArrowLeft;
     pub const FWD: Ico = Ico::ArrowRight;
+    pub const UP_DIR: Ico = Ico::ArrowUp;
     pub const MORE: Ico = Ico::DotsThree;
     pub const SEARCH: Ico = Ico::MagnifyingGlass;
     // The caption buttons stay Segoe: they are Windows' own.
@@ -194,7 +195,7 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
     if let Some(g) = &t.glass {
         // A folded search sits right beside ⋯ and the view button: one capsule for them.
         let right = if l.search_icon { if l.view_btn.w > 0.0 { l.view_btn } else { l.more }.union(&l.search) } else { l.more };
-        for r in [l.back.union(&l.fwd), right].into_iter().filter(|r| r.w > 0.0) {
+        for r in [l.back.union(if l.up.w > 0.0 { &l.up } else { &l.fwd }), right].into_iter().filter(|r| r.w > 0.0) {
             c.pane(r, r.h / 2.0, g.control, g);
         }
     }
@@ -202,6 +203,9 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
     let tab = app.tab();
     button(app, c, t, l.back, Hit::Back, g::BACK, tab.hist.can_back());
     button(app, c, t, l.fwd, Hit::Fwd, g::FWD, tab.hist.can_forward());
+    if l.up.w > 0.0 {
+        button(app, c, t, l.up, Hit::Up, g::UP_DIR, app.can_up());
+    }
     c.text(
         &tab.loc.title(),
         l.title,
@@ -1206,7 +1210,10 @@ pub fn tiles_parts(app: &App, i: usize) -> (Rect, Rect) {
     let r = app.tile_rect(i).inset(4.0, 3.0);
     let icon = Rect::new(r.x + 8.0, r.cy() - 24.0, 48.0, 48.0);
     let x = icon.r() + 10.0;
-    (icon, Rect::new(x, r.cy() - 27.0, (r.r() - 10.0 - x).max(0.0), 18.0))
+    // Name, kind and size as one block beside the icon; a folder has only the first two.
+    let e = &app.tab().entries[i];
+    let lines = if e.size_known() || drive_of(app, e).is_some() { 3.0 } else { 2.0 };
+    (icon, Rect::new(x, r.cy() - 9.0 * lines, (r.r() - 10.0 - x).max(0.0), 18.0))
 }
 
 /// A drive in "Tento počítač" whose room is known.
@@ -1696,6 +1703,20 @@ pub fn menu_point_for_focus(app: &App) -> POINT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tile_centres_the_lines_it_has() {
+        let mut app = App::new(Loc::Recents);
+        app.offscreen = true;
+        app.tab_mut().view = View::Tiles;
+        let (mut dir, file) = (crate::app::tests::test_entry("a"), crate::app::tests::test_entry("b"));
+        (dir.is_dir, dir.size) = (true, 0);
+        app.tab_mut().entries = vec![dir, file];
+        for (i, lines) in [(0, 2.0), (1, 3.0)] {
+            let (icon, name) = tiles_parts(&app, i);
+            assert_eq!(name.y + 9.0 * lines, icon.cy(), "{i}");
+        }
+    }
 
     #[test]
     fn places_and_tags_are_hit_where_they_are_drawn() {

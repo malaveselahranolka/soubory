@@ -281,6 +281,8 @@ pub enum Hit {
     SidebarBtn,
     Back,
     Fwd,
+    /// The parent folder (Prefs::up_btn).
+    Up,
     View(usize),
     /// The folded view buttons: a menu of the views.
     ViewMenu,
@@ -433,6 +435,8 @@ pub struct Prefs {
     /// Saved searches (Finder's smart folders): text and optional folder scope.
     pub saved: Vec<(String, Option<PathBuf>)>,
     pub style: crate::theme::Style,
+    /// An Up arrow in the toolbar beside Back and Forward.
+    pub up_btn: bool,
     /// Normal (restored) window rect in workspace pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
 }
@@ -454,6 +458,7 @@ impl Default for Prefs {
             favorites: Vec::new(),
             saved: Vec::new(),
             style: Default::default(),
+            up_btn: false,
             window: None,
         }
     }
@@ -636,6 +641,7 @@ impl App {
                 || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
             pick: self.pick.is_some(),
+            up: self.prefs.up_btn,
             glass: self.theme.glass.is_some(),
         });
         if self.lay.preview.is_none() {
@@ -1023,6 +1029,11 @@ impl App {
             self.reload(sel.as_deref());
             self.invalidate();
         }
+    }
+
+    /// Whether there is something above this place (what [`Self::up`] would do).
+    pub fn can_up(&self) -> bool {
+        matches!(self.tab().loc, Loc::Folder(_) | Loc::Shell { .. } | Loc::Search { scope: Some(_), .. })
     }
 
     pub fn up(&mut self) {
@@ -1736,6 +1747,20 @@ pub(crate) mod tests {
             origin: None,
             sized: false,
             label: None,
+        }
+    }
+
+    #[test]
+    fn up_is_offered_where_it_leads_somewhere() {
+        let bin = crate::shellns::recycle_bin().unwrap();
+        let search = |scope| Loc::Search { text: "a".into(), scope };
+        for loc in [Loc::Computer, Loc::Recents, Loc::Tag(0), Loc::Folder(r"C:\".into()), Loc::Folder(r"X:\a".into()), bin, search(None), search(Some(r"X:\a".into()))] {
+            let mut app = App::new(Loc::Computer);
+            app.offscreen = true;
+            app.tab_mut().loc = loc.clone();
+            let can = app.can_up();
+            app.up();
+            assert_eq!(can, app.tab().loc != loc, "{loc:?}");
         }
     }
 

@@ -46,6 +46,8 @@ pub struct Layout {
     pub sidebar_btn: Rect,
     pub back: Rect,
     pub fwd: Rect,
+    /// The Up arrow; empty while it is switched off or the window has no room for it.
+    pub up: Rect,
     pub title: Rect,
     /// The four view buttons; empty while they are folded into `view_btn`.
     pub views: [Rect; 4],
@@ -86,6 +88,8 @@ pub struct LayoutIn {
     pub header: bool,
     pub preview: Option<f32>,
     pub pick: bool,
+    /// The user wants the Up arrow.
+    pub up: bool,
     /// The glass look: the sidebar and the content float as panels, [`GAP`] from every edge.
     pub glass: bool,
 }
@@ -119,23 +123,32 @@ pub fn compute(i: &LayoutIn) -> Layout {
         sidebar_btn.r() + 4.0
     };
     // Right group, from the caption buttons leftwards. A narrow window folds it step by step until
-    // the title fits: (search width, view buttons, Back beside the sidebar button).
+    // the title fits: (search width, view buttons, Back beside the sidebar button). The
+    // Up arrow goes last.
     let right_end = i.w - i.caption_w - 12.0;
     let wide = if i.w < 760.0 { 150.0 } else { SEARCH_W };
     let steps = [(wide, 4, false), (150.0, 4, false), (150.0, 1, false), (BTN_W, 1, false), (BTN_W, 1, true), (BTN_W, 0, true)];
-    let place = |(search_w, n, left): (f32, usize, bool)| {
+    let place = |(search_w, n, left): (f32, usize, bool), up: bool| {
         let gap = if search_w == BTN_W { 0.0 } else { 8.0 };
         let back = Rect::new(if left { sidebar_btn.r() + 4.0 } else { nav_x }, cy, BTN_W, BTN_H);
         let search = Rect::new(right_end - search_w, cy, search_w, BTN_H);
         let more = Rect::new(search.x - gap - BTN_W, cy, BTN_W, BTN_H);
         let vx = if n == 0 { more.x } else { more.x - gap - BTN_W * n as f32 };
-        let tx = back.x + 2.0 * BTN_W + 10.0;
+        let tx = back.x + if up { 3.0 } else { 2.0 } * BTN_W + 10.0;
+        // On the glass sidebar's panel there is room for the arrows; the title stays off its edge.
+        let tx = if i.glass && left { tx.max(nav_x) } else { tx };
         let pad = if n == 0 { 4.0 } else { 12.0 };
         (back, search, more, vx, Rect::new(tx, cy, (vx - pad - tx).max(0.0), BTN_H))
     };
-    let step = steps.into_iter().find(|s| place(*s).4.w >= TITLE_MIN).unwrap_or(steps[5]);
-    let (back, mut search, mut more, vx, mut title) = place(step);
+    let fits = |up: bool| steps.into_iter().find(|s| place(*s, up).4.w >= TITLE_MIN).map(|s| (s, up));
+    let (step, up) = fits(i.up).or_else(|| fits(false)).unwrap_or((steps[5], false));
+    let (back, mut search, mut more, vx, mut title) = place(step, up);
     let fwd = back.offset(BTN_W, 0.0);
+    let up = if up { fwd.offset(BTN_W, 0.0) } else { Rect::default() };
+    // The sidebar opened in the smallest glass window leaves the title no room beside its panel.
+    if i.glass && i.sidebar.is_some() && title.w < TITLE_MIN {
+        title = Rect::new(fwd.r() + 10.0, cy, 0.0, BTN_H);
+    }
     let mut views = [Rect::default(); 4];
     let mut view_btn = Rect::default();
     if step.1 == 4 {
@@ -201,6 +214,7 @@ pub fn compute(i: &LayoutIn) -> Layout {
         sidebar_btn,
         back,
         fwd,
+        up,
         title,
         views,
         view_btn,
@@ -286,6 +300,7 @@ mod tests {
             header: true,
             preview: None,
             pick: false,
+            up: false,
             glass: false,
         });
         assert_eq!(l.card.x, 208.0);
@@ -304,10 +319,10 @@ mod tests {
     fn toolbar_never_overlaps() {
         for w in (WIN_MIN.0 as i32..1700).map(|w| w as f32) {
             for side in [None, Some(160.0), Some(208.0), Some(320.0f32)] {
-                for (glass, search_open) in [(false, false), (false, true), (true, false), (true, true)] {
+                for (glass, search_open, up) in (0..8).map(|k| (k & 1 != 0, k & 2 != 0, k & 4 != 0)) {
                     let sidebar = side.map(|s| s.min((w - CONTENT_MIN).max(SIDEBAR_MIN)));
-                    let l = compute(&LayoutIn { w, h: 700.0, sidebar, search_open, caption_w: 3.0 * CAPTION_W, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, glass });
-                    let mut all = vec![l.sidebar_btn, l.back, l.fwd, l.title, l.more, l.view_btn, l.search, l.caption[0]];
+                    let l = compute(&LayoutIn { w, h: 700.0, sidebar, search_open, caption_w: 3.0 * CAPTION_W, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, up, glass });
+                    let mut all = vec![l.sidebar_btn, l.back, l.fwd, l.up, l.title, l.more, l.view_btn, l.search, l.caption[0]];
                     all.extend(l.views);
                     all.retain(|r| r.w > 0.0);
                     all.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -317,13 +332,21 @@ mod tests {
                     if search_open && l.title.w == 0.0 {
                         assert!(l.search.w >= 130.0, "{w}: {}", l.search.w);
                     } else {
-                        assert!(l.title.w >= TITLE_MIN - if glass { 4.0 } else { 0.0 }, "{w} {side:?}: title {}", l.title.w);
+                        let least = if glass && side.is_some() && w < 480.0 { 0.0 } else { TITLE_MIN - if glass { 4.0 } else { 0.0 } };
+                        assert!(l.title.w >= least, "{w} {side:?}: title {}", l.title.w);
+                    }
+                    if up && w >= if glass { 480.0 } else { 460.0 } {
+                        assert!(l.up.w > 0.0, "{w} {side:?}: the Up arrow is gone");
+                    }
+                    // Nothing lies across the edge of the glass sidebar.
+                    if glass && sidebar.is_some() && !search_open {
+                        assert!(all.iter().all(|r| r.r() <= l.side_pane.r() || r.x >= l.side_pane.r()), "{w} {side:?}: over the panel's edge");
                     }
                 }
             }
         }
         // The usual window keeps every control where it was.
-        let l = compute(&LayoutIn { w: 1100.0, h: 700.0, sidebar: Some(208.0), search_open: false, caption_w: 138.0, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, glass: false });
+        let l = compute(&LayoutIn { w: 1100.0, h: 700.0, sidebar: Some(208.0), search_open: false, caption_w: 138.0, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, up: false, glass: false });
         assert_eq!((l.back.x, l.title.x, l.views[0].x, l.more.x, l.search.x, l.search.w), (216.0, 290.0, 554.0, 690.0, 730.0, 220.0));
     }
 
@@ -341,6 +364,7 @@ mod tests {
             header: false,
             preview: None,
             pick: false,
+            up: false,
             glass: false,
         });
         assert_eq!(l.toolbar.y, 6.0);
@@ -363,6 +387,7 @@ mod tests {
             header: true,
             preview: None,
             pick: true,
+            up: false,
             glass: false,
         });
         let bar = l.pick.unwrap();

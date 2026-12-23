@@ -25,6 +25,7 @@ pub enum Ico {
     SidebarSimple,
     ArrowLeft,
     ArrowRight,
+    ArrowUp,
     DotsThree,
     MagnifyingGlass,
     SquaresFour,
@@ -66,7 +67,7 @@ pub enum Weight {
 }
 
 impl Ico {
-    pub const ALL: [Ico; 52] = [Ico::ClockCounterClockwise, Ico::House, Ico::Monitor, Ico::FileText, Ico::DownloadSimple, Ico::Image, Ico::MusicNotes, Ico::FilmStrip, Ico::Cloud, Ico::HardDrive, Ico::HardDrives, Ico::Usb, Ico::Network, Ico::DesktopTower, Ico::Folder, Ico::Eject, Ico::Trash, Ico::FileMagnifyingGlass, Ico::SidebarSimple, Ico::ArrowLeft, Ico::ArrowRight, Ico::DotsThree, Ico::MagnifyingGlass, Ico::SquaresFour, Ico::ListBullets, Ico::Columns, Ico::Slideshow, Ico::CaretUp, Ico::CaretDown, Ico::CaretRight, Ico::Plus, Ico::X, Ico::PushPin, Ico::Warning, Ico::FolderOpen, Ico::Check, Ico::File, Ico::FileZip, Ico::FileImage, Ico::FileAudio, Ico::FileVideo, Ico::FileCode, Ico::Disc, Ico::TextAlignLeft, Ico::Hash, Ico::Article, Ico::Archive, Ico::Table, Ico::PresentationChart, Ico::TextAa, Ico::BracketsCurly, Ico::Code];
+    pub const ALL: [Ico; 53] = [Ico::ClockCounterClockwise, Ico::House, Ico::Monitor, Ico::FileText, Ico::DownloadSimple, Ico::Image, Ico::MusicNotes, Ico::FilmStrip, Ico::Cloud, Ico::HardDrive, Ico::HardDrives, Ico::Usb, Ico::Network, Ico::DesktopTower, Ico::Folder, Ico::Eject, Ico::Trash, Ico::FileMagnifyingGlass, Ico::SidebarSimple, Ico::ArrowLeft, Ico::ArrowRight, Ico::ArrowUp, Ico::DotsThree, Ico::MagnifyingGlass, Ico::SquaresFour, Ico::ListBullets, Ico::Columns, Ico::Slideshow, Ico::CaretUp, Ico::CaretDown, Ico::CaretRight, Ico::Plus, Ico::X, Ico::PushPin, Ico::Warning, Ico::FolderOpen, Ico::Check, Ico::File, Ico::FileZip, Ico::FileImage, Ico::FileAudio, Ico::FileVideo, Ico::FileCode, Ico::Disc, Ico::TextAlignLeft, Ico::Hash, Ico::Article, Ico::Archive, Ico::Table, Ico::PresentationChart, Ico::TextAa, Ico::BracketsCurly, Ico::Code];
 
     pub fn path(self, w: Weight) -> &'static str {
         match (self, w) {
@@ -124,6 +125,8 @@ impl Ico {
             (Ico::Columns, Weight::Fill) => "M120,48V208a16,16,0,0,1-16,16H64a16,16,0,0,1-16-16V48A16,16,0,0,1,64,32h40A16,16,0,0,1,120,48Zm72-16H152a16,16,0,0,0-16,16V208a16,16,0,0,0,16,16h40a16,16,0,0,0,16-16V48A16,16,0,0,0,192,32Z",
             (Ico::Slideshow, Weight::Bold) => "M184,44H72A20,20,0,0,0,52,64V192a20,20,0,0,0,20,20H184a20,20,0,0,0,20-20V64A20,20,0,0,0,184,44Zm-4,144H76V68H180ZM244,56V200a12,12,0,0,1-24,0V56a12,12,0,0,1,24,0ZM36,56V200a12,12,0,0,1-24,0V56a12,12,0,0,1,24,0Z",
             (Ico::Slideshow, Weight::Fill) => "M208,64V192a16,16,0,0,1-16,16H64a16,16,0,0,1-16-16V64A16,16,0,0,1,64,48H192A16,16,0,0,1,208,64Zm24-16a8,8,0,0,0-8,8V200a8,8,0,0,0,16,0V56A8,8,0,0,0,232,48ZM24,48a8,8,0,0,0-8,8V200a8,8,0,0,0,16,0V56A8,8,0,0,0,24,48Z",
+            (Ico::ArrowUp, Weight::Bold) => "M136.49,31.51l72,72a12,12,0,0,1-17,17L140,69V216a12,12,0,0,1-24,0V69L64.48,120.49a12,12,0,0,1-17-17l72-72A12,12,0,0,1,136.49,31.51Z",
+            (Ico::ArrowUp, Weight::Fill) => "M133.66,34.34l72,72A8,8,0,0,1,200,120H136V216a8,8,0,0,1-16,0v-96H56a8,8,0,0,1-5.66-13.66l72-72A8,8,0,0,1,133.66,34.34Z",
             (Ico::CaretUp, Weight::Bold) => "M216.49,168.49a12,12,0,0,1-17,0L128,97,56.49,168.49a12,12,0,0,1-17-17l80-80a12,12,0,0,1,17,0l80,80A12,12,0,0,1,216.49,168.49Z",
             (Ico::CaretUp, Weight::Fill) => "M215.39,163.06A8,8,0,0,1,208,168H48a8,8,0,0,1-5.66-13.66l80-80a8,8,0,0,1,11.32,0l80,80A8,8,0,0,1,215.39,163.06Z",
             (Ico::CaretDown, Weight::Bold) => "M216.49,104.49l-80,80a12,12,0,0,1-17,0l-80-80a12,12,0,0,1,17-17L128,159l71.51-71.52a12,12,0,0,1,17,17Z",
