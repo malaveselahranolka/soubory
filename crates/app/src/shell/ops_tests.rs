@@ -194,7 +194,7 @@ fn only_what_is_too_big_for_the_bin_goes_for_good_and_is_not_called_recycled() {
     let (a, b, c) = (d.w("a.txt", "a"), d.p("b.bin"), d.w("c/in.txt", "c"));
     too_big(&b);
     let c = c.parent().unwrap().to_path_buf();
-    let r = go(Kind::Recycle, &[&a, &b, &c].map(Item::new), REPLACE);
+    let r = go(Kind::Recycle, &batches(&[&a, &b, &c].map(Item::new), COUNTING)[0], REPLACE);
     assert_eq!((r.nuked, r.facts, r.failed), (vec![b.clone()], vec![], vec![]));
     let mut kept = r.no_bin;
     kept.sort();
@@ -205,13 +205,31 @@ fn only_what_is_too_big_for_the_bin_goes_for_good_and_is_not_called_recycled() {
     assert!(r.facts.iter().all(|f| matches!(f, Fact::Recycled(p, bin) if (*p == a || *p == c) && there(bin))));
 }
 
-/// The same with folders: the yes takes the first item, so the biggest has to be first.
+/// The same with folders: the yes takes the first item of an operation, so the biggest has to be
+/// first, and one that there was no time to count goes alone.
 #[test]
 fn a_folder_too_big_for_the_bin_does_not_take_a_small_one_along() {
-    let d = Dir::new("bigdir");
-    let (small, big) = (d.w("a/x.txt", "x").parent().unwrap().to_path_buf(), d.w("b/in/y.txt", "y").parent().unwrap().parent().unwrap().to_path_buf());
-    too_big(&d.p("b/in/v.bin"));
-    let r = go(Kind::Recycle, &[&small, &big].map(Item::new), REPLACE);
-    assert_eq!((r.nuked, r.no_bin, r.facts, r.failed), (vec![big.clone()], vec![small.clone()], vec![], vec![]));
-    assert!(!there(&big) && there(&small.join("x.txt")));
+    for (tag, time) in [("bigdir", COUNTING), ("uncounted", Duration::ZERO)] {
+        let d = Dir::new(tag);
+        let (small, big) = (d.w("a/x.txt", "x").parent().unwrap().to_path_buf(), d.w("b/in/y.txt", "y").parent().unwrap().parent().unwrap().to_path_buf());
+        too_big(&d.p("b/in/v.bin"));
+        let r = silent_recycle(&[&small, &big].map(Item::new), REPLACE, time);
+        assert_eq!((r.nuked, r.no_bin, r.failed), (vec![big.clone()], vec![], vec![]), "{tag}");
+        assert!(matches!(&r.facts[..], [Fact::Recycled(p, bin)] if *p == small && there(bin)), "{tag}: {:?}", r.facts);
+        assert!(!there(&big));
+    }
+}
+
+/// A yes about something on one disk must never be carried out on another.
+#[test]
+fn each_disk_and_server_has_a_deletion_of_its_own() {
+    let d = Dir::new("disks");
+    let (a, b) = (d.w("a.txt", "1"), d.w("b/in.txt", "12345").parent().unwrap().to_path_buf());
+    let c = d.w("c.txt", "123");
+    let q = |s: &str| PathBuf::from(s);
+    let items = [a.clone(), b.clone(), q(r"Q:\x.bin"), q(r"\\nas\data\1.txt"), c.clone(), q(r"\\nas\data\2.txt"), q(r"\\nas\foto\3.txt")].map(Item::new);
+    let paths = |time| batches(&items, time).into_iter().map(|v| v.into_iter().map(|i| i.src).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let rest = vec![vec![q(r"Q:\x.bin")], vec![q(r"\\nas\data\1.txt"), q(r"\\nas\data\2.txt")], vec![q(r"\\nas\foto\3.txt")]];
+    assert_eq!(paths(COUNTING), [vec![vec![b.clone(), c.clone(), a.clone()]], rest.clone()].concat());
+    assert_eq!(paths(Duration::ZERO), [vec![vec![c.clone(), a.clone()], vec![b.clone()]], rest.clone()].concat());
 }

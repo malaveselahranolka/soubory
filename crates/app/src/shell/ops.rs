@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::UI::Controls::*;
 use windows_core::implement;
 
@@ -500,8 +500,6 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             fo.SetOperationFlags(FILEOPERATION_FLAGS(flags))?;
             let mut dirs: HashMap<PathBuf, IShellItem> = HashMap::new();
             let mut srcs = Items::default();
-            let mut binned: Vec<(u64, IShellItem)> = Vec::new();
-            let mut counting = std::time::Duration::from_secs(10);
             for (n, it) in items.iter().enumerate() {
                 let dir = match kind {
                     Kind::Copy | Kind::Move => it.dir.clone(),
@@ -523,13 +521,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                     let name = it.name.as_ref().map(fsys::wide_os);
                     let name = name.as_ref().map(|n| PCWSTR(n.as_ptr())).unwrap_or(PCWSTR::null());
                     match kind {
-                        Kind::Recycle => {
-                            let i = srcs.get(&it.src)?;
-                            let size = srcs.size.unwrap_or_else(|| if items.len() > 1 && !fsys::is_remote(&it.src) { weight(&it.src, &mut counting) } else { 0 });
-                            binned.push((size, i));
-                            Ok(())
-                        }
-                        Kind::Delete => fo.DeleteItem(&srcs.get(&it.src)?, None),
+                        Kind::Recycle | Kind::Delete => fo.DeleteItem(&srcs.get(&it.src)?, None),
                         Kind::Copy => fo.CopyItem(&srcs.get(&it.src)?, dest.as_ref(), name, None),
                         Kind::Move => fo.MoveItem(&srcs.get(&it.src)?, dest.as_ref(), name, None),
                         Kind::Rename => fo.RenameItem(&srcs.get(&it.src)?, name, None),
@@ -546,12 +538,6 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             }
             if queued.is_empty() {
                 return Ok((Vec::new(), false));
-            }
-            // The biggest first: when the user agrees to delete for good what is too big for the
-            // bin, the engine does it to the first item, and we keep the rest (`pass_or_nuke`).
-            binned.sort_by_key(|b| std::cmp::Reverse(b.0));
-            for (_, i) in &binned {
-                fo.DeleteItem(i, None)?;
             }
             let bar = CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
                 .ok()
@@ -586,6 +572,14 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
 #[cfg(test)]
 pub fn silent(kind: Kind, items: &[Item], flags: u32) -> Report {
     pass(HWND::default(), kind, items, Ask::Silent(flags), true)
+}
+
+/// A deletion as fm does it, without windows; `time` for counting folders.
+#[cfg(test)]
+fn silent_recycle(items: &[Item], flags: u32, time: Duration) -> Report {
+    let mut all = Report::default();
+    all.failed = in_batches(HWND::default(), Kind::Recycle, &batches(items, time), Ask::Silent(flags), true, &mut all);
+    all
 }
 
 /// Runs the operation on the calling thread (a worker with COM set up) and stays until the user
@@ -642,14 +636,59 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
     all
 }
 
-/// The bytes in a folder, as far as they can be counted in the time that is `left`: only the order
-/// of a deletion depends on it.
-fn weight(dir: &Path, left: &mut std::time::Duration) -> u64 {
-    let (mut sum, mut todo, start) = (0, vec![dir.to_path_buf()], Instant::now());
-    while let Some(d) = todo.pop().filter(|_| start.elapsed() < *left) {
-        for e in fsys::list_dir(&d, true).unwrap_or_default() {
+/// How long the folders of one deletion may be counted.
+const COUNTING: Duration = Duration::from_secs(10);
+
+/// A deletion cut into operations for the shell's engine. When the user agrees to delete for good
+/// what is too big for the bin, the engine does it to the first item of the operation, whichever
+/// was meant, and we keep the rest (`in_batches`). So each disk has an operation of its own, the
+/// biggest item goes first, and a folder that could not be counted in `time` goes alone.
+fn batches(items: &[Item], mut time: Duration) -> Vec<Vec<Item>> {
+    let mut disks: Vec<(Option<String>, Vec<&Item>)> = Vec::new();
+    for it in items {
+        let disk = fsys::root_key(&it.src);
+        match disks.iter_mut().find(|d| d.0 == disk) {
+            Some(d) => d.1.push(it),
+            None => disks.push((disk, vec![it])),
+        }
+    }
+    let mut out = Vec::new();
+    for (_, its) in disks {
+        // A server has no bin, there is nothing to compare with.
+        if its.len() == 1 || fsys::is_remote(&its[0].src) {
+            out.push(its.into_iter().cloned().collect());
+            continue;
+        }
+        let (counted, not): (Vec<_>, Vec<_>) = its.into_iter().map(|it| (size(&it.src, &mut time), it)).partition(|i| i.0.is_some());
+        let mut counted = counted;
+        counted.sort_by_key(|i| std::cmp::Reverse(i.0));
+        out.push(counted.into_iter().map(|i| i.1.clone()).collect());
+        out.extend(not.into_iter().map(|i| vec![i.1.clone()]));
+    }
+    out.retain(|b: &Vec<Item>| !b.is_empty());
+    out
+}
+
+/// The bytes of a file or of everything in a folder; None when they could not be counted in the
+/// time that is `left`.
+fn size(p: &Path, left: &mut Duration) -> Option<u64> {
+    let Some(d) = find_data(p) else { return Some(0) };
+    if d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return Some((d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64);
+    }
+    // Of a link only the link itself is deleted.
+    if d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Some(0);
+    }
+    let (mut sum, mut todo, start) = (Some(0), vec![p.to_path_buf()], Instant::now());
+    while let (Some(n), Some(d)) = (&mut sum, todo.pop()) {
+        let Some(list) = fsys::list_dir(&d, true).ok().filter(|_| start.elapsed() < *left) else {
+            sum = None;
+            break;
+        };
+        for e in list {
             if !e.is_dir {
-                sum += e.size;
+                *n += e.size;
             } else if !e.is_placeholder() && !crate::walk::is_link(&d, &e) {
                 todo.push(e.path_in(&d));
             }
@@ -659,29 +698,45 @@ fn weight(dir: &Path, left: &mut std::time::Duration) -> u64 {
     sum
 }
 
-/// One pass, and what the bin does not take: nothing goes for good without a question that says
-/// so. Returns what failed, the rest is added to `all`.
+/// The operation, a deletion in its `batches`.
 fn pass_or_nuke(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool, all: &mut Report) -> Vec<Failed> {
-    let mut r = pass(owner, kind, items, ask, sure);
-    let mut failed = std::mem::take(&mut r.failed);
-    // Windows asks about all items at once when together they are too big for the bin, and a yes
-    // would delete the small ones for good too. On their own they mostly fit. Not for ever: many
-    // big ones would mean as many questions.
-    for _ in 0..3 {
-        if r.no_bin.is_empty() || r.nuked.is_empty() || r.cancelled {
-            break;
+    let cut = if kind == Kind::Recycle { batches(items, COUNTING) } else { vec![items.to_vec()] };
+    in_batches(owner, kind, &cut, ask, sure, all)
+}
+
+/// One pass after another, and what the bin does not take: nothing goes for good without a
+/// question that says so. Returns what failed, the rest is added to `all`.
+fn in_batches(owner: HWND, kind: Kind, batches: &[Vec<Item>], ask: Ask, sure: bool, all: &mut Report) -> Vec<Failed> {
+    let mut failed = Vec::new();
+    // Where there is no bin, and what is too big for the one there is.
+    let mut no_bin: [Vec<PathBuf>; 2] = Default::default();
+    for items in batches {
+        let mut r = pass(owner, kind, items, ask, sure);
+        failed.append(&mut r.failed);
+        // Windows asks about all items at once when together they are too big for the bin, and a yes
+        // would delete the small ones for good too. On their own they mostly fit. Not for ever: many
+        // big ones would mean as many questions.
+        for _ in 0..3 {
+            if r.no_bin.is_empty() || r.nuked.is_empty() || r.cancelled {
+                break;
+            }
+            let rest: Vec<Item> = std::mem::take(&mut r.no_bin).into_iter().map(Item::new).collect();
+            all.add(r);
+            r = pass(owner, kind, &rest, ask, sure);
+            failed.append(&mut r.failed);
         }
-        let rest: Vec<Item> = std::mem::take(&mut r.no_bin).into_iter().map(Item::new).collect();
+        no_bin[!r.nuked.is_empty() as usize].append(&mut r.no_bin);
         all.add(r);
-        r = pass(owner, kind, &rest, ask, sure);
-        failed.append(&mut r.failed);
+        if all.cancelled {
+            return failed;
+        }
     }
-    let (no_bin, too_big, cancelled) = (std::mem::take(&mut r.no_bin), !r.nuked.is_empty(), r.cancelled);
-    all.add(r);
-    if !no_bin.is_empty() && !cancelled && confirm_nuke(owner, &no_bin, too_big) {
-        let mut r = pass(owner, Kind::Delete, &no_bin.iter().map(Item::new).collect::<Vec<_>>(), Ask::All, true);
-        failed.append(&mut r.failed);
-        all.add(r);
+    for (paths, too_big) in no_bin.iter().zip([false, true]) {
+        if !paths.is_empty() && confirm_nuke(owner, paths, too_big) {
+            let mut r = pass(owner, Kind::Delete, &paths.iter().map(Item::new).collect::<Vec<_>>(), Ask::All, true);
+            failed.append(&mut r.failed);
+            all.add(r);
+        }
     }
     failed
 }
