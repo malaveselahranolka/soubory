@@ -1556,9 +1556,6 @@ pub fn volumes() -> Vec<Volume> {
             icon: -1,
             external: false,
         });
-        if kind == 5 && info.total == 0 {
-            continue;
-        }
         let p = PathBuf::from(&root);
         // Capacity stays current like sidebar::refresh_usage; a drive that reported none (dead
         // or still probing) is not asked on the UI thread.
