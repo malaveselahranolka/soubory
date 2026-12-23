@@ -501,7 +501,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             let mut dirs: HashMap<PathBuf, IShellItem> = HashMap::new();
             let mut srcs = Items::default();
             let mut binned: Vec<(u64, IShellItem)> = Vec::new();
-            let count_until = Instant::now() + std::time::Duration::from_millis(500);
+            let mut counting = std::time::Duration::from_secs(10);
             for (n, it) in items.iter().enumerate() {
                 let dir = match kind {
                     Kind::Copy | Kind::Move => it.dir.clone(),
@@ -525,7 +525,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                     match kind {
                         Kind::Recycle => {
                             let i = srcs.get(&it.src)?;
-                            let size = srcs.size.unwrap_or_else(|| if items.len() > 1 { weight(&it.src, count_until) } else { 0 });
+                            let size = srcs.size.unwrap_or_else(|| if items.len() > 1 && !fsys::is_remote(&it.src) { weight(&it.src, &mut counting) } else { 0 });
                             binned.push((size, i));
                             Ok(())
                         }
@@ -642,11 +642,11 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
     all
 }
 
-/// The bytes in a folder, as far as they can be counted in time: only the order of a deletion
-/// depends on it.
-fn weight(dir: &Path, until: Instant) -> u64 {
-    let (mut sum, mut todo) = (0, vec![dir.to_path_buf()]);
-    while let Some(d) = todo.pop().filter(|_| Instant::now() < until) {
+/// The bytes in a folder, as far as they can be counted in the time that is `left`: only the order
+/// of a deletion depends on it.
+fn weight(dir: &Path, left: &mut std::time::Duration) -> u64 {
+    let (mut sum, mut todo, start) = (0, vec![dir.to_path_buf()], Instant::now());
+    while let Some(d) = todo.pop().filter(|_| start.elapsed() < *left) {
         for e in fsys::list_dir(&d, true).unwrap_or_default() {
             if !e.is_dir {
                 sum += e.size;
@@ -655,6 +655,7 @@ fn weight(dir: &Path, until: Instant) -> u64 {
             }
         }
     }
+    *left = left.saturating_sub(start.elapsed());
     sum
 }
 
