@@ -179,7 +179,7 @@ pub fn close(app: &mut App) {
 }
 
 /// What else a command is called: found by it, shown under its own name.
-const ALSO: &[(&str, &str)] = &[("Aktualizovat", "Obnovit")];
+const ALSO: &[(&str, &str)] = &[("Aktualizovat", "Obnovit"), ("Zobrazit ve sloupcích", "Sloupce"), ("Zobrazit jako galerii", "Galerie")];
 
 /// The field changed.
 pub fn filter(app: &mut App, query: &str) {
