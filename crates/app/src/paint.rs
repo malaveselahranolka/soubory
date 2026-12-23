@@ -1115,6 +1115,10 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Začněte psát".into(),
             "Hledá se v názvech všech souborů na discích.".into(),
         ),
+        (None, _) if !tab.loading && crate::search::on(tab) && crate::search::problem(tab).is_some() => {
+            let (title, hint) = crate::search::problem(tab).unwrap_or_default();
+            (g::SEARCH, title, hint.into())
+        }
         (None, Loc::Search { scope: None, text }) if crate::filters::has_contents(text) => (
             g::SEARCH,
             "Vyberte složku".into(),

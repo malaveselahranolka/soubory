@@ -2,7 +2,7 @@
 //! souborů“ pill write what they do into the field (`druh:obrázek`, `obsah:…`), so a search
 //! reads, is saved and is typed the same way.
 use crate::app::App;
-use fm_index::filter::{Key, key};
+use fm_index::filter::{Key, key, one_key};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_POPUP, MF_SEPARATOR};
 use windows::core::PCWSTR;
@@ -41,21 +41,26 @@ fn tokens(text: &str) -> Vec<String> {
             quoted = !quoted;
         }
         if c.is_whitespace() && !quoted {
-            if !cur.is_empty() {
-                v.push(std::mem::take(&mut cur));
-            }
+            put(&mut v, std::mem::take(&mut cur));
         } else {
             cur.push(c);
         }
     }
-    if !cur.is_empty() {
-        v.push(cur);
-    }
+    put(&mut v, cur);
     v
 }
 
+/// NOT belongs to what it negates, and "datum změny:dnes" is one filter.
+fn put(v: &mut Vec<String>, word: String) {
+    match v.last_mut() {
+        _ if word.is_empty() => {}
+        Some(last) if last == "NOT" || one_key(last, &word) => *last = format!("{last} {word}"),
+        _ => v.push(word),
+    }
+}
+
 fn key_of(token: &str) -> Option<Key> {
-    token.split_once(':').and_then(|(k, _)| key(k))
+    token.trim_start_matches("NOT ").trim_start_matches('-').split_once(':').and_then(|(k, _)| key(k))
 }
 
 /// `obsah:` is in the text, also with nothing after it yet.
@@ -149,6 +154,10 @@ mod tests {
         assert_eq!(toggled("faktura druh:dokument datum:dnes", "druh:video"), "faktura datum:dnes druh:video");
         assert_eq!(toggled("faktura datum:\"tento týden\"", "datum:\"tento týden\""), "faktura");
         assert_eq!(toggled("kind:picture x", "druh:video"), "x druh:video");
+        assert_eq!(toggled("img datum změny:dnes", "datum:včera"), "img datum:včera");
+        assert_eq!(toggled("img NOT druh:video", "druh:hudba"), "img druh:hudba");
+        assert_eq!(toggled("a OR b", "druh:hudba"), "a OR b druh:hudba");
+        assert!(has_filters("typ:jpg") && has_filters("-druh:video"));
         // Every choice means something to the search.
         for (_, t) in [KINDS, DATES, SIZES].concat() {
             let q = fm_index::parse_query(t);

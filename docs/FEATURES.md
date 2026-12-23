@@ -44,7 +44,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Properties (Alt+Enter) | `SHObjectProperties` | 🔶 |
 | Preview / details pane: pictures, text, PDF and Office inside it, facts below | inspector pane (Alt+P, Ctrl+Shift+P), `preview.rs` shared with Quick Look | ✅ (harness; Office not, no handler on the test machine) |
 | Show hidden items, file name extensions | More menu, Ctrl+Shift+. | 🔶 |
-| Search: words, `*.pdf`, `druh:`/`kind:`, `datum:`/`date:`, `velikost:`/`size:` (also from the scope bar's Filtr menu), recent searches | whole-disk index (fm-index), not Windows Search; folders outside it (USB, network, `node_modules`) are walked, `walk.rs` | ✅ |
+| Search: words, `*.pdf`, `druh:`/`kind:`, `datum:`/`date:`, `velikost:`/`size:` (also from the scope bar's Filtr menu), Explorer's `name:`, `type:`, `datum změny:`, `NOT`/`-` and `OR` (it joins its neighbours), recent searches | whole-disk index (fm-index), not Windows Search; folders outside it (USB, network, `node_modules`) are walked, `walk.rs` | ✅ |
 | Search in file contents ("Obsah souborů", `obsah:`): text files, Office documents, PDF, RTF, mail | reads the folder's files in turn, documents in a helper process with Windows' own filters (`contents.rs`); files that are only online are never opened, but counted | ✅ (unit tests, harness); not OpenDocument, EPUB |
 | Protected system files, hidden apart from ordinary hidden files | Nastavení › Soubory, asks first | ✅ (unit test) |
 | Taskbar menu: Nové okno, favourites, recent folders; one identity for the pinned button and the windows | `jumplist.rs` | 🔶 (links tested, the menu itself not opened) |

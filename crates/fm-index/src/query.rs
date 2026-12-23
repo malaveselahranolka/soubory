@@ -29,7 +29,7 @@ pub enum EntryKind {
 }
 
 /// Parsed search query produced by [`parse_query`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Query {
     pub(crate) name_terms: Vec<String>,
     pub(crate) path_terms: Vec<String>,
@@ -44,6 +44,12 @@ pub struct Query {
     /// `obsah:` words as typed. The index knows no contents: the caller reads the files.
     pub(crate) content: Vec<String>,
     pub(crate) impossible: bool,
+    /// None of these may fit (`-word`, `NOT word`).
+    pub(crate) not: Vec<Query>,
+    /// Of each group one has to fit (`a OR b`).
+    pub(crate) any: Vec<Vec<Query>>,
+    /// What looks like a filter and is none.
+    pub(crate) problem: Option<String>,
 }
 
 impl Query {
@@ -58,6 +64,8 @@ impl Query {
             && self.patterns.is_empty()
             && self.time.is_none()
             && self.size.is_none()
+            && self.not.is_empty()
+            && self.any.is_empty()
     }
 
     /// What the files must contain (`obsah:`), as typed.
@@ -66,26 +74,43 @@ impl Query {
         &self.content
     }
 
+    /// A part of the text that looks like a filter fm does not know (`artist:x`), or has a value it
+    /// does not (`datum:brzy`): the reason to give when nothing is found.
+    #[must_use]
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
     /// `true` if an item found outside the index fits: a folder walk asks this for everything
     /// it lists. `path` is asked for only when the query has `path:`.
     #[must_use]
-    pub fn matches(&self, name: &str, path: impl FnOnce() -> String, attrs: u32, size: u64, mtime: i64) -> bool {
+    pub fn matches(&self, name: &str, path: impl Fn() -> String, attrs: u32, size: u64, mtime: i64) -> bool {
+        self.fits(&fold(name), &mut || fold(&path()), attrs, size, mtime)
+    }
+
+    /// `path` gives the folded path.
+    fn fits(&self, folded: &str, path: &mut dyn FnMut() -> String, attrs: u32, size: u64, mtime: i64) -> bool {
         if self.impossible || !self.passes(attrs, size, mtime) {
             return false;
         }
-        let folded = fold(name);
-        let ext = extract_ext(&folded).filter(|_| attrs & DIRECTORY == 0);
+        let ext = extract_ext(folded).filter(|_| attrs & DIRECTORY == 0);
         if !self.ext_groups.iter().all(|g| ext.is_some_and(|e| g.iter().any(|x| x == e)))
             || !self.name_terms.iter().all(|t| folded.contains(t.as_str()))
-            || !self.fits_patterns(&folded)
+            || !self.fits_patterns(folded)
+            || !self.fits_words(folded, path, attrs, size, mtime)
         {
             return false;
         }
         if self.path_terms.is_empty() {
             return true;
         }
-        let path = fold(&path());
+        let path = path();
         self.path_terms.iter().all(|t| path.contains(t.as_str()))
+    }
+
+    /// The conditions with NOT and OR.
+    fn fits_words(&self, folded: &str, path: &mut dyn FnMut() -> String, attrs: u32, size: u64, mtime: i64) -> bool {
+        !self.not.iter().any(|q| q.fits(folded, path, attrs, size, mtime)) && self.any.iter().all(|g| g.iter().any(|q| q.fits(folded, path, attrs, size, mtime)))
     }
 
     #[inline]
@@ -114,6 +139,9 @@ impl Query {
         let within = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| b.is_none_or(|b| a.is_some_and(|a| a.0 >= b.0 && a.1 <= b.1));
         let sizes = prev.size.is_none_or(|b| self.size.is_some_and(|a| a.0 >= b.0 && a.1 <= b.1));
         if !within(self.time, prev.time) || !sizes || !prev.patterns.iter().all(|p| self.patterns.contains(p)) {
+            return false;
+        }
+        if !prev.not.iter().all(|q| self.not.contains(q)) || !prev.any.iter().all(|g| self.any.contains(g)) {
             return false;
         }
         for p_term in &prev.name_terms {
@@ -245,7 +273,8 @@ impl CancelToken {
     }
 }
 
-/// Parses a search string into a [`Query`]. Never fails; unknown prefixes are plain terms.
+/// Parses a search string into a [`Query`]. Never fails; unknown prefixes are plain terms and the
+/// query's [`Query::problem`].
 /// Dates are read by the user's clock and time zone.
 #[must_use]
 pub fn parse_query(s: &str) -> Query {
@@ -259,180 +288,170 @@ pub fn parse_query(s: &str) -> Query {
 /// [`parse_query`] with a given calendar.
 #[must_use]
 pub fn parse_query_at(s: &str, cal: &Calendar) -> Query {
-    let mut name_terms = Vec::new();
-    let mut path_terms = Vec::new();
-    let mut ext_groups = Vec::new();
-    let mut kind: Option<EntryKind> = None;
-    let mut patterns = Vec::new();
-    let mut time: Option<(i64, i64)> = None;
-    let mut size: Option<(u64, u64)> = None;
-    let mut content = Vec::new();
-    let mut impossible = false;
-
-    for (raw, quoted) in tokenize(s) {
-        if raw.is_empty() {
-            continue;
-        }
-        if quoted {
-            let folded = fold(&raw);
-            if !folded.is_empty() {
-                name_terms.push(folded);
+    let mut q = Query::default();
+    // Words joined by OR are one condition, the others all have to fit: "a b OR c" is a, and b or c.
+    let mut groups: Vec<Vec<Query>> = Vec::new();
+    let (mut not, mut or) = (false, false);
+    let tokens = tokenize(s);
+    let several = tokens.len() > 1;
+    for (raw, quoted) in tokens {
+        match raw.as_str() {
+            // In capitals, as Explorer has them; after them the next word is still being typed.
+            "AND" | "OR" | "NOT" if !quoted && several => {
+                (not, or) = (raw == "NOT", raw == "OR" || or && raw == "NOT");
+                continue;
             }
-            continue;
+            _ => {}
         }
+        let bare = raw.strip_prefix('-').filter(|r| !quoted && !r.is_empty());
+        let mut one = Query::default();
+        one.take(bare.unwrap_or(&raw), quoted, cal);
+        let negated = std::mem::take(&mut not) != bare.is_some();
+        let join = std::mem::take(&mut or);
+        // Still being typed ("-druh:"): nothing to leave out yet.
+        if negated && !(one.is_empty() && one.content.is_empty()) {
+            one = Query { not: vec![one], ..Query::default() };
+        }
+        match groups.last_mut() {
+            Some(g) if join => g.push(one),
+            _ => groups.push(vec![one]),
+        }
+    }
+    for mut g in groups {
+        g.retain(|x| !x.is_empty() || !x.content.is_empty());
+        if g.len() == 1 {
+            q.add(g.remove(0));
+        } else if !g.is_empty() {
+            q.any.push(g);
+        }
+    }
+    // Under NOT and OR it would silently count for nothing. Contents are looked for apart.
+    if let Some(p) = q.not.iter().chain(q.any.iter().flatten()).find_map(Query::unclear) {
+        (q.impossible, q.problem) = (true, Some(p));
+    }
+    q
+}
 
+impl Query {
+    fn unclear(&self) -> Option<String> {
+        let own = self.problem.clone().or_else(|| self.content.first().map(|c| format!("obsah:{c}")));
+        own.or_else(|| self.not.iter().find_map(Query::unclear))
+    }
+
+    /// Both have to fit.
+    fn add(&mut self, o: Query) {
+        self.name_terms.extend(o.name_terms);
+        self.path_terms.extend(o.path_terms);
+        self.ext_groups.extend(o.ext_groups);
+        self.patterns.extend(o.patterns);
+        self.content.extend(o.content);
+        self.not.extend(o.not);
+        self.any.extend(o.any);
+        self.problem = self.problem.take().or(o.problem);
+        self.impossible |= o.impossible || self.kind.is_some_and(|k| o.kind.is_some_and(|x| x != k));
+        self.kind = self.kind.or(o.kind);
+        self.time = self.time.map_or(o.time, |(a, b)| Some(o.time.map_or((a, b), |(c, d)| (a.max(c), b.min(d)))));
+        self.size = self.size.map_or(o.size, |(a, b)| Some(o.size.map_or((a, b), |(c, d)| (a.max(c), b.min(d)))));
+    }
+
+    /// One word of the text.
+    fn take(&mut self, raw: &str, quoted: bool, cal: &Calendar) {
+        let term = |v: &mut Vec<String>, s: &str| v.extend(Some(fold(s)).filter(|f| !f.is_empty()));
+        if quoted {
+            return term(&mut self.name_terms, raw);
+        }
+        let mut raw = raw;
         if let Some((prefix, rest)) = raw.split_once(':') {
-            let key = filter::key(prefix);
             // A filter still being typed ("druh:") filters nothing yet; one with a value that
             // means nothing finds nothing, as a plain word that is in no name.
             let value = fold(rest.trim());
+            let key = filter::key(prefix);
             match key {
-                Some(Key::Kind | Key::Date | Key::Size | Key::Content) if value.is_empty() => continue,
+                Some(Key::Name | Key::Kind | Key::Date | Key::Size | Key::Content) if value.is_empty() => return,
+                Some(Key::Name) => raw = rest,
                 Some(Key::Kind) => {
-                    let mut exts: Vec<String> = Vec::new();
-                    let mut dir = false;
-                    let mut known = true;
+                    let (mut exts, mut dir, mut known) = (Vec::new(), false, true);
                     for v in value.split(';').map(str::trim).filter(|v| !v.is_empty()) {
                         if v.len() >= 3 && ("slozka".starts_with(v) || "folder".starts_with(v)) || v == "slozky" {
                             dir = true;
                         } else if let Some(k) = filter::kind_exts(v) {
-                            exts.extend(k.iter().filter(|e| !exts.iter().any(|x| x == *e)).map(|e| (*e).to_owned()).collect::<Vec<_>>());
+                            exts.extend(k.iter().map(|e| (*e).to_owned()));
+                        } else if let Some(x) = v.strip_prefix('.').or(Some(v).filter(|v| v.len() <= 5 && v.bytes().all(|b| b.is_ascii_alphanumeric()))) {
+                            // "typ:jpg", "type:.jpg"
+                            exts.push(x.to_owned());
                         } else {
                             known = false;
                         }
                     }
                     if known {
-                        if dir && kind == Some(EntryKind::File) || dir && !exts.is_empty() {
-                            impossible = true;
+                        if dir && !exts.is_empty() {
+                            self.impossible = true;
                         } else if dir {
-                            kind = Some(EntryKind::Dir);
+                            self.kind = Some(EntryKind::Dir);
                         } else {
-                            ext_groups.push(exts);
+                            self.ext_groups.push(exts);
                         }
-                        continue;
+                        return;
                     }
                 }
                 Some(Key::Date) => {
-                    if let Some((a, b)) = filter::date_range(&value, cal) {
-                        let (c, d) = time.unwrap_or((i64::MIN, i64::MAX));
-                        time = Some((a.max(c), b.min(d)));
-                        continue;
+                    self.time = filter::date_range(&value, cal);
+                    if self.time.is_some() {
+                        return;
                     }
                 }
                 Some(Key::Size) => {
-                    if let Some((a, b)) = filter::size_range(&value) {
-                        let (c, d) = size.unwrap_or((0, u64::MAX));
-                        size = Some((a.max(c), b.min(d)));
-                        continue;
+                    self.size = filter::size_range(&value);
+                    if self.size.is_some() {
+                        return;
                     }
                 }
-                Some(Key::Content) => {
-                    content.push(rest.trim().to_owned());
-                    continue;
+                Some(Key::Content) => return self.content.push(rest.trim().to_owned()),
+                Some(Key::Ext) => {
+                    let exts: Vec<String> = rest.split(';').map(|p| fold(p.trim_start_matches('.'))).filter(|e| !e.is_empty()).collect();
+                    if exts.is_empty() {
+                        return term(&mut self.name_terms, raw);
+                    }
+                    return self.ext_groups.push(exts);
                 }
-                _ => {}
+                Some(Key::Path) if rest.is_empty() => return term(&mut self.name_terms, raw),
+                Some(Key::Path) => return term(&mut self.path_terms, &rest.replace('/', "\\")),
+                Some(k @ (Key::Folder | Key::File)) => {
+                    self.kind = Some(if k == Key::Folder { EntryKind::Dir } else { EntryKind::File });
+                    return term(&mut self.name_terms, rest);
+                }
+                None => {}
             }
-            if key == Some(Key::Ext) {
-                let mut exts = Vec::new();
-                for part in rest.split(';') {
-                    let trimmed = part.trim_start_matches('.');
-                    let folded = fold(trimmed);
-                    if !folded.is_empty() && !exts.contains(&folded) {
-                        exts.push(folded);
-                    }
-                }
-                if exts.is_empty() {
-                    let folded = fold(&raw);
-                    if !folded.is_empty() {
-                        name_terms.push(folded);
-                    }
-                } else {
-                    ext_groups.push(exts);
-                }
-                continue;
-            }
-            if key == Some(Key::Path) {
-                if rest.is_empty() {
-                    let folded = fold(&raw);
-                    if !folded.is_empty() {
-                        name_terms.push(folded);
-                    }
-                } else {
-                    let normalized = rest.replace('/', "\\");
-                    let folded = fold(&normalized);
-                    if !folded.is_empty() {
-                        path_terms.push(folded);
-                    }
-                }
-                continue;
-            }
-            if key == Some(Key::Folder) {
-                if kind == Some(EntryKind::File) {
-                    impossible = true;
-                } else {
-                    kind = Some(EntryKind::Dir);
-                }
-                if !rest.is_empty() {
-                    let folded = fold(rest);
-                    if !folded.is_empty() {
-                        name_terms.push(folded);
-                    }
-                }
-                continue;
-            }
-            if key == Some(Key::File) {
-                if kind == Some(EntryKind::Dir) {
-                    impossible = true;
-                } else {
-                    kind = Some(EntryKind::File);
-                }
-                if !rest.is_empty() {
-                    let folded = fold(rest);
-                    if !folded.is_empty() {
-                        name_terms.push(folded);
-                    }
-                }
-                continue;
+            // No filter, or not with this value. Names have no colon, but "C:\" and "12:30" are
+            // not meant as filters.
+            if key != Some(Key::Name) && prefix.chars().count() > 1 && prefix.chars().all(|c| c.is_alphabetic() || " ._".contains(c)) {
+                self.problem = Some(raw.to_owned());
             }
         }
 
-        let folded = fold(&raw);
+        let folded = fold(raw);
         if folded.contains(['*', '?']) {
             match folded.strip_prefix("*.") {
                 // Every file with that extension; "*.*" is everything, as ever.
-                Some(ext) if !ext.is_empty() && !ext.contains(['*', '?', '.']) => ext_groups.push(vec![ext.to_owned()]),
-                Some("*") => patterns.push("*".to_owned()),
+                Some(ext) if !ext.is_empty() && !ext.contains(['*', '?', '.']) => self.ext_groups.push(vec![ext.to_owned()]),
+                Some("*") => self.patterns.push("*".to_owned()),
                 _ => {
                     // The longest literal piece finds the candidates fast; the pattern decides.
                     let piece = folded.split(['*', '?']).max_by_key(|p| p.len()).unwrap_or_default();
                     if !piece.is_empty() {
-                        name_terms.push(piece.to_owned());
+                        self.name_terms.push(piece.to_owned());
                     }
-                    patterns.push(folded);
+                    self.patterns.push(folded);
                 }
             }
-            continue;
+        } else if !folded.is_empty() {
+            self.name_terms.push(folded);
         }
-        if !folded.is_empty() {
-            name_terms.push(folded);
-        }
-    }
-
-    Query {
-        name_terms,
-        path_terms,
-        ext_groups,
-        kind,
-        patterns,
-        time,
-        size,
-        content,
-        impossible,
     }
 }
 
 fn tokenize(s: &str) -> Vec<(String, bool)> {
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<(String, bool)> = Vec::new();
     let mut chars = s.chars().peekable();
 
     while let Some(&ch) = chars.peek() {
@@ -458,7 +477,7 @@ fn tokenize(s: &str) -> Vec<(String, bool)> {
             if c.is_whitespace() {
                 break;
             }
-            if c == '"' && buf.ends_with(':') {
+            if c == '"' && (buf.ends_with(':') || buf == "-") {
                 chars.next();
                 for qc in chars.by_ref() {
                     if qc == '"' {
@@ -471,7 +490,11 @@ fn tokenize(s: &str) -> Vec<(String, bool)> {
             buf.push(c);
             chars.next();
         }
-        tokens.push((buf, false));
+        match tokens.last_mut() {
+            // "datum změny:dnes" is one filter.
+            Some((last, false)) if filter::one_key(last, &buf) => *last = format!("{last} {buf}"),
+            _ => tokens.push((buf, false)),
+        }
     }
 
     tokens
@@ -773,7 +796,7 @@ impl Index {
                     if !q.passes(self.attrs[raw_id], self.size[raw_id], self.mtime[raw_id]) {
                         continue;
                     }
-                    if !self.matches_ext_groups(id, &ext_groups) {
+                    if !self.matches_ext_groups(id, &ext_groups) || !self.matches_words(id, q) {
                         continue;
                     }
                     if !q.patterns.is_empty() && finders.is_empty() && !q.fits_patterns(self.folded_str(id)) {
@@ -1037,7 +1060,7 @@ impl Index {
         if filter_hidden && (self.flags[raw_id] & FLAG_EFFECTIVE_HIDDEN) != 0 {
             return None;
         }
-        if !q.passes(self.attrs[raw_id], self.size[raw_id], self.mtime[raw_id]) || !self.matches_ext_groups(id, ext_groups) {
+        if !q.passes(self.attrs[raw_id], self.size[raw_id], self.mtime[raw_id]) || !self.matches_ext_groups(id, ext_groups) || !self.matches_words(id, q) {
             return None;
         }
         if !q.patterns.is_empty() && !q.fits_patterns(self.folded_str(id)) {
@@ -1104,6 +1127,18 @@ impl Index {
             }
         }
         true
+    }
+
+    /// The query's conditions with NOT and OR.
+    #[inline]
+    fn matches_words(&self, id: EntryId, q: &Query) -> bool {
+        let i = id as usize;
+        let mut path = || {
+            let mut s = String::new();
+            self.assemble_path_into(id, true, &mut s);
+            s
+        };
+        q.not.is_empty() && q.any.is_empty() || q.fits_words(self.folded_str(id), &mut path, self.attrs[i], self.size[i], self.mtime[i])
     }
 
     #[inline]
@@ -1532,9 +1567,62 @@ mod filter_tests {
         // Two of a kind narrow; a value that means nothing finds nothing.
         assert_eq!(found("datum:dnes datum:včera"), [""; 0]);
         assert_eq!(found("druh:nesmysl"), [""; 0]);
+        // The names Explorer has for them.
+        assert_eq!(found("name:report"), ["report1.docx", "report12.docx"]);
+        assert_eq!(found("název:*.jpg"), found("*.jpg"));
+        assert_eq!(found("type:jpg"), found("*.jpg"));
+        assert_eq!(found("typ:.docx;mkv"), ["report1.docx", "report12.docx", "Film.mkv"]);
+        assert_eq!(found("datum změny:dnes"), found("datum:dnes"));
+        assert_eq!(found("img datum změny:\"minulý týden\""), ["img_notes.txt"]);
+        assert_eq!(found("datum druh:video"), [""; 0], "a word and a filter");
+        assert_eq!(found("size:tiny"), ["img_notes.txt", "tar.gz notes"]);
+        assert_eq!(found("velikost:gigantický"), [""; 0]);
         // Still being typed.
         assert_eq!(found("img druh:").len(), 3);
+        assert_eq!(found("img name:").len(), 3);
         assert_eq!(parse_query("obsah:\"dvě slova\" *.txt").content(), ["dvě slova"]);
+    }
+
+    #[test]
+    fn not_and_or() {
+        assert_eq!(found("img -notes"), ["IMG_0001.jpg", "IMG_0002.JPG"]);
+        assert_eq!(found("img NOT notes"), found("img -notes"));
+        assert_eq!(found("-e -i"), ["Faktury", "zaloha.tar.gz"]);
+        assert_eq!(found("report -\"rt1.\""), ["report12.docx"]);
+        assert_eq!(found("img -druh:obrázek"), ["img_notes.txt"]);
+        assert_eq!(found("-datum:12.2026"), [""; 0]);
+        assert_eq!(found("img -datum změny:dnes"), ["IMG_0002.JPG", "img_notes.txt"]);
+        assert_eq!(found("report1 OR film"), ["report1.docx", "report12.docx", "Film.mkv"]);
+        // OR joins its neighbours; a filter picked from the menu applies to both.
+        assert_eq!(found("img OR film druh:video"), ["Film.mkv"]);
+        assert_eq!(found("druh:video img OR film"), ["Film.mkv"]);
+        assert_eq!(found("jpg OR mkv OR faktury -0001"), ["IMG_0002.JPG", "Faktury", "Film.mkv"]);
+        assert_eq!(found("film OR NOT datum:12.2026"), ["Film.mkv"]);
+        assert_eq!(found("img AND notes"), ["img_notes.txt"]);
+        assert_eq!(found("path:film OR path:faktury"), ["Faktury", "Film.mkv"]);
+        // Still being typed, small letters, alone, quoted, a dash of its own: plain words.
+        for t in ["img OR", "img NOT", "img -druh:", "img OR druh:"] {
+            assert_eq!(found(t), found("img"), "{t}");
+        }
+        assert_eq!(found("OR"), found("report"));
+        for t in ["img or film", "\"-notes\"", "img - notes"] {
+            assert_eq!(found(t), [""; 0], "{t}");
+        }
+        let q = |s: &str| parse_query_at(s, &cal());
+        assert!(q("img -a not").is_refinement_of(&q("img -a")));
+        assert!(!q("img").is_refinement_of(&q("img -a")) && !q("img -ab").is_refinement_of(&q("img -a")) && !q("a OR bc").is_refinement_of(&q("a OR b")));
+    }
+
+    #[test]
+    fn says_what_it_does_not_understand() {
+        let p = |s: &str| parse_query_at(s, &cal()).problem().map(str::to_owned);
+        for (t, want) in [("x artist:abba", "artist:abba"), ("interpret:", "interpret:"), ("datum:brzy", "datum:brzy"), ("velikost:hodně", "velikost:hodně"), ("druh:nesmysl", "druh:nesmysl"), ("-artist:x", "artist:x"), ("a OR artist:x", "artist:x"), ("NOT obsah:x", "obsah:x"), ("a OR -obsah:x", "obsah:x")] {
+            assert_eq!(p(t).as_deref(), Some(want), "{t}");
+            assert_eq!(found(t), [""; 0], "{t}");
+        }
+        for t in ["foto", r"c:\x", "12:30", "\"artist:x\"", "name:a", "druh:", "obsah:x -y"] {
+            assert_eq!(p(t), None, "{t}");
+        }
     }
 
     #[test]

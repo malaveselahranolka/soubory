@@ -564,6 +564,17 @@ pub fn on(t: &Tab) -> bool {
     matches!(t.loc, Loc::Search { .. }) || !t.find.filter.is_empty()
 }
 
+/// Why nothing was found, when it is the text: a filter fm does not have.
+pub fn problem(t: &Tab) -> Option<(String, &'static str)> {
+    let q = parse_query(text_of(t));
+    let p = q.problem()?;
+    Some(match p.split_once(':').and_then(|(k, _)| fm_index::filter::key(k)) {
+        Some(fm_index::filter::Key::Content) => ("Obsah souborů nejde hledat s OR ani NOT".into(), "Slova za obsah: musí v souboru být všechna."),
+        Some(_) => (format!("Filtr „{p}“ nedává smysl"), "Možnosti nabízí tlačítko Filtr nad seznamem."),
+        None => (format!("Filtr „{}:“ neznám", p.split(':').next().unwrap_or(p)), "Použít jde druh:, datum:, velikost:, přípona:, cesta: a obsah:."),
+    })
+}
+
 /// The search field's text for the shown tab.
 pub fn text_of(t: &Tab) -> &str {
     match &t.loc {
