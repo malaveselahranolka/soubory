@@ -1657,6 +1657,8 @@ fn disk_space_raw(p: &Path) -> std::io::Result<(u64, u64)> {
     Ok((total, avail))
 }
 
+/// Where a known folder is, if it is there. Asks its disk or server: not on the UI thread for a
+/// folder that can be moved off the system drive.
 pub fn known_folder(id: &GUID) -> Option<PathBuf> {
     known_path(id, KF_FLAG_DEFAULT)
 }
@@ -1675,12 +1677,15 @@ fn known_path(id: &GUID, flags: KNOWN_FOLDER_FLAG) -> Option<PathBuf> {
     }
 }
 
-pub fn onedrive() -> Option<PathBuf> {
-    ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"]
-        .iter()
-        .filter_map(|v| std::env::var_os(v))
-        .map(PathBuf::from)
-        .find(|p| !missing(p))
+/// The user's OneDrive folders: one, or a personal and a work one.
+pub fn onedrives() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].iter().filter_map(std::env::var_os).map(PathBuf::from) {
+        if !out.contains(&p) && !missing(&p) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// Parent of a folder; `None` at a drive root.

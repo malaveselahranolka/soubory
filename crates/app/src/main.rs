@@ -12,6 +12,7 @@ mod archive;
 mod batch;
 mod bg;
 mod brand;
+mod cloud;
 mod commands;
 mod contents;
 mod columns;

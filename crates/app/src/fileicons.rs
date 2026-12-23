@@ -113,8 +113,8 @@ pub fn known_folders() -> &'static [(PathBuf, Ico)] {
             (FOLDERID_Music, Ico::MusicNotes),
             (FOLDERID_Videos, Ico::FilmStrip),
         ];
-        let mut v: Vec<(PathBuf, Ico)> = ids.iter().filter_map(|(id, g)| crate::fsys::known_folder(id).map(|p| (p, *g))).collect();
-        v.extend(crate::fsys::onedrive().map(|p| (p, Ico::Cloud)));
+        let mut v: Vec<(PathBuf, Ico)> = ids.iter().filter_map(|(id, g)| crate::fsys::known_place(id).map(|p| (p, *g))).collect();
+        v.extend(crate::fsys::onedrives().into_iter().map(|p| (p, Ico::Cloud)));
         v
     })
 }

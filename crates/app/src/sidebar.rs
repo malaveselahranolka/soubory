@@ -80,8 +80,8 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
         rows.push(Row::item(label, Ico::FileMagnifyingGlass, Loc::Search { text: text.clone(), scope: scope.clone() }));
     }
     rows.push(Row::Divider);
-    if let Some(od) = fsys::onedrive().filter(|_| shown("onedrive")) {
-        rows.push(Row::item(fsys::display_name(&od), Ico::Cloud, Loc::Folder(od)));
+    for (name, p) in crate::cloud::folders(&fsys::onedrives(), shown("onedrive")) {
+        rows.push(Row::item(name, Ico::Cloud, Loc::Folder(p)));
     }
     rows.push(Row::item("Tento počítač", Ico::DesktopTower, Loc::Computer));
     for v in fsys::volumes() {
@@ -109,6 +109,9 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
     }
     if let Some(loc) = crate::shellns::network().filter(|_| shown("network")) {
         rows.push(Row::item("Síť", Ico::Network, loc));
+    }
+    if let Some(loc) = crate::cloud::linux() {
+        rows.push(Row::item("Linux", Ico::HardDrives, loc));
     }
     if shown("tags") {
         rows.push(Row::Divider);

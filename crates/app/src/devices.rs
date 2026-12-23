@@ -88,7 +88,7 @@ pub fn look(hub: HWND) {
         let ole = OleInitialize(None).is_ok();
         while LOOKING.fetch_sub(1, Ordering::SeqCst) == 2 {
             let now = search();
-            let changed = {
+            let changed = crate::cloud::look() | {
                 let mut f = FOUND.lock().unwrap_or_else(|e| e.into_inner());
                 let c = *f != now;
                 *f = now;
@@ -187,6 +187,7 @@ const WPD: GUID = GUID::from_u128(0x6ac27878_a6fa_4155_ba85_f98f491d4f33);
 /// Looks now and whenever a phone comes or goes, or network locations change.
 pub fn watch(hub: HWND) {
     look(hub);
+    crate::cloud::watch(hub);
     unsafe {
         for id in [&FOLDERID_ComputerFolder, &FOLDERID_NetHood] {
             let Some(id) = ShellId::known(id) else { continue };

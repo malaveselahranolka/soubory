@@ -495,7 +495,7 @@ fn counts(path: &str) -> Option<(u32, u32)> {
     e.is_ok().then_some((keys, values))
 }
 
-fn children(path: &str) -> Vec<String> {
+pub(crate) fn children(path: &str) -> Vec<String> {
     let mut out = vec![];
     let Some(k) = open(path, KEY_READ) else { return out };
     let mut buf = [0u16; 256];
