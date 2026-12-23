@@ -478,15 +478,20 @@ pub fn open_terminal(app: &mut App) {
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         return;
     };
-    let ok = std::process::Command::new("wt.exe")
-        .args(["-d", &dir.to_string_lossy()])
-        .spawn()
-        .is_ok();
-    if !ok {
-        let _ = std::process::Command::new("powershell.exe")
-            .current_dir(&dir)
-            .spawn();
+    if !["wt.exe", "powershell.exe"].iter().any(|exe| terminal(exe, &dir).spawn().is_ok()) {
+        app.fail("Terminál se nepodařilo spustit.");
     }
+}
+
+/// The folder goes to it as the current one: Windows Terminal splits its command line at `;` even
+/// inside quotes, and the rest of the folder's name would be a program to start.
+fn terminal(exe: &str, dir: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(exe);
+    c.current_dir(dir);
+    if exe == "wt.exe" {
+        c.args(["-d", "."]);
+    }
+    c
 }
 
 /// A tag location lists what carries the tag, so it reloads; elsewhere only the dots change.
@@ -691,6 +696,14 @@ pub fn created_since(dir: &Path, before: &HashSet<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Never in the command line, where a `;` in its name would end it and start the rest.
+    #[test]
+    fn a_terminal_gets_its_folder_as_the_current_one() {
+        let c = terminal("wt.exe", Path::new(r"C:\foto;calc"));
+        assert_eq!((c.get_args().collect::<Vec<_>>(), c.get_current_dir()), (vec!["-d".as_ref(), ".".as_ref()], Some(Path::new(r"C:\foto;calc"))));
+        assert_eq!(terminal("powershell.exe", Path::new(r"C:\a")).get_args().count(), 0);
+    }
 
     #[test]
     fn subfolders_lists_only_visible_folders() {
