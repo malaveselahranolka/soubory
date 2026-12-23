@@ -673,6 +673,8 @@ impl Service {
                 }
                 thread::sleep(Duration::from_millis(5));
             }
+            // Its thread may not have got to know of the pause yet, or not even have started.
+            vol.scanning.store(false, Ordering::Release);
             true
         })
     }
