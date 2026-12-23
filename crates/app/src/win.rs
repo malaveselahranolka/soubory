@@ -2199,6 +2199,35 @@ fn frame_thickness(hwnd: HWND) -> (i32, i32) {
     }
 }
 
+/// Lays the window out for a client area of this many pixels.
+unsafe fn fit(app: &mut App, w: u32, h: u32) {
+    unsafe {
+        app.top_inset = if app.maximized && app.full.is_none() { frame_thickness(app.hwnd).1 as f32 / app.scale } else { 0.0 };
+        app.w = w as f32 / app.scale;
+        app.h = h as f32 / app.scale;
+        // Room for Windows' caption buttons, whose size depends on DPI and state.
+        let mut b = RECT::default();
+        if DwmGetWindowAttribute(app.hwnd, DWMWA_CAPTION_BUTTON_BOUNDS, (&mut b as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_ok()
+            && b.right > b.left
+        {
+            app.caption_w = (b.right - b.left) as f32 / app.scale;
+        }
+        if app.full.is_some() {
+            app.caption_w = 0.0;
+        }
+        if let Some(g) = app.gfx.as_mut() {
+            g.resize(w, h);
+        }
+        if edit_of(app.hwnd, EditKind::Rename).is_some() {
+            end_rename(app);
+        }
+        app.relayout();
+        // In a narrower strip the current tab stays in sight.
+        crate::tabs::reveal(app, app.cur);
+        paint_now(app);
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     crate::health::doing(msg);
     let r = {
@@ -2351,35 +2380,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 );
                 if w > 0 && h > 0 {
                     app.maximized = wparam.0 == SIZE_MAXIMIZED as usize || app.full.is_some();
-                    app.top_inset = if app.maximized && app.full.is_none() { frame_thickness(hwnd).1 as f32 / app.scale } else { 0.0 };
-                    app.w = w as f32 / app.scale;
-                    app.h = h as f32 / app.scale;
-                    // Room for Windows' caption buttons, whose size depends on DPI and state.
-                    let mut b = RECT::default();
-                    if DwmGetWindowAttribute(hwnd, DWMWA_CAPTION_BUTTON_BOUNDS, (&mut b as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32).is_ok()
-                        && b.right > b.left
-                    {
-                        app.caption_w = (b.right - b.left) as f32 / app.scale;
-                    }
-                    if app.full.is_some() {
-                        app.caption_w = 0.0;
-                    }
-                    if let Some(g) = app.gfx.as_mut() {
-                        g.resize(w, h);
-                    }
-                    if edit_of(app.hwnd, EditKind::Rename).is_some() {
-                        end_rename(app);
-                    }
-                    app.relayout();
-                    // In a narrower strip the current tab stays in sight.
-                    crate::tabs::reveal(app, app.cur);
-                    paint_now(app);
+                    fit(app, w, h);
                 }
                 LRESULT(0)
             }
             WM_DPICHANGED => {
                 app.scale = scale_of(hwnd, Some((wparam.0 & 0xFFFF) as u32));
-                let r = &*(lparam.0 as *const RECT);
+                // Full screen keeps to the monitor, not to its own size at the new scale.
+                let asked = *(lparam.0 as *const RECT);
+                let r = app.full.as_ref().and_then(|_| screen(MonitorFromRect(&asked, MONITOR_DEFAULTTONEAREST))).unwrap_or(asked);
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -2389,8 +2398,19 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     r.bottom - r.top,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                // As many pixels as before (another monitor, full screen) bring no WM_SIZE.
+                let mut c = RECT::default();
+                if GetClientRect(hwnd, &mut c).is_ok() && c.right > 0 && c.bottom > 0 {
+                    fit(app, c.right as u32, c.bottom as u32);
+                }
                 rebuild_edits(app);
                 LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                if let Some(r) = app.full.as_ref().and_then(|_| screen(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))) {
+                    let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_GETMINMAXINFO => {
                 let mi = &mut *(lparam.0 as *mut MINMAXINFO);

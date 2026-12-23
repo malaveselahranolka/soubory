@@ -13,6 +13,12 @@ pub fn full_placement(app: &App) -> Option<([i32; 4], bool)> {
     Some(([r.left, r.top, r.right, r.bottom], f.before.showCmd == SW_SHOWMAXIMIZED.0 as u32))
 }
 
+/// The whole monitor.
+pub(super) fn screen(mon: HMONITOR) -> Option<RECT> {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool().then_some(mi.rcMonitor)
+}
+
 pub fn toggle_full(app: &mut App) {
     // A picker is a dialog over its program.
     if app.offscreen || app.pick.is_some() {
@@ -32,15 +38,14 @@ pub fn toggle_full(app: &mut App) {
             return;
         }
         let mut before = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetWindowPlacement(app.hwnd, &mut before).is_err() || !GetMonitorInfoW(MonitorFromWindow(app.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+        let Some(r) = screen(MonitorFromWindow(app.hwnd, MONITOR_DEFAULTTONEAREST)) else { return };
+        if GetWindowPlacement(app.hwnd, &mut before).is_err() {
             return;
         }
         let style = GetWindowLongPtrW(app.hwnd, GWL_STYLE);
         app.full = Some(Full { style, before });
         corner(DWMWCP_DONOTROUND);
         SetWindowLongPtrW(app.hwnd, GWL_STYLE, style & !((WS_OVERLAPPEDWINDOW | WS_MAXIMIZE).0 as isize));
-        let r = mi.rcMonitor;
         let _ = SetWindowPos(app.hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
     }
     app.note("Celá obrazovka. Zpět klávesou F11 nebo Esc.");
