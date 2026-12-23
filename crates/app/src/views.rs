@@ -710,7 +710,7 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
     if let Some(f) = focus {
         let e = app.tab().entries[f].clone();
         let path = app.tab().path_of(f);
-        big_preview(app, c, t, main.inset(32.0, 24.0).cut_bottom(48.0), &path, &e);
+        big_preview(app, c, t, main.inset(32.0, 24.0).cut_bottom(48.0), &path, &e, None);
         let cap = main.bottom(56.0).inset(32.0, 0.0);
         c.text(e.shown(app.prefs.show_ext), cap.top(28.0), Font::BodyStrong, t.ink, Align::Center);
         c.text(&kind_and_size(&e), cap.cut_top(28.0).top(20.0), Font::Small, t.ink2, Align::Center);
@@ -753,8 +753,8 @@ fn kind_and_size(e: &Entry) -> String {
     if !e.size_known() { fsys::kind_name(e) } else { format!("{} – {}", fsys::kind_name(e), fsys::format_size(e.size)) }
 }
 
-/// Large image (thumbnail or icon) fitted into `r`.
-fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry) {
+/// Large image (thumbnail or icon) fitted into `r`; `piled`: one of several, with this many over it.
+fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry, piled: Option<usize>) {
     let side = r.w.min(r.h).max(32.0);
     let own = crate::paint::own_icon(app, e);
     match crate::paint::thumb(c, path, e, own, side.min(1600.0 / c.scale)) {
@@ -770,7 +770,10 @@ fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e
         None => {
             let s = side.min(128.0);
             if let Some(o) = own {
-                crate::fileicons::draw(c, t, o, e, r.center(s, s), None, 1.0);
+                match (o, piled) {
+                    (crate::fileicons::Own::File(cat), Some(k)) => crate::fileicons::draw_piled(c, t, cat, e, r.center(s, s), k == 0),
+                    _ => crate::fileicons::draw(c, t, o, e, r.center(s, s), None, 1.0),
+                }
                 return;
             }
             let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -834,7 +837,7 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
         inner.y
     } else {
         let img_h = (inner.w * if column { 0.75 } else { 0.8 }).min(inner.h * 0.5).min(320.0);
-        big_preview(app, c, t, inner.top(img_h), path, e);
+        big_preview(app, c, t, inner.top(img_h), path, e, None);
         inner.y + img_h + 16.0
     };
     let name_h = c.g.measure_wrapped(e.shown(app.prefs.show_ext), Font::BodyStrong, inner.w).min(60.0);
@@ -927,7 +930,7 @@ fn picked_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
     let side = (img.w.min(img.h) - 48.0).clamp(32.0, 160.0);
     let mid = (pile.len() - 1) as f32 / 2.0;
     for (k, (p, e)) in pile.iter().enumerate().rev() {
-        big_preview(app, c, t, img.center(side, side).offset((k as f32 - mid) * 24.0, (mid - k as f32) * 16.0), p, e);
+        big_preview(app, c, t, img.center(side, side).offset((k as f32 - mid) * 24.0, (mid - k as f32) * 16.0), p, e, Some(k));
     }
     let y = img.b() + 16.0;
     c.text(&fsys::format_count(n), Rect::new(inner.x, y, inner.w, 22.0), Font::BodyStrong, t.ink, Align::Center);

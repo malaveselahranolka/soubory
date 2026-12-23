@@ -249,12 +249,39 @@ fn folder_colors(t: &Theme) -> (Color, Color) {
     if t.is_dark() { (rgb(0xC08420), rgb(0xE3A93A)) } else { (rgb(0xDB9A26), rgb(0xF4B740)) }
 }
 
+fn square(c: &Canvas, r: Rect) -> Rect {
+    let s = r.w.min(r.h);
+    Rect::new(c.px(r.x + (r.w - s) / 2.0), c.px(r.y + (r.h - s) / 2.0), s, s)
+}
+
+/// The page of a file in `r` as one of a pile: nothing shows through it. Only the top one (`front`)
+/// has its glyph and extension, of the others a few crumbs would peek out.
+pub fn draw_piled(c: &mut Canvas, t: &Theme, cat: Cat, e: &Entry, r: Rect, front: bool) {
+    let b = square(c, r);
+    c.path(PAGE, 96.0, b, t.card, None);
+    if front {
+        draw(c, t, Own::File(cat), e, r, None, 1.0);
+    } else {
+        page(c, t, if t.mode == Mode::HighContrast { t.ink } else { ink(t, cat.color()) }, b, 1.0);
+    }
+}
+
+fn page(c: &mut Canvas, t: &Theme, col: Color, b: Rect, opacity: f32) {
+    if t.mode == Mode::HighContrast {
+        c.path(PAGE, 96.0, b, t.card, Some((alpha(col, opacity), 1.0)));
+    } else {
+        let fill = alpha(col, if t.is_dark() { 0.22 } else { 0.14 } * opacity);
+        c.path(PAGE, 96.0, b, fill, Some((alpha(col, 0.34 * opacity), (1.25 * b.w / 96.0).max(1.0 / c.scale))));
+        c.path(FOLD, 96.0, b, alpha(col, 0.40 * opacity), None);
+    }
+}
+
 /// Draws `icon` square in `r`. `on`: the colour of a selected item's text, for icons drawn on
 /// the accent selection fill. `opacity` dims hidden and cut items.
 pub fn draw(c: &mut Canvas, t: &Theme, icon: Own, e: &Entry, r: Rect, on: Option<Color>, opacity: f32) {
     let hc = t.mode == Mode::HighContrast;
-    let s = r.w.min(r.h);
-    let box_ = Rect::new(c.px(r.x + (r.w - s) / 2.0), c.px(r.y + (r.h - s) / 2.0), s, s);
+    let box_ = square(c, r);
+    let s = box_.w;
     match icon {
         Own::Folder(_) if s <= 24.0 => {
             let col = if hc { on.unwrap_or(t.ink) } else { folder_colors(t).0 };
@@ -292,20 +319,13 @@ pub fn draw(c: &mut Canvas, t: &Theme, icon: Own, e: &Entry, r: Rect, on: Option
             c.icon(cat.small(), Weight::Bold, r, s, alpha(col, opacity));
         }
         Own::File(cat) => {
-            let k = s / 96.0;
             let col = match on {
                 _ if hc => t.ink,
                 // On the accent fill (a selected tile) the page takes the selection's text colour.
                 Some(on) => on,
                 None => ink(t, cat.color()),
             };
-            if hc {
-                c.path(PAGE, 96.0, box_, t.card, Some((alpha(col, opacity), 1.0)));
-            } else {
-                let fill = alpha(col, if t.is_dark() { 0.22 } else { 0.14 } * opacity);
-                c.path(PAGE, 96.0, box_, fill, Some((alpha(col, 0.34 * opacity), (1.25 * k).max(1.0 / c.scale))));
-                c.path(FOLD, 96.0, box_, alpha(col, 0.40 * opacity), None);
-            }
+            page(c, t, col, box_, opacity);
             let text = if hc || t.is_dark() || on.is_some() { col } else { mix(col, rgb(0x000000), 0.15) };
             let lbl = (s >= 72.0).then(|| label(e)).flatten();
             match (cat.inner(), &lbl) {
