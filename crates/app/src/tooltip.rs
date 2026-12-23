@@ -240,8 +240,9 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             cut(app, columns::title(&app.tab().loc, c), Font::Small, w - 30.0)?
         }
         Hit::SideRow(k) => match app.side_rows.get(k)? {
-            Row::Item { label, loc, eject, .. } => {
-                let w = crate::paint::side_row_rect(app, k).w - if *eject { 70.0 } else { 44.0 };
+            row @ Row::Item { label, loc, eject, .. } => {
+                let w = crate::paint::side_row_rect(app, k).w;
+                let w = w - crate::tree::indent(row, w) - if *eject { 70.0 } else { 44.0 };
                 let whole = cut(app, label, Font::Side, w);
                 match loc.folder().and_then(crate::facts::drive_text) {
                     Some(space) => format!("{label}\n{space}"),

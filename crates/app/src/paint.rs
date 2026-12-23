@@ -441,8 +441,8 @@ fn side_rects(app: &App) -> Vec<Rect> {
                 out.push(Rect::new(0.0, y, w, DIVIDER));
                 y += DIVIDER;
             }
-            Row::Item { usage, .. } => {
-                let h = if usage.is_some() { DRIVE_ROW } else { SIDE_ROW };
+            Row::Item { .. } | Row::Note { .. } => {
+                let h = if matches!(&rows[k], Row::Item { usage: Some(_), .. }) { DRIVE_ROW } else { SIDE_ROW };
                 out.push(Rect::new(INSET, y, w - 2.0 * INSET, h));
                 y += h;
             }
@@ -573,7 +573,7 @@ pub fn side_row_at(app: &App, x: f32, y: f32) -> Option<usize> {
     side_rects(app).iter().zip(&app.side_rows).position(|(r, row)| match row {
         Row::Item { .. } => y >= r.y && y < r.b(),
         Row::Tag(_) => r.contains(x, y),
-        Row::Divider | Row::Spacer => false,
+        Row::Divider | Row::Spacer | Row::Note { .. } => false,
     })
 }
 
@@ -581,7 +581,7 @@ fn side_selected(app: &App, row: &Row) -> bool {
     match row {
         Row::Item { loc, .. } => &app.tab().loc == loc,
         Row::Tag(i) => app.tab().loc == Loc::Tag(*i),
-        Row::Divider | Row::Spacer => false,
+        Row::Divider | Row::Spacer | Row::Note { .. } => false,
     }
 }
 
@@ -634,7 +634,9 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
             c.round(r, 6.0, t.hover);
         }
         let ink = if selected && hc { t.on_accent } else { t.ink };
+        let inset = crate::tree::indent(row, r.w);
         match row {
+            Row::Note { text, .. } => c.text(text, Rect::new(r.x + 36.0 + inset, r.y, r.w - 44.0 - inset, r.h), Font::Side, t.ink3, Align::Start),
             Row::Spacer => {}
             Row::Divider => c.hline(r.x + 16.0, r.r() - 16.0, c.px(r.cy()), t.edge),
             Row::Tag(i) => {
@@ -646,9 +648,12 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
                     hover_tag = Some((*i, r));
                 }
             }
-            Row::Item { label, ico, eject, usage, loc } => {
-                // A favourite that is not there now.
-                let away = matches!(loc, Loc::Folder(p) if crate::fsys::missing(p));
+            Row::Item { label, ico, eject, usage, loc, twig } => {
+                if let Some(open) = twig.open {
+                    c.icon(if open { Ico::CaretDown } else { Ico::CaretRight }, Weight::Bold, crate::tree::chevron_rect(row, r), 9.0, if selected && hc { ink } else { t.ink3 });
+                }
+                // A favourite that is not there now. What the tree shows was just listed.
+                let away = twig.root.is_none() && matches!(loc, Loc::Folder(p) if crate::fsys::missing(p));
                 let ink = if away { with_alpha(ink, 0.5) } else { ink };
                 let (weight, ic) = match (selected, hc) {
                     (true, true) => (Weight::Fill, t.on_accent),
@@ -656,8 +661,8 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
                     (false, true) => (Weight::Bold, t.ink),
                     (false, false) => (Weight::Bold, t.ink2),
                 };
-                c.icon(*ico, weight, Rect::new(r.x + 8.0, r.y, 20.0, r.h), 18.0, if away { with_alpha(ic, 0.5) } else { ic });
-                let mut lr = Rect::new(r.x + 36.0, r.y, r.w - 44.0, r.h);
+                c.icon(*ico, weight, Rect::new(r.x + 8.0 + inset, r.y, 20.0, r.h), 18.0, if away { with_alpha(ic, 0.5) } else { ic });
+                let mut lr = Rect::new(r.x + 36.0 + inset, r.y, r.w - 44.0 - inset, r.h);
                 if *eject {
                     c.icon(Ico::Eject, Weight::Bold, lr.right(20.0), 14.0, if selected && hc { ink } else { t.ink3 });
                     lr = lr.cut_right(26.0);
@@ -1793,7 +1798,7 @@ mod tests {
                         assert_eq!(hit, Some(k), "tag {k} at {w}x{h}");
                         assert!(r.w >= 24.0 && r.h >= 24.0 && r.r() <= w - INSET + 0.01, "tag {k} target {r:?}");
                     }
-                    Row::Divider | Row::Spacer => assert_ne!(hit, Some(k)),
+                    Row::Divider | Row::Spacer | Row::Note { .. } => assert_ne!(hit, Some(k)),
                 }
             }
             let last = side_row_rect(&app, n - 1);

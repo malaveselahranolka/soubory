@@ -172,7 +172,7 @@ Every file starts with what it is for; this is the map.
 | Window and input | `win` (messages, hub window, timers), `win/edits` (text fields), `win/watch` (folder watching), `win/full` (F11), `app` (state, navigation), `app/input` (mouse, keys), `keys` (keys by what they type), `focus` (Tab, F6, arrows outside the list), `scroll` (bars, wheel, held tracks), `tooltip`, `uia` |
 | Drawing | `gfx`, `glass`, `theme`, `layout`, `geom`, `paint`, `views` (columns, gallery, preview card), `icons`, `fileicons`, `overlay` (marks over icons), `phosphor`, `svgpath`, `thumbs`, `brand`, `render` |
 | Listing and how it looks | `fsys`, `listsort`, `groups`, `columns`, `media` (columns read from the files), `facts` (free space, last opened), `viewstore` (how each place was last shown), `viewmenu`, `sel` |
-| Places | `sidebar`, `devices` (phones, network), `shellns` (places without paths), `archive`, `placebar`, `tabs`, `session`, `address`, `suggest`, `history`, `commands`, `target` (Explorer's command line), `open`, `tags`, `removal` |
+| Places | `sidebar`, `tree` (folders open in place there), `devices` (phones, network), `shellns` (places without paths), `archive`, `placebar`, `tabs`, `session`, `address`, `suggest`, `history`, `commands`, `target` (Explorer's command line), `open`, `tags`, `removal` |
 | Search | `search`, `filters` (words of the field), `walk` (folders outside the index), `contents` (inside files) |
 | Shell and file operations | `shell`, `shell/ops` (the engine and its results), `shell/fileops`, `shell/clip`, `shell/ids`, `shell/lockers`, `shell/host` (menus on their own thread), `shell/menus`, `shell/places`, `shell/site`, `droptarget`, `undo`, `batch`, `share` |
 | Previews | `preview` (file contents, handlers), `quicklook` |
@@ -186,7 +186,7 @@ Kept in `%LOCALAPPDATA%\fm\`: `prefs.txt`, `views.txt` (view, sort, groups and c
 ### Checking without hands
 
 - `fm --render out.png --path C:\x …` paints one frame (flags in `render.rs`).
-- `fm <folder> --new-instance --dev-keys "step,step" --dev-out log.txt` runs steps in a real window through its own message handlers; the system's mouse and keyboard are never touched (steps: `win::dev_keys`, `win/dev.rs`, `devlist.rs`, `shell/menudev.rs`). A dev run writes no settings; `--dev-views` and `--dev-session` give it files of its own, `--dev-first-run` shows the first start's note.
+- `fm <folder> --new-instance --dev-keys "step,step" --dev-out log.txt` runs steps in a real window through its own message handlers; the system's mouse and keyboard are never touched (steps: `win::dev_keys`, `win/dev.rs`, `devlist.rs`, `tree::dev`, `shell/menudev.rs`). A dev run writes no settings; `--dev-views` and `--dev-session` give it files of its own, `--dev-first-run` shows the first start's note.
 - `scripts/dev/uia-test.ps1` reads a window through UI Automation, `scripts/dev/shot-app.ps1` saves a picture of fm's own window.
 - Debug builds only, as environment variables:
 

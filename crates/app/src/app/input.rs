@@ -243,6 +243,7 @@ impl App {
                     start_w: self.side_w(),
                 }
             }
+            Hit::SideRow(_) if crate::tree::press(self, h, x) => self.pressed = Hit::None,
             Hit::Row(i) => {
                 if !ctrl && !shift {
                     crate::win::slow_press(self, i, x, y);
@@ -355,6 +356,8 @@ impl App {
             self.invalidate();
         } else if let Some(root) = crate::paint::eject_at(self, h, x) {
             crate::removal::eject(self, &root);
+        } else if ctrl && self.prefs.side_tree && matches!(h, Hit::SideRow(_)) {
+            self.middle_click(x, y);
         } else {
             self.activate(h);
             if matches!(h, Hit::Row(_)) {
@@ -703,7 +706,7 @@ impl App {
             (VK_OEM_COMMA, true, false, false) => crate::settings::open(self),
             (VK_F5, false, false, false) | (VK_R, true, false, false) => {
                 self.ask_again();
-                self.side_rows = sidebar::build(&self.prefs);
+                sidebar::rebuild(self);
                 self.reload(None);
                 self.invalidate();
             }

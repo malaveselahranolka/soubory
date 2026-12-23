@@ -39,6 +39,7 @@ enum Opt {
     Ext,
     FoldersFirst,
     AskDelete,
+    Tree,
     Side(usize),
     Info,
     Releases,
@@ -106,10 +107,8 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
             row(Opt::FoldersFirst, "Složky vždy před soubory", "", Ctl::Toggle(p.folders_first)),
             row(Opt::AskDelete, "Ptát se před přesunem do koše", "Před trvalým odstraněním se program zeptá vždy.", Ctl::Toggle(p.ask_delete)),
         ],
-        3 => crate::sidebar::OPTIONAL
-            .iter()
-            .enumerate()
-            .map(|(k, (key, name))| row(Opt::Side(k), name, "", Ctl::Toggle(!p.side_hidden.iter().any(|h| h == key))))
+        3 => std::iter::once(row(Opt::Tree, "Rozbalovací složky v postranním panelu", "Šipka u složky nebo disku ukáže složky uvnitř.", Ctl::Toggle(p.side_tree)))
+            .chain(crate::sidebar::OPTIONAL.iter().enumerate().map(|(k, (key, name))| row(Opt::Side(k), name, "", Ctl::Toggle(!p.side_hidden.iter().any(|h| h == key)))))
             .collect(),
         _ => vec![
             row(Opt::Info, "Verze", "", Ctl::Text(option_env!("FM_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into())),
@@ -206,6 +205,7 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
         Opt::Ext => change(app, |p| p.show_ext = !p.show_ext),
         Opt::FoldersFirst => change(app, |p| p.folders_first = !p.folders_first),
         Opt::AskDelete => change(app, |p| p.ask_delete = !p.ask_delete),
+        Opt::Tree => change(app, |p| p.side_tree = !p.side_tree),
         Opt::Side(n) => {
             let key = crate::sidebar::OPTIONAL[n].0;
             change(app, |p| match p.side_hidden.iter().position(|h| h == key) {
