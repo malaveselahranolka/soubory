@@ -30,7 +30,7 @@ pub struct Progress {
 
 /// A link or a junction: it leads elsewhere, perhaps back up. OneDrive's folders carry the same
 /// attribute and are none.
-fn is_link(dir: &Path, e: &Entry) -> bool {
+pub fn is_link(dir: &Path, e: &Entry) -> bool {
     e.attrs & fm_fs::attrs::REPARSE_POINT != 0 && std::fs::symlink_metadata(dir.join(&e.name)).map_or(true, |m| m.file_type().is_symlink())
 }
 

@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{HGLOBAL, HWND, LPARAM, POINT, POINTL, WPARAM},
+    Foundation::{HGLOBAL, HWND, LPARAM, POINT, POINTL, S_OK, WPARAM},
     Graphics::Gdi::ScreenToClient,
     System::{
         Com::*,
@@ -87,17 +87,26 @@ struct What {
     files: Rc<Vec<PathBuf>>,
     /// Something without paths that the shell can turn into files.
     other: bool,
+    /// The files are to get other names than they have (deleted ones, `$R…` in the bin): only
+    /// Windows' own target gives them.
+    renamed: bool,
     /// The one effect the source asks for, when it asks for one.
     wish: Option<u32>,
 }
 
 impl What {
     fn of(d: &IDataObject) -> What {
-        let has = |f: PCWSTR| unsafe { d.QueryGetData(&any(crate::shell::effect_format(f))).is_ok() };
+        // The shell's own objects say S_FALSE, no error, to what they do not have.
+        let has = |f: PCWSTR| unsafe { d.QueryGetData(&any(crate::shell::effect_format(f))) } == S_OK;
         let files = hdrop_paths(d);
         let other = files.is_empty() && (unsafe { d.QueryGetData(&HDROP_FORMAT) }.is_ok() || [CFSTR_SHELLIDLIST, CFSTR_FILEDESCRIPTORW, CFSTR_FILEDESCRIPTORA, CFSTR_INETURLW].into_iter().any(has));
         let wish = crate::shell::effect_of(d, CFSTR_PREFERREDDROPEFFECT).map(|e| e.0).filter(|e| [COPY, MOVE, LINK].contains(e));
-        What { files: Rc::new(files), other, wish }
+        What { files: Rc::new(files), other, renamed: has(CFSTR_FILENAMEMAPW), wish }
+    }
+
+    /// `possible`, for these: a shortcut to a deleted file leads nowhere.
+    fn possible(&self, dir: &Path, allowed: u32) -> u32 {
+        possible(&self.files, dir, if self.renamed { allowed & !LINK } else { allowed })
     }
 }
 
@@ -114,6 +123,8 @@ thread_local! {
     static ST: RefCell<State> = RefCell::new(State::default());
     /// Sources that wait for the end of our work on their files.
     static WAITING: RefCell<Vec<(u64, IDataObjectAsyncCapability)>> = const { RefCell::new(Vec::new()) };
+    /// A window of this process took the last drop (and recorded what it did).
+    pub static TOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RIGHT: RefCell<Right> = const { RefCell::new(Right::Up) };
 }
 
@@ -144,7 +155,7 @@ fn effect_for(what: &What, dir: &Path, keys: u32, alt: bool, allowed: u32) -> u3
         let e = if what.other { allowed } else { 0 };
         return [COPY, MOVE, LINK].into_iter().find(|w| e & w != 0).unwrap_or(0);
     }
-    let can = possible(&what.files, dir, allowed);
+    let can = what.possible(dir, allowed);
     let (ctrl, shift) = (keys & MK_CONTROL.0 != 0, keys & MK_SHIFT.0 != 0);
     if alt || ctrl && shift {
         return can & LINK;
@@ -295,6 +306,7 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> { crate::health::guard(|| {
         let _busy = crate::win::Busy::new();
+        TOOK.set(true);
         let Some(app) = self.app() else { return Ok(()) };
         let allowed = unsafe { effect.as_ref().map(|e| e.0).unwrap_or(0) };
         // The button is already up; which one it was is known from the last move. (The shell's
@@ -370,12 +382,15 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
         (Want::Path(dir), _) if !files.is_empty() => {
             let mut e = effect;
             if keys & MK_RBUTTON.0 != 0 {
-                let can = choices(possible(&files, dir, allowed));
+                let can = choices(what.possible(dir, allowed));
                 let labels: Vec<_> = can.iter().map(|c| (c.1.to_string(), false)).collect();
                 match crate::shell::pick_menu(app, &labels, POINT { x: pt.x, y: pt.y }).map(|k| can[k].0) {
                     Some(picked) if picked != 0 => e = picked,
                     _ => return 0,
                 }
+            }
+            if what.renamed {
+                return by_windows(app.hwnd, d, &files, dir, e);
             }
             let (owner, dir) = (app.hwnd, dir.clone());
             let select = crate::shell::select_made(dir.clone(), Instant::now());
@@ -421,7 +436,7 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
             }
             // A program only opens what it was given; the others changed something.
             let opens = matches!(want, Want::Item(p) if ["exe", "bat", "cmd"].contains(&ext(p).as_str()));
-            if !opens && e.0 != 0 {
+            if !opens && (e.0 != 0 || crate::shell::moved_away(d)) {
                 crate::undo::barrier("přetažení");
             }
             if let (Some((before, z)), true) = (zip, e.0 != 0) {
@@ -431,6 +446,19 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
             e.0
         }
     }
+}
+
+/// Files that only Windows can give their names, into `dir`.
+fn by_windows(owner: HWND, d: &IDataObject, files: &[PathBuf], dir: &Path, e: u32) -> u32 {
+    let Some(t) = crate::shell::folder_target(owner, dir) else { return 0 };
+    if crate::undo::out_of_bin(files, Some(dir), || unsafe { crate::shellns::put(&t, d, e == MOVE) }).is_err() {
+        return 0;
+    }
+    if crate::shell::effect_of(d, CFSTR_LOGICALPERFORMEDDROPEFFECT).is_some_and(|e| e.0 != 0) {
+        crate::undo::barrier("přetažení");
+    }
+    // A move is complete.
+    if e == MOVE { 0 } else { e }
 }
 
 /// The right button's menu, by what is possible.
@@ -591,7 +619,7 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
         Want::Tag(_) if what.files.is_empty() => 0,
         Want::Tag(_) | Want::Pin(_) if allowed & LINK != 0 => LINK,
         Want::Tag(_) | Want::Pin(_) => allowed & COPY,
-        Want::Bin if what.files.is_empty() || what.files.iter().any(|f| f.parent().is_none()) => 0,
+        Want::Bin if what.renamed || what.files.is_empty() || what.files.iter().any(|f| f.parent().is_none()) => 0,
         Want::Bin => allowed & MOVE,
         Want::Path(p) if crate::fsys::busy(p) => 0,
         Want::Path(p) => effect_for(&what, p, keys, alt_down(), allowed),
@@ -1113,5 +1141,89 @@ mod tests {
         assert_eq!(names(r"Q:\a\x", r"Q:\b", all), ["Kopírovat sem", "Přesunout sem", "Vytvořit zástupce", "Zrušit"]);
         assert_eq!(names(r"Q:\a\x", r"Q:\a", all), ["Kopírovat sem", "Vytvořit zástupce", "Zrušit"]);
         assert_eq!(names(r"Q:\a\x", r"Q:\b", COPY), ["Kopírovat sem", "Zrušit"]);
+    }
+
+    /// A folder and what fm itself must not leave in the user's bin.
+    struct Own(PathBuf);
+    impl Own {
+        fn new(tag: &str) -> Own {
+            let _ = unsafe { OleInitialize(None) };
+            let d = std::env::temp_dir().join(format!("fm-drop-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(d.join("cil")).unwrap();
+            Own(crate::shell::long_form(&d))
+        }
+        fn file(&self, name: &str) -> PathBuf {
+            let p = self.0.join(name);
+            std::fs::write(&p, name).unwrap();
+            p
+        }
+        /// Recycled: its file in the bin and what a drag of it carries.
+        fn deleted(&self, name: &str) -> (PathBuf, ShellId, IDataObject) {
+            crate::shell::discard(HWND::default(), vec![self.file(name)], false, crate::shell::nothing_after());
+            let Some(Loc::Shell { id: bin, .. }) = crate::shellns::recycle_bin() else { panic!() };
+            let mine = |e: &crate::fsys::Entry| e.origin.as_ref().is_some_and(|o| crate::shell::long_form(Path::new(o)) == self.0) && name.starts_with(&e.name);
+            let e = crate::shellns::list(HWND::default(), &bin, true).unwrap().into_iter().find(mine).unwrap();
+            let id = e.shell.unwrap();
+            (e.full.unwrap(), id.clone(), crate::shellns::ui_object(HWND::default(), &[id]).unwrap())
+        }
+    }
+    impl Drop for Own {
+        fn drop(&mut self) {
+            crate::undo::empty_bin_of(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Out of the bin by a drag (or by Ctrl+X and Ctrl+V, which go the same way).
+    #[test]
+    fn a_deleted_file_gets_its_name_back_and_keeps_its_tags() {
+        let o = Own::new("bin");
+        let to = o.0.join("cil");
+        assert!(!What::of(&crate::shell::data_object(HWND::default(), &[o.file("bezny.txt")]).unwrap()).renamed);
+        crate::tags::toggle(&[o.0.join("smlouva.txt")], 1);
+        let (bin, _, d) = o.deleted("smlouva.txt");
+        let w = What::of(&d);
+        assert_eq!((&*w.files, w.renamed), (&vec![bin.clone()], true));
+        let all = COPY | MOVE | LINK;
+        assert_eq!((w.possible(&to, all), effect_for(&w, &to, 0, true, all)), (COPY | MOVE, 0));
+        assert_eq!(by_windows(HWND::default(), &d, &w.files, &to, COPY), COPY);
+        assert!(bin.exists() && to.join("smlouva.txt").exists());
+        std::fs::remove_file(to.join("smlouva.txt")).unwrap();
+        assert_eq!(by_windows(HWND::default(), &d, &w.files, &to, MOVE), 0, "complete, the source has nothing to delete");
+        assert_eq!(std::fs::read_to_string(to.join("smlouva.txt")).unwrap(), "smlouva.txt");
+        let record = bin.with_file_name(bin.file_name().unwrap().to_string_lossy().replacen("$R", "$I", 1));
+        assert!(!bin.exists() && !record.exists());
+        assert_eq!(crate::tags::mask(&to.join("smlouva.txt")), 2);
+        crate::tags::clear(&[to.join("smlouva.txt")]);
+    }
+
+    /// Explorer's "Obnovit": the tags wait in the bin and come back with the file.
+    #[test]
+    fn restoring_by_windows_brings_the_tags_back() {
+        let o = Own::new("undelete");
+        let f = o.0.join("obnovit.txt");
+        crate::tags::toggle(&[f.clone()], 2);
+        let (bin, id, _) = o.deleted("obnovit.txt");
+        assert_eq!((crate::tags::mask(&f), crate::shellns::fs_path(&id)), (0, Some(bin.clone())));
+        let cm: IContextMenu = crate::shellns::ui_object(HWND::default(), &[id]).unwrap();
+        crate::undo::out_of_bin(&[bin.clone()], None, || crate::shell::invoke_named(&cm, HWND::default(), "undelete"));
+        assert!(f.exists() && !bin.exists());
+        assert_eq!(crate::tags::mask(&f), 4);
+        crate::tags::clear(&[f]);
+    }
+
+    /// The effect a finished move returns is "nothing"; what really happened is in the data.
+    #[test]
+    fn a_move_by_another_program_is_noticed() {
+        let o = Own::new("moved");
+        let to = crate::shell::folder_target(HWND::default(), &o.0.join("cil")).unwrap();
+        for (name, moving) in [("kopie.txt", false), ("presun.txt", true)] {
+            let f = o.file(name);
+            let d = crate::shell::data_object(HWND::default(), &[f.clone()]).unwrap();
+            assert!(!crate::shell::moved_away(&d));
+            unsafe { crate::shellns::put(&to, &d, moving) }.unwrap();
+            assert!(o.0.join("cil").join(name).exists());
+            assert_eq!((crate::shell::moved_away(&d), f.exists()), (moving, !moving));
+        }
     }
 }

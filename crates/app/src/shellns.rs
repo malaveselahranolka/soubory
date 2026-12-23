@@ -445,7 +445,7 @@ pub unsafe fn put(target: &IDropTarget, data: &IDataObject, moving: bool) -> Res
 /// Puts items on the clipboard. On a thread that lives as long as they are there: a phone's
 /// files are read through it when they are pasted, which would hold up the windows.
 fn copy(app: &App, ids: Vec<ShellId>, cut: bool) {
-    let (owner, me) = (app.hwnd.0 as isize, crate::shell::copy_begins(app));
+    let (owner, me, began) = (app.hwnd.0 as isize, crate::shell::copy_begins(app), unsafe { GetClipboardSequenceNumber() });
     let done = crate::bg::reply(app, move |app, ok: bool| {
         crate::shell::copy_ends(me);
         match (ok, cut) {
@@ -457,6 +457,10 @@ fn copy(app: &App, ids: Vec<ShellId>, cut: bool) {
     std::thread::spawn(move || unsafe {
         let _ = OleInitialize(None);
         let data = ui_object::<IDataObject>(HWND(owner as *mut c_void), &ids);
+        // A phone takes its time; what was copied meanwhile, here or elsewhere, stays.
+        if !crate::shell::copy_is_last(me, began) {
+            return;
+        }
         let ok = data.as_ref().is_some_and(|d| {
             if cut {
                 crate::shell::set_effect(d, CFSTR_PREFERREDDROPEFFECT, DROPEFFECT_MOVE);
@@ -505,7 +509,8 @@ pub fn invoke(app: &App, ids: Vec<ShellId>, verb: &'static str) {
     crate::shell::on_menu_thread(move |_| {
         let owner = HWND(owner as *mut c_void);
         if let Some(cm) = ui_object::<IContextMenu>(owner, &ids) {
-            crate::shell::invoke_named(&cm, owner, verb);
+            let deleted: Vec<PathBuf> = if verb == "undelete" { ids.iter().filter_map(fs_path).collect() } else { Vec::new() };
+            crate::undo::out_of_bin(&deleted, None, || crate::shell::invoke_named(&cm, owner, verb));
         }
         if let Some(d) = done {
             d.send(None);
@@ -530,22 +535,24 @@ pub fn new_folder(app: &mut App) -> bool {
         move || unsafe {
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).ok()?;
             op.SetOwnerWindow(HWND(owner as *mut c_void)).ok()?;
-            op.SetOperationFlags(FOF_RENAMEONCOLLISION).ok()?;
+            // Its errors end in the message below, not in a dialog of Windows (an archive).
+            op.SetOperationFlags(FOF_RENAMEONCOLLISION | FOF_NOERRORUI).ok()?;
+            let dirs = || Some(list(HWND::default(), &id, true).ok()?.into_iter().filter(|e| e.is_dir).map(|e| e.name).collect::<Vec<_>>());
+            let before = dirs()?;
             let at: IShellItem = SHCreateItemFromIDList(id.as_ptr()).ok()?;
             op.NewItem(&at, 0x10, w!("Nová složka"), PCWSTR::null(), None).ok()?;
             op.PerformOperations().ok()?;
             // An archive accepts the request and makes nothing.
-            let made = !op.GetAnyOperationsAborted().ok()?.as_bool() && list(HWND::default(), &id, true).ok()?.iter().any(|e| e.is_dir && e.name.starts_with("Nová složka"));
-            made.then_some(())
+            dirs()?.into_iter().find(|n| !before.contains(n))
         },
         move |app, made| {
-            if made.is_none() {
+            let Some(made) = made else {
                 app.fail("Tady nelze vytvořit složku.");
                 return;
-            }
+            };
             crate::undo::barrier("vytvoření složky");
             if app.tab().loc == from {
-                app.reload(Some("Nová složka"));
+                app.reload(Some(&made));
             }
         },
     );
@@ -840,6 +847,24 @@ mod tests {
         })
         .join()
         .unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Windows makes no folder in an archive: fm says so, without a dialog of Windows' own.
+    #[test]
+    fn a_place_that_takes_no_new_folder_is_told_apart() {
+        let _ = unsafe { OleInitialize(None) };
+        let d = std::env::temp_dir().join(format!("fm-zipdir-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.zip"), [&b"PK\x05\x06"[..], &[0; 18]].concat()).unwrap();
+        for (at, says) in [("a.zip", Some("Tady nelze vytvořit složku.")), ("", None)] {
+            let id = ShellId::parse(d.join(at).to_string_lossy().trim_end_matches('\\')).unwrap();
+            let mut app = App::new(Loc::Shell { name: "x".into(), id });
+            app.offscreen = true;
+            assert!(new_folder(&mut app));
+            assert_eq!(app.status_note.take().map(|n| n.text).as_deref(), says);
+        }
+        assert!(d.join("Nová složka").is_dir());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

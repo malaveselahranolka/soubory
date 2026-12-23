@@ -318,7 +318,7 @@ pub fn open_path(hwnd: HWND, path: &Path) {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         // The program started may come to the front.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        let w = wide(&path.to_string_lossy());
+        let w = fsys::wide_os(&path);
         let dir = path.parent().map(|d| wide(&d.to_string_lossy()));
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -392,7 +392,7 @@ fn note_missing(app: &mut App, used: usize, asked: usize) {
 
 /// On the menus' thread: pages of installed programs load with it.
 fn show_properties(hwnd: HWND, p: &Path) {
-    let (w, owner) = (wide(&p.to_string_lossy()), hwnd.0 as isize);
+    let (w, owner) = (fsys::wide_os(p), hwnd.0 as isize);
     host::run(move |_| unsafe {
         let _ = SHObjectProperties(Some(HWND(owner as *mut c_void)), SHOP_FILEPATH, PCWSTR(w.as_ptr()), PCWSTR::null());
     });
@@ -468,6 +468,12 @@ pub(crate) fn effect_of(d: &IDataObject, format: PCWSTR) -> Option<DROPEFFECT> {
         ReleaseStgMedium(&mut m);
         v
     }
+}
+
+/// Whoever took a drop moved the items. The effect it returns does not tell: after a move that is
+/// complete it says "nothing".
+pub(crate) fn moved_away(d: &IDataObject) -> bool {
+    effect_of(d, CFSTR_LOGICALPERFORMEDDROPEFFECT) == Some(DROPEFFECT_MOVE)
 }
 
 pub fn open_terminal(app: &mut App) {
@@ -558,12 +564,18 @@ pub fn drag_out(app: &mut App, i: usize) {
     unsafe {
         app.drag = crate::app::Drag::Out;
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        crate::droptarget::TOOK.set(false);
         let _ = SHDoDragDrop(
             Some(app.hwnd),
             &dobj,
             None,
             DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
         );
+        // Moved by another program (the desktop, Explorer): Ctrl+Z says so instead of taking back
+        // something older. A drop onto a window of ours has recorded itself.
+        if !crate::droptarget::TOOK.get() && moved_away(&dobj) {
+            crate::undo::barrier("přetažení");
+        }
     }
     app.drag = crate::app::Drag::None;
     app.pressed = crate::app::Hit::None;

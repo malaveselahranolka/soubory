@@ -14,7 +14,7 @@ use std::{
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
-    UI::WindowsAndMessaging::PostMessageW,
+    UI::WindowsAndMessaging::{IsWindow, PostMessageW},
 };
 use windows::core::HRESULT;
 
@@ -28,6 +28,8 @@ struct Step {
     facts: Vec<Fact>,
     /// What of it cannot be taken back.
     lost: Option<String>,
+    /// It was asked for once and nothing of it could be done.
+    tried: bool,
 }
 
 #[derive(Default)]
@@ -107,15 +109,23 @@ fn spawn(owner: HWND, what: String, goal: Goal, work: impl FnOnce(HWND) -> Outco
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(HWND(owner as *mut _))));
         let (report, kept, why) = r.unwrap_or_else(|e| {
             crate::prefs::log(&format!("panic in a file operation: {}", crate::win::panic_text(&e)));
-            (Report { unsure: true, ..Default::default() }, Vec::new(), Vec::new())
+            // What was done of an undo is not known: the step stays, each item is looked at again.
+            let kept = if let Goal::Back(_, s) = &goal { s.facts.clone() } else { Vec::new() };
+            (Report { unsure: true, ..Default::default() }, kept, Vec::new())
         });
         CoUninitialize();
         let done = Box::new(Done { owner, what, goal, report, kept, why, after });
         let mut s = theirs.0.lock().unwrap();
         if s.late {
             let b = Box::into_raw(done);
-            if PostMessageW(Some(HWND(hub as *mut _)), crate::win::WM_APP_OPDONE, WPARAM(0), LPARAM(b as isize)).is_err() {
-                drop(Box::from_raw(b));
+            let hub = HWND(hub as *mut _);
+            // A full queue (the UI thread stands still) must not lose the record.
+            while PostMessageW(Some(hub), crate::win::WM_APP_OPDONE, WPARAM(0), LPARAM(b as isize)).is_err() {
+                if !IsWindow(Some(hub)).as_bool() {
+                    drop(Box::from_raw(b));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
         } else {
             s.done = Some(done);
@@ -149,18 +159,26 @@ fn finish(d: Done, asking: Option<&mut App>) {
         if let Some(i) = r.iter().position(|w| *w == d.what) {
             r.remove(i);
         }
+        if r.is_empty() {
+            crate::win::windows().into_iter().for_each(|h| {
+                let _ = unsafe { ShutdownBlockReasonDestroy(h) };
+            });
+        }
     });
-    let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter_map(|f| if let Fact::Moved(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
+    // In the bin an item keeps its tags under its name there: a new file at the old path starts
+    // without them, and they come back with the item, from wherever it is brought back.
+    let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter_map(|f| if let Fact::Moved(a, b) | Fact::Recycled(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
     crate::tags::moved(&moved);
+    crate::tags::gone(&d.report.nuked);
     match d.goal {
         Goal::New => {
             let lost = lost(&d.report);
             if !d.report.facts.is_empty() || lost.is_some() {
-                push(Step { what: d.what, facts: d.report.facts.clone(), lost });
+                push(Step { what: d.what, facts: d.report.facts.clone(), lost, tried: false });
             }
         }
         Goal::Back(back, step) => {
-            let whole = d.kept.is_empty() && d.report.failed.is_empty() && (d.why.is_empty() || !d.report.facts.is_empty() || d.report.nuked > 0);
+            let whole = d.kept.is_empty() && d.report.failed.is_empty() && (d.why.is_empty() || !d.report.facts.is_empty() || !d.report.nuked.is_empty());
             let text = settle_back(back, step, &d.report, d.kept, &d.why);
             if let Some(app) = &mut app {
                 if whole { app.note(&text) } else { app.fail(&text) }
@@ -177,13 +195,27 @@ fn finish(d: Done, asking: Option<&mut App>) {
     crate::win::for_each_other_app(owner, refresh);
 }
 
+const ENDSESSION_CRITICAL: u32 = 0x4000_0000;
+windows_core::link!("user32.dll" "system" fn ShutdownBlockReasonCreate(hwnd: HWND, reason: windows::core::PCWSTR) -> windows::core::BOOL);
+windows_core::link!("user32.dll" "system" fn ShutdownBlockReasonDestroy(hwnd: HWND) -> windows::core::BOOL);
+
+/// WM_QUERYENDSESSION in a window: while an operation runs, Windows asks the user before it logs
+/// off or shuts down, and says what is under way. Its own progress window would let it be cut off.
+/// (A forced shutdown does not ask.)
+pub fn holds_shutdown(hwnd: HWND, l: LPARAM) -> bool {
+    let Some(w) = RUNNING.with(|r| r.borrow().last().cloned()).filter(|_| l.0 as u32 & ENDSESSION_CRITICAL == 0) else { return false };
+    let text = crate::fsys::wide(&format!("Probíhá {w}."));
+    let _ = unsafe { ShutdownBlockReasonCreate(hwnd, windows::core::PCWSTR(text.as_ptr())) };
+    true
+}
+
 /// What of an operation no undo brings back.
 fn lost(r: &Report) -> Option<String> {
     let mut v = Vec::new();
     if r.replaced > 0 {
         v.push("nahrazené soubory vrátit nejde");
     }
-    if r.nuked > 0 {
+    if !r.nuked.is_empty() {
         v.push("trvale odstraněné položky vrátit nejde");
     }
     if r.unsure {
@@ -231,13 +263,13 @@ fn push(step: Step) {
 /// Records what was already done on the spot (no worker).
 pub fn record(what: String, report: Report) {
     let lost = lost(&report);
-    push(Step { what, facts: report.facts, lost });
+    push(Step { what, facts: report.facts, lost, tried: false });
 }
 
 /// The shell did something by itself (virtual files, an archive, a program's drop): Ctrl+Z must
 /// not reach past it to an older step without a word.
 pub fn barrier(what: &str) {
-    push(Step { what: what.into(), facts: Vec::new(), lost: Some("udělaly to Windows samy".into()) });
+    push(Step { what: what.into(), facts: Vec::new(), lost: Some("udělaly to Windows samy".into()), tried: false });
 }
 
 /// What Ctrl+Z (`back`) or Ctrl+Y would act on, for menus.
@@ -290,21 +322,26 @@ fn step(app: &mut App, back: bool) {
 /// After an undo or redo: what really happened goes to the other stack, what did not stays here.
 fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[String]) -> String {
     let some = !r.facts.is_empty();
-    S.with(|s| {
+    // Nothing at all went back: the step waits for one more try (a file may only be open now),
+    // then it goes, or it would stand in front of all the older ones for ever.
+    let in_vain = !kept.is_empty() && !some && r.nuked.is_empty() && !r.cancelled;
+    let dropped = in_vain && step.tried;
+    let next = S.with(|s| {
         let mut s = s.borrow_mut();
         let Stacks { undo, redo } = &mut *s;
         let (from, to) = if back { (undo, redo) } else { (redo, undo) };
-        if !kept.is_empty() {
-            from.push(Step { what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone() });
+        if !kept.is_empty() && !dropped {
+            from.push(Step { what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), tried: in_vain || step.tried && !some });
         }
         if some {
-            to.push(Step { what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone() });
+            to.push(Step { what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), tried: false });
         }
+        from.last().map(|s| s.what.clone())
     });
     let mut notes: Vec<&str> = why.iter().map(String::as_str).take(2).collect();
     let all = if back { "Vráceno" } else { "Opakováno" };
     let part = if back { "Vráceno jen zčásti" } else { "Opakováno jen zčásti" };
-    let head = match (some || r.nuked > 0, r.failed.is_empty() && kept.is_empty()) {
+    let head = match (some || !r.nuked.is_empty(), r.failed.is_empty() && kept.is_empty()) {
         (true, true) => all,
         (true, false) => part,
         (false, true) if why.is_empty() => all,
@@ -314,7 +351,13 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[Strin
     if back && some {
         notes.extend(step.lost.as_deref());
     }
-    if notes.is_empty() { format!("{head}: {}", step.what) } else { format!("{head}: {} ({})", step.what, notes.join(", ")) }
+    let skip = match (dropped, next) {
+        (false, _) => String::new(),
+        (_, None) => ". Znovu se to už zkoušet nebude.".into(),
+        (_, Some(n)) if back => format!(". Další Ctrl+Z vrátí {n}."),
+        (_, Some(n)) => format!(". Další Ctrl+Y zopakuje {n}."),
+    };
+    if notes.is_empty() { format!("{head}: {}{skip}", step.what) } else { format!("{head}: {} ({}){skip}", step.what, notes.join(", ")) }
 }
 
 // ---- taking facts back ---------------------------------------------------------------------------
@@ -352,8 +395,15 @@ fn reverse(owner: HWND, facts: &[Fact]) -> Outcome {
                 i += 1;
             }
             Fact::Moved(a, b) if a.parent() == b.parent() => {
-                rename_back(owner, b, a, &mut out, &mut kept, &mut why);
-                i += 1;
+                let n = rev[i..].iter().take_while(|f| matches!(f, Fact::Moved(x, y) if x.parent() == y.parent())).count();
+                let aside = |f: &&Fact| matches!(f, Fact::Moved(x, y) if crate::batch::is_aside(x) || crate::batch::is_aside(y));
+                if rev[i..i + n].iter().any(aside) {
+                    swap_back(owner, &rev[i..i + n], &mut out, &mut kept, &mut why);
+                    i += n;
+                } else {
+                    rename_back(owner, b, a, &mut out, &mut kept, &mut why);
+                    i += 1;
+                }
             }
             first => {
                 // A run of the same kind is one shell operation with one progress window.
@@ -393,12 +443,31 @@ fn rename_back(owner: HWND, now: &Path, was: &Path, out: &mut Report, kept: &mut
         why.push(format!("„{}“ tu už není", ops::name(now)));
         return;
     }
-    let r = crate::shell::rename_now(owner, now, &ops::name(was));
+    let r = crate::shell::rename_now(owner, now, was.file_name().unwrap_or_default());
     if r.facts.is_empty() {
         kept.push(fact);
         why.extend(r.failed.first().map(|f| format!("„{}“: {}", ops::name(now), ops::reason(HRESULT(f.hr)))));
     }
     out.cancelled |= r.cancelled;
+    out.facts.extend(r.facts);
+}
+
+/// A batch rename in which items swapped names, `run` last step first. All or nothing, as it was
+/// made: a step on its own would leave an item under its temporary name.
+fn swap_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
+    let mut steps: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for f in run {
+        let Fact::Moved(was, now) = f else { continue };
+        if ops::there(now) || steps.iter().any(|s| s.1 == *now) {
+            steps.push((now.clone(), was.clone()));
+        } else if !crate::batch::is_aside(now) {
+            why.push(format!("„{}“ tu už není", ops::name(now)));
+        }
+    }
+    let r = crate::batch::rename_all(owner, &steps);
+    kept.extend(steps.iter().filter(|(now, was)| !r.facts.contains(&Fact::Moved(now.clone(), was.clone()))).map(|(now, was)| Fact::Moved(was.clone(), now.clone())));
+    why.extend(r.failed.first().map(|f| format!("„{}“: {}", ops::name(&f.src), ops::reason(HRESULT(f.hr)))));
+    why.extend(crate::batch::left_aside(&steps));
     out.facts.extend(r.facts);
 }
 
@@ -452,10 +521,11 @@ fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, 
             Some(Some(to)) => {
                 if from_bin {
                     drop_record(&item.src);
+                    crate::tags::moved(&[(item.src.clone(), to.clone())]);
                 }
                 if let (Some(d), Some(n)) = (&item.dir, &item.name) {
                     if !ops::same(to, &d.join(n)) {
-                        why.push(format!("„{n}“ je teď „{}“, to jméno už tu bylo", ops::name(to)));
+                        why.push(format!("„{}“ je teď „{}“, to jméno už tu bylo", ops::name(Path::new(n)), ops::name(to)));
                     }
                 }
             }
@@ -469,10 +539,10 @@ fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, 
             None => {}
         }
     }
-    if r.nuked > 0 {
+    if !r.nuked.is_empty() {
         why.push("odstraněno trvale, opakovat to nepůjde".into());
     }
-    out.nuked += r.nuked;
+    out.nuked.extend(r.nuked);
     out.cancelled |= r.cancelled;
     out.facts.extend(r.facts.into_iter().map(|f| match f {
         // Back from the bin it is a new item here: redo throws it away again.
@@ -487,6 +557,24 @@ fn drop_record(bin: &Path) {
     if let (Some(rest), false) = (name.strip_prefix("$R"), ops::there(bin)) {
         let _ = std::fs::remove_file(bin.with_file_name(format!("$I{rest}")));
     }
+}
+
+/// `f` lets Windows take deleted items (`$R…`) out of the bin, to where they were or into `dir`:
+/// their tags go with them and nothing is left behind.
+pub fn out_of_bin<R>(items: &[PathBuf], dir: Option<&Path>, f: impl FnOnce() -> R) -> R {
+    let to = |bin: &PathBuf| {
+        let was = info_record(bin)?.0;
+        let to = if let Some(d) = dir { d.join(was.file_name()?) } else { was };
+        // Windows asks when the name is taken, and may pick another one.
+        Some((bin.clone(), Some(to).filter(|p| !ops::there(p))))
+    };
+    let mut pairs: Vec<(PathBuf, Option<PathBuf>)> = items.iter().filter_map(to).collect();
+    let r = f();
+    pairs.retain(|(bin, _)| !ops::there(bin));
+    pairs.iter().for_each(|(bin, _)| drop_record(bin));
+    let pairs: Vec<(PathBuf, PathBuf)> = pairs.into_iter().filter_map(|(bin, to)| Some((bin, to.filter(|p| ops::there(p))?))).collect();
+    crate::tags::moved(&pairs);
+    r
 }
 
 /// The bin keeps each item as `$R…` next to a `$I…` record: version, size, deletion time,
@@ -511,7 +599,7 @@ fn parse_info(d: &[u8]) -> Option<(PathBuf, u64)> {
         _ => return None,
     };
     let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
-    Some((PathBuf::from(String::from_utf16_lossy(&units[..end])), when))
+    Some((PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&units[..end])), when))
 }
 
 /// Tests leave nothing in the user's bin: what came from `root` is removed from it.

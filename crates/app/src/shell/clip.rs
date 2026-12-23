@@ -61,9 +61,11 @@ enum Content {
 }
 
 fn content() -> Option<Content> {
-    if has(CF_HDROP.0 as u32) {
+    // Items from the Recycle Bin are files called `$R…`; Windows knows their real names.
+    let renamed = has(format(CFSTR_FILENAMEMAPW));
+    if has(CF_HDROP.0 as u32) && !renamed {
         Some(Content::Files)
-    } else if has(format(CFSTR_SHELLIDLIST)) || has(format(CFSTR_FILEDESCRIPTORW)) || has(format(CFSTR_FILEDESCRIPTORA)) {
+    } else if renamed || has(format(CFSTR_SHELLIDLIST)) || has(format(CFSTR_FILEDESCRIPTORW)) || has(format(CFSTR_FILEDESCRIPTORA)) {
         Some(Content::Virtual)
     } else if has(CF_UNICODETEXT.0 as u32) {
         Some(Content::Text)
@@ -145,24 +147,44 @@ fn paste_files(app: &mut App, dir: PathBuf) {
     let select = select_made(dir.clone(), Instant::now());
     let cut = if moving { paths.clone() } else { Vec::new() };
     transfer(app.hwnd, paths, dir, moving, Box::new(move |app, r| {
-        if moving {
-            use_up_cut(seq, &cut);
+        match app {
+            Some(app) => {
+                if moving {
+                    use_up_cut(app, seq, &cut, r);
+                }
+                select(Some(app), r);
+            }
+            None if moving && stayed(&cut, r).is_empty() => forget(seq),
+            None => {}
         }
-        select(app, r);
     }));
 }
 
 /// A cut is used up by its paste (Explorer), but only once the files are really gone from where
 /// they were: what stayed behind can still be pasted elsewhere.
-fn use_up_cut(seq: u32, cut: &[PathBuf]) {
-    if unsafe { GetClipboardSequenceNumber() } != seq {
-        return; // Something newer is there.
+fn use_up_cut(app: &mut App, seq: u32, cut: &[PathBuf], r: &Report) {
+    let left = stayed(cut, r);
+    if left.is_empty() {
+        forget(seq);
+    } else if left.len() < cut.len() {
+        crate::bg::run(app, move || ids(&left).lists(), move |_, found| {
+            if unsafe { GetClipboardSequenceNumber() } == seq && !put(crate::win::hub(), &found, true) {
+                forget(seq);
+            }
+        });
     }
-    let left: Vec<PathBuf> = cut.iter().filter(|p| ops::there(p)).cloned().collect();
-    if left.len() == cut.len() {
-        return;
-    }
-    if left.is_empty() || !put(crate::win::hub(), &ids(&left).lists(), true) {
+}
+
+/// What of the cut the operation did not take away, by its own report: the disk it was on may be
+/// slow or gone by now.
+pub(super) fn stayed(cut: &[PathBuf], r: &Report) -> Vec<PathBuf> {
+    let gone: HashSet<String> = r.facts.iter().filter_map(|f| if let ops::Fact::Moved(p, _) | ops::Fact::DirGone(p) = f { Some(ops::key(p)) } else { None }).collect();
+    cut.iter().filter(|p| !gone.contains(&ops::key(p))).cloned().collect()
+}
+
+/// Empties the clipboard, unless something newer than `seq` is there.
+fn forget(seq: u32) {
+    if unsafe { GetClipboardSequenceNumber() } == seq {
         open(crate::win::hub(), || {
             let _ = unsafe { EmptyClipboard() };
         });
@@ -175,9 +197,16 @@ thread_local! {
     static COPYING: std::cell::Cell<(u32, isize, u32)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
+static COPIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Copy `me`, which began when the clipboard's number was `seq`, is still the last thing copied,
+/// here or in another program. From any thread.
+pub(crate) fn copy_is_last(me: u32, seq: u32) -> bool {
+    COPIES.load(std::sync::atomic::Ordering::Relaxed) == me + 1 && unsafe { GetClipboardSequenceNumber() } == seq
+}
+
 pub(crate) fn copy_begins(app: &App) -> u32 {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    let me = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let me = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     COPYING.with(|c| c.set((me, app.hwnd.0 as isize, unsafe { GetClipboardSequenceNumber() })));
     me
 }
@@ -232,10 +261,14 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
     let from = app.tab().loc.clone();
     let made = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
     let made2 = made.clone();
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let used2 = used.clone();
     run(app.hwnd, "vložení".into(), move |h| {
         let ok = (|| unsafe {
             OleInitialize(None).ok()?;
             let r = OleGetClipboard().ok().and_then(|d| {
+                let files = crate::droptarget::hdrop_paths(&d);
                 let before = dir.as_ref().map(|d| names(d)).unwrap_or_default();
                 let target = match (&dir, &shell) {
                     (Some(p), _) => folder_target(h, p)?,
@@ -243,7 +276,8 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
                 };
                 let cut = effect_of(&d, CFSTR_PREFERREDDROPEFFECT).is_some_and(|e| e.0 & DROPEFFECT_MOVE.0 != 0);
                 let zip = shell.as_ref().and_then(crate::shellns::archive_of);
-                let done = crate::archive::hand_over(zip.as_deref(), || crate::shellns::put(&target, &d, cut).is_ok());
+                let done = crate::undo::out_of_bin(&files, dir.as_deref(), || crate::archive::hand_over(zip.as_deref(), || crate::shellns::put(&target, &d, cut).is_ok()));
+                used2.store(done && cut && !files.is_empty() && !files.iter().any(|p| ops::there(p)), std::sync::atomic::Ordering::Relaxed);
                 *made2.lock().unwrap() = dir.as_ref().and_then(|d| created_since(d, &before).map(|n| d.join(n)));
                 done.then_some(())
             });
@@ -252,6 +286,9 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
         })();
         Report { unsure: ok.is_some(), cancelled: ok.is_none(), ..Default::default() }
     }, Box::new(move |app, r| {
+        if used.load(std::sync::atomic::Ordering::Relaxed) {
+            forget(seq);
+        }
         let Some(app) = app else { return };
         let made = made.lock().unwrap().take();
         if r.cancelled {

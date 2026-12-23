@@ -2761,6 +2761,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 LRESULT(0)
             }
+            WM_QUERYENDSESSION if crate::undo::holds_shutdown(hwnd, lparam) => LRESULT(0),
             WM_CLOSE => {
                 if nested() {
                     // Quit from a script, "Ukončit Soubory" or fm --quit during a menu, drag or

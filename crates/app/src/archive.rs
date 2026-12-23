@@ -51,7 +51,19 @@ fn stem(p: &Path) -> String {
     }
 }
 
-/// Packs the selection into a new ZIP next to it; its rename starts when it is done.
+/// Where the archive of `paths` goes: next to them. When they come from several folders (a
+/// search, a tag), into the folder on show or the searched one, else next to the first one; the
+/// note at the end says where it is.
+fn pack_dir(loc: &Loc, paths: &[PathBuf]) -> Option<PathBuf> {
+    let first = paths.first()?.parent()?;
+    let on_show = match loc {
+        Loc::Folder(p) | Loc::Search { scope: Some(p), .. } => p,
+        _ => first,
+    };
+    Some(if paths.iter().all(|p| p.parent() == Some(first)) { first } else { on_show }.to_path_buf())
+}
+
+/// Packs the selection into a new ZIP (`pack_dir`); its rename starts when it is done.
 pub fn pack(app: &mut App) {
     // The palette offers it everywhere.
     let Some(paths) = shellns::selected_files(app).filter(|_| app.pick.is_none()) else {
@@ -60,7 +72,7 @@ pub fn pack(app: &mut App) {
     if paths.iter().any(|p| crate::fsys::hung(p)) {
         return app.fail(crate::shell::HUNG);
     }
-    let Some(dir) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) else { return };
+    let Some(dir) = pack_dir(&app.tab().loc, &paths) else { return };
     let name = match &paths[..] {
         [p] if app.tab().sel.first().is_some_and(|i| app.tab().entries[i].is_dir) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         [p] => stem(p),
@@ -298,6 +310,18 @@ mod tests {
         assert_eq!(stem(Path::new("fotky.zip")), "fotky");
         assert_eq!(stem(Path::new("verze 1.2.zip")), "verze 1.2");
         assert_eq!(stem(Path::new(".tar.gz")), ".tar");
+    }
+
+    #[test]
+    fn an_archive_of_items_from_several_folders_goes_where_the_user_is() {
+        let v = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let dir = |loc: Loc, paths: &[&str]| pack_dir(&loc, &v(paths)).unwrap();
+        let find = |scope: Option<&str>| Loc::Search { text: "x".into(), scope: scope.map(Into::into) };
+        let (one, two) = (&[r"C:\a\in\1", r"C:\a\in\2"], &[r"C:\a\in\1", r"C:\a\jinde\2"]);
+        assert_eq!(dir(find(Some(r"C:\a")), one), Path::new(r"C:\a\in"));
+        assert_eq!(dir(find(Some(r"C:\a")), two), Path::new(r"C:\a"));
+        assert_eq!(dir(find(None), two), Path::new(r"C:\a\in"));
+        assert_eq!(dir(Loc::Tag(0), two), Path::new(r"C:\a\in"));
     }
 
     /// Packed, unpacked beside an existing folder of the same name; nothing gets out of the

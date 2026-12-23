@@ -332,21 +332,32 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+/// `wide` for a path or a name exactly as it is on the disk, also when it is no valid text.
+pub fn wide_os(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    std::os::windows::ffi::OsStrExt::encode_wide(s.as_ref()).chain([0]).collect()
+}
+
 pub fn wide_path(p: &Path) -> Vec<u16> {
-    let s = p.to_string_lossy();
+    let (s, w) = (p.to_string_lossy(), wide_os(p));
     // Long paths need the \\?\ prefix for the Find* APIs.
     if s.len() > 240 && !s.starts_with(r"\\?\") {
-        if let Some(unc) = s.strip_prefix(r"\\") {
-            return wide(&format!(r"\\?\UNC\{unc}"));
-        }
-        return wide(&format!(r"\\?\{s}"));
+        let (head, skip) = if s.starts_with(r"\\") { (r"\\?\UNC\", 2) } else { (r"\\?\", 0) };
+        return head.encode_utf16().chain(w[skip..].iter().copied()).collect();
     }
-    wide(&s)
+    w
 }
 
 pub fn from_wide(buf: &[u16]) -> String {
     let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..n])
+}
+
+/// The path of an item whose name is no valid text (a downloader cut it inside an emoji): `name`
+/// only looks like it, and another file may really be called so.
+fn odd_path(dir: &Path, raw: &[u16], name: &str) -> Option<PathBuf> {
+    let n = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    let odd = name.contains('\u{FFFD}') && String::from_utf16(&raw[..n]).is_err();
+    odd.then(|| dir.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&raw[..n])))
 }
 
 /// The setting "chráněné soubory systému", for every listing in the process (prefs.rs keeps it).
@@ -437,8 +448,8 @@ fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
                         modified: ft(fd.ftLastWriteTime),
                         created: ft(fd.ftCreationTime),
                         attrs: crate::overlay::attrs(&fd),
+                        full: odd_path(dir, &fd.cFileName, &name),
                         name,
-                        full: None,
                         shell: None,
                         origin: None,
                         sized: false,

@@ -248,3 +248,160 @@ fn text_and_pictures_become_files() {
     }
     b.note();
 }
+
+/// Taking a swap back is all or nothing, whichever of the two is held; the step waits for it.
+#[test]
+fn undo_of_swapped_names_never_leaves_a_temporary_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for held in ["1.jpg", "3.jpg"] {
+        let mut b = Bench::new(&format!("swap{}", &held[..1]));
+        b.w("1.jpg", "one");
+        b.w("3.jpg", "three");
+        let aside = b.p(".fm-rename-77-0");
+        let steps = [(b.p("1.jpg"), aside.clone()), (b.p("3.jpg"), b.p("1.jpg")), (aside, b.p("3.jpg"))];
+        let r = crate::batch::rename_all(HWND::default(), &steps);
+        assert_eq!(r.facts.len(), 3);
+        let swapped = b.tree();
+        assert_eq!(swapped, ["1.jpg=three", "3.jpg=one"]);
+        report(&mut b, r);
+        let h = std::fs::OpenOptions::new().read(true).share_mode(1).open(b.p(held)).unwrap();
+        let note = b.undo();
+        assert!(note.starts_with("Vrátit se nepodařilo: ") && note.contains("používá ji jiný program"), "{note}");
+        assert_eq!(b.tree(), swapped);
+        drop(h);
+        assert!(b.undo().starts_with("Vráceno: "));
+        assert_eq!(b.tree(), ["1.jpg=one", "3.jpg=three"]);
+        assert!(b.redo().starts_with("Opakováno: "));
+        assert_eq!(b.tree(), swapped);
+        // One of them was deleted since: the other gets its name back.
+        std::fs::remove_file(b.p(held)).unwrap();
+        let note = b.undo();
+        assert!(note.starts_with("Vráceno: ") && note.contains(&format!("„{held}“ tu už není")), "{note}");
+        assert_eq!(b.tree(), [if held == "1.jpg" { "1.jpg=one" } else { "3.jpg=three" }]);
+    }
+}
+
+#[test]
+fn a_step_that_cannot_be_taken_back_does_not_block_the_older_ones() {
+    let mut b = Bench::new("block");
+    let f = b.w("faktura.pdf", "f");
+    b.select(&["faktura.pdf"]);
+    discard(HWND::default(), vec![f], false, nothing_after());
+    new_folder(&mut b.app);
+    b.w("Nová složka/x.txt", "x");
+    let first = b.undo();
+    assert!(first.ends_with("něco v ní je)"), "{first}");
+    let second = b.undo();
+    assert!(second.ends_with("něco v ní je). Další Ctrl+Z vrátí přesun do koše „faktura.pdf“."), "{second}");
+    b.undo();
+    assert_eq!(b.tree(), ["Nová složka/", "Nová složka/x.txt=x", "faktura.pdf=f"]);
+    // The last one there is.
+    new_folder(&mut b.app);
+    b.w("Nová složka (2)/x.txt", "x");
+    b.undo();
+    assert!(b.undo().ends_with(". Znovu se to už zkoušet nebude."));
+    assert_eq!(b.undo(), "Není co vrátit.");
+}
+
+/// A new file at the path of a deleted one starts without its tags; undo gives them back to the
+/// item, also under another name.
+#[test]
+fn tags_go_to_the_bin_with_the_item_and_come_back() {
+    let mut b = Bench::new("tags");
+    let (a, dir) = (b.w("a.txt", "first"), b.p("d"));
+    let inside = b.w("d/in.txt", "in");
+    crate::tags::toggle(&[a.clone(), inside.clone()], 0);
+    discard(HWND::default(), vec![a.clone(), dir.clone()], false, nothing_after());
+    assert_eq!((crate::tags::mask(&a), crate::tags::mask(&inside)), (0, 0));
+    assert!(crate::tags::items_with(0).iter().all(|p| !p.to_string_lossy().contains("Recycle.Bin")));
+    b.w("a.txt", "second");
+    let note = b.undo();
+    assert!(note.contains("to jméno už tu bylo"), "{note}");
+    assert_eq!((crate::tags::mask(&a), crate::tags::mask(&inside)), (0, 1));
+    let back = std::fs::read_dir(&b.root).unwrap().flatten().map(|e| e.path()).find(|p| p.is_file() && *p != a).unwrap();
+    assert_eq!((crate::tags::mask(&back), std::fs::read_to_string(&back).unwrap().as_str()), (1, "first"));
+    // For good: nothing is left of them.
+    let items = [Item::new(&back), Item::new(&dir)];
+    run(HWND::default(), "zkouška".into(), move |_| ops::silent(Kind::Delete, &items, FOF_NOCONFIRMATION.0 as u32), nothing_after());
+    assert_eq!((crate::tags::mask(&back), crate::tags::mask(&inside)), (0, 0));
+}
+
+/// A downloader cut a name inside an emoji; next to it lies a file that is really called the way
+/// that name looks. Each operation touches exactly the one it was asked for.
+#[test]
+fn a_name_that_is_no_valid_text_is_not_its_lookalike() {
+    use std::os::windows::ffi::OsStringExt;
+    let mut b = Bench::new("odd");
+    let half: std::ffi::OsString = [std::ffi::OsString::from("lone"), std::ffi::OsString::from_wide(&[0xD83D]), ".txt".into()].into_iter().collect();
+    let (odd, alike) = (b.root.join(half), b.p("lone\u{FFFD}.txt"));
+    std::fs::write(&odd, "half1").unwrap();
+    std::fs::write(&alike, "lookalike").unwrap();
+    b.app.reload(None);
+    let row = |b: &Bench, size: u64| b.app.tab().entries.iter().position(|e| e.size == size).unwrap();
+    for (size, path) in [(5, &odd), (9, &alike)] {
+        assert_eq!(&b.app.tab().path_of(row(&b, size)), path);
+        assert_eq!(crate::droptarget::hdrop_paths(&data_object(HWND::default(), &[path.clone()]).unwrap()), [path.clone()]);
+    }
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let i = row(&b, 5);
+    b.app.tab_mut().sel.select_only(i);
+    b.app.prefs.ask_delete = false;
+    delete(&mut b.app, false);
+    assert_eq!((odd.exists(), read(&alike).as_str()), (false, "lookalike"));
+    assert!(b.undo().starts_with("Vráceno: "));
+    assert_eq!((read(&odd).as_str(), read(&alike).as_str()), ("half1", "lookalike"));
+    b.app.reload(None);
+    let i = row(&b, 5);
+    b.app.tab_mut().sel.select_only(i);
+    duplicate(&mut b.app);
+    assert_eq!(read(&b.p("lone\u{FFFD} - kopie.txt")), "half1");
+    b.undo();
+    rename(&mut b.app, &odd, "celé.txt", |_, _, _, r| r.unwrap());
+    assert_eq!(read(&b.p("celé.txt")), "half1");
+    b.undo();
+    std::fs::create_dir(b.p("dst")).unwrap();
+    transfer(HWND::default(), vec![odd.clone(), alike.clone()], b.p("dst"), true, nothing_after());
+    assert_eq!((odd.exists(), alike.exists(), names(&b.p("dst")).len()), (false, false, 1), "both names read the same");
+    assert_eq!(std::fs::read_dir(b.p("dst")).unwrap().count(), 2);
+    b.undo();
+    assert_eq!((read(&odd).as_str(), read(&alike).as_str()), ("half1", "lookalike"));
+}
+
+/// Dokumenty, Plocha and Obrázky moved into OneDrive are found also while its client is off and
+/// the folder they are in cannot be opened. Only asks, changes nothing.
+#[test]
+fn known_folders_have_a_menu_and_can_be_a_destination() {
+    let _ = unsafe { OleInitialize(None) };
+    for g in [&FOLDERID_Documents, &FOLDERID_Desktop, &FOLDERID_Pictures, &FOLDERID_Music] {
+        let Some(p) = fsys::known_folder(g).filter(|p| p.is_dir()) else { continue };
+        let i = ids(&[p.clone()]);
+        assert_eq!((i.count(), &i.missing), (1, &vec![]), "{}", p.display());
+        assert!(item_cm(HWND::default(), &[p.clone()]).is_some());
+        assert!(Items::default().get(&p).is_ok());
+    }
+}
+
+/// What of a cut stays on the clipboard comes from the operation's own report: the disk it was on
+/// may be slow or gone.
+#[test]
+fn what_stayed_of_a_cut_is_known_without_asking_the_disk() {
+    let p = |s: &str| PathBuf::from(format!(r"Q:\není\{s}"));
+    let cut = [p("a.txt"), p("Složka"), p("sloučená"), p("b.txt")];
+    let r = Report {
+        facts: vec![Fact::Moved(p("A.txt"), p("x")), Fact::Moved(p("složka"), p("y")), Fact::Moved(p(r"sloučená\in.txt"), p("z")), Fact::DirGone(p("sloučená"))],
+        ..Default::default()
+    };
+    assert_eq!(clip::stayed(&cut, &r), [p("b.txt")]);
+    assert_eq!(clip::stayed(&cut, &Report::default()), cut);
+}
+
+#[test]
+fn a_slow_copy_gives_way_to_a_newer_one() {
+    let b = Bench::new("copies");
+    let seq = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    let first = copy_begins(&b.app);
+    assert!(copy_is_last(first, seq));
+    assert!(!copy_is_last(first, seq.wrapping_sub(1)), "another program copied something");
+    let second = copy_begins(&b.app);
+    assert!(!copy_is_last(first, seq) && copy_is_last(second, seq));
+}

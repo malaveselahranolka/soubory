@@ -4,6 +4,8 @@
 use super::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::OsStringExt;
 use std::time::Instant;
 use windows::Win32::UI::Controls::*;
 use windows_core::implement;
@@ -26,7 +28,7 @@ pub struct Item {
     /// Copy and Move: the folder it goes to.
     pub dir: Option<PathBuf>,
     /// Its name there, when it changes.
-    pub name: Option<String>,
+    pub name: Option<OsString>,
 }
 
 impl Item {
@@ -38,11 +40,11 @@ impl Item {
     }
     /// The exact path `src` should end up at.
     pub fn onto(src: impl Into<PathBuf>, to: &Path) -> Item {
-        Item { src: src.into(), dir: to.parent().map(Path::to_path_buf), name: to.file_name().map(|n| n.to_string_lossy().into_owned()) }
+        Item { src: src.into(), dir: to.parent().map(Path::to_path_buf), name: to.file_name().map(OsStr::to_os_string) }
     }
 
     fn target(&self, kind: Kind) -> Option<PathBuf> {
-        let name = self.name.clone().or_else(|| self.src.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let name = self.name.clone().or_else(|| self.src.file_name().map(OsStr::to_os_string));
         match kind {
             Kind::Copy | Kind::Move => Some(self.dir.as_ref()?.join(name?)),
             Kind::Rename => Some(self.src.parent()?.join(name?)),
@@ -82,7 +84,7 @@ pub struct Report {
     /// Files that took the place of others; those are gone for good.
     pub replaced: usize,
     /// Deleted for good.
-    pub nuked: usize,
+    pub nuked: Vec<PathBuf>,
     pub skipped: usize,
     pub cancelled: bool,
     /// Something happened that the engine did not report exactly.
@@ -100,7 +102,7 @@ impl Report {
         let covered: Vec<PathBuf> = self.facts.iter().filter_map(|f| if let Fact::Created(p) = f { Some(p.clone()) } else { None }).collect();
         self.facts.extend(r.facts.into_iter().filter(|f| !matches!(f, Fact::Created(p) if covered.iter().any(|c| p != c && p.starts_with(c)))));
         self.replaced += r.replaced;
-        self.nuked += r.nuked;
+        self.nuked.extend(r.nuked);
         self.skipped += r.skipped;
         self.cancelled |= r.cancelled;
         self.unsure |= r.unsure;
@@ -130,8 +132,12 @@ fn is_dir(p: &Path) -> bool {
 
 const PENDING: i32 = 0x0027_000B; // asked about later, reported again then
 const IGNORED: i32 = 0x0027_0005; // the user skipped it
-/// Said for an item this place has no bin for: the engine leaves it alone and goes on.
-const NO_BIN: i32 = 0x8027_0002_u32 as i32;
+/// Written down for an item the engine would have deleted for good. A code of our own (the
+/// customer bit), which nothing else in an operation says.
+const NO_BIN: i32 = 0xA027_0001_u32 as i32;
+/// What the engine is told then: it leaves the item alone and goes on (at an unknown code it
+/// would give up the whole operation).
+const LEAVE_IT: HRESULT = HRESULT(0x8027_0002_u32 as i32);
 const TO_BIN: u32 = 0x80; // TSF_DELETE_RECYCLE_IF_POSSIBLE
 
 fn is_cancel(hr: i32) -> bool {
@@ -164,6 +170,10 @@ struct Sink {
     events: RefCell<Vec<Event>>,
     /// Items the engine said it would recycle.
     to_bin: RefCell<HashSet<String>>,
+    /// Items it was not let to delete for good.
+    refused: RefCell<HashSet<String>>,
+    /// Windows asks before anything goes for good.
+    warns: bool,
     bar: Option<(ITaskbarList3, HWND)>,
     drawn: Cell<Option<Instant>>,
 }
@@ -171,9 +181,9 @@ struct Sink {
 fn fs_path(i: &Ref<IShellItem>) -> Option<PathBuf> {
     unsafe {
         let p = i.as_ref()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = p.to_string().ok();
+        let s = OsString::from_wide(p.as_wide());
         CoTaskMemFree(Some(p.0 as *const c_void));
-        s.map(PathBuf::from)
+        Some(s.into())
     }
 }
 
@@ -181,7 +191,7 @@ impl Sink {
     fn pre(&self, i: &Ref<IShellItem>, dir: Option<PathBuf>, name: &PCWSTR) {
         let Some(raw) = fs_path(i) else { return };
         let src = long_form(&raw);
-        let name = if name.is_null() { String::new() } else { unsafe { name.to_string() }.unwrap_or_default() };
+        let name = if name.is_null() { OsString::new() } else { OsString::from_wide(unsafe { name.as_wide() }) };
         let want = dir.map(|d| {
             let d = long_form(&d);
             if name.is_empty() { d.join(src.file_name().unwrap_or_default()) } else { d.join(name) }
@@ -196,7 +206,8 @@ impl Sink {
         let Some(raw) = fs_path(i) else { return };
         let (src, want, before, dir) = self.open.borrow().get(&raw).cloned().unwrap_or((raw, None, None, false));
         let to = fs_path(made).map(|p| long_form(&p));
-        self.events.borrow_mut().push(Event { src, want, before, to, dir, hr: hr.0 });
+        let hr = if self.refused.borrow_mut().remove(&key(&src)) { NO_BIN } else { hr.0 };
+        self.events.borrow_mut().push(Event { src, want, before, to, dir, hr });
     }
 }
 
@@ -248,7 +259,14 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         if src.ancestors().skip(1).any(|a| self.to_bin.borrow().contains(&key(a))) {
             return Ok(());
         }
-        Err(Error::from_hresult(HRESULT(NO_BIN)))
+        // A server has no bin: Windows has asked about exactly this. (When some of it was on its way
+        // to a bin, the question was about something else.)
+        let root = fsys::root_key(&src);
+        if self.warns && fsys::is_remote(&src) && !self.to_bin.borrow().iter().any(|b| fsys::root_key(Path::new(b)) == root) {
+            return Ok(());
+        }
+        self.refused.borrow_mut().insert(key(&src));
+        Err(Error::from_hresult(LEAVE_IT))
     }
     fn PostDeleteItem(&self, _f: u32, i: Ref<IShellItem>, hr: HRESULT, made: Ref<IShellItem>) -> Result<()> {
         self.post(&i, hr, &made);
@@ -290,7 +308,11 @@ pub fn same(a: &Path, b: &Path) -> bool {
 }
 
 pub fn key(p: &Path) -> String {
-    p.to_string_lossy().trim_end_matches('\\').to_lowercase()
+    match p.to_str() {
+        Some(s) => s.trim_end_matches('\\').to_lowercase(),
+        // Names that only look alike are not the same (`fsys::odd_path`).
+        None => format!("{p:?}").trim_matches(['"', '\\']).replace(r"\\", r"\").to_lowercase(),
+    }
 }
 
 /// The engine's events as facts. Whole new folders stand for everything in them; a merged folder
@@ -335,12 +357,12 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
             Kind::Recycle => match &e.to {
                 Some(bin) if top => r.facts.push(Fact::Recycled(e.src.clone(), bin.clone())),
                 // Deleted for good; of a folder that is gone only the folder itself counts.
-                _ if !there(&e.src) && (top || e.src.parent().is_some_and(there)) => r.nuked += 1,
+                _ if !there(&e.src) && (top || e.src.parent().is_some_and(there)) => r.nuked.push(e.src.clone()),
                 _ => {}
             },
             Kind::Delete => {
                 if top && !there(&e.src) {
-                    r.nuked += 1;
+                    r.nuked.push(e.src.clone());
                 }
             }
             Kind::NewDir => {
@@ -413,7 +435,7 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
             Kind::Move | Kind::Rename if arrived && !there(&it.src) => r.facts.push(Fact::Moved(it.src.clone(), to.clone().unwrap())),
             Kind::NewDir if arrived => r.facts.push(Fact::NewDir(it.src.clone())),
             Kind::Recycle | Kind::Delete if !there(&it.src) => {
-                r.nuked += (kind == Kind::Delete) as usize;
+                r.nuked.extend((kind == Kind::Delete).then(|| it.src.clone()));
                 r.unsure |= kind == Kind::Recycle;
                 continue;
             }
@@ -447,7 +469,7 @@ enum Ask {
 
 fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report {
     let mut flags = match kind {
-        Kind::Recycle => FOF_ALLOWUNDO.0 as u32 | FOFX_RECYCLEONDELETE.0,
+        Kind::Recycle => FOF_ALLOWUNDO.0 as u32 | FOFX_RECYCLEONDELETE.0 | FOF_WANTNUKEWARNING.0 as u32,
         Kind::Delete if sure => FOF_NOCONFIRMATION.0 as u32,
         Kind::Delete => FOF_WANTNUKEWARNING.0 as u32,
         _ => FOF_ALLOWUNDO.0 as u32 | FOF_NOCONFIRMMKDIR.0 as u32,
@@ -459,6 +481,10 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
         #[cfg(test)]
         Ask::Silent(f) => (FOF_NOERRORUI.0 | FOF_SILENT.0) as u32 | f,
     };
+    #[cfg(test)]
+    if let Ask::Silent(_) = ask {
+        flags &= !(FOF_WANTNUKEWARNING.0 as u32); // it asks even when silent
+    }
     if cfg!(test) {
         flags |= FOF_SILENT.0 as u32;
     }
@@ -474,6 +500,8 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             fo.SetOperationFlags(FILEOPERATION_FLAGS(flags))?;
             let mut dirs: HashMap<PathBuf, IShellItem> = HashMap::new();
             let mut srcs = Items::default();
+            let mut binned: Vec<(u64, IShellItem)> = Vec::new();
+            let mut counting = std::time::Duration::from_secs(10);
             for (n, it) in items.iter().enumerate() {
                 let dir = match kind {
                     Kind::Copy | Kind::Move => it.dir.clone(),
@@ -492,15 +520,21 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                         }),
                         None => None,
                     };
-                    let name = it.name.as_ref().map(|n| wide(n));
+                    let name = it.name.as_ref().map(fsys::wide_os);
                     let name = name.as_ref().map(|n| PCWSTR(n.as_ptr())).unwrap_or(PCWSTR::null());
                     match kind {
-                        Kind::Recycle | Kind::Delete => fo.DeleteItem(&srcs.get(&it.src)?, None),
+                        Kind::Recycle => {
+                            let i = srcs.get(&it.src)?;
+                            let size = srcs.size.unwrap_or_else(|| if items.len() > 1 && !fsys::is_remote(&it.src) { weight(&it.src, &mut counting) } else { 0 });
+                            binned.push((size, i));
+                            Ok(())
+                        }
+                        Kind::Delete => fo.DeleteItem(&srcs.get(&it.src)?, None),
                         Kind::Copy => fo.CopyItem(&srcs.get(&it.src)?, dest.as_ref(), name, None),
                         Kind::Move => fo.MoveItem(&srcs.get(&it.src)?, dest.as_ref(), name, None),
                         Kind::Rename => fo.RenameItem(&srcs.get(&it.src)?, name, None),
                         Kind::NewDir => {
-                            let n = wide(&it.src.file_name().unwrap_or_default().to_string_lossy());
+                            let n = fsys::wide_os(it.src.file_name().unwrap_or_default());
                             fo.NewItem(dest.as_ref(), FILE_ATTRIBUTE_DIRECTORY.0, PCWSTR(n.as_ptr()), None, None)
                         }
                     }
@@ -513,11 +547,17 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             if queued.is_empty() {
                 return Ok((Vec::new(), false));
             }
+            // The biggest first: when the user agrees to delete for good what is too big for the
+            // bin, the engine does it to the first item, and we keep the rest (`pass_or_nuke`).
+            binned.sort_by_key(|b| std::cmp::Reverse(b.0));
+            for (_, i) in &binned {
+                fo.DeleteItem(i, None)?;
+            }
             let bar = CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
                 .ok()
                 .filter(|b| !owner.is_invalid() && b.HrInit().is_ok())
                 .map(|b| (b, owner));
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), to_bin: Default::default(), bar, drawn: Default::default() });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0, bar, drawn: Default::default() });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);
@@ -565,21 +605,13 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
     let mut todo = items;
     let mut how = ask;
     loop {
-        let mut r = pass(owner, kind, &todo, how, false);
-        let mut failed = std::mem::take(&mut r.failed);
-        let no_bin = std::mem::take(&mut r.no_bin);
-        all.add(r);
-        if !no_bin.is_empty() && confirm_nuke(owner, &no_bin) {
-            all.add(pass(owner, Kind::Delete, &no_bin.iter().map(Item::new).collect::<Vec<_>>(), Ask::All, true));
-        }
+        let mut failed = pass_or_nuke(owner, kind, &todo, how, false, &mut all);
         // Rights: the engine's own dialog offers the administrator's prompt. Once.
         if how != Ask::All && !all.cancelled {
             let (denied, other): (Vec<Failed>, Vec<Failed>) = failed.into_iter().partition(|f| is_denied(f.hr));
             failed = other;
             if !denied.is_empty() && !crate::win::dev_run() && !cfg!(test) {
-                let mut r = pass(owner, kind, &again(kind, &denied), Ask::All, true);
-                failed.append(&mut r.failed);
-                all.add(r);
+                failed.append(&mut pass_or_nuke(owner, kind, &again(kind, &denied), Ask::All, true, &mut all));
             } else {
                 failed.extend(denied);
             }
@@ -608,6 +640,50 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
         }
     }
     all
+}
+
+/// The bytes in a folder, as far as they can be counted in the time that is `left`: only the order
+/// of a deletion depends on it.
+fn weight(dir: &Path, left: &mut std::time::Duration) -> u64 {
+    let (mut sum, mut todo, start) = (0, vec![dir.to_path_buf()], Instant::now());
+    while let Some(d) = todo.pop().filter(|_| start.elapsed() < *left) {
+        for e in fsys::list_dir(&d, true).unwrap_or_default() {
+            if !e.is_dir {
+                sum += e.size;
+            } else if !e.is_placeholder() && !crate::walk::is_link(&d, &e) {
+                todo.push(e.path_in(&d));
+            }
+        }
+    }
+    *left = left.saturating_sub(start.elapsed());
+    sum
+}
+
+/// One pass, and what the bin does not take: nothing goes for good without a question that says
+/// so. Returns what failed, the rest is added to `all`.
+fn pass_or_nuke(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool, all: &mut Report) -> Vec<Failed> {
+    let mut r = pass(owner, kind, items, ask, sure);
+    let mut failed = std::mem::take(&mut r.failed);
+    // Windows asks about all items at once when together they are too big for the bin, and a yes
+    // would delete the small ones for good too. On their own they mostly fit. Not for ever: many
+    // big ones would mean as many questions.
+    for _ in 0..3 {
+        if r.no_bin.is_empty() || r.nuked.is_empty() || r.cancelled {
+            break;
+        }
+        let rest: Vec<Item> = std::mem::take(&mut r.no_bin).into_iter().map(Item::new).collect();
+        all.add(r);
+        r = pass(owner, kind, &rest, ask, sure);
+        failed.append(&mut r.failed);
+    }
+    let (no_bin, too_big, cancelled) = (std::mem::take(&mut r.no_bin), !r.nuked.is_empty(), r.cancelled);
+    all.add(r);
+    if !no_bin.is_empty() && !cancelled && confirm_nuke(owner, &no_bin, too_big) {
+        let mut r = pass(owner, Kind::Delete, &no_bin.iter().map(Item::new).collect::<Vec<_>>(), Ask::All, true);
+        failed.append(&mut r.failed);
+        all.add(r);
+    }
+    failed
 }
 
 pub fn remove_empty(d: &Path) -> Result<()> {
@@ -736,11 +812,12 @@ fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize) -> bool {
     }
 }
 
-fn confirm_nuke(owner: HWND, paths: &[PathBuf]) -> bool {
-    let (head, text) = match paths {
-        [p] => (format!("Odstranit „{}“ trvale?", name(p)), "Toto umístění nemá koš, vrátit to nepůjde."),
-        v => (format!("Odstranit trvale {}?", items(v.len()).replace("položka", "položku")), "Toto umístění nemá koš, vrátit to nepůjde."),
+fn confirm_nuke(owner: HWND, paths: &[PathBuf], too_big: bool) -> bool {
+    let head = match paths {
+        [p] => format!("Odstranit „{}“ trvale?", name(p)),
+        v => format!("Odstranit trvale {}?", items(v.len()).replace("položka", "položku")),
     };
+    let text = if too_big { "Do koše se to nevejde, vrátit to nepůjde." } else { "Toto umístění nemá koš, vrátit to nepůjde." };
     task_dialog(owner, &head, text, &[(100, "Odstranit trvale")], TD_WARNING_ICON) == 100
 }
 

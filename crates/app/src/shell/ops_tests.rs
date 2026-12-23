@@ -173,3 +173,45 @@ fn reasons_read_like_a_sentence_part() {
     assert!(!other.contains("os error") && !other.ends_with('.'), "{other}");
     assert_eq!([1, 3, 5].map(items), ["1 položka", "3 položky", "5 položek"]);
 }
+
+/// A file no bin can hold, which takes no room on the disk.
+fn too_big(p: &Path) {
+    use std::os::windows::io::AsRawHandle;
+    let f = std::fs::File::create(p).unwrap();
+    let h = HANDLE(f.as_raw_handle());
+    unsafe {
+        windows::Win32::System::IO::DeviceIoControl(h, 0x900C4, None, 0, None, 0, None, None).unwrap(); // FSCTL_SET_SPARSE
+        SetFilePointerEx(h, 4000 << 30, None, FILE_BEGIN).unwrap();
+        SetEndOfFile(h).unwrap();
+    }
+}
+
+/// After a yes (here nobody is asked) the engine deletes for good what is too big for the bin
+/// and would delete the rest of the operation the same way: that part is refused and kept.
+#[test]
+fn only_what_is_too_big_for_the_bin_goes_for_good_and_is_not_called_recycled() {
+    let d = Dir::new("big");
+    let (a, b, c) = (d.w("a.txt", "a"), d.p("b.bin"), d.w("c/in.txt", "c"));
+    too_big(&b);
+    let c = c.parent().unwrap().to_path_buf();
+    let r = go(Kind::Recycle, &[&a, &b, &c].map(Item::new), REPLACE);
+    assert_eq!((r.nuked, r.facts, r.failed), (vec![b.clone()], vec![], vec![]));
+    let mut kept = r.no_bin;
+    kept.sort();
+    assert_eq!(kept, [a.clone(), c.clone()]);
+    assert!(!there(&b) && there(&a) && there(&c));
+    let r = go(Kind::Recycle, &kept.iter().map(Item::new).collect::<Vec<_>>(), 0);
+    assert_eq!((r.facts.len(), r.nuked, r.no_bin), (2, vec![], vec![]));
+    assert!(r.facts.iter().all(|f| matches!(f, Fact::Recycled(p, bin) if (*p == a || *p == c) && there(bin))));
+}
+
+/// The same with folders: the yes takes the first item, so the biggest has to be first.
+#[test]
+fn a_folder_too_big_for_the_bin_does_not_take_a_small_one_along() {
+    let d = Dir::new("bigdir");
+    let (small, big) = (d.w("a/x.txt", "x").parent().unwrap().to_path_buf(), d.w("b/in/y.txt", "y").parent().unwrap().parent().unwrap().to_path_buf());
+    too_big(&d.p("b/in/v.bin"));
+    let r = go(Kind::Recycle, &[&small, &big].map(Item::new), REPLACE);
+    assert_eq!((r.nuked, r.no_bin, r.facts, r.failed), (vec![big.clone()], vec![small.clone()], vec![], vec![]));
+    assert!(!there(&big) && there(&small.join("x.txt")));
+}

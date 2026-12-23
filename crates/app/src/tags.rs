@@ -8,57 +8,116 @@ use std::{
 };
 
 type Map = HashMap<String, (u8, PathBuf)>;
+/// A change to the tags; says whether there was anything to change.
+type Change = Box<dyn Fn(&mut Map) -> bool + Send>;
 
-#[derive(Default)]
 struct Store {
+    file: PathBuf,
     /// None until the file was read. Nothing is ever saved over a file that could not be read.
     map: Option<Map>,
     tried: Option<Instant>,
     backed_up: bool,
     error: bool,
+    /// What followed the user's files but could not be saved yet.
+    owed: Vec<Change>,
 }
 
 /// One store for the whole process: file operations finish on threads of their own.
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
-fn file() -> PathBuf {
-    crate::prefs::data_dir().join("tags.tsv")
+fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
+    let mut s = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    f(s.get_or_insert_with(|| {
+        // Unit tests keep away from the user's tags.
+        let dir = if cfg!(test) { std::env::temp_dir().join("fm-test-tags") } else { crate::prefs::data_dir() };
+        Store::new(dir.join("tags.tsv"))
+    }))
 }
 
 fn key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
 }
 
-/// Runs `f` on the tags; `f` says whether it changed them. An unreadable store (a lock by a
-/// virus scan or a sync) looks empty, is asked again later and takes no changes.
-fn with<R: Default>(f: impl FnOnce(&mut Map) -> (R, bool)) -> R {
-    let mut s = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let s = s.get_or_insert_with(Store::default);
-    if s.map.is_none() && s.tried.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
-        s.tried = Some(Instant::now());
-        match load(&file()) {
-            Ok(m) => s.map = Some(m),
-            Err(e) => crate::prefs::log(&format!("tags not read: {e}")),
-        }
+impl Store {
+    fn new(file: PathBuf) -> Store {
+        Store { file, map: None, tried: None, backed_up: false, error: false, owed: Vec::new() }
     }
-    let Some(m) = &mut s.map else {
-        s.error = true;
-        return R::default();
-    };
-    let (r, changed) = f(m);
-    if changed {
-        s.error = false;
-        if let Err(e) = save(&file(), m, !std::mem::replace(&mut s.backed_up, true)) {
+
+    /// Asks the tags as this process knows them: this runs for every row that is drawn. An
+    /// unreadable file (a lock by a virus scan or a sync) looks empty and is asked again later.
+    fn read<R: Default>(&mut self, f: impl FnOnce(&Map) -> R) -> R {
+        let wants = self.map.is_none() || !self.owed.is_empty();
+        if wants && self.tried.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.tried = Some(Instant::now());
+            let r = if self.owed.is_empty() { load(&self.file).map(|m| self.map = Some(m)) } else { self.write(None, Duration::ZERO) };
+            if let Err(e) = r {
+                crate::prefs::log(&format!("tags not read: {e}"));
+            }
+        }
+        self.map.as_ref().map(f).unwrap_or_default()
+    }
+
+    /// Makes a change in the file as it is now: another process (a window run as administrator)
+    /// has its own copy of the tags and may have written since.
+    fn write(&mut self, new: Option<&Change>, wait: Duration) -> std::io::Result<()> {
+        if let Some(d) = self.file.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let _turn = turn(&self.file, wait)?;
+        let mut m = load(&self.file)?;
+        let mut changed = false;
+        for c in self.owed.iter().chain(new) {
+            changed |= c(&mut m);
+        }
+        if changed {
+            save(&self.file, &m, !self.backed_up)?;
+            self.backed_up = true;
+        }
+        self.owed.clear();
+        self.map = Some(m);
+        Ok(())
+    }
+
+    /// What the user asked for: done in the file, or said to have failed (`failed`).
+    fn change(&mut self, c: impl Fn(&mut Map) -> bool + Send + 'static) {
+        let r = self.write(Some(&(Box::new(c) as Change)), Duration::from_secs(1));
+        self.error = r.is_err();
+        if let Err(e) = r {
             crate::prefs::log(&format!("tags not saved: {e}"));
-            s.error = true;
         }
     }
-    r
+
+    /// What follows the user's files. When it cannot be saved now it is not lost: it holds in
+    /// this process and is written with the next try.
+    fn follow(&mut self, c: impl Fn(&mut Map) -> bool + Send + 'static) {
+        let c: Change = Box::new(c);
+        if let Err(e) = self.write(Some(&c), Duration::from_secs(1)) {
+            crate::prefs::log(&format!("tags not saved: {e}"));
+            if let Some(m) = &mut self.map {
+                c(m);
+            }
+            self.owed.push(c);
+            self.tried = Some(Instant::now());
+        }
+    }
+}
+
+/// Keeps other processes from writing the tags while it is held. A file and not a mutex: one made
+/// by a process run as administrator would be closed to the others.
+fn turn(file: &Path, wait: Duration) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let until = Instant::now() + wait;
+    loop {
+        match std::fs::OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(file.with_extension("lock")) {
+            Err(e) if e.raw_os_error() == Some(32) && Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            r => return r,
+        }
+    }
 }
 
 /// Whether the last change could not be kept.
 pub fn failed() -> bool {
-    STORE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(|s| std::mem::take(&mut s.error))
+    with(|s| std::mem::take(&mut s.error))
 }
 
 fn load(file: &Path) -> std::io::Result<Map> {
@@ -95,7 +154,6 @@ fn save(file: &Path, m: &Map, backup: bool) -> std::io::Result<()> {
         .map(|(mask, p)| format!("{mask}\t{}", p.display()))
         .collect();
     lines.sort();
-    std::fs::create_dir_all(file.parent().unwrap())?;
     if backup && file.exists() {
         std::fs::copy(file, file.with_extension("bak"))?;
     }
@@ -108,52 +166,72 @@ fn save(file: &Path, m: &Map, backup: bool) -> std::io::Result<()> {
 }
 
 pub fn mask(p: &Path) -> u8 {
-    with(|m| (m.get(&key(p)).map(|e| e.0).unwrap_or(0), false))
+    with(|s| s.read(|m| m.get(&key(p)).map_or(0, |e| e.0)))
 }
 
 /// Tags present on every one of `paths` (for the checkmarks in the menu).
 pub fn mask_of_all(paths: &[PathBuf]) -> u8 {
-    paths.iter().map(|p| mask(p)).fold(0x7F, |a, b| a & b) & if paths.is_empty() { 0 } else { 0x7F }
+    with(|s| s.read(|m| all(m, paths)))
+}
+
+fn all(m: &Map, paths: &[PathBuf]) -> u8 {
+    paths.iter().map(|p| m.get(&key(p)).map_or(0, |e| e.0)).fold(if paths.is_empty() { 0 } else { 0x7F }, |a, b| a & b)
 }
 
 /// Adds tag `i` to all paths, or removes it when all of them have it.
 pub fn toggle(paths: &[PathBuf], i: usize) {
-    let bit = 1u8 << i;
-    let all = mask_of_all(paths) & bit != 0;
-    with(|m| {
-        for p in paths {
-            let e = m.entry(key(p)).or_insert((0, p.clone()));
-            if all { e.0 &= !bit } else { e.0 |= bit }
-        }
-        m.retain(|_, v| v.0 != 0);
-        ((), true)
+    let (bit, on, paths) = (1u8 << i, mask_of_all(paths) & 1 << i == 0, paths.to_vec());
+    with(|s| {
+        s.change(move |m| {
+            for p in &paths {
+                let e = m.entry(key(p)).or_insert((0, p.clone()));
+                if on { e.0 |= bit } else { e.0 &= !bit }
+            }
+            m.retain(|_, v| v.0 != 0);
+            true
+        })
     });
 }
 
 /// Adds tag `i` to all paths (dropping items onto a tag in the sidebar).
 pub fn add(paths: &[PathBuf], i: usize) {
-    with(|m| {
-        for p in paths {
-            m.entry(key(p)).or_insert((0, p.clone())).0 |= 1 << i;
-        }
-        ((), true)
+    let paths = paths.to_vec();
+    with(|s| {
+        s.change(move |m| {
+            for p in &paths {
+                m.entry(key(p)).or_insert((0, p.clone())).0 |= 1 << i;
+            }
+            true
+        })
     });
 }
 
 pub fn clear(paths: &[PathBuf]) {
-    with(|m| {
-        for p in paths {
-            m.remove(&key(p));
-        }
-        ((), true)
-    });
+    let paths = paths.to_vec();
+    with(|s| s.change(move |m| paths.iter().fold(false, |c, p| m.remove(&key(p)).is_some() | c)));
 }
 
 /// Tags follow items fm moved or renamed (from, to), with everything under a moved folder. In
 /// the order given: a swap goes a → x, b → a, x → b.
 pub fn moved(pairs: &[(PathBuf, PathBuf)]) {
     if !pairs.is_empty() {
-        with(|m| ((), follow(m, pairs)));
+        let pairs = pairs.to_vec();
+        with(|s| s.follow(move |m| follow(m, &pairs)));
+    }
+}
+
+/// Items deleted for good take their tags with them, or a later file of the same name would
+/// have them.
+pub fn gone(paths: &[PathBuf]) {
+    if !paths.is_empty() {
+        let gone: std::collections::HashSet<String> = paths.iter().map(|p| key(p)).collect();
+        with(|s| {
+            s.follow(move |m| {
+                let n = m.len();
+                m.retain(|_, (_, p)| !p.ancestors().any(|d| gone.contains(&key(d))));
+                m.len() != n
+            })
+        });
     }
 }
 
@@ -191,9 +269,10 @@ fn follow(m: &mut Map, pairs: &[(PathBuf, PathBuf)]) -> bool {
 }
 
 /// Every item carrying tag `i` (fsys::entries_of leaves out what no longer exists, off the UI
-/// thread).
+/// thread). What is in the Recycle Bin waits there with its tags and is not listed.
 pub fn items_with(i: usize) -> Vec<PathBuf> {
-    with(|m| (m.values().filter(|(mask, _)| mask & (1 << i) != 0).map(|(_, p)| p.clone()).collect(), false))
+    let binned = |p: &Path| p.components().nth(2).is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"));
+    with(|s| s.read(|m| m.values().filter(|(mask, p)| mask & (1 << i) != 0 && !binned(p)).map(|(_, p)| p.clone()).collect()))
 }
 
 #[cfg(test)]
@@ -232,6 +311,68 @@ mod tests {
         assert_eq!(load(&f).unwrap(), m);
         save(&f, &map(&[]), true).unwrap();
         assert_eq!(load(&d.join("tags.bak")).unwrap(), m);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn folder(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("fm-tags-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+    fn set(s: &mut Store, p: &str, mask: u8) {
+        let p = PathBuf::from(p);
+        s.change(move |m| m.insert(key(&p), (mask, p.clone())).is_none_or(|o| o.0 != mask));
+    }
+
+    /// A window run as administrator is a process of its own with its own copy of the tags.
+    #[test]
+    fn two_processes_keep_each_others_tags() {
+        let d = folder("two");
+        let mut a = Store::new(d.join("tags.tsv"));
+        let mut b = Store::new(d.join("tags.tsv"));
+        set(&mut a, r"C:\x\1.txt", 1);
+        set(&mut b, r"C:\x\2.txt", 2);
+        set(&mut a, r"C:\x\3.txt", 4);
+        b.follow(|m| follow(m, &pairs(&[(r"C:\x\3.txt", r"C:\y\3.txt")])));
+        let want = map(&[(r"C:\x\1.txt", 1), (r"C:\x\2.txt", 2), (r"C:\y\3.txt", 4)]);
+        assert_eq!(load(&a.file).unwrap(), want);
+        assert_eq!(b.map.unwrap(), want);
+        // At once.
+        let threads: Vec<_> = (0..3).map(|k| {
+            let f = d.join("tags.tsv");
+            std::thread::spawn(move || {
+                let mut s = Store::new(f);
+                for n in 0..10 {
+                    let p = PathBuf::from(format!(r"C:\t\{k}-{n}"));
+                    s.follow(move |m| m.insert(key(&p), (1, p.clone())).is_none());
+                }
+                s.write(None, Duration::from_secs(60)).unwrap();
+            })
+        }).collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        assert_eq!(load(&a.file).unwrap().len(), 33);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn what_cannot_be_saved_now_is_not_lost() {
+        let d = folder("owed");
+        let mut s = Store::new(d.join("tags.tsv"));
+        set(&mut s, r"C:\x\a.txt", 1);
+        let held = turn(&s.file, Duration::ZERO).unwrap();
+        // The user is told, and nothing pretends to be tagged.
+        set(&mut s, r"C:\x\b.txt", 1);
+        assert!(s.error && s.map.as_ref().unwrap().len() == 1);
+        // A move that took its tag along is kept until it can be written.
+        s.follow(|m| follow(m, &pairs(&[(r"C:\x\a.txt", r"C:\y\a.txt")])));
+        let want = map(&[(r"C:\y\a.txt", 1)]);
+        assert_eq!(s.map.as_ref().unwrap(), &want);
+        assert_eq!(load(&s.file).unwrap(), map(&[(r"C:\x\a.txt", 1)]));
+        drop(held);
+        s.tried = None;
+        assert_eq!(s.read(|m| m.len()), 1);
+        assert_eq!(load(&s.file).unwrap(), want);
+        assert!(s.owed.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

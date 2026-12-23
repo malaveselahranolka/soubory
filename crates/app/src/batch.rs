@@ -381,13 +381,20 @@ fn plan(items: &[PathBuf], dirs: &[bool], mode: Mode, a: &str, b: &str, before: 
 
 /// The renames one by one, in an order that never meets a name still in use: an item inside a
 /// folder before the folder, b → c before a → b, and only a true circle (a ↔ b) goes through a
-/// temporary name.
+/// temporary name. At each depth all circles are opened first and closed last (`at_once`).
 fn steps(mut plan: Vec<(PathBuf, PathBuf)>, tag: u32) -> Vec<(PathBuf, PathBuf)> {
-    plan.sort_by_key(|(f, _)| std::cmp::Reverse(f.components().count()));
+    let depth = |f: &Path| f.components().count();
+    plan.sort_by_key(|(f, _)| std::cmp::Reverse(depth(f)));
     let at: HashMap<String, usize> = plan.iter().enumerate().map(|(i, (f, _))| (lower(f), i)).collect();
     let mut done = vec![false; plan.len()];
     let mut out = Vec::new();
+    let (mut opened, mut moved, mut closed) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..plan.len() {
+        if i > 0 && depth(&plan[i].0) != depth(&plan[i - 1].0) {
+            for v in [&mut opened, &mut moved, &mut closed] {
+                out.append(v);
+            }
+        }
         if done[i] {
             continue;
         }
@@ -400,7 +407,7 @@ fn steps(mut plan: Vec<(PathBuf, PathBuf)>, tag: u32) -> Vec<(PathBuf, PathBuf)>
             }
             if j == i {
                 let tmp = plan[i].0.with_file_name(format!(".fm-rename-{tag}-{i}"));
-                out.push((plan[i].0.clone(), tmp.clone()));
+                opened.push((plan[i].0.clone(), tmp.clone()));
                 aside = Some(tmp);
                 break;
             }
@@ -408,36 +415,58 @@ fn steps(mut plan: Vec<(PathBuf, PathBuf)>, tag: u32) -> Vec<(PathBuf, PathBuf)>
         }
         for &k in chain.iter().rev() {
             done[k] = true;
-            let from = aside.clone().filter(|_| k == i).unwrap_or_else(|| plan[k].0.clone());
-            out.push((from, plan[k].1.clone()));
+            match aside.take_if(|_| k == i) {
+                Some(tmp) => closed.push((tmp, plan[k].1.clone())),
+                None => moved.push((plan[k].0.clone(), plan[k].1.clone())),
+            }
         }
+    }
+    for v in [&mut opened, &mut moved, &mut closed] {
+        out.append(v);
     }
     out
 }
 
-fn is_aside(p: &Path) -> bool {
+/// How many of the steps can be one operation of the shell's: it looks every item up before it
+/// starts, so one that an earlier step names (or the folder it is in) goes to the next.
+fn at_once(steps: &[(PathBuf, PathBuf)]) -> usize {
+    let mut made: HashSet<String> = HashSet::new();
+    for (n, (from, to)) in steps.iter().enumerate() {
+        if from.ancestors().any(|a| made.contains(&lower(a))) {
+            return n;
+        }
+        made.insert(lower(to));
+    }
+    steps.len()
+}
+
+pub fn is_aside(p: &Path) -> bool {
     ops::name(p).starts_with(".fm-rename-")
+}
+
+/// An item that could not be taken back from its temporary name, for the message.
+pub fn left_aside<'a>(steps: impl IntoIterator<Item = &'a (PathBuf, PathBuf)>) -> Option<String> {
+    steps.into_iter().find_map(|(a, b)| {
+        let (item, tmp) = if is_aside(b) { (a, b) } else { (b, a) };
+        (is_aside(tmp) && ops::there(tmp)).then(|| format!("„{}“ se teď jmenuje „{}“", ops::name(item), ops::name(tmp)))
+    })
 }
 
 /// Runs the renames on a worker. All or nothing: when one fails (after the shell offered an
 /// administrator or another try), the finished ones are taken back.
-fn rename_all(owner: HWND, steps: &[(PathBuf, PathBuf)]) -> Report {
+pub fn rename_all(owner: HWND, steps: &[(PathBuf, PathBuf)]) -> Report {
     let journal = steps.iter().any(|s| is_aside(&s.1)).then(|| Journal::write(steps)).flatten();
     let mut r = Report::default();
     for (i, (from, to)) in steps.iter().enumerate() {
         let one = match crate::shell::rename_raw(from, to) {
             Ok(()) => Report { facts: vec![Fact::Moved(from.clone(), to.clone())], ..Default::default() },
-            // No rights here: the rest goes to the shell at once, with one administrator's prompt.
+            // No rights here: the rest goes to the shell, with an administrator's prompt for each
+            // operation (one, or two when names are swapped).
             Err(hr) if hr.0 as u32 & 0xFFFF == 5 => {
-                let rest = steps[i..].iter().map(|(f, t)| Item { src: f.clone(), name: Some(ops::name(t)), dir: None }).collect();
-                let mut all = ops::run(owner, Kind::Rename, rest);
-                all.cancelled |= all.facts.len() < steps.len() - i;
-                r.facts.append(&mut all.facts);
-                r.failed = all.failed;
-                r.cancelled = all.cancelled;
+                by_shell(&steps[i..], &mut r, |items| ops::run(owner, Kind::Rename, items));
                 break;
             }
-            Err(_) => crate::shell::rename_now(owner, from, &ops::name(to)),
+            Err(_) => crate::shell::rename_now(owner, from, to.file_name().unwrap_or_default()),
         };
         if one.facts.is_empty() {
             r.failed = one.failed;
@@ -461,19 +490,37 @@ fn rename_all(owner: HWND, steps: &[(PathBuf, PathBuf)]) -> Report {
     r
 }
 
+fn by_shell(mut rest: &[(PathBuf, PathBuf)], r: &mut Report, run: impl Fn(Vec<Item>) -> Report) {
+    while !rest.is_empty() && !r.cancelled {
+        let (now, later) = rest.split_at(at_once(rest));
+        let mut all = run(now.iter().map(|(f, t)| Item { src: f.clone(), name: t.file_name().map(Into::into), dir: None }).collect());
+        r.cancelled = all.cancelled || all.facts.len() < now.len();
+        r.facts.append(&mut all.facts);
+        r.failed = all.failed;
+        rest = later;
+    }
+}
+
 /// The renames under way, on the disk before the first one: after a crash the temporary names
-/// can be told apart (`recover`).
+/// can be told apart (`recover`). Each batch has its own: one that is still needed is never
+/// written over.
 struct Journal(PathBuf);
 
 impl Journal {
     fn write(steps: &[(PathBuf, PathBuf)]) -> Option<Journal> {
         use std::io::Write;
-        let p = crate::prefs::data_dir().join(format!("rename-{}.journal", std::process::id()));
         let text: Vec<String> = steps.iter().map(|(a, b)| format!("{}\t{}", a.display(), b.display())).collect();
-        let _ = std::fs::create_dir_all(p.parent()?);
-        let mut f = std::fs::File::create(&p).ok()?;
-        f.write_all(text.join("\n").as_bytes()).ok()?;
-        f.sync_all().ok()?;
+        let _ = std::fs::create_dir_all(crate::prefs::data_dir());
+        let (mut f, p) = (0..1000).find_map(|n| {
+            let p = crate::prefs::data_dir().join(format!("rename-{}-{n}.journal", std::process::id()));
+            Some((std::fs::File::create_new(&p).ok()?, p))
+        })?;
+        if f.write_all(text.join("\n").as_bytes()).and_then(|_| f.sync_all()).is_err() {
+            // Half of a journal would name things wrongly.
+            drop(f);
+            let _ = std::fs::remove_file(&p);
+            return None;
+        }
         Some(Journal(p))
     }
 }
@@ -483,7 +530,7 @@ pub fn recover() {
     std::thread::spawn(|| {
         for e in std::fs::read_dir(crate::prefs::data_dir()).into_iter().flatten().flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            let Some(pid) = n.strip_prefix("rename-").and_then(|n| n.strip_suffix(".journal")).and_then(|n| n.parse::<u32>().ok()) else { continue };
+            let Some(pid) = n.strip_prefix("rename-").and_then(|n| n.strip_suffix(".journal")).and_then(|n| n.split('-').next()?.parse::<u32>().ok()) else { continue };
             if !alive(pid) {
                 if let Ok(t) = std::fs::read_to_string(e.path()) {
                     if finish(&t) {
@@ -539,7 +586,9 @@ pub fn apply(app: &mut App) {
             (false, _) => app.note(&format!("Přejmenováno: {n}")),
             (true, Some(f)) => {
                 let rest = if r.facts.is_empty() { "nic se nepřejmenovalo" } else { "hotové vrátí Ctrl+Z" };
-                app.fail(&format!("„{}“: {}, {rest}.", ops::name(&f.src), ops::reason(HRESULT(f.hr))));
+                let pairs: Vec<_> = r.facts.iter().filter_map(|f| if let Fact::Moved(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
+                let left = left_aside(&pairs).map(|l| format!(" {l}.")).unwrap_or_default();
+                app.fail(&format!("„{}“: {}, {rest}.{left}", ops::name(&f.src), ops::reason(HRESULT(f.hr))));
             }
             (true, None) => app.fail("Nic se nepřejmenovalo."),
         }
@@ -706,6 +755,59 @@ mod tests {
         assert_eq!(steps(p(&[("a", "b"), ("b", "a")]), 7), p(&[("a", ".fm-rename-7-0"), ("b", "a"), (".fm-rename-7-0", "b")]));
         // Only the case changes; an item goes before the folder it is in.
         assert_eq!(steps(p(&[("d", "e"), (r"d\f", r"d\g"), ("k", "K")]), 7), p(&[(r"d\f", r"d\g"), ("d", "e"), ("k", "K")]));
+        // Two circles are opened together and closed together: two operations of the shell's.
+        let two = steps(p(&[("a", "b"), ("b", "a"), ("c", "d"), ("d", "c")]), 7);
+        assert_eq!(two, p(&[("a", ".fm-rename-7-0"), ("c", ".fm-rename-7-2"), ("b", "a"), ("d", "c"), (".fm-rename-7-0", "b"), (".fm-rename-7-2", "d")]));
+        assert_eq!((at_once(&two), at_once(&two[4..])), (4, 2));
+        // An item in a folder that is renamed just before it.
+        assert_eq!(at_once(&p(&[("d", "e"), ("x", "y"), (r"e\f", r"e\g")])), 2);
+    }
+
+    /// In a folder where only an administrator may write, the shell does the work: a source that
+    /// an earlier step of the same operation makes is not found.
+    #[test]
+    fn swapped_names_go_to_the_shell_in_two_operations() {
+        let d = dir("shell");
+        for n in ["1", "2", "3", "4"] {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        let d = crate::shell::long_form(&d);
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        let plan: Vec<_> = [("1", "2"), ("2", "1"), ("3", "4"), ("4", "3")].map(|(a, b)| (d.join(a), d.join(b))).to_vec();
+        let steps = steps(plan, 5);
+        let runs = std::cell::Cell::new(0);
+        let shell = |items: Vec<Item>| {
+            runs.set(runs.get() + 1);
+            ops::silent(Kind::Rename, &items, 0)
+        };
+        // All in one, as it used to be: the last step finds nothing.
+        let one = shell(steps.iter().map(|(f, t)| Item { src: f.clone(), name: Some(ops::name(t).into()), dir: None }).collect());
+        assert_eq!(one.facts.len(), 4);
+        assert!(d.join(".fm-rename-5-0").exists());
+        let mut r = Report::default();
+        by_shell(&steps[4..], &mut r, shell);
+        assert_eq!((r.facts.len(), r.cancelled), (2, false));
+        // The way back, whole.
+        let back: Vec<_> = steps.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
+        runs.set(0);
+        let mut r = Report::default();
+        by_shell(&back, &mut r, shell);
+        assert_eq!((r.facts.len(), r.cancelled, runs.get()), (6, false, 2));
+        for n in ["1", "2", "3", "4"] {
+            assert_eq!(std::fs::read_to_string(d.join(n)).unwrap(), n);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn every_batch_has_a_journal_of_its_own() {
+        let s = [(PathBuf::from(r"C:\x\a"), PathBuf::from(r"C:\x\.fm-rename-1-0"))];
+        let (a, b) = (Journal::write(&s).unwrap(), Journal::write(&s).unwrap());
+        assert_ne!(a.0, b.0);
+        assert_eq!(std::fs::read_to_string(&a.0).unwrap(), "C:\\x\\a\tC:\\x\\.fm-rename-1-0");
+        for j in [a, b] {
+            std::fs::remove_file(j.0).unwrap();
+        }
     }
 
     #[test]
