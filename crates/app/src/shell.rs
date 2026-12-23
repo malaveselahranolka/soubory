@@ -364,11 +364,7 @@ pub fn properties(app: &mut App) {
         return;
     }
     match paths.len() {
-        0 => {
-            if let Some(d) = app.tab().loc.folder() {
-                show_properties(app.hwnd, d);
-            }
-        }
+        0 => places::place_properties(app, &app.tab().loc),
         1 => show_properties(app.hwnd, &paths[0]),
         asked => {
             let told = crate::bg::reply(app, move |app, used| {

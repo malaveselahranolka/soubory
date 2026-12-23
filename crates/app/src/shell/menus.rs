@@ -261,8 +261,9 @@ pub(super) const OWN_ITEM: &[&str] = &[
     "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "cut", "copy", "delete", "rename", "properties", "copyaspath",
     "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "extract", "windows.modernshare",
 ];
-/// In a shell place (a phone, a ZIP) the shell says what its items can do.
-const OWN_SHELL: &[&str] = &["open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete"];
+/// In "Tento počítač" and in a shell place (a phone, a ZIP) the shell says what its items can do.
+/// The first is fm's own only for what has a path ("Vlastnosti" of a drive).
+const OWN_SHELL: &[&str] = &["properties", "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete"];
 /// A folder's background.
 const OWN_FOLDER: &[&str] = &[
     "paste", "refresh", "properties", "view", "arrange", "groupby", "new", "opennewwindow", "opennewtab", "pintohome", "unpinfromhome",
@@ -375,7 +376,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         }
         tidy_separators(m);
         let flags = CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU | if shift { CMF_EXTENDEDVERBS } else { 0 };
-        let without = if files { OWN_ITEM } else { OWN_SHELL };
+        let without = if files { OWN_ITEM } else { &OWN_SHELL[paths.is_empty() as usize..] };
         let slots = if hung {
             Vec::new()
         } else {
@@ -696,7 +697,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         );
         append(m, crate::viewmenu::C_NEW_ITEM, "Nový soubor…", false, in_folder);
         append(m, C_NEW_TAB, "Nová karta\tCtrl+T", false, true);
-        append(m, C_NEW_WINDOW, "Nové okno\tCtrl+N", false, in_folder);
+        append(m, C_NEW_WINDOW, "Nové okno\tCtrl+N", false, app.pick.is_none());
         sep(m);
         crate::viewmenu::view_items(app, m);
         crate::viewmenu::selection_items(app, m);
@@ -731,7 +732,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         append(m, C_GOTO, "Přejít na složku…\tCtrl+L", false, true);
         append(m, C_TERMINAL, "Otevřít v Terminálu", false, in_folder);
         append(m, C_EXPLORER, "Otevřít v Průzkumníkovi", false, true);
-        append(m, C_PROPS, "Vlastnosti složky", false, in_folder);
+        append(m, C_PROPS, if in_folder { "Vlastnosti složky" } else { "Vlastnosti" }, false, in_folder || matches!(app.tab().loc, Loc::Shell { .. } | Loc::Computer));
         sep(m);
         if matches!(&app.tab().loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)) {
             append(m, C_RESTORE, if app.tab().sel.count() > 0 { "Obnovit vybrané" } else { "Obnovit vše…" }, false, !app.tab().entries.is_empty());
@@ -781,11 +782,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_PASTE => paste(app),
         C_TERMINAL => open_terminal(app),
         C_EXPLORER => crate::win::open_in_explorer(app),
-        C_PROPS => {
-            if let Some(d) = app.tab().loc.folder() {
-                show_properties(app.hwnd, d);
-            }
-        }
+        C_PROPS => places::place_properties(app, &app.tab().loc),
         C_HIDDEN => app.toggle_hidden(),
         C_FOLDERS_FIRST => {
             crate::prefs::change(app, |p| p.folders_first = !p.folders_first);

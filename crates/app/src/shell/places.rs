@@ -9,11 +9,28 @@ use crate::sidebar::Row;
 /// out: they would move the user's folders from where nobody looks for that.
 fn shell_slot(loc: &Loc) -> Option<Slot> {
     let src = match loc {
-        Loc::Folder(p) if !fsys::hung(p) => Src::Paths(vec![p.clone()]),
-        Loc::Shell { id, .. } => Src::Ids(vec![id.clone()]),
-        _ => return None,
+        Loc::Folder(p) if fsys::hung(p) => return None,
+        Loc::Folder(p) => Src::Paths(vec![p.clone()]),
+        _ => Src::Ids(vec![shell_id(loc)?]),
     };
     Some(Slot { part: Part { src, first: SHELL_FIRST, last: SHELL_LAST, flags: CMF_NORMAL | CMF_ITEMMENU }, without: PLACE_OWN })
+}
+
+fn shell_id(loc: &Loc) -> Option<crate::shellns::ShellId> {
+    match loc {
+        Loc::Shell { id, .. } => Some(id.clone()),
+        Loc::Computer => crate::shellns::ShellId::known(&FOLDERID_ComputerFolder),
+        _ => None,
+    }
+}
+
+/// "Vlastnosti" of a place: a folder, the Bin, the computer.
+pub(super) fn place_properties(app: &App, loc: &Loc) {
+    if let Some(p) = loc.folder() {
+        show_properties(app.hwnd, p);
+    } else if let Some(id) = shell_id(loc) {
+        crate::shellns::invoke(app, vec![id], "properties");
+    }
 }
 
 const PLACE_OWN: &[&str] = &[
@@ -101,7 +118,7 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
             append(m, C_LATE, "Další položky se načítají…", false, false);
             sep(m);
         }
-        if !gone && (loc.folder().is_some() || matches!(loc, Loc::Shell { .. })) {
+        if !gone && (loc.folder().is_some() || matches!(loc, Loc::Shell { .. } | Loc::Computer)) {
             append(m, C_PROPS, "Vlastnosti", false, true);
         }
         // Parents with no room on a narrow path bar, the nearest ones.
@@ -168,11 +185,7 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
                     rename_drive(app, p);
                 }
             }
-            C_PROPS => match &loc {
-                Loc::Folder(p) => show_properties(app.hwnd, p),
-                Loc::Shell { id, .. } => crate::shellns::invoke(app, vec![id.clone()], "properties"),
-                _ => {}
-            },
+            C_PROPS => place_properties(app, &loc),
             c if (SHELL_FIRST..=SHELL_LAST).contains(&c) => {
                 if let Some(s) = shown {
                     let dir = loc.folder().map(Path::to_path_buf);
