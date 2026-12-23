@@ -32,6 +32,10 @@ pub struct Find {
     running: Option<Running>,
     /// Everything that matches; the list holds the first LIMIT.
     pub total: usize,
+    /// How long the index took to answer last.
+    took: std::time::Duration,
+    /// The list shows this very query's results.
+    listed: bool,
     /// Text narrowing the shown place itself (see [`narrows`]), and all of that place's items.
     pub filter: String,
     pub all: Vec<Entry>,
@@ -104,8 +108,8 @@ struct Reply {
 
 enum Results {
     /// The index's answer, and creation times by hit (the index has none), fetched when the tab
-    /// sorts or groups by them.
-    Index(Found, Vec<u64>),
+    /// sorts or groups by them. And how long the index took.
+    Index(Found, Vec<u64>, std::time::Duration),
     /// More from a walk.
     Walk(Vec<Entry>, Progress),
 }
@@ -374,6 +378,12 @@ pub fn after_rename(app: &mut App, from: &Path, name: &str) {
     }
     r.token = r.token.next();
     r.generation = next_gen();
+    rerun_soon();
+}
+
+/// fm's own change will have reached the index by then: shown without the wait that others'
+/// changes have. Restarts the timer when it is already armed (it could fire too early).
+fn rerun_soon() {
     ST.with(|s| s.borrow_mut().rerun_armed = true);
     unsafe {
         SetTimer(Some(crate::win::hub()), TIMER_RERUN, 500, None);
@@ -394,18 +404,8 @@ fn next_gen() -> u64 {
 pub fn replay(app: &mut App) {
     show_walk(app);
     let key = app.hwnd.0 as isize;
-    if ST.with(|s| {
-        let mut s = s.borrow_mut();
-        let d = s.deferred.remove(&key);
-        if d {
-            s.rerun_armed = true;
-        }
-        d
-    }) {
-        unsafe {
-            // Restarts the timer when it is already armed (it could fire inside that window).
-            SetTimer(Some(crate::win::hub()), TIMER_RERUN, 500, None);
-        }
+    if ST.with(|s| s.borrow_mut().deferred.remove(&key)) {
+        rerun_soon();
     }
 }
 
@@ -454,11 +454,17 @@ pub fn index_event(w: WPARAM, l: LPARAM) {
         // A root that cannot be watched retries on its own and repeats this; log, no UI.
         Event::Error { root, message } => crate::prefs::log(&format!("index {root}: {message}")),
         Event::Changed => {
-            // Live results, at most twice a second.
+            // Live results.
             let arm = ST.with(|s| !std::mem::replace(&mut s.borrow_mut().rerun_armed, true));
             if arm {
+                let mut after = rerun_after(Default::default());
+                crate::win::for_each_app(|a| {
+                    if matches!(a.tab().loc, Loc::Search { .. }) {
+                        after = after.max(rerun_after(a.tab().find.took));
+                    }
+                });
                 unsafe {
-                    SetTimer(Some(crate::win::hub()), TIMER_RERUN, 500, None);
+                    SetTimer(Some(crate::win::hub()), TIMER_RERUN, after, None);
                 }
             }
         }
@@ -518,6 +524,9 @@ fn rerun(app: &mut App) {
 
 /// A file operation of fm's ended: walks have no index to tell them what is gone.
 pub fn after_operation(a: &mut App) {
+    if a.tab().find.running.as_ref().is_some_and(|r| r.walk.is_none()) {
+        rerun_soon();
+    }
     let Some(r) = a.tab().find.running.as_ref().filter(|r| r.walk.as_ref().is_some_and(|w| w.progress.done)) else { return };
     let (generation, paths) = (r.generation, a.tab().entries.iter().filter_map(|e| e.full.clone()).collect::<Vec<_>>());
     let gone = move || paths.into_iter().filter(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)).collect::<HashSet<_>>();
@@ -562,6 +571,17 @@ pub fn on(t: &Tab) -> bool {
     matches!(t.loc, Loc::Search { .. }) || !t.find.filter.is_empty()
 }
 
+/// Why nothing was found, when it is the text: a filter fm does not have.
+pub fn problem(t: &Tab) -> Option<(String, &'static str)> {
+    let q = parse_query(text_of(t));
+    let p = q.problem()?;
+    Some(match p.split_once(':').and_then(|(k, _)| fm_index::filter::key(k)) {
+        Some(fm_index::filter::Key::Content) => ("Obsah souborů nejde hledat s OR ani NOT".into(), "Slova za obsah: musí v souboru být všechna."),
+        Some(_) => (format!("Filtr „{p}“ nedává smysl"), "Možnosti nabízí tlačítko Filtr nad seznamem."),
+        None => (format!("Filtr „{}:“ neznám", p.split(':').next().unwrap_or(p)), "Použít jde druh:, datum:, velikost:, přípona:, cesta: a obsah:."),
+    })
+}
+
 /// The search field's text for the shown tab.
 pub fn text_of(t: &Tab) -> &str {
     match &t.loc {
@@ -574,7 +594,7 @@ pub fn text_of(t: &Tab) -> &str {
 pub fn landed(t: &mut Tab) {
     let from = match &t.loc {
         Loc::Search { scope: Some(s), .. } => Some(Loc::Folder(s.clone())),
-        Loc::Search { .. } => t.hist.entries_back().map(|h| &h.0).find(|l| !matches!(l, Loc::Search { .. })).cloned(),
+        Loc::Search { .. } => t.hist.entries_back().map(|h| &h.loc).find(|l| !matches!(l, Loc::Search { .. })).cloned(),
         _ => None,
     };
     t.find = Find { from, ..Default::default() };
@@ -594,7 +614,8 @@ pub fn typed(app: &mut App, text: &str) {
     if let Loc::Search { scope, .. } = &t.loc {
         let scope = scope.clone();
         app.tab_mut().loc = Loc::Search { text: text.to_string(), scope: contents_scope(app, text, scope) };
-        app.tab_mut().scroll = 0.0;
+        let t = app.tab_mut();
+        (t.scroll, t.back, t.find.listed) = (0.0, None, false);
         run(app);
     } else {
         let from = t.loc.clone();
@@ -608,11 +629,11 @@ pub fn typed(app: &mut App, text: &str) {
 fn begin(app: &mut App, from: Loc, text: String, scope: Option<PathBuf>) {
     let scope = scope.or_else(|| from.folder().filter(|_| !parse_query(&text).content().is_empty()).map(Path::to_path_buf));
     let t = app.tab_mut();
-    // The place's rows stay until the first results: they must still know where they are.
-    let dir = t.dir();
-    t.entries.iter_mut().filter(|e| e.shell.is_none()).for_each(|e| e.full = Some(e.path_in(&dir)));
-    let was = (t.loc.clone(), t.focused_name());
+    let was = crate::app::Step::of(t);
     t.hist.push(was);
+    // The place's rows stay until the first results: they must still know where they are.
+    t.full_paths();
+    t.back = None;
     t.find = Find { from: Some(from), ..Default::default() };
     t.loc = Loc::Search { text, scope };
     crate::viewstore::enter(t, false);
@@ -645,8 +666,10 @@ pub fn leave(app: &mut App) {
         return;
     }
     let from = t.find.from.clone().unwrap_or(Loc::Computer);
-    if t.hist.entries_back().next().is_some_and(|h| h.0 == from) {
-        app.back();
+    // Past other searches as well: the place is then as it was left.
+    let searches = t.hist.entries_back().take_while(|h| matches!(h.loc, Loc::Search { .. })).count();
+    if t.hist.entries_back().nth(searches).is_some_and(|h| h.loc == from) {
+        app.travel(true, searches + 1);
     } else {
         app.go(from);
     }
@@ -686,7 +709,7 @@ fn put(app: &mut App, v: Vec<Entry>) {
     let keep: Vec<_> = t.sel.indices().into_iter().filter_map(|i| t.entries.get(i).map(id)).collect();
     let focus = t.sel.focus.and_then(|i| t.entries.get(i)).map(id);
     t.entries = v;
-    fsys::sort(&mut t.entries, t.sort, t.asc, folders_first);
+    crate::listsort::Order::of(t, folders_first).sort(&mut t.entries, Path::new(""));
     crate::groups::apply(t, folders_first);
     t.icon_idx = vec![i32::MIN; t.entries.len()];
     t.sel = crate::sel::Selection::new(t.entries.len());
@@ -879,9 +902,6 @@ pub fn indexing() -> Option<String> {
 fn order(t: &Tab, folders_first: bool) -> Option<impl Fn(&SortEntry, &SortEntry) -> std::cmp::Ordering + Sync + Send + 'static> {
     use fsys::SortKey;
     let (key, asc) = (t.sort, t.asc);
-    let kind = |e: &SortEntry| {
-        fsys::kind_name(&Entry { name: e.name.to_string(), is_dir: e.is_dir, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None })
-    };
     (!t.by_rank && key != SortKey::Created).then_some(move |a: &SortEntry, b: &SortEntry| {
         if folders_first && a.is_dir != b.is_dir {
             return b.is_dir.cmp(&a.is_dir);
@@ -889,7 +909,7 @@ fn order(t: &Tab, folders_first: bool) -> Option<impl Fn(&SortEntry, &SortEntry)
         let primary = match key {
             SortKey::Modified => a.mtime.cmp(&b.mtime),
             SortKey::Size => a.size.cmp(&b.size),
-            SortKey::Kind => kind(a).cmp(&kind(b)),
+            SortKey::Kind => a.kind.cmp(&b.kind),
             _ => std::cmp::Ordering::Equal,
         };
         let o = primary.then_with(|| fsys::name_cmp(a.name, b.name));
@@ -897,11 +917,35 @@ fn order(t: &Tab, folders_first: bool) -> Option<impl Fn(&SortEntry, &SortEntry)
     })
 }
 
+/// What a kind sorts as, kept by extension: every query runs on a new thread and asks for
+/// hundreds of them again.
+fn kind_key(name: &str, is_dir: bool) -> Vec<u8> {
+    static KEYS: std::sync::Mutex<Option<HashMap<String, Vec<u8>>>> = std::sync::Mutex::new(None);
+    let e = Entry { name: name.to_string(), is_dir, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None };
+    let ext = if is_dir { "/".to_string() } else { e.ext().to_lowercase() };
+    if let Some(k) = KEYS.lock().ok().and_then(|m| m.as_ref()?.get(&ext).cloned()) {
+        return k;
+    }
+    let k = crate::listsort::collation_key(&fsys::kind_name(&e));
+    if let Ok(mut m) = KEYS.lock() {
+        m.get_or_insert_default().insert(ext, k.clone());
+    }
+    k
+}
+
+/// How long fm waits before it runs a search of this cost again because something changed
+/// on the disk: at most twice a second, and a tenth of the time at most.
+fn rerun_after(took: std::time::Duration) -> u32 {
+    (took.as_millis() as u32).saturating_mul(10).clamp(500, 10_000)
+}
+
 /// Runs the tab's search. The answer comes to [`arrived`].
 pub fn run(app: &mut App) {
     let Loc::Search { text, scope } = app.tab().loc.clone() else {
         return;
     };
+    // The folder shown before is watched no longer: each change in it would run this again.
+    crate::win::watch_current(app);
     // The old one is cancelled, whatever comes next.
     app.tab_mut().find.running = None;
     if app.offscreen {
@@ -932,6 +976,7 @@ pub fn run(app: &mut App) {
     t.find.total = t.entries.len();
     t.find.running = Some(Running { token: token.clone(), generation, walk });
     let want_created = t.cols.iter().any(|c| c.0 == fsys::SortKey::Created) || t.sort == fsys::SortKey::Created || t.group == crate::groups::GroupKey::Created;
+    let by_kind = t.sort == fsys::SortKey::Kind;
     let order = order(t, folders_first);
     let hub = crate::win::hub().0 as isize;
     std::thread::spawn(move || {
@@ -947,7 +992,10 @@ pub fn run(app: &mut App) {
         };
         if let Some(svc) = svc.filter(|_| !contents) {
             let dir = scope.as_ref().map(|p| p.to_string_lossy().into_owned());
-            let found = svc.find(&text, dir.as_deref(), hidden, LIMIT, order.as_ref().map(|o| o as &fm_index::Order), &token);
+            let start = std::time::Instant::now();
+            let order = order.as_ref().map(|cmp| fm_index::Order { cmp, kind: by_kind.then_some(&kind_key) });
+            let found = svc.find(&text, dir.as_deref(), hidden, LIMIT, order.as_ref(), &token);
+            let took = start.elapsed();
             // Not held through the stats and the walk below: closing the app waits for every
             // query's reference.
             drop(svc);
@@ -964,7 +1012,7 @@ pub fn run(app: &mut App) {
                     }
                 }
                 if !token.is_cancelled() {
-                    send(Results::Index(found, created));
+                    send(Results::Index(found, created, took));
                 }
                 return;
             }
@@ -1003,8 +1051,8 @@ pub fn arrived(l: LPARAM) {
             Results::Index(..) if app.busy() => ST.with(|s| {
                 s.borrow_mut().deferred.insert(app.hwnd.0 as isize);
             }),
-            Results::Index(found, created) => {
-                app.tab_mut().find.total = found.total;
+            Results::Index(found, created, took) => {
+                (app.tab_mut().find.total, app.tab_mut().find.took) = (found.total, took);
                 let entries = found
                     .hits
                     .into_iter()
@@ -1085,6 +1133,7 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
         .into_iter()
         .filter_map(|i| t.entries.get(i).and_then(|e| e.full.clone()))
         .collect();
+    let was = t.sel.focus.filter(|_| std::mem::replace(&mut t.find.listed, true));
     let focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.full.clone());
     t.entries = entries;
     crate::groups::apply(t, folders_first);
@@ -1105,6 +1154,14 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
         t.sel.anchor = Some(i);
     }
     app.clamp_scroll();
+    app.stay_near(was);
+    let t = app.tab_mut();
+    if t.sel.focus.is_some() || t.scroll != 0.0 {
+        // The user is somewhere in these results already.
+        t.back = None;
+    } else if !walking(t) || t.back.as_ref().is_some_and(|b| b.find(&t.entries).is_some()) {
+        app.come_back();
+    }
     if std::mem::take(&mut app.tab_mut().reveal_on_load) {
         app.reveal_focus();
     }
@@ -1254,6 +1311,15 @@ mod tests {
         stop_walk(&mut t, r"X:\");
         assert!(!walking(&t) && token.is_cancelled());
         assert_ne!(t.find.running.as_ref().unwrap().generation, 99, "late reports are not taken");
+    }
+
+    #[test]
+    fn a_dear_search_runs_again_less_often() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!([0, 30, 200, 60_000].map(|n| rerun_after(ms(n))), [500, 500, 2000, 10_000]);
+        // Kinds sort by their names, not by the extension.
+        assert_eq!(kind_key("a.JPG", false), kind_key("b.jpg", false));
+        assert_ne!(kind_key("a", true), kind_key("a", false));
     }
 
     #[test]

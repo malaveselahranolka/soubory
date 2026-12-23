@@ -231,12 +231,25 @@ fn lower(p: &Path) -> PathBuf {
 
 /// Debug builds: `FM_FAKE_PLACES=DIR` has these folders in DIR, so tests leave the real ones alone.
 fn place(id: &windows::core::GUID) -> Option<PathBuf> {
+    #[cfg(test)]
+    let fake = FAKE.with(|f| f.borrow().clone());
+    #[cfg(all(debug_assertions, not(test)))]
+    let fake = std::env::var_os("FM_FAKE_PLACES").map(PathBuf::from);
     #[cfg(debug_assertions)]
-    if let Some(d) = std::env::var_os("FM_FAKE_PLACES").map(PathBuf::from) {
+    if let Some(d) = fake {
         let names = [(FOLDERID_Downloads, "Downloads"), (FOLDERID_Pictures, "Pictures"), (FOLDERID_Videos, "Videos"), (FOLDERID_Screenshots, r"Pictures\Screenshots"), (FOLDERID_CameraRoll, r"Pictures\Camera Roll"), (FOLDERID_AppCaptures, r"Videos\Captures")];
         return names.iter().find(|n| n.0 == *id).map(|n| d.join(n.1));
     }
     fsys::known_place(id)
+}
+
+#[cfg(test)]
+thread_local!(static FAKE: RefCell<Option<PathBuf>> = const { RefCell::new(None) });
+
+/// The same for this thread's test; before anything asks for a place.
+#[cfg(test)]
+pub fn fake_places(dir: &Path) {
+    FAKE.with(|f| *f.borrow_mut() = Some(dir.to_path_buf()));
 }
 
 thread_local! {
@@ -285,16 +298,41 @@ fn key(loc: &Loc) -> (String, Kind) {
     }
 }
 
-/// Shows the tab's new place as it was last shown. Walking on in Columns stays in them, with the
-/// sorting all the columns share.
-pub fn enter(t: &mut Tab, walking: bool) {
-    if walking && t.view == View::Columns && matches!(t.loc, Loc::Folder(_)) {
-        return;
+/// How a place opens.
+pub fn look(loc: &Loc) -> Look {
+    let (k, kind) = key(loc);
+    STORE.with(|s| s.borrow_mut().get(&k, kind))
+}
+
+/// Shows the tab's new place as it was last shown. A tab in Columns stays in them.
+pub fn enter(t: &mut Tab, columns: bool) {
+    let columns = columns && t.view == View::Columns && matches!(t.loc, Loc::Folder(_));
+    look(&t.loc).put(t);
+    if columns {
+        t.view = View::Columns;
     }
-    let (k, kind) = key(&t.loc);
-    STORE.with(|s| s.borrow_mut().get(&k, kind)).put(t);
     t.by_rank = true;
     t.closed.clear();
+    t.chain.clear();
+    // Folders opened from Stažené do not take its order over.
+    t.shared = t.loc.folder().and_then(own_order).map(|_| STORE.with(|s| s.borrow_mut().get("", Kind::Other))).map(|l| (l.sort, l.asc));
+}
+
+/// The columns share one order, but a folder people open for its newest files keeps its own.
+pub fn own_order(dir: &Path) -> Option<(SortKey, bool)> {
+    let loc = Loc::Folder(dir.to_path_buf());
+    matches!(key(&loc).1, Kind::Downloads | Kind::Shots).then(|| look(&loc)).map(|l| (l.sort, l.asc))
+}
+
+/// The newest item is on top here, even above folders (which are otherwise first): an old folder
+/// is not what people come for. Stažené has folders first inside each group of dates.
+pub fn newest_first(loc: &Loc, by: (SortKey, bool), grouped: bool) -> bool {
+    by == (SortKey::Modified, false)
+        && match key(loc).1 {
+            Kind::Shots | Kind::Bin => true,
+            Kind::Downloads => !grouped,
+            _ => false,
+        }
 }
 
 /// The user changed how the current place is shown.

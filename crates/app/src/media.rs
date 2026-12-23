@@ -103,10 +103,29 @@ pub fn label(p: &Path, e: &Entry, prop: Prop) -> String {
     known(p, e).map_or_else(String::new, |i| shown(&i, prop))
 }
 
+fn lines(i: &Info, date: fn(u64) -> String) -> Vec<(&'static str, String)> {
+    let all = [(Prop::Song, "Skladba"), (Prop::Artist, "Interpret"), (Prop::Album, "Album"), (Prop::Length, "Délka"), (Prop::Dimensions, "Rozměry"), (Prop::Taken, "Pořízeno")];
+    all.into_iter().map(|(p, name)| (name, if p == Prop::Taken && i.taken != 0 { date(i.taken) } else { shown(i, p) })).filter(|l| !l.1.is_empty()).collect()
+}
+
 /// Lines for a file's tip, from what has been read.
 pub fn tip(p: &Path, e: &Entry) -> Vec<String> {
-    let line = |(prop, name): (Prop, &str)| Some(label(p, e, prop)).filter(|s| !s.is_empty()).map(|s| format!("{name}: {s}"));
-    [(Prop::Song, "Skladba"), (Prop::Artist, "Interpret"), (Prop::Album, "Album"), (Prop::Length, "Délka"), (Prop::Dimensions, "Rozměry"), (Prop::Taken, "Pořízeno")].into_iter().filter_map(line).collect()
+    known(p, e).map_or(Vec::new(), |i| lines(&i, fsys::format_date).into_iter().map(|(name, s)| format!("{name}: {s}")).collect())
+}
+
+/// The preview's rows; none until the file has been read (it is then painted again).
+pub fn facts(app: &App, p: &Path, e: &Entry) -> Vec<(&'static str, String)> {
+    if !has(e) {
+        return Vec::new();
+    }
+    match known(p, e) {
+        Some(i) => lines(&i, fsys::format_date_long),
+        None if app.offscreen => lines(&read(p), fsys::format_date_long),
+        None => {
+            WANTED.with(|w| w.borrow_mut().push((p.to_path_buf(), e.modified)));
+            Vec::new()
+        }
+    }
 }
 
 /// The pointer is on this file: read by the time its tip comes.
@@ -284,6 +303,10 @@ mod tests {
         let e = |n: &str| Entry { name: n.into(), is_dir: false, size: 1, modified: 7, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None };
         let l = |n: &str, p| label(&d.join(n), &e(n), p);
         assert_eq!((l("a.wav", Prop::Length).as_str(), l("b.bmp", Prop::Dimensions).as_str(), l("gone.jpg", Prop::Dimensions).as_str()), ("0:01", "3 × 2", ""));
+        let app = App::new(Loc::Computer);
+        assert_eq!(facts(&app, &d.join("b.bmp"), &e("b.bmp")), [("Rozměry", "3 × 2".to_string())], "the preview's rows");
+        assert_eq!(tip(&d.join("a.wav"), &e("a.wav")), ["Délka: 0:01"]);
+        assert!(facts(&app, &d.join("a.txt"), &e("a.txt")).is_empty() && WANTED.with(|w| w.borrow().is_empty()), "other files are not opened");
         let mut v = vec![Entry { is_dir: true, ..e("d") }, e("gone.jpg"), e("b.bmp"), e("a.wav")];
         for (asc, order) in [(true, ["d", "b.bmp", "a.wav", "gone.jpg"]), (false, ["d", "b.bmp", "gone.jpg", "a.wav"])] {
             crate::listsort::sort_in(&mut v, &d, SortKey::Media(Prop::Dimensions), asc, true);

@@ -142,9 +142,8 @@ fn copy(t: &Tab) -> Tab {
     let mut new = Tab::new(t.loc.clone(), t.view);
     crate::viewstore::Look::of(t).put(&mut new);
     new.hist = t.hist.clone();
-    (new.by_rank, new.closed) = (t.by_rank, t.closed.clone());
+    crate::app::Step::of(t).put(&mut new);
     new.find.from = t.find.from.clone();
-    new.pending_select = t.focused_name();
     new.stale = true;
     new
 }
@@ -392,7 +391,7 @@ fn to_new_window(app: &mut App, i: usize, pt: Option<POINT>) {
 /// Places behind Back or Forward, the nearest first.
 fn places(app: &App, back: bool) -> Vec<Loc> {
     let h = &app.tab().hist;
-    if back { h.entries_back().map(|x| x.0.clone()).take(CAP).collect() } else { h.entries_fwd().map(|x| x.0.clone()).take(CAP).collect() }
+    if back { h.entries_back().map(|x| x.loc.clone()).take(CAP).collect() } else { h.entries_fwd().map(|x| x.loc.clone()).take(CAP).collect() }
 }
 
 /// Back or Forward pressed: held for half a second it lists the places.

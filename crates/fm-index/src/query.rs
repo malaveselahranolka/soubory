@@ -29,7 +29,7 @@ pub enum EntryKind {
 }
 
 /// Parsed search query produced by [`parse_query`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Query {
     pub(crate) name_terms: Vec<String>,
     pub(crate) path_terms: Vec<String>,
@@ -44,6 +44,12 @@ pub struct Query {
     /// `obsah:` words as typed. The index knows no contents: the caller reads the files.
     pub(crate) content: Vec<String>,
     pub(crate) impossible: bool,
+    /// None of these may fit (`-word`, `NOT word`).
+    pub(crate) not: Vec<Query>,
+    /// Of each group one has to fit (`a OR b`).
+    pub(crate) any: Vec<Vec<Query>>,
+    /// What looks like a filter and is none.
+    pub(crate) problem: Option<String>,
 }
 
 impl Query {
@@ -58,6 +64,8 @@ impl Query {
             && self.patterns.is_empty()
             && self.time.is_none()
             && self.size.is_none()
+            && self.not.is_empty()
+            && self.any.is_empty()
     }
 
     /// What the files must contain (`obsah:`), as typed.
@@ -66,26 +74,43 @@ impl Query {
         &self.content
     }
 
+    /// A part of the text that looks like a filter fm does not know (`artist:x`), or has a value it
+    /// does not (`datum:brzy`): the reason to give when nothing is found.
+    #[must_use]
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
     /// `true` if an item found outside the index fits: a folder walk asks this for everything
     /// it lists. `path` is asked for only when the query has `path:`.
     #[must_use]
-    pub fn matches(&self, name: &str, path: impl FnOnce() -> String, attrs: u32, size: u64, mtime: i64) -> bool {
+    pub fn matches(&self, name: &str, path: impl Fn() -> String, attrs: u32, size: u64, mtime: i64) -> bool {
+        self.fits(&fold(name), &mut || fold(&path()), attrs, size, mtime)
+    }
+
+    /// `path` gives the folded path.
+    fn fits(&self, folded: &str, path: &mut dyn FnMut() -> String, attrs: u32, size: u64, mtime: i64) -> bool {
         if self.impossible || !self.passes(attrs, size, mtime) {
             return false;
         }
-        let folded = fold(name);
-        let ext = extract_ext(&folded).filter(|_| attrs & DIRECTORY == 0);
+        let ext = extract_ext(folded).filter(|_| attrs & DIRECTORY == 0);
         if !self.ext_groups.iter().all(|g| ext.is_some_and(|e| g.iter().any(|x| x == e)))
             || !self.name_terms.iter().all(|t| folded.contains(t.as_str()))
-            || !self.fits_patterns(&folded)
+            || !self.fits_patterns(folded)
+            || !self.fits_words(folded, path, attrs, size, mtime)
         {
             return false;
         }
         if self.path_terms.is_empty() {
             return true;
         }
-        let path = fold(&path());
+        let path = path();
         self.path_terms.iter().all(|t| path.contains(t.as_str()))
+    }
+
+    /// The conditions with NOT and OR.
+    fn fits_words(&self, folded: &str, path: &mut dyn FnMut() -> String, attrs: u32, size: u64, mtime: i64) -> bool {
+        !self.not.iter().any(|q| q.fits(folded, path, attrs, size, mtime)) && self.any.iter().all(|g| g.iter().any(|q| q.fits(folded, path, attrs, size, mtime)))
     }
 
     #[inline]
@@ -114,6 +139,9 @@ impl Query {
         let within = |a: Option<(i64, i64)>, b: Option<(i64, i64)>| b.is_none_or(|b| a.is_some_and(|a| a.0 >= b.0 && a.1 <= b.1));
         let sizes = prev.size.is_none_or(|b| self.size.is_some_and(|a| a.0 >= b.0 && a.1 <= b.1));
         if !within(self.time, prev.time) || !sizes || !prev.patterns.iter().all(|p| self.patterns.contains(p)) {
+            return false;
+        }
+        if !prev.not.iter().all(|q| self.not.contains(q)) || !prev.any.iter().all(|g| self.any.contains(g)) {
             return false;
         }
         for p_term in &prev.name_terms {
@@ -245,7 +273,8 @@ impl CancelToken {
     }
 }
 
-/// Parses a search string into a [`Query`]. Never fails; unknown prefixes are plain terms.
+/// Parses a search string into a [`Query`]. Never fails; unknown prefixes are plain terms and the
+/// query's [`Query::problem`].
 /// Dates are read by the user's clock and time zone.
 #[must_use]
 pub fn parse_query(s: &str) -> Query {
@@ -259,180 +288,170 @@ pub fn parse_query(s: &str) -> Query {
 /// [`parse_query`] with a given calendar.
 #[must_use]
 pub fn parse_query_at(s: &str, cal: &Calendar) -> Query {
-    let mut name_terms = Vec::new();
-    let mut path_terms = Vec::new();
-    let mut ext_groups = Vec::new();
-    let mut kind: Option<EntryKind> = None;
-    let mut patterns = Vec::new();
-    let mut time: Option<(i64, i64)> = None;
-    let mut size: Option<(u64, u64)> = None;
-    let mut content = Vec::new();
-    let mut impossible = false;
-
-    for (raw, quoted) in tokenize(s) {
-        if raw.is_empty() {
-            continue;
-        }
-        if quoted {
-            let folded = fold(&raw);
-            if !folded.is_empty() {
-                name_terms.push(folded);
+    let mut q = Query::default();
+    // Words joined by OR are one condition, the others all have to fit: "a b OR c" is a, and b or c.
+    let mut groups: Vec<Vec<Query>> = Vec::new();
+    let (mut not, mut or) = (false, false);
+    let tokens = tokenize(s);
+    let several = tokens.len() > 1;
+    for (raw, quoted) in tokens {
+        match raw.as_str() {
+            // In capitals, as Explorer has them; after them the next word is still being typed.
+            "AND" | "OR" | "NOT" if !quoted && several => {
+                (not, or) = (raw == "NOT", raw == "OR" || or && raw == "NOT");
+                continue;
             }
-            continue;
+            _ => {}
         }
+        let bare = raw.strip_prefix('-').filter(|r| !quoted && !r.is_empty());
+        let mut one = Query::default();
+        one.take(bare.unwrap_or(&raw), quoted, cal);
+        let negated = std::mem::take(&mut not) != bare.is_some();
+        let join = std::mem::take(&mut or);
+        // Still being typed ("-druh:"): nothing to leave out yet.
+        if negated && !(one.is_empty() && one.content.is_empty()) {
+            one = Query { not: vec![one], ..Query::default() };
+        }
+        match groups.last_mut() {
+            Some(g) if join => g.push(one),
+            _ => groups.push(vec![one]),
+        }
+    }
+    for mut g in groups {
+        g.retain(|x| !x.is_empty() || !x.content.is_empty());
+        if g.len() == 1 {
+            q.add(g.remove(0));
+        } else if !g.is_empty() {
+            q.any.push(g);
+        }
+    }
+    // Under NOT and OR it would silently count for nothing. Contents are looked for apart.
+    if let Some(p) = q.not.iter().chain(q.any.iter().flatten()).find_map(Query::unclear) {
+        (q.impossible, q.problem) = (true, Some(p));
+    }
+    q
+}
 
+impl Query {
+    fn unclear(&self) -> Option<String> {
+        let own = self.problem.clone().or_else(|| self.content.first().map(|c| format!("obsah:{c}")));
+        own.or_else(|| self.not.iter().find_map(Query::unclear))
+    }
+
+    /// Both have to fit.
+    fn add(&mut self, o: Query) {
+        self.name_terms.extend(o.name_terms);
+        self.path_terms.extend(o.path_terms);
+        self.ext_groups.extend(o.ext_groups);
+        self.patterns.extend(o.patterns);
+        self.content.extend(o.content);
+        self.not.extend(o.not);
+        self.any.extend(o.any);
+        self.problem = self.problem.take().or(o.problem);
+        self.impossible |= o.impossible || self.kind.is_some_and(|k| o.kind.is_some_and(|x| x != k));
+        self.kind = self.kind.or(o.kind);
+        self.time = self.time.map_or(o.time, |(a, b)| Some(o.time.map_or((a, b), |(c, d)| (a.max(c), b.min(d)))));
+        self.size = self.size.map_or(o.size, |(a, b)| Some(o.size.map_or((a, b), |(c, d)| (a.max(c), b.min(d)))));
+    }
+
+    /// One word of the text.
+    fn take(&mut self, raw: &str, quoted: bool, cal: &Calendar) {
+        let term = |v: &mut Vec<String>, s: &str| v.extend(Some(fold(s)).filter(|f| !f.is_empty()));
+        if quoted {
+            return term(&mut self.name_terms, raw);
+        }
+        let mut raw = raw;
         if let Some((prefix, rest)) = raw.split_once(':') {
-            let key = filter::key(prefix);
             // A filter still being typed ("druh:") filters nothing yet; one with a value that
             // means nothing finds nothing, as a plain word that is in no name.
             let value = fold(rest.trim());
+            let key = filter::key(prefix);
             match key {
-                Some(Key::Kind | Key::Date | Key::Size | Key::Content) if value.is_empty() => continue,
+                Some(Key::Name | Key::Kind | Key::Date | Key::Size | Key::Content) if value.is_empty() => return,
+                Some(Key::Name) => raw = rest,
                 Some(Key::Kind) => {
-                    let mut exts: Vec<String> = Vec::new();
-                    let mut dir = false;
-                    let mut known = true;
+                    let (mut exts, mut dir, mut known) = (Vec::new(), false, true);
                     for v in value.split(';').map(str::trim).filter(|v| !v.is_empty()) {
                         if v.len() >= 3 && ("slozka".starts_with(v) || "folder".starts_with(v)) || v == "slozky" {
                             dir = true;
                         } else if let Some(k) = filter::kind_exts(v) {
-                            exts.extend(k.iter().filter(|e| !exts.iter().any(|x| x == *e)).map(|e| (*e).to_owned()).collect::<Vec<_>>());
+                            exts.extend(k.iter().map(|e| (*e).to_owned()));
+                        } else if let Some(x) = v.strip_prefix('.').or(Some(v).filter(|v| v.len() <= 5 && v.bytes().all(|b| b.is_ascii_alphanumeric()))) {
+                            // "typ:jpg", "type:.jpg"
+                            exts.push(x.to_owned());
                         } else {
                             known = false;
                         }
                     }
                     if known {
-                        if dir && kind == Some(EntryKind::File) || dir && !exts.is_empty() {
-                            impossible = true;
+                        if dir && !exts.is_empty() {
+                            self.impossible = true;
                         } else if dir {
-                            kind = Some(EntryKind::Dir);
+                            self.kind = Some(EntryKind::Dir);
                         } else {
-                            ext_groups.push(exts);
+                            self.ext_groups.push(exts);
                         }
-                        continue;
+                        return;
                     }
                 }
                 Some(Key::Date) => {
-                    if let Some((a, b)) = filter::date_range(&value, cal) {
-                        let (c, d) = time.unwrap_or((i64::MIN, i64::MAX));
-                        time = Some((a.max(c), b.min(d)));
-                        continue;
+                    self.time = filter::date_range(&value, cal);
+                    if self.time.is_some() {
+                        return;
                     }
                 }
                 Some(Key::Size) => {
-                    if let Some((a, b)) = filter::size_range(&value) {
-                        let (c, d) = size.unwrap_or((0, u64::MAX));
-                        size = Some((a.max(c), b.min(d)));
-                        continue;
+                    self.size = filter::size_range(&value);
+                    if self.size.is_some() {
+                        return;
                     }
                 }
-                Some(Key::Content) => {
-                    content.push(rest.trim().to_owned());
-                    continue;
+                Some(Key::Content) => return self.content.push(rest.trim().to_owned()),
+                Some(Key::Ext) => {
+                    let exts: Vec<String> = rest.split(';').map(|p| fold(p.trim_start_matches('.'))).filter(|e| !e.is_empty()).collect();
+                    if exts.is_empty() {
+                        return term(&mut self.name_terms, raw);
+                    }
+                    return self.ext_groups.push(exts);
                 }
-                _ => {}
+                Some(Key::Path) if rest.is_empty() => return term(&mut self.name_terms, raw),
+                Some(Key::Path) => return term(&mut self.path_terms, &rest.replace('/', "\\")),
+                Some(k @ (Key::Folder | Key::File)) => {
+                    self.kind = Some(if k == Key::Folder { EntryKind::Dir } else { EntryKind::File });
+                    return term(&mut self.name_terms, rest);
+                }
+                None => {}
             }
-            if key == Some(Key::Ext) {
-                let mut exts = Vec::new();
-                for part in rest.split(';') {
-                    let trimmed = part.trim_start_matches('.');
-                    let folded = fold(trimmed);
-                    if !folded.is_empty() && !exts.contains(&folded) {
-                        exts.push(folded);
-                    }
-                }
-                if exts.is_empty() {
-                    let folded = fold(&raw);
-                    if !folded.is_empty() {
-                        name_terms.push(folded);
-                    }
-                } else {
-                    ext_groups.push(exts);
-                }
-                continue;
-            }
-            if key == Some(Key::Path) {
-                if rest.is_empty() {
-                    let folded = fold(&raw);
-                    if !folded.is_empty() {
-                        name_terms.push(folded);
-                    }
-                } else {
-                    let normalized = rest.replace('/', "\\");
-                    let folded = fold(&normalized);
-                    if !folded.is_empty() {
-                        path_terms.push(folded);
-                    }
-                }
-                continue;
-            }
-            if key == Some(Key::Folder) {
-                if kind == Some(EntryKind::File) {
-                    impossible = true;
-                } else {
-                    kind = Some(EntryKind::Dir);
-                }
-                if !rest.is_empty() {
-                    let folded = fold(rest);
-                    if !folded.is_empty() {
-                        name_terms.push(folded);
-                    }
-                }
-                continue;
-            }
-            if key == Some(Key::File) {
-                if kind == Some(EntryKind::Dir) {
-                    impossible = true;
-                } else {
-                    kind = Some(EntryKind::File);
-                }
-                if !rest.is_empty() {
-                    let folded = fold(rest);
-                    if !folded.is_empty() {
-                        name_terms.push(folded);
-                    }
-                }
-                continue;
+            // No filter, or not with this value. Names have no colon, but "C:\" and "12:30" are
+            // not meant as filters.
+            if key != Some(Key::Name) && prefix.chars().count() > 1 && prefix.chars().all(|c| c.is_alphabetic() || " ._".contains(c)) {
+                self.problem = Some(raw.to_owned());
             }
         }
 
-        let folded = fold(&raw);
+        let folded = fold(raw);
         if folded.contains(['*', '?']) {
             match folded.strip_prefix("*.") {
                 // Every file with that extension; "*.*" is everything, as ever.
-                Some(ext) if !ext.is_empty() && !ext.contains(['*', '?', '.']) => ext_groups.push(vec![ext.to_owned()]),
-                Some("*") => patterns.push("*".to_owned()),
+                Some(ext) if !ext.is_empty() && !ext.contains(['*', '?', '.']) => self.ext_groups.push(vec![ext.to_owned()]),
+                Some("*") => self.patterns.push("*".to_owned()),
                 _ => {
                     // The longest literal piece finds the candidates fast; the pattern decides.
                     let piece = folded.split(['*', '?']).max_by_key(|p| p.len()).unwrap_or_default();
                     if !piece.is_empty() {
-                        name_terms.push(piece.to_owned());
+                        self.name_terms.push(piece.to_owned());
                     }
-                    patterns.push(folded);
+                    self.patterns.push(folded);
                 }
             }
-            continue;
+        } else if !folded.is_empty() {
+            self.name_terms.push(folded);
         }
-        if !folded.is_empty() {
-            name_terms.push(folded);
-        }
-    }
-
-    Query {
-        name_terms,
-        path_terms,
-        ext_groups,
-        kind,
-        patterns,
-        time,
-        size,
-        content,
-        impossible,
     }
 }
 
 fn tokenize(s: &str) -> Vec<(String, bool)> {
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<(String, bool)> = Vec::new();
     let mut chars = s.chars().peekable();
 
     while let Some(&ch) = chars.peek() {
@@ -458,7 +477,7 @@ fn tokenize(s: &str) -> Vec<(String, bool)> {
             if c.is_whitespace() {
                 break;
             }
-            if c == '"' && buf.ends_with(':') {
+            if c == '"' && (buf.ends_with(':') || buf == "-") {
                 chars.next();
                 for qc in chars.by_ref() {
                     if qc == '"' {
@@ -471,7 +490,11 @@ fn tokenize(s: &str) -> Vec<(String, bool)> {
             buf.push(c);
             chars.next();
         }
-        tokens.push((buf, false));
+        match tokens.last_mut() {
+            // "datum změny:dnes" is one filter.
+            Some((last, false)) if filter::one_key(last, &buf) => *last = format!("{last} {buf}"),
+            _ => tokens.push((buf, false)),
+        }
     }
 
     tokens
@@ -512,10 +535,31 @@ pub struct SortEntry<'a> {
     pub size: u64,
     /// Last change, as a file time.
     pub mtime: i64,
+    /// Place of its kind among the others ([`Order::kind`]).
+    pub kind: u32,
 }
 
+/// What a kind compares as, from the name of an item of it and whether that is a folder.
+pub type KindKey<'a> = dyn Fn(&str, bool) -> Vec<u8> + Sync + 'a;
+
 /// The caller's order of the results: the hits kept are the first `limit` in it.
-pub type Order<'a> = dyn Fn(&SortEntry<'_>, &SortEntry<'_>) -> std::cmp::Ordering + Sync + 'a;
+pub struct Order<'a> {
+    /// Compares two of them.
+    pub cmp: &'a (dyn Fn(&SortEntry<'_>, &SortEntry<'_>) -> std::cmp::Ordering + Sync),
+    /// For an order by kind: asked once for each extension.
+    pub kind: Option<&'a KindKey<'a>>,
+}
+
+/// Places of `keys` in their order; equal ones share one.
+pub(crate) fn ranks(keys: &[Vec<u8>]) -> Vec<u32> {
+    let mut v: Vec<&Vec<u8>> = keys.iter().collect();
+    v.sort_unstable();
+    v.dedup();
+    keys.iter().map(|k| v.partition_point(|x| *x < k) as u32).collect()
+}
+
+/// Folders in [`Index::kinds`], after the extensions' numbers.
+const FOLDER: usize = u16::MAX as usize + 1;
 
 #[derive(Debug, Default)]
 pub(crate) struct Scoped {
@@ -631,8 +675,9 @@ impl Index {
         let total = ranked.len();
         if let Some(order) = order
             && total > opts.limit
+            && opts.limit > 0
         {
-            ranked = self.first_in_order(ranked, order, opts.limit, cancel)?;
+            ranked = self.first_in_order(&ranked, order, opts.limit, cancel)?;
         }
         let top = rank_top_limit_entries(self, &mut ranked, opts.limit);
         if cancel.is_cancelled() {
@@ -678,32 +723,59 @@ impl Index {
     }
 
     /// The first `limit` of `found` in `order`, themselves in no order. Comparing names the
-    /// Explorer way is slow, so every core picks from its own part first.
-    fn first_in_order(&self, mut found: Vec<RankEntry>, order: &Order<'_>, limit: usize, cancel: &CancelToken) -> Option<Vec<RankEntry>> {
+    /// Explorer way is slow, so most are compared just once, with one that surely is not among
+    /// them, and every core picks from its own part of the rest first.
+    fn first_in_order(&self, found: &[RankEntry], order: &Order<'_>, limit: usize, cancel: &CancelToken) -> Option<Vec<RankEntry>> {
+        let kinds = order.kind.map(|key| self.kinds(found, key));
         let entry = |r: &RankEntry| {
             let i = r.id as usize;
-            SortEntry { name: self.display_str_unchecked(r.id), is_dir: (self.attrs[i] & DIRECTORY) != 0, size: self.size[i], mtime: self.mtime[i] }
+            let is_dir = (self.attrs[i] & DIRECTORY) != 0;
+            SortEntry { name: self.display_str_unchecked(r.id), is_dir, size: self.size[i], mtime: self.mtime[i], kind: kinds.as_ref().map_or(0, |k| if is_dir { k[FOLDER] } else { k[self.ext_id[i] as usize] }) }
         };
-        let cmp = |a: &RankEntry, b: &RankEntry| order(&entry(a), &entry(b)).then_with(|| a.id.cmp(&b.id));
-        let part = (found.len() / rayon::current_num_threads()).max(limit * 2);
-        let mut best: Vec<RankEntry> = found
-            .par_chunks_mut(part)
+        let cmp = |a: &RankEntry, b: &RankEntry| (order.cmp)(&entry(a), &entry(b)).then_with(|| a.id.cmp(&b.id));
+        let cut = |v: &mut Vec<RankEntry>| {
+            if v.len() > limit {
+                v.select_nth_unstable_by(limit - 1, cmp);
+                v.truncate(limit);
+            }
+        };
+        // Of a sample `limit` are before this one: so are all that are wanted.
+        let mut sample: Vec<RankEntry> = found.iter().step_by((found.len() / (limit * 8)).max(1)).copied().collect();
+        cut(&mut sample);
+        let bound = sample[limit.min(sample.len()) - 1];
+        let near: Vec<RankEntry> = found.par_iter().filter(|r| !cancel.is_cancelled() && cmp(r, &bound).is_le()).copied().collect();
+        let part = near.len().div_ceil(rayon::current_num_threads()).max(limit * 2);
+        let mut best: Vec<RankEntry> = near
+            .par_chunks(part)
             .flat_map_iter(|c| {
-                let keep = limit.min(c.len());
-                if keep < c.len() && !cancel.is_cancelled() {
-                    c.select_nth_unstable_by(keep, cmp);
-                }
-                c[..keep].to_vec()
+                let mut c = c.to_vec();
+                cut(&mut c);
+                c
             })
             .collect();
         if cancel.is_cancelled() {
             return None;
         }
-        if best.len() > limit {
-            best.select_nth_unstable_by(limit, cmp);
-            best.truncate(limit);
-        }
+        cut(&mut best);
         Some(best)
+    }
+
+    /// [`SortEntry::kind`] by extension number, and of folders: a million files have a few hundred
+    /// extensions. (Past 65 thousand of them the rest count as one kind.)
+    fn kinds(&self, found: &[RankEntry], key: &KindKey<'_>) -> Vec<u32> {
+        let mut at = vec![u32::MAX; FOLDER + 1];
+        let mut keys = Vec::new();
+        for r in found {
+            let is_dir = (self.attrs[r.id as usize] & DIRECTORY) != 0;
+            let slot = &mut at[if is_dir { FOLDER } else { self.ext_id[r.id as usize] as usize }];
+            if *slot == u32::MAX {
+                *slot = keys.len() as u32;
+                keys.push(key(self.display_str_unchecked(r.id), is_dir));
+            }
+        }
+        let ranks = ranks(&keys);
+        at.iter_mut().filter(|k| **k != u32::MAX).for_each(|k| *k = ranks[*k as usize]);
+        at
     }
 
     fn collect_full_scan_matches(
@@ -773,7 +845,7 @@ impl Index {
                     if !q.passes(self.attrs[raw_id], self.size[raw_id], self.mtime[raw_id]) {
                         continue;
                     }
-                    if !self.matches_ext_groups(id, &ext_groups) {
+                    if !self.matches_ext_groups(id, &ext_groups) || !self.matches_words(id, q) {
                         continue;
                     }
                     if !q.patterns.is_empty() && finders.is_empty() && !q.fits_patterns(self.folded_str(id)) {
@@ -1037,7 +1109,7 @@ impl Index {
         if filter_hidden && (self.flags[raw_id] & FLAG_EFFECTIVE_HIDDEN) != 0 {
             return None;
         }
-        if !q.passes(self.attrs[raw_id], self.size[raw_id], self.mtime[raw_id]) || !self.matches_ext_groups(id, ext_groups) {
+        if !q.passes(self.attrs[raw_id], self.size[raw_id], self.mtime[raw_id]) || !self.matches_ext_groups(id, ext_groups) || !self.matches_words(id, q) {
             return None;
         }
         if !q.patterns.is_empty() && !q.fits_patterns(self.folded_str(id)) {
@@ -1104,6 +1176,18 @@ impl Index {
             }
         }
         true
+    }
+
+    /// The query's conditions with NOT and OR.
+    #[inline]
+    fn matches_words(&self, id: EntryId, q: &Query) -> bool {
+        let i = id as usize;
+        let mut path = || {
+            let mut s = String::new();
+            self.assemble_path_into(id, true, &mut s);
+            s
+        };
+        q.not.is_empty() && q.any.is_empty() || q.fits_words(self.folded_str(id), &mut path, self.attrs[i], self.size[i], self.mtime[i])
     }
 
     #[inline]
@@ -1532,9 +1616,62 @@ mod filter_tests {
         // Two of a kind narrow; a value that means nothing finds nothing.
         assert_eq!(found("datum:dnes datum:včera"), [""; 0]);
         assert_eq!(found("druh:nesmysl"), [""; 0]);
+        // The names Explorer has for them.
+        assert_eq!(found("name:report"), ["report1.docx", "report12.docx"]);
+        assert_eq!(found("název:*.jpg"), found("*.jpg"));
+        assert_eq!(found("type:jpg"), found("*.jpg"));
+        assert_eq!(found("typ:.docx;mkv"), ["report1.docx", "report12.docx", "Film.mkv"]);
+        assert_eq!(found("datum změny:dnes"), found("datum:dnes"));
+        assert_eq!(found("img datum změny:\"minulý týden\""), ["img_notes.txt"]);
+        assert_eq!(found("datum druh:video"), [""; 0], "a word and a filter");
+        assert_eq!(found("size:tiny"), ["img_notes.txt", "tar.gz notes"]);
+        assert_eq!(found("velikost:gigantický"), [""; 0]);
         // Still being typed.
         assert_eq!(found("img druh:").len(), 3);
+        assert_eq!(found("img name:").len(), 3);
         assert_eq!(parse_query("obsah:\"dvě slova\" *.txt").content(), ["dvě slova"]);
+    }
+
+    #[test]
+    fn not_and_or() {
+        assert_eq!(found("img -notes"), ["IMG_0001.jpg", "IMG_0002.JPG"]);
+        assert_eq!(found("img NOT notes"), found("img -notes"));
+        assert_eq!(found("-e -i"), ["Faktury", "zaloha.tar.gz"]);
+        assert_eq!(found("report -\"rt1.\""), ["report12.docx"]);
+        assert_eq!(found("img -druh:obrázek"), ["img_notes.txt"]);
+        assert_eq!(found("-datum:12.2026"), [""; 0]);
+        assert_eq!(found("img -datum změny:dnes"), ["IMG_0002.JPG", "img_notes.txt"]);
+        assert_eq!(found("report1 OR film"), ["report1.docx", "report12.docx", "Film.mkv"]);
+        // OR joins its neighbours; a filter picked from the menu applies to both.
+        assert_eq!(found("img OR film druh:video"), ["Film.mkv"]);
+        assert_eq!(found("druh:video img OR film"), ["Film.mkv"]);
+        assert_eq!(found("jpg OR mkv OR faktury -0001"), ["IMG_0002.JPG", "Faktury", "Film.mkv"]);
+        assert_eq!(found("film OR NOT datum:12.2026"), ["Film.mkv"]);
+        assert_eq!(found("img AND notes"), ["img_notes.txt"]);
+        assert_eq!(found("path:film OR path:faktury"), ["Faktury", "Film.mkv"]);
+        // Still being typed, small letters, alone, quoted, a dash of its own: plain words.
+        for t in ["img OR", "img NOT", "img -druh:", "img OR druh:"] {
+            assert_eq!(found(t), found("img"), "{t}");
+        }
+        assert_eq!(found("OR"), found("report"));
+        for t in ["img or film", "\"-notes\"", "img - notes"] {
+            assert_eq!(found(t), [""; 0], "{t}");
+        }
+        let q = |s: &str| parse_query_at(s, &cal());
+        assert!(q("img -a not").is_refinement_of(&q("img -a")));
+        assert!(!q("img").is_refinement_of(&q("img -a")) && !q("img -ab").is_refinement_of(&q("img -a")) && !q("a OR bc").is_refinement_of(&q("a OR b")));
+    }
+
+    #[test]
+    fn says_what_it_does_not_understand() {
+        let p = |s: &str| parse_query_at(s, &cal()).problem().map(str::to_owned);
+        for (t, want) in [("x artist:abba", "artist:abba"), ("interpret:", "interpret:"), ("datum:brzy", "datum:brzy"), ("velikost:hodně", "velikost:hodně"), ("druh:nesmysl", "druh:nesmysl"), ("-artist:x", "artist:x"), ("a OR artist:x", "artist:x"), ("NOT obsah:x", "obsah:x"), ("a OR -obsah:x", "obsah:x")] {
+            assert_eq!(p(t).as_deref(), Some(want), "{t}");
+            assert_eq!(found(t), [""; 0], "{t}");
+        }
+        for t in ["foto", r"c:\x", "12:30", "\"artist:x\"", "name:a", "druh:", "obsah:x -y"] {
+            assert_eq!(p(t), None, "{t}");
+        }
     }
 
     #[test]
@@ -1552,11 +1689,51 @@ mod filter_tests {
     fn the_callers_order_picks_what_is_kept() {
         let ix = index();
         let opts = SearchOptions { include_hidden: false, limit: 2 };
-        let newest: &Order<'_> = &|a, b| b.size.cmp(&a.size);
-        let r = ix.search_scoped(&parse_query("*"), None, &opts, Some(newest), &CancelToken::new()).unwrap();
-        let mut names: Vec<&str> = r.hits.iter().map(|h| ix.name(h.id)).collect();
-        names.sort_unstable();
-        assert_eq!((names, r.total), (vec!["Film.mkv", "zaloha.tar.gz"], ITEMS.len() + 1));
+        let first = |order: Order<'_>| {
+            let r = ix.search_scoped(&parse_query("*"), None, &opts, Some(&order), &CancelToken::new()).unwrap();
+            let mut names: Vec<&str> = r.hits.iter().map(|h| ix.name(h.id)).collect();
+            names.sort_unstable();
+            assert_eq!(r.total, ITEMS.len() + 1);
+            names
+        };
+        assert_eq!(first(Order { cmp: &|a, b| b.size.cmp(&a.size), kind: None }), ["Film.mkv", "zaloha.tar.gz"]);
+        // By kind, as the caller names them.
+        let kind = |n: &str, dir: bool| if dir { b"z".to_vec() } else { vec![n.to_lowercase().ends_with(".jpg") as u8] };
+        assert_eq!(first(Order { cmp: &|a, b| (a.is_dir, b.kind, a.name).cmp(&(b.is_dir, a.kind, b.name)), kind: Some(&kind) }), ["IMG_0001.jpg", "IMG_0002.JPG"]);
+        assert_eq!(first(Order { cmp: &|a, b| b.kind.cmp(&a.kind), kind: Some(&kind) }).len(), 2);
+    }
+
+    /// Of many matches each is compared about once, and a kind is worked out once per extension.
+    #[test]
+    fn picking_the_first_of_many_is_cheap() {
+        let ix = crate::r#gen::generate(60_000, 7);
+        let opts = SearchOptions { include_hidden: true, limit: 50 };
+        let (n, kinds) = (AtomicU64::new(0), AtomicU64::new(0));
+        let pick = |order: &Order<'_>| {
+            let r = ix.search_scoped(&parse_query("*"), None, &opts, Some(order), &CancelToken::new()).unwrap();
+            let mut ids: Vec<EntryId> = r.hits.iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            (ids, r.total)
+        };
+        let ext = |n: &str, dir: bool| if dir { b"/".to_vec() } else { extract_ext(&fold(n)).unwrap_or_default().as_bytes().to_vec() };
+        let key = |n: &str, dir: bool| {
+            kinds.fetch_add(1, Ordering::Relaxed);
+            ext(n, dir)
+        };
+        let cmp = |a: &SortEntry<'_>, b: &SortEntry<'_>| {
+            n.fetch_add(1, Ordering::Relaxed);
+            a.kind.cmp(&b.kind).then_with(|| a.name.cmp(b.name))
+        };
+        let (got, total) = pick(&Order { cmp: &cmp, kind: Some(&key) });
+        let mut all: Vec<EntryId> = (0..ix.parent.len() as EntryId).filter(|&i| ix.is_alive(i)).collect();
+        assert_eq!(all.len(), total);
+        all.sort_by_cached_key(|&i| (ext(ix.name(i), ix.is_dir(i)), ix.name(i).to_owned(), i));
+        let mut want = all[..50].to_vec();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        let (n, kinds) = (n.into_inner(), kinds.into_inner());
+        assert!(n < total as u64 * 2, "{n} comparisons of {total}");
+        assert!(kinds <= ix.exts.len() as u64 + 1, "{kinds} kinds");
     }
 
     #[test]

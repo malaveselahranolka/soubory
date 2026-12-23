@@ -872,6 +872,7 @@ fn describe(app: &App, e: &crate::fsys::Entry) -> String {
 fn pane_text(app: &App) -> String {
     let t = app.tab();
     match t.sel.focus.filter(|&f| t.sel.is(f)).or(t.sel.first()).and_then(|i| t.entries.get(i)) {
+        Some(_) if t.sel.count() > 1 => format!("Náhled: {}, {}", fsys::format_count(t.sel.count()), fsys::format_size(crate::paint::picked_size(app))),
         Some(e) => format!("Náhled: {}, {}", e.name, describe(app, e)),
         None => "Náhled".into(),
     }

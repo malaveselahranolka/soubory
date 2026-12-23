@@ -28,7 +28,12 @@ pub struct Order {
 
 impl Order {
     pub fn of(t: &Tab, folders_first: bool) -> Order {
-        Order { sort: t.sort, asc: t.asc, folders_first, group: groups::wanted(t).then_some((t.group, t.group_asc)) }
+        let grouped = groups::wanted(t);
+        Order { sort: t.sort, asc: t.asc, folders_first: folders_first && !crate::viewstore::newest_first(&t.loc, (t.sort, t.asc), grouped), group: grouped.then_some((t.group, t.group_asc)) }
+    }
+
+    pub fn sort(&self, v: &mut [Entry], dir: &Path) {
+        sort_in(v, dir, self.sort, self.asc, self.folders_first);
     }
 }
 
@@ -48,7 +53,7 @@ pub fn away(app: &mut App, mut v: Vec<Entry>, select: Option<&str>) {
     app.mark_dir_loading(&dir, select.as_deref());
     let (from, o) = (dir.clone(), order.clone());
     let work = move || {
-        sort_in(&mut v, &from, o.sort, o.asc, o.folders_first);
+        o.sort(&mut v, &from);
         let g = by.map_or(Vec::new(), |c| groups::make(&mut v, &c, &from));
         (v, g)
     };

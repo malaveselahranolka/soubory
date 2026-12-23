@@ -19,7 +19,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 use crate::arena::Index;
-use crate::query::{CancelToken, Order, SearchOptions, SortEntry, parse_query};
+use crate::query::{CancelToken, Order, SearchOptions, SortEntry, parse_query, ranks};
 use crate::win::walker::{
     DirSource, WalkBatch, WalkFolderRef, WalkFoldersReport, WalkOptions, Win32DirSource,
     drop_skipped_contents, merge_index_with_report, walk_with_source_streaming,
@@ -508,6 +508,7 @@ impl Service {
             hit: Hit,
             tier: u8,
             name_chars: u16,
+            kind: u32,
         }
 
         let mut merged: Vec<RankedHit> = Vec::new();
@@ -536,6 +537,7 @@ impl Service {
                     },
                     tier: sh.tier,
                     name_chars: sh.name_chars,
+                    kind: 0,
                 });
             }
         }
@@ -553,10 +555,15 @@ impl Service {
                     .then_with(|| a.hit.path.cmp(&b.hit.path))
             };
             if let Some(order) = order.filter(|_| merged.len() > limit) {
-                fn key(r: &RankedHit) -> SortEntry<'_> {
-                    SortEntry { name: &r.hit.name, is_dir: r.hit.is_dir, size: r.hit.size, mtime: r.hit.mtime }
+                // The volumes ranked their kinds each for itself.
+                if let Some(kind) = order.kind {
+                    let keys: Vec<Vec<u8>> = merged.iter().map(|r| kind(&r.hit.name, r.hit.is_dir)).collect();
+                    merged.iter_mut().zip(ranks(&keys)).for_each(|(r, k)| r.kind = k);
                 }
-                merged.select_nth_unstable_by(limit, |a, b| order(&key(a), &key(b)));
+                fn key(r: &RankedHit) -> SortEntry<'_> {
+                    SortEntry { name: &r.hit.name, is_dir: r.hit.is_dir, size: r.hit.size, mtime: r.hit.mtime, kind: r.kind }
+                }
+                merged.select_nth_unstable_by(limit, |a, b| (order.cmp)(&key(a), &key(b)));
                 merged.truncate(limit);
             }
             if merged.len() > limit {

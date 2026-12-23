@@ -49,8 +49,8 @@ pub fn recent(app: &mut App, of: Kind) {
     let clear = !v.is_empty();
     if of == Kind::Address {
         for t in &app.tabs {
-            for (loc, _) in t.hist.entries().rev() {
-                if let Loc::Folder(p) = loc {
+            for step in t.hist.entries().rev() {
+                if let Loc::Folder(p) = &step.loc {
                     v.push(p.to_string_lossy().into_owned());
                 }
             }

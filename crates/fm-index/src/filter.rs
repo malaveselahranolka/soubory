@@ -1,5 +1,5 @@
 //! What a query asks besides words: wildcards, and the `druh:`/`kind:`, `datum:`/`date:`,
-//! `velikost:`/`size:` filters. Pure: the calendar comes from the caller, so tests need no clock.
+//! `velikost:`/`size:` filters, also by the names Explorer gives them. Pure: the calendar comes from the caller, so tests need no clock.
 
 use fm_fs::fold;
 
@@ -97,6 +97,7 @@ const KINDS: &[(&[&str], &[&str])] = &[
     (&["tabulka", "tabulky", "sheet", "spreadsheet"], &["xls", "xlsx", "xlsm", "xlsb", "ods", "csv", "tsv", "numbers"]),
     (&["prezentace", "presentation", "slides"], &["ppt", "pptx", "pptm", "ppsx", "pps", "odp", "key"]),
     (&["archiv", "archivy", "archive", "zip"], &["zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso", "jar"]),
+    (&["odkaz", "odkazy", "zastupce", "link"], &["lnk", "url"]),
     (&["program", "programy", "aplikace", "app"], &["exe", "msi", "bat", "cmd", "com", "ps1", "msix", "appx", "msixbundle", "appxbundle"]),
 ];
 
@@ -195,10 +196,12 @@ pub(crate) fn size_range(folded: &str) -> Option<(u64, u64)> {
     range(s, 0, u64::MAX, |s| {
         Some(match s {
             "prazdny" | "prazdne" | "prazdna" | "empty" => (0, 1),
+            "drobny" | "drobne" | "drobna" | "tiny" => (1, 16 << 10),
             "maly" | "male" | "mala" | "small" => (1, MB),
             "stredni" | "medium" => (MB, 100 * MB),
             "velky" | "velke" | "velka" | "large" => (100 * MB, u64::MAX),
             "obri" | "obrovsky" | "obrovske" | "huge" => (1024 * MB, u64::MAX),
+            "giganticky" | "giganticke" | "giganticka" | "gigantic" => (4096 * MB, u64::MAX),
             _ => {
                 let digits = s.find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | ',')).unwrap_or(s.len());
                 let (num, unit) = s.split_at(digits);
@@ -259,6 +262,7 @@ pub enum Key {
     Date,
     Size,
     Content,
+    Name,
 }
 
 /// The filter a Czech or English name stands for.
@@ -269,12 +273,20 @@ pub fn key(prefix: &str) -> Option<Key> {
         "path" | "cesta" => Key::Path,
         "folder" | "slozka" => Key::Folder,
         "file" | "soubor" => Key::File,
-        "kind" | "druh" | "typ" => Key::Kind,
-        "date" | "datum" | "modified" | "datemodified" | "zmeneno" => Key::Date,
+        "kind" | "druh" | "typ" | "type" => Key::Kind,
+        "date" | "datum" | "modified" | "datemodified" | "date modified" | "zmeneno" | "datum zmeny" => Key::Date,
         "size" | "velikost" => Key::Size,
         "content" | "obsah" => Key::Content,
+        "name" | "nazev" | "filename" | "nazev souboru" => Key::Name,
         _ => return None,
     })
+}
+
+/// Two words that make one filter: "datum" and "změny:dnes".
+#[must_use]
+pub fn one_key(word: &str, next: &str) -> bool {
+    let word = word.trim_start_matches('-');
+    next.split_once(':').is_some_and(|(p, _)| !word.contains(':') && key(p).is_none() && key(&format!("{word} {p}")).is_some())
 }
 
 #[cfg(test)]

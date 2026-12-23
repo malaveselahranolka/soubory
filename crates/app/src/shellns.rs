@@ -707,10 +707,11 @@ fn finish(app: &mut App, listed: Listed) {
     let select = t.pending_select.take();
     // By shell ID: display names repeat (several deleted "report.docx" in the Bin).
     let keep: std::collections::HashSet<ShellId> = t.sel.indices().iter().filter_map(|&i| t.entries.get(i).and_then(|e| e.shell.clone())).collect();
-    let focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.shell.clone());
+    let was = t.sel.focus;
+    let focus = was.and_then(|i| t.entries.get(i)).and_then(|e| e.shell.clone());
     match listed.result {
         Ok(mut v) => {
-            crate::fsys::sort(&mut v, t.sort, t.asc, folders_first);
+            crate::listsort::Order::of(t, folders_first).sort(&mut v, std::path::Path::new(""));
             t.entries = v;
             crate::search::narrow(t);
             t.error = None;
@@ -737,6 +738,8 @@ fn finish(app: &mut App, listed: Listed) {
     }
     // The bar of the Bin or an archive.
     app.relayout();
+    app.come_back();
+    app.stay_near(was);
     // Only after a regroup or view change, not on every watcher refresh.
     if std::mem::take(&mut app.tab_mut().reveal_on_load) {
         app.reveal_focus();
