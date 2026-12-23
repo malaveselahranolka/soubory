@@ -7,11 +7,11 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 ## From Explorer
 | Feature | How | Status |
 |---|---|---|
-| Navigation pane: Home, Desktop…Videos, OneDrive, This PC, drives, Network, Recycle Bin, tags; follows drives being plugged in, mapped or ejected; reached by keyboard | sidebar sections, shell drive notifications | ✅ (drive events not exercised) |
+| Navigation pane: Home, Desktop…Videos, OneDrive and other sync folders that register there (`cloud.rs`), This PC, drives, Network, Linux (WSL), Recycle Bin, tags; follows drives being plugged in, mapped or ejected; reached by keyboard | sidebar sections, shell drive notifications | ✅ (drive events not exercised) |
 | Vysunout for USB disks, sticks, cards and discs: fm lets go of the drive first, says when it can be unplugged or which program holds it | `removal.rs` | ✅ (simulated; no real drive ejected). Thunderbolt and eSATA disks get no sign |
 | Folder names in Windows' language (Dokumenty, Uživatelé), real names in paths | `Entry::label` | ✅ |
 | Listing a slow or dead drive never freezes a window: it says what it waits for, F5 asks again | `fsys.rs`, `win/watch.rs`, `bg.rs` | ✅ (simulated) |
-| Address bar: breadcrumb; a click on its empty part (or Ctrl+L, Alt+D, F4, Ctrl+Shift+G) edits the address: paths, `\\server\share`, `%VARS%`, `shell:` names, `::{CLSID}`, `file:` and web addresses, programs started in the shown folder; suggestions from what was typed before; right-click menu | `address.rs`, `commands.rs`, `suggest.rs`, `history.rs`; every lookup off the UI thread | ✅ (unit tests, harness, captures) |
+| Address bar: breadcrumb; a click on its empty part (or Ctrl+L, Alt+D, F4, Ctrl+Shift+G) edits the address: paths, `\\server\share`, `%VARS%`, `shell:` names, `::{CLSID}`, `file:` and web addresses, names of places (Hudba, Control Panel), programs started in the shown folder; suggestions from what was typed before; right-click menu | `address.rs`, `commands.rs`, `suggest.rs`, `history.rs`; every lookup off the UI thread | ✅ (unit tests, harness, captures) |
 | Folder menus on the path-bar chevrons (subfolders, drives) | `crumb_menu` | 🔶 |
 | Back / Forward / Up, Alt+arrows, Backspace (Back); a right click or long press on Back or Forward lists the places | history per tab | ✅ (unit tests), 🔶 the menu by hand |
 | Tabs (Ctrl+T, Ctrl+W, Ctrl+Tab, middle-click opens behind): menu, Ctrl+Shift+T reopens closed ones, drag to reorder, to another window or out into a new one; with many the strip scrolls (wheel) and a button lists them | `tabs.rs` | ✅ (unit tests, harness), 🔶 drags by hand |
@@ -68,7 +68,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 |---|---|
 | Unified toolbar, sidebar on Mica, path bar, status bar | 🔶 |
 | Column and gallery views | 🔶 |
-| Quick Look (Space): images, text, PDF/Office via preview handlers; a stuck file or handler never stops fm; arrows go in the folder's order | ✅ (harness; Office not) |
+| Quick Look (Space): images, text, PDF/Office via preview handlers; a stuck file or handler never stops fm; files from the internet are not given to a handler; arrows go in the folder's order | ✅ (harness; Office not) |
 | Get Info (Ctrl+I) | 🔶 (Windows Properties) |
 | Colour tags, tag dots, tag sidebar, tag by dropping on a tag | ✅ |
 | fm's own icons (Phosphor, MIT): type-coloured glyphs and tinted pages for every ordinary file type, amber folders with emblems on known folders; the shell keeps programs, shortcuts, custom folders, drives and thumbnails. Sidebar with drive fill bars, tag dots, Koš at the bottom | ✅ (unit tests, offscreen renders at 100/125/150 % in light, dark, high contrast; UIA test; sidebar click and tag drop through the dev hooks) |

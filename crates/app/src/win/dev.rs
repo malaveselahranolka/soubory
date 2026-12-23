@@ -1,6 +1,6 @@
 //! Steps of `--dev-keys` for the address, search and tabs (scripts/dev): keys and text go to the
 //! field that has the focus in this thread, clicks through the window's own mouse handlers.
-//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`.
+//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `space`, `objects`, `dpi:144[:same]`.
 use super::*;
 
 fn key_named(k: &str) -> Option<VIRTUAL_KEY> {
@@ -87,6 +87,34 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             let _ = GetWindowRect(app.hwnd, &mut r);
         }
         *log += &format!("rect {},{},{},{} client {}x{} full {} max {} windows {} place {:?} view {:?} icons {}\n", r.left, r.top, r.right, r.bottom, app.w, app.h, app.full.is_some(), app.maximized, windows().len(), crate::prefs::placement(app), app.tab().view, app.icon_size());
+    } else if step == "free?" {
+        // What the status bar says is free here, and what the disk says.
+        if let Some(d) = app.tab().loc.folder() {
+            let w = wide(&d.to_string_lossy());
+            let mut free = 0u64;
+            let _ = unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None) };
+            *log += &format!("free shown {:?} free {}\n", crate::facts::free_in(d).map(crate::fsys::format_size), crate::fsys::format_size(free));
+        }
+    } else if step == "objects" {
+        use windows::Win32::System::Threading::*;
+        *log += &format!("user objects {}\n", unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) });
+    } else if let Some(s) = step.strip_prefix("dpi:") {
+        // dpi:N, dpi:N:same: the monitor's scale changed, with the window Windows suggests or none.
+        let (n, same) = s.split_once(':').map_or((s, false), |(n, _)| (n, true));
+        let n = n.parse::<u32>().unwrap_or(96);
+        unsafe {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(app.hwnd, &mut r);
+            if !same {
+                let k = n as f32 / GetDpiForWindow(app.hwnd) as f32;
+                r.right = r.left + ((r.right - r.left) as f32 * k) as i32;
+                r.bottom = r.top + ((r.bottom - r.top) as f32 * k) as i32;
+            }
+            SendMessageW(app.hwnd, WM_DPICHANGED, Some(WPARAM((n << 16 | n) as usize)), Some(LPARAM(&r as *const RECT as isize)));
+            let mut c = RECT::default();
+            let _ = GetClientRect(app.hwnd, &mut c);
+            *log += &format!("dpi {n}: content {:.0}x{:.0} in a client area of {}x{}, status bar ends at {:.0}\n", app.w * app.scale, app.h * app.scale, c.right, c.bottom, app.lay.status.b() * app.scale);
+        }
     } else if step == "max" {
         caption(app, Cap::Max);
     } else if step == "active" {

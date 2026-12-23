@@ -415,6 +415,9 @@ fn join(cwd: &Path, raw: &str, background: bool, elevated: bool, retried: bool) 
 /// or as the built-in Administrator every process has that token, and that is the normal one.
 pub fn is_elevated() -> bool {
     use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevationType, TokenElevationTypeFull};
+    if cfg!(debug_assertions) && std::env::var_os("FM_FAKE_ELEVATED").is_some() {
+        return true;
+    }
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
