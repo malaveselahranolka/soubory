@@ -828,4 +828,22 @@ mod tests {
         .unwrap();
         std::fs::remove_dir_all(&d).unwrap();
     }
+
+    /// Windows makes no folder in an archive: fm says so, without a dialog of Windows' own.
+    #[test]
+    fn a_place_that_takes_no_new_folder_is_told_apart() {
+        let _ = unsafe { OleInitialize(None) };
+        let d = std::env::temp_dir().join(format!("fm-zipdir-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.zip"), [&b"PK\x05\x06"[..], &[0; 18]].concat()).unwrap();
+        for (at, says) in [("a.zip", Some("Tady nelze vytvořit složku.")), ("", None)] {
+            let id = ShellId::parse(d.join(at).to_string_lossy().trim_end_matches('\\')).unwrap();
+            let mut app = App::new(Loc::Shell { name: "x".into(), id });
+            app.offscreen = true;
+            assert!(new_folder(&mut app));
+            assert_eq!(app.status_note.take().map(|n| n.text).as_deref(), says);
+        }
+        assert!(d.join("Nová složka").is_dir());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

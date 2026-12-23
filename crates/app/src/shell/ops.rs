@@ -172,6 +172,8 @@ struct Sink {
     to_bin: RefCell<HashSet<String>>,
     /// Items it was not let to delete for good.
     refused: RefCell<HashSet<String>>,
+    /// Windows asks before anything goes for good.
+    warns: bool,
     bar: Option<(ITaskbarList3, HWND)>,
     drawn: Cell<Option<Instant>>,
 }
@@ -255,6 +257,12 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         // Something inside a folder that was on its way to the bin: the folder did not fit (long
         // names), and the shell has just asked and heard yes.
         if src.ancestors().skip(1).any(|a| self.to_bin.borrow().contains(&key(a))) {
+            return Ok(());
+        }
+        // A server has no bin: Windows has asked about exactly this. (When some of it was on its way
+        // to a bin, the question was about something else.)
+        let root = fsys::root_key(&src);
+        if self.warns && fsys::is_remote(&src) && !self.to_bin.borrow().iter().any(|b| fsys::root_key(Path::new(b)) == root) {
             return Ok(());
         }
         self.refused.borrow_mut().insert(key(&src));
@@ -547,7 +555,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                 .ok()
                 .filter(|b| !owner.is_invalid() && b.HrInit().is_ok())
                 .map(|b| (b, owner));
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), to_bin: Default::default(), refused: Default::default(), bar, drawn: Default::default() });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0, bar, drawn: Default::default() });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);
