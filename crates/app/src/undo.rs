@@ -159,6 +159,11 @@ fn finish(d: Done, asking: Option<&mut App>) {
         if let Some(i) = r.iter().position(|w| *w == d.what) {
             r.remove(i);
         }
+        if r.is_empty() {
+            crate::win::windows().into_iter().for_each(|h| {
+                let _ = unsafe { ShutdownBlockReasonDestroy(h) };
+            });
+        }
     });
     // In the bin an item keeps its tags under its name there: a new file at the old path starts
     // without them, and they come back with the item, from wherever it is brought back.
@@ -188,6 +193,20 @@ fn finish(d: Done, asking: Option<&mut App>) {
         refresh(app);
     }
     crate::win::for_each_other_app(owner, refresh);
+}
+
+const ENDSESSION_CRITICAL: u32 = 0x4000_0000;
+windows_core::link!("user32.dll" "system" fn ShutdownBlockReasonCreate(hwnd: HWND, reason: windows::core::PCWSTR) -> windows::core::BOOL);
+windows_core::link!("user32.dll" "system" fn ShutdownBlockReasonDestroy(hwnd: HWND) -> windows::core::BOOL);
+
+/// WM_QUERYENDSESSION in a window: while an operation runs, Windows asks the user before it logs
+/// off or shuts down, and says what is under way. Its own progress window would let it be cut off.
+/// (A forced shutdown does not ask.)
+pub fn holds_shutdown(hwnd: HWND, l: LPARAM) -> bool {
+    let Some(w) = RUNNING.with(|r| r.borrow().last().cloned()).filter(|_| l.0 as u32 & ENDSESSION_CRITICAL == 0) else { return false };
+    let text = crate::fsys::wide(&format!("Probíhá {w}."));
+    let _ = unsafe { ShutdownBlockReasonCreate(hwnd, windows::core::PCWSTR(text.as_ptr())) };
+    true
 }
 
 /// What of an operation no undo brings back.
