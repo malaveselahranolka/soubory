@@ -640,6 +640,8 @@ fn begin(app: &mut App, from: Loc, text: String, scope: Option<PathBuf>) {
     t.groups.clear();
     t.scroll = 0.0;
     crate::views::reset_columns(app);
+    // The place's own changes no longer list anything: each would run the search again.
+    crate::win::watch_current(app);
     app.relayout();
     run(app);
 }
