@@ -616,6 +616,8 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
     }
     let e = match &want {
         Want::None => 0,
+        // Deleted files: a favourite or a tag would hold on to their path in the bin.
+        Want::Tag(_) | Want::Pin(_) if what.renamed => 0,
         Want::Tag(_) if what.files.is_empty() => 0,
         Want::Tag(_) | Want::Pin(_) if allowed & LINK != 0 => LINK,
         Want::Tag(_) | Want::Pin(_) => allowed & COPY,
@@ -1189,6 +1191,18 @@ mod tests {
         assert_eq!((&*w.files, w.renamed), (&vec![bin.clone()], true));
         let all = COPY | MOVE | LINK;
         assert_eq!((w.possible(&to, all), effect_for(&w, &to, 0, true, all)), (COPY | MOVE, 0));
+        // A tag would hold on to its path in the bin.
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        app.relayout();
+        let k = app.side_rows.iter().position(|r| matches!(r, Row::Tag(0))).unwrap();
+        let r = crate::paint::side_row_rect(&app, k);
+        let pt = POINTL { x: r.cx() as i32, y: r.cy() as i32 };
+        for (what, e) in [(w.clone(), 0), (What { renamed: false, ..w.clone() }, LINK)] {
+            ST.with(|s| *s.borrow_mut() = State { what, ..Default::default() });
+            assert_eq!(over(&mut app, 0, &pt, all), e);
+        }
+        ST.with(|s| *s.borrow_mut() = State::default());
         assert_eq!(by_windows(HWND::default(), &d, &w.files, &to, COPY), COPY);
         assert!(bin.exists() && to.join("smlouva.txt").exists());
         std::fs::remove_file(to.join("smlouva.txt")).unwrap();
