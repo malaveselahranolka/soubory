@@ -745,6 +745,7 @@ fn finish(app: &mut App, listed: Listed) {
         app.reveal_focus();
     }
     app.deselect_folded();
+    crate::trace::look(app);
 }
 
 /// The place entry `i` of the shown list is; None for what is not a folder.

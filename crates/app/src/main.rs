@@ -67,6 +67,7 @@ mod tabs;
 mod tags;
 mod target;
 mod tooltip;
+mod trace;
 mod tree;
 mod uia;
 mod undo;

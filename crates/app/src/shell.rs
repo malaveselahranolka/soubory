@@ -515,7 +515,8 @@ pub fn tags_changed(app: &mut App) {
     if crate::tags::failed() {
         app.fail("Štítky se teď nepodařilo uložit. Zkuste to za chvíli.");
     }
-    fn refresh(a: &mut App) {
+    let me = app.hwnd;
+    let refresh = |a: &mut App| {
         // Hidden tabs list again when shown.
         let cur = a.cur;
         for (k, t) in a.tabs.iter_mut().enumerate() {
@@ -524,12 +525,13 @@ pub fn tags_changed(app: &mut App) {
             }
         }
         if matches!(a.tab().loc, Loc::Tag(_)) || a.groups_by_tags() {
-            a.reload(None);
+            // Tags that came back from the bin may find another window in the middle of a rename.
+            if a.hwnd != me && a.busy() { a.tab_mut().stale = true } else { a.reload(None) }
         }
         a.invalidate();
-    }
+    };
     refresh(app);
-    crate::win::for_each_other_app(app.hwnd, refresh);
+    crate::win::for_each_other_app(me, refresh);
 }
 
 /// How long a drag waits for its disk before it is given up.

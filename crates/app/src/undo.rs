@@ -5,8 +5,10 @@
 //! Shared by all windows, like Explorer's.
 use crate::app::{App, Loc};
 use crate::shell::ops::{self, Fact, Item, Kind, Report};
+use crate::trace::Id;
 use std::{
     cell::RefCell,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
@@ -170,6 +172,9 @@ fn finish(d: Done, asking: Option<&mut App>) {
     let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter_map(|f| if let Fact::Moved(a, b) | Fact::Recycled(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
     crate::tags::moved(&moved);
     crate::tags::gone(&d.report.nuked);
+    if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
+        crate::trace::deleted();
+    }
     match d.goal {
         Goal::New => {
             let lost = lost(&d.report);
@@ -510,8 +515,9 @@ fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, 
         return;
     }
     let kind = if matches!(run[0], Fact::Created(_)) { Kind::Recycle } else { Kind::Move };
+    let tagged = if from_bin { crate::tags::under(&asked.iter().map(|a| a.1.src.clone()).collect::<Vec<_>>()) } else { Vec::new() };
     let r = ops::run_back(owner, kind, asked.iter().map(|a| a.1.clone()).collect());
-    for (f, item) in &asked {
+    for (i, (f, item)) in asked.iter().enumerate() {
         let done = r.facts.iter().find_map(|d| match d {
             Fact::Moved(from, to) if ops::same(from, &item.src) => Some(Some(to)),
             Fact::Recycled(from, _) if ops::same(from, &item.src) => Some(None),
@@ -521,7 +527,8 @@ fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, 
             Some(Some(to)) => {
                 if from_bin {
                     drop_record(&item.src);
-                    crate::tags::moved(&[(item.src.clone(), to.clone())]);
+                    let its = tagged.iter().filter(|t| t.0 == i);
+                    crate::tags::came_back(its.map(|(_, tail, mask)| (crate::tags::at(&item.src, tail), crate::tags::at(to, tail), *mask)).collect());
                 }
                 if let (Some(d), Some(n)) = (&item.dir, &item.name) {
                     if !ops::same(to, &d.join(n)) {
@@ -560,26 +567,60 @@ fn drop_record(bin: &Path) {
 }
 
 /// `f` lets Windows take deleted items (`$R…`) out of the bin, to where they were or into `dir`:
-/// their tags go with them and nothing is left behind.
+/// their tags go with them, whatever Windows does about a taken name, and nothing is left behind.
 pub fn out_of_bin<R>(items: &[PathBuf], dir: Option<&Path>, f: impl FnOnce() -> R) -> R {
-    let to = |bin: &PathBuf| {
-        let was = info_record(bin)?.0;
-        let to = if let Some(d) = dir { d.join(was.file_name()?) } else { was };
-        // Windows asks when the name is taken, and may pick another one.
-        Some((bin.clone(), Some(to).filter(|p| !ops::there(p))))
+    struct Out {
+        bin: PathBuf,
+        id: Id,
+        mask: u8,
+        to: PathBuf,
+        /// What was there before.
+        taken: Option<Id>,
+    }
+    let mut tagged = crate::tags::under(items);
+    // One without tags must not get those of a file it replaces.
+    tagged.extend((0..items.len()).filter(|i| !tagged.iter().any(|t| t.0 == *i && t.1.as_os_str().is_empty())).map(|i| (i, PathBuf::new(), 0)).collect::<Vec<_>>());
+    let out = |(i, tail, mask): (usize, PathBuf, u8)| {
+        let was = crate::shell::long_form(&info_record(&items[i])?.0);
+        let to = crate::tags::at(&dir.map_or(Some(was.clone()), |d| Some(d.join(was.file_name()?)))?, &tail);
+        let bin = crate::tags::at(&items[i], &tail);
+        Some(Out { id: Id::of(&bin)?, taken: Id::of(&to), bin, mask, to })
     };
-    let mut pairs: Vec<(PathBuf, Option<PathBuf>)> = items.iter().filter_map(to).collect();
+    let outs: Vec<Out> = tagged.into_iter().filter_map(out).collect();
+    let mut before = HashMap::new();
+    for d in outs.iter().filter(|o| o.taken.is_some()).filter_map(|o| o.to.parent()) {
+        before.entry(d.to_path_buf()).or_insert_with(|| crate::shell::names(d));
+    }
     let r = f();
-    pairs.retain(|(bin, _)| !ops::there(bin));
-    pairs.iter().for_each(|(bin, _)| drop_record(bin));
-    let pairs: Vec<(PathBuf, PathBuf)> = pairs.into_iter().filter_map(|(bin, to)| Some((bin, to.filter(|p| ops::there(p))?))).collect();
-    crate::tags::moved(&pairs);
+    items.iter().for_each(|bin| drop_record(bin));
+    let back = outs.into_iter().filter(|o| !ops::there(&o.bin)).filter_map(|o| {
+        let on = o.bin.ancestors().find(|d| ops::there(d))?;
+        if let Ok(Some(to)) = o.id.find(&o.to, on) {
+            return Some((o.bin, to, o.mask));
+        }
+        // A folder was merged into the one there. On another disk the item is a new file, under
+        // its name or under another one if that was taken.
+        if o.taken.is_some() && o.to.is_dir() {
+            let mask = o.mask | crate::tags::mask(&o.to);
+            return Some((o.bin, o.to, mask));
+        }
+        let now = Id::of(&o.to);
+        if now.is_some() && now != o.taken {
+            return Some((o.bin, o.to, o.mask));
+        }
+        let dir = o.to.parent()?;
+        let names = before.get(dir)?;
+        let new = |p: &PathBuf| !names.contains(&ops::name(p).to_lowercase()) && Id::of(p).is_some_and(|i| i.looks_like(&o.id));
+        let to = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(new)?;
+        Some((o.bin, to, o.mask))
+    });
+    crate::tags::came_back(back.collect());
     r
 }
 
 /// The bin keeps each item as `$R…` next to a `$I…` record: version, size, deletion time,
 /// then the original path (version 2: length-prefixed; version 1: fixed 260 chars).
-fn info_record(r_path: &Path) -> Option<(PathBuf, u64)> {
+pub fn info_record(r_path: &Path) -> Option<(PathBuf, u64)> {
     let name = r_path.file_name()?.to_string_lossy().into_owned();
     let rest = name.strip_prefix("$R")?;
     let data = std::fs::read(r_path.with_file_name(format!("$I{rest}"))).ok()?;

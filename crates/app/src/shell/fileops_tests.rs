@@ -326,6 +326,136 @@ fn tags_go_to_the_bin_with_the_item_and_come_back() {
     assert_eq!((crate::tags::mask(&back), crate::tags::mask(&inside)), (0, 0));
 }
 
+/// Deletes `p` and says what it is called in the bin.
+fn to_bin(p: &Path) -> PathBuf {
+    let (tx, rx) = std::sync::mpsc::channel();
+    discard(HWND::default(), vec![p.to_path_buf()], false, Box::new(move |_, r| tx.send(r.facts.clone()).unwrap()));
+    match &rx.recv().unwrap()[..] {
+        [Fact::Recycled(_, bin)] => bin.clone(),
+        f => panic!("{f:?}"),
+    }
+}
+
+/// What Explorer does to bring an item back, without a word to fm. None: it empties the bin.
+fn by_explorer(bin: &Path, to: Option<&Path>) {
+    match to {
+        Some(to) => std::fs::rename(bin, to).unwrap(),
+        None => std::fs::remove_file(bin).unwrap(),
+    }
+    std::fs::remove_file(bin.with_file_name(ops::name(bin).replacen("$R", "$I", 1))).unwrap();
+}
+
+#[test]
+fn tags_come_back_with_an_item_that_another_program_restores() {
+    let mut b = Bench::new("tagsout");
+    std::fs::create_dir(b.p("jinam")).unwrap();
+    // Where it was, elsewhere, and next to a new file of its name.
+    for (tag, to) in [(0, "a.txt"), (1, "jinam/b.txt"), (2, "a (2).txt")] {
+        let a = b.w("a.txt", "first");
+        crate::tags::toggle(&[a.clone()], tag);
+        let bin = to_bin(&a);
+        if tag == 2 {
+            b.w("a.txt", "second");
+        }
+        by_explorer(&bin, Some(&b.p(to)));
+        b.app.reload(None);
+        assert_eq!((crate::tags::mask(&b.p(to)), crate::tags::mask(&bin)), (1 << tag, 0), "{to}");
+        assert_eq!(crate::tags::mask(&a), if tag == 0 { 1 } else { 0 });
+        crate::tags::clear(&[b.p(to)]);
+    }
+    // A folder takes along what is in it.
+    let inside = b.w("d/in.txt", "in");
+    crate::tags::toggle(&[inside.clone(), b.p("d")], 3);
+    by_explorer(&to_bin(&b.p("d")), Some(&b.p("jinam/d")));
+    b.app.reload(None);
+    assert_eq!(["d", "d/in.txt", "jinam/d", "jinam/d/in.txt"].map(|p| crate::tags::mask(&b.p(p))), [0, 0, 8, 8]);
+    // The bin was emptied: a new file at the old place is another one, and nothing is left behind.
+    let a = b.p("a.txt");
+    crate::tags::toggle(&[a.clone()], 4);
+    let bin = to_bin(&a);
+    by_explorer(&bin, None);
+    b.w("a.txt", "third");
+    b.app.reload(None);
+    assert_eq!((crate::tags::mask(&a), crate::tags::mask(&bin)), (0, 0));
+    crate::tags::clear(&["jinam/d", "jinam/d/in.txt"].map(|p| b.p(p)));
+    // What is in the bin of a disk that is unplugged waits for it.
+    let away = PathBuf::from(r"B:\$Recycle.Bin\S-1-5-21-1\$RFMTEST.txt");
+    crate::tags::toggle(&[away.clone()], 0);
+    b.app.reload(None);
+    assert_eq!(crate::tags::mask(&away), 1);
+    crate::tags::clear(&[away]);
+}
+
+/// "Obnovit" and a drag out of the bin where the name is taken: Windows asks, and either the new
+/// file goes or the old one gets another name. Each keeps its own tags.
+#[test]
+fn a_restored_item_keeps_its_tags_where_its_name_is_taken() {
+    let b = Bench::new("tagstaken");
+    std::fs::create_dir(b.p("cil")).unwrap();
+    let restore = |bin: &PathBuf, to: PathBuf, dir: Option<PathBuf>, flags: u32| {
+        let (item, mut made) = (Item::onto(bin, &to), Vec::new());
+        crate::undo::out_of_bin(&[bin.clone()], dir.as_deref(), || made = ops::silent(Kind::Move, &[item], flags).made);
+        assert!(!bin.exists());
+        made.remove(0)
+    };
+    const REPLACE: u32 = FOF_NOCONFIRMATION.0 as u32;
+    const KEEP: u32 = FOF_RENAMEONCOLLISION.0 as u32;
+    for dir in [None, Some(b.p("cil"))] {
+        for (mine, flags) in [(1, REPLACE), (1, KEEP), (0, REPLACE), (0, KEEP)] {
+            let a = b.w("a.txt", "old");
+            crate::tags::clear(&[a.clone()]);
+            if mine != 0 {
+                crate::tags::toggle(&[a.clone()], 0);
+            }
+            let bin = to_bin(&a);
+            let to = dir.clone().unwrap_or(b.root.clone()).join("a.txt");
+            std::fs::write(&to, "new").unwrap();
+            crate::tags::clear(&[to.clone()]);
+            crate::tags::toggle(&[to.clone()], 1);
+            let at = restore(&bin, to.clone(), dir.clone(), flags);
+            assert_eq!((std::fs::read_to_string(&at).unwrap().as_str(), at == to), ("old", flags == REPLACE));
+            assert_eq!(crate::tags::mask(&at), mine, "{dir:?} {mine} {flags}");
+            if flags == KEEP {
+                assert_eq!(crate::tags::mask(&to), 2);
+                std::fs::remove_file(&at).unwrap();
+            }
+            crate::tags::clear(&[at, to, bin]);
+        }
+    }
+    // On another disk it is a new file: under its name, in the place of the one there, next to it.
+    for (taken, name) in [(false, "x.txt"), (true, "x.txt"), (true, "x (2).txt")] {
+        let x = b.w("x.txt", "old");
+        crate::tags::toggle(&[x.clone()], 0);
+        let (bin, to) = (to_bin(&x), b.p("cil/x.txt"));
+        if taken {
+            b.w("cil/x.txt", "newer");
+            crate::tags::toggle(&[to.clone()], 1);
+        }
+        let at = b.p("cil").join(name);
+        crate::undo::out_of_bin(&[bin.clone()], Some(&b.p("cil")), || {
+            std::fs::copy(&bin, &at).unwrap();
+            std::fs::remove_file(&bin).unwrap();
+        });
+        assert_eq!((crate::tags::mask(&at), crate::tags::mask(&to), crate::tags::mask(&bin)), (1, if at == to { 1 } else { 2 }, 0), "{taken} {name}");
+        crate::tags::clear(&[at.clone(), to.clone()]);
+        std::fs::remove_file(&at).unwrap();
+        let _ = std::fs::remove_file(&to);
+    }
+    // A folder merged into one that is there: nothing loses its tags.
+    let (old, kept) = (b.w("d/old.txt", "old"), b.p("d/kept.txt"));
+    crate::tags::toggle(&[old.clone(), b.p("d")], 2);
+    let bin = to_bin(&b.p("d"));
+    b.w("d/kept.txt", "kept");
+    crate::tags::toggle(&[kept.clone(), b.p("d")], 3);
+    let from = [Item::into(&bin.join("old.txt"), &b.p("d"))];
+    crate::undo::out_of_bin(&[bin.clone()], None, || {
+        ops::silent(Kind::Move, &from, REPLACE);
+        std::fs::remove_dir(&bin).unwrap();
+    });
+    assert_eq!([&old, &kept, &b.p("d")].map(|p| crate::tags::mask(p)), [4, 8, 12]);
+    crate::tags::clear(&[old, kept, b.p("d")]);
+}
+
 /// A downloader cut a name inside an emoji; next to it lies a file that is really called the way
 /// that name looks. Each operation touches exactly the one it was asked for.
 #[test]

@@ -1022,6 +1022,7 @@ impl App {
         crate::win::watch_current(self);
         crate::search::request_sizes(self);
         crate::shell::listed(self);
+        crate::trace::look(self);
         crate::facts::ask(self, crate::facts::shown(self));
         let t = self.tab_mut();
         t.took = if delivered { t.took + started.elapsed() } else { started.elapsed() };

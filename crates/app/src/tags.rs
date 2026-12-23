@@ -27,11 +27,12 @@ static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
     let mut s = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    f(s.get_or_insert_with(|| {
-        // Unit tests keep away from the user's tags.
-        let dir = if cfg!(test) { std::env::temp_dir().join("fm-test-tags") } else { crate::prefs::data_dir() };
-        Store::new(dir.join("tags.tsv"))
-    }))
+    f(s.get_or_insert_with(|| Store::new(dir().join("tags.tsv"))))
+}
+
+pub fn dir() -> PathBuf {
+    // Unit tests keep away from the user's tags.
+    if cfg!(test) { std::env::temp_dir().join("fm-test-tags") } else { crate::prefs::data_dir() }
 }
 
 fn key(p: &Path) -> String {
@@ -235,6 +236,36 @@ pub fn gone(paths: &[PathBuf]) {
     }
 }
 
+/// `tail` below `p`, or `p` itself.
+pub fn at(p: &Path, tail: &Path) -> PathBuf {
+    if tail.as_os_str().is_empty() { p.to_path_buf() } else { p.join(tail) }
+}
+
+/// The tagged ones of these items and of what is in them: which of `paths`, the way below it, tags.
+pub fn under(paths: &[PathBuf]) -> Vec<(usize, PathBuf, u8)> {
+    let tops: HashMap<String, usize> = paths.iter().enumerate().map(|(i, p)| (key(p), i)).collect();
+    let of = |(mask, p): &(u8, PathBuf)| p.ancestors().find_map(|d| Some((*tops.get(&key(d))?, p.strip_prefix(d).ok()?.to_path_buf(), *mask)));
+    with(|s| s.read(|m| m.values().filter_map(of).collect()))
+}
+
+/// Items came from the bin (from, to, their tags): they have exactly these, none of a file whose
+/// place they took.
+pub fn came_back(items: Vec<(PathBuf, PathBuf, u8)>) {
+    if !items.is_empty() {
+        with(|s| {
+            s.follow(move |m| {
+                let mut changed = false;
+                for (from, to, mask) in &items {
+                    changed |= m.remove(&key(from)).is_some();
+                    let old = if *mask == 0 { m.remove(&key(to)) } else { m.insert(key(to), (*mask, to.clone())) };
+                    changed |= old.map_or(0, |o| o.0) != *mask;
+                }
+                changed
+            })
+        });
+    }
+}
+
 fn follow(m: &mut Map, pairs: &[(PathBuf, PathBuf)]) -> bool {
     let mut changed = false;
     let mut rest = pairs;
@@ -258,7 +289,7 @@ fn follow(m: &mut Map, pairs: &[(PathBuf, PathBuf)]) -> bool {
             .filter_map(|(k, (_, p))| {
                 let (old, new) = p.ancestors().find_map(|d| from.get(&key(d)).map(|n| (d, *n)))?;
                 let tail = p.strip_prefix(old).ok()?;
-                Some((k.clone(), if tail.as_os_str().is_empty() { new.to_path_buf() } else { new.join(tail) }))
+                Some((k.clone(), at(new, tail)))
             })
             .collect();
         let taken: Vec<(u8, PathBuf)> = hits.into_iter().filter_map(|(k, new)| m.remove(&k).map(|e| (e.0, new))).collect();
@@ -268,10 +299,18 @@ fn follow(m: &mut Map, pairs: &[(PathBuf, PathBuf)]) -> bool {
     changed
 }
 
+fn binned(p: &Path) -> bool {
+    p.components().nth(2).is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
+}
+
+/// The tagged items that are in the Recycle Bin, as this process knows them.
+pub fn in_bin() -> Vec<PathBuf> {
+    with(|s| s.read(|m| m.values().filter(|(_, p)| binned(p)).map(|(_, p)| p.clone()).collect()))
+}
+
 /// Every item carrying tag `i` (fsys::entries_of leaves out what no longer exists, off the UI
 /// thread). What is in the Recycle Bin waits there with its tags and is not listed.
 pub fn items_with(i: usize) -> Vec<PathBuf> {
-    let binned = |p: &Path| p.components().nth(2).is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"));
     with(|s| s.read(|m| m.values().filter(|(mask, p)| mask & (1 << i) != 0 && !binned(p)).map(|(_, p)| p.clone()).collect()))
 }
 

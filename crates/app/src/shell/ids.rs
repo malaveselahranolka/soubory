@@ -33,7 +33,7 @@ impl IFileSystemBindData_Impl for Known_Impl {
     }
 }
 
-fn plain(p: &Path) -> PathBuf {
+pub fn plain(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     let cut = |n: usize, head: &str| [OsStr::new(head), &OsString::from_wide(&p.as_os_str().encode_wide().skip(n).collect::<Vec<_>>())].into_iter().collect::<OsString>().into();
     match (s.starts_with(r"\\?\UNC\"), s.starts_with(r"\\?\")) {

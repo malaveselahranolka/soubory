@@ -1168,6 +1168,7 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     }
     app.deselect_folded();
     request_sizes(app);
+    crate::trace::look(app);
 }
 
 /// Offscreen renders: the scope folder's own items, without index and thread.
