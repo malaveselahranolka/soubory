@@ -1,6 +1,6 @@
 //! Steps of `--dev-keys` for the address, search and tabs (scripts/dev): keys and text go to the
 //! field that has the focus in this thread, clicks through the window's own mouse handlers.
-//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `space`, `objects`, `dpi:144[:same]`.
+//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `free?`, `objects`, `dpi:144[:same]`.
 use super::*;
 
 fn key_named(k: &str) -> Option<VIRTUAL_KEY> {

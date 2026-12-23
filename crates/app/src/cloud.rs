@@ -150,5 +150,7 @@ mod tests {
         assert!(keys.iter().all(|k| !k.is_empty()));
         assert!(value(r"Volatile Environment", "USERPROFILE").is_some_and(|v| Path::new(&v).is_dir()));
         assert!(value(r"Control Panel\Desktop", "není").is_none());
+        // With variables in it, as sync clients keep their folder.
+        assert!(value("Environment", "TEMP").is_none_or(|v| Path::new(&v).is_dir()));
     }
 }

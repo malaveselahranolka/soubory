@@ -405,6 +405,9 @@ mod tests {
         // A folder called like a program wins; a file opens; a program lying here is only shown.
         assert_eq!(resolve("cmd", here), folder(d.join("cmd")));
         assert_eq!(resolve("text.txt", here), Found::File(d.join("text.txt")));
+        // A folder here goes before a place of that name.
+        std::fs::create_dir_all(d.join("Music")).unwrap();
+        assert_eq!(resolve("music", here), place(Loc::Folder(d.join("music"))));
         assert_eq!(resolve("notepad.exe", here), Found::Place(Target::Open { loc: Loc::Folder(d.clone()), select: Some("notepad.exe".into()) }));
         // Programs from anywhere, with arguments; never the one lying here.
         assert!(matches!(resolve("cmd /k dir", None), Found::Run(c) if c.args == "/k dir" && c.exe.ends_with("cmd.exe")));
