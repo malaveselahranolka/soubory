@@ -606,13 +606,19 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         match &r.ctl {
             Ctl::Pick(labels, cur) => {
                 let rad = t.round(7.0, q.ctl.h);
-                well(c, t, q.ctl, rad);
+                if t.glass.is_some() {
+                    crate::paint::track(c, t, q.ctl);
+                } else {
+                    well(c, t, q.ctl, rad);
+                }
                 for (k, b) in q.parts.iter().enumerate() {
                     let on = k == *cur;
                     let inner = b.inset(2.0, 2.0);
                     let ir = t.round(5.0, inner.h);
-                    if on {
-                        c.round(inner, ir, if hc { t.accent } else if t.is_dark() || t.glass.is_some() { crate::paint::lifted(t) } else { t.card });
+                    if on && t.glass.is_some() {
+                        crate::paint::raised(c, t, inner);
+                    } else if on {
+                        c.round(inner, ir, if hc { t.accent } else if t.is_dark() { crate::paint::lifted(t) } else { t.card });
                         c.round_stroke(inner, ir, t.edge, 0.0);
                     } else if hot(code(i, k)) {
                         c.round(inner, ir, t.hover);
@@ -678,7 +684,7 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
 /// The recessed ground of a button or switch.
 fn well(c: &mut Canvas, t: &Theme, r: Rect, rad: f32) {
     match &t.glass {
-        Some(g) => c.pane(r, rad, g.control, g),
+        Some(g) => crate::paint::capsule(c, t, r, g.control),
         None => {
             c.round(r, rad, t.field);
             c.round_stroke(r, rad, t.edge, 0.0);
