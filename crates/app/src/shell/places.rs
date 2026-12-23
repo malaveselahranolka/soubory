@@ -226,7 +226,7 @@ fn rename_drive(app: &mut App, root: &Path) {
 /// "Odebrat z nedávných": the selected files leave the list; the files stay.
 pub fn forget_recent(app: &mut App) {
     let paths = app.tab().selected_paths();
-    let Some(dir) = fsys::known_folder(&FOLDERID_Recent) else { return };
+    let Some(dir) = fsys::known_place(&FOLDERID_Recent) else { return };
     crate::bg::run(
         app,
         move || forget_in(&dir, &paths),

@@ -2036,7 +2036,7 @@ pub fn new_window(app: &App) {
         return;
     }
     let loc = match &app.tab().loc {
-        Loc::Search { .. } => crate::fsys::known_folder(&FOLDERID_Profile).map_or(Loc::Computer, Loc::Folder),
+        Loc::Search { .. } => crate::fsys::known_place(&FOLDERID_Profile).map_or(Loc::Computer, Loc::Folder),
         other => other.clone(),
     };
     if let Some(h) = open_window(loc, Some(app.hwnd), None) {

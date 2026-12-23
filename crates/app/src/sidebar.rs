@@ -64,7 +64,7 @@ pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
         ("videos", &FOLDERID_Videos, Ico::FilmStrip),
     ];
     for (_, id, ico) in known.into_iter().filter(|k| shown(k.0)) {
-        if let Some(p) = fsys::known_folder(id) {
+        if let Some(p) = fsys::known_place(id) {
             rows.push(Row::item(fsys::display_name(&p), ico, Loc::Folder(p)));
         }
     }

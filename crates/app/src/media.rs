@@ -248,7 +248,7 @@ pub fn columns_of(loc: &Loc) -> Option<&'static [SortKey]> {
         let music: &[SortKey] = &[SortKey::Name, SortKey::Media(Prop::Artist), SortKey::Media(Prop::Album), SortKey::Media(Prop::Length), SortKey::Size];
         let videos: &[SortKey] = &[SortKey::Name, SortKey::Modified, SortKey::Media(Prop::Length), SortKey::Media(Prop::Dimensions), SortKey::Size];
         let pictures: &[SortKey] = &[SortKey::Name, SortKey::Modified, SortKey::Media(Prop::Dimensions), SortKey::Size, SortKey::Kind];
-        [(&FOLDERID_Music, music), (&FOLDERID_Videos, videos), (&FOLDERID_Pictures, pictures)].into_iter().filter_map(|(id, c)| Some((fsys::known_folder(id)?, c))).collect()
+        [(&FOLDERID_Music, music), (&FOLDERID_Videos, videos), (&FOLDERID_Pictures, pictures)].into_iter().filter_map(|(id, c)| Some((fsys::known_place(id)?, c))).collect()
     });
     let p = loc.folder()?;
     PLACES.iter().find(|x| p.starts_with(&x.0)).map(|x| x.1)

@@ -143,7 +143,7 @@ fn arrive(app: &mut App, found: Found, text: &str, cwd: Option<&Path>, how: How)
         Found::Place(Target::Explorer(args)) => crate::win::launch_explorer(&args),
         Found::File(p) => crate::shell::open_path(app.hwnd, &p),
         Found::Run(c) => {
-            let home = crate::fsys::known_folder(&windows::Win32::UI::Shell::FOLDERID_Profile);
+            let home = crate::fsys::known_place(&windows::Win32::UI::Shell::FOLDERID_Profile);
             commands::start(app.hwnd, &c.exe.to_string_lossy(), &c.args, cwd.or(home.as_deref()), how == How::Admin);
         }
         Found::Link(url) => commands::start(app.hwnd, &url, "", None, false),

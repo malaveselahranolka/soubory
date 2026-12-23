@@ -230,7 +230,7 @@ fn start_loc(req: &Request, last: Option<PathBuf>) -> Loc {
         .into_iter()
         .flatten()
         .find(|p| p.is_absolute() && is_folder(p))
-        .or_else(|| crate::fsys::known_folder(&FOLDERID_Documents))
+        .or_else(|| crate::fsys::known_place(&FOLDERID_Documents))
         .map_or(Loc::Computer, Loc::Folder)
 }
 

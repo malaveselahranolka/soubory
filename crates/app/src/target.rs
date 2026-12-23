@@ -128,7 +128,8 @@ pub const STARTS: [(&str, &str); 7] = [
 ];
 
 pub fn start_loc(start: &str) -> Loc {
-    let known = |id| crate::fsys::known_folder(id).map(Loc::Folder);
+    // Not checked here: a folder on a drive that is away shows its error, not a frozen start.
+    let known = |id| crate::fsys::known_place(id).map(Loc::Folder);
     let home = || known(&FOLDERID_Profile).unwrap_or(Loc::Computer);
     match start {
         "computer" => Loc::Computer,
@@ -138,7 +139,6 @@ pub fn start_loc(start: &str) -> Loc {
         "downloads" => known(&FOLDERID_Downloads).unwrap_or_else(home),
         // The last tabs are open already (session.rs): one more window starts at home.
         "" | "home" | crate::session::LAST => home(),
-        // Not checked here: a folder on a drive that is away shows its error, not a frozen start.
         p => Loc::Folder(PathBuf::from(p)),
     }
 }
