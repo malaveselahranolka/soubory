@@ -1133,7 +1133,8 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
         .into_iter()
         .filter_map(|i| t.entries.get(i).and_then(|e| e.full.clone()))
         .collect();
-    let was = t.sel.focus.filter(|_| std::mem::replace(&mut t.find.listed, true));
+    let listed = std::mem::replace(&mut t.find.listed, true);
+    let was = t.sel.focus.filter(|_| listed);
     let focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.full.clone());
     t.entries = entries;
     crate::groups::apply(t, folders_first);
@@ -1299,6 +1300,25 @@ mod tests {
         app.back();
         assert!(!on(app.tab()));
         app.tab_mut().view = View::List;
+    }
+
+    /// Results usually come before any of them has the keyboard; the one the user went to may then
+    /// be the first to disappear.
+    #[test]
+    fn the_first_result_that_disappears_leaves_the_keyboard_next_to_it() {
+        let mut app = App::new(folder(r"X:\a"));
+        app.offscreen = true;
+        app.tab_mut().loc = Loc::Search { text: "soubor".into(), scope: None };
+        app.tab_mut().find = Find::default();
+        let file = |k: usize| Entry { name: format!("soubor{k:02}"), is_dir: false, size: 1, modified: 0, created: 0, attrs: 0, full: Some(format!(r"X:\a\soubor{k:02}").into()), shell: None, origin: None, sized: false, label: None };
+        let all = |gone: &[usize]| (0..20).filter(|k| !gone.contains(k)).map(file).collect::<Vec<_>>();
+        set_entries(&mut app, all(&[]));
+        assert_eq!(app.tab().sel.focus, None);
+        app.tab_mut().sel.select_only(10);
+        set_entries(&mut app, all(&[10]));
+        assert_eq!(app.tab().focused_name().as_deref(), Some("soubor11"));
+        set_entries(&mut app, all(&[10, 11]));
+        assert_eq!(app.tab().focused_name().as_deref(), Some("soubor12"));
     }
 
     #[test]
