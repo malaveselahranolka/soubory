@@ -56,7 +56,7 @@ fn app_at(hwnd: isize) -> Result<&'static App> {
 }
 
 /// The toolbar's targets; those a narrow window folds away are not there.
-const BUTTONS: &[Hit] = &[Hit::SidebarBtn, Hit::Back, Hit::Fwd, Hit::View(0), Hit::View(1), Hit::View(2), Hit::View(3), Hit::ViewMenu, Hit::More, Hit::Search];
+const BUTTONS: &[Hit] = &[Hit::SidebarBtn, Hit::Back, Hit::Fwd, Hit::Up, Hit::View(0), Hit::View(1), Hit::View(2), Hit::View(3), Hit::ViewMenu, Hit::More, Hit::Search];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Kind {
@@ -360,6 +360,7 @@ pub fn button_name(app: &App, h: Hit) -> String {
         Hit::SidebarBtn => "Zobrazit postranní panel",
         Hit::Back => "Zpět",
         Hit::Fwd => "Vpřed",
+        Hit::Up => "Nahoru",
         Hit::View(0) => "Ikony",
         Hit::View(1) => "Seznam",
         Hit::View(2) => "Sloupce",
@@ -422,6 +423,7 @@ fn button_enabled(app: &App, h: Hit) -> bool {
     match h {
         Hit::Back => app.tab().hist.can_back(),
         Hit::Fwd => app.tab().hist.can_forward(),
+        Hit::Up => app.can_up(),
         Hit::Pick(k) => crate::pick::button_enabled(app, k),
         Hit::Scope(k) => pill(app, k).is_some_and(|p| p.2),
         _ => true,

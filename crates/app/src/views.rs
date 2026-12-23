@@ -738,7 +738,9 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
         crate::overlay::draw(app, c, &path, &e, r.center(48.0, 48.0), 1.0);
         if selected {
             let (fill, _) = sel_colors(app, t);
-            c.round_stroke(r.inset(-4.0, -4.0), 8.0, fill, 2.5);
+            // The fill of a row is too dark for a line on dark glass.
+            let ring = if t.glass.is_some() && fill == t.accent { t.focus } else { fill };
+            c.round_stroke(r.inset(-4.0, -4.0), 8.0, ring, 2.5);
         }
     }
     c.pop_clip();

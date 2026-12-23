@@ -147,22 +147,53 @@ pub fn ask(app: &mut App, paths: Vec<PathBuf>) {
         }
         app.status_note = None;
         app.invalidate();
-        let close_it: &[(i32, &str)] = if l.iter().any(|l| l.closable) { &[(100, "Ukončit ten program")] } else { &[] };
-        let text = if close_it.is_empty() { "Ukončit ho odsud nejde." } else { "Neuloženou práci v něm si nejdřív uložte." };
-        if super::ops::task_dialog(app.hwnd, &format!("{what} používá {}.", list(&l)), text, close_it, windows::Win32::UI::Controls::TD_INFORMATION_ICON) == 100 {
-            crate::bg::run(app, move || close(&l), |app, ok| if ok { app.note("Program je ukončený.") } else { app.fail("Program se ukončit nenechal.") });
+        let many = many(&l);
+        let button = [(100, end_it(&l))];
+        let close_it: &[(i32, &str)] = if l.iter().any(|l| l.closable) { &button } else { &[] };
+        let text = match (close_it.is_empty(), many) {
+            (true, false) => "Ukončit ho odsud nejde.",
+            (true, true) => "Ukončit je odsud nejde.",
+            (false, false) => "Neuloženou práci v něm si nejdřív uložte.",
+            (false, true) => "Neuloženou práci v nich si nejdřív uložte.",
+        };
+        if super::ops::task_dialog(app.hwnd, &format!("{what} {} {}.", if many { "používají" } else { "používá" }, list(&l)), text, close_it, windows::Win32::UI::Controls::TD_INFORMATION_ICON) == 100 {
+            let said = if many { ("Programy jsou ukončené.", "Některý program se ukončit nenechal.") } else { ("Program je ukončený.", "Program se ukončit nenechal.") };
+            crate::bg::run(app, move || close(&l), move |app, ok| if ok { app.note(said.0) } else { app.fail(said.1) });
         }
     });
 }
 
-/// "Microsoft Word a Excel", for the texts about a file in use.
-pub fn list(l: &[Locker]) -> String {
+/// The programs by name, each once (a browser runs as many processes).
+fn names<'a>(l: impl Iterator<Item = &'a Locker>) -> Vec<&'a str> {
     let mut names: Vec<&str> = Vec::new();
     for x in l {
         if !x.name.is_empty() && !names.contains(&x.name.as_str()) {
             names.push(&x.name);
         }
     }
+    names
+}
+
+fn many(l: &[Locker]) -> bool {
+    names(l.iter()).len() > 1
+}
+
+/// The button that closes those that can be closed.
+pub fn end_it(l: &[Locker]) -> &'static str {
+    if names(l.iter().filter(|l| l.closable)).len() > 1 { "Ukončit tyto programy" } else { "Ukončit ten program" }
+}
+
+/// "používají ji Word a Excel", about an item; "" when nobody is known.
+pub fn using_it(l: &[Locker]) -> String {
+    match list(l) {
+        s if s.is_empty() => s,
+        s => format!("{} ji {s}", if many(l) { "používají" } else { "používá" }),
+    }
+}
+
+/// "Microsoft Word a Excel", for the texts about a file in use.
+pub fn list(l: &[Locker]) -> String {
+    let names = names(l.iter());
     match &names[..] {
         [] => String::new(),
         [a] => a.to_string(),
@@ -173,6 +204,18 @@ pub fn list(l: &[Locker]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_program_or_more() {
+        let l = |names: &[&str], closable: usize| -> Vec<Locker> {
+            names.iter().enumerate().map(|(k, n)| Locker { name: n.to_string(), process: UniqueProcess { pid: k as u32, start: FILETIME::default() }, closable: k < closable }).collect()
+        };
+        assert_eq!((using_it(&l(&["Word", "Word"], 2)).as_str(), end_it(&l(&["Word", "Word"], 2))), ("používá ji Word", "Ukončit ten program"));
+        assert_eq!((using_it(&l(&["Word", "Excel"], 2)).as_str(), end_it(&l(&["Word", "Excel"], 2))), ("používají ji Word a Excel", "Ukončit tyto programy"));
+        // Only one of the two can be closed.
+        assert_eq!(end_it(&l(&["Word", "Služba"], 1)), "Ukončit ten program");
+        assert_eq!(using_it(&[]), "");
+    }
 
     #[test]
     fn names_the_program_that_has_a_file_open() {

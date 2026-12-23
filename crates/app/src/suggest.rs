@@ -235,9 +235,9 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         }
         let r = r.inset(0.0, 1.0);
         if on {
-            c.round(r, 6.0, t.accent);
+            c.round(r, t.round(6.0, 20.0), t.accent);
         } else if app.hover == Hit::Suggest(k) {
-            c.round(r, 6.0, t.hover);
+            c.round(r, t.round(6.0, 20.0), t.hover);
         }
         let (ink, ink2) = if on { (t.on_accent, t.on_accent) } else { (if row.clear { t.ink2 } else { t.ink }, t.ink3) };
         c.icon(row.ico, Weight::Bold, Rect::new(r.x + 8.0, r.y, 16.0, r.h), 14.0, ink2);

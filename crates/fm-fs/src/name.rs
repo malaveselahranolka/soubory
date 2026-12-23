@@ -27,15 +27,15 @@ pub enum NameError {
 impl fmt::Display for NameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let msg = match self {
-            Self::Empty => "Název nesmí být prázdný",
-            Self::DotName => "Název nesmí být . ani ..",
+            Self::Empty => "Název nesmí být prázdný.",
+            Self::DotName => "Název nesmí být „.“ ani „..“.",
             Self::InvalidChar => "Název nesmí obsahovat znaky < > : \" / \\ | ? *",
-            Self::ControlChar => "Název nesmí obsahovat řídicí znaky",
-            Self::TrailingDotOrSpace => "Název nesmí končit tečkou ani mezerou",
+            Self::ControlChar => "Název nesmí obsahovat řídicí znaky.",
+            Self::TrailingDotOrSpace => "Název nesmí končit tečkou ani mezerou.",
             Self::ReservedDevice => {
-                "Název je rezervovaný systémovým zařízením (CON, PRN, AUX, NUL, COM0–9, LPT0–9)"
+                "Název je rezervovaný systémovým zařízením (CON, PRN, AUX, NUL, COM0–9, LPT0–9)."
             }
-            Self::TooLong => "Název nesmí být delší než 255 znaků UTF-16",
+            Self::TooLong => "Název nesmí být delší než 255 znaků.",
         };
         f.write_str(msg)
     }

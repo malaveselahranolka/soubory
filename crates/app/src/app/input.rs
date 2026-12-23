@@ -38,6 +38,9 @@ impl App {
             if l.fwd.contains(x, y) {
                 return Hit::Fwd;
             }
+            if l.up.contains(x, y) {
+                return Hit::Up;
+            }
             for (k, v) in l.views.iter().enumerate() {
                 if v.contains(x, y) {
                     return Hit::View(k);
@@ -406,6 +409,7 @@ impl App {
             Hit::SidebarBtn => self.toggle_sidebar(),
             Hit::Back => self.back(),
             Hit::Fwd => self.forward(),
+            Hit::Up => self.up(),
             Hit::View(k) => {
                 self.set_view([View::Icons, View::List, View::Columns, View::Gallery][k])
             }

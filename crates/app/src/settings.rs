@@ -32,6 +32,7 @@ enum Opt {
     Shade,
     Clarity,
     Rows,
+    Up,
     Windows,
     Hidden,
     Protected,
@@ -95,14 +96,15 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
                 }
             }
             v.push(row(Opt::Rows, "Výška řádků", "V seznamu a ve sloupcích.", Ctl::Pick(&["Nízká", "Běžná", "Vysoká"], p.rows as usize)));
+            v.push(row(Opt::Up, "Tlačítko Nahoru v liště", "Vedle šipek Zpět a Vpřed otevře nadřazenou složku.", Ctl::Toggle(p.up_btn)));
             v
         }
         2 => vec![
             row(Opt::Ext, "Zobrazovat přípony souborů", "Například .docx nebo .jpg na konci názvu.", Ctl::Toggle(p.show_ext)),
             row(Opt::Hidden, "Zobrazovat skryté soubory", "", Ctl::Toggle(p.show_hidden)),
-            row(Opt::Protected, "Zobrazovat i chráněné soubory systému", "Jen spolu se skrytými. Windows je potřebují ke své práci.", Ctl::Toggle(p.show_protected)),
+            row(Opt::Protected, "Zobrazovat i chráněné soubory systému", "Jen spolu se skrytými. Windows je potřebuje ke své práci.", Ctl::Toggle(p.show_protected)),
             row(Opt::FoldersFirst, "Složky vždy před soubory", "", Ctl::Toggle(p.folders_first)),
-            row(Opt::AskDelete, "Ptát se před přesunem do koše", "Trvalé smazání se ptá vždy.", Ctl::Toggle(p.ask_delete)),
+            row(Opt::AskDelete, "Ptát se před přesunem do koše", "Před trvalým odstraněním se program zeptá vždy.", Ctl::Toggle(p.ask_delete)),
         ],
         3 => crate::sidebar::OPTIONAL
             .iter()
@@ -110,7 +112,7 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
             .map(|(k, (key, name))| row(Opt::Side(k), name, "", Ctl::Toggle(!p.side_hidden.iter().any(|h| h == key))))
             .collect(),
         _ => vec![
-            row(Opt::Info, "Verze", "", Ctl::Text(env!("CARGO_PKG_VERSION").into())),
+            row(Opt::Info, "Verze", "", Ctl::Text(option_env!("FM_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).into())),
             row(Opt::Releases, "Nové verze", "Soubory samy nic nezjišťují ani nestahují.", Ctl::Button("Zobrazit vydání")),
             row(Opt::Project, "Stránka projektu", "Zdrojový kód a místo, kde nahlásit chybu.", Ctl::Button("Otevřít v prohlížeči")),
             row(Opt::Info, "Licence", "Svobodný software: můžete ho používat, zkoumat, upravovat i šířit.", Ctl::Text("GNU GPL 3".into())),
@@ -192,10 +194,11 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
         Opt::Shade => change(app, |p| p.style.shade = [Shade::System, Shade::Light, Shade::Dark][k]),
         Opt::Clarity => change(app, |p| p.style.clarity = [Clarity::Calm, Clarity::Balanced, Clarity::Clear][k]),
         Opt::Rows => change(app, |p| p.rows = k as u8),
+        Opt::Up => change(app, |p| p.up_btn = !p.up_btn),
         Opt::Windows => crate::shell::open_path(app.hwnd, std::path::Path::new("ms-settings:colors")),
         Opt::Hidden => change(app, |p| p.show_hidden = !p.show_hidden),
         Opt::Protected => {
-            let ask = "Tyto soubory potřebují Windows ke své práci. Když je změníte nebo smažete, počítač se nemusí spustit.\n\nZobrazovat je i tak?";
+            let ask = "Windows tyto soubory potřebuje ke své práci. Když je změníte nebo smažete, počítač se nemusí spustit.\n\nZobrazovat je i tak?";
             if app.prefs.show_protected || crate::win::confirm(app, ask) {
                 change(app, |p| p.show_protected = !p.show_protected)
             }
@@ -603,13 +606,19 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         match &r.ctl {
             Ctl::Pick(labels, cur) => {
                 let rad = t.round(7.0, q.ctl.h);
-                well(c, t, q.ctl, rad);
+                if t.glass.is_some() {
+                    crate::paint::track(c, t, q.ctl);
+                } else {
+                    well(c, t, q.ctl, rad);
+                }
                 for (k, b) in q.parts.iter().enumerate() {
                     let on = k == *cur;
                     let inner = b.inset(2.0, 2.0);
                     let ir = t.round(5.0, inner.h);
-                    if on {
-                        c.round(inner, ir, if hc { t.accent } else if t.is_dark() || t.glass.is_some() { crate::paint::lifted(t) } else { t.card });
+                    if on && t.glass.is_some() {
+                        crate::paint::raised(c, t, inner);
+                    } else if on {
+                        c.round(inner, ir, if hc { t.accent } else if t.is_dark() { crate::paint::lifted(t) } else { t.card });
                         c.round_stroke(inner, ir, t.edge, 0.0);
                     } else if hot(code(i, k)) {
                         c.round(inner, ir, t.hover);
@@ -675,7 +684,7 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
 /// The recessed ground of a button or switch.
 fn well(c: &mut Canvas, t: &Theme, r: Rect, rad: f32) {
     match &t.glass {
-        Some(g) => c.pane(r, rad, g.control, g),
+        Some(g) => crate::paint::capsule(c, t, r, g.control),
         None => {
             c.round(r, rad, t.field);
             c.round_stroke(r, rad, t.edge, 0.0);

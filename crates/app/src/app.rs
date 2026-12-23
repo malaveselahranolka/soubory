@@ -347,6 +347,8 @@ pub enum Hit {
     SidebarBtn,
     Back,
     Fwd,
+    /// The parent folder (Prefs::up_btn).
+    Up,
     View(usize),
     /// The folded view buttons: a menu of the views.
     ViewMenu,
@@ -499,6 +501,8 @@ pub struct Prefs {
     /// Saved searches (Finder's smart folders): text and optional folder scope.
     pub saved: Vec<(String, Option<PathBuf>)>,
     pub style: crate::theme::Style,
+    /// An Up arrow in the toolbar beside Back and Forward.
+    pub up_btn: bool,
     /// Normal (restored) window rect in workspace pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
 }
@@ -520,6 +524,7 @@ impl Default for Prefs {
             favorites: Vec::new(),
             saved: Vec::new(),
             style: Default::default(),
+            up_btn: false,
             window: None,
         }
     }
@@ -702,6 +707,7 @@ impl App {
                 || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
             pick: self.pick.is_some(),
+            up: self.prefs.up_btn,
             glass: self.theme.glass.is_some(),
         });
         if self.lay.preview.is_none() {
@@ -1133,6 +1139,11 @@ impl App {
             self.reload(None);
             self.invalidate();
         }
+    }
+
+    /// Whether there is something above this place (what [`Self::up`] would do).
+    pub fn can_up(&self) -> bool {
+        matches!(self.tab().loc, Loc::Folder(_) | Loc::Shell { .. } | Loc::Search { scope: Some(_), .. })
     }
 
     pub fn up(&mut self) {
@@ -1794,17 +1805,23 @@ pub fn roots_answered(app: &mut App) {
     app.invalidate();
 }
 
+const SLOW: &str = "Síťová místa a zařízení mohou chvíli trvat.";
+
 /// What an empty view says while its listing runs: a disk that spins up or a server that does not
 /// answer is named once it takes long. (title, hint)
 pub fn waiting_text(t: &Tab) -> (&'static str, &'static str) {
-    let Some(p) = t.loc.folder() else { return ("Načítání…", "Síťová místa a zařízení mohou chvíli trvat.") };
+    let Some(p) = t.loc.folder() else {
+        let far = matches!(&t.loc, Loc::Shell { id, .. } if !crate::shellns::is_recycle_bin(id) && crate::shellns::archive_of(id).is_none());
+        return ("Načítání…", if far { SLOW } else { "" });
+    };
     let waited = t.since.map_or(Duration::ZERO, |s| s.elapsed()).max(if t.waiting { fsys::stuck_for(p) } else { Duration::ZERO });
     waiting_for(waited, fsys::is_remote(p))
 }
 
 pub fn waiting_for(waited: Duration, remote: bool) -> (&'static str, &'static str) {
     match (waited.as_secs(), remote) {
-        (0..3, _) => ("Načítání…", "Síťová místa a zařízení mohou chvíli trvat."),
+        (0..3, true) => ("Načítání…", SLOW),
+        (0..3, false) => ("Načítání…", ""),
         (3..20, false) => ("Disk se probouzí…", "Složka se zobrazí, jakmile odpoví. Můžete se také vrátit zpět."),
         (_, false) => ("Jednotka neodpovídá", "Odpojte ji a zkuste ji připojit znovu, nebo se vraťte zpět."),
         (3..20, true) => ("Čeká se na server…", "Složka se zobrazí, jakmile odpoví. Můžete se také vrátit zpět."),
@@ -1848,6 +1865,20 @@ pub(crate) mod tests {
             origin: None,
             sized: false,
             label: None,
+        }
+    }
+
+    #[test]
+    fn up_is_offered_where_it_leads_somewhere() {
+        let bin = crate::shellns::recycle_bin().unwrap();
+        let search = |scope| Loc::Search { text: "a".into(), scope };
+        for loc in [Loc::Computer, Loc::Recents, Loc::Tag(0), Loc::Folder(r"C:\".into()), Loc::Folder(r"X:\a".into()), bin, search(None), search(Some(r"X:\a".into()))] {
+            let mut app = App::new(Loc::Computer);
+            app.offscreen = true;
+            app.tab_mut().loc = loc.clone();
+            let can = app.can_up();
+            app.up();
+            assert_eq!(can, app.tab().loc != loc, "{loc:?}");
         }
     }
 
@@ -2231,5 +2262,16 @@ pub(crate) mod tests {
         let t = |s, remote| waiting_for(Duration::from_secs(s), remote).0;
         assert_eq!([t(1, false), t(4, false), t(30, false)], ["Načítání…", "Disk se probouzí…", "Jednotka neodpovídá"]);
         assert_eq!([t(1, true), t(4, true), t(30, true)], ["Načítání…", "Čeká se na server…", "Server neodpovídá"]);
+        // The network is named only where it is waited for, and no count is claimed yet.
+        let mut app = App::new(Loc::Recents);
+        app.offscreen = true;
+        let bin = crate::shellns::recycle_bin().unwrap();
+        for (loc, hint) in [(Loc::Recents, ""), (bin, ""), (Loc::Folder(r"C:\x".into()), ""), (Loc::Folder(r"\\srv\share".into()), SLOW), (crate::shellns::network().unwrap(), SLOW)] {
+            let t = app.tab_mut();
+            (t.loc, t.loading, t.since, t.waiting) = (loc, true, None, false);
+            t.entries.clear();
+            assert_eq!(waiting_text(app.tab()), ("Načítání…", hint));
+            assert_eq!(crate::paint::status_text(&app), "");
+        }
     }
 }

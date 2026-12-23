@@ -30,7 +30,7 @@ Brief: "sleek, modern, mainly like macOS Finder, with a Windows touch". Finder g
 - Tabs appear between toolbar and card only with ≥2 tabs (Finder).
 - The glass look (Nastavení › Vzhled) keeps this structure and changes the material, see [Glass](#glass-look).
 
-- **Small windows:** the smallest is 420 × 320. Below 600 px the sidebar hides; as the toolbar gets tight the search field becomes an icon, the four view buttons one menu button, and at the smallest width that one goes too (views stay in ⋯). The title always keeps room. In sheets a control that does not fit beside its text goes under it.
+- **Small windows:** the smallest is 420 × 320. Below 600 px the sidebar hides; as the toolbar gets tight the search field becomes an icon, the four view buttons one menu button, and at the smallest width that one goes too (views stay in ⋯). The title always keeps room; in glass it never lies on the sidebar's panel. The optional Up arrow (Nastavení › Vzhled) goes last, below 460 px (480 in glass). In sheets a control that does not fit beside its text goes under it.
 - **Slim bar:** a place with something to do as a whole (Koš, an open archive, a folder that refused access) has one 36 px bar over the list, in the slot of the search scope bar.
 - **Groups** fold by the arrow after their count; the header stays.
 
@@ -59,23 +59,27 @@ Colour moves from the chrome into the content ("Vlastní tvář", chosen 2026-11
 | type colours (`fileicons.rs`) | text #5B6B82 · pdf #D93A40 · doc #2F6FED · sheet #1E8E4E · slides #D9591E · archive #A86D14 · image #0B8584 · audio #9B47EC · video #D63C7C · code/data #6E56CF · disk #475569 · other #7A808A | each mixed 22 % toward white | ≥ 3:1 on the card in both modes (tested) |
 
 ## Glass look
-The user's choice in Nastavení › Vzhled, next to the classic look; both have light and dark. The sidebar and the content float as panels 8 px from every edge with 14 px corners, over the desktop blurred by Windows. Controls are capsules, menus and sheets blur the window under them. `Theme::glassy` replaces only surfaces; ink, accent, tags and type colours are the classic ones.
+The user's choice in Nastavení › Vzhled, next to the classic look; both have light and dark. The sidebar and the content float as panels 8 px from every edge with 14 px corners, over the desktop blurred by Windows. Controls are capsules, menus and sheets blur the window under them. `Theme::glassy` replaces only surfaces; accent, tags and type colours are the classic ones, and so is ink but for `ink3` in dark.
 
 | Token (`theme::Glass`) | Light | Dark | Where |
 |---|---|---|---|
 | `wash` | rgba(232,238,248,.60) | rgba(17,19,27,.66) | over the whole window, under the panels |
-| `panel` | rgba(255,255,255,.52) | rgba(38,41,54,.50) | sidebar |
+| `panel` | rgba(255,255,255,.52) | rgba(38,41,54,.52) | sidebar |
 | `sheet` | rgba(255,255,255,.82) | rgba(22,24,32,.78) | content, dense enough for text over anything |
-| `pop` | rgba(250,251,254,.80) | rgba(34,36,47,.80) | sheets, palette, notes: over the blurred window |
-| `control` | rgba(255,255,255,.55) | rgba(255,255,255,.085) | toolbar capsules, fields |
+| `pop` | rgba(250,251,254,.82) | rgba(34,36,47,.86) | sheets, palette, notes: over the blurred window |
+| `control` | rgba(255,255,255,.55) | rgba(255,255,255,.085) | toolbar capsules, buttons |
+| `field` | rgba(255,255,255,.55) | rgba(6,8,14,.26) | the search field: recessed in dark, its small text needs the contrast |
+| `seam` | rgba(20,30,50,.14) | none | hairline around every capsule: over a bright desktop they are white on white |
 | `rim` | white .95 / .38 / .70 | white .40 / .09 / .20 | a panel's edge: bright corner, sides, far corner |
 | `sheen` | white .34 | white .055 | the top of a panel, fading down |
 | `ground` | #E9F0FB → #CFDAEC | #242838 → #12131A | painted where Windows gives no backdrop |
 | `card`, `chrome` | #FAFBFE, #EDF1F8 | #1D1F29, #262936 | opaque stand-ins, see below |
 
-The alphas are those of "Vyvážená"; "Klidná" is denser and "Čirá" thinner (`wash`, `panel`, `sheet`). Text keeps its contrast over a white and over a black desktop in all three (tested in `theme.rs`).
+The alphas are those of "Vyvážená"; "Klidná" is denser and "Čirá" thinner (`wash`, `panel`, `sheet`). Text keeps 4.5:1 and glyphs 3:1 over a white, black, blue and yellow desktop in all three (every pair is tested in `theme.rs`). `ink3` is .60 in dark glass for that.
 
-- **Backdrop:** Windows' `HostBackdropBrush` in the window's own composition tree (`glass.rs`), not DWM's acrylic, which turns flat grey whenever another window is active. A window at the side therefore stays glass; only its toolbar ink dims.
+- **Controls:** one set of helpers in `paint.rs`: `capsule` (a control's ground), `raised` (the picked tab or segment: brighter, with a small shadow), `track` (a row of segments in a dialog, recessed), `glass_button`. A focus ring follows the capsule.
+
+- **Backdrop:** Windows' `HostBackdropBrush` in the window's own composition tree (`glass.rs`), not DWM's acrylic, which turns flat grey whenever another window is active. A window at the side therefore stays glass; only the glyphs in its toolbar dim, the title does not (nothing weaker is readable over a white desktop).
 - **Fallbacks:** transparency effects off in Windows, Remote Desktop or no compositor: the same panels on `ground`. High contrast: always the classic layout in system colours.
 - **What stays opaque:** text fields (native `EDIT`), file contents and preview handlers, and the whole Quick Look window. A handler paints into a redirected window, and glass behind such a window comes out black as soon as Windows drops the backdrop, so Quick Look wears the opaque stand-ins.
 - **No colour of its own under small parts:** a surface has no single colour here, so nothing may paint "the background" to hide something. Tag dots part with a real gap, names under a pinned group header are clipped.

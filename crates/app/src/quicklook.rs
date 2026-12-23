@@ -149,6 +149,9 @@ impl Ql {
         unsafe {
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const BOOL).cast(), 4);
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&backdrop as *const DWM_SYSTEMBACKDROP_TYPE).cast(), 4);
+            // The opaque stand-ins of glass have a hue: the title bar shares it, where Mica would be grey.
+            let caption = if self.theme.glass.is_some() { crate::win::colorref(self.theme.chrome).0 } else { DWMWA_COLOR_DEFAULT };
+            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_CAPTION_COLOR, (&caption as *const u32).cast(), 4);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }

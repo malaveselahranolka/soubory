@@ -91,6 +91,7 @@ fn parse(app: &mut App, text: &str) {
             "single_click" => app.prefs.single_click = v == "1",
             "rows" => app.prefs.rows = v.parse().ok().filter(|k| *k < 3).unwrap_or(1),
             "open_in_tab" => app.prefs.open_in_tab = v == "1",
+            "up_btn" => app.prefs.up_btn = v == "1",
             "search_here" => app.prefs.search_here = v == "1",
             "start" => app.prefs.start = v.to_string(),
             "side_hidden" => app.prefs.side_hidden = v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
@@ -175,6 +176,7 @@ fn adopt(app: &mut App, new: Prefs) {
     let p = &app.prefs;
     let sidebar = p.side_hidden != old.side_hidden || p.favorites != old.favorites || p.saved != old.saved;
     let rows = p.rows != old.rows;
+    let bar = p.up_btn != old.up_btn;
     crate::fsys::SHOW_PROTECTED.store(p.show_protected, std::sync::atomic::Ordering::Relaxed);
     let list = p.show_hidden != old.show_hidden || p.show_protected != old.show_protected || p.folders_first != old.folders_first;
     if p.style != old.style {
@@ -182,6 +184,9 @@ fn adopt(app: &mut App, new: Prefs) {
     }
     if sidebar {
         app.side_rows = crate::sidebar::build(&app.prefs);
+        app.relayout();
+    }
+    if bar {
         app.relayout();
     }
     if rows {
@@ -263,7 +268,7 @@ fn text(app: &App) -> String {
     );
     let p = &app.prefs;
     s.push_str(&format!(
-        "show_protected={}\nshow_ext={}\nask_delete={}\nsingle_click={}\nrows={}\nopen_in_tab={}\nsearch_here={}\nlook={}\nshade={}\nclarity={}\n",
+        "show_protected={}\nshow_ext={}\nask_delete={}\nsingle_click={}\nrows={}\nopen_in_tab={}\nsearch_here={}\nup_btn={}\nlook={}\nshade={}\nclarity={}\n",
         p.show_protected as u8,
         p.show_ext as u8,
         p.ask_delete as u8,
@@ -271,6 +276,7 @@ fn text(app: &App) -> String {
         p.rows,
         p.open_in_tab as u8,
         p.search_here as u8,
+        p.up_btn as u8,
         if p.style.look == Look::Glass { "glass" } else { "classic" },
         match p.style.shade {
             Shade::System => "system",
@@ -322,6 +328,7 @@ mod tests {
             rows: 2,
             open_in_tab: true,
             search_here: true,
+            up_btn: true,
             start: "recents".into(),
             side_hidden: vec!["tags".into(), "bin".into()],
             favorites: vec![r"C:\a b".into(), r"\\srv\share".into()],
@@ -337,9 +344,9 @@ mod tests {
         assert!(b.prefs == prefs);
         assert_eq!((b.sidebar_w, b.side_pref, b.preview_on), (222.0, false, true));
         // One switch at a time: two that swapped their places in the file would pass above.
-        let switches: [fn(&mut Prefs) -> &mut bool; 8] = [
+        let switches: [fn(&mut Prefs) -> &mut bool; 9] = [
             |p| &mut p.show_hidden, |p| &mut p.show_protected, |p| &mut p.folders_first, |p| &mut p.show_ext,
-            |p| &mut p.ask_delete, |p| &mut p.single_click, |p| &mut p.open_in_tab, |p| &mut p.search_here,
+            |p| &mut p.ask_delete, |p| &mut p.single_click, |p| &mut p.open_in_tab, |p| &mut p.search_here, |p| &mut p.up_btn,
         ];
         for f in switches {
             a.prefs = Prefs::default();

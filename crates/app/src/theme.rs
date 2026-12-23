@@ -75,8 +75,12 @@ pub struct Glass {
     pub sheet: Color,
     /// Menus' and dialogs' tint, over the blurred window.
     pub pop: Color,
-    /// Toolbar capsules, fields and the picked tab.
+    /// Toolbar capsules and buttons.
     pub control: Color,
+    /// The search field: its text is small, so the ground carries more of the contrast.
+    pub field: Color,
+    /// A hairline around light capsules, which over a bright desktop are white on white.
+    pub seam: Color,
     /// The rim's light: at its brightest corner, along the sides, at the far corner.
     pub rim: [Color; 3],
     /// Added at a panel's top edge, fading out downwards.
@@ -153,23 +157,27 @@ impl Theme {
         if self.is_dark() {
             let glass = Glass {
                 wash: rgba(17, 19, 27, k([0.76, 0.66, 0.58])),
-                panel: rgba(38, 41, 54, k([0.62, 0.50, 0.42])),
+                panel: rgba(38, 41, 54, k([0.62, 0.52, 0.48])),
                 sheet: rgba(22, 24, 32, k([0.86, 0.78, 0.70])),
-                pop: rgba(34, 36, 47, 0.80),
+                pop: rgba(34, 36, 47, 0.86),
                 control: w(0.085),
+                field: rgba(6, 8, 14, 0.26),
+                seam: w(0.0),
                 rim: [w(0.40), w(0.09), w(0.20)],
                 sheen: w(0.055),
                 shadow: 0.30,
                 ground: [rgb(0x242838), rgb(0x12131A)],
             };
-            Theme { card: rgb(0x1D1F29), chrome: rgb(0x262936), stripe: w(0.0), hover: w(0.075), press: w(0.12), sel_inactive: w(0.13), glass: Some(glass), ..self }
+            Theme { card: rgb(0x1D1F29), chrome: rgb(0x262936), stripe: w(0.0), ink3: w(0.60), hover: w(0.075), press: w(0.12), sel_inactive: w(0.13), glass: Some(glass), ..self }
         } else {
             let glass = Glass {
                 wash: rgba(232, 238, 248, k([0.72, 0.60, 0.53])),
                 panel: w(k([0.62, 0.52, 0.46])),
                 sheet: w(k([0.88, 0.82, 0.75])),
-                pop: rgba(250, 251, 254, 0.80),
+                pop: rgba(250, 251, 254, 0.82),
                 control: w(0.55),
+                field: w(0.55),
+                seam: rgba(20, 30, 50, 0.14),
                 rim: [w(0.95), w(0.38), w(0.70)],
                 sheen: w(0.34),
                 shadow: 0.13,
@@ -465,13 +473,9 @@ mod tests {
     /// clarity: the glass must never cost legibility.
     #[test]
     fn glass_text_meets_contrast_over_any_desktop() {
-        let over = |c: Color, b: Color| Color {
-            r: c.r * c.a + b.r * (1.0 - c.a),
-            g: c.g * c.a + b.g * (1.0 - c.a),
-            b: c.b * c.a + b.b * (1.0 - c.a),
-            a: 1.0,
-        };
+        use crate::paint::{lifted, over, place_tint};
         let p = AccentPalette::default();
+        let mut bad = Vec::new();
         for base in [Theme::light(&p), Theme::dark(&p)] {
             for clarity in [Clarity::Calm, Clarity::Balanced, Clarity::Clear] {
                 let t = base.clone().glassy(clarity);
@@ -480,25 +484,36 @@ mod tests {
                     let wash = over(g.wash, desktop);
                     let (panel, sheet) = (over(g.panel, wash), over(g.sheet, wash));
                     let name = format!("{:?} {clarity:?} over {desktop:?}", t.mode);
-                    for (what, ink, min) in [("ink", t.ink, 7.0), ("ink2", t.ink2, 4.5), ("ink3", t.ink3, 4.5), ("danger", t.danger, 4.5)] {
-                        let c = contrast(over(ink, sheet), sheet);
-                        assert!(c >= min, "{name}: {what} on the sheet {c:.2}");
-                    }
-                    let c = contrast(over(t.ink, panel), panel);
-                    assert!(c >= 4.5, "{name}: ink on the sidebar {c:.2}");
-                    // Icons need 3:1.
-                    for (what, ink) in [("ink2", t.ink2), ("accent", t.accent_glyph)] {
-                        let c = contrast(over(ink, panel), panel);
-                        assert!(c >= 3.0, "{name}: {what} on the sidebar {c:.2}");
-                    }
-                    let capsule = over(g.control, wash);
-                    let c = contrast(over(t.ink2, capsule), capsule);
-                    assert!(c >= 3.0, "{name}: icons on a capsule {c:.2}");
-                    let c = contrast(over(t.ink, wash), wash);
-                    assert!(c >= 4.5, "{name}: the title {c:.2}");
+                    let mut check = |place: &str, ground: Color, inks: &[(&str, Color, f32)]| {
+                        for (what, ink, min) in inks {
+                            let c = contrast(over(*ink, ground), ground);
+                            if c < *min {
+                                bad.push(format!("{name}: {what} on {place} {c:.2} < {min}"));
+                            }
+                        }
+                    };
+                    // Text needs 4.5:1, glyphs 3:1.
+                    let picked = |ground: Color| over(lifted(&t), over(g.control, ground));
+                    check("the sheet", sheet, &[("ink", t.ink, 7.0), ("ink2", t.ink2, 4.5), ("ink3", t.ink3, 4.5), ("danger", t.danger, 4.5), ("accent", t.accent_glyph, 3.0)]);
+                    check("the picked tab", over(lifted(&t), sheet), &[("ink", t.ink, 4.5)]);
+                    check("an inactive selection", over(t.sel_inactive, sheet), &[("ink", t.ink, 4.5)]);
+                    check("a button on the sheet", over(g.control, sheet), &[("ink", t.ink, 4.5)]);
+                    check("the sidebar", panel, &[("ink", t.ink, 4.5), ("ink2", t.ink2, 3.0), ("ink3", t.ink3, 3.0), ("accent", t.accent_glyph, 3.0)]);
+                    check("the picked place", over(place_tint(&t), panel), &[("ink", t.ink, 4.5), ("accent", t.accent_glyph, 3.0)]);
+                    check("the toolbar", wash, &[("ink", t.ink, 4.5), ("ink2", t.ink2, 3.0)]);
+                    check("a capsule", over(g.control, wash), &[("ink", t.ink, 3.0), ("ink2", t.ink2, 3.0)]);
+                    check("the picked view", picked(wash), &[("ink", t.ink, 3.0)]);
+                    check("the search field", over(g.field, wash), &[("ink", t.ink, 4.5), ("ink2", t.ink2, 4.5)]);
+                    // A dialog lies over whatever the list shows: at worst a photo as bright or as
+                    // dark as the desktop here.
+                    let pop = over(g.pop, desktop);
+                    check("a dialog", pop, &[("ink", t.ink, 7.0), ("ink2", t.ink2, 4.5), ("ink3", t.ink3, 4.5), ("danger", t.danger, 4.5)]);
+                    check("a dialog's button", over(g.control, pop), &[("ink", t.ink, 4.5), ("ink2", t.ink2, 4.5)]);
+                    check("a dialog's picked segment", picked(pop), &[("ink", t.ink, 4.5)]);
                 }
             }
         }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]

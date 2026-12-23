@@ -22,6 +22,7 @@ fn parts(app: &App) -> Vec<Vec<Hit>> {
     let mut bar = vec![Hit::SidebarBtn];
     bar.extend(hist.can_back().then_some(Hit::Back));
     bar.extend(hist.can_forward().then_some(Hit::Fwd));
+    bar.extend((l.up.w > 0.0 && app.can_up()).then_some(Hit::Up));
     // A narrow window folds the views into one button, and an open search covers the rest.
     bar.extend((0..4).map(Hit::View).chain([Hit::ViewMenu, Hit::More]).filter(|h| rect(app, *h).is_some()));
     v.push(bar);
@@ -43,6 +44,7 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
         Hit::SidebarBtn => Some(l.sidebar_btn),
         Hit::Back => Some(l.back),
         Hit::Fwd => Some(l.fwd),
+        Hit::Up => Some(l.up).filter(|r| r.w > 0.0),
         Hit::View(k) => l.views.get(k).copied().filter(|r| r.w > 0.0),
         Hit::ViewMenu => Some(l.view_btn).filter(|r| r.w > 0.0),
         Hit::More => Some(l.more).filter(|r| r.w > 0.0),
@@ -228,7 +230,12 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme) {
         Hit::Crumb(_) | Hit::Tab(_) | Hit::Header(_) => r.inset(1.0, 2.0),
         _ => r.inset(1.0, 1.0),
     };
-    c.round_stroke(r, 6.0, t.focus, 1.5);
+    let (r, rad) = match h {
+        Hit::Tab(k) if t.glass.is_some() => (crate::paint::tab_capsule(rect(app, h).unwrap_or(r), k), 12.5),
+        Hit::Crumb(_) | Hit::Header(_) | Hit::SideRow(_) => (r, 6.0),
+        _ => (r, t.round(6.0, r.h)),
+    };
+    c.round_stroke(r, rad, t.focus, 1.5);
     if side {
         c.pop_clip();
     }

@@ -214,7 +214,7 @@ fn renames_links_and_barriers() {
     assert_eq!(b.tree(), ["b.txt=b", "c.txt=a"]);
     crate::undo::barrier("vložení");
     let note = b.undo();
-    assert_eq!(note, "Nejde vrátit vložení (udělaly to Windows samy). Další Ctrl+Z vrátí přejmenování na „c.txt“.");
+    assert_eq!(note, "Nejde vrátit vložení (udělal to systém Windows sám). Další Ctrl+Z vrátí přejmenování na „c.txt“.");
     b.undo();
     assert_eq!(b.tree(), ["a.txt=a", "b.txt=b"]);
 }

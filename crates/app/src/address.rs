@@ -351,7 +351,9 @@ pub fn field_rect(app: &App) -> Rect {
 
 pub fn edit_rect(app: &App) -> Rect {
     let f = field_rect(app);
-    Rect::new(f.x + 9.0, f.cy() - 9.0, f.w - 18.0, 18.0)
+    // Clear of the capsule's round end in glass.
+    let pad = if app.theme.glass.is_some() { 13.0 } else { 9.0 };
+    Rect::new(f.x + pad, f.cy() - 9.0, f.w - 2.0 * pad, 18.0)
 }
 
 /// Draws the path bar while its text is being edited. False when it is not.

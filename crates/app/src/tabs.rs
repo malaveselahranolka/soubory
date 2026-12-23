@@ -89,6 +89,9 @@ pub fn paint_list(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     if !glass {
         c.vline(b.x, b.y, b.b(), t.edge);
         c.hline(b.x, b.r(), b.b() - 1.0 / c.scale, t.edge);
+    } else {
+        // As high as the capsules.
+        c.vline(b.x, b.y + 5.0, b.b() - 2.0, t.edge);
     }
 }
 

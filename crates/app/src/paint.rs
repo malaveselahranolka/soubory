@@ -14,6 +14,7 @@ pub mod g {
     pub const PANE: Ico = Ico::SidebarSimple;
     pub const BACK: Ico = Ico::ArrowLeft;
     pub const FWD: Ico = Ico::ArrowRight;
+    pub const UP_DIR: Ico = Ico::ArrowUp;
     pub const MORE: Ico = Ico::DotsThree;
     pub const SEARCH: Ico = Ico::MagnifyingGlass;
     // The caption buttons stay Segoe: they are Windows' own.
@@ -189,24 +190,58 @@ pub fn lifted(t: &Theme) -> Color {
     Color { r: 1.0, g: 1.0, b: 1.0, a: if t.is_dark() { 0.15 } else { 0.78 } }
 }
 
+/// A control's ground in the glass look: a capsule whose edge shows over anything. Nothing in the
+/// classic look.
+pub fn capsule(c: &mut Canvas, t: &Theme, r: Rect, tint: Color) {
+    let Some(g) = &t.glass else { return };
+    c.pane(r, r.h / 2.0, tint, g);
+    c.round_stroke(r.snap(c.scale), r.h / 2.0, g.seam, 0.0);
+}
+
+/// The picked tab or segment in the glass look.
+pub fn raised(c: &mut Canvas, t: &Theme, r: Rect) {
+    let Some(g) = &t.glass else { return };
+    c.glow(r, r.h / 2.0, 3.0, g.shadow * 2.0);
+    capsule(c, t, r, lifted(t));
+}
+
+/// The ground of a row of segments in a dialog: recessed, so that the picked one stands out.
+pub fn track(c: &mut Canvas, t: &Theme, r: Rect) {
+    let Some(g) = &t.glass else { return };
+    capsule(c, t, r, if t.is_dark() { g.control } else { t.field });
+}
+
+/// A button in a dialog or a bar of the glass look.
+pub fn glass_button(c: &mut Canvas, t: &Theme, r: Rect, hot: bool, down: bool) {
+    let Some(g) = &t.glass else { return };
+    capsule(c, t, r, g.control);
+    if hot {
+        c.round(r, r.h / 2.0, if down { t.press } else { t.hover });
+    }
+}
+
 fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
     let l = &app.lay;
     if let Some(g) = &t.glass {
         // A folded search sits right beside ⋯ and the view button: one capsule for them.
         let right = if l.search_icon { if l.view_btn.w > 0.0 { l.view_btn } else { l.more }.union(&l.search) } else { l.more };
-        for r in [l.back.union(&l.fwd), right].into_iter().filter(|r| r.w > 0.0) {
-            c.pane(r, r.h / 2.0, g.control, g);
+        for r in [l.back.union(if l.up.w > 0.0 { &l.up } else { &l.fwd }), right].into_iter().filter(|r| r.w > 0.0) {
+            capsule(c, t, r, g.control);
         }
     }
     button(app, c, t, l.sidebar_btn, Hit::SidebarBtn, g::PANE, true);
     let tab = app.tab();
     button(app, c, t, l.back, Hit::Back, g::BACK, tab.hist.can_back());
     button(app, c, t, l.fwd, Hit::Fwd, g::FWD, tab.hist.can_forward());
+    if l.up.w > 0.0 {
+        button(app, c, t, l.up, Hit::Up, g::UP_DIR, app.can_up());
+    }
     c.text(
         &tab.loc.title(),
         l.title,
         Font::Title,
-        if app.active { t.ink } else { t.ink2 },
+        // On glass only the full ink is readable over any desktop.
+        if app.active || t.glass.is_some() { t.ink } else { t.ink2 },
         Align::Start,
     );
 
@@ -214,7 +249,7 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
     if l.view_btn.w > 0.0 {
         let k = [View::Icons, View::List, View::Columns, View::Gallery].iter().position(|v| *v == tab.view);
         if let (Some(g), false) = (&t.glass, l.search_icon) {
-            c.pane(l.view_btn, l.view_btn.h / 2.0, g.control, g);
+            capsule(c, t, l.view_btn, g.control);
         }
         // Tiles has no glyph of its own: the grid's.
         button(app, c, t, l.view_btn, Hit::ViewMenu, glyphs[k.unwrap_or(0)], true);
@@ -270,7 +305,7 @@ fn view_switcher(app: &App, c: &mut Canvas, t: &Theme, glyphs: [crate::phosphor:
     let l = &app.lay;
     let seg = l.views[0].union(&l.views[3]);
     match &t.glass {
-        Some(g) => c.pane(seg, seg.h / 2.0, g.control, g),
+        Some(g) => capsule(c, t, seg, g.control),
         None => c.round(seg, 7.0, t.field),
     }
     let cur = match app.tab().view {
@@ -288,8 +323,8 @@ fn view_switcher(app: &App, c: &mut Canvas, t: &Theme, glyphs: [crate::phosphor:
         .enumerate()
     {
         let inner = r.inset(2.0, 2.0);
-        if let (true, Some(g)) = (k == cur, &t.glass) {
-            c.pane(inner, inner.h / 2.0, lifted(t), g);
+        if k == cur && t.glass.is_some() {
+            raised(c, t, inner);
         } else if k == cur {
             let fill = if t.is_dark() {
                 Color {
@@ -317,8 +352,8 @@ fn search_field(app: &App, c: &mut Canvas, t: &Theme) {
     let rad = t.round(6.0, l.search.h);
     match &t.glass {
         // An open field is as solid as the text box in it.
-        Some(g) if !crate::win::search_active(app) => c.pane(l.search, rad, g.control, g),
-        _ => c.round(l.search, rad, over(t.field, t.chrome)),
+        Some(g) if !crate::win::search_active(app) => capsule(c, t, l.search, g.field),
+        _ => c.round(l.search, rad, crate::win::field_ground(t, t.chrome)),
     }
     let edge = if app.focus == Focus::Search {
         t.focus
@@ -333,10 +368,11 @@ fn search_field(app: &App, c: &mut Canvas, t: &Theme) {
             if app.focus == Focus::Search { 1.5 } else { 0.0 },
         );
     }
-    c.icon(g::SEARCH, crate::phosphor::Weight::Bold, l.search.left(30.0), 14.0, t.ink3);
+    let quiet = if t.glass.is_some() { t.ink2 } else { t.ink3 };
+    c.icon(g::SEARCH, crate::phosphor::Weight::Bold, l.search.left(30.0), 14.0, quiet);
     if !crate::win::search_active(app) {
         let (txt, ink) = if app.search_text.is_empty() {
-            ("Hledat", t.ink3)
+            ("Hledat", quiet)
         } else {
             (app.search_text.as_str(), t.ink)
         };
@@ -462,10 +498,12 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     let pills = scope_pills(app, c);
     *app.scope_rects.borrow_mut() = pills.iter().map(|p| p.0).collect();
     for (k, (r, label, on)) in pills.iter().enumerate() {
-        if *on {
+        if *on && t.glass.is_some() {
+            raised(c, t, *r);
+        } else if *on {
             c.round(*r, 6.0, if t.mode == Mode::HighContrast { t.accent } else { t.pill });
         } else if app.hover == Hit::Scope(k) {
-            c.round(*r, 6.0, t.hover);
+            c.round(*r, t.round(6.0, r.h), t.hover);
         }
         let ink = if *on && t.mode == Mode::HighContrast { t.on_accent } else if *on { t.ink } else { t.ink2 };
         if k + 1 == pills.len() {
@@ -555,6 +593,12 @@ fn side_tint(t: &Theme) -> Color {
     }
 }
 
+/// The selected place's glass. In light the tint lies on brighter glass; in dark that would take
+/// the contrast from the accent icon on it.
+pub fn place_tint(t: &Theme) -> Color {
+    if t.is_dark() { side_tint(t) } else { over_glass(side_tint(t), lifted(t)) }
+}
+
 /// How full a drive is, `u` 0..=1; red when nearly full, as in Explorer.
 fn drive_bar(c: &mut Canvas, t: &Theme, bar: Rect, u: f32, ink: Color, selected: bool) {
     let (track, fill) = if t.mode == Mode::HighContrast {
@@ -583,7 +627,7 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
         let selected = side_selected(app, row);
         let hover = app.hover == Hit::SideRow(k);
         if let (true, Some(g)) = (selected && matches!(row, Row::Item { .. }), &t.glass) {
-            c.pane(r, 8.0, over_glass(side_tint(t), lifted(t)), g);
+            c.pane(r, 8.0, place_tint(t), g);
         } else if selected {
             c.round(r, 6.0, side_tint(t));
         } else if hover && matches!(row, Row::Item { .. } | Row::Tag(_)) {
@@ -728,17 +772,22 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     c.hline(plus.x, plus.r(), plus.b() - 1.0 / c.scale, t.edge);
 }
 
+/// The capsule drawn for tab `k` in its slot of the glass look's strip.
+pub fn tab_capsule(slot: Rect, k: usize) -> Rect {
+    let first = k == 0;
+    Rect::new(slot.x + if first { 6.0 } else { 2.0 }, slot.y + 5.0, slot.w - if first { 8.0 } else { 4.0 }, slot.h - 7.0)
+}
+
 /// The glass look's tabs: capsules on the content panel, the picked one lifted.
 fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
-    let Some(g) = &t.glass else { return };
     let (rects, plus) = tab_rects(app, r);
     let clipped = crate::tabs::clip(app, c, r);
     for (k, tr) in crate::tabs::shown(app, &rects) {
-        let cap = Rect::new(tr.x + if k == 0 { 6.0 } else { 2.0 }, tr.y + 5.0, tr.w - if k == 0 { 8.0 } else { 4.0 }, tr.h - 7.0);
+        let cap = tab_capsule(*tr, k);
         let active = k == app.cur;
         let hot = app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k);
         if active {
-            c.pane(cap, cap.h / 2.0, lifted(t), g);
+            raised(c, t, cap);
         } else if hot {
             c.round(cap, cap.h / 2.0, t.hover);
         }
@@ -1017,7 +1066,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                     let mask = crate::tags::mask(&app.tab().path_of(i));
                     if mask != 0 {
                         let bg = if selected { sel_fill } else if odd { over(t.stripe, t.card) } else { t.card };
-                        tag_dots(c, mask, cell.x + 18.0 + 6.0 * (mask.count_ones() as f32 - 1.0), r.cy(), bg);
+                        tag_dots(c, mask, cell.x + 18.0 + 6.0 * (mask.count_ones() as f32 - 1.0), r.cy(), t.ring(bg));
                     }
                 }
                 Col::Location => {
@@ -1108,7 +1157,7 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
         (Some(err), _) => (
             g::WARN,
             err.clone(),
-            "Zkuste to znovu (F5), nebo se vraťte zpět.".to_string(),
+            crate::placebar::hint(app).unwrap_or_else(|| "Zkuste to znovu (F5), nebo se vraťte zpět.".into()),
         ),
         (None, Loc::Search { text, .. }) if text.is_empty() => (
             g::SEARCH,
@@ -1210,7 +1259,10 @@ pub fn tiles_parts(app: &App, i: usize) -> (Rect, Rect) {
     let r = app.tile_rect(i).inset(4.0, 3.0);
     let icon = Rect::new(r.x + 8.0, r.cy() - 24.0, 48.0, 48.0);
     let x = icon.r() + 10.0;
-    (icon, Rect::new(x, r.cy() - 27.0, (r.r() - 10.0 - x).max(0.0), 18.0))
+    // Name, kind and size as one block beside the icon; a folder has only the first two.
+    let sized = app.tab().entries.get(i).is_some_and(|e| e.size_known() || drive_of(app, e).is_some());
+    let lines = if sized { 3.0 } else { 2.0 };
+    (icon, Rect::new(x, r.cy() - 9.0 * lines, (r.r() - 10.0 - x).max(0.0), 18.0))
 }
 
 /// A drive in "Tento počítač" whose room is known.
@@ -1639,8 +1691,8 @@ pub fn status_text(app: &App) -> String {
     let tab = app.tab();
     let n = tab.entries.len();
     let sel = tab.sel.count();
-    // Nothing is known about a folder that is still being listed or failed: not even "0 položek".
-    if n == 0 && tab.loc.folder().is_some() && (tab.loading || tab.error.is_some()) {
+    // Nothing is known about a place that is still being listed or failed: not even "0 položek".
+    if n == 0 && (tab.loading || tab.error.is_some()) {
         return String::new();
     }
     let items = |n: usize| match n {
@@ -1706,6 +1758,20 @@ pub fn menu_point_for_focus(app: &App) -> POINT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tile_centres_the_lines_it_has() {
+        let mut app = App::new(Loc::Recents);
+        app.offscreen = true;
+        app.tab_mut().view = View::Tiles;
+        let (mut dir, file) = (crate::app::tests::test_entry("a"), crate::app::tests::test_entry("b"));
+        (dir.is_dir, dir.size) = (true, 0);
+        app.tab_mut().entries = vec![dir, file];
+        for (i, lines) in [(0, 2.0), (1, 3.0)] {
+            let (icon, name) = tiles_parts(&app, i);
+            assert_eq!(name.y + 9.0 * lines, icon.cy(), "{i}");
+        }
+    }
 
     #[test]
     fn places_and_tags_are_hit_where_they_are_drawn() {

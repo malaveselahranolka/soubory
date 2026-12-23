@@ -1,7 +1,7 @@
 //! The window's text fields: search, path, rename, batch rename and palette as child EDITs.
 use super::*;
 
-pub(super) fn colorref(c: crate::theme::Color) -> COLORREF {
+pub fn colorref(c: crate::theme::Color) -> COLORREF {
     COLORREF(
         (c.r * 255.0).round() as u32
             | (((c.g * 255.0).round() as u32) << 8)
@@ -64,18 +64,24 @@ pub(super) fn edit_rect(app: &App, kind: EditKind, index: usize) -> crate::geom:
     }
 }
 
-/// A field's text box ground on the path bar: solid, for the text box cannot be see-through.
+/// A text field's ground on `base`: solid, for the text box in it cannot be see-through. Dark
+/// glass recesses it, as the search field at rest.
+pub fn field_ground(t: &crate::theme::Theme, base: crate::theme::Color) -> crate::theme::Color {
+    paint::over(t.glass.as_ref().filter(|_| t.is_dark()).map_or(t.field, |g| g.field), base)
+}
+
 pub fn address_ground(t: &crate::theme::Theme) -> crate::theme::Color {
-    paint::over(t.field, if t.glass.is_some() { t.chrome } else { t.card })
+    field_ground(t, if t.glass.is_some() { t.chrome } else { t.card })
 }
 
 fn edit_colors(app: &App, kind: EditKind) -> (COLORREF, COLORREF) {
     let t = &app.theme;
     let bg = match kind {
-        EditKind::Search => paint::over(t.field, t.chrome),
+        EditKind::Search => field_ground(t, t.chrome),
         EditKind::Path => address_ground(t),
+        EditKind::Palette if t.glass.is_some() => field_ground(t, t.card),
         EditKind::Rename | EditKind::Palette => t.card,
-        EditKind::BatchA | EditKind::BatchB => paint::over(t.field, t.card),
+        EditKind::BatchA | EditKind::BatchB => field_ground(t, t.card),
     };
     (colorref(bg), colorref(t.ink))
 }

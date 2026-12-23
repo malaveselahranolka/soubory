@@ -59,6 +59,12 @@ fn acts(app: &App) -> Vec<(Act, &'static str)> {
     }
 }
 
+/// Under a folder that did not open: what the button above does about it.
+pub fn hint(app: &App) -> Option<String> {
+    let (_, label) = *acts(app).first()?;
+    error(app).map(|_| format!("Zkuste tlačítko „{label}“ nahoře."))
+}
+
 /// On a network drive Windows remembers but has not connected.
 fn gone(p: &Path) -> bool {
     p.ancestors().last().is_some_and(|root| crate::devices::gone(root).is_some())
@@ -85,10 +91,15 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
         let r = Rect::new(x, bar.cy() - 12.0, c.measure(label, Font::Small) + 24.0, 24.0);
         x = r.r() + 8.0;
         let on = enabled(app, a);
-        if on && app.hover == Hit::Scope(k) {
+        let hot = on && app.hover == Hit::Scope(k);
+        if t.glass.is_some() {
+            crate::paint::glass_button(c, t, r, hot, app.pressed == Hit::Scope(k));
+        } else if hot {
             c.round(r, 6.0, if t.mode == Mode::HighContrast { t.accent } else { t.hover });
         }
-        c.round_stroke(r, 6.0, t.edge, 0.0);
+        if t.glass.is_none() {
+            c.round_stroke(r, 6.0, t.edge, 0.0);
+        }
         let ink = match (on, t.mode == Mode::HighContrast && app.hover == Hit::Scope(k)) {
             (true, true) => t.on_accent,
             (true, false) => t.ink,
@@ -299,6 +310,8 @@ mod tests {
         let mut with = |code: i32, p: &str| {
             app.tab_mut().loc = Loc::Folder(p.into());
             failed(&mut app, &std::io::Error::from_raw_os_error(code));
+            // The text under the error names the button, when there is one.
+            assert_eq!(hint(&app), acts(&app).first().map(|a| format!("Zkuste tlačítko „{}“ nahoře.", a.1)));
             acts(&app).first().map(|a| a.0)
         };
         assert_eq!(with(5, r"\\nas\data"), Some(Act::SignIn));
