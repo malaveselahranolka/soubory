@@ -1649,10 +1649,7 @@ pub fn status_text(app: &App) -> String {
         _ => format!("{n} položek"),
     };
     let base = if sel > 0 {
-        // Added up once: every frame and every move over the status bar comes here.
-        let (rev, sum) = app.picked_sum.get();
-        let bytes = if rev == tab.sel.rev() { sum } else { picked_bytes(tab) };
-        app.picked_sum.set((tab.sel.rev(), bytes));
+        let bytes = picked_size(app);
         if bytes > 0 {
             format!("Vybráno {sel} z {n}, {}", fsys::format_size(bytes))
         } else {
@@ -1667,7 +1664,16 @@ pub fn status_text(app: &App) -> String {
     }
 }
 
-/// What the selected items take together.
+/// What the selected items take together. Added up once: every frame and every move over the
+/// status bar comes here.
+pub fn picked_size(app: &App) -> u64 {
+    let tab = app.tab();
+    let (rev, sum) = app.picked_sum.get();
+    let bytes = if rev == tab.sel.rev() { sum } else { picked_bytes(tab) };
+    app.picked_sum.set((tab.sel.rev(), bytes));
+    bytes
+}
+
 fn picked_bytes(tab: &crate::app::Tab) -> u64 {
     let picked = tab.sel.indices();
     let full = |i: usize| tab.entries[i].full.as_deref();

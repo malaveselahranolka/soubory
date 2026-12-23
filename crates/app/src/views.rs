@@ -865,6 +865,7 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
         let exact = if e.size < 1024 { size } else { format!("{size} ({} {})", group_digits(e.size), fsys::bytes_word(e.size)) };
         rows.push((if crate::facts::drive(path).is_some() { "Kapacita" } else { "Velikost" }, exact));
     }
+    rows.extend(crate::media::facts(app, path, e));
     if let Some(free) = crate::facts::free(path) {
         rows.push(("Volné místo", fsys::format_size(free)));
     }
@@ -904,13 +905,39 @@ fn group_digits(n: u64) -> String {
     out
 }
 
-/// Inspector pane (Ctrl+Shift+P): the focused item, or the current folder.
+/// Several items at once: the first of them as a pile, their number and what they take together.
+fn picked_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
+    app.pane.clear();
+    (app.preview_scroll, app.preview_h, app.preview_top) = (0.0, 0.0, 0.0);
+    let inner = r.inset(20.0, 20.0);
+    if inner.w < 60.0 {
+        return;
+    }
+    let tab = app.tab();
+    let n = tab.sel.count();
+    let pile: Vec<(PathBuf, Entry)> = tab.sel.indices().into_iter().take(3).map(|i| (tab.path_of(i), tab.entries[i].clone())).collect();
+    let img = inner.top((inner.w * 0.8).min(inner.h * 0.5).min(320.0));
+    let side = (img.w.min(img.h) - 48.0).clamp(32.0, 160.0);
+    let mid = (pile.len() - 1) as f32 / 2.0;
+    for (k, (p, e)) in pile.iter().enumerate().rev() {
+        big_preview(app, c, t, img.center(side, side).offset((k as f32 - mid) * 24.0, (mid - k as f32) * 16.0), p, e);
+    }
+    let y = img.b() + 16.0;
+    c.text(&fsys::format_count(n), Rect::new(inner.x, y, inner.w, 22.0), Font::BodyStrong, t.ink, Align::Center);
+    let bytes = crate::paint::picked_size(app);
+    if bytes > 0 {
+        c.text(&fsys::format_size(bytes), Rect::new(inner.x, y + 24.0, inner.w, 18.0), Font::Small, t.ink2, Align::Center);
+    }
+}
+
+/// Inspector pane (Ctrl+Shift+P): the focused item, all selected ones, or the current folder.
 pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
     c.vline(r.x, r.y, r.b(), t.edge);
     c.push_clip(r);
     let tab = app.tab();
     let item = tab.sel.focus.filter(|&f| tab.sel.is(f)).or(tab.sel.first()).map(|i| (tab.path_of(i), tab.entries[i].clone()));
     match item {
+        Some(_) if tab.sel.count() > 1 => picked_card(app, c, t, r),
         Some((path, e)) => preview_card(app, c, t, r, &path, &e, false),
         None => {
             if let Some(dir) = tab.loc.folder().map(Path::to_path_buf) {
@@ -935,6 +962,7 @@ pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
             }
         }
     }
+    crate::media::ask(app);
     c.pop_clip();
 }
 
