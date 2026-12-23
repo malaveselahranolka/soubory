@@ -103,14 +103,14 @@ pub fn label(p: &Path, e: &Entry, prop: Prop) -> String {
     known(p, e).map_or_else(String::new, |i| shown(&i, prop))
 }
 
-fn lines(i: &Info) -> Vec<(&'static str, String)> {
+fn lines(i: &Info, date: fn(u64) -> String) -> Vec<(&'static str, String)> {
     let all = [(Prop::Song, "Skladba"), (Prop::Artist, "Interpret"), (Prop::Album, "Album"), (Prop::Length, "Délka"), (Prop::Dimensions, "Rozměry"), (Prop::Taken, "Pořízeno")];
-    all.into_iter().map(|(p, name)| (name, shown(i, p))).filter(|l| !l.1.is_empty()).collect()
+    all.into_iter().map(|(p, name)| (name, if p == Prop::Taken && i.taken != 0 { date(i.taken) } else { shown(i, p) })).filter(|l| !l.1.is_empty()).collect()
 }
 
 /// Lines for a file's tip, from what has been read.
 pub fn tip(p: &Path, e: &Entry) -> Vec<String> {
-    known(p, e).map_or(Vec::new(), |i| lines(&i).into_iter().map(|(name, s)| format!("{name}: {s}")).collect())
+    known(p, e).map_or(Vec::new(), |i| lines(&i, fsys::format_date).into_iter().map(|(name, s)| format!("{name}: {s}")).collect())
 }
 
 /// The preview's rows; none until the file has been read (it is then painted again).
@@ -119,8 +119,8 @@ pub fn facts(app: &App, p: &Path, e: &Entry) -> Vec<(&'static str, String)> {
         return Vec::new();
     }
     match known(p, e) {
-        Some(i) => lines(&i),
-        None if app.offscreen => lines(&read(p)),
+        Some(i) => lines(&i, fsys::format_date_long),
+        None if app.offscreen => lines(&read(p), fsys::format_date_long),
         None => {
             WANTED.with(|w| w.borrow_mut().push((p.to_path_buf(), e.modified)));
             Vec::new()

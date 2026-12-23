@@ -640,8 +640,6 @@ fn begin(app: &mut App, from: Loc, text: String, scope: Option<PathBuf>) {
     t.groups.clear();
     t.scroll = 0.0;
     crate::views::reset_columns(app);
-    // The place's own changes no longer list anything: each would run the search again.
-    crate::win::watch_current(app);
     app.relayout();
     run(app);
 }
@@ -946,6 +944,8 @@ pub fn run(app: &mut App) {
     let Loc::Search { text, scope } = app.tab().loc.clone() else {
         return;
     };
+    // The folder shown before is watched no longer: each change in it would run this again.
+    crate::win::watch_current(app);
     // The old one is cancelled, whatever comes next.
     app.tab_mut().find.running = None;
     if app.offscreen {
