@@ -14,6 +14,9 @@ pub enum Target {
     Open { loc: Loc, select: Option<String> },
     /// A place only Explorer shows (Control Panel, a library): Explorer gets these arguments.
     Explorer(String),
+    /// Whoever knows what this is (a server, a sleeping disk) has not answered yet: a window opens
+    /// first and its address field looks on.
+    Later(String),
     /// Nothing there: what to tell the user.
     Missing(String),
 }
@@ -72,13 +75,18 @@ pub fn parse(raw: &str, cwd: &Path) -> Target {
 
 /// [`parse`] that does not wait for a disk or server that is slow to answer: the folder opens as
 /// it was named, and its listing (which has its own guard) shows "Načítání…" and then an error.
+/// What only the shell can look up is [`Target::Later`].
 pub fn parse_soon(raw: &str, cwd: &Path) -> Target {
-    let named = item(raw).ok().and_then(|(s, select)| {
-        let x = crate::win::expand_env(&s);
-        let p = if x.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("file:")) { from_url(&x)? } else { PathBuf::from(x) };
-        p.is_absolute().then(|| open_path(p.components().collect(), select))
-    });
-    let Some(named) = named else { return parse(raw, cwd) };
+    let Some((s, select)) = item(raw).ok().filter(|i| !i.0.trim().is_empty()) else { return parse(raw, cwd) };
+    let x = crate::win::expand_env(&s);
+    let path = if x.get(..5).is_some_and(|h| h.eq_ignore_ascii_case("file:")) { from_url(&x) } else { Some(PathBuf::from(&x)) }.filter(|p| p.is_absolute());
+    // The shell's own places wait for no server, only for the shell to start.
+    let limit = if path.is_some() || is_server(&x) { 400 } else { 2000 };
+    let late = match path {
+        // An archive is not a folder to list: it shows in its own.
+        Some(p) => open_path(p.components().collect(), select || crate::open::archive_type(&p)),
+        None => Target::Later(s),
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let (raw, cwd) = (raw.to_string(), cwd.to_path_buf());
     std::thread::spawn(move || unsafe {
@@ -89,7 +97,7 @@ pub fn parse_soon(raw: &str, cwd: &Path) -> Target {
             CoUninitialize();
         }
     });
-    rx.recv_timeout(std::time::Duration::from_millis(400)).unwrap_or(named)
+    rx.recv_timeout(std::time::Duration::from_millis(limit)).unwrap_or(late)
 }
 
 /// The place a command line names and whether it is to be selected in its folder; Err: Explorer's.
@@ -151,14 +159,12 @@ fn resolve(s: &str, cwd: &Path, select: bool, raw: &str) -> Target {
     }
     // The name as given first: a folder can really be called `%APPDATA%`.
     if let Some(p) = existing(s, cwd) {
-        let file = p.is_file();
-        return open_path(p, select || file);
+        return found(p, select);
     }
     let x = crate::win::expand_env(s);
     if x != s {
         if let Some(p) = existing(&x, cwd) {
-            let file = p.is_file();
-            return open_path(p, select || file);
+            return found(p, select);
         }
     }
     let t = shell_place(&x, select, raw);
@@ -171,6 +177,16 @@ fn resolve(s: &str, cwd: &Path, select: bool, raw: &str) -> Target {
         }
     }
     t
+}
+
+/// Something on a disk: a folder opens, a file shows selected in its own.
+fn found(p: PathBuf, select: bool) -> Target {
+    let file = p.is_file();
+    // An archive is a folder too: this is how Explorer opens one from the desktop or a browser.
+    if file && !select && crate::open::archive_type(&p) && let Some(loc) = crate::open::as_folder(&p) {
+        return Target::Open { loc, select: None };
+    }
+    open_path(p, select || file)
 }
 
 /// `s` as an existing file-system path (relative to `cwd`, a `file:` URL, a bare drive).
@@ -221,8 +237,7 @@ pub fn shell_place(s: &str, select: bool, raw: &str) -> Target {
         return Target::Missing(format!("Umístění „{s}“ neexistuje."));
     };
     if let Some(p) = fs_path(&id) {
-        let file = p.is_file();
-        return open_path(p, select || file);
+        return found(p, select);
     }
     let named = crate::shellns::parsing_name(&id).filter(|_| raw.is_empty()).map(|n| format!("\"{n}\""));
     let raw = named.as_deref().unwrap_or(raw);
@@ -246,6 +261,14 @@ pub fn shell_place(s: &str, select: bool, raw: &str) -> Target {
 }
 
 fn parse_name(s: &str) -> Option<ShellId> {
+    // Debug builds: FM_FAKE_SERVER=5000, every server is off and says so after so many ms.
+    if cfg!(debug_assertions)
+        && is_server(s)
+        && let Some(ms) = std::env::var("FM_FAKE_SERVER").ok().and_then(|v| v.parse().ok())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        return None;
+    }
     let w = wide(s);
     let mut p: *mut ITEMIDLIST = std::ptr::null_mut();
     unsafe {
@@ -257,6 +280,11 @@ fn parse_name(s: &str) -> Option<ShellId> {
         ILFree(Some(p));
         Some(id)
     }
+}
+
+/// `\\server`: a name only a server on the network can answer for.
+fn is_server(s: &str) -> bool {
+    s.starts_with(r"\\")
 }
 
 fn fs_path(id: &ShellId) -> Option<PathBuf> {
@@ -337,6 +365,32 @@ mod tests {
         assert_eq!(existing(r"//Windows", cwd), None);
         // Unknown switches go to Explorer as they are.
         assert_eq!(parse("/idlist,:1:2", cwd), Target::Explorer("/idlist,:1:2".into()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// `FM_FAKE_SERVER`: no server is asked, it only takes as long.
+    #[test]
+    fn a_silent_server_does_not_hold_the_window() {
+        unsafe { std::env::set_var("FM_FAKE_SERVER", "5000") };
+        let t = std::time::Instant::now();
+        assert_eq!(parse_soon(r"\\nikde", Path::new(r"C:\")), Target::Later(r"\\nikde".into()));
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+        assert_eq!(parse_soon(r"C:\", Path::new(r"C:\")), open(r"C:\", None));
+    }
+
+    #[test]
+    fn an_archive_opens_and_is_selected_only_when_asked() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let d = std::env::temp_dir().join(format!("fm-target-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // An empty archive: the end record alone.
+        std::fs::write(d.join("a.zip"), [&b"PK\x05\x06"[..], &[0; 18]].concat()).unwrap();
+        let zip = d.join("a.zip").display().to_string();
+        let t = parse(&format!("\"{zip}\""), Path::new(r"C:\"));
+        assert!(matches!(&t, Target::Open { loc: Loc::Shell { name, .. }, select: None } if name == "a.zip"), "{t:?}");
+        assert_eq!(parse(&format!("/select,\"{zip}\""), Path::new(r"C:\")), open(&d.to_string_lossy(), Some("a.zip")));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

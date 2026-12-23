@@ -2,8 +2,8 @@
 //!
 //! Some apps start `explorer.exe /select,<file>` or `explorer.exe <folder>` directly, which no
 //! registry verb can redirect. While HKCU\Software\fm "Redirect" names an existing fm.exe, each
-//! Explorer window is decided once, when it is first shown: a file-system folder (or This PC,
-//! Recycle Bin, Network) opens in fm and the Explorer window is closed; anything else stays.
+//! Explorer window is decided once, when it is first shown: a file-system folder (or an archive, This
+//! PC, Recycle Bin, Network) opens in fm and the Explorer window is closed; anything else stays.
 //! Windows already open when the watcher starts, shown while Redirect is off, or opened from an
 //! Explorer window the user kept (Ctrl+N, a torn-off tab) are never touched.
 //!
@@ -264,6 +264,8 @@ fn has_visible_entry(dir: &str) -> bool {
 #[derive(Debug, PartialEq)]
 enum Folder {
     Fs(String),
+    /// The file of an archive Explorer shows as a folder.
+    Archive(String),
     Shell(&'static str),
     Other,
 }
@@ -273,6 +275,7 @@ fn replace(p: &Pending, app: &IWebBrowserApp, folder: Folder, selection: Option<
     let Some(fm) = redirect_target() else { return };
     let cmd = match &folder {
         Folder::Fs(dir) => command_line(&fm, dir, selection.as_deref()),
+        Folder::Archive(file) => command_line(&fm, file, None),
         Folder::Shell(target) => command_line(&fm, target, None),
         Folder::Other => return log("explorer: not a file-system folder, left alone"),
     };
@@ -419,10 +422,13 @@ fn folder_of(view: &IFolderView) -> Option<Folder> {
 
 /// What fm should open for an absolute PIDL whose folder object has class `class`.
 fn classify(pidl: *const ITEMIDLIST, class: &GUID) -> Folder {
-    // SHGetNameFromIDList is SHGetPathFromIDListW without the MAX_PATH limit; a .zip "folder" has a
-    // file path, so require a real directory.
-    let dir = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) }.ok().and_then(take).filter(|d| Path::new(d).is_dir());
-    match dir {
+    // SHGetNameFromIDList is SHGetPathFromIDListW without the MAX_PATH limit. An archive has a file's
+    // path; a folder inside it has a path too, but nothing is there.
+    let path = unsafe { SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH) }.ok().and_then(take);
+    if let Some(p) = path.as_ref().filter(|p| is_archive(Path::new(p))) {
+        return Folder::Archive(p.clone());
+    }
+    match path.filter(|d| Path::new(d).is_dir()) {
         // The plain file-system folder, or a known folder's own view of its directory (the Desktop
         // root, the profile). Any other class on a directory shows something else: Fonts, God Mode,
         // desktop.ini junctions. Fonts is a known folder, so it is excluded by name.
@@ -430,6 +436,12 @@ fn classify(pidl: *const ITEMIDLIST, class: &GUID) -> Folder {
         Some(_) => Folder::Other,
         None => SHELL_TARGETS.iter().find(|(id, _)| is_known(pidl, id)).map_or(Folder::Other, |(_, t)| Folder::Shell(t)),
     }
+}
+
+/// What fm opens as a folder when it is named (open::archive_type in crates/app).
+fn is_archive(p: &Path) -> bool {
+    const TYPES: [&str; 13] = ["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "zst", "tzst", "cab"];
+    p.extension().is_some_and(|x| TYPES.iter().any(|t| x.eq_ignore_ascii_case(t))) && p.is_file()
 }
 
 fn is_known_folder(pidl: *const ITEMIDLIST) -> bool {
@@ -529,6 +541,17 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A ZIP with one empty folder.
+    fn zip_with_folder(name: &str) -> Vec<u8> {
+        let (name, n) = (format!("{name}/"), name.len() as u16 + 1);
+        // Version, flags, method, time, date (1.1.1980), CRC, sizes, lengths of the name and extra.
+        let common = [&[20u8, 0, 0, 0, 0, 0, 0, 0, 0x21, 0][..], &[0; 12], &n.to_le_bytes(), &[0; 2]].concat();
+        let local = [&b"PK\x03\x04"[..], &common, name.as_bytes()].concat();
+        let central = [&b"PK\x01\x02\x14\0"[..], &common, &[0; 6], &0x10u32.to_le_bytes(), &[0; 4], name.as_bytes()].concat();
+        let end = [&b"PK\x05\x06\0\0\0\0\x01\0\x01\0"[..], &(central.len() as u32).to_le_bytes(), &(local.len() as u32).to_le_bytes(), &[0; 2]].concat();
+        [local, central, end].concat()
+    }
+
     #[test]
     fn classifies_places() {
         unsafe {
@@ -561,6 +584,14 @@ mod tests {
         assert_eq!(of(&format!(r"{windows}\Fonts")), Folder::Other);
         assert_eq!(of("shell:Fonts"), Folder::Other);
         assert_eq!(of("::{26EE0668-A00A-44D7-9371-BEB064C98683}"), Folder::Other);
+        // An archive goes to fm by its file, a folder inside it stays: fm cannot be told of it.
+        let d = std::env::temp_dir().join(format!("fm-test-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let zip = d.join("a.zip").to_string_lossy().into_owned();
+        std::fs::write(&zip, zip_with_folder("sub")).unwrap();
+        let kinds = [of(&zip), of(&format!(r"{zip}\sub"))];
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(kinds, [Folder::Archive(zip), Folder::Other]);
         // A file is not a folder to open.
         assert_eq!(of(&format!(r"{windows}\explorer.exe")), Folder::Other);
         for (_, target) in SHELL_TARGETS {

@@ -734,6 +734,16 @@ pub fn open_target(t: crate::target::Target, near: Option<HWND>) -> Option<HWND>
             }
             Some(h)
         }
+        Target::Later(text) => {
+            let h = open_window(crate::target::start_loc("home"), near, None)?;
+            if let Some(app) = unsafe { app_of(h).as_mut() } {
+                crate::address::enter(app, &text, crate::address::How::Here);
+            }
+            unsafe {
+                let _ = SetForegroundWindow(h);
+            }
+            Some(h)
+        }
         Target::Explorer(args) => {
             launch_explorer(&args);
             None
@@ -753,6 +763,7 @@ pub fn navigate(app: &mut App, text: String) {
     let cwd = app.tab().loc.folder().map(Path::to_path_buf).unwrap_or_default();
     crate::bg::run(app, move || crate::target::parse_soon(&text, &cwd), |app, t| match t {
         Target::Open { loc, select } => app.go_select(loc, select),
+        Target::Later(s) => crate::address::enter(app, &s, crate::address::How::Here),
         Target::Explorer(a) => launch_explorer(&a),
         Target::Missing(m) => app.fail(&m),
     });

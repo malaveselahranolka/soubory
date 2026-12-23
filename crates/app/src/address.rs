@@ -140,6 +140,8 @@ fn arrive(app: &mut App, found: Found, text: &str, cwd: Option<&Path>, how: How)
             }
         }
         _ if app.pick.is_some() => app.fail("Tady lze zadat jen složku nebo soubor."),
+        // Only a command line is put off (target::parse_soon).
+        Found::Place(Target::Later(_)) => {}
         Found::Place(Target::Explorer(args)) => crate::win::launch_explorer(&args),
         Found::File(p) => crate::shell::open_path(app.hwnd, &p),
         Found::Run(c) => {
