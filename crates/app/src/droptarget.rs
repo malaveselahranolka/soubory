@@ -1202,6 +1202,16 @@ mod tests {
             ST.with(|s| *s.borrow_mut() = State { what, ..Default::default() });
             assert_eq!(over(&mut app, 0, &pt, all), e);
         }
+        // Nor would a favourite: a folder, between the favourites and the drives.
+        let k = app.side_rows.iter().position(|r| matches!(r, Row::Divider)).unwrap();
+        let r = crate::paint::side_row_rect(&app, k);
+        let pt = POINTL { x: r.cx() as i32, y: r.y as i32 };
+        for (renamed, e) in [(true, 0), (false, LINK)] {
+            let what = What { files: Rc::new(vec![to.clone()]), renamed, ..w.clone() };
+            ST.with(|s| *s.borrow_mut() = State { what, ..Default::default() });
+            assert_eq!(over(&mut app, 0, &pt, all), e);
+            assert!(ST.with(|s| matches!(s.borrow().cur.as_ref().unwrap().want, Want::Pin(_))));
+        }
         ST.with(|s| *s.borrow_mut() = State::default());
         assert_eq!(by_windows(HWND::default(), &d, &w.files, &to, COPY), COPY);
         assert!(bin.exists() && to.join("smlouva.txt").exists());
