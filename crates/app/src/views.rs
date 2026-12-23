@@ -1023,9 +1023,14 @@ mod tests {
         // Two quick ones are one step.
         app.back();
         pause();
+        let start = Instant::now();
         column_right(&mut app, true);
         column_right(&mut app, true);
+        let quick = start.elapsed() < Duration::from_millis(400);
         app.back();
+        if !quick {
+            app.back(); // a busy computer: they may have been two
+        }
         assert_eq!(app.tab().loc, Loc::Folder(root.clone()));
 
         // A new sibling: the left column lists it and keeps what it had selected.

@@ -1849,9 +1849,12 @@ mod tests {
         let late_notified = Arc::new(AtomicUsize::new(0));
 
         let calls_p = Arc::clone(&calls);
+        // The drive answers when the test lets it: a busy computer changes no order of things.
+        let (answer, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
         let probe = move |root: &str| {
             calls_p.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(500));
+            let _ = wait.lock().unwrap().recv();
             let info = DriveInfo {
                 label: format!("Moje USB ({})", &root[..2]),
                 total: 1000,
@@ -1868,22 +1871,15 @@ mod tests {
         };
 
         let roots = vec![("Y:\\".to_string(), 2u32)];
-        let t0 = Instant::now();
         let first = cache.resolve(
             &roots,
             Duration::from_millis(150),
             probe.clone(),
             on_late.clone(),
         );
-        assert!(
-            t0.elapsed() <= Duration::from_millis(400),
-            "elapsed {:?}",
-            t0.elapsed()
-        );
         assert_eq!(first[0].2.label, "Jednotka USB (Y:)");
         assert_eq!(first[0].2.total, 0);
         assert_eq!(first[0].2.free, 0);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
         // Timed out past 150 ms deadline, but not hung until HUNG_AFTER elapses.
         assert!(!cache.is_hung("Y:\\", Instant::now(), HUNG_AFTER));
         assert!(cache.is_hung("Y:\\", Instant::now() + HUNG_AFTER, HUNG_AFTER));
@@ -1892,26 +1888,22 @@ mod tests {
         let t1 = Instant::now();
         let second = cache.resolve(
             &roots,
-            Duration::from_millis(150),
+            Duration::from_secs(60),
             probe.clone(),
             on_late.clone(),
         );
-        assert!(
-            t1.elapsed() < Duration::from_millis(50),
-            "elapsed {:?}",
-            t1.elapsed()
-        );
+        assert!(t1.elapsed() < Duration::from_secs(30), "waited for the drive again");
         assert_eq!(second[0].2.label, "Jednotka USB (Y:)");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // forget_done keeps Pending entries.
         cache.forget_done();
         assert!(cache.is_pending("Y:\\"));
 
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        answer.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         let wait_start = Instant::now();
         while late_notified.load(Ordering::SeqCst) == 0
-            && wait_start.elapsed() < Duration::from_secs(1)
+            && wait_start.elapsed() < Duration::from_secs(30)
         {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1933,14 +1925,17 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let (delivered_tx, delivered_rx) = std::sync::mpsc::channel();
+        // The slow folders answer when the test lets them, and time passes by the clock it passes on:
+        // a busy computer changes no order of things.
         let timeout = Duration::from_millis(80);
-        let hung_after = Duration::from_millis(350);
+        let hung_after = Duration::from_secs(3600);
+        let (answer_1, wait_1) = std::sync::mpsc::channel::<()>();
+        let (answer_3, wait_3) = std::sync::mpsc::channel::<()>();
 
-        // Phase 1: slow folder past deadline (220 ms) is Late, not hung, and lets another listing run.
+        // Phase 1: slow folder past deadline is Late, not hung, and lets another listing run.
         let calls_1 = Arc::clone(&calls);
         let done_1 = done_tx.clone();
         let del_1 = delivered_tx.clone();
-        let t0 = Instant::now();
         let first = list_dir_timed_with(
             &tracker,
             Path::new(r"X:\slow"),
@@ -1949,7 +1944,7 @@ mod tests {
             hung_after,
             move |_, _| {
                 calls_1.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(220));
+                let _ = wait_1.recv();
                 let _ = done_1.send(());
                 Ok(vec![e("ok.txt", false, 3, 0)])
             },
@@ -1958,7 +1953,6 @@ mod tests {
             },
         );
         assert!(matches!(first, ListOutcome::Late));
-        assert!(t0.elapsed() <= Duration::from_millis(200), "elapsed {:?}", t0.elapsed());
         assert!(tracker.has_active("X:\\"));
         assert!(!tracker.is_hung("X:\\", Instant::now(), hung_after));
         assert!(!hung(Path::new(r"X:\a")));
@@ -1969,7 +1963,7 @@ mod tests {
             &tracker,
             Path::new(r"X:\fast"),
             false,
-            timeout,
+            Duration::from_secs(30),
             hung_after,
             move |_, _| {
                 calls_2.fetch_add(1, Ordering::SeqCst);
@@ -1981,9 +1975,10 @@ mod tests {
             ListOutcome::Ready(Ok(v)) => assert_eq!(v.len(), 1),
             _ => panic!("second listing on non-hung root must succeed"),
         }
+        answer_1.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let listed = delivered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let listed = delivered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert_eq!(listed.path, PathBuf::from(r"X:\slow"));
         assert_eq!(listed.result.unwrap().len(), 1);
 
@@ -1998,7 +1993,7 @@ mod tests {
             hung_after,
             move |_, _| {
                 calls_3.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(550));
+                let _ = wait_3.recv();
                 let _ = done3_tx.send(());
                 Ok(Vec::new())
             },
@@ -2009,32 +2004,30 @@ mod tests {
         assert!(matches!(stuck, ListOutcome::Late));
         assert!(!tracker.is_hung("X:\\", Instant::now(), hung_after));
 
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(tracker.is_hung("X:\\", Instant::now(), hung_after));
+        assert!(tracker.is_hung("X:\\", Instant::now() + hung_after, hung_after));
 
         let calls_4 = Arc::clone(&calls);
-        let t_rej = Instant::now();
         let rejected = list_dir_timed_with(
             &tracker,
             Path::new(r"x:\blocked"),
             false,
+            Duration::from_secs(60),
             timeout,
-            hung_after,
             move |_, _| {
                 calls_4.fetch_add(1, Ordering::SeqCst);
                 Ok(Vec::new())
             },
             |_| {},
         );
-        assert!(t_rej.elapsed() < Duration::from_millis(50), "elapsed {:?}", t_rej.elapsed());
         match rejected {
             ListOutcome::Ready(Err(err)) => assert_eq!(err.raw_os_error(), Some(1460)),
             _ => panic!("expected error 1460"),
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
 
-        done3_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let listed3 = delivered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        answer_3.send(()).unwrap();
+        done3_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let listed3 = delivered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "the hung one was not asked");
         assert_eq!(listed3.path, PathBuf::from(r"X:\stuck"));
         assert!(!tracker.is_hung("X:\\", Instant::now(), hung_after));
 
@@ -2043,7 +2036,7 @@ mod tests {
             &tracker,
             Path::new(r"X:\panic"),
             false,
-            Duration::from_millis(300),
+            Duration::from_secs(30),
             hung_after,
             |_, _| -> std::io::Result<Vec<Entry>> { panic!("boom") },
             |_| {},

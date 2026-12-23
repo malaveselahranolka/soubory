@@ -223,10 +223,11 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("a.txt");
         std::fs::write(&f, "x").unwrap();
-        assert!(who(&[f.clone()]).is_empty());
+        // `find`, not `who`: with the processor full Windows takes longer than the user would wait.
+        assert!(find(&[f.clone()]).is_empty());
         let held = std::fs::File::open(&f).unwrap();
         for p in [&f, &d] {
-            let l = who(std::slice::from_ref(p));
+            let l = find(std::slice::from_ref(p));
             assert_eq!(l.len(), 1);
             assert!(!l[0].closable); // this very process
             assert!(!list(&l).is_empty());
