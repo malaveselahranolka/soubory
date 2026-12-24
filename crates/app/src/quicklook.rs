@@ -366,6 +366,7 @@ pub fn follow(app: &mut App) {
 
 fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
     let (own, hidden) = (crate::paint::own_icon(app, &entry), app.prefs.show_hidden);
+    crate::media::soon(app, &path, &entry);
     with_ql(|ql| {
         let title = wide(&entry.name);
         unsafe {
@@ -632,7 +633,8 @@ fn draw_content(ql: &mut Ql, c: &mut Canvas, t: &Theme, area: Rect) {
         }
         return;
     }
-    let mid = area.center(area.w.min(420.0), 260.0);
+    // Beside a player's controls a low window has less room: the picture and the texts take 190.
+    let mid = area.center(area.w.min(420.0), area.h.clamp(190.0, 260.0));
     let s = 128.0;
     let img = match ql.own {
         Some(crate::fileicons::Own::Folder(_)) => None,

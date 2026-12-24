@@ -1540,6 +1540,19 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             if !alive {
                 break;
             }
+        } else if let Some(text) = step.strip_prefix("until:") {
+            // Until Quick Look or the preview pane says TEXT: at most a minute.
+            let says = |app: &App, text: &str| crate::quicklook::dev("place").contains(text) || crate::quicklook::dev("?").contains(text) || format!("{} {}", app.pane.state(), app.pane.dev()).contains(text);
+            let mut tries = 0;
+            while alive && !says(app, text) && tries < 3000 {
+                (alive, tries) = (pump(20), tries + 1);
+            }
+            if tries == 3000 {
+                log += &format!("never: {text}\n");
+            }
+            if !alive {
+                break;
+            }
         } else if step == "go:bin" || step == "go:net" {
             let loc = if step == "go:bin" { crate::shellns::recycle_bin() } else { crate::shellns::network() };
             if let Some(l) = loc {

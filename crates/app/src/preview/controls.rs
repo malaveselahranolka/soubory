@@ -134,6 +134,9 @@ impl Preview {
     pub fn dev(&self) -> String {
         let (pos, len, view) = self.flow.place();
         let parts: Vec<String> = self.parts().iter().map(|(p, r)| format!("{p:?} {:.0},{:.0} {:.0}x{:.0}", r.x, r.y, r.w, r.h)).collect();
+        if let Some(p) = &self.player {
+            return format!("{} | {}", p.dev(), parts.join("; "));
+        }
         format!("at {pos:.0}+{view:.0} of {len:.0}, across {:.0}, {} | {}", self.flow.across().0, self.percent().unwrap_or_default(), parts.join("; "))
     }
 
@@ -180,7 +183,6 @@ impl Preview {
     }
 
     /// The window goes out of sight.
-    #[allow(dead_code)] // For the player: win.rs asks for it on minimising.
     pub fn pause(&mut self) {
         if let Some(q) = &mut self.player {
             q.pause();

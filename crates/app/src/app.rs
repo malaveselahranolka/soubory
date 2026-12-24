@@ -604,6 +604,9 @@ pub struct Prefs {
     pub split: f32,
     /// Normal (restored) window rect in workspace pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
+    /// How loud videos and sounds play, in percent, and whether they are silent (player.rs).
+    pub volume: f32,
+    pub muted: bool,
 }
 
 impl Default for Prefs {
@@ -627,6 +630,8 @@ impl Default for Prefs {
             up_btn: false,
             split: 0.5,
             window: None,
+            volume: 100.0,
+            muted: false,
         }
     }
 }

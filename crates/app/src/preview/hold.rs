@@ -94,7 +94,6 @@ pub fn hold(path: &Path, free: Option<Free>) -> Option<Hold> {
 impl Hold {
     /// The same for what can be closed only once it is open. At once, when an operation came in
     /// between.
-    #[allow(dead_code)] // For lent files (docs, media).
     pub fn freed_by(&self, free: impl FnOnce() + Send + 'static) {
         let mut b = book();
         let Some(i) = b.held.iter().position(|h| h.id == self.0) else { return };
