@@ -761,6 +761,8 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.run.leave();
+        // Its thread goes with the last who could send it something.
+        let _ = NOW.try_with(|now| now.borrow_mut().take_if(|(run, _)| run.n == self.run.n));
         if self.unsaved {
             keep();
         }
@@ -978,6 +980,15 @@ mod tests {
         let run = a.run.clone();
         drop(a);
         assert!(run.left() && matches!(b.accept(Event(b.run.n, Said::End)), Step::Repaint));
+        assert!(NOW.with_borrow(Option::is_none), "nothing is left of it");
+        // A drive that is to be removed gets its file back, another one does not matter.
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        p.show(std::path::Path::new(r"Q:\a.mp3"), &crate::app::tests::test_entry("a.mp3"));
+        let run = NOW.with_borrow(|now| now.as_ref().unwrap().0.clone());
+        p.leave("R:\\");
+        assert!(p.plays() && !run.left());
+        p.leave("Q:\\");
+        assert!(!p.plays() && run.left());
     }
 
     #[test]
