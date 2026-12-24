@@ -1,7 +1,7 @@
 //! The clipboard: files cut or copied here or elsewhere, and everything else that can become one.
 use super::ops::Report;
 use super::*;
-use crate::undo::{run, run_quick};
+use crate::undo::{run_plan, run_quick};
 use std::time::Instant;
 
 fn format(name: PCWSTR) -> u32 {
@@ -262,9 +262,10 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
     let made = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
     let made2 = made.clone();
     let seq = unsafe { GetClipboardSequenceNumber() };
+    let plan = crate::progress::Plan { sources: clipboard_files(app.hwnd).map(|c| c.0).unwrap_or_default(), ..Default::default() };
     let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let used2 = used.clone();
-    run(app.hwnd, "vložení".into(), move |h| {
+    run_plan(app.hwnd, "vložení".into(), plan, move |h| {
         let ok = (|| unsafe {
             OleInitialize(None).ok()?;
             let r = OleGetClipboard().ok().and_then(|d| {

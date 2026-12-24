@@ -439,12 +439,11 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
             }
             // A program only opens what it was given; the others changed something.
             let opens = matches!(want, Want::Item(p) if ["exe", "bat", "cmd"].contains(&ext(p).as_str()));
-            if !opens && (e.0 != 0 || crate::shell::moved_away(d)) {
-                crate::undo::barrier("přetažení");
-            }
             if let (Some((before, z)), true) = (zip, e.0 != 0) {
                 let shown = crate::shellns::relist(app);
-                crate::archive::dropped(z, before, move || shown.send(None));
+                crate::archive::dropped(app.hwnd, files, z, before, move || shown.send(None));
+            } else if !opens && (e.0 != 0 || crate::shell::moved_away(d)) {
+                crate::undo::barrier("přetažení");
             }
             e.0
         }

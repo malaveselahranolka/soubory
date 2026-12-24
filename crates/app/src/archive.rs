@@ -201,16 +201,17 @@ pub(crate) fn hand_over(zip: Option<&Path>, put: impl FnOnce() -> bool) -> bool 
     }
 }
 
-/// A drop onto `zip` is done by the UI thread: until the packing ends, others wait their turn.
-/// `done` runs then, on another thread. `before`, `old`: from ahead of the drop.
-pub(crate) fn dropped(zip: PathBuf, (before, old): Before, done: impl FnOnce() + Send + 'static) {
-    let op = crate::win::OpGuard::new();
-    std::thread::spawn(move || {
-        let _op = op;
+/// A drop of `files` onto `zip` is done by the UI thread: until the packing ends, others wait their
+/// turn, and a deletion of the files waits too. `done` runs then, on another thread. `before`,
+/// `old`: from ahead of the drop.
+pub(crate) fn dropped(owner: HWND, files: Vec<PathBuf>, zip: PathBuf, (before, old): Before, done: impl FnOnce() + Send + 'static) {
+    let plan = Plan { sources: files, ..Default::default() };
+    crate::undo::run_plan(owner, "přetažení".into(), plan, move |_| {
         let _turn = turn();
         settled(&zip, before, || stamp(&zip).is_some_and(|s| Some(s) != old));
         done();
-    });
+        Report { unsure: true, ..Default::default() }
+    }, crate::shell::nothing_after());
 }
 
 type Before = (i32, Option<(u64, std::time::SystemTime)>);
