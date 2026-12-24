@@ -319,6 +319,7 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
     }
     let tops: HashMap<String, usize> = items.iter().enumerate().map(|(i, it)| (key(&it.src), i)).collect();
     let mut fresh: HashSet<String> = HashSet::new();
+    let mut stands: HashMap<PathBuf, bool> = HashMap::new();
     let mut gone: Vec<PathBuf> = Vec::new();
     for (i, e) in events.iter().enumerate() {
         let k = key(&e.src);
@@ -352,8 +353,10 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
                 _ if !there(&e.src) && (top || e.src.parent().is_some_and(there)) => r.nuked.push(e.src.clone()),
                 _ => {}
             },
+            // Of a folder that is gone only the folder itself counts; one that is left (cancelled,
+            // something in use) has lost these.
             Kind::Delete => {
-                if top && !there(&e.src) {
+                if (top || e.src.parent().is_some_and(|p| *stands.entry(p.to_path_buf()).or_insert_with(|| there(p)))) && !there(&e.src) {
                     r.nuked.push(e.src.clone());
                 }
             }
@@ -423,9 +426,16 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
         let to = it.target(kind);
         let arrived = before.is_none() && to.as_ref().is_some_and(|t| there(t));
         // The engine never got that far (a queue and a pause last for minutes): someone else put it
-        // there, or it would be gone from where it was. Only an administrator's process, cancelled in
-        // Windows' window, may have copied it; undo then says that it does not know.
-        if r.cancelled && arrived && there(&it.src) {
+        // there, or it would be gone from where it was (which says nothing about a copy: that takes
+        // nothing away). What a deletion did not reach may be on a drive that was taken out. Only an
+        // administrator's process, cancelled in Windows' window, may have done it; undo then says that
+        // it does not know.
+        let not_ours = match kind {
+            Kind::Copy => arrived,
+            Kind::Recycle | Kind::Delete => !there(&it.src),
+            _ => arrived && there(&it.src),
+        };
+        if r.cancelled && not_ours {
             r.unsure |= !progress::cancelled();
             continue;
         }

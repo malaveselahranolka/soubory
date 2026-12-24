@@ -47,6 +47,37 @@ fn a_target_that_is_there_after_a_cancel_is_ours_only_when_its_source_went() {
     assert!(of(Kind::Move, &kept, true).facts.is_empty());
     assert_eq!(of(Kind::Move, &gone, true).facts, [Fact::Moved(gone.clone(), d.p("dst/gone.txt"))]);
     assert_eq!(of(Kind::Copy, &kept, false).facts, [Fact::Created(d.p("dst/kept.txt"))]);
+    // A copy takes nothing away: a source that went meanwhile was moved there by someone else, and
+    // Ctrl+Z would put the only one there is into the bin.
+    let r = of(Kind::Copy, &gone, true);
+    assert!(r.facts.is_empty() && r.made.is_empty(), "{r:?}");
+}
+
+/// Nor is what is gone deleted by a deletion that never got to it: its drive may be out.
+#[test]
+fn a_cancelled_deletion_says_nothing_about_what_it_never_reached() {
+    let d = Dir::new("unreached");
+    let of = |kind, cancelled| reduce(kind, &[Item::new(d.p("gone.txt"))], &[None], Vec::new(), cancelled);
+    for kind in [Kind::Delete, Kind::Recycle] {
+        let r = of(kind, true);
+        assert!(r.nuked.is_empty() && r.failed.is_empty() && r.unsure, "{r:?}");
+    }
+    assert_eq!(of(Kind::Delete, false).nuked, [d.p("gone.txt")]);
+}
+
+#[test]
+fn a_deletion_cancelled_inside_a_folder_names_what_is_gone() {
+    let d = Dir::new("partly");
+    for i in 0..3000 {
+        d.w(&format!("X/Y/{i}.txt"), "1");
+    }
+    let x = d.p("X");
+    let items = [Item::new(x)];
+    let (seen, r) = crate::progress::tests::as_operation(|done, _| done > 0, move |_| silent(Kind::Delete, &items, 0));
+    let left = std::fs::read_dir(d.p("X/Y")).unwrap().count();
+    assert!(seen && r.cancelled && left > 0 && left < 3000, "{left} {seen}");
+    assert_eq!(r.nuked.len(), 3000 - left);
+    assert!(r.nuked.iter().all(|p| !there(p)));
 }
 
 fn go(kind: Kind, items: &[Item], flags: u32) -> Report {
