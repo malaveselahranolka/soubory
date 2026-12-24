@@ -124,7 +124,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | Ctrl with + and −, also on the number pad | Icon size. On a Czech keyboard + is the 1 key, which stays Ctrl+1: use the number pad |
 | Space; Ctrl+Space | Quick Look; adds or takes the focused item |
 | In Quick Look | Arrows, Home, End: other files. Page Up, Page Down, Ctrl+Home, Ctrl+End: scroll a text. Tab goes round the content and „Otevřít“; on the content the arrows scroll. (Links, Ctrl with +, − and 0 for pages and P for „Prostý text“ wait for the readers that show such files.) Esc leaves that, then closes, Space closes, Enter opens the file |
-| In Quick Look on a video or a sound | K plays and pauses, as a click on the picture; Shift+← and → jump 5 s; Shift+↑ and ↓ and the wheel over the speaker change the volume by 5 %, 10 %; M mutes. Tab goes to the controls, there Space presses and the arrows move a slider |
+| In Quick Look on a video or a sound | K plays and pauses, as a click on the picture; Shift+← and → jump 5 s; Shift+↑ and ↓ change the volume by 5 %, and so does the wheel over the speaker or the volume; M mutes. Tab goes to the controls, there Space presses and the arrows move a slider |
 | Ctrl+K; Ctrl+, | Command palette; settings |
 | Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Ctrl+C, X, V, A; Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
 
