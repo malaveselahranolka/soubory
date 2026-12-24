@@ -1579,12 +1579,10 @@ pub(crate) mod tests {
         let mut p = quick("a.fmhung", 9);
         p.start();
         assert_eq!(p.why(), Some(STUCK));
-        // The pages fail at once in the stub, by a message.
-        let mut p = quick("a.pdf", 9);
+        // The pages have a reason, the handler after them has none.
+        let mut p = quick("není tu.pdf", 9);
         p.start();
-        assert!(p.way == Some(Way::Pdf) && matches!(p.content, Content::Loading) && p.pages.is_some());
-        p.accept(Arrived { id: p.id, generation: p.generation, what: What::Page(crate::pdf::Answer) });
-        assert!(p.pages.is_none() && matches!(p.content, Content::Icon) && p.why().is_none());
+        assert!(p.pages.is_none() && p.why().is_some_and(|w| w.starts_with("Soubor nelze přečíst: ")));
     }
 
     #[test]

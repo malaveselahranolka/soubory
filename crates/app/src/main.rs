@@ -50,7 +50,6 @@ mod listsort;
 mod markdown;
 mod paint;
 mod panes;
-#[allow(dead_code)] // A stub, not all of it used yet.
 mod pdf;
 #[allow(dead_code)] // The player's icons and those for turning a picture come before their use.
 mod phosphor;
