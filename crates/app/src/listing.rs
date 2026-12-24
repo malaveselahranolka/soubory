@@ -157,7 +157,7 @@ fn shown(answer: &[u8], name: &str, pane: bool) -> Made {
     let folders = nodes.iter().filter(|n| n.dir).count() - 1;
     let mut said = counts(folders, nodes[0].files);
     if part {
-        said.insert_str(0, "nejméně ");
+        said.insert_str(0, "aspoň ");
     } else if let Some(n) = nodes[0].size.filter(|_| nodes[0].files > 0) {
         said.push_str(&format!(", po rozbalení {}", fsys::format_size(n)));
     }
@@ -848,7 +848,7 @@ mod tests {
         let b = list(&d, "a.zip", &whole[..700]).unwrap();
         let Made { content: Content::Flow(doc), note } = shown(&b, "", false) else { panic!() };
         assert!(matches!(&doc.pieces[0], Piece::Text(p) if p.text == PARTLY));
-        assert!(note.starts_with("nejméně ") && !note.contains("rozbalení"), "{note}");
+        assert!(note.starts_with("aspoň ") && !note.contains("rozbalení"), "{note}");
         let noise: Vec<u8> = (0..50_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         for (name, b) in [("noise.zip", &noise[..]), ("mtree.tar", b"#mtree\nwin.ini type=file contents=C:/Windows/win.ini\n"), ("short.zip", b"PK"), ("cut.7z", b"7z\xBC\xAF\x27\x1C\0\x04abc")] {
             assert_eq!(list(&d, name, b), Err(Why::Broken), "{name}");

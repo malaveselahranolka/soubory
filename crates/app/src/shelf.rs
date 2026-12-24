@@ -276,17 +276,17 @@ fn open(file: PathBuf) {
             let (paths, bad) = parse(&b);
             // What could not be read stays in the copy.
             let kept = bad && std::fs::copy(&file, &bak).is_ok();
-            (paths, bad.then_some(if kept { "Seznam věcí na poličce byl poškozený. Je na ní to, co z něj šlo přečíst; původní soubor je uložený jako shelf.bak." } else { "Seznam věcí na poličce byl poškozený. Je na ní to, co z něj šlo přečíst." }))
+            (paths, bad.then_some(if kept { "Seznam položek na poličce byl poškozený. Je na ní to, co z něj šlo přečíst; původní soubor je uložený jako shelf.bak." } else { "Seznam položek na poličce byl poškozený. Je na ní to, co z něj šlo přečíst." }))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None),
         Err(e) => {
             crate::prefs::log(&format!("shelf not read: {e}"));
             if std::fs::rename(&file, &bak).is_err() {
                 // Nothing is written over a list nobody could read.
-                SAY.set(Some("Seznam věcí na poličce nejde přečíst. Co na ni teď dáte, zůstane jen do ukončení aplikace."));
+                SAY.set(Some("Seznam položek na poličce nelze přečíst. Co na ni teď dáte, zůstane jen do ukončení aplikace."));
                 return;
             }
-            (Vec::new(), Some("Seznam věcí na poličce nešel přečíst, polička začíná prázdná. Původní soubor je uložený jako shelf.bak."))
+            (Vec::new(), Some("Seznam položek na poličce nebylo možné přečíst, polička začíná prázdná. Původní soubor je uložený jako shelf.bak."))
         }
     };
     SAY.set(say);
@@ -347,7 +347,7 @@ pub fn arrived(n: News) {
             let said = std::cell::Cell::new(false);
             crate::win::for_each_app(|a| {
                 if a.pick.is_none() && !said.replace(true) {
-                    a.fail("Seznam věcí na poličce se nepodařilo uložit. Zůstanou na ní jen do ukončení aplikace.");
+                    a.fail("Seznam položek na poličce se nepodařilo uložit. Zůstanou na ní jen do ukončení aplikace.");
                 }
             });
         }
@@ -517,7 +517,7 @@ pub fn put_here(app: &mut App, moving: bool) {
     }
     let Some(dir) = crate::shelfbar::here(app) else { return app.fail(NO_FOLDER) };
     if running() {
-        return app.fail("Věci z poličky se ještě kopírují nebo přesouvají.");
+        return app.fail("Položky z poličky se ještě kopírují nebo přesouvají.");
     }
     if crate::fsys::hung(&dir) {
         return app.fail(crate::shell::HUNG);
@@ -849,7 +849,7 @@ mod tests {
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
         DISK.set(None);
         let (n, say) = again(&file);
-        assert!(n == 0 && say.unwrap().contains("nejde přečíst"));
+        assert!(n == 0 && say.unwrap().contains("nelze přečíst"));
         change(None, |s| s.put(&v(&[r"C:\new"])));
         drop(held);
         assert_eq!(std::fs::read(&file).unwrap(), b"C:\\a\n\xFF\xFF\nC:\\b\n");

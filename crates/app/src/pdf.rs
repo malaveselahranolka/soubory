@@ -6,6 +6,7 @@
 //!
 //! Every frame names the one page most needed ([`Pages::ask`]) and one is drawn at a time, so
 //! scrolling fast leaves no queue behind.
+use crate::docread::{DAMAGED, LOCKED};
 use crate::fsys;
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
@@ -58,8 +59,6 @@ const HELD_UP: Duration = Duration::from_secs(2);
 const DEATHS: u8 = 3;
 const MEMORY: usize = 2 << 30;
 
-const PASSWORD: &str = "Dokument je chráněný heslem. Otevřete ho v jeho programu.";
-const DAMAGED: &str = "Dokument je poškozený nebo neúplný, náhled nelze zobrazit.";
 /// On paper, which is white in every theme.
 const INK: Color = rgb(0x5C5C5C);
 
@@ -213,7 +212,7 @@ impl Pages {
             Got::Passed => self.busy = None,
             Got::Online => return Step::Cloud,
             Got::Failed(why) => return Step::Failed(why),
-            Got::Locked => return Step::Last(PASSWORD.into()),
+            Got::Locked => return Step::Last(LOCKED.into()),
         }
         Step::Repaint
     }
@@ -715,7 +714,7 @@ fn refused(status: u8, payload: &[u8]) -> Got {
     Got::Failed(match (status, payload.try_into().map(i32::from_le_bytes)) {
         (engine::PASSWORD, _) => return Got::Locked,
         // The type's handler may know it.
-        (engine::ENCRYPTED, _) => PASSWORD.into(),
+        (engine::ENCRYPTED, _) => LOCKED.into(),
         (engine::UNREAD, Ok(code)) => said(preview::unread(&std::io::Error::from_raw_os_error(code))),
         _ => DAMAGED.into(),
     })
@@ -1055,7 +1054,7 @@ mod tests {
         p.ask(2..3);
         assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Failed(why)) if why == preview::GONE));
         let why = |status, code: i32| if let Got::Failed(why) = refused(status, &code.to_le_bytes()) { why } else { String::new() };
-        assert!(matches!(refused(engine::PASSWORD, &[]), Got::Locked) && why(engine::ENCRYPTED, 0) == PASSWORD);
+        assert!(matches!(refused(engine::PASSWORD, &[]), Got::Locked) && why(engine::ENCRYPTED, 0) == LOCKED);
         assert!(why(engine::UNREAD, 21).starts_with("Soubor nelze přečíst: "));
     }
 
