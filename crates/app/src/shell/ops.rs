@@ -96,8 +96,8 @@ pub struct Report {
     pub no_bin: Vec<PathBuf>,
     /// Source folders of a move that are still there with what stayed behind.
     pub left: Vec<PathBuf>,
-    /// Files in the target that were to be replaced when it was cancelled, and are gone: the engine
-    /// deletes the old one first, and what it has written of the new one at the cancel.
+    /// Files in the target that were to be replaced and are gone: the engine deletes the old one
+    /// first, and what it has written of the new one when it is cancelled or cannot go on.
     pub torn: Vec<PathBuf>,
 }
 
@@ -115,6 +115,16 @@ impl Report {
         self.failed.extend(r.failed);
         self.no_bin.extend(r.no_bin);
         self.torn.extend(r.torn);
+    }
+
+    /// After a new try: a torn file that is there now was replaced after all. The engine saw nothing
+    /// in its way this time and calls it new.
+    fn refilled(&mut self) {
+        let (now, torn) = std::mem::take(&mut self.torn).into_iter().partition(|p| there(p));
+        self.torn = torn;
+        let now: Vec<PathBuf> = now;
+        self.replaced += now.len();
+        self.facts.retain(|f| !matches!(f, Fact::Created(p) if now.iter().any(|n| same(n, p))));
     }
 }
 
@@ -212,7 +222,8 @@ impl Sink {
 
     fn post(&self, i: &Ref<IShellItem>, hr: HRESULT, made: &Ref<IShellItem>) {
         let Some(raw) = fs_path(i) else { return };
-        if hr.is_ok() && hr.0 != PENDING {
+        // (One skipped after an error may have lost the old file.)
+        if hr.is_ok() && ![PENDING, IGNORED].contains(&hr.0) {
             self.replacing.borrow_mut().remove(&raw);
         }
         let (src, want, before, dir) = self.open.borrow().get(&raw).cloned().unwrap_or((raw, None, None, false));
@@ -323,23 +334,24 @@ pub fn key(p: &Path) -> String {
 /// gives a fact per item.
 fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>, cancelled: bool) -> Report {
     let mut r = Report { cancelled, ..Default::default() };
-    let mut last: HashMap<String, usize> = HashMap::new();
-    for (i, e) in events.iter().enumerate() {
-        if e.hr != PENDING {
-            last.insert(key(&e.src), i);
-        }
-    }
+    // By source and target: a file and the folder it is in may both have been asked for.
+    let id = |e: &Event| (key(&e.src), e.want.as_deref().map(key));
+    let last: HashMap<_, usize> = events.iter().enumerate().filter(|(_, e)| e.hr != PENDING).map(|(i, e)| (id(e), i)).collect();
     let tops: HashMap<String, usize> = items.iter().enumerate().map(|(i, it)| (key(&it.src), i)).collect();
     let mut fresh: HashSet<String> = HashSet::new();
     let mut known: HashMap<PathBuf, bool> = HashMap::new();
     let mut stands = |p: &Path| *known.entry(p.to_path_buf()).or_insert_with(|| there(p));
     let mut gone: Vec<PathBuf> = Vec::new();
     for (i, e) in events.iter().enumerate() {
-        let k = key(&e.src);
+        let k = id(e);
         if last.get(&k) != Some(&i) {
             continue;
         }
-        let top = tops.contains_key(&k);
+        // Not the one inside its folder.
+        let top = tops.get(&k.0).is_some_and(|&i| match (&items[i].dir, &e.want) {
+            (Some(d), Some(w)) => w.parent().is_some_and(|p| same(p, &long_form(d))),
+            _ => true,
+        });
         if e.hr == IGNORED {
             r.skipped += 1;
             continue;
@@ -433,8 +445,9 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
     r.facts.extend(gone.into_iter().map(Fact::DirGone));
     // Items the engine never spoke about (it refused them outright, or an administrator's process
     // did the work): only the disk can tell, and only where nothing was in the way before.
+    let spoken: HashSet<&String> = last.keys().map(|k| &k.0).collect();
     for (it, before) in items.iter().zip(before) {
-        if last.contains_key(&key(&it.src)) {
+        if spoken.contains(&key(&it.src)) {
             continue;
         }
         let to = it.target(kind);
@@ -591,10 +604,8 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     let asked_before: Vec<Option<u32>> = queued.iter().map(|&n| before[n]).collect();
     let mut r = reduce(kind, &asked, &asked_before, events, cancelled || progress::cancelled());
     r.failed.extend(failed);
-    if r.cancelled {
-        // (Not when the whole place is gone, a stick that was taken out.)
-        r.torn = replacing.into_values().filter(|p| !there(p) && p.parent().is_some_and(there)).collect();
-    }
+    // (Not when the whole place is gone, a stick that was taken out.)
+    r.torn = replacing.into_values().filter(|p| !there(p) && p.parent().is_some_and(there)).collect();
     r
 }
 
@@ -645,11 +656,12 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
             }
         }
         all.cancelled |= progress::cancelled();
+        all.refilled();
         if failed.is_empty() || all.cancelled {
             all.failed = failed;
             break;
         }
-        if tell(owner, kind, &failed, total) {
+        if tell(owner, kind, &failed, total, &all.torn) {
             todo = again(kind, &failed);
             how = ask;
             continue;
@@ -861,17 +873,18 @@ fn did_not(kind: Kind) -> &'static str {
     }
 }
 
-/// The heading and the list of a failure message.
-fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str) -> (String, String) {
+/// The heading and the list of a failure message. `torn`: what is missing in the target now.
+fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str, torn: &[PathBuf]) -> (String, String) {
+    let lost = |f: &Failed| f.to.as_ref().is_some_and(|to| torn.iter().any(|t| same(t, to)));
     let why = |f: &Failed| if is_locked(f.hr) && !users.is_empty() { users.to_string() } else { reason(HRESULT(f.hr)) };
     if let [f] = failed {
         let w = why(f);
         let mut c = w.chars();
         let first = c.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-        return (format!("Položku „{}“ se nepodařilo {}.", name(&f.src), did_not(kind)), format!("{first}{}.", c.as_str()));
+        return (format!("Položku „{}“ se nepodařilo {}.", name(&f.src), did_not(kind)), format!("{first}{}.{}", c.as_str(), if lost(f) { " Původní soubor v cíli chybí." } else { "" }));
     }
     const SHOWN: usize = 8;
-    let mut list: Vec<String> = failed.iter().take(SHOWN).map(|f| format!("„{}“: {}", name(&f.src), why(f))).collect();
+    let mut list: Vec<String> = failed.iter().take(SHOWN).map(|f| format!("„{}“: {}{}", name(&f.src), why(f), if lost(f) { ", původní soubor v cíli chybí" } else { "" })).collect();
     if failed.len() > SHOWN {
         list.push(format!("a další ({})", failed.len() - SHOWN));
     }
@@ -881,10 +894,10 @@ fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str) -> (St
 }
 
 /// Tells what failed; true = try those items again.
-fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize) -> bool {
+fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize, torn: &[PathBuf]) -> bool {
     let locked: Vec<PathBuf> = failed.iter().filter(|f| is_locked(f.hr)).map(|f| f.src.clone()).collect();
     let users = if locked.is_empty() { Vec::new() } else { lockers::who(&locked) };
-    let (head, text) = failure_text(kind, failed, total, &lockers::using_it(&users));
+    let (head, text) = failure_text(kind, failed, total, &lockers::using_it(&users), torn);
     let gone = failed.iter().all(|f| !there(&f.src)) && kind != Kind::NewDir;
     let closable = users.iter().any(|u| u.closable);
     let mut buttons: Vec<(i32, &str)> = Vec::new();
@@ -951,4 +964,4 @@ pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)],
 
 #[cfg(test)]
 #[path = "ops_tests.rs"]
-mod tests;
+pub(super) mod tests;

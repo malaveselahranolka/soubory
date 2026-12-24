@@ -395,10 +395,11 @@ fn the_note_at_the_end() {
     assert_eq!(note(Some(Kind::Copy), true, false), "Zrušeno: kopírování 312 položek. Hotové položky zůstaly, vrátíte je Ctrl+Z.");
     assert_eq!(note(Some(Kind::Copy), false, false), "Zrušeno: kopírování 312 položek.");
     assert_eq!(note(Some(Kind::Delete), false, true), "Zrušeno. Co už bylo odstraněno, vrátit nejde.");
-    let torn = |n: usize, name: &str, done| words::torn_note(&vec![Path::new("C:/dst").join(name); n], done);
+    let torn = |n: usize, name: &str, done| words::torn_note(&vec![Path::new("C:/dst").join(name); n], true, done);
     assert_eq!(torn(1, "a.bin", true), "Zrušeno. „a.bin“ v cíli chybí, nestihl se nahradit. Hotové položky zůstaly, vrátíte je Ctrl+Z.");
     assert_eq!(torn(3, "a.bin", false), "Zrušeno. V cíli chybí 3 soubory, nestihly se nahradit.");
     assert_eq!(torn(5, "a.bin", false), "Zrušeno. V cíli chybí 5 souborů, nestihlo se nahradit.");
+    assert_eq!(words::torn_note(&vec!["C:/dst/a.bin".into(); 2], false, true), "V cíli chybí 2 soubory, nepodařilo se je nahradit.");
     // It never gives way to the sentence about what was finished.
     let long = "a".repeat(120);
     assert_eq!(torn(1, &long, true), format!("Zrušeno. „{long}“ v cíli chybí, nestihl se nahradit."));

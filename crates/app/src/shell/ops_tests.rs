@@ -150,7 +150,7 @@ fn a_missing_or_locked_item_does_not_stop_the_others() {
     let mut why: Vec<(String, String)> = r.failed.iter().map(|f| (name(&f.src), reason(HRESULT(f.hr)))).collect();
     why.sort();
     assert_eq!(why, [("lock.txt".into(), "používá ji jiný program".into()), ("neni.txt".into(), "položka tu už není".into())]);
-    let (head, text) = failure_text(Kind::Move, &r.failed, 4, "");
+    let (head, text) = failure_text(Kind::Move, &r.failed, 4, "", &[]);
     assert_eq!(head, "Nepodařilo se přesunout 2 položky z 4.");
     assert!(text.contains("„neni.txt“: položka tu už není"));
     drop(held);
@@ -305,4 +305,42 @@ fn what_has_no_bin_goes_under_fms_own_progress() {
     let its = f.clone();
     let (seen, r) = crate::progress::tests::as_operation(|_, _| false, move |h| pass(h, Kind::Delete, &[Item::new(its)], Ask::All, true));
     assert!(seen && r.nuked == [f.clone()] && !f.exists(), "{r:?}");
+}
+
+/// Another program has the end of `p` locked, so that reading it fails there.
+pub(in crate::shell) fn end_locked(p: &Path) -> std::fs::File {
+    use std::os::windows::io::AsRawHandle;
+    let f = std::fs::File::open(p).unwrap();
+    unsafe { LockFile(HANDLE(f.as_raw_handle()), 48 << 20, 0, 1 << 20, 0).unwrap() };
+    f
+}
+
+/// The engine deletes the old file first. When the new one then cannot be read to its end, neither
+/// is there: the message says so, Ctrl+Z stops there, and a later try counts as a replacement.
+#[test]
+fn a_replacement_that_fails_names_what_is_missing_now() {
+    for (tag, src, kind) in [("one", "src/b.bin", Kind::Copy), ("in", "src/X", Kind::Copy)] {
+        let d = Dir::new(&format!("torn{tag}"));
+        let from = d.p(if tag == "one" { "src/b.bin" } else { "src/X/b.bin" });
+        let to = d.p(if tag == "one" { "dst/b.bin" } else { "dst/X/b.bin" });
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::write(&from, vec![7u8; 64 << 20]).unwrap();
+        d.w("dst/b.bin", "old");
+        d.w("dst/X/b.bin", "old");
+        let lock = end_locked(&from);
+        let mut r = run(HWND::default(), kind, into(&d, &[src], "dst"));
+        assert!(!there(&to) && !r.cancelled && r.failed.len() == 1, "{r:?}");
+        assert_eq!((&r.torn, r.replaced, r.facts.len()), (&vec![to.clone()], 0, 0));
+        let failed = std::mem::take(&mut r.failed);
+        let (_, text) = failure_text(kind, &failed, 1, "", &r.torn);
+        assert_eq!(text, "Používá ji jiný program. Původní soubor v cíli chybí.");
+        let two = [failed[0].clone(), Failed { src: d.p("c.txt"), to: Some(d.p("dst/c.txt")), hr: failed[0].hr }];
+        assert_eq!(failure_text(kind, &two, 2, "", &r.torn).1, "„b.bin“: používá ji jiný program, původní soubor v cíli chybí\n„c.txt“: používá ji jiný program");
+        drop(lock);
+        let left = pass_or_nuke(HWND::default(), kind, &again(kind, &failed), Ask::Conflicts, false, &mut r);
+        r.refilled();
+        assert!(left.is_empty() && there(&to), "{left:?}");
+        // As after a replacement that went well at once: the new file is not one to take back.
+        assert_eq!((&r.torn[..], r.replaced, &r.facts[..]), (&[][..], 1, &[][..]));
+    }
 }

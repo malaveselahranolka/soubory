@@ -485,7 +485,7 @@ pub fn last_word(op: &Op, r: &Report) -> Option<String> {
     let s = op.lock();
     // Whoever cancelled it, also Windows' own window.
     if !r.torn.is_empty() {
-        return Some(words::torn_note(&r.torn, !r.facts.is_empty()));
+        return Some(words::torn_note(&r.torn, r.cancelled, !r.facts.is_empty()));
     }
     if s.cancel && s.own.is_some() {
         return Some(words::stopped_note(s.items));

@@ -231,6 +231,47 @@ fn items_of_one_name_never_replace_each_other() {
     }
 }
 
+/// A search shows a file and also the folder it is in. The engine reports the file twice then, for
+/// itself and inside the folder: both copies are taken back, whichever came first.
+#[test]
+fn a_file_copied_beside_its_folder_is_undone_too() {
+    let mut b = Bench::new("twice");
+    b.w("X/in.txt", "1");
+    b.w("X/sub/deep.txt", "2");
+    std::fs::create_dir(b.p("dst")).unwrap();
+    let before = b.tree();
+    for from in [["X/in.txt", "X/sub/deep.txt", "X"], ["X", "X/in.txt", "X/sub/deep.txt"]] {
+        transfer(HWND::default(), from.map(|f| b.p(f)).to_vec(), b.p("dst"), false, Box::new(|_, r| assert_eq!(r.made.len(), 3, "{r:?}")));
+        assert!(b.p("dst/in.txt").exists() && b.p("dst/deep.txt").exists() && b.p("dst/X/sub/deep.txt").exists());
+        assert_eq!(b.undo(), "Vráceno: kopírování 3 položek");
+        assert_eq!(b.tree(), before, "{from:?}");
+    }
+}
+
+/// A file that was to be replaced and is gone now: Ctrl+Z says so, instead of taking back something
+/// older without a word.
+#[test]
+fn undo_does_not_reach_past_a_replacement_that_tore() {
+    let mut b = Bench::new("torn");
+    b.w("a/x.txt", "x");
+    std::fs::create_dir(b.p("b")).unwrap();
+    b.w("dst/b.bin", "old");
+    std::fs::write(b.p("b.bin"), vec![7u8; 64 << 20]).unwrap();
+    transfer(HWND::default(), vec![b.p("a/x.txt")], b.p("b"), true, nothing_after());
+    let lock = ops::tests::end_locked(&b.p("b.bin"));
+    transfer(HWND::default(), vec![b.p("b.bin")], b.p("dst"), false, nothing_after());
+    drop(lock);
+    assert!(!b.p("dst/b.bin").exists());
+    assert_eq!(b.undo(), "Nejde vrátit kopírování „b.bin“ (co v cíli chybí, vrátit nejde). Další Ctrl+Z vrátí přesun „x.txt“.");
+    assert!(b.p("b/x.txt").exists());
+    // The same after a cancel, with something that was finished before it.
+    b.w("dst/a.txt", "a");
+    let r = Report { cancelled: true, torn: vec![b.p("dst/b.bin")], facts: vec![Fact::Created(b.p("dst/a.txt"))], ..Default::default() };
+    report(&mut b, r);
+    assert_eq!(b.undo(), "Vráceno: zkouška (co v cíli chybí, vrátit nejde)");
+    assert!(b.undo().starts_with("Vráceno: přesun „x.txt“"));
+}
+
 #[test]
 fn copies_are_undone_to_the_bin_and_come_back() {
     let mut b = Bench::new("copy");

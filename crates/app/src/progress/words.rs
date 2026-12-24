@@ -270,8 +270,15 @@ pub(super) fn stopped_note((done, all): (u64, u64)) -> String {
 }
 
 /// The note when it was cancelled in the middle of a file that was replacing another
-/// (`Report::torn`). `done`: something else was finished, which is said where it still fits.
-pub(super) fn torn_note(torn: &[PathBuf], done: bool) -> String {
+/// (`Report::torn`), or failed there. `done`: something else was finished, which is said where it
+/// still fits.
+pub(super) fn torn_note(torn: &[PathBuf], cancelled: bool, done: bool) -> String {
+    if !cancelled {
+        return match torn {
+            [p] => format!("„{}“ v cíli chybí, nepodařilo se ho nahradit.", crate::shell::ops::name(p)),
+            v => format!("V cíli chybí {} {}, nepodařilo se je nahradit.", v.len(), if v.len() < 5 { "soubory" } else { "souborů" }),
+        };
+    }
     let gone = match torn {
         [p] => format!("Zrušeno. „{}“ v cíli chybí, nestihl se nahradit.", crate::shell::ops::name(p)),
         v if v.len() < 5 => format!("Zrušeno. V cíli chybí {} soubory, nestihly se nahradit.", v.len()),

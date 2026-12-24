@@ -232,6 +232,9 @@ fn lost(r: &Report) -> Option<String> {
     if r.replaced > 0 {
         v.push("nahrazené soubory vrátit nejde");
     }
+    if !r.torn.is_empty() {
+        v.push("co v cíli chybí, vrátit nejde");
+    }
     if !r.nuked.is_empty() {
         v.push("trvale odstraněné položky vrátit nejde");
     }
