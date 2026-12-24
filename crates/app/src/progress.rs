@@ -479,6 +479,10 @@ pub fn end(op: &Op) -> HWND {
 /// What is said of it at the end, if anything: it was cancelled in fm, or it took long.
 pub fn last_word(op: &Op, r: &Report) -> Option<String> {
     let s = op.lock();
+    // Whoever cancelled it, also Windows' own window.
+    if !r.torn.is_empty() {
+        return Some(words::torn_note(&r.torn, !r.facts.is_empty()));
+    }
     if s.cancel {
         return Some(words::cancelled_note(&op.what, s.plan.kind, !r.facts.is_empty(), !r.nuked.is_empty()));
     }

@@ -47,6 +47,44 @@ fn start(kind: Kind, items: Vec<Item>, hook: impl FnMut(&Op) + Send + 'static) -
     (op, t)
 }
 
+/// The engine deletes a file it replaces first, and what it has written of the new one when it is
+/// cancelled: neither is there. The note names it, whatever else was finished.
+#[test]
+fn a_cancel_names_the_file_that_was_being_replaced() {
+    // The file on its own, and one of a folder that is merged; before it a small one that gets done.
+    for (src, torn) in [("src/b.bin", "dst/b.bin"), ("src/X", "dst/X/b.bin")] {
+        let d = Dir::new(&format!("replace{}", src.len()));
+        for f in ["src/b.bin", "src/X/b.bin"] {
+            d.w(f, 64 * MB);
+        }
+        d.w("src/a.bin", 10);
+        let items = d.put(&["src/a.bin", src], "dst");
+        for f in ["dst/a.bin", "dst/b.bin", "dst/X/b.bin", "dst/X/a.bin"] {
+            d.w(f, 100);
+        }
+        let (op, t) = start(Kind::Copy, items, |o| {
+            let mut s = o.lock();
+            s.cancel |= s.bytes.0 > 2 * MB as u64;
+        });
+        let r = t.join().unwrap();
+        end(&op);
+        assert!(r.cancelled && r.torn == [d.p(torn)] && !d.p(torn).exists(), "{r:?}");
+        assert_eq!(std::fs::metadata(d.p(&torn.replacen("dst", "src", 1))).unwrap().len(), 64 * MB as u64, "the source is as it was");
+        assert_eq!(last_word(&op, &r).as_deref(), Some("Zrušeno. „b.bin“ v cíli chybí, nestihl se nahradit."));
+    }
+    // Nothing was in the way: there is nothing to miss.
+    let d = Dir::new("replace-new");
+    d.w("src/b.bin", 64 * MB);
+    let (op, t) = start(Kind::Copy, d.put(&["src/b.bin"], "dst"), |o| {
+        let mut s = o.lock();
+        s.cancel |= s.bytes.0 > 2 * MB as u64;
+    });
+    let r = t.join().unwrap();
+    end(&op);
+    assert!(r.cancelled && r.torn.is_empty() && !d.p("dst/b.bin").exists(), "{r:?}");
+    assert_eq!(last_word(&op, &r).as_deref(), Some("Zrušeno: zkouška."));
+}
+
 /// `f` as the work of an operation, for the tests of what lies below: whether the engine reported to
 /// fm, and the result. `cancel` says at a report (done and total items) whether the user cancels.
 pub fn as_operation(cancel: impl Fn(u64, u64) -> bool + Send + 'static, f: impl FnOnce(HWND) -> Report + Send + 'static) -> (bool, Report) {
@@ -357,6 +395,13 @@ fn the_note_at_the_end() {
     assert_eq!(note(Some(Kind::Copy), true, false), "Zrušeno: kopírování 312 položek. Hotové položky zůstaly, vrátíte je Ctrl+Z.");
     assert_eq!(note(Some(Kind::Copy), false, false), "Zrušeno: kopírování 312 položek.");
     assert_eq!(note(Some(Kind::Delete), false, true), "Zrušeno. Co už bylo odstraněno, vrátit nejde.");
+    let torn = |n: usize, name: &str, done| words::torn_note(&vec![Path::new("C:/dst").join(name); n], done);
+    assert_eq!(torn(1, "a.bin", true), "Zrušeno. „a.bin“ v cíli chybí, nestihl se nahradit. Hotové položky zůstaly, vrátíte je Ctrl+Z.");
+    assert_eq!(torn(3, "a.bin", false), "Zrušeno. V cíli chybí 3 soubory, nestihly se nahradit.");
+    assert_eq!(torn(5, "a.bin", false), "Zrušeno. V cíli chybí 5 souborů, nestihlo se nahradit.");
+    // It never gives way to the sentence about what was finished.
+    let long = "a".repeat(120);
+    assert_eq!(torn(1, &long, true), format!("Zrušeno. „{long}“ v cíli chybí, nestihl se nahradit."));
     let op = begin(HWND::default(), "kopírování 2 položek".into(), None, Plan::default());
     let good = Report { facts: vec![Fact::Created("C:/a".into())], ..Default::default() };
     assert_eq!(last_word(&op, &good), None, "a moment's work needs no word");

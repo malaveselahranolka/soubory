@@ -181,10 +181,12 @@ fn finish(d: Done, asking: Option<&mut App>) {
                 push(Step { what: d.op.what.clone(), facts: d.report.facts.clone(), lost, tried: false });
             }
             if let Some(text) = progress::last_word(&d.op, &d.report) {
+                // A file that is missing now is no quiet news.
+                let say = |a: &mut App| if d.report.torn.is_empty() { a.note(&text) } else { a.fail(&text) };
                 if let Some(a) = app.as_deref_mut().filter(|a| a.hwnd == home) {
-                    a.note(&text);
+                    say(a);
                 } else if let Some(a) = window(home.0 as isize) {
-                    a.note(&text);
+                    say(a);
                 }
             } else if let Some(text) = progress::end_in_words(&d.op, &d.report) {
                 crate::uia::say(home, &text);

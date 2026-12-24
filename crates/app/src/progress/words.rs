@@ -258,6 +258,19 @@ pub(super) fn cancelled_note(what: &str, kind: Option<Kind>, done: bool, nuked: 
     }
 }
 
+/// The note when it was cancelled in the middle of a file that was replacing another
+/// (`Report::torn`). `done`: something else was finished, which is said where it still fits.
+pub(super) fn torn_note(torn: &[PathBuf], done: bool) -> String {
+    let gone = match torn {
+        [p] => format!("Zrušeno. „{}“ v cíli chybí, nestihl se nahradit.", crate::shell::ops::name(p)),
+        v if v.len() < 5 => format!("Zrušeno. V cíli chybí {} soubory, nestihly se nahradit.", v.len()),
+        v => format!("Zrušeno. V cíli chybí {} souborů, nestihlo se nahradit.", v.len()),
+    };
+    let both = format!("{gone} Hotové položky zůstaly, vrátíte je Ctrl+Z.");
+    // Two lines of the note.
+    if done && both.chars().count() <= 150 { both } else { gone }
+}
+
 /// Ctrl+Z while `what` runs.
 pub(super) fn no_undo(what: &str, paused: bool) -> String {
     match paused {

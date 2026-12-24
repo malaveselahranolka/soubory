@@ -96,6 +96,9 @@ pub struct Report {
     pub no_bin: Vec<PathBuf>,
     /// Source folders of a move that are still there with what stayed behind.
     pub left: Vec<PathBuf>,
+    /// Files in the target that were to be replaced when it was cancelled, and are gone: the engine
+    /// deletes the old one first, and what it has written of the new one at the cancel.
+    pub torn: Vec<PathBuf>,
 }
 
 impl Report {
@@ -111,6 +114,7 @@ impl Report {
         self.left.extend(r.left);
         self.failed.extend(r.failed);
         self.no_bin.extend(r.no_bin);
+        self.torn.extend(r.torn);
     }
 }
 
@@ -169,6 +173,8 @@ struct Sink {
     /// Source as the engine writes it -> its real path, target, what the target was, folder.
     open: RefCell<HashMap<PathBuf, (PathBuf, Option<PathBuf>, Option<u32>, bool)>>,
     events: RefCell<Vec<Event>>,
+    /// Files in the way of a copy or a move that is not finished, by its source as in `open`.
+    replacing: RefCell<HashMap<PathBuf, PathBuf>>,
     /// Items the engine said it would recycle.
     to_bin: RefCell<HashSet<String>>,
     /// Items it was not let to delete for good.
@@ -198,11 +204,17 @@ impl Sink {
         // Renaming a.txt to A.TXT finds itself.
         let before = want.as_ref().filter(|w| !same(w, &src)).and_then(|w| attrs(w));
         let dir = is_dir(&src);
+        if let Some(w) = want.as_ref().filter(|_| before.is_some() && !dir) {
+            self.replacing.borrow_mut().insert(raw.clone(), w.clone());
+        }
         self.open.borrow_mut().insert(raw, (src, want, before, dir));
     }
 
     fn post(&self, i: &Ref<IShellItem>, hr: HRESULT, made: &Ref<IShellItem>) {
         let Some(raw) = fs_path(i) else { return };
+        if hr.is_ok() && hr.0 != PENDING {
+            self.replacing.borrow_mut().remove(&raw);
+        }
         let (src, want, before, dir) = self.open.borrow().get(&raw).cloned().unwrap_or((raw, None, None, false));
         let to = fs_path(made).map(|p| long_form(&p));
         let hr = if self.refused.borrow_mut().remove(&key(&src)) { NO_BIN } else { hr.0 };
@@ -509,7 +521,8 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     let before: Vec<Option<u32>> = items.iter().map(|i| i.target(kind).and_then(|t| attrs(&t))).collect();
     let mut failed = Vec::new();
     let mut queued = Vec::new();
-    let run = |failed: &mut Vec<Failed>, queued: &mut Vec<usize>| -> Result<(Vec<Event>, bool)> {
+    let mut replacing = HashMap::new();
+    let mut run = |failed: &mut Vec<Failed>, queued: &mut Vec<usize>| -> Result<(Vec<Event>, bool)> {
         unsafe {
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             if !owner.is_invalid() && IsWindow(Some(owner)).as_bool() {
@@ -558,7 +571,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             if queued.is_empty() {
                 return Ok((Vec::new(), false));
             }
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);
@@ -566,6 +579,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             if let (Err(e), false) = (&res, cancelled) {
                 crate::prefs::log(&format!("file operation: {e}"));
             }
+            replacing = sink.replacing.take();
             Ok((sink.events.take(), cancelled))
         }
     };
@@ -577,6 +591,10 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     let asked_before: Vec<Option<u32>> = queued.iter().map(|&n| before[n]).collect();
     let mut r = reduce(kind, &asked, &asked_before, events, cancelled || progress::cancelled());
     r.failed.extend(failed);
+    if r.cancelled {
+        // (Not when the whole place is gone, a stick that was taken out.)
+        r.torn = replacing.into_values().filter(|p| !there(p) && p.parent().is_some_and(there)).collect();
+    }
     r
 }
 
