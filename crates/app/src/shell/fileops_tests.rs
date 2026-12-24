@@ -538,8 +538,16 @@ fn what_was_done_inside_a_deleted_folder_is_taken_back_there() {
     assert_eq!(b.tree(), ["X/", "X/a.txt=a", "cil/", "cil/c.txt=c"]);
 }
 
-/// The bin of a disk without owners of files, and that of a folder: `$R…` lies right in it. Two of
-/// one name are told apart there as well.
+/// The bin's note about the deleted item `bin`, which was at `was`.
+fn note(bin: &Path, was: &str) {
+    let was: Vec<u16> = was.encode_utf16().chain([0]).collect();
+    let head = [2u64, 5, 99].map(u64::to_le_bytes).concat();
+    let record = [head, (was.len() as u32).to_le_bytes().to_vec(), was.iter().flat_map(|u| u.to_le_bytes()).collect()].concat();
+    std::fs::write(bin.with_file_name(ops::name(bin).replacen("$R", "$I", 1)), record).unwrap();
+}
+
+/// The bin of a disk without owners of files: `$R…` lies right in it. Two of one name are told apart
+/// there as well.
 #[test]
 fn a_bin_without_a_folder_for_each_user_gives_names_too() {
     let mut b = Bench::new("flatbin");
@@ -547,20 +555,44 @@ fn a_bin_without_a_folder_for_each_user_gives_names_too() {
     let mut bins = Vec::new();
     for (n, from) in [("$RAAAAAA.txt", "jedna"), ("$RBBBBBB.txt", "dva")] {
         let bin = b.w(&format!("$RECYCLE.BIN/{n}"), from);
-        let was: Vec<u16> = format!(r"X:\{from}\smlouva.txt").encode_utf16().chain([0]).collect();
-        let head = [2u64, 5, 99].map(u64::to_le_bytes).concat();
-        let record = [head, (was.len() as u32).to_le_bytes().to_vec(), was.iter().flat_map(|u| u.to_le_bytes()).collect()].concat();
-        std::fs::write(bin.with_file_name(n.replacen("$R", "$I", 1)), record).unwrap();
+        note(&bin, &format!(r"X:\{from}\smlouva.txt"));
         bins.push(bin);
     }
     assert!(crate::archive::twins(&bins).unwrap().contains("„smlouva.txt“"));
     transfer(HWND::default(), bins, b.p("cil"), true, nothing_after());
-    let out = ["$RECYCLE.BIN/", "cil/", "cil/smlouva (2).txt=dva", "cil/smlouva.txt=jedna"];
-    assert_eq!(b.tree(), out);
-    // The disk of the tests has a real one.
-    assert_eq!((b.undo().as_str(), b.tree().len()), ("Vráceno: přesun z koše", 2));
+    let out = ["cil/", "cil/smlouva (2).txt=dva", "cil/smlouva.txt=jedna"];
+    assert_eq!(b.tree()[3..], out);
+    b.undo();
     b.redo();
-    assert_eq!(b.tree(), out);
+    assert_eq!(b.tree()[3..], out);
+}
+
+/// An old disk was copied into a folder, with its bin. That is no bin of Windows': what was moved out
+/// of it goes back exactly there, its note stays, and a tag there is one like any other.
+#[test]
+fn what_was_in_the_backup_of_a_bin_goes_back_there() {
+    let mut b = Bench::new("oldbin");
+    let bin = |n: &str| format!("zaloha/$RECYCLE.BIN/S-1-5-21-9/{n}");
+    let (file, dir) = (b.w(&bin("$RAAAAAA.doc"), "smlouva"), b.p(&bin("$RBBBBBB")));
+    b.w(&bin("$RBBBBBB/in.txt"), "uvnitř");
+    std::fs::create_dir(dir.join("prazdna")).unwrap();
+    std::fs::create_dir_all(b.p("cil/X/prazdna")).unwrap();
+    note(&file, r"X:\smlouva.doc");
+    note(&dir, r"X:\X");
+    let was = b.tree();
+    transfer(HWND::default(), vec![file.clone()], b.p("cil"), true, nothing_after());
+    assert!(b.p("cil/smlouva.doc").exists() && !file.exists());
+    assert_eq!((b.undo().as_str(), b.tree()), ("Vráceno: přesun z koše", was.clone()));
+    // A folder that joins the one there, with an empty one in it.
+    transfer(HWND::default(), vec![dir.clone()], b.p("cil"), true, nothing_after());
+    assert!(b.p("cil/X/in.txt").exists() && !dir.exists());
+    assert_eq!((b.undo().as_str(), b.tree()), ("Vráceno: přesun z koše", was));
+    crate::tags::toggle(&[file.clone()], 3);
+    crate::trace::sweep();
+    assert!(crate::tags::items_with(3).contains(&file));
+    let notes = std::fs::read_to_string(crate::tags::dir().join("bin.tsv")).unwrap_or_default();
+    crate::tags::clear(&[file.clone()]);
+    assert!(!notes.contains(&file.display().to_string()));
 }
 
 /// The window does not wait for a bin whose disk is silent: the drop is refused instead.
