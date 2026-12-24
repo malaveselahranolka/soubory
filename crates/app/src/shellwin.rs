@@ -206,9 +206,10 @@ fn variant(id: &ShellId) -> Option<VARIANT> {
 }
 
 /// After every navigation and tab switch: the window's entry follows what it shows (and goes
-/// while it shows something Explorer has no location for: Recents, tags, a search).
+/// while it shows something Explorer has no location for: Recents, tags, a search). A test's window
+/// stays out: the list is the whole session's, and "Show in folder" of any program would find it.
 pub fn sync(app: &App) {
-    if !app.offscreen && !app.hwnd.is_invalid() {
+    if !app.offscreen && !app.hwnd.is_invalid() && !crate::win::dev_run() {
         tell(app.hwnd, Some(app.tab().loc.clone()));
     }
 }
