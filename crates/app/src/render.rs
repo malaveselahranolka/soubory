@@ -3,7 +3,7 @@
 //! --view icons --select 0,2 --hover 3 --tabs 2 --kb --inactive --nosidebar --preview
 //! --tree Projekty,Web --pick [--ok Nahrát] --settings 1 --palette --up
 //! --split D:\y --split-active left --split-view list --split-select 1
-//! --progress run:42,prepare,pause,wait,ask,windows,cancel,open]`
+//! --progress run:42,own:30,prepare,pause,wait,ask,windows,cancel,open]`
 //! `--usage C:\x [--usage-files]` or `--usage-demo folders|files|measuring`: what takes up space.
 //! `--path C:\x --place home|shelf|dup` (debug builds): a place not built yet, with the folder's rows.
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.
