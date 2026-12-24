@@ -1310,6 +1310,10 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 });
                 Some(LRESULT(0))
             }
+            WM_TIMER if w.0 == crate::progress::TIMER => {
+                crate::progress::tick();
+                Some(LRESULT(0))
+            }
             WM_TIMER if w.0 == crate::session::TIMER => {
                 crate::session::tick();
                 Some(LRESULT(0))

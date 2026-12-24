@@ -1,5 +1,5 @@
 use super::*;
-use crate::shell::ops::{Fact, Report};
+use crate::shell::ops::{self, Fact, Report};
 
 /// A folder of the test's own in %TEMP%.
 struct Dir(PathBuf);

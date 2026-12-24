@@ -4,9 +4,10 @@
 //! that does not come. PDOPS_PAUSED must never be given: the data would flow on, and while the
 //! engine counts, it would give the whole operation up.
 use super::*;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::{IOleWindow, IOleWindow_Impl};
 use windows::Win32::UI::Shell::{PropertiesSystem::*, *};
-use windows_core::{BOOL, Ref, Result, implement};
+use windows_core::{BOOL, Interface, Ref, Result, implement};
 
 /// The engine shows Windows' own progress until the user can see and stop an operation in fm.
 const ON: bool = cfg!(test);
@@ -14,7 +15,15 @@ const ON: bool = cfg!(test);
 /// Makes `fo` report to the operation of this thread, unless Windows is to show it.
 pub fn watch(fo: &IFileOperation) {
     let Some(op) = mine().filter(|o| ON && !o.lock().rights) else { return };
-    let d: IOperationsProgressDialog = Dialog { op }.into();
+    {
+        // No fm window is left: Windows' own window from the start.
+        let mut s = op.lock();
+        if s.native {
+            s.seen = true;
+            return;
+        }
+    }
+    let d: IOperationsProgressDialog = Dialog { op, native: Default::default(), above: Default::default(), said: Default::default() }.into();
     if let Err(e) = unsafe { fo.SetProgressDialog(&d) } {
         // Windows' window shows it, as without us.
         crate::prefs::log(&format!("own progress: {e}"));
@@ -24,21 +33,78 @@ pub fn watch(fo: &IFileOperation) {
 #[implement(IOperationsProgressDialog, IOleWindow)]
 struct Dialog {
     op: Arc<Op>,
+    /// Windows' own progress window: it takes over once no fm window is left to show ours.
+    native: RefCell<Option<IOperationsProgressDialog>>,
+    /// The anchor belongs to that window, so that a question stays above it.
+    above: Cell<bool>,
+    /// What the engine has said that it must be told then: flags, action, mode, places.
+    said: RefCell<(u32, SPACTION, u32, [Option<IShellItem>; 3])>,
 }
 
 impl Dialog {
+    /// Windows' window, if it is to show this operation.
+    fn native(&self) -> Option<IOperationsProgressDialog> {
+        if self.native.borrow().is_none() {
+            if !self.op.lock().native {
+                return None;
+            }
+            match self.hand_over() {
+                Ok(d) => *self.native.borrow_mut() = Some(d),
+                Err(e) => {
+                    crate::prefs::log(&format!("Windows' progress window: {e}"));
+                    let mut s = self.op.lock();
+                    // An fm window has to show it instead (`tick`).
+                    (s.native, s.unseen) = (false, true);
+                    return None;
+                }
+            }
+        }
+        let d = self.native.borrow().clone()?;
+        if !self.above.get() {
+            if let Ok(h) = d.cast::<IOleWindow>().and_then(|w| unsafe { w.GetWindow() }) {
+                if unsafe { IsWindow(Some(h)) }.as_bool() {
+                    self.above.set(true);
+                    unsafe { SetWindowLongPtrW(self.op.anchor(), GWLP_HWNDPARENT, h.0 as isize) };
+                }
+            }
+        }
+        Some(d)
+    }
+
+    fn hand_over(&self) -> Result<IOperationsProgressDialog> {
+        if cfg!(debug_assertions) && std::env::var_os("FM_FAKE_NO_PROGRESS").is_some() {
+            return Err(E_FAIL.into());
+        }
+        let (flags, action, mode, [a, b, c]) = self.said.borrow().clone();
+        let (p, y, i) = {
+            let s = self.op.lock();
+            (s.points, s.bytes, s.items)
+        };
+        unsafe {
+            let d: IOperationsProgressDialog = CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_INPROC_SERVER)?;
+            d.StartProgressDialog(HWND::default(), flags)?;
+            d.SetOperation(action)?;
+            d.SetMode(mode)?;
+            let _ = d.UpdateLocations(a.as_ref(), b.as_ref(), c.as_ref());
+            let _ = d.UpdateProgress(p.0, p.1, y.0, y.1, i.0, i.1);
+            Ok(d)
+        }
+    }
+
     /// An answer to the engine, once there is one.
     fn gate(&self) -> PDOPSTATUS {
         let op = &self.op;
         let mut waited = false;
         loop {
+            let status = self.native().map(|d| unsafe { d.GetOperationStatus() }.unwrap_or(PDOPS_RUNNING));
             {
                 let mut s = op.lock();
                 s.heard = Some(Instant::now());
+                s.cancel |= matches!(status, Some(PDOPS_CANCELLED | PDOPS_STOPPED));
                 if s.cancel {
                     break PDOPS_CANCELLED;
                 }
-                if !s.paused {
+                if !s.paused && status != Some(PDOPS_PAUSED) {
                     if s.phase == Phase::Running {
                         s.clock.go();
                     }
@@ -65,8 +131,9 @@ fn awake(on: bool) {
 
 #[allow(non_snake_case)]
 impl IOperationsProgressDialog_Impl for Dialog_Impl {
-    fn StartProgressDialog(&self, _owner: HWND, _flags: u32) -> Result<()> {
+    fn StartProgressDialog(&self, _owner: HWND, flags: u32) -> Result<()> {
         awake(true);
+        self.said.borrow_mut().0 = flags;
         let mut s = self.op.lock();
         s.seen = true;
         s.phase = Phase::None;
@@ -78,15 +145,26 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
     }
     fn StopProgressDialog(&self) -> Result<()> {
         awake(false);
+        if let Some(d) = self.native.borrow().as_ref() {
+            let _ = unsafe { d.StopProgressDialog() };
+        }
         let mut s = self.op.lock();
         s.clock.stop();
         s.asking = false;
         Ok(())
     }
-    fn SetOperation(&self, _action: SPACTION) -> Result<()> {
+    fn SetOperation(&self, action: SPACTION) -> Result<()> {
+        self.said.borrow_mut().1 = action;
+        if let Some(d) = self.native() {
+            let _ = unsafe { d.SetOperation(action) };
+        }
         Ok(())
     }
     fn SetMode(&self, mode: u32) -> Result<()> {
+        self.said.borrow_mut().2 = mode;
+        if let Some(d) = self.native() {
+            let _ = unsafe { d.SetMode(mode) };
+        }
         let has = |m: _PDMODE| mode & m.0 as u32 != 0;
         let mut s = self.op.lock();
         s.heard = Some(Instant::now());
@@ -111,6 +189,9 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
             s.clock.mark(at, bytes, points);
         }
         drop(s);
+        if let Some(d) = self.native() {
+            let _ = unsafe { d.UpdateProgress(points, points_all, bytes, bytes_all, items, items_all) };
+        }
         #[cfg(test)]
         {
             let hook = self.op.hook.lock().unwrap().take();
@@ -121,17 +202,21 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
         }
         Ok(())
     }
-    fn UpdateLocations(&self, _source: Ref<IShellItem>, _target: Ref<IShellItem>, _item: Ref<IShellItem>) -> Result<()> {
+    fn UpdateLocations(&self, source: Ref<IShellItem>, target: Ref<IShellItem>, item: Ref<IShellItem>) -> Result<()> {
+        if let Some(d) = self.native() {
+            let _ = unsafe { d.UpdateLocations(source.as_ref(), target.as_ref(), item.as_ref()) };
+        }
+        self.said.borrow_mut().3 = [source, target, item].map(|i| i.cloned());
         Ok(())
     }
     fn ResetTimer(&self) -> Result<()> {
-        Ok(())
+        self.native().map_or(Ok(()), |d| unsafe { d.ResetTimer() })
     }
     fn PauseTimer(&self) -> Result<()> {
-        Ok(())
+        self.native().map_or(Ok(()), |d| unsafe { d.PauseTimer() })
     }
     fn ResumeTimer(&self) -> Result<()> {
-        Ok(())
+        self.native().map_or(Ok(()), |d| unsafe { d.ResumeTimer() })
     }
     fn GetMilliseconds(&self, elapsed: *mut u64, left: *mut u64) -> Result<()> {
         for p in [elapsed, left] {

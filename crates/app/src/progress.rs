@@ -5,7 +5,7 @@
 //! hidden window that owns the questions about it, so that the fm window stays usable meanwhile
 //! and may close without them.
 use crate::fsys;
-use crate::shell::ops::{self, Item, Kind};
+use crate::shell::ops::{Item, Kind};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -75,6 +75,10 @@ struct State {
     asking: bool,
     /// The try with an administrator's rights: in Windows' windows.
     rights: bool,
+    /// No fm window is left: Windows' own progress window shows it from now on.
+    native: bool,
+    /// That could not be had, an fm window must open.
+    unseen: bool,
     /// The one it waits for: its name and size.
     waits: Option<(String, u64)>,
     /// Its turn in the queue has come once.
@@ -94,7 +98,7 @@ impl State {
         match () {
             _ if self.cancel => Now::Cancelling,
             _ if self.asking => Now::Asking,
-            _ if self.rights => Now::Windows,
+            _ if self.rights || self.native => Now::Windows,
             _ if self.waits.is_some() => Now::Waiting,
             _ if self.paused => Now::Paused,
             _ if self.phase == Phase::Running => Now::Running,
@@ -195,7 +199,7 @@ pub fn begin(owner: HWND, what: String, back: Option<bool>, plan: Plan) -> Arc<O
             back,
             anchor: anchor(owner).0 as isize,
             born: Instant::now(),
-            s: Mutex::new(State { plan, held: HELD.with(|h| h.get()), ..Default::default() }),
+            s: Mutex::new(State { plan, held: HELD.with(|h| h.get()), native: !crate::win::hub().is_invalid() && crate::win::windows().is_empty(), ..Default::default() }),
             wake: Event(unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default()),
             list: list.clone(),
             #[cfg(test)]
@@ -203,7 +207,36 @@ pub fn begin(owner: HWND, what: String, back: Option<bool>, plan: Plan) -> Arc<O
         })
     });
     op.list.lock().unwrap().push(op.clone());
+    let hub = crate::win::hub();
+    if !hub.is_invalid() {
+        unsafe { SetTimer(Some(hub), TIMER, 250, None) };
+    }
     op
+}
+
+/// Hub timer: it runs only while an operation does.
+pub const TIMER: usize = 0xC7;
+
+pub fn tick() {
+    let ops = all();
+    if ops.is_empty() {
+        let _ = unsafe { KillTimer(Some(crate::win::hub()), TIMER) };
+    }
+    for op in &ops {
+        let mut s = op.lock();
+        if std::mem::take(&mut s.unseen) {
+            let dir = s.plan.target.clone().or_else(|| s.plan.sources.first()?.parent().map(Path::to_path_buf));
+            drop(s);
+            let there = crate::win::windows().last().copied();
+            let h = there.or_else(|| crate::win::open_window(dir.map_or(crate::app::Loc::Computer, crate::app::Loc::Folder), None, None));
+            belong(op, h.unwrap_or_default());
+        }
+    }
+}
+
+/// The operation belongs to `window`: its questions, and the button in the taskbar.
+fn belong(op: &Op, window: HWND) {
+    unsafe { SetWindowLongPtrW(op.anchor(), GWLP_HWNDPARENT, window.0 as isize) };
 }
 
 /// Its work, on its own thread. The window it gets is the anchor.
@@ -387,12 +420,15 @@ pub fn asks(owner: HWND) -> HWND {
     if seen { owner } else { HWND::default() }
 }
 
-/// `hwnd` closes (WM_CLOSE): its operations go on and belong to another fm window.
+/// `hwnd` closes (WM_CLOSE): its operations go on and belong to another fm window. After the last
+/// one Windows' own progress window takes over, or nobody would see them; there a paused one goes
+/// on, and none stands in the queue (one that must wait for a copy still does).
 pub fn window_closing(hwnd: HWND) {
-    let next = crate::win::windows().into_iter().rfind(|h| *h != hwnd).unwrap_or_default();
+    let next = crate::win::windows().into_iter().rfind(|h| *h != hwnd);
     for op in all().into_iter().filter(|o| window(o.anchor()) == hwnd) {
-        unsafe {
-            SetWindowLongPtrW(op.anchor(), GWLP_HWNDPARENT, next.0 as isize);
+        belong(&op, next.unwrap_or_default());
+        if next.is_none() {
+            op.change(|s| (s.native, s.paused, s.started) = (true, false, true));
         }
     }
 }
