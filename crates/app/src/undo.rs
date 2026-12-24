@@ -4,6 +4,7 @@
 //! files, permanent deletion, work the shell did by itself) is said instead of guessed.
 //! Shared by all windows, like Explorer's.
 use crate::app::{App, Loc};
+use crate::progress::{self, Op, Plan};
 use crate::shell::ops::{self, Fact, Item, Kind, Report};
 use crate::trace::Id;
 use std::{
@@ -42,10 +43,7 @@ struct Stacks {
 
 thread_local! {
     static S: RefCell<Stacks> = RefCell::new(Stacks::default());
-    /// What runs right now, by its name: Ctrl+Z would reach past it to an older step.
-    static RUNNING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
-
 
 /// Runs in the window that asked (None when it has closed), once the operation is over.
 pub type After = Box<dyn FnOnce(Option<&mut App>, &Report) + Send>;
@@ -59,8 +57,7 @@ enum Goal {
 /// A finished operation on its way to the UI thread.
 pub struct Done {
     owner: isize,
-    anchor: isize,
-    what: String,
+    op: Arc<Op>,
     goal: Goal,
     report: Report,
     /// Undo: what could not be taken back, and why.
@@ -71,7 +68,12 @@ pub struct Done {
 
 /// Runs `work` on a thread of its own and records what it did as one step called `what`.
 pub fn run(owner: HWND, what: String, work: impl FnOnce(HWND) -> Report + Send + 'static, after: After) {
-    if let Some(d) = spawn(owner, what, Goal::New, move |h| (work(h), Vec::new(), Vec::new()), after, Duration::ZERO) {
+    run_plan(owner, what, Plan::default(), work, after);
+}
+
+/// `run` for work whose files are known before it starts: a later operation may have to wait for it.
+pub fn run_plan(owner: HWND, what: String, plan: Plan, work: impl FnOnce(HWND) -> Report + Send + 'static, after: After) {
+    if let Some(d) = spawn(progress::begin(owner, what, None, plan), owner, Goal::New, move |h| (work(h), Vec::new(), Vec::new()), after, Duration::ZERO) {
         finish(*d, None);
     }
 }
@@ -79,7 +81,7 @@ pub fn run(owner: HWND, what: String, work: impl FnOnce(HWND) -> Report + Send +
 /// `run` for what is mostly instant (a rename, a new folder): the result is used right away when
 /// it comes within a moment, and only a slow disk or a question takes the longer way.
 pub fn run_quick(app: &mut App, what: String, work: impl FnOnce(HWND) -> Report + Send + 'static, after: After) {
-    if let Some(d) = spawn(app.hwnd, what, Goal::New, move |h| (work(h), Vec::new(), Vec::new()), after, MOMENT) {
+    if let Some(d) = spawn(progress::begin(app.hwnd, what, None, Plan::default()), app.hwnd, Goal::New, move |h| (work(h), Vec::new(), Vec::new()), after, MOMENT) {
         finish(*d, Some(app));
     }
 }
@@ -97,20 +99,18 @@ struct Slot {
 }
 
 /// Starts the worker. A result that comes within `wait` is returned, a later one is posted.
-fn spawn(owner: HWND, what: String, goal: Goal, work: impl FnOnce(HWND) -> Outcome + Send + 'static, after: After, wait: Duration) -> Option<Box<Done>> {
+fn spawn(op: Arc<Op>, owner: HWND, goal: Goal, work: impl FnOnce(HWND) -> Outcome + Send + 'static, after: After, wait: Duration) -> Option<Box<Done>> {
     let hub = crate::win::hub();
     let guard = crate::win::OpGuard::new();
-    let anchor = crate::progress::anchor(owner).0 as isize;
     let (owner, hub) = (owner.0 as isize, hub.0 as isize);
     // Tests have no message loop: the result is waited for.
     let wait = if hub == 0 { Duration::from_secs(600) } else { wait };
-    RUNNING.with(|r| r.borrow_mut().push(what.clone()));
     let slot = Arc::new((Mutex::new(Slot { late: wait.is_zero(), ..Default::default() }), Condvar::new()));
     let theirs = slot.clone();
     std::thread::spawn(move || unsafe {
         let _guard = guard;
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(HWND(anchor as *mut _))));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| progress::work(&op, work)));
         let (report, kept, why) = r.unwrap_or_else(|e| {
             crate::prefs::log(&format!("panic in a file operation: {}", crate::win::panic_text(&e)));
             // What was done of an undo is not known: the step stays, each item is looked at again.
@@ -118,7 +118,7 @@ fn spawn(owner: HWND, what: String, goal: Goal, work: impl FnOnce(HWND) -> Outco
             (Report { unsure: true, ..Default::default() }, kept, Vec::new())
         });
         CoUninitialize();
-        let done = Box::new(Done { owner, anchor, what, goal, report, kept, why, after });
+        let done = Box::new(Done { owner, op, goal, report, kept, why, after });
         let mut s = theirs.0.lock().unwrap();
         if s.late {
             let b = Box::into_raw(done);
@@ -158,18 +158,12 @@ pub fn done(d: Box<Done>) {
 fn finish(d: Done, asking: Option<&mut App>) {
     let here = asking.as_ref().map_or(HWND::default(), |a| a.hwnd);
     let mut app = if asking.is_some() { asking } else { window(d.owner) };
-    crate::progress::drop_anchor(HWND(d.anchor as *mut _));
-    RUNNING.with(|r| {
-        let mut r = r.borrow_mut();
-        if let Some(i) = r.iter().position(|w| *w == d.what) {
-            r.remove(i);
-        }
-        if r.is_empty() {
-            crate::win::windows().into_iter().for_each(|h| {
-                let _ = unsafe { ShutdownBlockReasonDestroy(h) };
-            });
-        }
-    });
+    progress::end(&d.op);
+    if progress::running().is_none() {
+        crate::win::windows().into_iter().for_each(|h| {
+            let _ = unsafe { ShutdownBlockReasonDestroy(h) };
+        });
+    }
     // In the bin an item keeps its tags under its name there: a new file at the old path starts
     // without them, and they come back with the item, from wherever it is brought back.
     let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter_map(|f| if let Fact::Moved(a, b) | Fact::Recycled(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
@@ -182,7 +176,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
         Goal::New => {
             let lost = lost(&d.report);
             if !d.report.facts.is_empty() || lost.is_some() {
-                push(Step { what: d.what, facts: d.report.facts.clone(), lost, tried: false });
+                push(Step { what: d.op.what.clone(), facts: d.report.facts.clone(), lost, tried: false });
             }
         }
         Goal::Back(back, step) => {
@@ -211,8 +205,8 @@ windows_core::link!("user32.dll" "system" fn ShutdownBlockReasonDestroy(hwnd: HW
 /// off or shuts down, and says what is under way. Its own progress window would let it be cut off.
 /// (A forced shutdown does not ask.)
 pub fn holds_shutdown(hwnd: HWND, l: LPARAM) -> bool {
-    let Some(w) = RUNNING.with(|r| r.borrow().last().cloned()).filter(|_| l.0 as u32 & ENDSESSION_CRITICAL == 0) else { return false };
-    let text = crate::fsys::wide(&format!("Probíhá {w}."));
+    let Some(op) = progress::running().filter(|_| l.0 as u32 & ENDSESSION_CRITICAL == 0) else { return false };
+    let text = crate::fsys::wide(&format!("Probíhá {}.", op.what));
     let _ = unsafe { ShutdownBlockReasonCreate(hwnd, windows::core::PCWSTR(text.as_ptr())) };
     true
 }
@@ -297,8 +291,8 @@ pub fn redo(app: &mut App) {
 }
 
 fn step(app: &mut App, back: bool) {
-    if let Some(w) = RUNNING.with(|r| r.borrow().last().cloned()) {
-        app.fail(&format!("Nejdřív počkejte, až doběhne {w}."));
+    if let Some(op) = progress::running() {
+        app.fail(&format!("Nejdřív počkejte, až doběhne {}.", op.what));
         return;
     }
     let (step, next) = S.with(|s| {
@@ -316,13 +310,13 @@ fn step(app: &mut App, back: bool) {
         return;
     }
     let facts = step.facts.clone();
-    let what = step.what.clone();
+    let op = progress::begin(app.hwnd, step.what.clone(), Some(back), Plan::default());
     let after: After = Box::new(|app, _| {
         if let Some(app) = app.filter(|a| !a.busy()) {
             app.reload(None);
         }
     });
-    if let Some(d) = spawn(app.hwnd, what, Goal::Back(back, step), move |h| reverse(h, &facts), after, MOMENT) {
+    if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse(h, &facts), after, MOMENT) {
         finish(*d, Some(app));
     }
 }
