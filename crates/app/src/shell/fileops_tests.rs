@@ -818,6 +818,40 @@ fn door_item_menu() {
     }
 }
 
+/// A new file comes whole and under a free name, and what is there stays.
+#[test]
+fn a_new_file_never_takes_the_place_of_another() {
+    let b = Bench::new("put-new");
+    b.w("d/foto.jpg", "old");
+    b.w("d/~fm-foto.jpg", "somebody's");
+    let d = b.p("d");
+    assert_eq!(aside(&d, "foto.jpg"), d.join("~fm-foto (2).jpg"));
+    assert_eq!(aside(&d, "nové"), d.join("~fm-nové"));
+    assert_eq!(put_new(&d, "foto.jpg", b"one").unwrap(), d.join("foto (2).jpg"));
+    assert_eq!(put_new(&d, "FOTO.JPG", b"two").unwrap(), d.join("FOTO (3).JPG"));
+    assert_eq!(put_new(&d, ".gitignore", b"").unwrap(), d.join(".gitignore"));
+    let there = ["d/", "d/.gitignore=", "d/FOTO (3).JPG=two", "d/foto (2).jpg=one", "d/foto.jpg=old", "d/~fm-foto.jpg=somebody's"];
+    assert_eq!(b.tree(), there);
+    // What cannot be put there leaves nothing behind.
+    assert_eq!(put_new(&d.join("gone"), "a.txt", b"x").unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    assert!(put_new(&d, "a?.txt", b"x").is_err());
+    assert_eq!(b.tree(), there);
+}
+
+/// Two at once for one name: each gets its own.
+#[test]
+fn new_files_made_at_once_share_no_name() {
+    let b = Bench::new("put-new-both");
+    let d = b.root.clone();
+    let made: Vec<PathBuf> = std::thread::scope(|s| {
+        let t: Vec<_> = (0..8).map(|k| (k, &d)).map(|(k, d)| s.spawn(move || (0..10).map(|n| put_new(d, "a.txt", format!("{k} {n}").as_bytes()).unwrap()).collect::<Vec<_>>())).collect();
+        t.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(made.iter().collect::<HashSet<_>>().len(), 80);
+    let texts: HashSet<String> = made.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
+    assert_eq!((texts.len(), std::fs::read_dir(&d).unwrap().count()), (80, 80));
+}
+
 /// What of a cut stays on the clipboard comes from the operation's own report: the disk it was on
 /// may be slow or gone.
 #[test]

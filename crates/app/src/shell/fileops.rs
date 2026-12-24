@@ -172,6 +172,56 @@ pub fn rename_raw(old: &Path, new: &Path) -> std::result::Result<(), HRESULT> {
     Ok(())
 }
 
+/// A name in `dir` for what waits there to take the place of `name`, or was put out of its way:
+/// „~fm-a.txt“, numbered when it is taken. Asks the disk (a worker).
+pub fn aside(dir: &Path, name: &str) -> PathBuf {
+    free(dir, &format!("~fm-{name}"), &HashSet::new())
+}
+
+/// The first of "a.txt", "a (2).txt" and so on that is neither in `dir` nor among `tried`.
+fn free(dir: &Path, name: &str, tried: &HashSet<PathBuf>) -> PathBuf {
+    let (stem, ext) = name.rfind('.').filter(|&i| i > 0).map_or((name, ""), |i| (&name[..i], &name[i + 1..]));
+    let taken = |n: &str| tried.contains(&dir.join(n)) || ops::there(&dir.join(n));
+    dir.join(fm_fs::unique_name(taken, stem, ext))
+}
+
+/// Writes a new file and gives back where it is: `name` in `dir`, or the next free name. It lies
+/// aside until every byte is on the disk and is then renamed without replacing, so nobody meets
+/// half a file and none that is there is lost, not even one that came meanwhile. An error leaves
+/// nothing behind. On a worker; without the rights for the folder the engine has to move it there
+/// (as in `make_links`).
+#[cfg_attr(not(test), expect(dead_code, reason = "the first to make files are the quick actions"))]
+pub fn put_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind, Write};
+    let mut tries = 0;
+    let (tmp, mut f) = loop {
+        let p = aside(dir, name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(f) => break (p, f),
+            // Another one took the name in between.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    let mut tried = HashSet::new();
+    let placed = written.and_then(|_| loop {
+        let new = free(dir, name, &tried);
+        match rename_raw(&tmp, &new).map_err(|hr| Error::from_raw_os_error(hr.0 & 0xFFFF)) {
+            Ok(()) => break Ok(new),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && tried.len() < 100 => {
+                tried.insert(new);
+            }
+            Err(e) => break Err(e),
+        }
+    });
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    placed
+}
+
 /// Renames on a worker thread. Without the rights for it, or while another program has the item
 /// open, the shell's engine takes over: it can ask for an administrator, and `ops` says who
 /// holds the file and offers another try.
