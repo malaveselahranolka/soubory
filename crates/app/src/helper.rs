@@ -25,7 +25,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Console::*;
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
 use windows::Win32::System::JobObjects::*;
-use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, TerminateProcess};
+use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, GetProcessId, TerminateProcess, WaitForSingleObject};
 use windows::core::{HRESULT, PCWSTR, Ref, implement};
 
 /// Kind and payload.
@@ -63,7 +63,12 @@ impl Child {
     /// `memory`: bytes the child may use.
     pub fn start(switch: &str, memory: Option<usize>) -> io::Result<Child> {
         // Cargo sets it for tests/helper.rs, whose own program is no fm.
-        let exe = option_env!("CARGO_BIN_EXE_fm").map_or_else(std::env::current_exe, |p| Ok(p.into()))?;
+        Child::start_exe(&option_env!("CARGO_BIN_EXE_fm").map_or_else(std::env::current_exe, |p| Ok(p.into()))?, switch, memory)
+    }
+
+    /// `start` with the program named: unit tests are no fm either and take the one built for the
+    /// tests in tests/ ([`fm_beside_tests`]).
+    pub fn start_exe(exe: &Path, switch: &str, memory: Option<usize>) -> io::Result<Child> {
         let mut child = Command::new(exe).arg(switch).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn()?;
         let (input, mut out) = (child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?, child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?);
         let process = OwnedHandle::from(child);
@@ -134,6 +139,23 @@ impl Child {
         self.proc.end();
     }
 
+    pub fn id(&self) -> u32 {
+        unsafe { GetProcessId(self.proc.handle()) }
+    }
+
+    /// How it ended: 1 when fm did it, otherwise the code of its crash. For the log, so not waited
+    /// for longer than a moment.
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut code = 0;
+        unsafe {
+            if WaitForSingleObject(self.proc.handle(), 1000) != WAIT_OBJECT_0 {
+                return None;
+            }
+            GetExitCodeProcess(self.proc.handle(), &mut code).ok()?;
+        }
+        Some(code)
+    }
+
     /// Lends the file for reading if it still has the size and date fm knows. Never fetches one
     /// that is only online. The caller has asked `fsys::hung`.
     pub fn lend(&self, path: &Path, size: u64, modified: u64) -> Result<Lent, Refused> {
@@ -174,6 +196,12 @@ impl Drop for Child {
     fn drop(&mut self) {
         self.end();
     }
+}
+
+/// The fm.exe that Cargo builds before it runs all the tests, above the folder of a unit test's program.
+#[cfg(test)]
+pub fn fm_beside_tests() -> std::path::PathBuf {
+    std::env::current_exe().unwrap().ancestors().map(|d| d.join("fm.exe")).find(|p| p.is_file()).expect("fm.exe is built before the tests that need it")
 }
 
 /// Why a file was not lent.
@@ -344,6 +372,8 @@ struct Cache {
     file: Option<ManuallyDrop<File>>,
     /// Of the file lent last: a stream may be asked for it between requests.
     size: u64,
+    /// Why a read of it failed, if one did.
+    failed: Option<i32>,
     /// Number and content, the last used one last. Shorter than BLOCK only at the end of the file.
     blocks: Vec<(u64, Vec<u8>)>,
 }
@@ -365,12 +395,18 @@ impl Borrowed {
     pub fn lend(&self, handle: usize) -> io::Result<InUse> {
         let f = ManuallyDrop::new(unsafe { File::from_raw_handle(handle as *mut _) });
         let size = f.metadata()?.file_size();
-        *self.0.lock().unwrap() = Cache { file: Some(f), size, blocks: Vec::new() };
+        *self.0.lock().unwrap() = Cache { file: Some(f), size, ..Default::default() };
         Ok(InUse(self.clone()))
     }
 
     pub fn size(&self) -> u64 {
         self.0.lock().unwrap().size
+    }
+
+    /// Windows' number of the error that a read of the file lent last ended with. A component
+    /// that got the error says something of its own about the file.
+    pub fn failed(&self) -> Option<i32> {
+        self.0.lock().unwrap().failed
     }
 
     /// Less than asked for only at the end.
@@ -405,9 +441,13 @@ impl Cache {
         } else {
             let (mut b, mut n) = (vec![0; BLOCK], 0);
             while n < BLOCK {
-                match f.seek_read(&mut b[n..], i * BLOCK as u64 + n as u64)? {
-                    0 => break,
-                    k => n += k,
+                match f.seek_read(&mut b[n..], i * BLOCK as u64 + n as u64) {
+                    Ok(0) => break,
+                    Ok(k) => n += k,
+                    Err(e) => {
+                        self.failed = e.raw_os_error();
+                        return Err(e);
+                    }
                 }
             }
             b.truncate(n);
@@ -568,7 +608,7 @@ pub fn dev_child() -> i32 {
             "child" => {
                 let mut c = Child::start("--dev-helper", None).unwrap();
                 c.say("hang").unwrap();
-                let id = unsafe { windows::Win32::System::Threading::GetProcessId(c.proc.handle()) };
+                let id = c.id();
                 kept = Some(c);
                 format!("{id}")
             }
