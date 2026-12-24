@@ -2563,6 +2563,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if !matches!(app.drag, Drag::Out) && GetKeyState(VK_LBUTTON.0 as i32) < 0 && (!matches!(app.drag, Drag::None) || app.pressed != Hit::None) {
                     app.drag = Drag::None;
                     app.pressed = Hit::None;
+                    app.pane.let_loose();
                     app.flush_deferred();
                     app.invalidate();
                 }

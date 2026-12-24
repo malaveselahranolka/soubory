@@ -255,7 +255,8 @@ impl App {
         }
         self.pressed = h;
         self.kb = false;
-        if matches!(self.focus, Focus::Bar(_)) {
+        // (A click in the preview leaves the arrows with it, or with the list.)
+        if matches!(self.focus, Focus::Bar(f) if !matches!((f, h), (Hit::Preview(_), Hit::Preview(_)))) {
             self.focus = Focus::Content;
         }
         match h {

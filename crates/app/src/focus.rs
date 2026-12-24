@@ -349,6 +349,9 @@ mod tests {
             assert!(key(&mut app, vk, false, false, false) && app.focus == Focus::Bar(play), "{vk:?}");
         }
         assert!(!key(&mut app, VK_ADD, true, false, false), "Ctrl+plus is the list's");
+        app.mouse_down(p.cx(), p.cy(), false, false);
+        app.mouse_up(p.cx(), p.cy(), false, false);
+        assert_eq!(app.focus, Focus::Bar(play), "a click never moves the keyboard");
         assert!(key(&mut app, VK_ESCAPE, false, false, false) && app.focus == Focus::Content);
         app.preview_on = false;
         app.relayout();
