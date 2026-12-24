@@ -422,6 +422,13 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
         }
         let to = it.target(kind);
         let arrived = before.is_none() && to.as_ref().is_some_and(|t| there(t));
+        // The engine never got that far (a queue and a pause last for minutes): someone else put it
+        // there. Only an administrator's process, cancelled in Windows' window, may have; undo then
+        // says that it does not know.
+        if r.cancelled && arrived {
+            r.unsure |= events.is_empty() && !progress::cancelled();
+            continue;
+        }
         match kind {
             Kind::Copy if arrived => r.facts.push(Fact::Created(to.clone().unwrap())),
             Kind::Move | Kind::Rename if arrived && !there(&it.src) => r.facts.push(Fact::Moved(it.src.clone(), to.clone().unwrap())),
@@ -552,7 +559,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     });
     let asked: Vec<Item> = queued.iter().map(|&n| items[n].clone()).collect();
     let asked_before: Vec<Option<u32>> = queued.iter().map(|&n| before[n]).collect();
-    let mut r = reduce(kind, &asked, &asked_before, events, cancelled);
+    let mut r = reduce(kind, &asked, &asked_before, events, cancelled || progress::cancelled());
     r.failed.extend(failed);
     r
 }

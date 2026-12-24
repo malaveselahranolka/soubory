@@ -630,6 +630,49 @@ fn a_big_copy_stands_in_the_queue_until_the_first_one_ends() {
     assert!(d.same("src/a.bin", "dst/a.bin") && d.same("src/b.bin", "dst2/b.bin"));
 }
 
+/// What someone else put where a cancelled copy never got to is not the copy's: Ctrl+Z would throw it
+/// away.
+#[test]
+fn a_cancelled_copy_does_not_take_a_strangers_file_for_its_own() {
+    let d = Dir::new("stranger");
+    d.w("src/a.bin", 16 * MB);
+    d.w("src/b.bin", 9 * MB);
+    d.w("src/c.txt", 10);
+    let stranger = |s: &str| std::fs::write(d.p(s), "cizí").unwrap();
+    let theirs = |s: &str| std::fs::read(d.p(s)).unwrap() == "cizí".as_bytes();
+    // Cancelled in the queue.
+    let (go, stop) = std::sync::mpsc::channel::<()>();
+    let (one, t1) = start(Kind::Copy, d.put(&["src/a.bin"], "dst"), move |o| {
+        if o.lock().bytes.0 > 0 {
+            let _ = stop.recv();
+        }
+    });
+    until(&one, |s| s.phase == Phase::Running && s.bytes.0 > 0);
+    let (two, t2) = start(Kind::Copy, d.put(&["src/b.bin", "src/c.txt"], "dst2"), |_| {});
+    until(&two, |s| s.waits.is_some());
+    stranger("dst2/c.txt");
+    two.change(|s| s.cancel = true);
+    let r = t2.join().unwrap();
+    assert!(r.cancelled && r.facts.is_empty() && r.made.is_empty(), "{r:?}");
+    assert!(theirs("dst2/c.txt") && !d.p("dst2/b.bin").exists());
+    drop(go);
+    assert_eq!(t1.join().unwrap().facts.len(), 1);
+    // Paused inside the first file and cancelled there: that one is not done, the other not begun.
+    let mut once = true;
+    let (op, t) = start(Kind::Copy, d.put(&["src/a.bin", "src/c.txt"], "dst3"), move |o| {
+        let mut s = o.lock();
+        if s.bytes.0 > 0 && std::mem::take(&mut once) {
+            s.paused = true;
+        }
+    });
+    until(&op, stands);
+    stranger("dst3/c.txt");
+    op.change(|s| s.cancel = true);
+    let r = t.join().unwrap();
+    assert!(r.cancelled && r.facts.is_empty() && r.made.is_empty(), "{r:?}");
+    assert!(theirs("dst3/c.txt") && !d.p("dst3/a.bin").exists());
+}
+
 /// An earlier operation of which only the plan is real.
 fn earlier(kind: Kind, src: PathBuf) -> Arc<Op> {
     begin(HWND::default(), "kopírování „a.bin“".into(), None, Plan { kind: Some(kind), sources: vec![src], target: None })
