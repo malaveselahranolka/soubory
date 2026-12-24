@@ -233,7 +233,7 @@ pub(super) fn cancelled_note(what: &str, kind: Option<Kind>, done: bool, nuked: 
 }
 
 /// Ctrl+Z while `what` runs.
-pub fn no_undo(what: &str, paused: bool) -> String {
+pub(super) fn no_undo(what: &str, paused: bool) -> String {
     match paused {
         true => format!("Nejdřív dokončete nebo zrušte {} {what}.", if what.starts_with("přesun") { "pozastavený" } else { "pozastavené" }),
         false => format!("Nejdřív počkejte, až doběhne {what}."),
@@ -248,7 +248,7 @@ pub(super) fn in_use(kind: Option<Kind>) -> String {
 /// Why Windows should not shut down now.
 pub(super) fn holds(what: &str, s: &State) -> String {
     match (s.now(), s.left()) {
-        (Now::Paused, _) => format!("Není dokončeno {what} (pozastaveno)."),
+        (Now::Paused, _) => format!("Pozastaveno: {what}."),
         (_, Some(l)) => format!("Probíhá {what}, dokončí se {}.", span(l).map_or("za několik sekund".into(), |t| format!("asi za {t}"))),
         _ => format!("Probíhá {what}."),
     }

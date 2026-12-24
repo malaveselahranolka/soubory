@@ -96,9 +96,9 @@ fn a_copy_reports_all_of_it() {
     assert!(s.points.1 > 0 && s.points.0 == s.points.1, "{:?}", s.points);
     assert!(s.items.1 >= 3 && s.items.0 == s.items.1, "{:?}", s.items);
     drop(s);
-    assert!(running().is_some());
+    assert!(running());
     end(&op);
-    assert!(running().is_none());
+    assert!(!running());
 }
 
 #[test]
@@ -680,4 +680,57 @@ fn start_now_and_cancel_end_the_waiting() {
     let (op, t) = held_one.unwrap();
     assert_eq!(t.join().unwrap().facts.len(), 1);
     assert!(op.lock().held);
+}
+
+// ---- shutting down, ejecting, undo -------------------------------------------------------------------
+
+#[test]
+fn what_others_are_told_while_something_runs() {
+    let clear = || {
+        all().iter().for_each(|o| {
+            end(o);
+        })
+    };
+    let words = |v: &[&str]| {
+        clear();
+        v.iter().for_each(|s| fake(s));
+        (holds_shutdown().map(|s| plain(&s)).unwrap_or_default(), no_undo().unwrap_or_default())
+    };
+    assert_eq!(words(&[]), Default::default());
+    assert_eq!(words(&["run:42"]), ("Probíhá kopírování 312 položek, dokončí se asi za 2 min.".into(), "Nejdřív počkejte, až doběhne kopírování 312 položek.".into()));
+    assert_eq!(words(&["prepare"]).0, "Probíhá kopírování 312 položek.");
+    assert_eq!(words(&["pause"]), ("Pozastaveno: kopírování 312 položek.".into(), "Nejdřív dokončete nebo zrušte pozastavené kopírování 312 položek.".into()));
+    // One that works says more than one that stands.
+    assert!(words(&["pause", "run:42"]).0.starts_with("Probíhá přesun „film.mkv“"));
+    clear();
+    let op = begin(HWND::default(), "přesun „a“".into(), None, Plan { kind: Some(Kind::Move), sources: vec![r"E:\a".into()], target: Some(r"F:\b".into()) });
+    for drive in [r"E:\", r"f:\"] {
+        assert_eq!(uses(Path::new(drive)).as_deref(), Some("Na této jednotce ještě probíhá přesun. Nejdřív ho dokončete, nebo zrušte."));
+    }
+    assert_eq!(uses(Path::new(r"C:\")), None);
+    end(&op);
+    assert_eq!(uses(Path::new(r"E:\")), None);
+}
+
+#[test]
+fn a_forced_end_leaves_no_half_of_a_file() {
+    let d = Dir::new("forced");
+    d.w("src/a.bin", 200 * MB);
+    let mut once = true;
+    let (op, t) = start(Kind::Copy, d.put(&["src/a.bin"], "dst"), move |o| {
+        let mut s = o.lock();
+        if s.bytes.0 > 0 && std::mem::take(&mut once) {
+            s.paused = true;
+        }
+    });
+    until(&op, stands);
+    let since = cancel_all();
+    wait_for_end(since);
+    let took = since.elapsed();
+    let r = t.join().unwrap();
+    assert!(r.cancelled && !d.p("dst/a.bin").exists(), "{took:?} {r:?}");
+    // Nothing to wait for: no waiting.
+    let now = Instant::now();
+    wait_for_end(now);
+    assert!(now.elapsed() < Duration::from_secs(2));
 }

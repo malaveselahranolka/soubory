@@ -160,7 +160,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     let mut app = if asking.is_some() { asking } else { window(d.owner) };
     // It may have been handed to another window meanwhile.
     let home = progress::end(&d.op);
-    if progress::running().is_none() {
+    if !progress::running() {
         crate::win::windows().into_iter().for_each(|h| {
             let _ = unsafe { ShutdownBlockReasonDestroy(h) };
         });
@@ -210,11 +210,11 @@ windows_core::link!("user32.dll" "system" fn ShutdownBlockReasonCreate(hwnd: HWN
 windows_core::link!("user32.dll" "system" fn ShutdownBlockReasonDestroy(hwnd: HWND) -> windows::core::BOOL);
 
 /// WM_QUERYENDSESSION in a window: while an operation runs, Windows asks the user before it logs
-/// off or shuts down, and says what is under way. Its own progress window would let it be cut off.
-/// (A forced shutdown does not ask.)
+/// off or shuts down, and says what is under way and for how long. (A forced shutdown does not ask;
+/// with no window open nobody does, and Windows' own progress lets the operation be cut off.)
 pub fn holds_shutdown(hwnd: HWND, l: LPARAM) -> bool {
-    let Some(op) = progress::running().filter(|_| l.0 as u32 & ENDSESSION_CRITICAL == 0) else { return false };
-    let text = crate::fsys::wide(&format!("Probíhá {}.", op.what));
+    let Some(text) = progress::holds_shutdown().filter(|_| l.0 as u32 & ENDSESSION_CRITICAL == 0) else { return false };
+    let text = crate::fsys::wide(&text);
     let _ = unsafe { ShutdownBlockReasonCreate(hwnd, windows::core::PCWSTR(text.as_ptr())) };
     true
 }
@@ -299,8 +299,8 @@ pub fn redo(app: &mut App) {
 }
 
 fn step(app: &mut App, back: bool) {
-    if let Some(op) = progress::running() {
-        app.fail(&format!("Nejdřív počkejte, až doběhne {}.", op.what));
+    if let Some(why) = progress::no_undo() {
+        app.fail(&why);
         return;
     }
     let (step, next) = S.with(|s| {

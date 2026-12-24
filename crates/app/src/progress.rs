@@ -180,6 +180,15 @@ impl Drop for Event {
     }
 }
 
+/// Messages sent to the thread's windows are answered meanwhile: a broadcast must not stand still with
+/// a pause.
+fn wait(on: &[HANDLE], ms: u32) {
+    unsafe {
+        MsgWaitForMultipleObjectsEx(Some(on), ms, QS_SENDMESSAGE, MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS(0));
+        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PEEK_MESSAGE_REMOVE_TYPE(QS_SENDMESSAGE.0 << 16));
+    }
+}
+
 impl Op {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.s.lock().unwrap_or_else(|e| e.into_inner())
@@ -190,13 +199,9 @@ impl Op {
         let _ = unsafe { SetEvent(self.wake.0) };
     }
 
-    /// Its thread waits a moment, or until something about it changes. Messages sent to the
-    /// thread's windows are answered meanwhile: a broadcast must not stand still with a pause.
+    /// Its thread waits a moment, or until something about it changes.
     fn wait(&self) {
-        unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&[self.wake.0]), 250, QS_SENDMESSAGE, MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS(0));
-            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PEEK_MESSAGE_REMOVE_TYPE(QS_SENDMESSAGE.0 << 16));
-        }
+        wait(&[self.wake.0], 250);
     }
 
     /// The operations that started before this one and have not ended.
@@ -470,9 +475,48 @@ fn all() -> Vec<Arc<Op>> {
     LIST.with(|l| l.lock().unwrap().clone())
 }
 
-/// What runs: Ctrl+Z would reach past it to an older step.
-pub fn running() -> Option<Arc<Op>> {
-    all().pop()
+pub fn running() -> bool {
+    !all().is_empty()
+}
+
+/// The one that others hear about: one that is not paused before one that is.
+fn first() -> Option<Arc<Op>> {
+    let mut ops = all();
+    ops.sort_by_key(|o| o.lock().now() == Now::Paused);
+    ops.into_iter().next()
+}
+
+/// Why Ctrl+Z has to wait: it would reach past what runs to an older step.
+pub fn no_undo() -> Option<String> {
+    first().map(|o| words::no_undo(&o.what, o.lock().now() == Now::Paused))
+}
+
+/// Why Windows should not shut down now.
+pub fn holds_shutdown() -> Option<String> {
+    first().map(|o| words::holds(&o.what, &o.lock()))
+}
+
+/// Why the drive `root` cannot be ejected now.
+pub fn uses(root: &Path) -> Option<String> {
+    let drive = fsys::root_key(root)?;
+    all().iter().find_map(|o| {
+        let s = o.lock();
+        s.plan.drives().contains(&drive).then(|| words::in_use(s.plan.kind))
+    })
+}
+
+/// The computer shuts down all the same: whatever runs is cancelled, which takes the halves of files
+/// away with it.
+pub fn cancel_all() -> Instant {
+    all().iter().for_each(|o| act(o.id, Do::Cancel));
+    Instant::now()
+}
+
+/// Waits for them to end, until 3 s after `since`.
+pub fn wait_for_end(since: Instant) {
+    while since.elapsed() < Duration::from_secs(3) && all().iter().any(|o| !o.lock().over) {
+        wait(&[], 50);
+    }
 }
 
 fn mine() -> Option<Arc<Op>> {
