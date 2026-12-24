@@ -22,6 +22,8 @@ use windows::{
     core::*,
 };
 
+pub mod uia;
+
 const BAR_H: f32 = 44.0;
 /// The player's controls, below the picture.
 const STRIP_H: f32 = 44.0;
@@ -559,6 +561,20 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
     }
 }
 
+/// The second line of the card: why there is nothing to see, or what plays.
+fn note(ql: &Ql) -> String {
+    match ql.view.content {
+        Content::Flow(_) | Content::Image { .. } | Content::Handler => "",
+        Content::Cloud => "Soubor je jen v OneDrivu. Tlačítkem Otevřít ho stáhnete.",
+        Content::Loading => "Načítá se…",
+        Content::Media => return ql.view.says().unwrap_or_default(),
+        _ if ql.view.why().is_some() => ql.view.why().unwrap_or_default(),
+        _ if ql.entry.is_dir => "",
+        _ => "Náhled tohoto typu souboru není k dispozici.",
+    }
+    .into()
+}
+
 /// The address of the link under the pointer or the keyboard, otherwise what the file is. The
 /// status comes first, for the end is what gets cut.
 fn middle_text(ql: &Ql) -> String {
@@ -566,6 +582,10 @@ fn middle_text(ql: &Ql) -> String {
     if let Some(address) = link(ql.hover).or_else(|| link(ql.focus)) {
         return address;
     }
+    facts(ql)
+}
+
+fn facts(ql: &Ql) -> String {
     let size = ql.entry.size_known().then(|| fsys::format_size(ql.entry.size));
     let parts = [Some(ql.view.status()).filter(|s| !s.is_empty()), Some(fsys::kind_name(&ql.entry)), size];
     parts.into_iter().flatten().collect::<Vec<_>>().join(" – ")
@@ -614,16 +634,7 @@ fn draw_content(ql: &mut Ql, c: &mut Canvas, t: &Theme, area: Rect) {
         (None, None) => {}
     }
     c.text(&ql.entry.name, Rect::new(mid.x, mid.y + s + 16.0, mid.w, 24.0), Font::BodyStrong, t.ink, Align::Center);
-    let says = ql.view.says();
-    let note = match ql.view.content {
-        Content::Cloud => "Soubor je jen v OneDrivu. Tlačítkem Otevřít ho stáhnete.",
-        Content::Loading => "Načítá se…",
-        Content::Media => says.as_deref().unwrap_or_default(),
-        _ if ql.view.why().is_some() => ql.view.why().unwrap_or_default(),
-        _ if ql.entry.is_dir => "",
-        _ => "Náhled tohoto typu souboru není k dispozici.",
-    };
-    c.text(note, Rect::new(mid.x - 40.0, mid.y + s + 42.0, mid.w + 80.0, 20.0), Font::Small, t.ink3, Align::Center);
+    c.text(&note(ql), Rect::new(mid.x - 40.0, mid.y + s + 42.0, mid.w + 80.0, 20.0), Font::Small, t.ink3, Align::Center);
 }
 
 /// `--render --quicklook file`: all that is inside the window, once the file is read. `keys`, one
@@ -698,6 +709,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     paint(ql, &theme)
                 });
                 let _ = EndPaint(hwnd, &ps);
+                uia::after_paint(hwnd);
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -833,7 +845,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 close();
                 LRESULT(0)
             }
-            WM_DESTROY => LRESULT(0),
+            WM_GETOBJECT if l.0 as i32 == crate::uia::ROOT_OBJECT_ID => uia::get_object(hwnd, w, l),
+            crate::win::WM_APP_UIA => {
+                uia::act(l);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                uia::forget(hwnd);
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, w, l),
         }
     }
@@ -874,20 +894,31 @@ mod tests {
         assert_eq!(bar_in(900.0, None, false).middle, Rect::new(120.0, 0.0, 664.0, BAR_H));
     }
 
+    /// Quick Look over the sample document, 900 by 500, painted once.
+    pub(super) fn painted() -> (Ql, Gfx) {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let theme = Theme::light(&crate::theme::AccentPalette::default());
+        let mut ql = Ql::new(HWND::default(), Gfx::new().unwrap(), crate::app::tests::test_entry("a.txt"), theme);
+        ql.size = (900.0, 500.0);
+        ql.view.content = Content::Flow(crate::flow::sample());
+        ql.view.flow.set(crate::flow::sample());
+        let g = Gfx::new().unwrap();
+        frame(&mut ql, &g);
+        (ql, g)
+    }
+
+    fn frame(ql: &mut Ql, g: &Gfx) {
+        let out = std::env::temp_dir().join(format!("fm-ql-{}-{:?}.png", std::process::id(), std::thread::current().id()));
+        let t = ql.theme.clone();
+        g.render_png(&out, 900.0, 500.0, 1.0, |c| draw(ql, c, &t)).unwrap();
+        let _ = std::fs::remove_file(&out);
+    }
+
     /// Tab goes round the content, its links and the bar, and Esc goes out by one step; the keys of
     /// the window work with nothing in focus.
     #[test]
     fn tab_goes_round_and_escape_leaves_by_steps() {
-        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
-        let theme = Theme::light(&crate::theme::AccentPalette::default());
-        let mut ql = Ql::new(HWND::default(), Gfx::new().unwrap(), crate::app::tests::test_entry("a.txt"), theme.clone());
-        ql.size = (900.0, 500.0);
-        ql.view.content = Content::Flow(crate::flow::sample());
-        let out = std::env::temp_dir().join(format!("fm-ql-{}.png", std::process::id()));
-        let g = Gfx::new().unwrap();
-        let frame = |ql: &mut Ql| g.render_png(&out, 900.0, 500.0, 1.0, |c| draw(ql, c, &theme)).unwrap();
-        ql.view.flow.set(crate::flow::sample());
-        frame(&mut ql);
+        let (mut ql, g) = painted();
         assert_eq!(ql.key(VK_RIGHT, false, false), After::Step);
         let mut round = Vec::new();
         for _ in 0..4 {
@@ -902,12 +933,11 @@ mod tests {
         // On the content the arrows scroll and Space closes as before.
         ql.key(VK_TAB, false, true);
         assert_eq!((ql.focus, ql.key(VK_DOWN, false, false)), (Some(Part::Doc), After::Nothing));
-        frame(&mut ql);
+        frame(&mut ql, &g);
         assert_eq!((ql.view.flow.place().0, ql.key(VK_SPACE, false, false)), (54.0, After::Close));
         assert_eq!((ql.key(VK_ESCAPE, false, false), ql.focus), (After::Nothing, None));
         assert_eq!(ql.key(VK_ESCAPE, false, false), After::Close);
         assert_eq!((ql.key(VK_DOWN, false, false), ql.key(VK_RETURN, false, false)), (After::Step, After::Press(Part::Open)));
-        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

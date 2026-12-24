@@ -36,6 +36,31 @@ impl Preview {
         }
     }
 
+    /// The same with the content also when all of it is in view: there is something to read.
+    pub fn all(&self) -> Vec<(Part, Rect)> {
+        let mut v = self.parts();
+        if matches!(self.content, Content::Flow(_)) && v.first().is_none_or(|p| p.0 != Part::Doc) {
+            v.insert(0, (Part::Doc, self.flow.area()));
+        }
+        v
+    }
+
+    /// Which reading of which file this is: numbers of links hold only for one.
+    pub fn stamp(&self) -> u64 {
+        self.generation
+    }
+
+    /// The next file, as far as the numbers of links go.
+    #[cfg(test)]
+    pub fn forget_file(&mut self) {
+        self.generation += 1;
+    }
+
+    /// The button is down on something here.
+    pub fn pressed(&self) -> bool {
+        self.grab.is_some()
+    }
+
     pub fn rect(&self, p: Part) -> Option<Rect> {
         self.parts().into_iter().find(|x| x.0 == p).map(|x| x.1)
     }
@@ -81,13 +106,18 @@ impl Preview {
         (name.into(), key)
     }
 
+    /// The key that does the same; the pane has none.
+    pub fn shortcut(&self, p: Part) -> &'static str {
+        if self.max_px == 0 { "" } else { self.label(p).1 }
+    }
+
     /// What its tooltip says: the address of a link, otherwise its name, with the key where that
     /// works.
     pub fn tip(&self, p: Part) -> Option<String> {
         match (p, self.label(p)) {
             (Part::Doc, _) => None,
             (Part::Link(n), _) => self.flow.link(n).map(str::to_string),
-            (_, (name, key)) if key.is_empty() || self.max_px == 0 => Some(name),
+            (_, (name, _)) if self.shortcut(p).is_empty() => Some(name),
             (_, (name, key)) => Some(format!("{name} ({key})")),
         }
     }

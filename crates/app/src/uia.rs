@@ -1,6 +1,6 @@
 //! UI Automation: screen readers (Narrator, NVDA, JAWS) and automation tools see the window as
 //! a toolbar of buttons, the sidebar's places, tabs, column headers, the list of items with its
-//! group headers, the preview pane, the path and the status bar, with names, selection and the
+//! group headers, the preview pane with what it shows of a file, the path and the status bar, with names, selection and the
 //! actions Open / Select / Scroll / Fold. With two panes each has its own list, headers, path
 //! and status bar, and the line between them is a separator that can be set. Short messages are announced as notifications. What a
 //! folded group holds is not in the tree, as it is not on the screen.
@@ -18,6 +18,8 @@ use crate::fsys;
 use crate::geom::Rect;
 use crate::panes::{self, Look};
 use crate::placebar::Above;
+use crate::preview::{Part, Value};
+use crate::quicklook::uia as parts;
 use crate::sidebar::Row;
 use std::{
     cell::RefCell,
@@ -40,16 +42,16 @@ use windows_core::{BOOL, BSTR, Error, HRESULT, IUnknown, Interface, Result, impl
 /// UI Automation request for the window's own tree (lParam of WM_GETOBJECT).
 pub const ROOT_OBJECT_ID: i32 = UiaRootObjectId;
 
-fn gone() -> Error {
+pub(crate) fn gone() -> Error {
     Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32))
 }
 
-fn not_now() -> Error {
+pub(crate) fn not_now() -> Error {
     Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32))
 }
 
 /// "Nothing here": S_OK with a null result (an end of navigation, an unsupported pattern).
-fn none<T>() -> Result<T> {
+pub(crate) fn none<T>() -> Result<T> {
     Err(Error::empty())
 }
 
@@ -84,8 +86,10 @@ enum Kind {
     Item(usize, PathBuf),
     /// The header above a group of items: index and its label.
     Group(usize, String),
-    /// The preview pane (facts about the selected item).
+    /// The preview pane (facts about the selected item), and what it shows of the file: a part and
+    /// the reading of the file it belongs to (link 3 of the next file is another one).
     Pane,
+    Part(Part, u64),
     Status,
     /// The line between two panes.
     Divider,
@@ -253,6 +257,18 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
     }
 }
 
+/// What the preview pane holds.
+fn shown_parts(app: &App) -> Vec<Kind> {
+    if app.lay.preview.is_none() {
+        return Vec::new();
+    }
+    app.pane.all().into_iter().map(|p| part(app, p.0)).collect()
+}
+
+fn part(app: &App, p: Part) -> Kind {
+    Kind::Part(p, if matches!(p, Part::Link(_)) { app.pane.stamp() } else { 0 })
+}
+
 fn bar_of(h: Hit) -> Kind {
     match h {
         Hit::Tab(_) | Hit::NewTab | Hit::TabList => Kind::Tabs,
@@ -306,6 +322,7 @@ fn resolve(app: &App, k: &Kind) -> Option<Kind> {
         Kind::PickBar if app.pick.is_none() => None,
         Kind::Progress if !app.progress_open => None,
         Kind::Op(id) => operation(app, *id).map(|_| k.clone()),
+        Kind::Part(..) => shown_parts(app).contains(k).then(|| k.clone()),
         Kind::Settings if app.settings.is_none() => None,
         Kind::Setting(c) => setting(app, *c).map(|_| Kind::Setting(*c)),
         Kind::Palette if app.palette.is_none() => None,
@@ -345,8 +362,8 @@ fn first_child(app: &App, k: &Kind, last: bool) -> Option<Kind> {
             let e = crate::settings::elements(app);
             if last { e.last() } else { e.first() }.map(|e| Kind::Setting(e.0))
         }
-        Kind::Progress => {
-            let v = operations(app);
+        Kind::Progress | Kind::Pane => {
+            let v = if *k == Kind::Pane { shown_parts(app) } else { operations(app) };
             if last { v.last() } else { v.first() }.cloned()
         }
         bar => {
@@ -359,8 +376,8 @@ fn first_child(app: &App, k: &Kind, last: bool) -> Option<Kind> {
 fn sibling(app: &App, k: &Kind, next: bool) -> Option<Kind> {
     let step = |i: usize, n: usize| if next { (i + 1 < n).then(|| i + 1) } else { i.checked_sub(1) };
     match k {
-        Kind::Op(_) | Kind::Button(Hit::ProgressBtn(..)) => {
-            let v = operations(app);
+        Kind::Op(_) | Kind::Button(Hit::ProgressBtn(..)) | Kind::Part(..) => {
+            let v = if let Kind::Part(..) = k { shown_parts(app) } else { operations(app) };
             let at = v.iter().position(|x| x == k)?;
             step(at, v.len()).map(|j| v[j].clone())
         }
@@ -418,6 +435,7 @@ fn parent(k: &Kind) -> Option<Kind> {
         Kind::Item(..) | Kind::Group(..) => Some(Kind::Content),
         Kind::Setting(_) => Some(Kind::Settings),
         Kind::Op(_) => Some(Kind::Progress),
+        Kind::Part(..) => Some(Kind::Pane),
         _ => None, // the root
     }
 }
@@ -527,6 +545,7 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
         Kind::Scope => l.scope.unwrap_or_default(),
         Kind::Headers => l.header.unwrap_or_default(),
         Kind::Pane => l.preview.unwrap_or_default(),
+        Kind::Part(p, _) => app.pane.all().into_iter().find(|x| x.0 == *p).map(|x| x.1).unwrap_or_default(),
         Kind::Path => {
             let end = crate::paint::path_rest(app).r();
             Rect::new(l.status.x, l.status.y, end - l.status.x, l.status.h)
@@ -544,11 +563,10 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
     }
 }
 
-fn screen_rect(app: &App, r: Rect) -> UiaRect {
-    let s = app.scale;
+pub(crate) fn screen_rect(hwnd: HWND, s: f32, r: Rect) -> UiaRect {
     let mut p = POINT { x: (r.x * s).round() as i32, y: (r.y * s).round() as i32 };
     unsafe {
-        let _ = ClientToScreen(app.hwnd, &mut p);
+        let _ = ClientToScreen(hwnd, &mut p);
     }
     UiaRect { left: p.x as f64, top: p.y as f64, width: (r.w * s).max(0.0) as f64, height: (r.h * s).max(0.0) as f64 }
 }
@@ -586,6 +604,7 @@ fn focused(app: &App) -> Option<Kind> {
         },
         Focus::Bar(Hit::SideRow(k)) => app.side_rows.get(k).and_then(place_key).map(|key| Kind::Place(k, key)),
         Focus::Bar(Hit::PaneResize) => app.lay.divider.map(|_| Kind::Divider),
+        Focus::Bar(Hit::Preview(p)) => Some(part(app, p)).filter(|k| shown_parts(app).contains(k)),
         Focus::Bar(h @ Hit::Progress) => crate::focus::rect(app, h).map(|_| Kind::Button(h)),
         Focus::Bar(h) => controls(app, &bar_of(h)).contains(&h).then_some(Kind::Button(h)),
         Focus::Search => None,
@@ -651,13 +670,14 @@ fn runtime_id(k: &Kind, right: bool) -> Vec<i32> {
         Kind::Setting(c) => (11, *c as i32),
         Kind::Progress => (22, 0),
         Kind::Op(id) => (23, *id as i32),
+        Kind::Part(p, of) => (24 + parts::id(*p)[0], parts::id(*p)[1] ^ (*of as i32) << 16),
     };
     let mut v = vec![UiaAppendRuntimeId as i32, tag, id];
     v.extend(right.then_some(1));
     v
 }
 
-fn int_array(v: &[i32]) -> *mut SAFEARRAY {
+pub(crate) fn int_array(v: &[i32]) -> *mut SAFEARRAY {
     unsafe {
         let sa = SafeArrayCreateVector(VT_I4, 0, v.len() as u32);
         if !sa.is_null() {
@@ -699,6 +719,7 @@ struct Root {
     IInvokeProvider,
     IToggleProvider,
     IRangeValueProvider,
+    IValueProvider,
     IExpandCollapseProvider,
     IScrollProvider,
     IScrollItemProvider
@@ -726,7 +747,7 @@ fn fragment(hwnd: isize, k: Option<(Kind, bool)>) -> Result<IRawElementProviderF
     }
 }
 
-const OPTIONS: ProviderOptions = ProviderOptions(ProviderOptions_ServerSideProvider.0 | ProviderOptions_UseComThreading.0);
+pub(crate) const OPTIONS: ProviderOptions = ProviderOptions(ProviderOptions_ServerSideProvider.0 | ProviderOptions_UseComThreading.0);
 
 impl IRawElementProviderSimple_Impl for Root_Impl {
     fn ProviderOptions(&self) -> Result<ProviderOptions> {
@@ -791,6 +812,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             h @ Hit::PaneClose(k) => return fragment(self.hwnd, Some((Kind::Button(h), k == 1 && panes::both(app)))),
             h @ Hit::Progress => return fragment(self.hwnd, Some((Kind::Button(h), panes::both(app)))),
             Hit::PaneResize => Some(Kind::Divider),
+            Hit::Preview(p) => Some(part(app, p)),
             Hit::Settings(c) => Some(if setting(app, c).is_some() { Kind::Setting(c) } else { Kind::Settings }),
             Hit::Row(i) => Some(item(app, i)),
             Hit::SideRow(k) => app.side_rows.get(k).and_then(place_key).map(|key| Kind::Place(k, key)),
@@ -834,6 +856,15 @@ impl Node_Impl {
     fn simple(&self, k: Kind) -> IRawElementProviderSimple {
         node(self.hwnd, k, self.right).into()
     }
+    /// How far an arrow moves a slider; `other` the icon size.
+    fn step(&self, other: f64) -> Result<f64> {
+        let (look, k) = self.live()?;
+        Ok(match k {
+            Kind::Divider => 5.0,
+            Kind::Part(p, _) => parts::range(&look.pane, p).unwrap_or_default().2,
+            _ => other,
+        })
+    }
     fn percent(&self, vertical: bool) -> Result<f64> { crate::health::guard(|| {
         let (look, k) = self.live()?;
         let app = &*look;
@@ -873,6 +904,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             }),
             Kind::Button(Hit::IconSlider) | Kind::Divider => pattern == UIA_RangeValuePatternId,
             Kind::Button(Hit::Progress) => [UIA_InvokePatternId, UIA_ExpandCollapsePatternId].contains(&pattern),
+            Kind::Part(p, _) => parts::has(&app.pane, p, pattern),
             Kind::Op(id) => pattern == UIA_RangeValuePatternId && operation(app, id).is_some_and(|r| r.1.part.is_some()),
             Kind::Button(h) => pattern == UIA_InvokePatternId || pattern == UIA_SelectionItemPatternId && button_picked(app, h).is_some(),
             _ => false,
@@ -890,6 +922,9 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 _ => true,
             }),
             (_, UIA_IsOffscreenPropertyId) => VARIANT::from(offscreen(app, &k)),
+            (Kind::Part(p, _), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(crate::focus::reaches(app, Hit::Preview(*p))),
+            (Kind::Part(..), UIA_HasKeyboardFocusPropertyId) => VARIANT::from(has_focus(app) && focused(app).as_ref() == Some(&k)),
+            (Kind::Part(p, _), id) => parts::property(&app.pane, *p, id),
             (Kind::Settings, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Settings, UIA_NamePropertyId) => VARIANT::from("Nastavení"),
             (Kind::Setting(c), UIA_ControlTypePropertyId) => {
@@ -1009,7 +1044,8 @@ fn scroll_bar(app: &App, k: &Kind, vertical: bool) -> Option<crate::scroll::Bar>
         Area::Main | Area::Across => *k == Kind::Content,
         Area::Side => *k == Kind::Sidebar,
         Area::Preview => *k == Kind::Pane,
-        Area::Pane(_) | Area::Doc | Area::DocAcross => false,
+        Area::Doc | Area::DocAcross => matches!(k, Kind::Part(Part::Doc, _)),
+        Area::Pane(_) => false,
     })
 }
 
@@ -1034,7 +1070,8 @@ fn pane_text(app: &App) -> String {
     let t = app.tab();
     match t.sel.focus.filter(|&f| t.sel.is(f)).or(t.sel.first()).and_then(|i| t.entries.get(i)) {
         Some(_) if t.sel.count() > 1 => format!("Náhled: {}, {}", fsys::format_count(t.sel.count()), fsys::format_size(crate::paint::picked_size(app, app.cur))),
-        Some(e) => format!("Náhled: {}, {}", e.name, describe(app, e)),
+        // With its page, or what keeps it from being shown.
+        Some(e) => [format!("Náhled: {}, {}", e.name, describe(app, e)), app.pane.status(), app.pane.why().unwrap_or_default().trim_end_matches('.').to_string()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "),
         None => "Náhled".into(),
     }
 }
@@ -1078,7 +1115,7 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
             Kind::Button(Hit::Header(_)) => clipped(r, app.lay.header.unwrap_or_default()),
             _ => r,
         };
-        Ok(screen_rect(app, r))
+        Ok(screen_rect(app.hwnd, app.scale, r))
     }) }
     fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
         Ok(std::ptr::null_mut())
@@ -1192,7 +1229,11 @@ impl IToggleProvider_Impl for Node_Impl {
     fn ToggleState(&self) -> Result<ToggleState> { crate::health::guard(|| {
         let (look, k) = self.live()?;
         let app = &*look;
-        let on = matches!(k, Kind::Setting(c) if matches!(setting(app, c), Some((_, crate::settings::Role::Check(true), _))));
+        let on = match k {
+            Kind::Setting(c) => matches!(setting(app, c), Some((_, crate::settings::Role::Check(true), _))),
+            Kind::Part(p, _) => app.pane.value(p) == Value::Toggle(true),
+            _ => false,
+        };
         Ok(if on { ToggleState_On } else { ToggleState_Off })
     }) }
 }
@@ -1204,10 +1245,10 @@ impl IRangeValueProvider_Impl for Node_Impl {
         let (_, k) = self.live()?;
         let v = match k {
             Kind::Op(_) => return Err(not_now()),
-            Kind::Divider => v,
+            Kind::Divider | Kind::Part(..) => v,
             _ => v.clamp(32.0, 256.0),
         };
-        post(self.hwnd, self.right, Action::Set(k, v as f32));
+        post(self.hwnd, self.right, Action::Set(k, v));
         Ok(())
     }
     fn Value(&self) -> Result<f64> {
@@ -1215,6 +1256,7 @@ impl IRangeValueProvider_Impl for Node_Impl {
         Ok(match k {
             Kind::Op(id) => percent_done(&look, id),
             Kind::Divider => percent_left(&look),
+            Kind::Part(p, _) => parts::range(&look.pane, p).unwrap_or_default().0,
             _ => look.icon_size() as f64,
         })
     }
@@ -1226,22 +1268,38 @@ impl IRangeValueProvider_Impl for Node_Impl {
         Ok(match k {
             Kind::Op(_) => 100.0,
             Kind::Divider => 100.0 - least(&look),
+            Kind::Part(p, _) => parts::range(&look.pane, p).unwrap_or_default().1,
             _ => 256.0,
         })
     }
     fn Minimum(&self) -> Result<f64> {
         let (look, k) = self.live()?;
         Ok(match k {
-            Kind::Op(_) => 0.0,
+            Kind::Op(_) | Kind::Part(..) => 0.0,
             Kind::Divider => least(&look),
             _ => 32.0,
         })
     }
     fn LargeChange(&self) -> Result<f64> {
-        Ok(if self.kind == Kind::Divider { 5.0 } else { 32.0 })
+        self.step(32.0)
     }
     fn SmallChange(&self) -> Result<f64> {
-        Ok(if self.kind == Kind::Divider { 5.0 } else { 16.0 })
+        self.step(16.0)
+    }
+}
+
+/// What a part of the preview pane has to read.
+impl IValueProvider_Impl for Node_Impl {
+    fn SetValue(&self, _: &windows_core::PCWSTR) -> Result<()> {
+        Err(not_now())
+    }
+    fn Value(&self) -> Result<BSTR> { crate::health::guard(|| {
+        let (look, k) = self.live()?;
+        let Kind::Part(p, _) = k else { return Err(not_now()) };
+        Ok(BSTR::from(parts::text(&look.pane, p).unwrap_or_default()))
+    }) }
+    fn IsReadOnly(&self) -> Result<BOOL> {
+        Ok(true.into())
     }
 }
 
@@ -1286,6 +1344,17 @@ impl IExpandCollapseProvider_Impl for Node_Impl {
     }) }
 }
 
+/// Where a client's request brings a bar; `line` is its small step.
+pub(crate) fn scrolled(b: &crate::scroll::Bar, amount: ScrollAmount, line: f32) -> f32 {
+    b.pos
+        + match amount {
+            ScrollAmount_LargeDecrement => -b.view,
+            ScrollAmount_SmallDecrement => -line,
+            ScrollAmount_LargeIncrement => b.view,
+            _ => line,
+        }
+}
+
 /// The list, the sidebar and the preview pane: what their scroll bars do.
 impl IScrollProvider_Impl for Node_Impl {
     fn Scroll(&self, across: ScrollAmount, down: ScrollAmount) -> Result<()> { crate::health::guard(|| {
@@ -1296,13 +1365,7 @@ impl IScrollProvider_Impl for Node_Impl {
                 continue;
             }
             let b = scroll_bar(app, &k, vertical).ok_or_else(not_now)?;
-            let step = match amount {
-                ScrollAmount_LargeDecrement => -b.view,
-                ScrollAmount_SmallDecrement => -crate::layout::row_h(),
-                ScrollAmount_LargeIncrement => b.view,
-                _ => crate::layout::row_h(),
-            };
-            post(self.hwnd, self.right, Action::Scroll(k.clone(), vertical, b.pos + step));
+            post(self.hwnd, self.right, Action::Scroll(k.clone(), vertical, scrolled(&b, amount, crate::layout::row_h())));
         }
         Ok(())
     }) }
@@ -1368,7 +1431,7 @@ enum Action {
     Focus(Kind),
     Reveal(Kind),
     /// The slider's value.
-    Set(Kind, f32),
+    Set(Kind, f64),
     /// A group or a folder of the tree folded (true) or opened.
     Fold(Kind, bool),
     /// Up and down (true) or sideways, to this position.
@@ -1424,14 +1487,17 @@ pub fn act(app: &mut App, l: LPARAM) {
         (Action::Invoke(_), Kind::Item(i, _)) => app.open(i, false),
         (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Place(i, _)) => app.activate(Hit::SideRow(i)),
         (Action::Set(_, v), Kind::Button(Hit::IconSlider)) => {
-            app.set_icon_size(v);
+            app.set_icon_size(v as f32);
             app.relayout();
         }
         (Action::Set(_, v), Kind::Divider) => {
             let was = app.prefs.split;
-            panes::set_share(app, v / 100.0);
+            panes::set_share(app, v as f32 / 100.0);
             panes::keep_share(app, was);
         }
+        (Action::Set(_, v), Kind::Part(p, _)) => app.pane.set(p, v, true),
+        (Action::Invoke(_), Kind::Part(p, _)) => app.pane.press(p),
+        (Action::Focus(_), Kind::Part(p, _)) if crate::focus::reaches(app, Hit::Preview(p)) => crate::focus::to(app, Hit::Preview(p)),
         (Action::Fold(_, to), Kind::Group(g, _)) if app.shown_groups()[g].closed != to => app.fold(g),
         (Action::Fold(_, to), Kind::Place(i, _)) => crate::tree::fold(app, i, !to),
         (Action::Fold(_, to), Kind::Button(Hit::Progress)) if app.progress_open == to => app.activate(Hit::Progress),
@@ -1672,6 +1738,27 @@ pub fn after_paint(app: &mut App) {
 mod tests {
     use super::*;
     use crate::app::View;
+
+    /// What the preview pane shows of a file is below it, and the keyboard can be on it.
+    #[test]
+    fn the_preview_pane_has_its_parts() {
+        let mut app = App::new(crate::app::Loc::Computer);
+        app.offscreen = true;
+        (app.w, app.h, app.preview_on) = (1100.0, 700.0, true);
+        app.reload(None);
+        app.relayout();
+        assert_eq!(first_child(&app, &Kind::Pane, false), None);
+        let r = app.lay.preview.unwrap().center(44.0, 44.0);
+        app.pane.content = crate::preview::Content::Media;
+        app.pane.play = Some(r);
+        let k = Kind::Part(Part::Play, 0);
+        assert_eq!((first_child(&app, &Kind::Pane, false), first_child(&app, &Kind::Pane, true), parent(&k)), (Some(k.clone()), Some(k.clone()), Some(Kind::Pane)));
+        assert_eq!((resolve(&app, &k), sibling(&app, &k, true), rect_of(&app, &k)), (Some(k.clone()), None, r));
+        app.focus = Focus::Bar(Hit::Preview(Part::Play));
+        assert_eq!(focused(&app), Some(k.clone()));
+        app.pane.play = None;
+        assert_eq!((resolve(&app, &k), focused(&app)), (None, None));
+    }
 
     #[test]
     fn runtime_ids_are_stable_and_distinct() {
