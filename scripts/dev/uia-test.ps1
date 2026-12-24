@@ -276,7 +276,7 @@ try {
     "  panel: " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)'" }) -join ', ')
     Check 'panel is open' ($c.Count -eq 6 -and $strip.GetCurrentPattern($Fold).Current.ExpandCollapseState -eq 'Expanded')
     $v = $c[0].GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).Current
-    Check 'operation as a progress bar' ($c[0].Current.ControlType -eq $CT::ProgressBar -and $v.Value -eq 42 -and $v.IsReadOnly -and $c[0].Current.Name -eq 'Kopírování 312 položek do složky Záloha' -and $c[0].Current.HelpText -like '7,1*GB z*17,0*GB*')
+    Check 'operation as a progress bar' ($c[0].Current.ControlType -eq $CT::ProgressBar -and $v.Value -eq 42 -and $v.IsReadOnly -and $c[0].Current.Name -eq 'Kopírování 312 položek do složky Záloha' -and $c[0].Current.HelpText -match '^7[.,]1\s?GB z\s17[.,]0\s?GB')
     $c[1].GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 500
     $c = @(Kids (Named $r $CT::Group 'Průběh operací'))
     Check 'pause from a reader' ($c[1].Current.Name -eq 'Pokračovat: Kopírování 312 položek' -and $c[0].Current.HelpText -like 'Pozastaveno*')

@@ -2082,33 +2082,37 @@ mod tests {
         let cache = Arc::new(DriveCache::default());
         let roots = vec![("Y:\\".to_string(), 2u32)];
         let info = |n: &str| DriveInfo { label: n.into(), total: 10, free: 5, icon: 1, external: false };
-        let old = info("Vadný");
-        let slow = move |_: &str| {
-            std::thread::sleep(Duration::from_millis(200));
-            old.clone()
+        // Answers when it is let: the test does not depend on how fast the machine is.
+        let gated = |i: DriveInfo| {
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let wait = Arc::new(Mutex::new(wait));
+            (go, move |_: &str| {
+                let _ = wait.lock().unwrap().recv();
+                i.clone()
+            })
         };
+        let long = Duration::from_secs(60);
+        let (old, slow) = gated(info("Vadný"));
         cache.resolve(&roots, Duration::from_millis(20), slow, || {});
         assert!(cache.is_pending("Y:\\"));
         cache.forget("Y:\\");
         assert!(!cache.is_hung("Y:\\", Instant::now() + HUNG_AFTER, HUNG_AFTER));
         let good = info("Dobrý");
-        let v = cache.resolve(&roots, Duration::from_millis(500), move |_| good.clone(), || {});
+        let v = cache.resolve(&roots, long, move |_| good.clone(), || {});
         assert_eq!(v[0].2.label, "Dobrý");
+        drop(old);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(cache.done_label("Y:\\").as_deref(), Some("Dobrý"), "the old probe stores nothing");
         // After a drive event the known name stays until the new answer, and nobody waits.
         cache.forget_done();
         let t = Instant::now();
         let (tx, rx) = std::sync::mpsc::channel();
-        let renamed = info("Přejmenovaný");
-        let probe = move |_: &str| {
-            std::thread::sleep(Duration::from_millis(80));
-            renamed.clone()
-        };
-        let v = cache.resolve(&roots, Duration::from_secs(5), probe, move || tx.send(()).unwrap());
-        assert!(t.elapsed() < Duration::from_millis(50));
+        let (new, probe) = gated(info("Přejmenovaný"));
+        let v = cache.resolve(&roots, long, probe, move || tx.send(()).unwrap());
+        assert!(t.elapsed() < long / 2);
         assert_eq!(v[0].2.label, "Dobrý");
-        rx.recv_timeout(Duration::from_secs(2)).expect("told when it changed");
+        drop(new);
+        rx.recv_timeout(long).expect("told when it changed");
         assert_eq!(cache.done_label("Y:\\").as_deref(), Some("Přejmenovaný"));
 
         let tracker = Arc::new(DirTracker::default());

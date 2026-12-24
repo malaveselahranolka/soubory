@@ -71,7 +71,6 @@ pub(super) fn look(app: &mut App, l: &str) {
     });
 }
 
-/// True when the step was one of these.
 /// "home", "shelf", "dup": a place that is not built yet, listing what is in the open folder, in two
 /// groups where it has them. The only way there (debug builds; also `--render --place`).
 pub fn place(app: &mut App, s: &str) {
