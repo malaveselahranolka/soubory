@@ -24,23 +24,32 @@ pub enum Class {
 /// A text cut for [`crate::flow::Flow`], with its colours. `lang` is an extension, or the name a
 /// Markdown fence gives; one that is not known has none.
 pub fn pieces(look: Look, lang: &str, text: &str) -> Vec<Piece> {
-    let (all, mut k) = (spans(lang, text), 0);
-    let mut cut = |r: Range<usize>| {
-        let mut p = Para::new(look, &text[r.clone()]);
-        while let Some((s, style)) = all.get(k).filter(|s| s.0.start < r.end) {
-            let (from, to) = (s.start.max(r.start), s.end.min(r.end));
-            if from < to {
-                p.spans.push((from - r.start..to - r.start, *style));
-            }
-            // The rest of a long comment belongs to the next piece.
-            if s.end > r.end {
-                break;
-            }
+    cut(Para { spans: spans(lang, text), ..Para::new(look, text) })
+}
+
+/// A paragraph of any length as pieces of a good one. The mark stands at the first.
+pub fn cut(mut p: Para) -> Vec<Piece> {
+    p.spans.sort_by_key(|s| s.0.start);
+    let ranges = blocks(&p.text);
+    if ranges.len() < 2 {
+        return vec![Piece::Text(p)];
+    }
+    let mut out: Vec<Para> = ranges.iter().map(|r| Para { level: p.level, quote: p.quote, ..Para::new(p.look, &p.text[r.clone()]) }).collect();
+    out[0].mark = p.mark;
+    let mut k = 0;
+    for (s, style) in p.spans {
+        while k + 1 < ranges.len() && ranges[k].end <= s.start {
             k += 1;
         }
-        Piece::Text(p)
-    };
-    blocks(text).into_iter().map(&mut cut).collect()
+        // A long comment goes on in the next ones.
+        for (r, p) in ranges[k..].iter().zip(&mut out[k..]).take_while(|x| x.0.start < s.end) {
+            let (from, to) = (s.start.max(r.start), s.end.min(r.end));
+            if from < to {
+                p.spans.push((from - r.start..to - r.start, style));
+            }
+        }
+    }
+    out.into_iter().map(Piece::Text).collect()
 }
 
 /// The coloured parts of `text`, in order and apart from one another.

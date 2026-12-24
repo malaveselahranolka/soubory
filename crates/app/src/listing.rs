@@ -404,7 +404,6 @@ library! {
 /// Its answers: these and all above mean an entry was read.
 const OK: i32 = 0;
 const END: i32 = 1;
-const RETRY: i32 = -10;
 const WARN: i32 = -20;
 const FATAL: i32 = -30;
 
