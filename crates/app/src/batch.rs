@@ -507,13 +507,18 @@ fn by_shell(mut rest: &[(PathBuf, PathBuf)], r: &mut Report, run: impl Fn(Vec<It
 /// written over.
 struct Journal(PathBuf);
 
+/// Where the journals are. Unit tests keep away from the user's.
+fn journals() -> PathBuf {
+    if cfg!(test) { std::env::temp_dir().join("fm-test-journals") } else { crate::prefs::data_dir() }
+}
+
 impl Journal {
     fn write(steps: &[(PathBuf, PathBuf)]) -> Option<Journal> {
         use std::io::Write;
         let text: Vec<String> = steps.iter().map(|(a, b)| format!("{}\t{}", a.display(), b.display())).collect();
-        let _ = std::fs::create_dir_all(crate::prefs::data_dir());
+        let _ = std::fs::create_dir_all(journals());
         let (mut f, p) = (0..1000).find_map(|n| {
-            let p = crate::prefs::data_dir().join(format!("rename-{}-{n}.journal", std::process::id()));
+            let p = journals().join(format!("rename-{}-{n}.journal", std::process::id()));
             Some((std::fs::File::create_new(&p).ok()?, p))
         })?;
         if f.write_all(text.join("\n").as_bytes()).and_then(|_| f.sync_all()).is_err() {
@@ -529,7 +534,7 @@ impl Journal {
 /// At start: a batch rename that a crash cut off under temporary names is finished.
 pub fn recover() {
     std::thread::spawn(|| {
-        for e in std::fs::read_dir(crate::prefs::data_dir()).into_iter().flatten().flatten() {
+        for e in std::fs::read_dir(journals()).into_iter().flatten().flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
             let Some(pid) = n.strip_prefix("rename-").and_then(|n| n.strip_suffix(".journal")).and_then(|n| n.split('-').next()?.parse::<u32>().ok()) else { continue };
             if !alive(pid) {
@@ -819,6 +824,7 @@ mod tests {
         let s = [(PathBuf::from(r"C:\x\a"), PathBuf::from(r"C:\x\.fm-rename-1-0"))];
         let (a, b) = (Journal::write(&s).unwrap(), Journal::write(&s).unwrap());
         assert_ne!(a.0, b.0);
+        assert!(a.0.starts_with(std::env::temp_dir().join("fm-test-journals")), "never among the user's: {:?}", a.0);
         assert_eq!(std::fs::read_to_string(&a.0).unwrap(), "C:\\x\\a\tC:\\x\\.fm-rename-1-0");
         for j in [a, b] {
             std::fs::remove_file(j.0).unwrap();
