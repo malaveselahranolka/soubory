@@ -49,7 +49,7 @@ pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, af
         let items = distinct(&paths, &dir, moving);
         let gone = paths.iter().filter(|p| crate::undo::deleted(p) && !items.iter().any(|i| i.src == **p));
         let gone: Vec<ops::Failed> = gone.map(|p| ops::Failed { src: p.clone(), ..Default::default() }).collect();
-        let mut r = if items.is_empty() { Report::default() } else { crate::undo::from_bin(&paths, || ops::run(h, kind, items)) };
+        let mut r = if items.is_empty() { Report::default() } else { crate::undo::from_bin(&items.clone(), || ops::run(h, kind, items)) };
         r.failed.extend(gone);
         r
     }, after);
@@ -61,7 +61,7 @@ pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, af
 /// only one there is. Asks the disk (a worker).
 fn distinct(paths: &[PathBuf], dir: &Path, moving: bool) -> Vec<Item> {
     let here = |p: &Path| p.parent().is_some_and(|d| ops::same(d, dir));
-    // The names deleted ones had. One the bin knows nothing about is not there any more.
+    // The names deleted ones had. One the bin has no note about keeps the one it has there.
     let own: HashMap<&Path, OsString> = paths.iter().filter_map(|p| Some((&**p, crate::undo::name_before(p)?))).collect();
     let called = |p: &Path| own.get(p).cloned().unwrap_or_else(|| p.file_name().unwrap_or(p.as_os_str()).to_os_string());
     // Two that only read alike are two names (`ops::key`).
@@ -70,7 +70,7 @@ fn distinct(paths: &[PathBuf], dir: &Path, moving: bool) -> Vec<Item> {
     let mut used: HashSet<String> = paths.iter().filter(|p| here(p)).map(|p| low(p)).collect();
     let mut goes = HashSet::new();
     let mut paths: Vec<&PathBuf> = paths.iter().filter(|p| !(moving && here(p)) && goes.insert(ops::key(p))).collect();
-    paths.retain(|p| own.contains_key(&***p) || !crate::undo::deleted(p));
+    paths.retain(|p| own.contains_key(&***p) || !crate::undo::deleted(p) || ops::there(p));
     if moving {
         // Inside a folder that goes too: it goes with it.
         paths.retain(|p| !p.ancestors().skip(1).any(|a| goes.contains(&ops::key(a))));

@@ -85,6 +85,29 @@ fn a_cancel_names_the_file_that_was_being_replaced() {
     assert_eq!(last_word(&op, &r).as_deref(), Some("Zrušeno: zkouška."));
 }
 
+/// Another program has the old file open and lets nobody delete it: the engine writes over it, and
+/// what it has written by then stays. The file is there, but it is neither of the two.
+#[test]
+fn a_cancel_names_the_file_that_is_written_over_in_part() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = Dir::new("replace-half");
+    d.w("src/b.bin", 64 * MB);
+    std::fs::File::options().write(true).open(d.p("src/b.bin")).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1 << 30)).unwrap();
+    let items = d.put(&["src/b.bin"], "dst");
+    d.w("dst/b.bin", 100);
+    // As fopen does.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(d.p("dst/b.bin")).unwrap();
+    let (op, t) = start(Kind::Copy, items, |o| {
+        let mut s = o.lock();
+        s.cancel |= s.bytes.0 > 2 * MB as u64;
+    });
+    let r = t.join().unwrap();
+    end(&op);
+    drop(held);
+    assert!(r.cancelled && r.torn.is_empty() && std::fs::read(d.p("dst/b.bin")).unwrap() != std::fs::read(d.p("src/b.bin")).unwrap(), "{r:?}");
+    assert_eq!(last_word(&op, &r).as_deref(), Some("Zrušeno. „b.bin“ v cíli je přepsaný jen zčásti."));
+}
+
 /// `f` as the work of an operation, for the tests of what lies below: whether the engine reported to
 /// fm, and the result. `cancel` says at a report (done and total items) whether the user cancels.
 pub fn as_operation(cancel: impl Fn(u64, u64) -> bool + Send + 'static, f: impl FnOnce(HWND) -> Report + Send + 'static) -> (bool, Report) {

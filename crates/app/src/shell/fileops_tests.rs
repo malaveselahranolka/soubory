@@ -563,6 +563,44 @@ fn a_bin_without_a_folder_for_each_user_gives_names_too() {
     assert_eq!(b.tree(), out);
 }
 
+/// What the bin has no readable note about is still there: it keeps the name it has in the bin.
+/// (Files saved from an old disk.)
+#[test]
+fn a_deleted_file_without_its_note_is_not_lost() {
+    let mut b = Bench::new("nonote");
+    std::fs::create_dir(b.p("cil")).unwrap();
+    let bin = |b: &Bench, n: &str| b.w(&format!("$RECYCLE.BIN/$R{n}"), n);
+    let bins = [bin(&b, "AAAAAA.txt"), bin(&b, "BBBBBB.txt"), b.p("$RECYCLE.BIN/$RCCCCCC.txt")];
+    std::fs::write(b.p("$RECYCLE.BIN/$IBBBBBB.txt"), "x").unwrap();
+    let said = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let says = said.clone();
+    transfer(HWND::default(), bins.to_vec(), b.p("cil"), false, Box::new(move |_, r| *says.lock().unwrap() = r.failed.len()));
+    assert_eq!(({ let mut v: Vec<String> = std::fs::read_dir(b.p("cil")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); v.sort(); v }, *said.lock().unwrap()), (["$RAAAAAA.txt", "$RBBBBBB.txt"].map(String::from).to_vec(), 1), "only the third is gone");
+    // The same when undo looks for it.
+    let a = b.p("puvodni.txt");
+    report(&mut b, Report { facts: vec![Fact::Recycled(a.clone(), bins[1].clone())], ..Default::default() });
+    assert_eq!((b.undo().as_str(), a.exists()), ("Vráceno: zkouška", true));
+}
+
+/// A deleted folder joins the one of its name: that one has the tags of both, and so do those inside.
+#[test]
+fn a_deleted_folder_that_joins_another_keeps_its_tags() {
+    let b = Bench::new("dirtags");
+    b.w("X/sub/a.txt", "a");
+    for d in ["cil/X/sub", "X/prazdna", "cil/X/prazdna"] {
+        std::fs::create_dir_all(b.p(d)).unwrap();
+    }
+    let (x, sub, empty) = (b.p("cil/X"), b.p("cil/X/sub"), b.p("cil/X/prazdna"));
+    crate::tags::toggle(&[b.p("X"), b.p("X/prazdna"), sub.clone()], 1);
+    crate::tags::toggle(&[x.clone(), b.p("X/sub")], 2);
+    let bin = to_bin(&b.p("X"));
+    transfer(HWND::default(), vec![bin.clone()], b.p("cil"), true, nothing_after());
+    assert!(!bin.exists() && sub.join("a.txt").exists());
+    let masks = [&x, &sub, &empty].map(|p| crate::tags::mask(p));
+    crate::tags::clear(&[x, sub, empty]);
+    assert_eq!(masks, [6, 6, 2]);
+}
+
 /// A deleted folder without anything in it, moved to where one of its name is: there is nothing to
 /// take back, and Ctrl+Z is for what was done before.
 #[test]

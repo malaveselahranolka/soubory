@@ -185,7 +185,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
             }
             if let Some(text) = progress::last_word(&d.op, &d.report) {
                 // A file that is missing now is no quiet news.
-                let say = |a: &mut App| if d.report.torn.is_empty() { a.note(&text) } else { a.fail(&text) };
+                let say = |a: &mut App| if d.report.torn.is_empty() && d.report.half.is_empty() { a.note(&text) } else { a.fail(&text) };
                 if let Some(a) = app.as_deref_mut().filter(|a| a.hwnd == home) {
                     say(a);
                 } else if let Some(a) = window(home.0 as isize) {
@@ -249,6 +249,9 @@ fn lost(r: &Report) -> Option<String> {
     }
     if !r.torn.is_empty() {
         v.push("co v cíli chybí, vrátit nejde");
+    }
+    if !r.half.is_empty() {
+        v.push("co je v cíli přepsané jen zčásti, vrátit nejde");
     }
     if !r.nuked.is_empty() {
         v.push("trvale odstraněné položky vrátit nejde");
@@ -529,7 +532,8 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
             _ => continue,
         };
         let ours = match f {
-            Fact::Recycled(a, bin) => ops::there(bin) && info_record(bin).is_some_and(|(p, _)| ops::same(&crate::shell::long_form(&p), a)),
+            // (Its note may be damaged or lost.)
+            Fact::Recycled(a, bin) => ops::there(bin) && info_record(bin).is_none_or(|(p, _)| ops::same(&crate::shell::long_form(&p), a)),
             _ => ops::there(&item.src),
         };
         if ours {
@@ -618,8 +622,8 @@ pub fn name_before(p: &Path) -> Option<std::ffi::OsString> {
 
 /// `f` moves deleted items elsewhere as an operation of fm's: they have exactly the tags they waited
 /// with, and nothing is left behind.
-pub fn from_bin(items: &[PathBuf], f: impl FnOnce() -> Report) -> Report {
-    let items: Vec<PathBuf> = items.iter().filter(|p| deleted(p)).cloned().collect();
+pub fn from_bin(items: &[Item], f: impl FnOnce() -> Report) -> Report {
+    let (items, to): (Vec<PathBuf>, Vec<PathBuf>) = items.iter().filter(|i| deleted(&i.src)).filter_map(|i| Some((i.src.clone(), i.target(Kind::Move)?))).unzip();
     if items.is_empty() {
         return f();
     }
@@ -630,6 +634,13 @@ pub fn from_bin(items: &[PathBuf], f: impl FnOnce() -> Report) -> Report {
         // One without tags must not get those of a file it replaces.
         back.push((a.clone(), b.clone(), 0));
         back.extend(tagged.iter().filter_map(|(p, mask)| Some((p.clone(), crate::tags::at(b, p.strip_prefix(a).ok()?), *mask))));
+    }
+    // A folder that joined another gives it its tags.
+    for a in r.facts.iter().filter_map(|f| if let Fact::DirGone(a) = f { Some(a) } else { None }) {
+        let Some((_, mask)) = tagged.iter().find(|t| t.0 == *a) else { continue };
+        let Some(b) = items.iter().zip(&to).find_map(|(bin, to)| Some(crate::tags::at(to, a.strip_prefix(bin).ok()?))) else { continue };
+        let both = mask | crate::tags::mask(&b);
+        back.push((a.clone(), b, both));
     }
     crate::tags::came_back(back);
     items.iter().for_each(|bin| drop_record(bin));
