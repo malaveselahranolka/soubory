@@ -1115,7 +1115,6 @@ pub struct Job {
     /// Largest side of a decoded picture; 0 in the pane.
     max_px: u32,
     /// The user has hidden items shown.
-    #[allow(dead_code)] // For the listing.
     pub hidden: bool,
     /// The preview's newest generation.
     newest: Arc<AtomicU64>,
