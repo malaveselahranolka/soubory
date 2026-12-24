@@ -567,11 +567,13 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
     } else {
         ops::run_back(owner, kind, asked.iter().map(|a| a.1.clone()).collect())
     };
-    if let [first, ..] = &r.no_bin[..] {
-        let what = if r.no_bin.len() == 1 { format!("„{}“", ops::name(first)) } else { ops::items(r.no_bin.len()) };
-        let (goes, stays) = if (2..5).contains(&r.no_bin.len()) { ("nejdou", "zůstávají") } else { ("nejde", "zůstává") };
-        let dir = first.ancestors().skip(1).find(|d| r.no_bin.iter().all(|p| p.starts_with(d))).unwrap_or(first);
-        why.push(format!("{what} odsud do koše {goes}, {stays} v „{}“", dir.display()));
+    for (left, known) in [(&r.no_bin, true), (&r.bin_unknown, false)] {
+        let [first, ..] = &left[..] else { continue };
+        let what = if left.len() == 1 { format!("„{}“", ops::name(first)) } else { ops::items(left.len()) };
+        let (goes, fits, stays) = if (2..5).contains(&left.len()) { ("nejdou", "vejdou", "zůstávají") } else { ("nejde", "vejde", "zůstává") };
+        let why_not = if known { format!("{what} odsud do koše {goes}") } else { format!("{what}: nejde zjistit, zda se do koše {fits}") };
+        let dir = first.ancestors().skip(1).find(|d| left.iter().all(|p| p.starts_with(d))).unwrap_or(first);
+        why.push(format!("{why_not}, {stays} v „{}“", dir.display()));
     }
     for (i, (f, item)) in asked.iter().enumerate() {
         let done = r.facts.iter().find_map(|d| match d {

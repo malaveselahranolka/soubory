@@ -676,6 +676,41 @@ fn undo_never_offers_to_delete_for_good_what_came_out_of_the_bin() {
     assert!(!log.lines().any(|l| l.contains("dialog: ") && (l.contains(&name) || l.contains(&ops::name(&big)))));
 }
 
+/// A folder that came out of the bin and does not fit there now stays as it is, with all that is in it,
+/// and nobody is asked. The others go.
+#[test]
+fn a_folder_goes_back_into_the_bin_whole_or_not_at_all() {
+    let mut b = Bench::new("wholedir");
+    let far = b.p(&"x".repeat(100));
+    std::fs::create_dir(&far).unwrap();
+    // The bin took it where it was, for all the long names in it.
+    let tail = Path::new("Projekt").join("d".repeat(60)).join("e".repeat(60)).join("jediny.txt");
+    let long = |p: PathBuf| PathBuf::from(format!(r"\\?\{}", p.display()));
+    std::fs::create_dir_all(long(b.root.join(tail.parent().unwrap()))).unwrap();
+    std::fs::write(long(b.root.join(&tail)), "jediný").unwrap();
+    b.w("Projekt/a/maly.txt", "m");
+    b.w("Druhy/c.txt", "c");
+    let bins = ["Projekt", "Druhy"].map(|n| to_bin(&b.p(n)));
+    transfer(HWND::default(), bins.to_vec(), far.clone(), true, nothing_after());
+    let there = |b: &Bench| [far.join(&tail), far.join(r"Projekt\a\maly.txt"), far.join("Druhy"), b.p("Velky/a/v.bin"), b.p("Velky/b.txt")].map(|p| ops::there(&p));
+    assert_eq!(there(&b), [true, true, true, false, false]);
+    assert_eq!(b.undo(), format!("Vráceno jen zčásti: přesun z koše („Projekt“ odsud do koše nejde, zůstává v „{}“)", far.display()));
+    assert_eq!(there(&b), [true, true, false, false, false]);
+    b.redo();
+    assert_eq!(there(&b), [true, true, true, false, false]);
+    // One with something too big in it.
+    b.w("Velky/a/x.txt", "x");
+    b.w("Velky/b.txt", "b");
+    ops::tests::too_big(&b.p("Velky/a/v.bin"));
+    let moved = |bin: &str, p: PathBuf| Fact::Moved(Path::new(r"X:\$Recycle.Bin\S-1-5-21-1").join(bin), p);
+    let facts = vec![moved("$RAAAAAA", b.p("Velky")), moved("$RBBBBBB", far.join("Druhy"))];
+    report(&mut b, Report { facts, ..Default::default() });
+    assert_eq!(b.undo(), format!("Vráceno jen zčásti: zkouška („Velky“ odsud do koše nejde, zůstává v „{}“)", b.root.display()));
+    assert_eq!(there(&b), [true, true, false, true, true]);
+    let log = std::fs::read_to_string(std::env::temp_dir().join("fm-test-log/fm.log")).unwrap_or_default();
+    assert!(!log.lines().any(|l| l.contains("dialog: ") && (l.contains("„Projekt“") || l.contains("„Velky“"))));
+}
+
 /// What Explorer does to bring an item back, without a word to fm. None: it empties the bin.
 fn by_explorer(bin: &Path, to: Option<&Path>) {
     match to {
