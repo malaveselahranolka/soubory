@@ -366,7 +366,7 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
         && ext(p) == "lnk"
         && !files.is_empty()
     {
-        let to = linked(p.clone());
+        let to = linked(p.clone(), folder_there);
         if !matches!(to, Some(Want::Item(_)))
             && let Some(t) = cur.inner.take()
         {
@@ -481,12 +481,27 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
 
 /// Where a drop on the shortcut `p` goes: into a folder (`Want::None` when it is not there any
 /// more), or onto a file (the shortcut itself where it names none). None: a drive did not answer.
-fn linked(p: PathBuf) -> Option<Want> {
-    crate::bg::within(crate::shell::DRAG_WAIT, move || match crate::shell::link_folder(&p) {
-        Some(dir) if dir.is_dir() => Want::Path(dir),
-        Some(_) => crate::shell::link_moved(&p).filter(|d| d.is_dir()).map_or(Want::None, Want::Path),
-        None => Want::Item(crate::shell::link_target(&p).unwrap_or(p)),
-    })
+/// `there`: whether the folder is where the shortcut says.
+fn linked(p: PathBuf, there: impl Fn(&Path) -> bool + Send + 'static) -> Option<Want> {
+    use crate::{bg::within, shell::DRAG_WAIT};
+    let lnk = p.clone();
+    let to = within(DRAG_WAIT, move || crate::shell::link_folder(&lnk).ok_or_else(|| crate::shell::link_target(&lnk)))?;
+    let dir = match to {
+        Ok(dir) => dir,
+        Err(file) => return Some(Want::Item(file.unwrap_or(p))),
+    };
+    let known = dir.clone();
+    let now = within(DRAG_WAIT, move || match there(&dir) {
+        true => Want::Path(dir),
+        false => crate::shell::link_moved(&p).filter(|d| d.is_dir()).map_or(Want::None, Want::Path),
+    });
+    // A disk that is still waking up: the operation waits for it, as with any other folder.
+    Some(now.unwrap_or(Want::Path(known)))
+}
+
+/// Whether there is a folder at `dir`: only what the disk itself says about it counts as a no.
+fn folder_there(dir: &Path) -> bool {
+    std::fs::metadata(dir).map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |m| m.is_dir())
 }
 
 /// Files that only Windows can give their names, into `dir`.
@@ -1283,6 +1298,12 @@ mod tests {
             std::fs::write(&p, name).unwrap();
             p
         }
+        /// A shortcut to `to`. One test at a time: they are made in a folder named after the moment.
+        fn link(&self, to: &Path) {
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            crate::shell::make_links(HWND::default(), vec![to.to_path_buf()], self.0.clone(), crate::shell::nothing_after());
+        }
         /// Recycled: its file in the bin and what a drag of it carries.
         fn deleted(&self, name: &str) -> (PathBuf, ShellId, IDataObject) {
             self.file(name);
@@ -1356,7 +1377,7 @@ mod tests {
     fn a_shortcut_to_a_folder_is_that_folder() {
         let o = Own::new("lnk");
         let to = o.0.join("cil");
-        crate::shell::make_links(HWND::default(), vec![to.clone()], o.0.clone(), crate::shell::nothing_after());
+        o.link(&to);
         let lnk = o.0.join("cil – zástupce.lnk");
         let mut app = offscreen();
         let (a, b) = (o.file("one/a.txt"), o.file("two/a.txt"));
@@ -1379,7 +1400,7 @@ mod tests {
         assert_eq!(there().len(), 2);
         // One to an archive: only one of the two would get in, and a move would delete both.
         std::fs::write(o.0.join("c.zip"), [b"PK\x05\x06".as_slice(), &[0; 18]].concat()).unwrap();
-        crate::shell::make_links(HWND::default(), vec![o.0.join("c.zip")], o.0.clone(), crate::shell::nothing_after());
+        o.link(&o.0.join("c.zip"));
         let zip = o.0.join("c.zip – zástupce.lnk");
         let d = crate::shell::data_object(HWND::default(), &[a.clone(), b.clone()]).unwrap();
         assert_eq!(dropped_on(&mut app, &d, &zip, MK_SHIFT.0), 0);
@@ -1389,7 +1410,7 @@ mod tests {
         std::fs::remove_dir_all(&to).unwrap();
         std::fs::create_dir(&to).unwrap();
         std::fs::remove_file(&lnk).unwrap();
-        crate::shell::make_links(HWND::default(), vec![to.clone()], o.0.clone(), crate::shell::nothing_after());
+        o.link(&to);
         std::fs::rename(&to, &now).unwrap();
         assert_eq!(dropped_on(&mut app, &d, &lnk, MK_CONTROL.0), COPY, "{:?}", app.status_note.take().map(|n| n.text));
         assert!(now.join("a.txt").exists() && a.exists() && !to.exists());
@@ -1400,6 +1421,44 @@ mod tests {
             assert_eq!(app.status_note.take().map(|n| n.text).as_deref(), Some("Složka, na kterou zástupce vede, tu už není."));
         }
         assert!(a.exists() && !to.exists());
+    }
+
+    /// The folder is in the bin: Windows knows it by its number there too, but it does not lead there.
+    #[test]
+    fn a_shortcut_does_not_lead_into_the_bin() {
+        // Deleted where the shortcut knows it, after it got another name, and with the folder it is in.
+        for (n, (at, deleted)) in [("cil", "cil"), ("jinak", "jinak"), ("x/cil", "x")].into_iter().enumerate() {
+            let o = Own::new(&format!("lnkbin{n}"));
+            o.link(&o.0.join("cil"));
+            let lnk = o.0.join("cil – zástupce.lnk");
+            std::fs::create_dir_all(o.0.join(at).parent().unwrap()).unwrap();
+            std::fs::rename(o.0.join("cil"), o.0.join(at)).unwrap();
+            assert_eq!(crate::shell::link_moved(&lnk), Some(o.0.join(at.replace('/', "\\"))));
+            let bin = o.deleted_dir(deleted).0;
+            let (mut app, a) = (offscreen(), o.file("a.txt"));
+            let d = crate::shell::data_object(HWND::default(), &[a.clone()]).unwrap();
+            for keys in [0, MK_SHIFT.0, MK_CONTROL.0] {
+                assert_eq!(dropped_on(&mut app, &d, &lnk, keys), 0);
+                assert_eq!(app.status_note.take().map(|n| n.text).as_deref(), Some("Složka, na kterou zástupce vede, tu už není."));
+            }
+            assert!(a.exists() && bin.exists() && !o.0.join("cil").exists());
+        }
+    }
+
+    /// A disk that is only waking up is no reason to refuse a drop: the operation waits for it.
+    #[test]
+    fn a_shortcut_to_a_slow_disk_takes_a_drop() {
+        let o = Own::new("lnkslow");
+        let to = o.0.join("cil");
+        o.link(&to);
+        let lnk = o.0.join("cil – zástupce.lnk");
+        let slow = |_: &Path| {
+            std::thread::sleep(crate::shell::DRAG_WAIT * 3);
+            true
+        };
+        assert_eq!(linked(lnk.clone(), slow), Some(Want::Path(to.clone())));
+        // One that says something else than "it is not here" has not said that either.
+        assert!(folder_there(&to) && folder_there(Path::new("<")) && !folder_there(&o.0.join("neni")) && !folder_there(&lnk));
     }
 
     /// Undo takes back what came out of the bin and leaves what the folder there had.
