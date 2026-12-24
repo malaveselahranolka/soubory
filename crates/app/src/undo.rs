@@ -193,8 +193,10 @@ fn finish(d: Done, asking: Option<&mut App>) {
         Goal::Back(back, step) => {
             let whole = d.kept.is_empty() && d.report.failed.is_empty() && (d.why.is_empty() || !d.report.facts.is_empty() || !d.report.nuked.is_empty());
             let text = settle_back(back, step, &d.report, d.kept, &d.why);
-            if let Some(app) = &mut app {
-                if whole { app.note(&text) } else { app.fail(&text) }
+            // The window that asked, or else the one that has the operation now.
+            let mut heir = if app.is_none() { window(home.0 as isize) } else { None };
+            if let Some(a) = app.as_deref_mut().or(heir.as_deref_mut()) {
+                if whole { a.note(&text) } else { a.fail(&text) }
             }
         }
     }
@@ -684,6 +686,31 @@ mod tests {
             d.extend(u.to_le_bytes());
         }
         d
+    }
+
+    /// Its window closed meanwhile: the one that has the operation now says what did not go back.
+    #[test]
+    fn how_an_undo_ended_is_said_in_a_window_that_is_left() {
+        let mut app = Box::new(App::new(Loc::Computer));
+        app.offscreen = true;
+        crate::win::stand_in(&mut app);
+        let fact = Fact::Moved("E:\\a.txt".into(), "D:\\a.txt".into());
+        let step = Step { what: "přesun 2 položek".into(), facts: vec![fact.clone(), Fact::Moved("E:\\b.txt".into(), "D:\\b.txt".into())], ..Default::default() };
+        let done = |owner: isize, kept: Vec<Fact>| {
+            let op = progress::begin(app.hwnd, step.what.clone(), Some(true), Plan::default());
+            let why = kept.iter().map(|_| "„a.txt“: soubor se používá".to_string()).collect();
+            let report = Report { facts: vec![Fact::Moved("D:\\b.txt".into(), "E:\\b.txt".into())], ..Default::default() };
+            finish(Done { owner, op, goal: Goal::Back(true, step.clone()), report, kept, why, after: Box::new(|_, _| {}) }, None);
+            app_note(app.hwnd)
+        };
+        let closed = 1;
+        assert_eq!(done(closed, vec![fact]), Some(("Vráceno jen zčásti: přesun 2 položek („a.txt“: soubor se používá)".into(), true)));
+        assert_eq!(done(closed, vec![]), Some(("Vráceno: přesun 2 položek".into(), false)));
+        assert_eq!(done(app.hwnd.0 as isize, vec![]), Some(("Vráceno: přesun 2 položek".into(), false)));
+    }
+
+    fn app_note(h: HWND) -> Option<(String, bool)> {
+        window(h.0 as isize)?.status_note.take().map(|n| (n.text, n.bad))
     }
 
     #[test]

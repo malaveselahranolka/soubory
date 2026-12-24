@@ -264,6 +264,16 @@ pub fn windows() -> Vec<HWND> {
     WINDOWS.with(|w| w.borrow().iter().map(|&h| HWND(h as *mut c_void)).collect())
 }
 
+/// A window nobody sees stands for `app`'s, for tests; it goes with the test's thread.
+#[cfg(test)]
+pub fn stand_in(app: &mut App) {
+    unsafe {
+        app.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+        SetWindowLongPtrW(app.hwnd, GWLP_USERDATA, app as *mut App as isize);
+    }
+    WINDOWS.with(|w| w.borrow_mut().push(app.hwnd.0 as isize));
+}
+
 /// [`app_of`] for a window whose App nobody up the stack holds.
 pub fn app_at(hwnd: HWND) -> Option<&'static mut App> {
     unsafe { app_of(hwnd).as_mut() }
