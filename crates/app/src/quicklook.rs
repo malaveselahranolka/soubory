@@ -526,8 +526,14 @@ fn press(p: Part) {
             ql.invalidate();
         });
     } else if let Some((h, path)) = with_ql(|ql| (ql.hwnd, ql.path.clone())) {
-        crate::shell::open_path(h, &path);
+        // As Enter in the list: a folder or an archive opens in the window it is shown in.
+        let app = unsafe { crate::win::app_of(OWNER.get()).as_mut() }.filter(|a| a.pick.is_none());
+        let row = app.as_ref().and_then(|a| current_item(a)).filter(|c| c.0 == path).map(|c| c.2.0 - 1);
         close();
+        match (app, row) {
+            (Some(app), Some(i)) => app.open(i, false),
+            _ => crate::shell::open_path(h, &path),
+        }
     }
 }
 
