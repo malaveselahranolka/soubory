@@ -643,16 +643,22 @@ pub fn timer(_app: &mut App, _id: usize) {}
 /// start a new one). Not resolved (no search for a moved target), only read.
 /// Whether it is a folder the shortcut itself says: a disconnected server is not waited for.
 pub fn link_folder(lnk: &Path) -> Option<PathBuf> {
-    link_data(lnk).filter(|(p, attrs)| if *attrs == 0 { !fsys::hung(p) && p.is_dir() } else { attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 }).map(|(p, _)| p)
+    link_data(lnk, false).filter(|(p, attrs)| if *attrs == 0 { !fsys::hung(p) && p.is_dir() } else { attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 }).map(|(p, _)| p)
 }
 
 /// The file system path a shortcut (`.lnk`) points to, read as link_folder reads it.
 pub fn link_target(lnk: &Path) -> Option<PathBuf> {
-    link_data(lnk).map(|(p, _)| p)
+    link_data(lnk, false).map(|(p, _)| p)
 }
 
-/// Target and its attributes as stored in the shortcut (0: not stored).
-fn link_data(lnk: &Path) -> Option<(PathBuf, u32)> {
+/// The path of a target that was renamed or moved. Windows knows it by its number; it is not let to
+/// search for one of the same name, which may be another. Asks the disk (a worker).
+pub fn link_moved(lnk: &Path) -> Option<PathBuf> {
+    link_data(lnk, true).map(|(p, _)| p)
+}
+
+/// Target and its attributes as stored in the shortcut (0: not stored). `find`: where it is now.
+fn link_data(lnk: &Path, find: bool) -> Option<(PathBuf, u32)> {
     if !lnk.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
         return None;
     }
@@ -662,6 +668,10 @@ fn link_data(lnk: &Path) -> Option<(PathBuf, u32)> {
         sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(w.as_ptr()), STGM_READ).ok()?;
         let mut buf = [0u16; 1024];
         let mut data = WIN32_FIND_DATAW::default();
+        if find {
+            // A second at most.
+            sl.Resolve(HWND::default(), (SLR_NO_UI.0 | SLR_NOUPDATE.0 | SLR_NOSEARCH.0) as u32 | 1000 << 16).ok()?;
+        }
         sl.GetPath(&mut buf, &mut data, 0).ok()?;
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
         (n > 0).then(|| (PathBuf::from(String::from_utf16_lossy(&buf[..n])), data.dwFileAttributes))

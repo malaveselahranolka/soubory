@@ -289,6 +289,15 @@ pub(super) fn torn_note(torn: &[PathBuf], cancelled: bool, done: bool) -> String
     if done && both.chars().count() <= 150 { both } else { gone }
 }
 
+/// The same for what is there but written over in part (`Report::half`).
+pub(super) fn half_note(files: &[(PathBuf, (u64, u64))]) -> String {
+    match files {
+        [(p, _)] => format!("„{}“ v cíli je přepsaný jen zčásti.", crate::shell::ops::name(p)),
+        v if v.len() < 5 => format!("V cíli jsou {} soubory přepsané jen zčásti.", v.len()),
+        v => format!("V cíli je {} souborů přepsaných jen zčásti.", v.len()),
+    }
+}
+
 /// Ctrl+Z while `what` runs.
 pub(super) fn no_undo(what: &str, paused: bool) -> String {
     match paused {

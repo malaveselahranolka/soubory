@@ -197,6 +197,11 @@ impl Op {
         self.s.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The files it was asked to work on.
+    pub fn sources(&self) -> Vec<PathBuf> {
+        self.lock().plan.sources.clone()
+    }
+
     fn change(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.lock());
         let _ = unsafe { SetEvent(self.wake.0) };
@@ -484,8 +489,13 @@ pub fn end(op: &Op) -> HWND {
 pub fn last_word(op: &Op, r: &Report) -> Option<String> {
     let s = op.lock();
     // Whoever cancelled it, also Windows' own window.
-    if !r.torn.is_empty() {
-        return Some(words::torn_note(&r.torn, r.cancelled, !r.facts.is_empty()));
+    let torn = (!r.torn.is_empty()).then(|| words::torn_note(&r.torn, r.cancelled, !r.facts.is_empty() && r.half.is_empty()));
+    if !r.half.is_empty() {
+        let first = torn.or(r.cancelled.then(|| "Zrušeno.".into()));
+        return Some(first.into_iter().chain([words::half_note(&r.half)]).collect::<Vec<_>>().join(" "));
+    }
+    if torn.is_some() {
+        return torn;
     }
     if s.cancel && s.own.is_some() {
         return Some(words::stopped_note(s.items));

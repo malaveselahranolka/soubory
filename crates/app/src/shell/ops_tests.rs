@@ -150,7 +150,7 @@ fn a_missing_or_locked_item_does_not_stop_the_others() {
     let mut why: Vec<(String, String)> = r.failed.iter().map(|f| (name(&f.src), reason(HRESULT(f.hr)))).collect();
     why.sort();
     assert_eq!(why, [("lock.txt".into(), "používá ji jiný program".into()), ("neni.txt".into(), "položka tu už není".into())]);
-    let (head, text) = failure_text(Kind::Move, &r.failed, 4, "", &[]);
+    let (head, text) = failure_text(Kind::Move, &r.failed, 4, "", &Report::default());
     assert_eq!(head, "Nepodařilo se přesunout 2 položky z 4.");
     assert!(text.contains("„neni.txt“: položka tu už není"));
     drop(held);
@@ -222,7 +222,7 @@ fn reasons_read_like_a_sentence_part() {
 }
 
 /// A file no bin can hold, which takes no room on the disk.
-fn too_big(p: &Path) {
+pub(in crate::shell) fn too_big(p: &Path) {
     use std::os::windows::io::AsRawHandle;
     let f = std::fs::File::create(p).unwrap();
     let h = HANDLE(f.as_raw_handle());
@@ -332,10 +332,10 @@ fn a_replacement_that_fails_names_what_is_missing_now() {
         assert!(!there(&to) && !r.cancelled && r.failed.len() == 1, "{r:?}");
         assert_eq!((&r.torn, r.replaced, r.facts.len()), (&vec![to.clone()], 0, 0));
         let failed = std::mem::take(&mut r.failed);
-        let (_, text) = failure_text(kind, &failed, 1, "", &r.torn);
+        let (_, text) = failure_text(kind, &failed, 1, "", &r);
         assert_eq!(text, "Používá ji jiný program. Původní soubor v cíli chybí.");
         let two = [failed[0].clone(), Failed { src: d.p("c.txt"), to: Some(d.p("dst/c.txt")), hr: failed[0].hr }];
-        assert_eq!(failure_text(kind, &two, 2, "", &r.torn).1, "„b.bin“: používá ji jiný program, původní soubor v cíli chybí\n„c.txt“: používá ji jiný program");
+        assert_eq!(failure_text(kind, &two, 2, "", &r).1, "„b.bin“: používá ji jiný program, původní soubor v cíli chybí\n„c.txt“: používá ji jiný program");
         drop(lock);
         let left = pass_or_nuke(HWND::default(), kind, &again(kind, &failed), Ask::Conflicts, false, &mut r);
         r.refilled();
@@ -343,4 +343,62 @@ fn a_replacement_that_fails_names_what_is_missing_now() {
         // As after a replacement that went well at once: the new file is not one to take back.
         assert_eq!((&r.torn[..], r.replaced, &r.facts[..]), (&[][..], 1, &[][..]));
     }
+}
+
+/// The same when the old file cannot be deleted, because somebody has it open: it stays, written
+/// over in part.
+#[test]
+fn a_replacement_that_fails_names_what_is_not_whole() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = Dir::new("half");
+    let (from, to) = (d.p("src/b.bin"), d.w("dst/b.bin", "old"));
+    std::fs::create_dir(d.p("src")).unwrap();
+    std::fs::write(&from, vec![7u8; 64 << 20]).unwrap();
+    std::fs::File::options().write(true).open(&from).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1 << 30)).unwrap();
+    let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(&to).unwrap();
+    let lock = end_locked(&from);
+    let mut r = run(HWND::default(), Kind::Copy, into(&d, &["src/b.bin"], "dst"));
+    assert!(there(&to) && r.torn.is_empty() && r.failed.len() == 1, "{r:?}");
+    let failed = std::mem::take(&mut r.failed);
+    assert_eq!(failure_text(Kind::Copy, &failed, 1, "", &r).1, "Používá ji jiný program. Soubor v cíli je přepsaný jen zčásti.");
+    // A new try that fails before it writes anything changes nothing about that.
+    let read_only = std::fs::OpenOptions::new().read(true).share_mode(1).open(&to).unwrap();
+    let _ = pass_or_nuke(HWND::default(), Kind::Copy, &again(Kind::Copy, &failed), Ask::Conflicts, false, &mut r);
+    r.refilled();
+    assert_eq!(r.half.len(), 1, "{r:?}");
+    drop((lock, held, read_only));
+    let left = pass_or_nuke(HWND::default(), Kind::Copy, &again(Kind::Copy, &failed), Ask::Conflicts, false, &mut r);
+    r.refilled();
+    assert_eq!((left.len(), r.half.len(), r.replaced), (0, 0, 1));
+    assert_eq!(std::fs::metadata(&to).unwrap().len(), 64 << 20);
+}
+
+/// A folder and a file in it are copied at once, over the old ones of both: each has its place.
+#[test]
+fn a_file_that_goes_to_two_places_may_be_missing_in_both() {
+    let d = Dir::new("torntwo");
+    std::fs::create_dir_all(d.p("src/X")).unwrap();
+    std::fs::write(d.p("src/X/b.bin"), vec![7u8; 64 << 20]).unwrap();
+    let old = [d.w("dst/X/b.bin", "old"), d.w("dst/b.bin", "old")];
+    let _lock = end_locked(&d.p("src/X/b.bin"));
+    let mut r = run(HWND::default(), Kind::Copy, into(&d, &["src/X", "src/X/b.bin"], "dst"));
+    assert!(old.iter().all(|p| !there(p)) && r.failed.len() == 2, "{r:?}");
+    r.torn.sort();
+    assert_eq!(r.torn, old);
+}
+
+/// A path too long for the bin does not keep the others out of it, and the question about it says why.
+#[test]
+fn a_path_too_long_for_the_bin_takes_nothing_with_it() {
+    let d = Dir::new("longone");
+    let far = d.p(&["slozka s hodne dlouhym jmenem ".repeat(4).trim(), "druha slozka s dlouhym jmenem ".repeat(4).trim()].join("/"));
+    std::fs::create_dir_all(format!(r"\\?\{}", far.display())).unwrap();
+    let long = far.join("dlouha.txt");
+    std::fs::write(format!(r"\\?\{}", long.display()), "x").unwrap();
+    let small = [d.w("a.txt", "a"), d.w("b.txt", "b")];
+    let items: Vec<Item> = [&small[0], &long, &small[1]].map(Item::new).to_vec();
+    assert_eq!(batches(&items, COUNTING).iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    let r = silent_recycle(&items, REPLACE, COUNTING);
+    assert!(small.iter().all(|p| !there(p)) && there(&long), "{r:?}");
+    assert_eq!((r.facts.len(), r.nuked.len(), r.failed.len()), (2, 0, 0), "{r:?}");
 }

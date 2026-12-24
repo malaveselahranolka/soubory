@@ -6,8 +6,9 @@ use crate::progress;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::time::{Duration, Instant};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::*;
 use windows_core::implement;
 
@@ -44,7 +45,7 @@ impl Item {
         Item { src: src.into(), dir: to.parent().map(Path::to_path_buf), name: to.file_name().map(OsStr::to_os_string) }
     }
 
-    fn target(&self, kind: Kind) -> Option<PathBuf> {
+    pub fn target(&self, kind: Kind) -> Option<PathBuf> {
         let name = self.name.clone().or_else(|| self.src.file_name().map(OsStr::to_os_string));
         match kind {
             Kind::Copy | Kind::Move => Some(self.dir.as_ref()?.join(name?)),
@@ -60,7 +61,7 @@ impl Item {
 pub enum Fact {
     /// Moved or renamed.
     Moved(PathBuf, PathBuf),
-    /// New here: a copy, a new file, an item brought back from the bin.
+    /// New here: a copy, a new file.
     Created(PathBuf),
     /// A folder made around other items; reversed only when it is empty again.
     NewDir(PathBuf),
@@ -99,6 +100,17 @@ pub struct Report {
     /// Files in the target that were to be replaced and are gone: the engine deletes the old one
     /// first, and what it has written of the new one when it is cancelled or cannot go on.
     pub torn: Vec<PathBuf>,
+    /// Files in the target that are neither the old one nor the new one, as they were left: somebody
+    /// had them open, so the engine could only write over them and did not get to the end.
+    pub half: Vec<(PathBuf, Stamp)>,
+}
+
+/// The size of a file and when it was written.
+type Stamp = (u64, u64);
+
+fn stamp(p: &Path) -> Option<Stamp> {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(p).ok().map(|m| (m.file_size(), m.last_write_time()))
 }
 
 impl Report {
@@ -115,6 +127,7 @@ impl Report {
         self.failed.extend(r.failed);
         self.no_bin.extend(r.no_bin);
         self.torn.extend(r.torn);
+        self.half.extend(r.half);
     }
 
     /// After a new try: a torn file that is there now was replaced after all. The engine saw nothing
@@ -125,6 +138,7 @@ impl Report {
         let now: Vec<PathBuf> = now;
         self.replaced += now.len();
         self.facts.retain(|f| !matches!(f, Fact::Created(p) if now.iter().any(|n| same(n, p))));
+        self.half.retain(|(p, was)| stamp(p).as_ref() == Some(was));
     }
 }
 
@@ -183,14 +197,17 @@ struct Sink {
     /// Source as the engine writes it -> its real path, target, what the target was, folder.
     open: RefCell<HashMap<PathBuf, (PathBuf, Option<PathBuf>, Option<u32>, bool)>>,
     events: RefCell<Vec<Event>>,
-    /// Files in the way of a copy or a move that is not finished, by its source as in `open`.
-    replacing: RefCell<HashMap<PathBuf, PathBuf>>,
+    /// Files in the way of a copy or a move that is not finished: what they were like, and the
+    /// source. By the place, one source may go to two.
+    replacing: RefCell<HashMap<PathBuf, (Option<Stamp>, PathBuf)>>,
     /// Items the engine said it would recycle.
     to_bin: RefCell<HashSet<String>>,
     /// Items it was not let to delete for good.
     refused: RefCell<HashSet<String>>,
     /// Windows asks before anything goes for good.
     warns: bool,
+    /// Nothing is deleted, only `to_bin` is of interest.
+    looks: bool,
 }
 
 fn fs_path(i: &Ref<IShellItem>) -> Option<PathBuf> {
@@ -215,18 +232,18 @@ impl Sink {
         let before = want.as_ref().filter(|w| !same(w, &src)).and_then(|w| attrs(w));
         let dir = is_dir(&src);
         if let Some(w) = want.as_ref().filter(|_| before.is_some() && !dir) {
-            self.replacing.borrow_mut().insert(raw.clone(), w.clone());
+            self.replacing.borrow_mut().entry(w.clone()).or_insert_with(|| (stamp(w), src.clone()));
         }
         self.open.borrow_mut().insert(raw, (src, want, before, dir));
     }
 
     fn post(&self, i: &Ref<IShellItem>, hr: HRESULT, made: &Ref<IShellItem>) {
         let Some(raw) = fs_path(i) else { return };
-        // (One skipped after an error may have lost the old file.)
-        if hr.is_ok() && ![PENDING, IGNORED].contains(&hr.0) {
-            self.replacing.borrow_mut().remove(&raw);
-        }
         let (src, want, before, dir) = self.open.borrow().get(&raw).cloned().unwrap_or((raw, None, None, false));
+        // (One skipped after an error may have lost the old file.)
+        if let Some(w) = want.as_ref().filter(|_| hr.is_ok() && ![PENDING, IGNORED].contains(&hr.0)) {
+            self.replacing.borrow_mut().remove(w);
+        }
         let to = fs_path(made).map(|p| long_form(&p));
         let hr = if self.refused.borrow_mut().remove(&key(&src)) { NO_BIN } else { hr.0 };
         self.events.borrow_mut().push(Event { src, want, before, to, dir, hr });
@@ -274,17 +291,17 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         let src = fs_path(&i).map(|p| long_form(&p)).unwrap_or_default();
         if f & TO_BIN != 0 {
             self.to_bin.borrow_mut().insert(key(&src));
-            return Ok(());
+            return if self.looks { Err(Error::from_hresult(LEAVE_IT)) } else { Ok(()) };
         }
         // Something inside a folder that was on its way to the bin: the folder did not fit (long
         // names), and the shell has just asked and heard yes.
         if src.ancestors().skip(1).any(|a| self.to_bin.borrow().contains(&key(a))) {
             return Ok(());
         }
-        // A server has no bin: Windows has asked about exactly this. (When some of it was on its way
-        // to a bin, the question was about something else.)
+        // A server has no bin, and no bin takes a path this long: Windows has asked about exactly
+        // this. (When some of it was on its way to a bin, the question was about something else.)
         let root = fsys::root_key(&src);
-        if self.warns && fsys::is_remote(&src) && !self.to_bin.borrow().iter().any(|b| fsys::root_key(Path::new(b)) == root) {
+        if self.warns && (fsys::is_remote(&src) || long(&src)) && !self.to_bin.borrow().iter().any(|b| fsys::root_key(Path::new(b)) == root) {
             return Ok(());
         }
         self.refused.borrow_mut().insert(key(&src));
@@ -584,7 +601,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             if queued.is_empty() {
                 return Ok((Vec::new(), false));
             }
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0, looks: false });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);
@@ -604,8 +621,15 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     let asked_before: Vec<Option<u32>> = queued.iter().map(|&n| before[n]).collect();
     let mut r = reduce(kind, &asked, &asked_before, events, cancelled || progress::cancelled());
     r.failed.extend(failed);
-    // (Not when the whole place is gone, a stick that was taken out.)
-    r.torn = replacing.into_values().filter(|p| !there(p) && p.parent().is_some_and(there)).collect();
+    for (p, (was, src)) in replacing {
+        match stamp(&p) {
+            // (Not when the whole place is gone, a stick that was taken out.)
+            None if !there(&p) && p.parent().is_some_and(there) => r.torn.push(p),
+            // The whole new file has the time of its source; a stick knows it to two seconds.
+            Some(now) if was.is_some_and(|w| w != now) && !stamp(&src).is_some_and(|s| s.0 == now.0 && s.1.abs_diff(now.1) <= 20_000_000) => r.half.push((p, now)),
+            _ => {}
+        }
+    }
     r
 }
 
@@ -632,6 +656,75 @@ pub fn run(owner: HWND, kind: Kind, items: Vec<Item>) -> Report {
 /// The same for undo and redo: a taken name never costs a file, the item gets a new one.
 pub fn run_back(owner: HWND, kind: Kind, items: Vec<Item>) -> Report {
     settle(owner, kind, items, Ask::KeepBoth)
+}
+
+/// Undo: what came out of the bin (where it is now, what it was called there) goes there again. Each
+/// is the only one there is: nobody is asked whether it should be deleted for good instead. What the
+/// bin does not take stays where it is and comes back in `no_bin`.
+pub fn back_to_bin(owner: HWND, items: Vec<(PathBuf, PathBuf)>) -> Report {
+    let (far, near): (Vec<&Path>, Vec<&Path>) = items.iter().map(|i| &*i.0).partition(|p| long(p));
+    let takes: HashSet<String> = [far, near].iter().filter_map(|v| bin_takes(v).ok()).flatten().collect();
+    let (mut all, mut time) = (Report::default(), COUNTING);
+    // Windows also asks when together they are too big for the bin.
+    let mut runs: Vec<(Option<String>, u64, Vec<Item>)> = Vec::new();
+    for (p, was) in items {
+        let (disk, size, room) = (fsys::root_key(&p), size(&p, &mut time), bin_size(&p));
+        // The bin it was in had room for it.
+        let fits = size.zip(room).map_or_else(|| fsys::root_key(&was) == disk, |(n, room)| n <= room);
+        if !fits || !takes.contains(&key(&p)) {
+            all.no_bin.push(p);
+            continue;
+        }
+        let n = size.unwrap_or(u64::MAX);
+        match runs.last_mut().filter(|r| r.0 == disk && r.1.saturating_add(n) <= room.unwrap_or(0)) {
+            Some(r) => {
+                r.1 += n;
+                r.2.push(Item::new(p));
+            }
+            None => runs.push((disk, n, vec![Item::new(p)])),
+        }
+    }
+    for (_, _, items) in runs {
+        all.add(run_back(owner, Kind::Recycle, items));
+        if all.cancelled {
+            break;
+        }
+    }
+    all
+}
+
+/// Which of these Windows would put into a bin. It says so before it deletes each one, and is told
+/// to leave it then.
+fn bin_takes(paths: &[&Path]) -> Result<HashSet<String>> {
+    unsafe {
+        let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        fo.SetOperationFlags(FILEOPERATION_FLAGS(FOFX_RECYCLEONDELETE.0 | (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u32))?;
+        let mut srcs = Items::default();
+        for p in paths {
+            if let Ok(i) = srcs.get(p) {
+                fo.DeleteItem(&i, None)?;
+            }
+        }
+        let sink = windows_core::ComObject::new(Sink { kind: Kind::Recycle, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false, looks: true });
+        let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
+        let _ = fo.PerformOperations();
+        let _ = fo.Unadvise(cookie);
+        Ok(sink.to_bin.take())
+    }
+}
+
+/// How much the bin of the disk that `p` is on may hold, as the user has it set.
+fn bin_size(p: &Path) -> Option<u64> {
+    let (mut root, mut id) = ([0u16; 1024], [0u16; 64]);
+    unsafe {
+        GetVolumePathNameW(PCWSTR(fsys::wide_path(p).as_ptr()), &mut root).ok()?;
+        GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut id).ok()?;
+    }
+    let id = fsys::from_wide(&id);
+    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", id.strip_prefix(r"\\?\Volume")?.trim_end_matches('\\'));
+    let (mut mb, mut n) = (0u32, 4);
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(wide(&key).as_ptr()), w!("MaxCapacity"), RRF_RT_REG_DWORD, None, Some((&raw mut mb).cast()), Some(&mut n)) }.ok().ok()?;
+    Some(mb as u64 * 1_000_000)
 }
 
 fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
@@ -661,7 +754,7 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
             all.failed = failed;
             break;
         }
-        if tell(owner, kind, &failed, total, &all.torn) {
+        if tell(owner, kind, &failed, total, &all) {
             todo = again(kind, &failed);
             how = ask;
             continue;
@@ -691,11 +784,12 @@ const COUNTING: Duration = Duration::from_secs(10);
 /// A deletion cut into operations for the shell's engine. When the user agrees to delete for good
 /// what is too big for the bin, the engine does it to the first item of the operation, whichever
 /// was meant, and we keep the rest (`in_batches`). So each disk has an operation of its own, the
-/// biggest item goes first, and a folder that could not be counted in `time` goes alone.
+/// biggest item goes first, and a folder that could not be counted in `time` goes alone. So do the
+/// paths too long for a bin: with one of them the engine keeps the others out of it too.
 fn batches(items: &[Item], mut time: Duration) -> Vec<Vec<Item>> {
-    let mut disks: Vec<(Option<String>, Vec<&Item>)> = Vec::new();
+    let mut disks: Vec<((Option<String>, bool), Vec<&Item>)> = Vec::new();
     for it in items {
-        let disk = fsys::root_key(&it.src);
+        let disk = (fsys::root_key(&it.src), long(&it.src) && !fsys::is_remote(&it.src));
         match disks.iter_mut().find(|d| d.0 == disk) {
             Some(d) => d.1.push(it),
             None => disks.push((disk, vec![it])),
@@ -716,6 +810,11 @@ fn batches(items: &[Item], mut time: Duration) -> Vec<Vec<Item>> {
     }
     out.retain(|b: &Vec<Item>| !b.is_empty());
     out
+}
+
+/// Longer than the bin takes. (Not always, the engine has the last word.)
+fn long(p: &Path) -> bool {
+    p.as_os_str().encode_wide().count() >= MAX_PATH as usize
 }
 
 /// The bytes of a file or of everything in a folder; None when they could not be counted in the
@@ -873,9 +972,16 @@ fn did_not(kind: Kind) -> &'static str {
     }
 }
 
-/// The heading and the list of a failure message. `torn`: what is missing in the target now.
-fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str, torn: &[PathBuf]) -> (String, String) {
-    let lost = |f: &Failed| f.to.as_ref().is_some_and(|to| torn.iter().any(|t| same(t, to)));
+/// The heading and the list of a failure message. `so_far`: it knows what is missing or not whole
+/// in the target now.
+fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str, so_far: &Report) -> (String, String) {
+    let lost = |f: &Failed| {
+        let to = f.to.as_ref()?;
+        if so_far.torn.iter().any(|t| same(t, to)) {
+            return Some(("Původní soubor v cíli chybí", "původní soubor v cíli chybí"));
+        }
+        so_far.half.iter().any(|t| same(&t.0, to)).then_some(("Soubor v cíli je přepsaný jen zčásti", "soubor v cíli je přepsaný jen zčásti"))
+    };
     // A deleted item is known by the name it had.
     let name = |f: &Failed| name(f.to.as_ref().filter(|_| crate::undo::deleted(&f.src)).unwrap_or(&f.src));
     let why = |f: &Failed| if is_locked(f.hr) && !users.is_empty() { users.to_string() } else { reason(HRESULT(f.hr)) };
@@ -883,10 +989,10 @@ fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str, torn: 
         let w = why(f);
         let mut c = w.chars();
         let first = c.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-        return (format!("Položku „{}“ se nepodařilo {}.", name(f), did_not(kind)), format!("{first}{}.{}", c.as_str(), if lost(f) { " Původní soubor v cíli chybí." } else { "" }));
+        return (format!("Položku „{}“ se nepodařilo {}.", name(f), did_not(kind)), format!("{first}{}.{}", c.as_str(), lost(f).map_or(String::new(), |t| format!(" {}.", t.0))));
     }
     const SHOWN: usize = 8;
-    let mut list: Vec<String> = failed.iter().take(SHOWN).map(|f| format!("„{}“: {}{}", name(f), why(f), if lost(f) { ", původní soubor v cíli chybí" } else { "" })).collect();
+    let mut list: Vec<String> = failed.iter().take(SHOWN).map(|f| format!("„{}“: {}{}", name(f), why(f), lost(f).map_or(String::new(), |t| format!(", {}", t.1)))).collect();
     if failed.len() > SHOWN {
         list.push(format!("a další ({})", failed.len() - SHOWN));
     }
@@ -896,10 +1002,10 @@ fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str, torn: 
 }
 
 /// Tells what failed; true = try those items again.
-fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize, torn: &[PathBuf]) -> bool {
+fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize, so_far: &Report) -> bool {
     let locked: Vec<PathBuf> = failed.iter().filter(|f| is_locked(f.hr)).map(|f| f.src.clone()).collect();
     let users = if locked.is_empty() { Vec::new() } else { lockers::who(&locked) };
-    let (head, text) = failure_text(kind, failed, total, &lockers::using_it(&users), torn);
+    let (head, text) = failure_text(kind, failed, total, &lockers::using_it(&users), so_far);
     let gone = failed.iter().all(|f| !there(&f.src)) && kind != Kind::NewDir;
     let closable = users.iter().any(|u| u.closable);
     let mut buttons: Vec<(i32, &str)> = Vec::new();
@@ -927,7 +1033,11 @@ fn confirm_nuke(owner: HWND, paths: &[PathBuf], too_big: bool) -> bool {
         [p] => format!("Trvale odstranit „{}“?", name(p)),
         v => format!("Trvale odstranit {}?", items(v.len()).replace("položka", "položku")),
     };
-    let text = if too_big { "Do koše se to nevejde, vrátit to nepůjde." } else { "Toto umístění nemá koš, vrátit to nepůjde." };
+    let text = match too_big {
+        true => "Do koše se to nevejde, vrátit to nepůjde.",
+        false if paths.iter().all(|p| long(p)) => "Cesta je pro koš příliš dlouhá, vrátit to nepůjde.",
+        false => "Toto umístění nemá koš, vrátit to nepůjde.",
+    };
     task_dialog(owner, &head, text, &[(100, NUKE)], TD_WARNING_ICON) == 100
 }
 

@@ -499,6 +499,183 @@ fn to_bin(p: &Path) -> PathBuf {
     }
 }
 
+/// A deleted folder may be opened by its path. What is renamed or moved in it is no deleted item of
+/// its own: Ctrl+Z does the same thing back, and throws nothing away.
+#[test]
+fn what_was_done_inside_a_deleted_folder_is_taken_back_there() {
+    let mut b = Bench::new("inbin");
+    b.w("X/a.txt", "a");
+    b.w("X/sub/c.txt", "c");
+    let bin = to_bin(&b.p("X"));
+    let of = |p: &str| std::fs::read_to_string(bin.join(p)).unwrap_or_else(|_| "-".into());
+    rename(&mut b.app, &bin.join("a.txt"), "b.txt", |_, _, _, r| r.unwrap());
+    assert_eq!(b.undo(), "Vráceno: přejmenování na „b.txt“");
+    assert_eq!((of("a.txt").as_str(), of("b.txt").as_str()), ("a", "-"));
+    b.redo();
+    assert_eq!((of("a.txt").as_str(), of("b.txt").as_str()), ("-", "a"));
+    b.undo();
+    // Many at once, and into another folder there.
+    let steps = [("a.txt", "1.txt"), ("sub", "2")].map(|(x, y)| (bin.join(x), bin.join(y)));
+    run(HWND::default(), "hromadné přejmenování".into(), move |h| crate::batch::rename_all(h, &steps), nothing_after());
+    assert_eq!((of("1.txt").as_str(), of("2/c.txt").as_str()), ("a", "c"));
+    assert_eq!(b.undo(), "Vráceno: hromadné přejmenování");
+    assert_eq!((of("a.txt").as_str(), of("sub/c.txt").as_str()), ("a", "c"));
+    transfer(HWND::default(), vec![bin.join("a.txt")], bin.join("sub"), true, nothing_after());
+    assert_eq!((of("sub/a.txt").as_str(), b.undo().as_str(), of("a.txt").as_str()), ("a", "Vráceno: přesun „a.txt“", "a"));
+    // Out of it, and back into it.
+    std::fs::create_dir(b.p("cil")).unwrap();
+    transfer(HWND::default(), vec![bin.join(r"sub\c.txt")], b.p("cil"), true, nothing_after());
+    assert_eq!(b.tree(), ["cil/", "cil/c.txt=c"]);
+    std::fs::remove_dir(bin.join("sub")).unwrap();
+    assert_eq!((b.undo().as_str(), of("sub/c.txt").as_str()), ("Vráceno: přesun „c.txt“", "c"));
+    assert_eq!(b.redo(), "Opakováno: přesun „c.txt“");
+    // The folder is in the bin no more: the file becomes a deleted item itself, as it was one, and
+    // nobody makes a folder in the bin.
+    by_explorer(&bin, Some(&b.p("X")));
+    assert_eq!(b.undo(), "Vráceno: přesun „c.txt“");
+    assert!(!bin.exists() && b.tree() == ["X/", "X/a.txt=a", "cil/"], "{:?}", b.tree());
+    b.redo();
+    assert_eq!(b.tree(), ["X/", "X/a.txt=a", "cil/", "cil/c.txt=c"]);
+}
+
+/// The bin of a disk without owners of files, and that of a folder: `$R…` lies right in it. Two of
+/// one name are told apart there as well.
+#[test]
+fn a_bin_without_a_folder_for_each_user_gives_names_too() {
+    let mut b = Bench::new("flatbin");
+    std::fs::create_dir(b.p("cil")).unwrap();
+    let mut bins = Vec::new();
+    for (n, from) in [("$RAAAAAA.txt", "jedna"), ("$RBBBBBB.txt", "dva")] {
+        let bin = b.w(&format!("$RECYCLE.BIN/{n}"), from);
+        let was: Vec<u16> = format!(r"X:\{from}\smlouva.txt").encode_utf16().chain([0]).collect();
+        let head = [2u64, 5, 99].map(u64::to_le_bytes).concat();
+        let record = [head, (was.len() as u32).to_le_bytes().to_vec(), was.iter().flat_map(|u| u.to_le_bytes()).collect()].concat();
+        std::fs::write(bin.with_file_name(n.replacen("$R", "$I", 1)), record).unwrap();
+        bins.push(bin);
+    }
+    assert!(crate::archive::twins(&bins).unwrap().contains("„smlouva.txt“"));
+    transfer(HWND::default(), bins, b.p("cil"), true, nothing_after());
+    let out = ["$RECYCLE.BIN/", "cil/", "cil/smlouva (2).txt=dva", "cil/smlouva.txt=jedna"];
+    assert_eq!(b.tree(), out);
+    // The disk of the tests has a real one.
+    assert_eq!((b.undo().as_str(), b.tree().len()), ("Vráceno: přesun z koše", 2));
+    b.redo();
+    assert_eq!(b.tree(), out);
+}
+
+/// The window does not wait for a bin whose disk is silent: the drop is refused instead.
+#[test]
+fn a_silent_bin_does_not_hold_the_window() {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+    use windows::Win32::System::{IO::{DeviceIoControl, OVERLAPPED}, Ioctl::FSCTL_REQUEST_OPLOCK_LEVEL_1};
+    let b = Bench::new("silentbin");
+    let bins = [b.w("$RECYCLE.BIN/$RAAAAAA.txt", "a"), b.w("$RECYCLE.BIN/$RBBBBBB.txt", "b")];
+    let note = b.w("$RECYCLE.BIN/$IAAAAAA.txt", "x");
+    // Whoever opens it now waits until it is let go.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(7).custom_flags(FILE_FLAG_OVERLAPPED.0).open(&note).unwrap();
+    let mut o = Box::new(OVERLAPPED::default());
+    let r = unsafe { DeviceIoControl(HANDLE(held.as_raw_handle()), FSCTL_REQUEST_OPLOCK_LEVEL_1, None, 0, None, 0, None, Some(&mut *o)) };
+    assert_eq!(r.unwrap_err().code(), windows::Win32::Foundation::ERROR_IO_PENDING.to_hresult());
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+        drop(held);
+    });
+    let said = crate::archive::twins(&bins);
+    drop(done);
+    t.join().unwrap();
+    assert_eq!(said.as_deref(), Some(crate::shell::HUNG));
+    assert_eq!(crate::archive::twins(&bins), None);
+}
+
+/// What the bin has no readable note about is still there: it keeps the name it has in the bin.
+/// (Files saved from an old disk.)
+#[test]
+fn a_deleted_file_without_its_note_is_not_lost() {
+    let mut b = Bench::new("nonote");
+    std::fs::create_dir(b.p("cil")).unwrap();
+    let bin = |b: &Bench, n: &str| b.w(&format!("$RECYCLE.BIN/$R{n}"), n);
+    let bins = [bin(&b, "AAAAAA.txt"), bin(&b, "BBBBBB.txt"), b.p("$RECYCLE.BIN/$RCCCCCC.txt")];
+    std::fs::write(b.p("$RECYCLE.BIN/$IBBBBBB.txt"), "x").unwrap();
+    let said = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let says = said.clone();
+    transfer(HWND::default(), bins.to_vec(), b.p("cil"), false, Box::new(move |_, r| *says.lock().unwrap() = r.failed.len()));
+    assert_eq!(({ let mut v: Vec<String> = std::fs::read_dir(b.p("cil")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect(); v.sort(); v }, *said.lock().unwrap()), (["$RAAAAAA.txt", "$RBBBBBB.txt"].map(String::from).to_vec(), 1), "only the third is gone");
+    // The same when undo looks for it.
+    let a = b.p("puvodni.txt");
+    report(&mut b, Report { facts: vec![Fact::Recycled(a.clone(), bins[1].clone())], ..Default::default() });
+    assert_eq!((b.undo().as_str(), a.exists()), ("Vráceno: zkouška", true));
+}
+
+/// A deleted folder joins the one of its name: that one has the tags of both, and so do those inside.
+#[test]
+fn a_deleted_folder_that_joins_another_keeps_its_tags() {
+    let b = Bench::new("dirtags");
+    b.w("X/sub/a.txt", "a");
+    for d in ["cil/X/sub", "X/prazdna", "cil/X/prazdna"] {
+        std::fs::create_dir_all(b.p(d)).unwrap();
+    }
+    let (x, sub, empty) = (b.p("cil/X"), b.p("cil/X/sub"), b.p("cil/X/prazdna"));
+    crate::tags::toggle(&[b.p("X"), b.p("X/prazdna"), sub.clone()], 1);
+    crate::tags::toggle(&[x.clone(), b.p("X/sub")], 2);
+    let bin = to_bin(&b.p("X"));
+    transfer(HWND::default(), vec![bin.clone()], b.p("cil"), true, nothing_after());
+    assert!(!bin.exists() && sub.join("a.txt").exists());
+    let masks = [&x, &sub, &empty].map(|p| crate::tags::mask(p));
+    crate::tags::clear(&[x, sub, empty]);
+    assert_eq!(masks, [6, 6, 2]);
+}
+
+/// A deleted folder without anything in it, moved to where one of its name is: there is nothing to
+/// take back, and Ctrl+Z is for what was done before.
+#[test]
+fn an_empty_deleted_folder_that_joins_another_leaves_no_step() {
+    let mut b = Bench::new("emptydir");
+    std::fs::create_dir_all(b.p("X/prazdna")).unwrap();
+    std::fs::create_dir_all(b.p("cil/X/prazdna")).unwrap();
+    let bin = to_bin(&b.p("X"));
+    let a = b.w("a.txt", "a");
+    rename(&mut b.app, &a, "b.txt", |_, _, _, r| r.unwrap());
+    transfer(HWND::default(), vec![bin.clone()], b.p("cil"), true, nothing_after());
+    assert_eq!((bin.exists(), b.tree()), (false, ["b.txt=a", "cil/", "cil/X/", "cil/X/prazdna/"].map(String::from).to_vec()));
+    assert_eq!(b.undo(), "Vráceno: přejmenování na „b.txt“");
+}
+
+/// Something that came out of the bin is the only one there is. Where the bin does not take it back,
+/// undo says so and where it is; nobody is asked whether it should be deleted for good.
+#[test]
+fn undo_never_offers_to_delete_for_good_what_came_out_of_the_bin() {
+    let mut b = Bench::new("onlyone");
+    let name = format!("smlouva-{}.txt", std::process::id());
+    // A path the bin does not take, as if there was none.
+    let far = b.p(&["slozka s hodne dlouhym jmenem ".repeat(4).trim(), "druha slozka s dlouhym jmenem ".repeat(4).trim()].join("/"));
+    std::fs::create_dir_all(format!(r"\\?\{}", far.display())).unwrap();
+    let bin = to_bin(&b.w(&name, "jediná"));
+    transfer(HWND::default(), vec![bin.clone()], far.clone(), true, nothing_after());
+    let f = far.join(&name);
+    let there = || std::fs::read_to_string(format!(r"\\?\{}", f.display())).unwrap_or_default();
+    let why = format!("Vrátit se nepodařilo: přesun z koše („{name}“ odsud do koše nejde, zůstává v „{}“)", far.display());
+    assert_eq!((b.undo(), there().as_str()), (why.clone(), "jediná"));
+    assert_eq!((b.undo(), there().as_str()), (format!("{why}. Další Ctrl+Z vrátí přesun do koše „{name}“."), "jediná"));
+    // Nor a copy, when the bin was emptied since.
+    let bin = to_bin(&b.w("a.txt", "kopie"));
+    transfer(HWND::default(), vec![bin.clone()], far.clone(), false, nothing_after());
+    by_explorer(&bin, None);
+    assert_eq!(b.undo(), format!("Vrátit se nepodařilo: kopírování z koše („a.txt“ odsud do koše nejde, zůstává v „{}“)", far.display()));
+    // Nor something too big for it, alone or with others that go.
+    let big = b.p(&format!("velky-{}.bin", std::process::id()));
+    ops::tests::too_big(&big);
+    let bins = [bin.clone(), bin.with_file_name("$RFMTEST")];
+    let small = b.w("maly.txt", "m");
+    report(&mut b, Report { facts: vec![Fact::Moved(bins[0].clone(), big.clone()), Fact::Moved(bins[1].clone(), small.clone())], ..Default::default() });
+    let note = b.undo();
+    assert_eq!(note, format!("Vráceno jen zčásti: zkouška („{}“ odsud do koše nejde, zůstává v „{}“)", ops::name(&big), b.root.display()));
+    assert_eq!((big.exists(), small.exists()), (true, false));
+    let log = std::fs::read_to_string(std::env::temp_dir().join("fm-test-log/fm.log")).unwrap_or_default();
+    assert!(!log.lines().any(|l| l.contains("dialog: ") && (l.contains(&name) || l.contains(&ops::name(&big)))));
+}
+
 /// What Explorer does to bring an item back, without a word to fm. None: it empties the bin.
 fn by_explorer(bin: &Path, to: Option<&Path>) {
     match to {

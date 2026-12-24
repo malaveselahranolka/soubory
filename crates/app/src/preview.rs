@@ -444,6 +444,9 @@ impl Preview {
         }
         self.way = None;
         self.content = std::mem::replace(&mut self.why, Content::Icon);
+        if self.why() == Some(GONE) {
+            self.missing = Some(hold::missing(&self.path));
+        }
     }
 
     /// Takes what a way brought. True when it failed: its reason is kept, if it says more than
@@ -454,11 +457,11 @@ impl Preview {
         }
         let failed = m.content.failed();
         if let Some(n) = failed {
-            let busy = matches!(&m.content, Content::Cannot(why) if why == BUSY);
-            if busy {
+            let last = matches!(&m.content, Content::Cannot(why) if why == BUSY || why == GONE);
+            if last {
                 self.left.clear();
             }
-            if busy || Some(n) > self.why.failed() {
+            if last || Some(n) > self.why.failed() {
                 self.why = m.content;
             }
             (self.pages, self.player) = (None, None);
@@ -1190,7 +1193,7 @@ fn read(j: &Job) -> Made {
     if j.entry.size == 0 && std::fs::metadata(&j.path).is_ok_and(|m| m.is_file() && m.len() == 0) {
         return cannot(EMPTY);
     }
-    match j.way {
+    let m = match j.way {
         Way::Folder => crate::listing::folder(j),
         Way::Archive => crate::listing::archive(j),
         Way::Office => crate::docread::read(j),
@@ -1206,7 +1209,10 @@ fn read(j: &Job) -> Made {
             },
         },
         Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
-    }
+    };
+    // Undo may bring it back.
+    let gone = m.content.failed().is_some() && std::fs::symlink_metadata(&j.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if gone { cannot(GONE) } else { m }
 }
 
 pub fn cannot(why: impl Into<String>) -> Made {
@@ -1636,6 +1642,20 @@ mod tests {
         assert_eq!((p.why(), p.state()), (None, "text"));
         drop(let_go([&*g]));
         assert!(!told(&mut p));
+        // Both at once: the news that it was moved away comes before the reader's refusal.
+        p.content = Content::Loading;
+        let away = let_go([&*f]);
+        let refused = read(&p.job(Way::Text).unwrap());
+        std::fs::rename(&f, &g).unwrap();
+        drop(away);
+        assert!(!told(&mut p));
+        p.accept(Arrived { id: p.id, generation: p.generation, what: What::Made(refused) });
+        assert_eq!(p.why(), Some(GONE));
+        let away = let_go([&*g]);
+        std::fs::rename(&g, &f).unwrap();
+        drop(away);
+        assert!(told(&mut p));
+        assert_eq!((p.why(), p.state()), (None, "text"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1650,7 +1670,7 @@ mod tests {
             (p.why().map(str::to_string), p.state().to_string())
         };
         assert_eq!(why("nic.txt", 0).0.unwrap(), "Soubor je prázdný.");
-        assert_eq!(why("neni.txt", 5).0.unwrap(), "Soubor nelze přečíst: položka tu už není.");
+        assert_eq!(why("neni.txt", 5).0.unwrap(), GONE);
         // A row that is only a path (its drive does not answer the list yet) says nothing of a size.
         let bare = |name: &str, text: &str| {
             std::fs::write(d.join(name), text).unwrap();
@@ -1659,7 +1679,7 @@ mod tests {
             p.state().to_string()
         };
         assert_eq!((bare("cesta.txt", "text"), bare("cesta2.txt", "")), ("text".into(), "Soubor je prázdný.".into()));
-        assert_eq!(why("neni.png", 5).0.unwrap(), "Soubor nelze přečíst: položka tu už není.");
+        assert_eq!(why("neni.png", 5).0.unwrap(), GONE);
         std::fs::write(d.join("zlom.png"), "toto není obrázek").unwrap();
         assert_eq!(why("zlom.png", 5).0.unwrap(), BAD_PICTURE);
         use std::os::windows::fs::OpenOptionsExt;

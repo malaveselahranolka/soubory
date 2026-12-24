@@ -376,6 +376,10 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
             app.fail(crate::shell::HUNG);
             return 0;
         };
+        if matches!(to, Want::None) {
+            app.fail("Složka, na kterou zástupce vede, tu už není.");
+            return 0;
+        }
         if let Want::Path(dir) = &to {
             effect = effect_for(what, dir, keys, alt_down(), allowed);
             if effect == 0 {
@@ -475,10 +479,14 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
     }
 }
 
-/// Where a drop on the shortcut `p` goes: into a folder, or onto a file (the shortcut itself where
-/// it names none). None: a drive did not answer.
+/// Where a drop on the shortcut `p` goes: into a folder (`Want::None` when it is not there any
+/// more), or onto a file (the shortcut itself where it names none). None: a drive did not answer.
 fn linked(p: PathBuf) -> Option<Want> {
-    crate::bg::within(crate::shell::DRAG_WAIT, move || crate::shell::link_folder(&p).map(Want::Path).unwrap_or_else(|| Want::Item(crate::shell::link_target(&p).unwrap_or(p))))
+    crate::bg::within(crate::shell::DRAG_WAIT, move || match crate::shell::link_folder(&p) {
+        Some(dir) if dir.is_dir() => Want::Path(dir),
+        Some(_) => crate::shell::link_moved(&p).filter(|d| d.is_dir()).map_or(Want::None, Want::Path),
+        None => Want::Item(crate::shell::link_target(&p).unwrap_or(p)),
+    })
 }
 
 /// Files that only Windows can give their names, into `dir`.
@@ -1376,10 +1384,22 @@ mod tests {
         let d = crate::shell::data_object(HWND::default(), &[a.clone(), b.clone()]).unwrap();
         assert_eq!(dropped_on(&mut app, &d, &zip, MK_SHIFT.0), 0);
         assert!(app.status_note.take().is_some_and(|n| n.bad) && a.exists() && b.exists());
-        // It leads nowhere: the file stays where it is.
+        // Its folder has another name now: the shortcut still finds it, as in Explorer.
+        let (now, d) = (o.0.join("jinak"), crate::shell::data_object(HWND::default(), &[a.clone()]).unwrap());
         std::fs::remove_dir_all(&to).unwrap();
-        dropped_on(&mut app, &crate::shell::data_object(HWND::default(), &[a.clone()]).unwrap(), &lnk, MK_SHIFT.0);
-        assert!(a.exists());
+        std::fs::create_dir(&to).unwrap();
+        std::fs::remove_file(&lnk).unwrap();
+        crate::shell::make_links(HWND::default(), vec![to.clone()], o.0.clone(), crate::shell::nothing_after());
+        std::fs::rename(&to, &now).unwrap();
+        assert_eq!(dropped_on(&mut app, &d, &lnk, MK_CONTROL.0), COPY, "{:?}", app.status_note.take().map(|n| n.text));
+        assert!(now.join("a.txt").exists() && a.exists() && !to.exists());
+        // It leads nowhere: the file stays where it is, and what is missing is the folder.
+        std::fs::remove_dir_all(&now).unwrap();
+        for keys in [MK_SHIFT.0, MK_CONTROL.0] {
+            assert_eq!(dropped_on(&mut app, &d, &lnk, keys), 0);
+            assert_eq!(app.status_note.take().map(|n| n.text).as_deref(), Some("Složka, na kterou zástupce vede, tu už není."));
+        }
+        assert!(a.exists() && !to.exists());
     }
 
     /// Undo takes back what came out of the bin and leaves what the folder there had.
