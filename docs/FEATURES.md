@@ -89,6 +89,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | New file/folder from any Open/Save dialog | ✅ |
 | Cold start ≈ 200 ms (D3D device built in parallel, power-saving GPU) | ✅ (`--dev-startup`) |
 | Folder sizes in list, tiles and column views, live from the index (an empty folder shows 0 bajtů; — while unknown: not indexed, a junction or link, access denied, a cloud placeholder, which is never opened); sort by size moves folders too; in the selection total and the inspector | ✅ (scratch-index harness and capture; the whole C: sums in 15 ms) |
+| Two panes in one window (⋯ › Dva panely, Ctrl+Shift+D): each with its own place, view, selection and history, one tab together. „Otevřít v druhém panelu“ in a folder's menu, „Kopírovat (Přesunout) do druhého panelu“, drags from one to the other, a line between them to move; both come back after a restart. Under 521 px for the lists only the pane in use shows. The icon size slider is not there then (Ctrl with the wheel works) | ✅ (`panes.rs`; unit tests, harness, captures, UIA test), 🔶 drags by hand |
 | Runs in the background like Explorer: opening a folder is instant, the index stays warm; "Ukončit Soubory" (palette) or `fm --quit` ends it | ✅ (resident test: hand-over 45 ms in a debug build) |
 | Folder shortcuts open in the same window | ✅ |
 | Filter the current folder as you type | 🔶 (search scoped to the folder) |
@@ -104,8 +105,9 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | Backspace, Alt+←, Alt+→, Alt+↑ or Ctrl+↑ | Back, Back, Forward, Up (an Up arrow in the toolbar is an option in Nastavení › Vzhled; also Ctrl+[ and Ctrl+] where the keyboard has them, and the browser keys) |
 | F4, Alt+D, Ctrl+L, Ctrl+Shift+G | Address (F4 with the ones used before) |
 | F3, Ctrl+F, Ctrl+E; Ctrl+Shift+F | Search; search starting in the other scope than last time |
-| F6, Shift+F6 | Items → address → sidebar → search and back |
-| Tab, Shift+Tab | Round every part of the window: items, path bar, sidebar, toolbar, search, tabs, the place's bar, column headers (`focus.rs`). Arrows, Home and End move inside a part, Enter or Space presses, the Menu key opens its menu, Esc returns to the items; Delete, F2, Enter with Ctrl, Shift or Alt and the page keys leave the items alone there |
+| F6, Shift+F6 | Items (with two panes the left ones, then the right ones) → address → sidebar → search and back |
+| Ctrl+Shift+D; Ctrl+Shift+K, Ctrl+Shift+M | Opens a second pane, closes the one not in use; copies, moves the selection to the other pane |
+| Tab, Shift+Tab | Round every part of the window: items (of both panes), path bar, sidebar, toolbar, search, tabs, the place's bar, column headers, the line between two panes (← and → move it, Home halves) (`focus.rs`). Arrows, Home and End move inside a part, Enter or Space presses, the Menu key opens its menu, Esc returns to the items; Delete, F2, Enter with Ctrl, Shift or Alt and the page keys leave the items alone there |
 | Esc, one step at a time | Leaves the search; closes a picker; takes back Ctrl+X; leaves full screen; clears the selection |
 | F5, Ctrl+R | Refresh; a drive that failed is asked again |
 | F11 | Full screen |
@@ -122,7 +124,8 @@ From the search and address fields every shortcut works that does not edit text.
 
 ## Not verified
 - By hand: real drags from Explorer, the desktop and a browser; the Mica look on the user's machine; idle CPU over hours.
-- Screen readers: the UI Automation tree (toolbar buttons, sidebar places, tabs and their list, column headers with their sort, group headers that expand and collapse, items with Select / Open / Scroll into view, search and place bars, suggestions, path, preview pane, status bar, sheets, palette, scrolling; focus also outside the list, selection, structure and notification events) passes `scripts/dev/uia-test.ps1` in list, icons, tiles and columns, but nobody has used Narrator or NVDA with it. Not exposed yet: the column view's other columns, and events while something scrolls.
+- Two panes by hand: real drags from one to the other with Ctrl and Shift, and from another program into the one not in use (the harness drives fm's own drop target).
+- Screen readers: the UI Automation tree (two panes with the line between them, toolbar buttons, sidebar places, tabs and their list, column headers with their sort, group headers that expand and collapse, items with Select / Open / Scroll into view, search and place bars, suggestions, path, preview pane, status bar, sheets, palette, scrolling; focus also outside the list, selection, structure and notification events) passes `scripts/dev/uia-test.ps1` in list, icons, tiles and columns, but nobody has used Narrator or NVDA with it. Not exposed yet: the column view's other columns, and events while something scrolls.
 - The switch to fm on the real account (the user's own run of the scripts): Win+E, double-clicked drives, the desktop's This PC and Recycle Bin icons, "Show in folder" when no fm window shows that folder yet, the watcher replacing a window an app opened with `explorer.exe`, "Otevřít v Průzkumníkovi" opening Explorer rather than coming back to fm, the index saved at logoff.
 - Hardware and services nobody had at hand: ejecting a real drive, phones, a NAS or a server that is off, a locked BitLocker drive, cloud files that are only online, sleep and resume, a second monitor with another scale.
 - Windows' administrator prompt, for file operations and for "Otevřít jako správce".
