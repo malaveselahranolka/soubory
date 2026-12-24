@@ -517,8 +517,9 @@ impl Flow {
                 let (set, h) = dress(c, t, if p.text.is_empty() { " " } else { &p.text }, &p.spans, font, Align::Start, false, (col.w - inset - 2.0 * pad).max(40.0), (inset + pad, above));
                 let mut v: Vec<Set> = set.into_iter().collect();
                 if !p.mark.is_empty() {
-                    let w = (inset - 6.0).max(12.0);
-                    v.extend(dress(c, t, &p.mark, &[], font, Align::End, true, w, (0.0, above)).0);
+                    // A long one („100.“) may stand out into the margin.
+                    let w = (inset - 6.0).max(12.0) + 12.0;
+                    v.extend(dress(c, t, &p.mark, &[], font, Align::End, true, w, (-12.0, above)).0);
                 }
                 // Items of one list stand closer than paragraphs.
                 let list = |q: Option<&Piece>| matches!(q, Some(Piece::Text(q)) if q.level > 0 && !q.mark.is_empty());
