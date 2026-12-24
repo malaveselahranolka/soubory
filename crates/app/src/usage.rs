@@ -1645,6 +1645,11 @@ mod tests {
         arrived(&mut app, id, &s);
         assert!(app.tab().usage.news.is_none());
         assert_eq!(app.tab().entries.len(), 1);
+        // Stopped before anything was measured: not a 0.
+        app.go(over(&d.0));
+        let u = &mut app.tab_mut().usage;
+        (u.stopped, u.news) = (true, Some(News { done: true, ..Default::default() }));
+        assert_eq!(status(app.tab()), "Měření je zastavené");
     }
 
     #[test]
