@@ -138,8 +138,13 @@ fn info(owner: HWND, text: PWSTR) -> TTTOOLINFOW {
 }
 
 pub fn show(app: &App, text: &str, pt: POINT) {
+    show_in(app.hwnd, app.scale, app.theme.is_dark(), text, pt);
+}
+
+/// In any of fm's windows. It ends by itself only with [`TIMER_TIP`] of that window.
+pub fn show_in(hwnd: HWND, scale: f32, dark: bool, text: &str, pt: POINT) {
     let mut w: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let made_for = (app.hwnd, app.scale, app.theme.is_dark());
+    let made_for = (hwnd, scale, dark);
     unsafe {
         let tip = match ST.with(|s| s.borrow().tip) {
             Some(t) if (t.1, t.2, t.3) == made_for => t.0,
@@ -147,12 +152,12 @@ pub fn show(app: &App, text: &str, pt: POINT) {
                 if let Some(old) = old {
                     let _ = DestroyWindow(old.0);
                 }
-                let Some(tip) = create(app) else { return };
+                let Some(tip) = create(hwnd, scale, dark) else { return };
                 ST.with(|s| s.borrow_mut().tip = Some((tip, made_for.0, made_for.1, made_for.2)));
                 tip
             }
         };
-        let ti = info(app.hwnd, PWSTR(w.as_mut_ptr()));
+        let ti = info(hwnd, PWSTR(w.as_mut_ptr()));
         let l = Some(LPARAM(&ti as *const _ as isize));
         SendMessageW(tip, TTM_UPDATETIPTEXTW, None, l);
         let size = SendMessageW(tip, TTM_GETBUBBLESIZE, None, l).0 as u32;
@@ -160,8 +165,8 @@ pub fn show(app: &App, text: &str, pt: POINT) {
         // Below the pointer, as everywhere; above it or further left at the screen's edge.
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
-        let below = pt.y + (20.0 * app.scale) as i32;
-        let y = if below + th > mi.rcWork.bottom { pt.y - th - (4.0 * app.scale) as i32 } else { below };
+        let below = pt.y + (20.0 * scale) as i32;
+        let y = if below + th > mi.rcWork.bottom { pt.y - th - (4.0 * scale) as i32 } else { below };
         let x = pt.x.min(mi.rcWork.right - tw).max(mi.rcWork.left);
         SendMessageW(tip, TTM_TRACKPOSITION, None, Some(LPARAM(((y as u32) << 16 | (x as u32 & 0xFFFF)) as i32 as isize)));
         SendMessageW(tip, TTM_TRACKACTIVATE, Some(WPARAM(1)), l);
@@ -169,7 +174,7 @@ pub fn show(app: &App, text: &str, pt: POINT) {
     }
 }
 
-unsafe fn create(app: &App) -> Option<HWND> {
+unsafe fn create(hwnd: HWND, scale: f32, dark: bool) -> Option<HWND> {
     unsafe {
         let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES });
         let tip = CreateWindowExW(
@@ -181,15 +186,15 @@ unsafe fn create(app: &App) -> Option<HWND> {
             0,
             0,
             0,
-            Some(app.hwnd),
+            Some(hwnd),
             None,
             None,
             None,
         )
         .ok()?;
-        let _ = SetWindowTheme(tip, if app.theme.is_dark() { w!("DarkMode_Explorer") } else { PCWSTR::null() }, PCWSTR::null());
+        let _ = SetWindowTheme(tip, if dark { w!("DarkMode_Explorer") } else { PCWSTR::null() }, PCWSTR::null());
         let mut m = NONCLIENTMETRICSW { cbSize: size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
-        if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, m.cbSize, Some(&mut m as *mut _ as *mut _), 0, (app.scale * 96.0).round() as u32).is_ok() {
+        if SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, m.cbSize, Some(&mut m as *mut _ as *mut _), 0, (scale * 96.0).round() as u32).is_ok() {
             let font = CreateFontIndirectW(&m.lfStatusFont);
             SendMessageW(tip, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
             // The tooltip made before this one is gone, its font is free.
@@ -198,8 +203,8 @@ unsafe fn create(app: &App) -> Option<HWND> {
             }
         }
         // Lets a text break into lines.
-        SendMessageW(tip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM((440.0 * app.scale) as isize)));
-        let ti = info(app.hwnd, PWSTR(w!("").as_ptr() as *mut _));
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM((440.0 * scale) as isize)));
+        let ti = info(hwnd, PWSTR(w!("").as_ptr() as *mut _));
         SendMessageW(tip, TTM_ADDTOOLW, None, Some(LPARAM(&ti as *const _ as isize)));
         Some(tip)
     }
@@ -225,6 +230,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
         Hit::Search if l.search_icon => "Hledat (Ctrl+F)".into(),
         Hit::NewTab => "Nová karta (Ctrl+T)".into(),
         Hit::Progress => crate::progress::view::tip()?,
+        Hit::Preview(p) => app.pane.tip(p)?,
         Hit::TabClose(_) => "Zavřít kartu (Ctrl+W)".into(),
         Hit::PaneClose(_) => "Zavřít panel".into(),
         Hit::IconSlider => "Velikost ikon (Ctrl+kolečko myši)".into(),

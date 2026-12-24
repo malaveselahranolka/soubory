@@ -802,7 +802,8 @@ fn pane_content_h(r: Rect) -> f32 {
 fn pane_content(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry) -> bool {
     use crate::preview::Content;
     // Asked to be removed: the file would hold its drive (removal.rs).
-    if crate::removal::away(path) {
+    // Nor for the open folder, which stands here when nothing is selected.
+    if crate::removal::away(path) || app.tab().sel.count() == 0 {
         app.pane.clear();
         return false;
     }
@@ -813,6 +814,7 @@ fn pane_content(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, 
     app.pane.in_window(hwnd);
     app.pane.cover(sheet);
     app.pane.ground = t.card;
+    app.pane.hidden = app.prefs.show_hidden;
     // A handler's window is square: in the glass look it keeps clear of the sheet's round corner.
     let page = if t.glass.is_some() { area.inset(10.0, 10.0) } else { area };
     app.pane.put(windows::Win32::Foundation::RECT { left: px(page.x), top: px(page.y), right: px(page.r()), bottom: px(page.b()) });
@@ -848,11 +850,13 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     let name_h = c.g.measure_wrapped(e.shown(app.prefs.show_ext), Font::BodyStrong, inner.w).min(60.0);
     c.text_wrapped(e.shown(app.prefs.show_ext), Rect::new(inner.x, y, inner.w, name_h + 2.0), Font::BodyStrong, t.ink, Align::Center);
     y += name_h + 4.0;
-    c.text(&kind_and_size(e), Rect::new(inner.x, y, inner.w, 18.0), Font::Small, t.ink2, Align::Center);
+    let status = if content { app.pane.status() } else { String::new() };
+    let kind = if status.is_empty() { kind_and_size(e) } else { format!("{status} – {}", kind_and_size(e)) };
+    c.text(&kind, Rect::new(inner.x, y, inner.w, 18.0), Font::Small, t.ink2, Align::Center);
     y += 26.0;
-    if !column && matches!(app.pane.content, crate::preview::Content::Internet) {
-        let h = c.g.measure_wrapped(crate::preview::INTERNET, Font::Caption, inner.w);
-        c.text_wrapped(crate::preview::INTERNET, Rect::new(inner.x, y, inner.w, h + 2.0), Font::Caption, t.ink3, Align::Center);
+    if let Some(why) = app.pane.why().filter(|_| !column) {
+        let h = c.g.measure_wrapped(why, Font::Caption, inner.w);
+        c.text_wrapped(why, Rect::new(inner.x, y, inner.w, h + 2.0), Font::Caption, t.ink3, Align::Center);
         y += h + 10.0;
     }
     let mask = crate::tags::mask(path);

@@ -24,7 +24,6 @@ mod docread;
 mod droptarget;
 mod focus;
 mod filters;
-#[allow(dead_code)] // Drawn from step 1 on.
 mod flow;
 mod fsys;
 mod geom;
@@ -57,6 +56,7 @@ mod pdf;
 mod phosphor;
 mod placebar;
 mod pick;
+mod picture;
 #[allow(dead_code)] // A stub, not all of it used yet.
 mod player;
 mod playhost;

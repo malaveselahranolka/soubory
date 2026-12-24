@@ -71,6 +71,9 @@ impl App {
         if let Some(a) = crate::scroll::hit(self, x, y) {
             return Hit::Scroll(a);
         }
+        if let Some(p) = l.preview.filter(|p| p.contains(x, y)).and_then(|_| self.pane.at(x, y)) {
+            return Hit::Preview(p);
+        }
         if self.sidebar_on && l.sidebar.contains(x, y) {
             return crate::paint::side_row_at(self, x, y)
                 .map(Hit::SideRow)
@@ -162,6 +165,12 @@ impl App {
             Drag::ColWidth { .. } | Drag::ColMove { .. } => return crate::columns::drag(self, x),
             Drag::Panes { .. } => return panes::drag(self, x),
             Drag::Page { .. } => return,
+            Drag::Preview => {
+                if self.pane.drag(x, y) {
+                    self.invalidate();
+                }
+                return;
+            }
             Drag::Out => return,
             Drag::Tab { .. } => {
                 crate::tabs::drag(self, x, y);
@@ -257,6 +266,10 @@ impl App {
                 }
             }
             Hit::PaneResize => self.drag = Drag::Panes { grab: x - self.lay.divider.unwrap_or_default().cx(), was: self.prefs.split },
+            Hit::Preview(_) => {
+                self.pane.down(x, y);
+                self.drag = Drag::Preview;
+            }
             Hit::SideRow(_) if crate::tree::press(self, h, x) => self.pressed = Hit::None,
             Hit::Row(i) => {
                 if !ctrl && !shift {
@@ -348,6 +361,11 @@ impl App {
         let pressed = std::mem::take(&mut self.pressed);
         if matches!(was, Drag::Slider) {
             crate::viewstore::record(self);
+        }
+        if matches!(was, Drag::Preview) {
+            self.pane.up(x, y);
+            self.invalidate();
+            return self.flush_deferred();
         }
         if let Drag::Panes { was, .. } = was {
             panes::keep_share(self, was);
@@ -450,6 +468,7 @@ impl App {
             Hit::Tab(i) => self.switch_tab(i),
             Hit::TabClose(i) => self.close_tab(i),
             Hit::PaneClose(k) => panes::close(self, panes::start(&self.tabs, self.cur) + k),
+            Hit::Preview(p) => self.pane.press(p),
             Hit::NewTab => {
                 let loc = self.tab().loc.clone();
                 self.new_tab(loc);
@@ -590,6 +609,9 @@ impl App {
             return;
         }
         if ctrl {
+            if matches!(self.hit(x, y), Hit::Preview(_)) && self.pane.wheel_zoom(x, y, delta / 120.0) {
+                return self.invalidate();
+            }
             return self.zoom(x, y, delta);
         }
         if crate::tabs::wheel(self, x, y, delta) {

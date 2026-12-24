@@ -28,11 +28,12 @@ public static class Acc {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-  public static IntPtr Window(int pid) {
+  public static IntPtr Window(int pid) { return Window(pid, "FmMainWindow"); }
+  public static IntPtr Window(int pid, string cls) {
     for (int i = 0; i < 300; i++) {
       var found = IntPtr.Zero;
       EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); var c = new StringBuilder(64); GetClassName(h, c, 64);
-        if (p == pid && c.ToString() == "FmMainWindow" && IsWindowVisible(h)) found = h; return found == IntPtr.Zero; }, IntPtr.Zero);
+        if (p == pid && c.ToString() == cls && IsWindowVisible(h)) found = h; return found == IntPtr.Zero; }, IntPtr.Zero);
       if (found != IntPtr.Zero) return found;
       System.Threading.Thread.Sleep(100);
     }
@@ -325,6 +326,43 @@ try {
     $strip.GetCurrentPattern($Fold).Expand(); Start-Sleep -Milliseconds 500
     Check 'the left pane stays in use' ($r.Current.Name -eq $leaf -and $null -ne (Named $r $CT::Group 'Průběh operací'))
   }
+  # 13. Quick Look and the preview pane over the same text file: what it says can be read and scrolled, its links and
+  # buttons can be used. A debug build shows a document with a link in it (FM_FAKE_DOC), a release build the text itself.
+  $text = Get-ChildItem $d -Filter *.txt | Where-Object { $_.Length -gt 0 -and $_.Name -notmatch ',' } | Select-Object -First 1
+  if ($text) { $env:FM_FAKE_DOC = '1'; $env:FM_FAKE_OPEN = '1'; Other @('--dev-keys', "size:1100:700,name:$($text.Name),pane,wait:500,ql,wait:500") {
+    param($r)
+    $Val = [System.Windows.Automation.ValuePattern]::Pattern
+    $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook')); Start-Sleep -Milliseconds 800
+    function Say($v) { ($v | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)'" }) -join ', ' }
+    $c = @(Kids $ql)
+    "  quick look: '$($ql.Current.Name)': $(Say $c)"
+    Check 'quick look says the file' ($ql.Current.Name -like "$($text.Name), * z *, *")
+    $doc = Named $ql $CT::Document 'Obsah souboru'; $v = $doc.GetCurrentPattern($Val).Current
+    Check 'its text can be read' ($v.IsReadOnly -and $v.Value.Length -gt 0)
+    $open = $c[-1]; $b = $open.Current.BoundingRectangle
+    Check 'open button' ($open.Current.Name -eq 'Otevřít' -and $open.Current.AcceleratorKey -eq 'Enter' -and [bool]$open.GetCurrentPattern($Inv))
+    Check 'open button from point' ($A::FromPoint((New-Object System.Windows.Point (($b.Left + 20), (($b.Top + $b.Bottom) / 2)))) -eq $open)
+    $open.SetFocus(); Start-Sleep -Milliseconds 300
+    Check 'focus in quick look' $open.Current.HasKeyboardFocus
+    $link = Named $ql $CT::Hyperlink '*'
+    $pane = Named $r $CT::Pane 'Náhled*'; $inside = @(Kids $pane)
+    "  pane: '$($pane.Current.Name)': $(Say $inside)"
+    Check 'the pane has the content too' ($inside[0].Current.Name -eq 'Obsah souboru' -and $inside[0].GetCurrentPattern($Val).Current.Value.Length -gt 0 -and $W.GetParent($inside[0]) -eq $pane)
+    if ($link) {
+      Check 'link with its address' ($link.Current.Name -eq 'odkazem na návod' -and $link.GetCurrentPattern($Val).Current.Value -eq 'https://example.test/navod')
+      $link.GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 300
+      Check 'link in the pane' ($inside[1].Current.Name -eq $link.Current.Name)
+      $inside[1].SetFocus(); Start-Sleep -Milliseconds 300
+      Check 'focus in the pane' ($inside[1].Current.HasKeyboardFocus -and -not $inside[0].Current.HasKeyboardFocus)
+      foreach ($e in $doc, $inside[0]) {
+        $sp = $e.GetCurrentPattern($Scroll); $sp.SetScrollPercent(-1, 100); Start-Sleep -Milliseconds 400
+        "  scroll: $([Math]::Round($sp.Current.VerticalScrollPercent)) %, $([Math]::Round($sp.Current.VerticalViewSize)) % in view"
+        Check 'content scrolled to its end' ($sp.Current.VerticalScrollPercent -gt 99 -and $e.GetCurrentPattern($Val).Current.Value -notlike 'Zpráva*')
+      }
+      $gone = $false; try { $gone = -not $link.Current.Name } catch { $gone = $true }
+      Check 'a link out of view is gone' $gone
+    }
+  }; $env:FM_FAKE_DOC = $env:FM_FAKE_OPEN = $null }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }

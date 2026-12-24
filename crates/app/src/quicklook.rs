@@ -5,8 +5,10 @@ use crate::app::{App, View};
 use crate::fsys::{self, Entry, wide};
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font, Gfx};
-use crate::preview::{Content, Preview, is_text};
+use crate::phosphor::{Ico, Weight};
+use crate::preview::{Content, Part, Preview, Value};
 use crate::theme::Theme;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use std::{
     cell::{Cell, RefCell},
     path::PathBuf,
@@ -20,7 +22,11 @@ use windows::{
     core::*,
 };
 
+pub mod uia;
+
 const BAR_H: f32 = 44.0;
+/// The player's controls, below the picture.
+const STRIP_H: f32 = 44.0;
 /// The next frame when the content is still being read (`load`).
 const TIMER_LOADING: usize = 1;
 
@@ -34,8 +40,14 @@ struct Ql {
     path: PathBuf,
     entry: Entry,
     index: (usize, usize),
+    /// The inside of the window in DIPs.
+    size: (f32, f32),
     scale: f32,
-    hover_open: bool,
+    /// The part under the pointer, the one the button went down on in the bar, and the one the
+    /// keyboard is on: only Tab and a screen reader move that.
+    hover: Option<Part>,
+    pressed: Option<Part>,
+    focus: Option<Part>,
     theme: Theme,
     /// fm draws this item's icon (decided where it was opened).
     own: Option<crate::fileicons::Own>,
@@ -108,20 +120,8 @@ fn open(app: &mut App) {
         ) else {
             return;
         };
-        let mut ql = Box::new(Ql {
-            hwnd,
-            owner: app.hwnd,
-            gfx,
-            rt: None,
-            view: Preview::new(hwnd, false, 2560),
-            path: PathBuf::new(),
-            entry: entry.clone(),
-            index,
-            scale: crate::win::scale_of(hwnd, None),
-            hover_open: false,
-            theme: app.theme.clone(),
-            own: None,
-        });
+        let mut ql = Box::new(Ql::new(hwnd, gfx, entry.clone(), app.theme.clone()));
+        (ql.owner, ql.scale) = (app.hwnd, crate::win::scale_of(hwnd, None));
         ql.dress();
         OWNER.set(app.hwnd);
         QL.with(|q| *q.borrow_mut() = Some(ql));
@@ -132,8 +132,7 @@ fn open(app: &mut App) {
 
 fn initial_size(app: &App, e: &Entry) -> (f32, f32) {
     let (mw, mh) = (app.w.max(600.0), app.h.max(400.0));
-    let ext = e.ext().to_ascii_lowercase();
-    if is_text(&ext) {
+    if crate::preview::reads(e) {
         ((mw * 0.7).clamp(560.0, 980.0), (mh * 0.85).clamp(420.0, 900.0))
     } else {
         ((mw * 0.8).clamp(560.0, 1200.0), (mh * 0.85).clamp(420.0, 900.0))
@@ -141,6 +140,12 @@ fn initial_size(app: &App, e: &Entry) -> (f32, f32) {
 }
 
 impl Ql {
+    fn new(hwnd: HWND, gfx: Gfx, entry: Entry, theme: Theme) -> Ql {
+        let view = Preview::new(hwnd, false, 2560);
+        let (path, index, size, scale) = (PathBuf::new(), (1, 1), (0.0, 0.0), 1.0);
+        Ql { hwnd, owner: HWND::default(), gfx, rt: None, view, path, entry, index, size, scale, hover: None, pressed: None, focus: None, theme, own: None }
+    }
+
     /// The frame in the theme's colours. The glass look brings its opaque tokens, not real glass:
     /// what lies behind a redirected window comes out black as soon as Windows drops the backdrop.
     fn dress(&mut self) {
@@ -169,10 +174,26 @@ impl Ql {
         }
     }
 
+    /// The content changed. Most files are read and most operations done in a moment: what was
+    /// shown stays that long instead of blinking.
+    fn changed(&self) {
+        if self.view.waits() && self.rt.is_some() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_LOADING, 150, None);
+            }
+        } else {
+            self.invalidate();
+        }
+    }
+
     /// The place for a handler's preview: all below the bar.
     fn place_host(&mut self) {
-        let r = content_rect(self);
-        let s = self.scale;
+        let (mut rc, s) = (RECT::default(), self.scale);
+        // Nothing to measure in an offscreen render, which says how large it is.
+        if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_ok() {
+            self.size = (rc.right as f32 / s, rc.bottom as f32 / s);
+        }
+        let r = areas(self).0;
         self.view.put(RECT { left: 0, top: (r.y * s).round() as i32, right: (r.r() * s).round() as i32, bottom: (r.b() * s).round() as i32 });
     }
 }
@@ -181,6 +202,7 @@ impl Ql {
 pub fn restyle(app: &App) {
     with_ql(|ql| {
         ql.theme = app.theme.clone();
+        ql.view.forget_bitmap();
         let s = crate::win::scale_of(ql.hwnd, None);
         if ql.scale != s {
             ql.scale = s;
@@ -200,7 +222,8 @@ pub fn repaint() {
 pub fn with_preview(f: &mut dyn FnMut(&mut Preview) -> bool) {
     with_ql(|ql| {
         if f(&mut ql.view) {
-            ql.invalidate();
+            ql.place_host();
+            ql.changed();
         }
     });
 }
@@ -219,34 +242,70 @@ pub fn close_on(root: &str) {
     }
 }
 
-/// `--dev-keys`: a key pressed in the preview, a size, or what it shows.
+/// `--dev-keys`, after "ql:": a key with its modifiers ("ctrl+end", "tab"), a size ("900x700"),
+/// "click:X:Y", "drag:X:Y:X2:Y2", "move:X:Y" and "wheel:X:Y:NOTCHES[:ctrl]" in DIPs, "place": the
+/// parts, the focus and how far it is scrolled, "lost": the graphics device is; anything else:
+/// what it shows.
 pub fn dev(what: &str) -> String {
-    let Some((h, state)) = with_ql(|ql| (ql.hwnd, format!("{} {} of {}: {}", ql.entry.name, ql.index.0, ql.index.1, ql.view.state()))) else { return "closed".into() };
-    let vk = match what {
-        "left" => VK_LEFT,
-        "right" => VK_RIGHT,
-        "up" => VK_UP,
-        "down" => VK_DOWN,
-        "esc" => VK_ESCAPE,
-        "space" => VK_SPACE,
-        "end" | "top" => {
-            with_ql(|ql| {
-                ql.view.wheel(if what == "end" { 1e9 } else { -1e9 });
-                ql.invalidate();
-            });
-            return state;
-        }
-        _ => {
-            if let Some((w, hh)) = what.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
-                unsafe {
-                    let _ = SetWindowPos(h, None, 0, 0, w, hh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    let Some((h, scale, state)) = with_ql(|ql| (ql.hwnd, ql.scale, format!("{} {} of {}: {}", ql.entry.name, ql.index.0, ql.index.1, ql.view.state()))) else { return "closed".into() };
+    if what == "place" {
+        return with_ql(|ql| {
+            let bar: Vec<Part> = bar(ql).buttons.iter().map(|b| b.0).collect();
+            format!("focus {:?} hover {:?} {} | {bar:?} | „{}“", ql.focused(), ql.hover, ql.view.dev(), middle_text(ql))
+        })
+        .unwrap_or_default();
+    }
+    if what == "lost" {
+        with_ql(|ql| {
+            ql.drop_target();
+            ql.invalidate();
+        });
+        return String::new();
+    }
+    let key = match what {
+        "top" | "start" => "ctrl+home",
+        "end" => "ctrl+end",
+        "zoom+" => "ctrl+plus",
+        "zoom-" => "ctrl+minus",
+        "fit" => "ctrl+0",
+        k => k,
+    };
+    if crate::win::dev::press(h, key) {
+        return String::new();
+    }
+    let (word, rest) = what.split_once(':').unwrap_or((what, ""));
+    let n: Vec<f32> = rest.split(':').filter_map(|v| v.parse().ok()).collect();
+    let at = |x: f32, y: f32| LPARAM((((y * scale) as isize) << 16) | ((x * scale) as isize & 0xFFFF));
+    unsafe {
+        let send = |msg, w: usize, l| SendMessageW(h, msg, Some(WPARAM(w)), Some(l));
+        match (word, &n[..]) {
+            ("move", &[x, y]) => _ = send(WM_MOUSEMOVE, 0, at(x, y)),
+            ("click", &[x, y]) => {
+                send(WM_LBUTTONDOWN, 1, at(x, y));
+                send(WM_LBUTTONUP, 0, at(x, y));
+            }
+            ("drag", &[x, y, to_x, to_y]) => {
+                send(WM_LBUTTONDOWN, 1, at(x, y));
+                send(WM_MOUSEMOVE, 1, at(to_x, to_y));
+                send(WM_LBUTTONUP, 0, at(to_x, to_y));
+            }
+            ("wheel", &[x, y, notches]) => {
+                let mut p = POINT { x: (x * scale) as i32, y: (y * scale) as i32 };
+                let _ = ClientToScreen(h, &mut p);
+                if rest.ends_with("ctrl") {
+                    with_ql(|ql| ql.view.wheel_zoom(x, y, notches));
+                    let _ = InvalidateRect(Some(h), None, false);
+                } else {
+                    send(WM_MOUSEWHEEL, (((notches * 120.0) as i16 as u16 as usize) << 16) & 0xFFFF_0000, LPARAM(((p.y as isize) << 16) | (p.x as isize & 0xFFFF)));
                 }
             }
-            return state;
+            _ => {
+                if let Some((w, hh)) = what.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))) {
+                    let _ = SetWindowPos(h, None, 0, 0, w, hh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                return state;
+            }
         }
-    };
-    unsafe {
-        SendMessageW(h, WM_KEYDOWN, Some(WPARAM(vk.0 as usize)), None);
     }
     String::new()
 }
@@ -303,7 +362,7 @@ pub fn follow(app: &mut App) {
 }
 
 fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
-    let own = crate::paint::own_icon(app, &entry);
+    let (own, hidden) = (crate::paint::own_icon(app, &entry), app.prefs.show_hidden);
     with_ql(|ql| {
         let title = wide(&entry.name);
         unsafe {
@@ -311,19 +370,15 @@ fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
         }
         ql.place_host();
         ql.view.ground = ql.theme.card;
+        ql.view.hidden = hidden;
         ql.view.show(&path, &entry);
+        // Beside a player there is less room.
+        ql.place_host();
         ql.path = path;
         ql.entry = entry;
         ql.own = own;
         ql.index = index;
-        // Most files are read in a moment: what was shown stays that long instead of blinking.
-        if matches!(ql.view.content, Content::Loading) && ql.rt.is_some() {
-            unsafe {
-                SetTimer(Some(ql.hwnd), TIMER_LOADING, 150, None);
-            }
-        } else {
-            ql.invalidate();
-        }
+        ql.changed();
     });
 }
 
@@ -339,13 +394,130 @@ fn step(app: &mut App, vk: VIRTUAL_KEY) {
     app.invalidate();
 }
 
-fn content_rect(ql: &Ql) -> Rect {
-    let mut rc = RECT::default();
-    unsafe {
-        let _ = GetClientRect(ql.hwnd, &mut rc);
+/// The content below the bar, and the strip of a player's controls below that.
+fn areas(ql: &Ql) -> (Rect, Rect) {
+    areas_in(ql.size.0, ql.size.1, matches!(ql.view.content, Content::Media))
+}
+
+fn areas_in(w: f32, h: f32, media: bool) -> (Rect, Rect) {
+    let all = Rect::new(0.0, BAR_H, w, (h - BAR_H).max(0.0));
+    let strip = all.bottom(if media { STRIP_H.min(all.h) } else { 0.0 });
+    (all.cut_bottom(strip.h), strip)
+}
+
+// ---- the bar ---------------------------------------------------------------------------------------
+
+/// What stands in the bar: the counter at the left, unless the bar is too narrow, one text in the
+/// middle, and the buttons in the order of Tab, each group 8 px from the next.
+struct Bar {
+    counter: bool,
+    middle: Rect,
+    buttons: Vec<(Part, Rect)>,
+}
+
+/// `plain`: the width of „Prostý text“, where it has something to switch. When the text in the
+/// middle has less than 80 px, one group after another gives way; the keys work all the same.
+fn bar_in(w: f32, mut plain: Option<f32>, mut zooms: bool) -> Bar {
+    let open = Rect::new(w - 16.0 - 84.0, (BAR_H - 28.0) / 2.0, 84.0, 28.0);
+    let mut counter = true;
+    loop {
+        let mut buttons = vec![(Part::Open, open)];
+        let mut x = open.x;
+        let zoom = [(Part::ZoomIn, 32.0), (Part::Fit, 52.0), (Part::ZoomOut, 32.0)];
+        for group in [zooms.then_some(&zoom[..]), plain.map(|w| (Part::Plain, w)).as_ref().map(std::slice::from_ref)].into_iter().flatten() {
+            x -= 8.0;
+            for &(p, w) in group {
+                x -= w;
+                buttons.push((p, Rect::new(x, open.y, w, open.h)));
+            }
+        }
+        buttons.reverse();
+        let left = if counter { 120.0 } else { 16.0 };
+        let middle = Rect::new(left, 0.0, (x - 16.0 - left).max(0.0), BAR_H);
+        if middle.w < 80.0 {
+            if zooms {
+                zooms = false;
+                continue;
+            } else if plain.take().is_some() {
+                continue;
+            } else if counter {
+                counter = false;
+                continue;
+            }
+        }
+        return Bar { counter, middle, buttons };
     }
-    let (w, h) = (rc.right as f32 / ql.scale, rc.bottom as f32 / ql.scale);
-    Rect::new(0.0, BAR_H, w, (h - BAR_H).max(0.0))
+}
+
+fn bar(ql: &Ql) -> Bar {
+    let plain = ql.view.plain().then(|| ql.gfx.measure(&ql.view.label(Part::Plain).0, Font::Small).ceil() + 20.0);
+    bar_in(ql.size.0, plain, ql.view.zooms())
+}
+
+/// Tab's way round the window.
+fn ring(ql: &Ql) -> Vec<Part> {
+    ql.view.parts().into_iter().chain(bar(ql).buttons).map(|p| p.0).collect()
+}
+
+impl Ql {
+    fn at(&self, x: f32, y: f32) -> Option<Part> {
+        bar(self).buttons.into_iter().find(|b| b.1.contains(x, y)).map(|b| b.0).or_else(|| self.view.at(x, y))
+    }
+
+    /// What has the keyboard, while it is there.
+    fn focused(&self) -> Option<Part> {
+        self.focus.filter(|p| ring(self).contains(p))
+    }
+
+    /// Tab: nothing, then each part, then nothing again.
+    fn tab(&mut self, back: bool) {
+        let r = ring(self);
+        let now = self.focused().and_then(|p| r.iter().position(|x| *x == p)).map_or(0, |i| i + 1);
+        let n = r.len() + 1;
+        self.focus = ((now + if back { n - 1 } else { 1 }) % n).checked_sub(1).map(|i| r[i]);
+    }
+}
+
+/// What a key asks for that is not done inside the preview.
+#[derive(Debug, PartialEq)]
+enum After {
+    Nothing,
+    Press(Part),
+    Close,
+    /// Another file.
+    Step,
+}
+
+impl Ql {
+    /// The control in focus comes first, then the content, then the window.
+    fn key(&mut self, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> After {
+        let focus = self.focused();
+        match (vk, focus) {
+            (VK_TAB, _) if !ctrl => self.tab(shift),
+            (VK_SPACE | VK_RETURN, Some(p)) if p != Part::Doc => return After::Press(p),
+            (VK_ESCAPE, Some(_)) => self.focus = None,
+            _ if !ctrl && !shift && focus.is_some_and(|p| self.view.key_on(p, vk)) || self.view.key(vk, ctrl, shift) => {}
+            (VK_ESCAPE | VK_SPACE, _) => return After::Close,
+            (VK_RETURN, _) => return After::Press(Part::Open),
+            (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END, _) => return After::Step,
+            _ => return After::Nothing,
+        }
+        self.invalidate();
+        After::Nothing
+    }
+}
+
+/// A button of the bar or a control of the content.
+fn press(p: Part) {
+    if p != Part::Open {
+        with_ql(|ql| {
+            ql.view.press(p);
+            ql.invalidate();
+        });
+    } else if let Some((h, path)) = with_ql(|ql| (ql.hwnd, ql.path.clone())) {
+        crate::shell::open_path(h, &path);
+        close();
+    }
 }
 
 // ---- window ------------------------------------------------------------------------------------------
@@ -363,33 +535,97 @@ fn paint(ql: &mut Ql, theme: &Theme) {
     unsafe {
         let _ = rt.Resize(&windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: pw, height: ph });
     }
-    let (w, h) = (pw as f32 / ql.scale, ph as f32 / ql.scale);
+    ql.size = (pw as f32 / ql.scale, ph as f32 / ql.scale);
     let gfx_ptr: *const Gfx = &ql.gfx;
-    let ok = unsafe { &*gfx_ptr }.frame_hwnd(&rt, ql.scale, |c| draw(ql, c, theme, w, h));
+    let ok = unsafe { &*gfx_ptr }.frame_hwnd(&rt, ql.scale, |c| draw(ql, c, theme));
     if !ok {
         ql.drop_target();
     }
 }
 
-fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme, w: f32, h: f32) {
-    let bar = Rect::new(0.0, 0.0, w, BAR_H);
-    let area = Rect::new(0.0, BAR_H, w, h - BAR_H);
-    c.fill(area, t.card);
-    // Bar: position and the Open button.
-    c.fill(bar, t.chrome);
+fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
+    let (w, h) = ql.size;
+    let top = Rect::new(0.0, 0.0, w, BAR_H);
+    let (area, strip) = areas(ql);
+    c.fill(Rect::new(0.0, BAR_H, w, h - BAR_H), t.card);
+    draw_content(ql, c, t, area);
+    ql.view.draw_strip(c, t, strip, (ql.hover, ql.focus));
+    // After the content, which says how large it is now.
+    c.fill(top, t.chrome);
     c.hline(0.0, w, BAR_H - 1.0 / c.scale, t.edge);
-    let (i, n) = ql.index;
-    c.text(&format!("{i} z {n}"), bar.inset(16.0, 0.0), Font::Small, t.ink2, Align::Start);
-    let open = open_button(w);
-    let r = t.round(6.0, open.h);
-    c.round(open, r, if ql.hover_open { t.press } else { t.field });
-    c.round_stroke(open, r, t.edge, 0.0);
-    c.text("Otevřít", open, Font::Small, t.ink, Align::Center);
-    let kind = if !ql.entry.size_known() { fsys::kind_name(&ql.entry) } else { format!("{} – {}", fsys::kind_name(&ql.entry), fsys::format_size(ql.entry.size)) };
-    c.text(&kind, Rect::new(120.0, 0.0, (open.x - 136.0).max(0.0), BAR_H), Font::Small, t.ink3, Align::Center);
+    let bar = bar(ql);
+    if bar.counter {
+        let (i, n) = ql.index;
+        c.text(&format!("{i} z {n}"), top.inset(16.0, 0.0), Font::Small, t.ink2, Align::Start);
+    }
+    for &(p, b) in &bar.buttons {
+        draw_button(ql, c, t, p, b);
+    }
+    c.text(&middle_text(ql), bar.middle, Font::Small, t.ink3, Align::Center);
+    if let Some(p) = ql.focus {
+        match bar.buttons.iter().find(|b| b.0 == p) {
+            Some(b) => c.round_stroke(b.1.inset(1.0, 1.0), t.round(5.0, b.1.h - 2.0), t.focus, 1.5),
+            None => ql.view.ring(c, t, p),
+        }
+    }
+}
 
-    let pad = if matches!(ql.view.content, Content::Text(_)) { (24.0, 16.0) } else { (16.0, 16.0) };
+/// The second line of the card: why there is nothing to see, or what plays.
+fn note(ql: &Ql) -> String {
+    match ql.view.content {
+        Content::Flow(_) | Content::Image { .. } | Content::Handler => "",
+        Content::Cloud => "Soubor je jen v OneDrivu. Tlačítkem Otevřít ho stáhnete.",
+        Content::Loading => "Načítá se…",
+        Content::Media => return ql.view.says().unwrap_or_default(),
+        _ if ql.view.why().is_some() => ql.view.why().unwrap_or_default(),
+        _ if ql.entry.is_dir => "",
+        _ => "Náhled tohoto typu souboru není k dispozici.",
+    }
+    .into()
+}
+
+/// The address of the link under the pointer or the keyboard, otherwise what the file is. The
+/// status comes first, for the end is what gets cut.
+fn middle_text(ql: &Ql) -> String {
+    let link = |p: Option<Part>| p.filter(|p| matches!(p, Part::Link(_))).and_then(|p| ql.view.tip(p));
+    if let Some(address) = link(ql.hover).or_else(|| link(ql.focus)) {
+        return address;
+    }
+    facts(ql)
+}
+
+fn facts(ql: &Ql) -> String {
+    let size = ql.entry.size_known().then(|| fsys::format_size(ql.entry.size));
+    let parts = [Some(ql.view.status()).filter(|s| !s.is_empty()), Some(fsys::kind_name(&ql.entry)), size];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" – ")
+}
+
+fn draw_button(ql: &Ql, c: &mut Canvas, t: &Theme, p: Part, b: Rect) {
+    let (hot, r) = (ql.hover == Some(p), t.round(6.0, b.h));
+    if p == Part::Open {
+        c.round(b, r, if hot { t.press } else { t.field });
+        c.round_stroke(b, r, t.edge, 0.0);
+        return c.text("Otevřít", b, Font::Small, t.ink, Align::Center);
+    }
+    let ink = crate::paint::toggle(c, t, b, ql.view.value(p) == Value::Toggle(true), hot);
+    if hot && ql.pressed == Some(p) {
+        c.round(b, r, t.press);
+    }
+    match p {
+        Part::ZoomOut => c.icon(Ico::Minus, Weight::Bold, b, 14.0, ink),
+        Part::ZoomIn => c.icon(Ico::Plus, Weight::Bold, b, 14.0, ink),
+        Part::Fit => c.text(&ql.view.percent().unwrap_or_default(), b, Font::Small, ink, Align::Center),
+        _ => c.text(&ql.view.label(p).0, b, Font::Small, ink, Align::Center),
+    }
+}
+
+fn draw_content(ql: &mut Ql, c: &mut Canvas, t: &Theme, area: Rect) {
+    let pad = if matches!(ql.view.content, Content::Flow(_)) { (24.0, 16.0) } else { (16.0, 16.0) };
     if ql.view.draw(c, t, area, pad) || matches!(ql.view.content, Content::Handler) {
+        // Always there when there is more: this window is for reading.
+        for b in ql.view.bars() {
+            crate::scroll::draw(c, t, &b, false, false, 1.0);
+        }
         return;
     }
     let mid = area.center(area.w.min(420.0), 260.0);
@@ -407,19 +643,29 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme, w: f32, h: f32) {
         (None, None) => {}
     }
     c.text(&ql.entry.name, Rect::new(mid.x, mid.y + s + 16.0, mid.w, 24.0), Font::BodyStrong, t.ink, Align::Center);
-    let note = match ql.view.content {
-        Content::Cloud => "Soubor je jen v OneDrivu. Tlačítkem Otevřít ho stáhnete.",
-        Content::Loading => "Načítá se…",
-        Content::Internet => crate::preview::INTERNET,
-        Content::Stuck => "Náhled neodpovídá. Soubor můžete otevřít v jeho programu.",
-        _ if ql.entry.is_dir => "",
-        _ => "Náhled tohoto typu souboru není k dispozici.",
-    };
-    c.text(note, Rect::new(mid.x - 40.0, mid.y + s + 42.0, mid.w + 80.0, 20.0), Font::Small, t.ink3, Align::Center);
+    c.text(&note(ql), Rect::new(mid.x - 40.0, mid.y + s + 42.0, mid.w + 80.0, 20.0), Font::Small, t.ink3, Align::Center);
 }
 
-fn open_button(w: f32) -> Rect {
-    Rect::new(w - 16.0 - 84.0, (BAR_H - 28.0) / 2.0, 84.0, 28.0)
+/// `--render --quicklook file`: all that is inside the window, once the file is read. `keys`, one
+/// after the other as in `--dev-keys` („tab,ctrl+end“), and where the pointer is.
+pub fn render(app: &mut App, out: &std::path::Path, file: &std::path::Path, keys: &str, pointer: Option<(f32, f32)>) -> windows::core::Result<()> {
+    let entry = fsys::entry_of(file).ok_or_else(windows::core::Error::from_thread)?;
+    let mut ql = Ql::new(HWND::default(), Gfx::new()?, entry, app.theme.clone());
+    (ql.size, ql.scale, ql.index, ql.path) = ((app.w, app.h), app.scale, (3, 12), file.to_path_buf());
+    ql.own = crate::fileicons::own_in(&mut app.icons, &ql.entry, file.parent().unwrap_or(file), false);
+    ql.view.show(file, &ql.entry);
+    let (g, t) = (Gfx::new()?, app.theme.clone());
+    // Where things are is known after a frame.
+    let frame = |ql: &mut Ql| g.render_png(out, app.w, app.h, app.scale, |c| draw(ql, c, &t));
+    frame(&mut ql)?;
+    for k in keys.split(',') {
+        if let Some((vk, ctrl, shift, _)) = crate::win::dev::combo(k) {
+            ql.key(vk, ctrl, shift);
+            frame(&mut ql)?;
+        }
+    }
+    ql.hover = pointer.and_then(|(x, y)| ql.at(x, y));
+    frame(&mut ql)
 }
 
 /// The state while it is worked with; it goes back even after a panic, unless the preview was
@@ -462,6 +708,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 
 unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
+        crate::tooltip::message(hwnd, msg);
         match msg {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
@@ -471,6 +718,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     paint(ql, &theme)
                 });
                 let _ = EndPaint(hwnd, &ps);
+                uia::after_paint(hwnd);
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
@@ -494,10 +742,17 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
-            WM_MOUSEWHEEL => {
-                let delta = ((w.0 >> 16) & 0xFFFF) as i16 as f32;
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                let notches = ((w.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                let mut p = POINT { x: (l.0 & 0xFFFF) as i16 as i32, y: ((l.0 >> 16) & 0xFFFF) as i16 as i32 };
+                let _ = ScreenToClient(hwnd, &mut p);
+                let (ctrl, shift, _) = crate::win::mods();
+                let by = notches * crate::win::wheel_lines() as f32 * 18.0;
+                // A sideways wheel counts to the right, the other one up.
+                let (dx, dy) = if msg == WM_MOUSEHWHEEL { (by, 0.0) } else if shift { (-by, 0.0) } else { (0.0, -by) };
                 with_ql(|ql| {
-                    if ql.view.wheel(-delta / 120.0 * 3.0 * 18.0) {
+                    let (x, y) = (p.x as f32 / ql.scale, p.y as f32 / ql.scale);
+                    if ctrl && msg == WM_MOUSEWHEEL && ql.view.wheel_zoom(x, y, notches) || ql.view.wheel(x, y, notches, (dx, dy)) {
                         ql.invalidate();
                     }
                 });
@@ -505,48 +760,93 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_MOUSEMOVE => {
                 let (x, y) = ((l.0 & 0xFFFF) as i16 as f32, ((l.0 >> 16) & 0xFFFF) as i16 as f32);
-                let changed = with_ql(|ql| {
-                    let r = content_rect(ql);
-                    let hot = open_button(r.w).contains(x / ql.scale, y / ql.scale);
-                    let c = hot != ql.hover_open;
-                    ql.hover_open = hot;
-                    c
+                with_ql(|ql| {
+                    let (x, y) = (x / ql.scale, y / ql.scale);
+                    let hover = ql.at(x, y);
+                    if ql.view.drag(x, y) || hover != ql.hover {
+                        ql.invalidate();
+                    }
+                    if hover != ql.hover {
+                        ql.hover = hover;
+                        crate::tooltip::hide(hwnd);
+                        SetTimer(Some(hwnd), crate::tooltip::TIMER_TIP, GetDoubleClickTime(), None);
+                    }
                 });
-                if changed == Some(true) {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                // Leaving says so: a button must not stay lit.
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default() });
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                with_ql(|ql| {
+                    if ql.hover.take().is_some() {
+                        ql.invalidate();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == crate::tooltip::TIMER_TIP => {
+                let _ = KillTimer(Some(hwnd), crate::tooltip::TIMER_TIP);
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                // The middle of the bar shows a link's address already.
+                let tip = with_ql(|ql| Some((ql.view.tip(ql.hover.filter(|p| ql.pressed.is_none() && !matches!(p, Part::Link(_)))?)?, ql.scale, ql.theme.is_dark()))).flatten();
+                if let Some((text, scale, dark)) = tip.filter(|_| WindowFromPoint(pt) == hwnd) {
+                    crate::tooltip::show_in(hwnd, scale, dark, &text, pt);
                 }
+                LRESULT(0)
+            }
+            WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT && with_ql(|ql| matches!(ql.hover, Some(Part::Link(_)))) == Some(true) => {
+                SetCursor(LoadCursorW(None, IDC_HAND).ok());
+                LRESULT(1)
+            }
+            // The focus stays where Tab put it.
+            WM_LBUTTONDOWN => {
+                let (x, y) = ((l.0 & 0xFFFF) as i16 as f32, ((l.0 >> 16) & 0xFFFF) as i16 as f32);
+                SetCapture(hwnd);
+                with_ql(|ql| {
+                    let (x, y) = (x / ql.scale, y / ql.scale);
+                    ql.pressed = bar(ql).buttons.into_iter().find(|b| b.1.contains(x, y)).map(|b| b.0);
+                    if ql.pressed.is_none() {
+                        ql.view.down(x, y);
+                    }
+                    ql.invalidate();
+                });
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
                 let (x, y) = ((l.0 & 0xFFFF) as i16 as f32, ((l.0 >> 16) & 0xFFFF) as i16 as f32);
-                let target = with_ql(|ql| {
-                    let r = content_rect(ql);
-                    open_button(r.w).contains(x / ql.scale, y / ql.scale).then(|| ql.path.clone())
-                })
-                .flatten();
-                if let Some(p) = target {
-                    crate::shell::open_path(hwnd, &p);
-                    close();
+                let hit = with_ql(|ql| {
+                    let (x, y) = (x / ql.scale, y / ql.scale);
+                    ql.view.up(x, y);
+                    ql.invalidate();
+                    ql.pressed.take().filter(|p| ql.at(x, y) == Some(*p))
+                });
+                let _ = ReleaseCapture();
+                if let Some(p) = hit.flatten() {
+                    press(p);
                 }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                with_ql(|ql| {
+                    ql.pressed = None;
+                    ql.view.let_loose();
+                });
                 LRESULT(0)
             }
             WM_KEYDOWN => {
                 let vk = VIRTUAL_KEY(w.0 as u16);
-                match vk {
-                    VK_ESCAPE | VK_SPACE => close(),
-                    VK_RETURN => {
-                        if let Some(p) = with_ql(|ql| ql.path.clone()) {
-                            crate::shell::open_path(hwnd, &p);
-                            close();
-                        }
-                    }
-                    VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END => {
-                        // Moves the selection in the main window; the preview follows.
+                let (ctrl, shift, _) = crate::win::mods();
+                match with_ql(|ql| ql.key(vk, ctrl, shift)) {
+                    Some(After::Press(p)) => press(p),
+                    Some(After::Close) => close(),
+                    // Moves the selection in the main window; the preview follows.
+                    Some(After::Step) => {
                         if let Some(app) = crate::win::app_of(OWNER.get()).as_mut() {
                             step(app, vk);
                         }
                     }
-                    _ => {}
+                    Some(After::Nothing) | None => {}
                 }
                 LRESULT(0)
             }
@@ -554,8 +854,105 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 close();
                 LRESULT(0)
             }
-            WM_DESTROY => LRESULT(0),
+            WM_GETOBJECT if l.0 as i32 == crate::uia::ROOT_OBJECT_ID => uia::get_object(hwnd, w, l),
+            crate::win::WM_APP_UIA => {
+                uia::act(l);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                uia::forget(hwnd);
+                LRESULT(0)
+            }
             _ => DefWindowProcW(hwnd, msg, w, l),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_gives_way_group_by_group() {
+        let zoom = [Part::ZoomOut, Part::Fit, Part::ZoomIn];
+        for w in [200.0, 300.0, 420.0, 1200.0] {
+            for (plain, zooms) in [(None, false), (Some(82.0), false), (None, true), (Some(82.0), true)] {
+                let b = bar_in(w, plain, zooms);
+                let what = format!("{w} {plain:?} {zooms}: {:?}", b.buttons);
+                assert_eq!(b.buttons.last(), Some(&(Part::Open, Rect::new(w - 100.0, 8.0, 84.0, 28.0))), "{what}");
+                // The counter, the text and the buttons, from left to right, clear of one another.
+                let mut at = if b.counter { 120.0 } else { 16.0 };
+                assert_eq!(b.middle.x, at, "{what}");
+                at = b.middle.r() + 16.0;
+                for (_, r) in &b.buttons {
+                    assert!(r.x >= at - 0.01 && r.r() <= w - 15.99, "{what}");
+                    at = r.r();
+                }
+                // What is missing is missing in that order, and only for want of room.
+                let has = |p: Part| b.buttons.iter().any(|x| x.0 == p);
+                assert_eq!(zoom.map(has), [has(Part::Fit); 3]);
+                assert!(!has(Part::Fit) || zooms && (has(Part::Plain) || plain.is_none()), "{what}");
+                assert!(b.counter || !has(Part::Fit) && !has(Part::Plain), "{what}");
+                let whole = b.counter && has(Part::Fit) == zooms && has(Part::Plain) == plain.is_some();
+                assert!(whole || b.middle.w < 80.0 + 120.0 + 8.0, "{what}");
+                assert!(b.middle.w >= 80.0 || !b.counter, "{what}");
+            }
+        }
+        assert!(bar_in(1200.0, Some(82.0), true).buttons.len() == 5 && bar_in(420.0, Some(82.0), true).buttons.len() == 2);
+        // As it always was, without anything to press but the one button.
+        assert_eq!(bar_in(900.0, None, false).middle, Rect::new(120.0, 0.0, 664.0, BAR_H));
+    }
+
+    /// Quick Look over the sample document, 900 by 500, painted once.
+    pub(super) fn painted() -> (Ql, Gfx) {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let theme = Theme::light(&crate::theme::AccentPalette::default());
+        let mut ql = Ql::new(HWND::default(), Gfx::new().unwrap(), crate::app::tests::test_entry("a.txt"), theme);
+        ql.size = (900.0, 500.0);
+        ql.view.content = Content::Flow(crate::flow::sample());
+        ql.view.flow.set(crate::flow::sample());
+        let g = Gfx::new().unwrap();
+        frame(&mut ql, &g);
+        (ql, g)
+    }
+
+    fn frame(ql: &mut Ql, g: &Gfx) {
+        let out = std::env::temp_dir().join(format!("fm-ql-{}-{:?}.png", std::process::id(), std::thread::current().id()));
+        let t = ql.theme.clone();
+        g.render_png(&out, 900.0, 500.0, 1.0, |c| draw(ql, c, &t)).unwrap();
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// Tab goes round the content, its links and the bar, and Esc goes out by one step; the keys of
+    /// the window work with nothing in focus.
+    #[test]
+    fn tab_goes_round_and_escape_leaves_by_steps() {
+        let (mut ql, g) = painted();
+        assert_eq!(ql.key(VK_RIGHT, false, false), After::Step);
+        let mut round = Vec::new();
+        for _ in 0..4 {
+            assert_eq!(ql.key(VK_TAB, false, false), After::Nothing);
+            round.push(ql.focus);
+        }
+        assert_eq!(round, [Some(Part::Doc), Some(Part::Link(0)), Some(Part::Open), None]);
+        ql.key(VK_TAB, false, true);
+        assert_eq!((ql.focus, ql.key(VK_SPACE, false, false)), (Some(Part::Open), After::Press(Part::Open)));
+        ql.key(VK_TAB, false, true);
+        assert_eq!((ql.key(VK_RETURN, false, false), middle_text(&ql).as_str()), (After::Press(Part::Link(0)), "https://example.test/navod"));
+        // On the content the arrows scroll and Space closes as before.
+        ql.key(VK_TAB, false, true);
+        assert_eq!((ql.focus, ql.key(VK_DOWN, false, false)), (Some(Part::Doc), After::Nothing));
+        frame(&mut ql, &g);
+        assert_eq!((ql.view.flow.place().0, ql.key(VK_SPACE, false, false)), (54.0, After::Close));
+        assert_eq!((ql.key(VK_ESCAPE, false, false), ql.focus), (After::Nothing, None));
+        assert_eq!(ql.key(VK_ESCAPE, false, false), After::Close);
+        assert_eq!((ql.key(VK_DOWN, false, false), ql.key(VK_RETURN, false, false)), (After::Step, After::Press(Part::Open)));
+    }
+
+    #[test]
+    fn a_player_has_a_strip_below_the_picture() {
+        assert_eq!(areas_in(800.0, 600.0, false), (Rect::new(0.0, 44.0, 800.0, 556.0), Rect::new(0.0, 600.0, 800.0, 0.0)));
+        assert_eq!(areas_in(800.0, 600.0, true), (Rect::new(0.0, 44.0, 800.0, 512.0), Rect::new(0.0, 556.0, 800.0, 44.0)));
+        assert_eq!(areas_in(800.0, 60.0, true).0.h, 0.0);
     }
 }

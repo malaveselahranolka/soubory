@@ -1,5 +1,6 @@
-//! What is inside a file, for Quick Look and the preview pane: pictures and text are read by a
-//! small pool, everything else goes to the file type's Windows preview handler (PDF, Office, …).
+//! What is inside a file, for Quick Look and the preview pane. A type has one or more ways to be
+//! shown ([`ways`]): fm's own readers, a small pool, and the type's Windows preview handler. When
+//! one fails the next one starts by itself, and only when none is left it is said why.
 //!
 //! A handler is someone else's code. It runs out of process (prevhost), is driven by a thread of
 //! its own (`Host`), and starts in a hidden window that no fm window knows about; only a finished
@@ -7,17 +8,22 @@
 //! its file type is not tried again until fm starts anew. The UI thread never calls into a
 //! handler, and never destroys a window while a host is inside it (that would wait for prevhost).
 use crate::fsys::{self, Entry, wide};
+use crate::flow::{Doc, Flow, Look, Para, Piece};
 use crate::geom::Rect;
-use crate::gfx::{Canvas, Font};
+use crate::gfx::Canvas;
+use crate::pdf::Pages;
+use crate::player::Player;
 use crate::pool::Pool;
+use crate::scroll::{self, Area, Bar};
 use crate::theme::{Color, Theme};
+pub use hold::{Hold, hold, let_go, released};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc::{Receiver, Sender, channel},
     },
@@ -26,7 +32,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::{Direct2D::ID2D1Bitmap, DirectWrite::IDWriteTextLayout, Gdi::*, Imaging::*},
+        Graphics::{Direct2D::ID2D1Bitmap, Gdi::*, Imaging::*},
         System::Com::*,
         UI::{
             Shell::{PropertiesSystem::*, *},
@@ -36,9 +42,18 @@ use windows::{
     core::*,
 };
 
+mod controls;
+mod hold;
+
 /// A preview's content is ready (hub): lparam = boxed `Arrived`.
 pub const WM_APP_PREVIEW: u32 = WM_APP + 66;
-const TEXT_LIMIT: usize = 512 * 1024;
+/// As much of a text is read, for as long. It covers what is ever read by eye.
+const TEXT_MAX: u64 = 8 << 20;
+const TEXT_TIME: Duration = Duration::from_secs(2);
+/// A larger text is data, not code: it is not coloured.
+const COLOURED: usize = 1 << 20;
+/// A larger one is not taken for Markdown.
+const MARKDOWN: usize = 512 << 10;
 const HANDLER_KEY: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
 /// How long a handler may take to show a file, and then to answer when it is asked.
 const HANDLER_LIMIT: Duration = Duration::from_secs(5);
@@ -48,7 +63,10 @@ pub enum Content {
     Nothing,
     Loading,
     Image { w: u32, h: u32, data: Vec<u8> },
-    Text(String),
+    /// Text, tables, a listing or pages, on their way to [`Preview::flow`].
+    Flow(Doc),
+    /// Video or sound; the player is made when it is to play.
+    Media,
     Handler,
     /// No preview for this type, or it failed.
     Icon,
@@ -57,13 +75,27 @@ pub enum Content {
     Stuck,
     /// Marked as coming from the internet: another program's handler does not get it.
     Internet,
+    /// Why it cannot be shown, a whole sentence.
+    Cannot(String),
+}
+
+impl Content {
+    /// For a way that failed: how much its reason says. fm's own reader knows best.
+    fn failed(&self) -> Option<u8> {
+        match self {
+            Content::Cannot(_) => Some(3),
+            Content::Internet => Some(2),
+            Content::Stuck => Some(1),
+            Content::Icon => Some(0),
+            _ => None,
+        }
+    }
 }
 
 /// What a reader found: the content, and what to say about it next to the kind and the size
 /// („strana 3 z 12“, „4 složky, 120 souborů“).
 pub struct Made {
     pub content: Content,
-    #[allow(dead_code)] // Shown from step 2 on.
     pub note: String,
 }
 
@@ -78,6 +110,12 @@ pub enum What {
     Made(Made),
     Page(crate::pdf::Answer),
     Player(crate::player::Event),
+    /// An operation needs these files and folders.
+    Gone(HashSet<String>),
+    /// It is done; whether they are still there.
+    Back(HashMap<String, bool>),
+    /// „Prostý text“ was switched.
+    Plain,
 }
 
 /// What the owner of such an answer has the preview do.
@@ -91,7 +129,7 @@ pub enum Step {
 }
 
 /// What can be pressed, set or scrolled in a preview, in Quick Look and in the pane.
-#[allow(dead_code)] // Used from step 5 on.
+#[allow(dead_code)] // The sliders and the sound are the player's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     /// The content itself, when it scrolls.
@@ -113,7 +151,7 @@ pub enum Part {
 }
 
 /// The state of a [`Part`], for painting and for screen readers.
-#[allow(dead_code)] // Used from step 5 on.
+#[allow(dead_code)] // The sliders and the sound are the player's.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Value {
     Button,
@@ -122,47 +160,80 @@ pub enum Value {
     Range { at: f64, max: f64, step: f64, text: String },
 }
 
-pub const INTERNET: &str = "Soubor je z internetu, náhled se proto neotevírá. Odblokujete ho ve Vlastnostech.";
+const INTERNET: &str = "Soubor je z internetu, náhled se proto neotevírá. Odblokujete ho ve Vlastnostech.";
+const STUCK: &str = "Náhled neodpovídá. Soubor můžete otevřít v jeho programu.";
+/// The reason when [`hold`] refuses. It ends the attempts: they begin anew after the operation.
+pub const BUSY: &str = "Se souborem se právě pracuje.";
+/// It was renamed, moved or deleted, and nothing else is selected now.
+const GONE: &str = "Soubor tu už není.";
+const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
+const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
 
-/// What a file is previewed with, by its type alone.
+/// A way to show what is in a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
-    Cloud,
-    Image,
+enum Way {
+    Folder,
+    Picture,
+    Player,
+    Archive,
     Text,
-    Handler(GUID),
-    Stuck,
-    None,
+    Pdf,
+    /// The type's Windows preview handler, another program's code.
+    Handler,
+    /// fm's simplified reading of Office and OpenDocument files.
+    Office,
+    /// Windows' text filter, for the old Office formats.
+    Filter,
+}
+
+/// How a file can be shown, by its type and size alone; the best way comes first.
+fn ways(e: &Entry) -> Vec<Way> {
+    let ext = e.ext().to_ascii_lowercase();
+    if e.is_placeholder() || (e.full.is_none() && e.shell.is_some()) {
+        return Vec::new();
+    }
+    match ext.as_str() {
+        _ if e.is_dir => vec![Way::Folder],
+        x if is_image(x) => vec![Way::Picture],
+        // TypeScript or a video stream; what is not text is refused by the reader.
+        "ts" => vec![Way::Text, Way::Player],
+        x if is_media(x) => vec![Way::Player],
+        x if is_archive(x) => vec![Way::Archive],
+        x if is_text(x) => vec![Way::Text],
+        "" if e.size < 64 * 1024 => vec![Way::Text],
+        "" => Vec::new(),
+        "pdf" => vec![Way::Pdf, Way::Handler],
+        // An installed handler shows the real layout, fm's own reading is simplified.
+        "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" | "odt" | "ods" | "odp" => vec![Way::Handler, Way::Office],
+        "doc" | "dot" | "xls" | "ppt" | "pps" | "rtf" => vec![Way::Handler, Way::Filter],
+        _ => vec![Way::Handler],
+    }
+}
+
+/// Text to read, for which Quick Look takes the shape of a page.
+pub fn reads(e: &Entry) -> bool {
+    ways(e).iter().any(|w| matches!(w, Way::Text | Way::Pdf | Way::Office | Way::Filter))
+}
+
+fn is_media(ext: &str) -> bool {
+    use crate::fileicons::{Cat, category};
+    // Playlists name other files and servers, MIDI has no sound of its own.
+    matches!(category(ext, ""), Cat::Audio | Cat::Video) && !matches!(ext, "m3u" | "m3u8" | "pls" | "mid" | "midi")
+}
+
+fn is_archive(ext: &str) -> bool {
+    matches!(ext, "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "cab" | "jar" | "war" | "apk" | "aab" | "nupkg" | "whl")
 }
 
 pub fn is_text(ext: &str) -> bool {
     matches!(
         ext,
-        "txt" | "md" | "markdown" | "log" | "ini" | "cfg" | "conf" | "toml" | "yaml" | "yml" | "json" | "jsonc" | "xml" | "csv" | "tsv" | "rs" | "c" | "h" | "cpp" | "hpp" | "cs" | "java" | "kt" | "go" | "py" | "rb" | "php" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "css" | "scss" | "less" | "html" | "htm" | "vue" | "svelte" | "sh" | "bash" | "ps1" | "psm1" | "bat" | "cmd" | "sql" | "lua" | "swift" | "dart" | "gitignore" | "editorconfig" | "env" | "reg" | "srt" | "vtt" | "nfo" | "properties" | "gradle" | "lock"
+        "txt" | "md" | "markdown" | "log" | "ini" | "cfg" | "conf" | "toml" | "yaml" | "yml" | "json" | "jsonc" | "xml" | "csv" | "tsv" | "rs" | "c" | "h" | "cpp" | "hpp" | "cs" | "java" | "kt" | "go" | "py" | "rb" | "php" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "css" | "scss" | "less" | "html" | "htm" | "vue" | "svelte" | "sh" | "bash" | "ps1" | "psm1" | "bat" | "cmd" | "sql" | "lua" | "swift" | "dart" | "gitignore" | "editorconfig" | "env" | "reg" | "srt" | "vtt" | "nfo" | "properties" | "gradle" | "lock" | "diff" | "patch"
     )
 }
 
 pub fn is_image(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "jfif" | "png" | "gif" | "bmp" | "dib" | "tif" | "tiff" | "ico" | "webp" | "heic" | "heif" | "avif" | "jxr" | "wdp" | "dds")
-}
-
-fn kind_of(e: &Entry) -> Kind {
-    let ext = e.ext().to_ascii_lowercase();
-    if e.is_placeholder() {
-        Kind::Cloud
-    } else if e.is_dir || (e.full.is_none() && e.shell.is_some()) {
-        Kind::None
-    } else if is_image(&ext) {
-        Kind::Image
-    } else if is_text(&ext) || (e.size < 64 * 1024 && ext.is_empty()) {
-        Kind::Text
-    } else if ext.is_empty() {
-        Kind::None
-    } else if STUCK_TYPES.lock().unwrap().contains(&ext) {
-        Kind::Stuck
-    } else {
-        handler_for(&ext).map_or(Kind::None, Kind::Handler)
-    }
 }
 
 /// The type's preview handler, from the registry once per type.
@@ -191,13 +262,32 @@ pub struct Preview {
     /// That window has no surface of its own (composition only): a child needs one (layered).
     composed: bool,
     generation: u64,
+    /// The same for the readers, which ask it from their threads.
+    newest: Arc<AtomicU64>,
     path: PathBuf,
     entry: Option<Entry>,
     pub content: Content,
+    /// What the reader says about it ([`Made::note`]).
+    note: String,
+    /// The way tried now, those left (the next one last), and the best reason so far.
+    way: Option<Way>,
+    left: Vec<Way>,
+    why: Content,
+    /// Another file was shown here before: a held arrow key may be going through a folder.
+    moved: bool,
+    /// The user has hidden items shown.
+    pub hidden: bool,
     /// Largest side of a decoded picture; 0: pictures are left to thumbnails.
     max_px: u32,
     bmp: Option<ID2D1Bitmap>,
-    text: Pages,
+    pub flow: Flow,
+    pages: Option<Pages>,
+    player: Option<Player>,
+    /// Where the content was painted last, without the player's strip.
+    picture: Rect,
+    /// The button that starts a player in the pane, where views.rs draws it.
+    pub play: Option<Rect>,
+    grab: Option<controls::Grab>,
     host: Option<Host>,
     /// Where the handler's preview goes, in the window's pixels.
     place: RECT,
@@ -205,6 +295,13 @@ pub struct Preview {
     pub ground: Color,
     /// Something is drawn over the preview; a handler's window would lie on top of it.
     covered: bool,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        // What is still being read for it is not wanted any more.
+        self.newest.store(u64::MAX, SeqCst);
+    }
 }
 
 impl Preview {
@@ -215,12 +312,24 @@ impl Preview {
             window,
             composed,
             generation: 0,
+            newest: Default::default(),
             path: PathBuf::new(),
             entry: None,
             content: Content::Nothing,
+            note: String::new(),
+            way: None,
+            left: Vec::new(),
+            why: Content::Icon,
+            moved: false,
+            hidden: false,
             max_px,
             bmp: None,
-            text: Pages::default(),
+            flow: Flow::default(),
+            pages: None,
+            player: None,
+            picture: Rect::default(),
+            play: None,
+            grab: None,
             host: None,
             place: RECT::default(),
             ground: Color::default(),
@@ -239,10 +348,16 @@ impl Preview {
         if self.path == path && self.entry.as_ref().is_some_and(|o| o.size == e.size && o.modified == e.modified && o.attrs == e.attrs) {
             return;
         }
+        // Playing goes on while the file grows (a download, a recording).
+        if self.path == path && self.player.is_some() {
+            self.entry = Some(e.clone());
+            return;
+        }
         self.reset();
+        self.moved = self.entry.is_some() && self.path != path;
         // The same file again (it changed): stay where the reader was, e.g. a growing log.
         if self.path != path {
-            self.text = Pages::default();
+            self.flow = Flow::default();
         }
         self.path = path.to_path_buf();
         self.entry = Some(e.clone());
@@ -265,11 +380,20 @@ impl Preview {
         }
     }
 
-    fn reset(&mut self) {
+    /// What was asked for before does not count any more.
+    fn renew(&mut self) {
         self.generation += 1;
+        self.newest.store(self.generation, SeqCst);
+    }
+
+    fn reset(&mut self) {
+        self.renew();
         self.bmp = None;
-        self.text.blocks.clear();
         self.content = Content::Nothing;
+        (self.pages, self.player, self.grab) = (None, None, None);
+        (self.way, self.why) = (None, Content::Icon);
+        self.left.clear();
+        self.note.clear();
         if let Some(h) = &self.host {
             h.detach();
             h.send(self.generation, Cmd::Clear);
@@ -278,49 +402,189 @@ impl Preview {
 
     fn start(&mut self) {
         let Some(e) = &self.entry else { return };
-        let kind = kind_of(e);
-        self.content = match kind {
-            Kind::Cloud => Content::Cloud,
-            Kind::None => Content::Icon,
-            Kind::Image if self.max_px == 0 => Content::Icon,
-            Kind::Stuck => Content::Stuck,
-            Kind::Image | Kind::Text => {
-                let job = Job { id: self.id, generation: self.generation, path: self.path.clone(), entry: e.clone(), max_px: self.max_px, hidden: false, newest: Default::default(), image: kind == Kind::Image };
-                if crate::win::hub().is_invalid() {
-                    // Offscreen renders show the final state.
-                    read(&job)
-                } else {
-                    queue(job);
-                    Content::Loading
+        self.left = ways(e);
+        self.left.reverse();
+        if e.is_placeholder() {
+            self.content = Content::Cloud;
+        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() {
+            self.content = Content::Cannot("Soubor je prázdný.".into());
+        } else if hold::away(&self.path) {
+            self.content = Content::Cannot(BUSY.into());
+        } else {
+            self.next();
+        }
+    }
+
+    /// Starts the next way, or says why there is nothing to be seen.
+    fn next(&mut self) {
+        while let Some(way) = self.left.pop() {
+            self.renew();
+            self.way = Some(way);
+            let m = self.begin(way);
+            if !self.came(m) {
+                return;
+            }
+        }
+        self.way = None;
+        self.content = std::mem::replace(&mut self.why, Content::Icon);
+    }
+
+    /// Takes what a way brought. True when it failed: its reason is kept, if it says more than
+    /// those before.
+    fn came(&mut self, m: Made) -> bool {
+        if !m.note.is_empty() {
+            self.note = m.note;
+        }
+        let failed = m.content.failed();
+        if let Some(n) = failed {
+            let busy = matches!(&m.content, Content::Cannot(why) if why == BUSY);
+            if busy {
+                self.left.clear();
+            }
+            if busy || Some(n) > self.why.failed() {
+                self.why = m.content;
+            }
+            (self.pages, self.player) = (None, None);
+            self.content = Content::Loading;
+            return true;
+        }
+        self.content = m.content;
+        if let Content::Flow(doc) = &mut self.content {
+            self.flow.set(std::mem::take(doc));
+        }
+        false
+    }
+
+    fn job(&self, way: Way) -> Option<Job> {
+        let (id, generation, path, entry) = (self.id, self.generation, self.path.clone(), self.entry.clone()?);
+        Some(Job { id, generation, path, entry, max_px: self.max_px, hidden: self.hidden, newest: self.newest.clone(), way })
+    }
+
+    fn begin(&mut self, way: Way) -> Made {
+        let Some(job) = self.job(way) else { return Content::Icon.into() };
+        let offscreen = crate::win::hub().is_invalid();
+        match way {
+            // The pane leaves pictures to the thumbnail above the facts.
+            Way::Picture if job.in_pane() => Content::Icon.into(),
+            Way::Player if !crate::player::BUILT => self.begin(Way::Handler),
+            Way::Player => {
+                // The pane never plays by itself.
+                if !job.in_pane() {
+                    self.play(Duration::from_millis(if self.moved { 250 } else { 0 }));
                 }
+                Content::Media.into()
             }
-            // A foreign window cannot be part of a PNG.
-            Kind::Handler(_) if crate::win::hub().is_invalid() => Content::Icon,
-            Kind::Handler(clsid) => {
-                let ext = e.ext().to_ascii_lowercase();
-                let composed = self.composed;
-                let h = self.host.get_or_insert_with(|| Host::new(composed));
-                let c = |v: f32| (v * 255.0).round() as u32;
-                h.shared.ground.store(c(self.ground.r) | c(self.ground.g) << 8 | c(self.ground.b) << 16, SeqCst);
-                h.send(self.generation, Cmd::Show(Show { _held: Held::new(&self.path), id: self.id, generation: self.generation, clsid, ext, path: self.path.clone(), size: (self.place.right - self.place.left, self.place.bottom - self.place.top) }));
-                crate::win::watch_pools();
-                Content::Loading
+            Way::Pdf => {
+                self.pages = Some(Pages::open(job));
+                Content::Loading.into()
             }
+            Way::Handler => self.ask_handler(&job, offscreen).into(),
+            // Offscreen renders show the final state.
+            _ if offscreen => read(&job),
+            _ => {
+                queue(job);
+                Content::Loading.into()
+            }
+        }
+    }
+
+    fn ask_handler(&mut self, j: &Job, offscreen: bool) -> Content {
+        let ext = j.entry.ext().to_ascii_lowercase();
+        if STUCK_TYPES.lock().unwrap().contains(&ext) {
+            return Content::Stuck;
+        }
+        // A foreign window cannot be part of a PNG.
+        let Some(clsid) = handler_for(&ext).filter(|_| !offscreen) else { return Content::Icon };
+        let composed = self.composed;
+        let h = self.host.get_or_insert_with(|| Host::new(composed));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, state) = (stop.clone(), h.shared.clone());
+        let free = move || {
+            s.store(true, SeqCst);
+            state.wake();
         };
+        let Some(held) = hold(&j.path, Some(Box::new(free))) else { return Content::Cannot(BUSY.into()) };
+        let c = |v: f32| (v * 255.0).round() as u32;
+        h.shared.ground.store(c(self.ground.r) | c(self.ground.g) << 8 | c(self.ground.b) << 16, SeqCst);
+        h.send(j.generation, Cmd::Show(Show { _held: held, stop, id: j.id, generation: j.generation, clsid, ext, path: j.path.clone(), size: (self.place.right - self.place.left, self.place.bottom - self.place.top) }));
+        crate::win::watch_pools();
+        Content::Loading
     }
 
     fn accept(&mut self, a: Arrived) {
         if a.generation != self.generation {
             return;
         }
-        let What::Made(m) = a.what else { return };
-        self.content = m.content;
+        let step = match a.what {
+            What::Made(m) => return self.made(m),
+            What::Page(a) => self.pages.as_mut().map(|p| p.accept(a)),
+            What::Player(e) => self.player.as_mut().map(|p| p.accept(e)),
+            What::Gone(_) | What::Back(_) | What::Plain => None,
+        };
+        match step {
+            Some(Step::Sizes(v)) => self.made(Content::Flow(Doc { pieces: v.into_iter().map(|(w, h)| Piece::Page(w, h)).collect(), ..Default::default() }).into()),
+            Some(Step::Failed(why)) => self.made(if why.is_empty() { Content::Icon } else { Content::Cannot(why) }.into()),
+            Some(Step::Repaint) | None => {}
+        }
+    }
+
+    fn made(&mut self, m: Made) {
+        if self.came(m) {
+            self.next();
+        }
         self.seat();
+    }
+
+    /// An operation needs its file, open for this preview or about to be. False: it is not.
+    fn gone(&mut self) -> bool {
+        let open = matches!(self.content, Content::Loading | Content::Handler | Content::Media) || self.pages.is_some() || self.player.is_some();
+        if open {
+            self.reset();
+            self.content = Content::Cannot(BUSY.into());
+        }
+        open
+    }
+
+    /// The operation is done. A renamed one is `there` under another name, which the list brings.
+    fn back(&mut self, there: bool) -> bool {
+        let was = self.why() == Some(BUSY);
+        if was {
+            self.reset();
+            if there {
+                self.start();
+            } else {
+                self.content = Content::Cannot(GONE.into());
+            }
+        }
+        was
+    }
+
+    /// Something else is about to be shown: worth a moment, instead of blinking.
+    pub fn waits(&self) -> bool {
+        matches!(self.content, Content::Loading) || matches!(self.why(), Some(BUSY | GONE))
+    }
+
+    /// Why nothing of the file is shown; None when it is, or when there is just no preview for it.
+    pub fn why(&self) -> Option<&str> {
+        match &self.content {
+            Content::Internet => Some(INTERNET),
+            Content::Stuck => Some(STUCK),
+            Content::Cannot(why) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// What stands before the kind and the size: „strana 3 z 12“, „4 složky, 120 souborů“.
+    pub fn status(&self) -> String {
+        self.flow.page_now().filter(|_| matches!(self.content, Content::Flow(_))).map_or_else(|| self.note.clone(), |(n, of)| format!("strana {n} z {of}"))
     }
 
     pub fn cover(&mut self, on: bool) {
         if self.covered != on {
             self.covered = on;
+            if let Some(p) = &mut self.player {
+                p.cover(on);
+            }
             self.seat();
         }
     }
@@ -339,6 +603,9 @@ impl Preview {
             return;
         }
         self.place = r;
+        if let Some(p) = &mut self.player {
+            p.put(r);
+        }
         self.seat();
     }
 
@@ -348,8 +615,8 @@ impl Preview {
         // Its thread gave up a handler that hung with its file on show, and ended.
         if h.shared.left.load(SeqCst) {
             self.host = None;
-            if matches!(self.content, Content::Loading) {
-                self.start();
+            if self.way == Some(Way::Handler) && matches!(self.content, Content::Loading) {
+                self.again();
             }
             return true;
         }
@@ -359,15 +626,23 @@ impl Preview {
         }
         give_up_type(&ext);
         self.host = None;
-        if matches!(self.content, Content::Loading | Content::Handler) {
+        if self.way == Some(Way::Handler) && matches!(self.content, Content::Loading | Content::Handler) {
             // Its own type, or one that waited behind it.
-            self.start();
+            self.again();
         }
         true
     }
 
+    /// Asks the handler anew, with another host.
+    fn again(&mut self) {
+        self.left.push(Way::Handler);
+        self.content = Content::Loading;
+        self.next();
+    }
+
     /// Draws text or a picture into `area`. False when there is nothing of that kind to draw.
     pub fn draw(&mut self, c: &mut Canvas, t: &Theme, area: Rect, pad: (f32, f32)) -> bool {
+        self.picture = area;
         match &self.content {
             Content::Image { w, h, data } => {
                 if self.bmp.is_none() {
@@ -381,156 +656,76 @@ impl Preview {
                 }
                 true
             }
-            Content::Text(s) => {
+            Content::Flow(_) => {
                 c.push_clip(area);
-                self.text.draw(c, s, area, pad, t.ink);
+                let pages = &mut self.pages;
+                self.flow.draw(c, t, area, pad, &mut |c, n, r| {
+                    if let Some(p) = pages {
+                        p.page(c, t, n, r, area);
+                    } else {
+                        // Only the pages of `FM_FAKE_DOC` have nobody to draw them.
+                        c.fill(r, crate::theme::rgb(0xFFFFFF));
+                        c.round_stroke(r, 0.0, t.edge, 0.0);
+                    }
+                });
                 c.pop_clip();
+                if let Some(p) = pages {
+                    p.ask(self.flow.shown());
+                }
                 true
             }
             _ => false,
         }
     }
 
-    /// Scrolls text by `dy`. False when there is none.
-    pub fn wheel(&mut self, dy: f32) -> bool {
-        self.text.pending += dy;
-        matches!(self.content, Content::Text(_))
+    /// The scroll bars of what is inside the file.
+    pub fn bars(&self) -> Vec<Bar> {
+        match self.content {
+            Content::Flow(_) => scroll::doc_bars(self.flow.area(), self.flow.place(), self.flow.across()),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn scroll_to(&mut self, area: Area, to: f32) {
+        if area == Area::DocAcross { self.flow.to_x(to) } else { self.flow.to(to) }
+    }
+
+    /// The player's controls. `on`: under the pointer, and with the keyboard.
+    pub fn draw_strip(&mut self, c: &mut Canvas, t: &Theme, strip: Rect, on: (Option<Part>, Option<Part>)) {
+        if let Some(p) = &mut self.player {
+            p.draw(c, t, self.picture, strip, on.0, on.1);
+        }
+    }
+
+    /// The second line of the card: title and artist, or what does not work.
+    pub fn says(&self) -> Option<String> {
+        self.player.as_ref()?.says()
     }
 
     /// The target the bitmap was made for is gone.
     pub fn forget_bitmap(&mut self) {
         self.bmp = None;
+        self.flow.forget();
+        if let Some(p) = &mut self.pages {
+            p.forget_bitmap();
+        }
     }
 
     /// For `--dev-keys`.
-    pub fn state(&self) -> &'static str {
-        match self.content {
+    pub fn state(&self) -> &str {
+        match &self.content {
             Content::Nothing => "nothing",
             Content::Loading => "loading",
             Content::Image { .. } => "image",
-            Content::Text(_) => "text",
+            Content::Flow(_) => "text",
             Content::Handler => "handler",
             Content::Icon => "icon",
             Content::Cloud => "cloud",
             Content::Stuck => "stuck",
             Content::Internet => "internet",
+            Content::Media => "media",
+            Content::Cannot(why) => why,
         }
-    }
-}
-
-/// A long text laid out piece by piece: one layout of half a megabyte takes DirectWrite seconds,
-/// so only the blocks on screen are made. The place is a block and the way into it, which stays
-/// true whatever the heights of the blocks not laid out yet.
-#[derive(Default)]
-struct Pages {
-    width: f32,
-    blocks: Vec<Block>,
-    top: usize,
-    off: f32,
-    /// Scrolled since the last frame.
-    pending: f32,
-}
-
-struct Block {
-    range: std::ops::Range<usize>,
-    made: Option<(IDWriteTextLayout, f32)>,
-}
-
-/// Cuts at line ends, a line too long for one block wherever it has to be.
-fn blocks(s: &str) -> Vec<std::ops::Range<usize>> {
-    const MAX: usize = 4000;
-    let mut out = Vec::new();
-    let mut from = 0;
-    while from < s.len() {
-        let mut to = (from + MAX).min(s.len());
-        while !s.is_char_boundary(to) {
-            to -= 1;
-        }
-        match s[from..to].rfind('\n') {
-            // The break itself stands between the two layouts.
-            Some(n) if to < s.len() => {
-                out.push(from..from + n);
-                from += n + 1;
-            }
-            _ => {
-                out.push(from..to);
-                from = to;
-            }
-        }
-    }
-    out
-}
-
-impl Pages {
-    fn height(&mut self, c: &Canvas, s: &str, i: usize) -> f32 {
-        let b = &mut self.blocks[i];
-        if b.made.is_none() {
-            // A block of blank lines or an empty one is still a line high.
-            let t = &s[b.range.clone()];
-            b.made = c.g.text_layout(if t.is_empty() { " " } else { t }, Font::Mono, self.width);
-        }
-        b.made.as_ref().map_or(0.0, |m| m.1)
-    }
-
-    fn draw(&mut self, c: &mut Canvas, s: &str, area: Rect, pad: (f32, f32), ink: Color) {
-        let inner = area.inset(pad.0, pad.1);
-        if self.blocks.is_empty() {
-            self.blocks = blocks(s).into_iter().map(|range| Block { range, made: None }).collect();
-        }
-        if self.width != inner.w {
-            self.width = inner.w;
-            self.blocks.iter_mut().for_each(|b| b.made = None);
-        }
-        if self.blocks.is_empty() {
-            return;
-        }
-        // The same file reloaded shorter: back within the text.
-        self.top = self.top.min(self.blocks.len() - 1);
-        self.off += std::mem::take(&mut self.pending);
-        while self.off < 0.0 && self.top > 0 {
-            self.top -= 1;
-            self.off += self.height(c, s, self.top);
-        }
-        self.off = self.off.max(0.0);
-        while self.top + 1 < self.blocks.len() && self.off >= self.height(c, s, self.top) {
-            self.off -= self.height(c, s, self.top);
-            self.top += 1;
-        }
-        // Not past the end: the last block's end stays at the bottom.
-        let mut below = -self.off;
-        let mut i = self.top;
-        while i < self.blocks.len() && below < inner.h {
-            below += self.height(c, s, i);
-            i += 1;
-        }
-        let mut back = inner.h - below;
-        while back > 0.0 {
-            if self.off >= back {
-                self.off -= back;
-                break;
-            }
-            back -= self.off;
-            self.off = 0.0;
-            if self.top == 0 {
-                break;
-            }
-            self.top -= 1;
-            self.off = self.height(c, s, self.top);
-        }
-        let mut y = inner.y - self.off;
-        for i in self.top..self.blocks.len() {
-            if y >= area.b() {
-                break;
-            }
-            let h = self.height(c, s, i);
-            if let Some((l, _)) = &self.blocks[i].made {
-                c.draw_layout(l, inner.x, y, ink);
-            }
-            y += h;
-        }
-        // Blocks far behind are let go: a long read must not end up holding all of them.
-        let near = self.top.saturating_sub(8)..self.top + 64;
-        self.blocks.iter_mut().enumerate().filter(|(i, _)| !near.contains(i)).for_each(|(_, b)| b.made = None);
     }
 }
 
@@ -551,39 +746,11 @@ thread_local! {
     static LEFT: RefCell<Vec<Arc<HostState>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The drives whose files handlers have open or are about to open, one entry per preview.
-static HELD: (Mutex<Vec<String>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
-
-struct Held(String);
-
-impl Held {
-    fn new(p: &Path) -> Option<Held> {
-        let root = fsys::root_key(p)?;
-        HELD.0.lock().unwrap().push(root.clone());
-        Some(Held(root))
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let mut v = HELD.0.lock().unwrap();
-        if let Some(i) = v.iter().position(|r| *r == self.0) {
-            v.swap_remove(i);
-        }
-        HELD.1.notify_all();
-    }
-}
-
-/// Waits until no handler has a file of the drive `root` open, but not longer than `limit`.
-/// Not on the UI thread. The previews must have been told to end.
-pub fn released(root: &str, limit: Duration) -> bool {
-    let v = HELD.0.lock().unwrap();
-    !HELD.1.wait_timeout_while(v, limit, |v| v.iter().any(|r| r == root)).unwrap().1.timed_out()
-}
-
 struct Show {
     /// Goes with it, once it was unloaded or passed over.
-    _held: Option<Held>,
+    _held: Hold,
+    /// An operation needs the file.
+    stop: Arc<AtomicBool>,
     id: usize,
     generation: u64,
     clsid: GUID,
@@ -612,6 +779,19 @@ struct HostState {
     busy: Mutex<Option<(Instant, String)>>,
 }
 
+impl HostState {
+    /// Has the thread look at what is asked of it. Without a window yet, it looks into the channel
+    /// once it has made it.
+    fn wake(&self) {
+        let h = HWND(self.hwnd.load(SeqCst) as *mut c_void);
+        if !h.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 /// A thread with its own message loop that owns a window and one preview handler at a time.
 struct Host {
     shared: Arc<HostState>,
@@ -634,12 +814,7 @@ impl Host {
     fn send(&self, generation: u64, cmd: Cmd) {
         self.shared.wanted.store(generation, SeqCst);
         let _ = self.tx.send(cmd);
-        // Without a window yet, the thread looks into the channel once it has made it.
-        if !self.hwnd().is_invalid() {
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd()), WM_NULL, WPARAM(0), LPARAM(0));
-            }
-        }
+        self.shared.wake();
     }
 
     fn attach(&self, window: HWND, r: RECT, visible: bool) {
@@ -731,7 +906,7 @@ fn host_thread(s: &HostState, rx: &Receiver<Cmd>, composed: bool) {
                 }
                 shown = finish(s, shown);
                 let Cmd::Show(j) = cmd else { continue };
-                if s.wanted.load(SeqCst) != j.generation {
+                if s.wanted.load(SeqCst) != j.generation || j.stop.load(SeqCst) {
                     continue;
                 }
                 let _ = SetWindowPos(hwnd, None, 0, 0, j.size.0.max(1), j.size.1.max(1), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
@@ -751,6 +926,9 @@ fn host_thread(s: &HostState, rx: &Receiver<Cmd>, composed: bool) {
                 asked = Instant::now();
                 SetTimer(Some(hwnd), 1, PING_EVERY, None);
                 post(id, generation, What::Made(content.into()));
+            }
+            if shown.as_ref().is_some_and(|s| s.1.stop.load(SeqCst)) {
+                shown = finish(s, shown);
             }
             let mut msg = MSG::default();
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -913,10 +1091,9 @@ pub struct Job {
     pub hidden: bool,
     /// The preview's newest generation.
     newest: Arc<AtomicU64>,
-    image: bool,
+    way: Way,
 }
 
-#[allow(dead_code)] // For the readers to come.
 impl Job {
     /// Whether anybody still waits for it. The readers are two threads for all windows: whatever
     /// can take longer than 100 ms asks now and then, and ends when not.
@@ -940,14 +1117,14 @@ pub struct Arrived {
 static HUB: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
-    static READERS: RefCell<Option<Pool<Job, Content>>> = const { RefCell::new(None) };
+    static READERS: RefCell<Option<Pool<Job, Made>>> = const { RefCell::new(None) };
 }
 
 fn queue(job: Job) {
     READERS.with(|r| {
         let mut r = r.borrow_mut();
         let p = r.get_or_insert_with(|| {
-            Pool::new(2, |j: &Job| j.path.as_path(), read, |j, content: Content| post(j.id, j.generation, What::Made(content.into())))
+            Pool::new(2, |j: &Job| j.path.as_path(), read, |j, made| post(j.id, j.generation, What::Made(made)))
         });
         // Only the newest file of each preview is worth reading: holding an arrow key down through
         // a folder of photos must not decode them all.
@@ -959,7 +1136,11 @@ fn queue(job: Job) {
 
 /// Hands `what` to the preview a [`Job`] was for, from any thread. Too late, it is dropped.
 pub fn post(id: usize, generation: u64, what: What) {
-    let a = Box::into_raw(Box::new(Arrived { id, generation, what }));
+    send(Arrived { id, generation, what });
+}
+
+fn send(a: Arrived) {
+    let a = Box::into_raw(Box::new(a));
     unsafe {
         if PostMessageW(Some(HWND(HUB.load(SeqCst) as *mut c_void)), WM_APP_PREVIEW, WPARAM(0), LPARAM(a as isize)).is_err() {
             drop(Box::from_raw(a));
@@ -967,21 +1148,50 @@ pub fn post(id: usize, generation: u64, what: What) {
     }
 }
 
-fn read(j: &Job) -> Content {
+fn read(j: &Job) -> Made {
     if fsys::hung(&j.path) {
-        return Content::Icon;
+        return cannot(NO_DRIVE);
     }
+    // Not `wanted` any more, unless the preview asked for something else meanwhile.
+    let (newest, mine) = (j.newest.clone(), j.generation);
+    let stop = move || {
+        let _ = newest.compare_exchange(mine, u64::MAX, SeqCst, SeqCst);
+    };
+    let Some(_held) = hold(&j.path, Some(Box::new(stop))) else { return cannot(BUSY) };
     crate::pool::maybe_fake_stuck(&j.path);
-    if j.image {
-        decode_image(&j.path, j.max_px).map_or(Content::Icon, |(w, h, data)| Content::Image { w, h, data })
-    } else {
-        read_text(&j.path).map_or(Content::Icon, Content::Text)
+    match j.way {
+        Way::Folder => crate::listing::folder(j),
+        Way::Archive => crate::listing::archive(j),
+        Way::Office => crate::docread::read(j),
+        Way::Filter => crate::contents::old_text(j),
+        Way::Text => read_text(j),
+        Way::Picture => match std::fs::File::open(&j.path) {
+            Err(e) => unread(&e),
+            Ok(_) => decode_image(&j.path, j.max_px).map_or_else(|| cannot(BAD_PICTURE), |(w, h, data)| Content::Image { w, h, data }.into()),
+        },
+        Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
     }
+}
+
+pub fn cannot(why: impl Into<String>) -> Made {
+    Content::Cannot(why.into()).into()
+}
+
+/// The file could not be read at all.
+pub fn unread(e: &std::io::Error) -> Made {
+    // The reasons speak of an item, „položka“.
+    cannot(format!("Soubor nelze přečíst: {}.", crate::app::io_reason(e).replace("používá ji", "používá ho")))
 }
 
 /// WM_APP_PREVIEW in the hub: to the preview it is for.
 pub fn arrived(l: LPARAM) {
     let a = *unsafe { Box::from_raw(l.0 as *mut Arrived) };
+    match &a.what {
+        What::Gone(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some() && p.gone()),
+        What::Back(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some_and(|&there| p.back(there))),
+        What::Plain => return each(Preview::reread),
+        _ => {}
+    }
     let id = a.id;
     let mut a = Some(a);
     each(|p| {
@@ -1008,10 +1218,11 @@ pub fn watch() -> bool {
     let (late, mut busy) = READERS.with(|r| r.borrow().as_ref().map_or((Vec::new(), false), |p| (p.give_up(crate::pool::LIMIT), !p.idle())));
     each(|p| {
         let was = std::mem::discriminant(&p.content);
-        if late.iter().any(|j| j.id == p.id && j.generation == p.generation) {
-            p.content = Content::Stuck;
+        if let Some(j) = late.iter().find(|j| j.id == p.id && j.generation == p.generation) {
+            p.made(if fsys::hung(&j.path) { cannot(NO_DRIVE) } else { Content::Stuck.into() });
         }
         busy |= p.tick();
+        busy |= p.player.as_mut().is_some_and(Player::tick);
         was != std::mem::discriminant(&p.content)
     });
     // Handlers left behind by a closed preview while they were at work.
@@ -1028,17 +1239,97 @@ pub fn watch() -> bool {
     busy
 }
 
-pub fn read_text(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    f.by_ref().take(TEXT_LIMIT as u64).read_to_end(&mut buf).ok()?;
-    let truncated = buf.len() >= TEXT_LIMIT;
-    let mut s = decode_text(&buf)?;
-    if truncated {
-        s.push_str("\n\n…");
+/// A text file, coloured or set by what it is.
+fn read_text(j: &Job) -> Made {
+    match text_of(j) {
+        // Debug builds: `FM_FAKE_DOC` puts one of each kind of piece in place of any text,
+        // `FM_FAKE_DOC=pages` some pages.
+        #[cfg(debug_assertions)]
+        Ok(Some(_)) if std::env::var_os("FM_FAKE_DOC").is_some() => match std::env::var("FM_FAKE_DOC").as_deref() {
+            Ok("pages") => Content::Flow(Doc { pieces: vec![Piece::Page(794.0, 1123.0); 12], ..Default::default() }).into(),
+            _ => Content::Flow(crate::flow::sample()).into(),
+        },
+        Ok(Some((text, whole))) => {
+            let mut doc = set_text(&j.entry.ext().to_ascii_lowercase(), &text);
+            if let Some(size) = whole {
+                doc.pieces.push(Piece::Text(Para::new(Look::Note, format!("Zobrazeno prvních {} z {}.", short_size(size.0), short_size(size.1)))));
+            }
+            Content::Flow(doc).into()
+        }
+        Ok(None) => Content::Icon.into(),
+        Err(e) => unread(&e),
     }
-    Some(s)
+}
+
+/// „8 MB“, not „8,00 MB“, inside a sentence.
+fn short_size(n: u64) -> String {
+    let s = fsys::format_size(n);
+    let (num, unit) = s.split_at(s.rfind(|c: char| c.is_ascii_digit()).map_or(0, |i| i + 1));
+    let num = if num.contains([',', '.']) { num.trim_end_matches('0').trim_end_matches([',', '.']) } else { num };
+    format!("{num}{unit}")
+}
+
+/// How much of a file was read, and how much there is.
+type Cut = (u64, u64);
+
+/// The text, and when it was not read to its end, how much of it this is. None: not a text.
+fn text_of(j: &Job) -> std::io::Result<Option<(String, Option<Cut>)>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(&j.path)?;
+    let size = f.metadata()?.len();
+    let start = Instant::now();
+    let mut b = Vec::new();
+    while (b.len() as u64) < TEXT_MAX && start.elapsed() < TEXT_TIME && j.wanted() {
+        let first = b.is_empty();
+        if f.by_ref().take((TEXT_MAX - b.len() as u64).min(256 << 10)).read_to_end(&mut b)? == 0 {
+            break;
+        }
+        // Its beginning tells, before a whole video is read.
+        if first && decode_text(&b[..b.len().min(4096)]).is_none() {
+            return Ok(None);
+        }
+    }
+    let cut = (size > b.len() as u64).then_some((b.len() as u64, size));
+    if cut.is_some() {
+        whole_letters(&mut b);
+    }
+    Ok(decode_text(&b).map(|t| (t, cut)))
+}
+
+/// Takes away the letter that the limit cut in two.
+fn whole_letters(b: &mut Vec<u8>) {
+    if b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[0xFE, 0xFF]) {
+        b.truncate(b.len() & !1);
+        let high = if b[0] == 0xFF { b.len() - 1 } else { b.len() - 2 };
+        // The first half of a pair (emoji).
+        if b.len() > 2 && (0xD8..0xDC).contains(&b[high]) {
+            b.truncate(b.len() - 2);
+        }
+    } else if let Err(e) = std::str::from_utf8(b)
+        && e.error_len().is_none()
+    {
+        b.truncate(e.valid_up_to());
+    }
+}
+
+/// The pieces of a text file with the extension `ext`.
+fn set_text(ext: &str, text: &str) -> Doc {
+    if !controls::plain_text()
+        && controls::is_markdown(ext)
+        && text.len() <= MARKDOWN
+        && let Some(doc) = crate::markdown::read(text)
+    {
+        return doc;
+    }
+    let mut state = crate::highlight::State::default();
+    let mut piece = |r: std::ops::Range<usize>| {
+        let mut p = Para::new(Look::Mono, &text[r]);
+        if text.len() <= COLOURED {
+            (p.spans, state) = crate::highlight::spans(ext, &p.text, state);
+        }
+        Piece::Text(p)
+    };
+    Doc { pieces: crate::flow::blocks(text).into_iter().map(&mut piece).collect(), ..Default::default() }
 }
 
 /// UTF-8 (with or without BOM), UTF-16 LE/BE with BOM, else Windows-1250 (Czech ANSI).
@@ -1080,7 +1371,7 @@ pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
         let frame = dec.GetFrame(0).ok()?;
         let (mut fw, mut fh) = (0, 0);
         frame.GetSize(&mut fw, &mut fh).ok()?;
-        let orientation = exif_orientation(&frame);
+        let orientation = crate::picture::orientation(&frame);
         let k = (max as f32 / fw.max(fh) as f32).min(1.0);
         let (sw, sh) = (((fw as f32 * k).round() as u32).max(1), ((fh as f32 * k).round() as u32).max(1));
         let scaler = wic.CreateBitmapScaler().ok()?;
@@ -1101,56 +1392,197 @@ pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-fn exif_orientation(frame: &IWICBitmapFrameDecode) -> Option<WICBitmapTransformOptions> {
-    unsafe {
-        let reader = frame.GetMetadataQueryReader().ok()?;
-        let mut v = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::default();
-        let q = w!("/app1/ifd/{ushort=274}");
-        reader.GetMetadataByName(q, &mut v).ok()?;
-        let n = v.Anonymous.Anonymous.Anonymous.uiVal;
-        match n {
-            3 => Some(WICBitmapTransformRotate180),
-            6 => Some(WICBitmapTransformRotate90),
-            8 => Some(WICBitmapTransformRotate270),
-            2 => Some(WICBitmapTransformFlipHorizontal),
-            4 => Some(WICBitmapTransformFlipVertical),
-            _ => None,
-        }
-    }
-}
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn long_text_is_cut_into_blocks_without_losing_any() {
-        let lines: String = (0..3000).map(|i| format!("řádek {i}\n")).collect();
-        let b = blocks(&lines);
-        assert!(b.len() > 5 && b.iter().all(|r| r.len() <= 4000));
-        let back: Vec<&str> = b.iter().map(|r| &lines[r.clone()]).collect();
-        assert_eq!(back.join("\n"), lines.trim_end_matches('\n').to_string() + if lines.ends_with('\n') && b.last().unwrap().end == lines.len() { "\n" } else { "" });
-        // One line without an end, of two-byte letters: cut at letters, nothing dropped.
-        let one = "ž".repeat(9000);
-        assert_eq!(blocks(&one).iter().map(|r| &one[r.clone()]).collect::<String>(), one);
-        assert_eq!(blocks("\n\n\n"), vec![0..3]);
-        assert!(blocks("").is_empty());
+    fn job(path: PathBuf) -> Job {
+        let entry = crate::app::tests::test_entry(&path.file_name().unwrap().to_string_lossy());
+        Job { id: 1, generation: 1, path, entry, max_px: 2560, hidden: false, newest: Arc::new(AtomicU64::new(1)), way: Way::Text }
+    }
+
+    fn pieces(m: Made) -> Vec<(Look, String)> {
+        let Content::Flow(d) = m.content else { panic!("not a text") };
+        d.pieces.into_iter().map(|p| if let Piece::Text(p) = p { (p.look, p.text) } else { panic!() }).collect()
     }
 
     #[test]
-    fn a_drive_is_free_once_its_previews_ended() {
-        let p = Path::new(r"R:\a.pdf");
-        let root = fsys::root_key(p).unwrap();
-        let (a, b) = (Held::new(p), Held::new(p));
-        let _other = Held::new(Path::new(r"S:\a.pdf"));
-        drop(a);
-        assert!(!released(&root, Duration::from_millis(20)));
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            drop(b);
-        });
-        assert!(released(&root, Duration::from_secs(5)));
+    fn a_text_is_read_up_to_its_limit_and_says_so() {
+        let d = std::env::temp_dir().join(format!("fm-text-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let max = TEXT_MAX as usize;
+        // Exactly at the limit: whole, without a note. One endless line.
+        let f = d.join("presne.txt");
+        std::fs::write(&f, vec![b'a'; max]).unwrap();
+        let p = pieces(read_text(&job(f.clone())));
+        assert!(p.iter().all(|p| p.0 == Look::Mono) && p.iter().map(|p| p.1.len()).sum::<usize>() == max);
+        // Cut inside a letter: nothing broken at the end, and the note.
+        let utf8 = "a".to_string() + &"ž".repeat(6 << 20);
+        let utf16 = |s: &str| [0xFF, 0xFE].into_iter().chain(s.encode_utf16().flat_map(|u| u.to_le_bytes())).collect::<Vec<u8>>();
+        let horses = utf16(&("a".to_string() + &"🐴".repeat(3 << 20)));
+        for (name, bytes, letter) in [("utf8.txt", utf8.into_bytes(), 'ž'), ("utf16.txt", horses, '🐴'), ("1250.txt", [vec![b'a'], vec![0x9E; 12 << 20]].concat(), 'ž')] {
+            let f = d.join(name);
+            let size = bytes.len() as u64;
+            std::fs::write(&f, bytes).unwrap();
+            // A loaded machine may not come to the limit in two seconds; the note says how far.
+            let (text, cut) = text_of(&job(f.clone())).unwrap().unwrap();
+            assert_eq!(cut.map(|c| c.1), Some(size), "{name}");
+            assert!(text.starts_with('a') && text.chars().skip(1).all(|c| c == letter), "{name}");
+            let p = pieces(read_text(&job(f)));
+            let (look, said) = (p.last().unwrap().0, p.last().unwrap().1.replace('\u{a0}', " "));
+            assert!(look == Look::Note && said.starts_with("Zobrazeno prvních ") && said.ends_with(" MB."), "{name}: {said}");
+        }
+        // Not a text, and nobody waits any more.
+        let f = d.join("film.ts");
+        std::fs::write(&f, [0x47, 0, 0, 0x10]).unwrap();
+        assert!(matches!(read_text(&job(f)).content, Content::Icon));
+        let late = job(d.join("presne.txt"));
+        late.newest.store(2, SeqCst);
+        assert!(text_of(&late).unwrap().is_none_or(|t| t.0.is_empty()));
+        std::fs::remove_dir_all(&d).unwrap();
+        let sizes = [8 << 20, 12 << 20, 100 << 20, 1300 << 10].map(|n| short_size(n).replace(',', ".").replace('\u{a0}', " "));
+        assert_eq!(sizes, ["8 MB", "12 MB", "100 MB", "1.27 MB"]);
+    }
+
+    fn entry(name: &str, size: u64) -> Entry {
+        Entry { size, ..crate::app::tests::test_entry(name) }
+    }
+
+    #[test]
+    fn every_type_has_its_ways() {
+        use Way::*;
+        let w = |n: &str| ways(&entry(n, 100_000));
+        let table: &[(&[Way], &str)] = &[
+            (&[Picture], "a.jpg a.HEIC a.webp a.ico"),
+            (&[Player], "a.mp3 a.flac a.mp4 a.MKV a.mov a.wav"),
+            (&[Text, Player], "a.ts"),
+            (&[Archive], "a.zip a.7z a.rar a.tar a.gz a.tgz a.bz2 a.tbz a.tbz2 a.xz a.txz a.zst a.cab a.jar a.war a.apk a.aab a.nupkg a.whl"),
+            (&[Text], "a.txt a.md a.rs a.HTML a.json a.diff a.patch a.lock"),
+            (&[Pdf, Handler], "a.pdf"),
+            (&[Handler, Office], "a.docx a.docm a.dotx a.xlsx a.xlsm a.pptx a.pptm a.ppsx a.odt a.ods a.odp"),
+            (&[Handler, Filter], "a.doc a.dot a.xls a.ppt a.pps a.rtf"),
+            (&[Handler], "a.exe a.msg a.svg a.m3u a.m3u8 a.pls a.mid a.midi a.iso"),
+            (&[], "Makefile .gitignore"),
+        ];
+        for (want, names) in table {
+            for n in names.split(' ') {
+                assert_eq!(w(n), *want, "{n}");
+            }
+        }
+        // Without an extension: a small one may be text.
+        assert_eq!(ways(&entry("Makefile", 65_535)), [Text]);
+        let dir = Entry { is_dir: true, attrs: 0x10, ..entry("Složka.zip", 0) };
+        assert_eq!(ways(&dir), [Folder]);
+        let online = Entry { attrs: fm_fs::attrs::RECALL_ON_DATA_ACCESS, ..entry("a.txt", 9) };
+        assert!(ways(&online).is_empty());
+        assert!(reads(&entry("a.pdf", 1)) && reads(&entry("a.docx", 1)) && !reads(&entry("a.png", 1)));
+    }
+
+    /// A preview as Quick Look has it, without a window: readers answer at once.
+    fn quick(name: &str, size: u64) -> Preview {
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        p.path = PathBuf::from(name);
+        p.entry = Some(entry(name, size));
+        p
+    }
+
+    #[test]
+    fn a_way_that_fails_gives_the_next_its_turn() {
+        let mut p = quick("a.docx", 9);
+        p.left = vec![Way::Handler, Way::Handler, Way::Handler, Way::Handler];
+        // The best reason wins: fm's own over the internet, that over a handler that hung.
+        for c in [Content::Icon, Content::Stuck, Content::Internet, Content::Cannot("První.".into()), Content::Cannot("Druhý.".into()), Content::Stuck] {
+            assert!(p.came(c.into()));
+            assert!(matches!(p.content, Content::Loading), "still waiting");
+        }
+        let was = p.generation;
+        p.next();
+        assert_eq!((p.why(), p.left.len(), p.way), (Some("První."), 0, None));
+        assert!(p.generation >= was + 4, "each way has a generation of its own");
+        // An answer of a way given up changes nothing.
+        p.accept(Arrived { id: p.id, generation: was, what: What::Made(Content::Flow(Doc::default()).into()) });
+        assert_eq!(p.why(), Some("První."));
+        for (c, said) in [(Content::Icon, None), (Content::Stuck, Some(STUCK)), (Content::Internet, Some(INTERNET))] {
+            let mut p = quick("a.docx", 9);
+            p.made(c.into());
+            assert_eq!(p.why(), said);
+        }
+        // A type whose handler hung is not given to it again; what comes after it still is.
+        give_up_type("fmhung");
+        let mut p = quick("a.fmhung", 9);
+        p.start();
+        assert_eq!(p.why(), Some(STUCK));
+        // The pages fail at once in the stub, by a message.
+        let mut p = quick("a.pdf", 9);
+        p.start();
+        assert!(p.way == Some(Way::Pdf) && matches!(p.content, Content::Loading) && p.pages.is_some());
+        p.accept(Arrived { id: p.id, generation: p.generation, what: What::Page(crate::pdf::Answer) });
+        assert!(p.pages.is_none() && matches!(p.content, Content::Icon) && p.why().is_none());
+    }
+
+    #[test]
+    fn a_preview_steps_back_for_an_operation_and_returns() {
+        let d = std::env::temp_dir().join(format!("fm-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.txt");
+        std::fs::write(&f, "text").unwrap();
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        let mut e = entry("a.txt", 4);
+        p.show(&f, &e);
+        assert!(!p.gone() && p.state() == "text", "read already: nothing to give back");
+        // Asked for while it is away.
+        let away = let_go([&*d]);
+        e.modified += 1;
+        p.show(&f, &e);
+        assert!(p.why() == Some(BUSY) && p.waits());
+        assert!(matches!(read(&p.job(Way::Text).unwrap()).content, Content::Cannot(w) if w == BUSY));
+        drop(away);
+        assert!(p.back(true) && p.state() == "text" && !p.back(true));
+        // On its way when the operation came: what it brings later does not count.
+        p.content = Content::Loading;
+        let was = p.generation;
+        assert!(p.gone() && p.why() == Some(BUSY));
+        p.accept(Arrived { id: p.id, generation: was, what: What::Made(Content::Flow(Doc::default()).into()) });
+        assert_eq!(p.why(), Some(BUSY));
+        assert!(p.back(false) && p.why() == Some(GONE) && p.waits());
+        // A refusal in the middle of the ways ends them, and counts more than a reason before it.
+        let mut p = quick("a.docx", 9);
+        (p.why, p.left) = (Content::Cannot("Jiný.".into()), vec![Way::Office]);
+        p.made(cannot(BUSY));
+        assert_eq!(p.why(), Some(BUSY));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_cannot_be_read_says_why() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let d = std::env::temp_dir().join(format!("fm-why-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let why = |name: &str, size: u64| {
+            let mut p = Preview::new(HWND::default(), false, 2560);
+            p.show(&d.join(name), &entry(name, size));
+            (p.why().map(str::to_string), p.state().to_string())
+        };
+        assert_eq!(why("nic.txt", 0).0.unwrap(), "Soubor je prázdný.");
+        assert_eq!(why("neni.txt", 5).0.unwrap(), "Soubor nelze přečíst: položka tu už není.");
+        assert_eq!(why("neni.png", 5).0.unwrap(), "Soubor nelze přečíst: položka tu už není.");
+        std::fs::write(d.join("zlom.png"), "toto není obrázek").unwrap();
+        assert_eq!(why("zlom.png", 5).0.unwrap(), BAD_PICTURE);
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = d.join("zamcen.txt");
+        std::fs::write(&f, "text").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        assert_eq!(why("zamcen.txt", 4).0.unwrap(), "Soubor nelze přečíst: používá ho jiný program.");
+        drop(held);
+        assert_eq!(why("zamcen.txt", 4), (None, "text".into()));
+        // A binary file with the name of a text has no reason, there is just no preview.
+        std::fs::write(d.join("film.ts"), [0x47, 0, 0, 1]).unwrap();
+        assert_eq!(why("film.ts", 4), (None, "icon".into()));
+        // In the pane a picture is the thumbnail's matter, also a damaged one.
+        let mut p = Preview::new(HWND::default(), true, 0);
+        p.show(&d.join("zlom.png"), &entry("zlom.png", 5));
+        assert_eq!((p.why(), p.state()), (None, "icon"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -1420,13 +1420,7 @@ fn dev_flags(app: &mut App) {
         crate::settings::show_page(app, p);
     }
     if let Some(l) = val("--dev-look") {
-        use crate::theme::{Clarity, Look, Shade};
-        let has = |s: &str| l.split(',').any(|x| x == s);
-        crate::prefs::change(app, |p| {
-            p.style.look = if has("glass") { Look::Glass } else { Look::Classic };
-            p.style.shade = if has("dark") { Shade::Dark } else if has("light") { Shade::Light } else { Shade::System };
-            p.style.clarity = if has("calm") { Clarity::Calm } else if has("clear") { Clarity::Clear } else { Clarity::Balanced };
-        });
+        dev::look(app, &l);
     }
     if let Some(n) = val("--dev-select").and_then(|v| v.parse::<usize>().ok()) {
         if n < app.tab().entries.len() {
@@ -1641,7 +1635,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             app.invalidate();
         } else if step == "pane?" {
             let focus = unsafe { GetFocus() };
-            log += &format!("pane {} focus {}\n", app.pane.state(), if focus == app.hwnd { "fm" } else if focus.is_invalid() { "none here" } else { "other" });
+            log += &format!("pane {} focus {} {:?} hover {:?} {}\n", app.pane.state(), if focus == app.hwnd { "fm" } else if focus.is_invalid() { "none here" } else { "other" }, app.focus, app.hover, app.pane.dev());
         } else if let (true, Some(v)) = (cfg!(debug_assertions), step.strip_prefix("textsize:")) {
             // Another Windows text size, as the broadcast brings it.
             unsafe {
@@ -1909,6 +1903,8 @@ pub fn restyle(app: &mut App) {
     if app.gfx.as_ref().is_some_and(|g| g.has_device() && g.see_through() != wants_backdrop(app)) {
         drop_device(app);
     }
+    // Its text carries the colours of the theme it was set in.
+    app.pane.forget_bitmap();
     setup_dwm(app);
     app.relayout();
     rebuild_edits(app);
@@ -1946,6 +1942,7 @@ fn forget_bitmaps(app: &mut App) {
         app.icons.forget_device(dc);
         crate::thumbs::forget_dc(dc);
     }
+    app.pane.forget_bitmap();
 }
 
 fn setup_dwm(app: &mut App) {
@@ -2232,6 +2229,7 @@ fn rescale(app: &mut App) {
     app.h *= k;
     app.top_inset *= k;
     app.caption_w *= k;
+    app.pane.forget_bitmap();
     app.relayout();
     rebuild_edits(app);
     crate::quicklook::restyle(app);
@@ -2443,6 +2441,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_DPICHANGED => {
                 app.scale = scale_of(hwnd, Some((wparam.0 & 0xFFFF) as u32));
+                // Pages are drawn anew in the new number of pixels.
+                app.pane.forget_bitmap();
                 // Full screen keeps to the monitor, not to its own size at the new scale.
                 let asked = *(lparam.0 as *const RECT);
                 let r = app.full.as_ref().and_then(|_| screen(MonitorFromRect(&asked, MONITOR_DEFAULTTONEAREST))).unwrap_or(asked);
@@ -2668,6 +2668,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     && (matches!(crate::panes::pointed(app).1, Hit::SideResize | Hit::PaneResize | Hit::HeaderEdge(_)) || matches!(app.drag, Drag::Sidebar { .. } | Drag::Panes { .. } | Drag::ColWidth { .. }))
                 {
                     SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
+                    return LRESULT(1);
+                }
+                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && matches!(app.hover, Hit::Preview(crate::preview::Part::Link(_))) {
+                    SetCursor(LoadCursorW(None, IDC_HAND).ok());
                     return LRESULT(1);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)

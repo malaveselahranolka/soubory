@@ -55,6 +55,17 @@ pub enum Font {
     Label(u8),
 }
 
+/// How a stretch of a text differs from the rest ([`Gfx::dressed_layout`]).
+#[derive(Clone)]
+pub enum Dress {
+    Strong,
+    Slanted,
+    Mono,
+    Under,
+    /// A brush of the device it is drawn on: the layout goes with the device ([`Canvas::ink`]).
+    Ink(ID2D1SolidColorBrush),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Align {
     Start,
@@ -303,10 +314,34 @@ impl Gfx {
 
     /// Wrapped text laid out once for many frames (a long file), and its height.
     pub fn text_layout(&self, text: &str, font: Font, width: f32) -> Option<(IDWriteTextLayout, f32)> {
-        let fmt = self.format(font, Align::Start, true);
+        self.dressed_layout(text, font, Align::Start, false, width, &[])
+    }
+
+    /// The same with stretches of it dressed otherwise.
+    /// `one`: a single line, cut at `width`. The stretches count UTF-16 units, as DirectWrite does.
+    pub fn dressed_layout(&self, text: &str, font: Font, align: Align, one: bool, width: f32, parts: &[(std::ops::Range<u32>, Dress)]) -> Option<(IDWriteTextLayout, f32)> {
+        let fmt = self.format(font, align, !one);
         let w: Vec<u16> = text.encode_utf16().collect();
         unsafe {
-            let layout = self.dwrite.CreateTextLayout(&w, &fmt, width, 10_000_000.0).ok()?;
+            let layout = self.dwrite.CreateTextLayout(&w, &fmt, width, if one { 100.0 } else { 10_000_000.0 }).ok()?;
+            if one {
+                layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).ok()?;
+            }
+            for (r, d) in parts {
+                let range = DWRITE_TEXT_RANGE { startPosition: r.start, length: r.end - r.start };
+                match d {
+                    Dress::Strong => layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, range),
+                    Dress::Slanted => layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range),
+                    Dress::Mono => {
+                        let fam: Vec<u16> = self.mono_family.encode_utf16().chain([0]).collect();
+                        // Its letters look larger than Segoe's of the same size.
+                        layout.SetFontFamilyName(PCWSTR(fam.as_ptr()), range).and_then(|_| layout.SetFontSize(fmt.GetFontSize() - 1.0, range))
+                    }
+                    Dress::Under => layout.SetUnderline(true, range),
+                    Dress::Ink(b) => layout.SetDrawingEffect(b, range),
+                }
+                .ok()?;
+            }
             let mut m = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut m).ok()?;
             Some((layout, m.height))
@@ -944,6 +979,10 @@ impl Canvas<'_> {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+    }
+
+    pub fn ink(&self, c: Color) -> Option<ID2D1SolidColorBrush> {
+        unsafe { self.dc.CreateSolidColorBrush(&c, None).ok() }
     }
 
     pub fn draw_layout(&mut self, l: &IDWriteTextLayout, x: f32, y: f32, c: Color) {

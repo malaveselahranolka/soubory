@@ -152,7 +152,9 @@ pub fn discard(owner: HWND, paths: Vec<PathBuf>, permanent: bool, after: After) 
 // ---- names ---------------------------------------------------------------------------------------
 
 /// Renames within the folder and never over another item; the shell and its windows are told.
+/// Not on the UI thread: fm's previews may have to let go of the item first.
 pub fn rename_raw(old: &Path, new: &Path) -> std::result::Result<(), HRESULT> {
+    let _away = crate::preview::let_go([old]);
     let (wo, wn) = (fsys::wide_path(old), fsys::wide_path(new));
     unsafe {
         MoveFileExW(PCWSTR(wo.as_ptr()), PCWSTR(wn.as_ptr()), MOVE_FILE_FLAGS(0)).map_err(|e| e.code())?;

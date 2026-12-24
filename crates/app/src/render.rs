@@ -6,6 +6,7 @@
 //! --progress run:42,own:30,prepare,pause,wait,ask,windows,cancel,open]`
 //! `--usage C:\x [--usage-files]` or `--usage-demo folders|files|measuring`: what takes up space.
 //! `--path C:\x --place home|shelf|dup` (debug builds): a place not built yet, with the folder's rows.
+//! `--quicklook file [--keys tab,ctrl+end] [--at 420,22]`: the inside of the Quick Look window instead.
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.
 //! `fm --render out.png --icons [--scale 1.25]` draws fm's own icons on light, dark and high contrast.
 //! `fm --render <dir> --brand` writes the app icon frames and the setup wizard's images (`brand.rs`).
@@ -239,6 +240,16 @@ pub fn cli(args: &[String]) -> i32 {
         app.prefs.up_btn = true;
         app.relayout();
     }
+    if let Some(f) = arg(args, "--quicklook") {
+        let mut at = arg(args, "--at").unwrap_or("").split(',').filter_map(|v| v.parse::<f32>().ok());
+        return match crate::quicklook::render(&mut app, &out, std::path::Path::new(f), arg(args, "--keys").unwrap_or(""), at.next().zip(at.next())) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("render failed: {e}");
+                1
+            }
+        };
+    }
     app.bars.forced = args.iter().any(|a| a == "--bars");
     app.side.bars.forced = app.bars.forced;
     if let Some(a) = arg(args, "--bar-hover") {
@@ -247,6 +258,7 @@ pub fn cli(args: &[String]) -> i32 {
             "side" => Area::Side,
             "across" => Area::Across,
             "preview" => Area::Preview,
+            "doc" => Area::Doc,
             _ => Area::Main,
         });
     }

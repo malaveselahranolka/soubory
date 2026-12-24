@@ -1,6 +1,6 @@
 //! Steps of `--dev-keys` for the address, search and tabs (scripts/dev): keys and text go to the
 //! field that has the focus in this thread, clicks through the window's own mouse handlers.
-//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `free?`, `objects`, `dpi:144[:same]`.
+//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `lost`, `look:glass:dark`, `free?`, `objects`, `dpi:144[:same]`.
 use super::*;
 
 fn key_named(k: &str) -> Option<VIRTUAL_KEY> {
@@ -16,10 +16,14 @@ fn key_named(k: &str) -> Option<VIRTUAL_KEY> {
         "right" => VK_RIGHT,
         "home" => VK_HOME,
         "end" => VK_END,
+        "pgup" => VK_PRIOR,
+        "pgdn" => VK_NEXT,
         "space" => VK_SPACE,
         "comma" => VK_OEM_COMMA,
+        "plus" => VK_ADD,
+        "minus" => VK_SUBTRACT,
         k if k.len() > 1 && k.starts_with('f') => VIRTUAL_KEY(0x6F + k[1..].parse::<u16>().ok()?),
-        k if k.len() == 1 => VIRTUAL_KEY(k.to_ascii_uppercase().as_bytes()[0] as u16),
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => VIRTUAL_KEY(k.to_ascii_uppercase().as_bytes()[0] as u16),
         _ => return None,
     })
 }
@@ -29,6 +33,42 @@ fn focused(app: &App) -> HWND {
     let f = unsafe { GetFocus() };
     let open = || EDITS.with(|e| e.borrow().iter().rev().find(|x| x.owner == app.hwnd).map(|x| x.hwnd));
     if f.is_invalid() { open().unwrap_or(app.hwnd) } else { f }
+}
+
+/// The key and whether Ctrl, Shift and Alt go with it.
+pub fn combo(keys: &str) -> Option<(VIRTUAL_KEY, bool, bool, bool)> {
+    let (m, k) = keys.rsplit_once('+').unwrap_or(("", keys));
+    Some((key_named(k)?, m.contains("ctrl"), m.contains("shift"), m.contains("alt")))
+}
+
+/// A key with its modifiers ("ctrl+end") to a window of fm's. False: no such key.
+pub fn press(to: HWND, keys: &str) -> bool {
+    let Some((vk, ctrl, shift, alt)) = combo(keys) else { return false };
+    unsafe {
+        // This thread's own key state, read by mods(); nothing is synthesized globally.
+        let mut old = [0u8; 256];
+        let _ = GetKeyboardState(&mut old);
+        let mut now = old;
+        for (on, v) in [(ctrl, VK_CONTROL), (shift, VK_SHIFT), (alt, VK_MENU)] {
+            now[v.0 as usize] = if on { 0x80 } else { 0 };
+        }
+        let _ = SetKeyboardState(&now);
+        let msg = if alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+        SendMessageW(to, msg, Some(WPARAM(vk.0 as usize)), Some(LPARAM(1)));
+        let _ = SetKeyboardState(&old);
+    }
+    true
+}
+
+/// `--dev-look glass,dark` and the step `look:glass:dark`.
+pub(super) fn look(app: &mut App, l: &str) {
+    use crate::theme::{Clarity, Look, Shade};
+    let has = |s: &str| l.split([',', ':']).any(|x| x == s);
+    crate::prefs::change(app, |p| {
+        p.style.look = if has("glass") { Look::Glass } else { Look::Classic };
+        p.style.shade = if has("dark") { Shade::Dark } else if has("light") { Shade::Light } else { Shade::System };
+        p.style.clarity = if has("calm") { Clarity::Calm } else if has("clear") { Clarity::Clear } else { Clarity::Balanced };
+    });
 }
 
 /// True when the step was one of these.
@@ -54,21 +94,7 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     let from = |v: f32, all: f32| if v < 0.0 { all + v } else { v };
     let point = |s: &str| s.split_once(':').and_then(|(x, y)| Some((from(x.parse().ok()?, w), from(y.parse().ok()?, h))));
     if let Some(combo) = step.strip_prefix("edit:") {
-        let (m, k) = combo.rsplit_once('+').unwrap_or(("", combo));
-        let Some(vk) = key_named(k) else { return true };
-        unsafe {
-            // This thread's own key state, read by mods(); nothing is synthesized globally.
-            let mut old = [0u8; 256];
-            let _ = GetKeyboardState(&mut old);
-            let mut now = old;
-            for (name, v) in [("ctrl", VK_CONTROL), ("shift", VK_SHIFT), ("alt", VK_MENU)] {
-                now[v.0 as usize] = if m.contains(name) { 0x80 } else { 0 };
-            }
-            let _ = SetKeyboardState(&now);
-            let msg = if m.contains("alt") { WM_SYSKEYDOWN } else { WM_KEYDOWN };
-            SendMessageW(focused(app), msg, Some(WPARAM(vk.0 as usize)), Some(LPARAM(1)));
-            let _ = SetKeyboardState(&old);
-        }
+        press(focused(app), combo);
     } else if let Some(t) = step.strip_prefix("text:") {
         let w = wide(t);
         unsafe {
@@ -111,6 +137,12 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             let _ = unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None) };
             *log += &format!("free shown {:?} free {}\n", crate::facts::free_in(d).map(crate::fsys::format_size), crate::fsys::format_size(free));
         }
+    } else if let Some(l) = step.strip_prefix("look:") {
+        look(app, l);
+    } else if step == "lost" {
+        // The graphics device is gone while a file is previewed.
+        drop_device(app);
+        app.invalidate();
     } else if step == "overview" {
         crate::usage::toggle(app);
     } else if let (true, Some(s)) = (cfg!(debug_assertions), step.strip_prefix("place:")) {
