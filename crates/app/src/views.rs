@@ -210,7 +210,7 @@ pub fn panes_answered(app: &mut App) {
 /// The room the preview beside the active column takes at least. With two panes it is content with
 /// less, and where not even that is left there is none instead of a cut strip of it.
 fn preview_min(app: &App) -> f32 {
-    const PANES: f32 = 250.0;
+    const PANES: f32 = 200.0;
     match app.lay.body.w - COL_W {
         _ if !crate::panes::both(app) => 300.0,
         w if w < PANES => 0.0,
@@ -585,7 +585,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
         }
         c.vline(rx + COL_W, b.y, b.b(), t.edge);
-    } else if let Some(f) = app.tab().sel.focus.filter(|&f| app.tab().sel.count() == 1 && app.tab().sel.is(f)) {
+    } else if let Some(f) = app.tab().sel.focus.filter(|&f| app.tab().sel.count() == 1 && app.tab().sel.is(f) && preview_min(app) > 0.0) {
         let e = app.tab().entries[f].clone();
         let path = app.tab().path_of(f);
         let r = Rect::new(rx, b.y, preview_w(app).max(b.r() - rx), b.h);
