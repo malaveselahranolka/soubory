@@ -182,7 +182,7 @@ pub const STUCK: &str = "Náhled neodpovídá. Soubor můžete otevřít v jeho 
 /// The reason when [`hold`] refuses. It ends the attempts: they begin anew after the operation.
 pub const BUSY: &str = "Se souborem se právě pracuje.";
 /// It was renamed, moved or deleted, and nothing else is selected now.
-const GONE: &str = "Soubor tu už není.";
+pub const GONE: &str = "Soubor tu už není.";
 pub const EMPTY: &str = "Soubor je prázdný.";
 pub const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
@@ -461,6 +461,9 @@ impl Preview {
         }
         self.way = None;
         self.content = std::mem::replace(&mut self.why, Content::Icon);
+        if self.why() == Some(GONE) {
+            self.missing = Some(hold::missing(&self.path));
+        }
     }
 
     /// Takes what a way brought. True when it failed: its reason is kept, if it says more than
@@ -471,11 +474,11 @@ impl Preview {
         }
         let failed = m.content.failed();
         if let Some(n) = failed {
-            let busy = matches!(&m.content, Content::Cannot(why) if why == BUSY);
-            if busy {
+            let last = matches!(&m.content, Content::Cannot(why) if why == BUSY || why == GONE);
+            if last {
                 self.left.clear();
             }
-            if busy || Some(n) > self.why.failed() {
+            if last || Some(n) > self.why.failed() {
                 self.why = m.content;
             }
             (self.pages, self.player) = (None, None);
@@ -1584,10 +1587,10 @@ pub(crate) mod tests {
         let mut p = quick("a.fmhung", 9);
         p.start();
         assert_eq!(p.why(), Some(STUCK));
-        // The pages have a reason, the handler after them has none.
+        // The pages find no file: no handler is asked for it, undo may bring it back.
         let mut p = quick("není tu.pdf", 9);
         p.start();
-        assert!(p.pages.is_none() && p.why().is_some_and(|w| w.starts_with("Soubor nelze přečíst: ")));
+        assert!(p.pages.is_none() && p.why() == Some(GONE) && p.missing.is_some());
         // Only the password would help: the handler does not get its turn.
         (p.left, p.pages) = (vec![Way::Handler], Some(Pages::open(job("není tu.pdf".into()), true).0));
         p.accept(Arrived { id: p.id, generation: p.generation, what: What::Page(crate::pdf::Answer::locked()) });

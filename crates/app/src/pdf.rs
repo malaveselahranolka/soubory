@@ -684,7 +684,7 @@ fn log(what: &str) {
 }
 
 fn lend(child: &Child, job: &Job, known: &mut Option<(u64, u64)>) -> Result<crate::helper::Lent, Fault> {
-    let unread = |e: &std::io::Error| Fault::Why(said(preview::unread(e)));
+    let unread = |e: &std::io::Error| Fault::Why(if e.kind() == std::io::ErrorKind::NotFound { preview::GONE.into() } else { said(preview::unread(e)) });
     let (size, date) = match *known {
         Some(k) => k,
         // Not the list's: that one may come from the index, or have none.
@@ -993,7 +993,7 @@ mod tests {
         std::fs::remove_file(&p.job.path).unwrap();
         p.busy = None;
         p.frame(2);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Failed(why)) if why.starts_with("Soubor nelze přečíst: ")));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Failed(why)) if why == preview::GONE));
     }
 
     fn kill(p: &Pages) {
@@ -1046,6 +1046,14 @@ mod tests {
             let (_p, rx) = start(&job(d.file(name, &b)));
             assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Failed(why)) if why == want), "{name}");
         }
+        // Moved away after its first page was drawn: that is no error of reading, undo brings it back.
+        let f = d.file("pryč.pdf", &many(3));
+        let (mut p, rx) = start(&job(f.clone()));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Sizes(_))));
+        std::fs::remove_file(&f).unwrap();
+        p.seen = vec![seen(2)];
+        p.ask(2..3);
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Failed(why)) if why == preview::GONE));
         let why = |status, code: i32| if let Got::Failed(why) = refused(status, &code.to_le_bytes()) { why } else { String::new() };
         assert!(matches!(refused(engine::PASSWORD, &[]), Got::Locked) && why(engine::ENCRYPTED, 0) == PASSWORD);
         assert!(why(engine::UNREAD, 21).starts_with("Soubor nelze přečíst: "));
