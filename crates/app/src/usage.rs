@@ -416,7 +416,7 @@ fn halt(t: &mut Tab) {
 
 /// The drive is about to be removed: nothing here holds it or knows it any more.
 pub fn leave_drive(t: &mut Tab, root: &str) {
-    if place(t).is_some_and(|(d, _)| fsys::root_key(&d).as_deref() == Some(root)) {
+    if crate::views::places(t).any(|l| matches!(l, Loc::Usage { dir, .. } if fsys::root_key(dir).as_deref() == Some(root))) {
         halt(t);
     }
 }

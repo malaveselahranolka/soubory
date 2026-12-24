@@ -91,6 +91,11 @@ fn panes_mut(t: &mut crate::app::Tab) -> impl Iterator<Item = &mut Pane> {
     t.cols_left.iter_mut().chain(t.col_right.as_mut())
 }
 
+/// What the tab shows: its place, and in Columns the one a folder was opened from.
+pub fn places(t: &crate::app::Tab) -> impl Iterator<Item = &Loc> {
+    std::iter::once(&t.loc).chain(t.cols_left.iter().filter_map(|p| p.place.as_ref()))
+}
+
 /// The folders to the left of the active column, for a chain built anew.
 pub fn left_dirs(t: &crate::app::Tab) -> Vec<PathBuf> {
     t.cols_left.iter().filter(|p| p.place.is_none()).map(|p| p.dir.clone()).collect()
@@ -325,7 +330,7 @@ fn take_active(app: &mut App) -> Pane {
     let t = app.tab_mut();
     let place = Some(t.loc.clone()).filter(|l| l.folder().is_none());
     // The answer for a place goes to a tab that is there: asked for again on the way back.
-    let asked = place.is_some() && t.req.take().is_some_and(|r| r.id != 0);
+    let asked = place.is_some() && (t.req.take().is_some_and(|r| r.id != 0) | std::mem::take(&mut t.stale));
     Pane {
         dir: t.dir(),
         place,
@@ -377,8 +382,10 @@ fn set_active(app: &mut App, p: Pane) {
     }
     crate::win::watch_current(app);
     crate::search::request_sizes(app);
-    // Not asked for yet (keys faster than SKIM), or changed a moment ago.
-    if p.due && p.req == 0 {
+    if p.place.is_some() {
+        crate::search::returned(app, p.due);
+    } else if p.due && p.req == 0 {
+        // Not asked for yet (keys faster than SKIM), or changed a moment ago.
         app.reload(None);
     }
 }

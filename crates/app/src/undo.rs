@@ -275,7 +275,7 @@ fn refresh(a: &mut App) {
         if t.loc.lists_paths() {
             if k == cur && !busy { now = true } else { t.stale = true }
         }
-        t.cols_left.iter_mut().filter(|p| p.place.as_ref().is_some_and(crate::app::Loc::lists_paths)).for_each(|p| p.due = true);
+        t.cols_left.iter_mut().filter(|p| p.place.is_some()).for_each(|p| p.due = true);
     }
     if now {
         a.reload(None);
@@ -753,6 +753,43 @@ mod tests {
             d.extend(u.to_le_bytes());
         }
         d
+    }
+
+    /// The column of a place does not keep what fm removed while a folder was open beside it.
+    #[test]
+    fn a_place_beside_an_open_folder_is_up_to_date_on_the_way_back() {
+        use crate::app::{Loc, View};
+        let d = std::env::temp_dir().join(format!("fm-undo-leftplace-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("a")).unwrap();
+        for (n, len) in [(r"a\in.bin", 5000), ("smazat.txt", 3000), ("c.bin", 1000)] {
+            std::fs::write(d.join(n), vec![1; len]).unwrap();
+        }
+        let hit = |n: &str| crate::fsys::Entry { is_dir: n == "a", full: Some(d.join(n)), ..crate::app::tests::test_entry(n) };
+        for loc in [Loc::Usage { dir: d.clone(), files: false }, Loc::Search { text: "smazat".into(), scope: Some(d.clone()) }] {
+            std::fs::write(d.join("smazat.txt"), vec![1; 3000]).unwrap();
+            let mut app = App::new(loc.clone());
+            app.offscreen = true;
+            app.tab_mut().view = View::Columns;
+            app.reload(None);
+            let search = matches!(loc, Loc::Search { .. });
+            if search {
+                assert_eq!(app.tab().entries.iter().map(|e| &*e.name).collect::<Vec<_>>(), ["smazat.txt"]);
+                app.tab_mut().entries.push(hit("a"));
+                app.tab_mut().sel = crate::sel::Selection::new(2);
+            }
+            let a = app.tab().entries.iter().position(|e| e.name == "a").unwrap();
+            app.tab_mut().sel.select_only(a);
+            crate::views::sync_columns(&mut app);
+            assert!(crate::views::column_right(&mut app, true));
+            std::fs::remove_file(d.join("smazat.txt")).unwrap();
+            crate::usage::changed(&Report { nuked: vec![d.join("smazat.txt")], ..Default::default() });
+            refresh(&mut app);
+            assert_eq!((app.tab().loc.clone(), app.tab().entries.len()), (Loc::Folder(d.join("a")), 1));
+            assert!(crate::views::column_left(&mut app));
+            assert_eq!(app.tab().loc, loc);
+            assert!(app.tab().entries.iter().all(|e| e.name != "smazat.txt") && (search || app.tab().entries.len() == 2), "{loc:?}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// Its window closed meanwhile: the one that has the operation now says what did not go back.

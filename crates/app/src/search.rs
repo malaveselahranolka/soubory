@@ -549,7 +549,8 @@ fn clean_up(a: &mut App) {
         rerun_soon();
     }
     let Some(r) = a.tab().find.running.as_ref().filter(|r| r.walk.as_ref().is_some_and(|w| w.progress.done)) else { return };
-    let (generation, paths) = (r.generation, a.tab().entries.iter().filter_map(|e| e.full.clone()).collect::<Vec<_>>());
+    let found = r.walk.iter().flat_map(|w| &w.found);
+    let (generation, paths) = (r.generation, found.filter_map(|e| e.full.clone()).collect::<Vec<_>>());
     let gone = move || paths.into_iter().filter(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)).collect::<HashSet<_>>();
     crate::bg::run(a, gone, move |a, gone| {
         crate::panes::each_shown(a, |a| {
@@ -886,8 +887,8 @@ pub fn stop_walks_on(root: &str) {
 }
 
 fn stop_walk(t: &mut Tab, root: &str) {
-    let Loc::Search { scope: Some(s), .. } = &t.loc else { return };
-    if fsys::root_key(s).as_deref() != Some(root) {
+    let Some(s) = crate::views::places(t).find_map(|l| if let Loc::Search { scope, .. } = l { scope.clone() } else { None }) else { return };
+    if fsys::root_key(&s).as_deref() != Some(root) {
         return;
     }
     if let Some(r) = &mut t.find.running
@@ -1079,8 +1080,8 @@ fn take(app: &mut App, reply: &mut Option<Reply>) {
                 app.invalidate();
             }
         }
-        // A hidden tab asks again when it is shown.
-        Results::Index(..) if !shown => {}
+        // A hidden tab asks again when it is shown, a column when it is the active one again.
+        Results::Index(..) if !shown || !matches!(app.tabs[k].loc, Loc::Search { .. }) => {}
         // Never replace the list under a press, drag or open rename field: the drag, click
         // or rename would act on whatever moved into that row. flush_deferred runs it again.
         Results::Index(..) if app.busy() => ST.with(|s| {
@@ -1112,9 +1113,10 @@ fn take(app: &mut App, reply: &mut Option<Reply>) {
     }
 }
 
-/// Brings the list up to what the shown tab's walk has found.
+/// Brings the list up to what the shown tab's walk has found. In Columns the rows may be those of a
+/// folder that was opened from it: they are never touched.
 pub fn show_walk(app: &mut App) {
-    if app.busy() {
+    if app.busy() || !matches!(app.tab().loc, Loc::Search { .. }) {
         return;
     }
     let Some(w) = app.tab_mut().find.running.as_mut().and_then(|r| r.walk.as_mut()).filter(|w| w.fresh) else { return };
@@ -1127,7 +1129,23 @@ pub fn show_walk(app: &mut App) {
 
 /// The tab's walk goes on (or is done) while it is hidden: showing it must not start it again.
 pub fn keeps(t: &Tab) -> bool {
-    t.find.running.as_ref().is_some_and(|r| r.walk.is_some())
+    matches!(t.loc, Loc::Search { .. }) && t.find.running.as_ref().is_some_and(|r| r.walk.is_some())
+}
+
+/// The column of a place is the active one again: nobody told it what changed meanwhile. Its rows
+/// wait until the press that came here is over, which goes by their numbers. `due`: something did.
+pub fn returned(app: &mut App, due: bool) {
+    let t = app.tab_mut();
+    if keeps(t) {
+        // In the order of now.
+        t.find.running.as_mut().and_then(|r| r.walk.as_mut()).unwrap().fresh |= due;
+    } else {
+        t.stale |= due || matches!(t.loc, Loc::Search { .. } | Loc::Usage { .. } | Loc::Shell { .. } | Loc::Tag(_));
+    }
+    crate::bg::run(app, || (), |a, ()| a.flush_deferred());
+    if due {
+        clean_up(app);
+    }
 }
 
 /// "2 000 z 48 312" when more matches than the list holds.
@@ -1403,6 +1421,53 @@ mod tests {
         assert_eq!(app.tab().focused_name().as_deref(), Some("soubor12"));
     }
 
+    /// In Columns a folder that was found opens beside the hits, while the search goes on.
+    #[test]
+    fn what_a_search_finds_never_replaces_the_rows_of_an_open_folder() {
+        let (mut app, d) = crate::panes::tests::real("walkcol");
+        let hit = |n: &str| Entry { is_dir: true, full: Some(d.join(n)), ..crate::app::tests::test_entry(n) };
+        let search = |app: &mut App, generation, walk| {
+            let t = app.tab_mut();
+            (t.view, t.loc) = (View::Columns, Loc::Search { text: "a".into(), scope: Some(d.clone()) });
+            t.find.running = Some(Running { token: CancelToken::new(), generation, walk });
+        };
+        let came = |app: &mut App, v: Vec<Entry>, done| take(app, &mut Some(Reply { generation: u64::MAX, kind: Results::Walk(v, Progress { done, ..Default::default() }) }));
+        let rows = |app: &App| app.tab().entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let into_a = |app: &mut App| {
+            let k = app.tab().entries.iter().position(|e| e.name == "a").unwrap();
+            app.tab_mut().sel.select_only(k);
+            crate::views::sync_columns(app);
+            assert!(crate::views::column_right(app, true));
+            assert_eq!(app.tab().loc, Loc::Folder(d.join("a")));
+        };
+        search(&mut app, u64::MAX, Some(Walk::default()));
+        came(&mut app, vec![hit("a")], false);
+        into_a(&mut app);
+        came(&mut app, vec![hit("b"), hit("c")], false);
+        assert_eq!(rows(&app), ["a0.txt", "a1.txt", "a2.txt"]);
+        // Shown again after another tab: the folder is listed, the search is not in its place.
+        std::fs::remove_file(d.join("a/a0.txt")).unwrap();
+        app.bring_up();
+        assert_eq!(rows(&app), ["a1.txt", "a2.txt"]);
+        came(&mut app, Vec::new(), true);
+        // "c" was never there; fm finds that out after an operation.
+        after_operation(&mut app);
+        assert_eq!(rows(&app), ["a1.txt", "a2.txt"]);
+        assert!(crate::views::column_left(&mut app));
+        assert_eq!((rows(&app), app.tab().focused_name().as_deref()), (["a", "b"].map(String::from).to_vec(), Some("a")));
+        assert_eq!(app.tab().find.running.as_ref().unwrap().generation, u64::MAX, "not walked again");
+        // The answer of the index comes too late for the same reason.
+        into_a(&mut app);
+        app.tab_mut().find.running = Some(Running { token: CancelToken::new(), generation: u64::MAX, walk: None });
+        let found = Found { hits: vec![fm_index::win::service::Hit { path: r"X:\1".into(), name: "1".into(), is_dir: false, size: 1, mtime: 1, attrs: 0x20 }], total: 1, covered: true };
+        take(&mut app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default()) }));
+        assert_eq!(rows(&app), ["a1.txt", "a2.txt"]);
+        // It is asked again on the way back.
+        assert!(crate::views::column_left(&mut app));
+        assert_eq!(rows(&app), ["a"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// What the field does in the places to come: „Domů“ searches the computer, like "Tento počítač".
     #[test]
     fn places_to_come_are_narrowed_or_searched_from() {
@@ -1422,6 +1487,10 @@ mod tests {
         let mut t = Tab::new(Loc::Search { text: "a".into(), scope: Some(r"X:\a".into()) }, View::List);
         let token = CancelToken::new();
         t.find.running = Some(Running { token: token.clone(), generation: 99, walk: Some(Walk::default()) });
+        // A folder that was found is open beside it.
+        let search = std::mem::replace(&mut t.loc, Loc::Folder(r"X:\a\b".into()));
+        t.cols_left.push(crate::views::Pane::new("".into()));
+        t.cols_left[0].place = Some(search);
         stop_walk(&mut t, r"Y:\");
         assert!(walking(&t) && !token.is_cancelled());
         stop_walk(&mut t, r"X:\");
