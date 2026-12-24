@@ -517,7 +517,7 @@ pub fn running() -> bool {
 /// use.
 pub fn put_here(app: &mut App, moving: bool) {
     let paths = paths();
-    if app.pick.is_some() || app.offscreen {
+    if app.pick.is_some() {
         return;
     }
     if paths.is_empty() {

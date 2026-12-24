@@ -156,3 +156,117 @@ fn a_missing_item_stays_and_comes_back() {
     b.app.reload(None);
     assert_eq!(rows(&b.app)[0].1, false);
 }
+
+/// „Přesunout sem“ or „Kopírovat sem“ with this folder open.
+fn put(b: &mut Bench, dir: &str, moving: bool) -> String {
+    std::fs::create_dir_all(b.p(dir)).unwrap();
+    b.app.go(Loc::Folder(b.p(dir)));
+    b.app.reload(None);
+    shelf::put_here(&mut b.app, moving);
+    b.app.reload(None);
+    b.note()
+}
+
+/// Two files and two folders of the same names from two folders: all of them arrive, nothing asks,
+/// and the shelf agrees with the disk after each undo and redo.
+#[test]
+fn a_move_from_the_shelf_and_back_again_and_again() {
+    let mut b = Bench::new("shelf-move");
+    for f in ["a/1.txt", "b/1.txt", "a/S/in.txt", "b/S/in.txt", "a/T/x.txt"] {
+        b.w(f, &format!("z {f}"));
+    }
+    std::fs::create_dir_all(b.p("cíl")).unwrap();
+    // One of them lies in a folder that goes too.
+    shelve(&mut b, &["b/1.txt", "a/S", "a/1.txt", "b/S", "a/T/x.txt", "a/T"]);
+    let (before, all) = (b.tree(), shelf::paths());
+    put(&mut b, "cíl", true);
+    let moved = b.tree();
+    assert_eq!(moved, ["a/", "b/", "cíl/", "cíl/1 (2).txt=z a/1.txt", "cíl/1.txt=z b/1.txt", "cíl/S (2)/", "cíl/S (2)/in.txt=z b/S/in.txt", "cíl/S/", "cíl/S/in.txt=z a/S/in.txt", "cíl/T/", "cíl/T/x.txt=z a/T/x.txt"]);
+    assert_eq!((shelf::count(), shelf::running()), (0, false));
+    for _ in 0..3 {
+        b.undo();
+        assert_eq!((b.tree(), shelf::paths()), (before.clone(), all.clone()));
+        b.redo();
+        assert_eq!((b.tree(), shelf::count()), (moved.clone(), 0));
+    }
+    // Put on the shelf again where it is now: an undo of the move takes the file, and the shelf
+    // follows it home, without a second row for it.
+    shelve(&mut b, &["cíl/1.txt"]);
+    b.undo();
+    assert_eq!((b.tree(), shelf::count()), (before, all.len()));
+    assert!(shelf::paths().iter().all(|p| p.exists()));
+}
+
+/// Copies leave the shelf as it is; so do their undo and redo.
+#[test]
+fn a_copy_from_the_shelf_keeps_everything_on_it() {
+    let mut b = Bench::new("shelf-copy");
+    b.w("a/1.txt", "a");
+    b.w("b/1.txt", "b");
+    b.w("cíl/2.txt", "c");
+    b.w("a/S/in.txt", "in");
+    // The folder and what is in it both go: the user asked for both.
+    shelve(&mut b, &["a/1.txt", "b/1.txt", "cíl/2.txt", "a/S", "a/S/in.txt"]);
+    let (before, all) = (b.tree(), shelf::paths());
+    put(&mut b, "cíl", false);
+    let copied = b.tree();
+    let made: Vec<_> = copied.iter().filter(|l| !before.contains(l)).cloned().collect();
+    assert_eq!(made, ["cíl/1 (2).txt=b", "cíl/1.txt=a", "cíl/2 - kopie.txt=c", "cíl/S/", "cíl/S/in.txt=in", "cíl/in.txt=in"]);
+    assert_eq!(shelf::paths(), all);
+    b.undo();
+    assert_eq!((b.tree(), shelf::paths()), (before, all.clone()));
+    b.redo();
+    assert_eq!((b.tree(), shelf::paths()), (copied, all));
+}
+
+/// Cancelled in the middle, or failed: what was not moved is still on the shelf, and nothing else.
+#[test]
+fn what_was_not_moved_stays_on_the_shelf() {
+    let mut b = Bench::new("shelf-cancel");
+    let files: Vec<String> = (0..30).map(|i| format!("a/{i:02}.txt")).collect();
+    files.iter().for_each(|f| {
+        b.w(f, f);
+    });
+    shelve(&mut b, &files.iter().map(|f| f.as_str()).collect::<Vec<_>>());
+    crate::progress::tests::cancel_next(|done, _| done >= 5);
+    put(&mut b, "cíl", true);
+    let there = |b: &Bench, d: &str| std::fs::read_dir(b.p(d)).unwrap().count();
+    let left = there(&b, "a");
+    assert!((1..30).contains(&left), "{left}");
+    assert_eq!((shelf::count(), there(&b, "cíl")), (left, 30 - left));
+    assert!(shelf::paths().iter().all(|p| p.parent() == Some(&b.p("a")) && p.exists()));
+    b.undo();
+    assert_eq!((shelf::paths(), there(&b, "a")), (files.iter().map(|f| b.p(f)).collect::<Vec<_>>(), 30));
+    // One that is not there fails and stays; the others go.
+    std::fs::remove_file(b.p("a/03.txt")).unwrap();
+    put(&mut b, "cíl2", true);
+    assert_eq!((names(), there(&b, "cíl2")), (vec!["03.txt".into()], 29));
+}
+
+#[test]
+fn where_the_shelf_goes_and_where_not() {
+    let mut b = Bench::new("shelf-here");
+    assert!(put(&mut b, "a", false).starts_with("Polička je prázdná."));
+    b.w("a/1.txt", "1");
+    b.w("a/2.txt", "2");
+    b.w("b/3.txt", "3");
+    shelve(&mut b, &["a/1.txt", "a/2.txt"]);
+    let before = b.tree();
+    assert_eq!(put(&mut b, "a", true), "Položky z poličky už v této složce jsou.");
+    b.app.go(Loc::Shelf);
+    for moving in [false, true] {
+        shelf::put_here(&mut b.app, moving);
+        assert_eq!(b.note(), "Nejdřív otevřete složku, kam se to má dát.");
+    }
+    assert_eq!((b.tree(), shelf::count(), crate::undo::next(true)), (before, 2, None));
+    // Only what lies elsewhere has a way to go; what is here already stays on the shelf.
+    shelve(&mut b, &["b/3.txt"]);
+    put(&mut b, "a", true);
+    assert_eq!((names(), b.p("a/3.txt").exists()), (vec!["1.txt".into(), "2.txt".into()], true));
+    // The bar's menu says the same as its buttons.
+    b.app.go(Loc::Shelf);
+    shelf_menu(&mut b.app, POINT::default());
+    let menu = menudev::log();
+    let rows: Vec<_> = menu.lines().map(|l| (l.split(" [").next().unwrap(), l.contains("šedá"))).collect();
+    assert_eq!(rows, [("Kopírovat sem | Ctrl+Shift+V", true), ("Přesunout sem", true), ("---", false), ("Zobrazit poličku", false), ("Vyprázdnit poličku", false)]);
+}

@@ -85,13 +85,19 @@ fn a_cancel_names_the_file_that_was_being_replaced() {
     assert_eq!(last_word(&op, &r).as_deref(), Some("Zrušeno: zkouška."));
 }
 
-/// `f` as the work of an operation, for the tests of what lies below: whether the engine reported to
-/// fm, and the result. `cancel` says at a report (done and total items) whether the user cancels.
-pub fn as_operation(cancel: impl Fn(u64, u64) -> bool + Send + 'static, f: impl FnOnce(HWND) -> Report + Send + 'static) -> (bool, Report) {
+/// The user cancels the next operation started on this thread at the first report (done and total
+/// items) for which `cancel` says so.
+pub fn cancel_next(cancel: impl Fn(u64, u64) -> bool + Send + 'static) {
     hook_next(move |o| {
         let mut s = o.lock();
         s.cancel |= s.phase == Phase::Running && cancel(s.items.0, s.items.1);
     });
+}
+
+/// `f` as the work of an operation, for the tests of what lies below: whether the engine reported to
+/// fm, and the result. `cancel` as in [`cancel_next`].
+pub fn as_operation(cancel: impl Fn(u64, u64) -> bool + Send + 'static, f: impl FnOnce(HWND) -> Report + Send + 'static) -> (bool, Report) {
+    cancel_next(cancel);
     let op = begin(HWND::default(), "zkouška".into(), None, Plan::default());
     let its = op.clone();
     let r = std::thread::spawn(move || {
