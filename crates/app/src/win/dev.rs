@@ -71,17 +71,33 @@ pub(super) fn look(app: &mut App, l: &str) {
     });
 }
 
-/// "home", "shelf", "dup": a place that is not built yet, listing what is in the open folder, in two
-/// groups where it has them. The only way there (debug builds; also `--render --place`).
+/// `3;X:\\a.txt`: puts the first three rows and this path on the shelf (the step `shelve:`, also
+/// `--render --shelf`).
+pub fn shelve(app: &mut App, what: &str) {
+    let mut v = Vec::new();
+    for s in what.split(';') {
+        match s.parse::<usize>() {
+            Ok(n) => v.extend((0..n.min(app.tab().entries.len())).map(|i| app.tab().path_of(i))),
+            _ => v.push(PathBuf::from(s)),
+        }
+    }
+    let n = v.len();
+    crate::shelf::add(app, v, n);
+}
+
+/// "home", "dup": a place that is not built yet, listing what is in the open folder, in two groups
+/// where it has them. The only way there (debug builds; also `--render --place`). "shelf" goes there.
 pub fn place(app: &mut App, s: &str) {
+    if s == "shelf" {
+        return app.go(Loc::Shelf);
+    }
     let dir = app.tab().dir();
     let mut v = app.tab().entries.clone();
     v.iter_mut().for_each(|e| e.full = Some(e.path_in(&dir)));
     let of = v.iter().map(|e| (e.path_in(&dir), !e.is_dir as usize)).collect();
     app.go(match s {
         "dup" => Loc::Duplicates(dir),
-        "home" => Loc::Home,
-        _ => Loc::Shelf,
+        _ => Loc::Home,
     });
     app.tab_mut().given = crate::groups::Given { labels: vec!["Složky".into(), "Nedávné soubory".into()], of };
     app.fill(v);
@@ -146,6 +162,10 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         crate::usage::toggle(app);
     } else if let (true, Some(s)) = (cfg!(debug_assertions), step.strip_prefix("place:")) {
         place(app, s);
+    } else if let Some(s) = step.strip_prefix("shelve:") {
+        shelve(app, s);
+    } else if step == "shelf?" {
+        *log += &format!("shelf {:?} note {:?}\n", crate::shelf::paths(), app.status_note.as_ref().map(|n| n.text.clone()));
     } else if step == "usage" {
         *log += &crate::usage::dump(app);
     } else if step == "objects" {

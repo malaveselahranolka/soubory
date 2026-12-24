@@ -763,6 +763,7 @@ impl App {
             (VK_K, true, false, false) => crate::palette::open(self),
             (VK_K, true, true, false) => panes::send(self, false),
             (VK_M, true, true, false) => panes::send(self, true),
+            (VK_O, true, true, false) => crate::shelf::add_selection(self),
             (VK_OEM_COMMA, true, false, false) => crate::settings::open(self),
             (VK_F5, false, false, false) | (VK_R, true, false, false) => {
                 self.ask_again();

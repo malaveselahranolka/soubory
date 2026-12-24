@@ -166,7 +166,12 @@ pub struct Entry {
 impl Entry {
     /// Files always; a folder once the index has reported it (or when it carries a size).
     pub fn size_known(&self) -> bool {
-        !self.is_dir || self.sized || self.size > 0
+        !self.missing() && (!self.is_dir || self.sized || self.size > 0)
+    }
+    /// A row of [`entries_kept`] with nothing at its path now: its drive may be unplugged. (No item
+    /// on a disk is without attributes, and only folders are `sized`.)
+    pub fn missing(&self) -> bool {
+        self.attrs == 0 && self.sized
     }
     pub fn ext(&self) -> &str {
         if self.is_dir {
@@ -272,6 +277,21 @@ pub fn entry_of(p: &Path) -> Option<Entry> {
 /// does not answer within ANSWER_FOR gives what it said last time (at worst just the names).
 /// When it answers after all and that changes the list, WM_APP_KNOWN (KNOWN_ITEMS) tells.
 pub fn entries_of(paths: Vec<PathBuf>) -> Vec<Entry> {
+    seen_of(paths).into_iter().filter_map(|(p, s)| match s {
+        Some(Seen::There(e)) => Some(e),
+        Some(Seen::Gone) => None,
+        _ => Some(bare_entry(&p)),
+    }).collect()
+}
+
+/// The same for a list that loses nothing by itself: what is not there, or does not answer, stays as
+/// a row that says so ([`Entry::missing`]).
+pub fn entries_kept(paths: Vec<PathBuf>) -> Vec<Entry> {
+    seen_of(paths).into_iter().map(|(p, s)| if let Some(Seen::There(e)) = s { e } else { Entry { sized: true, ..bare_entry(&p) } }).collect()
+}
+
+/// What is known of each path after the wait.
+fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
     const ANSWER_FOR: Duration = Duration::from_secs(2);
     static LAST: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
     // Drives and shares being asked: a dead server is not asked by a second thread meanwhile.
@@ -320,12 +340,10 @@ pub fn entries_of(paths: Vec<PathBuf>) -> Vec<Entry> {
         *late.lock().unwrap() = true;
     }
     let last = LAST.lock().unwrap();
-    let entry = |p: PathBuf| match last.get(&p) {
-        Some(Seen::There(e)) => Some(e.clone()),
-        Some(Seen::Gone) => None,
-        _ => Some(bare_entry(&p)),
-    };
-    paths.into_iter().filter_map(entry).collect()
+    paths.into_iter().map(|p| {
+        let seen = last.get(&p).cloned();
+        (p, seen)
+    }).collect()
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -553,6 +571,9 @@ thread_local! {
 
 /// Localized type name ("Dokument PDF", "Složka souborů"), cached per extension.
 pub fn kind_name(e: &Entry) -> String {
+    if e.missing() {
+        return "Nenalezeno".into();
+    }
     let key = if e.is_dir {
         "\u{1}dir".to_string()
     } else {

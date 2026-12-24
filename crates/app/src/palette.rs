@@ -54,7 +54,11 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Kopírovat do druhého panelu", "Ctrl+Shift+K", Act::Own(cmd::PANE_COPY)),
     ("Přesunout do druhého panelu", "Ctrl+Shift+M", Act::Own(cmd::PANE_MOVE)),
     ("Přejmenovat", "F2", Act::F(crate::win::begin_rename)),
-    ("Přesunout do koše", "Delete", Act::F(|a| crate::shell::delete(a, false))),
+    (TO_BIN, "Delete", Act::F(|a| if a.tab().loc == Loc::Shelf { crate::shelf::recycle_selection(a) } else { crate::shell::delete(a, false) })),
+    ("Odložit na poličku", "Ctrl+Shift+O", Act::F(crate::shelf::add_selection)),
+    (UNSHELVE, "Delete", Act::F(crate::shelf::remove_selection)),
+    ("Zobrazit poličku", "", Act::F(crate::shelf::show)),
+    ("Vyprázdnit poličku", "", Act::F(crate::shelf::empty)),
     ("Rychlý náhled", "Mezerník", Act::F(crate::quicklook::toggle)),
     ("Vlastnosti", "Alt+Enter", Act::F(crate::shell::properties)),
     ("Kopírovat cestu", "Ctrl+Shift+C", Act::F(crate::shell::copy_path)),
@@ -116,18 +120,26 @@ const COMMANDS: &[(&str, &str, Act)] = &[
 ];
 
 const USAGE: &str = "Co zabírá místo";
+const TO_BIN: &str = "Přesunout do koše";
+const UNSHELVE: &str = "Odebrat z poličky";
 
 /// The commands that do something here: a picker has one pane and measures nothing.
 fn offered(app: &App, name: &str, act: &Act) -> bool {
     match act {
         Act::Own(cmd::SPLIT) => app.pick.is_none(),
         Act::Own(cmd::PANE_COPY | cmd::PANE_MOVE) => app.pick.is_none() && crate::panes::other(app).is_some(),
-        _ => name != USAGE || app.pick.is_none(),
+        _ if name == UNSHELVE => app.tab().loc == Loc::Shelf,
+        _ => app.pick.is_none() || name != USAGE && !name.contains("poličk"),
     }
 }
 
+/// On the shelf the Delete key takes things off it and puts none in the Bin.
+fn keys_of(app: &App, name: &str, keys: &'static str) -> &'static str {
+    if name == TO_BIN && app.tab().loc == Loc::Shelf { "" } else { keys }
+}
+
 fn items(app: &App) -> Vec<Item> {
-    let mut v: Vec<Item> = COMMANDS.iter().filter(|c| offered(app, c.0, &c.2)).map(|(l, k, a)| Item { label: (*l).into(), keys: k, act: a.clone() }).collect();
+    let mut v: Vec<Item> = COMMANDS.iter().filter(|c| offered(app, c.0, &c.2)).map(|(l, k, a)| Item { label: (*l).into(), keys: keys_of(app, l, k), act: a.clone() }).collect();
     if crate::progress::any() {
         v.push(Item { label: "Průběh operací".into(), keys: "", act: Act::Own(crate::shell::C_PROGRESS) });
     }

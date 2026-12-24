@@ -23,13 +23,13 @@ fn what_was_made_is_selected_in_its_own_pane() {
 }
 
 /// A window-less App in a fresh folder; operations run through and undo is this thread's own.
-struct Bench {
-    app: App,
-    root: PathBuf,
+pub(super) struct Bench {
+    pub(super) app: App,
+    pub(super) root: PathBuf,
 }
 
 impl Bench {
-    fn new(tag: &str) -> Bench {
+    pub(super) fn new(tag: &str) -> Bench {
         let _ = unsafe { OleInitialize(None) };
         let root = std::env::temp_dir().join(format!("fm-undo-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -39,17 +39,17 @@ impl Bench {
         app.offscreen = true;
         Bench { app, root }
     }
-    fn p(&self, s: &str) -> PathBuf {
+    pub(super) fn p(&self, s: &str) -> PathBuf {
         self.root.join(s.replace('/', r"\"))
     }
-    fn w(&self, s: &str, text: &str) -> PathBuf {
+    pub(super) fn w(&self, s: &str, text: &str) -> PathBuf {
         let p = self.p(s);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, text).unwrap();
         p
     }
     /// Every file with its text and every folder below the root.
-    fn tree(&self) -> Vec<String> {
+    pub(super) fn tree(&self) -> Vec<String> {
         fn walk(root: &Path, d: &Path, out: &mut Vec<String>) {
             for e in std::fs::read_dir(d).unwrap().flatten() {
                 let p = e.path();
@@ -67,18 +67,18 @@ impl Bench {
         v.sort();
         v
     }
-    fn note(&mut self) -> String {
+    pub(super) fn note(&mut self) -> String {
         self.app.status_note.take().map(|n| n.text).unwrap_or_default()
     }
-    fn undo(&mut self) -> String {
+    pub(super) fn undo(&mut self) -> String {
         crate::undo::undo(&mut self.app);
         self.note()
     }
-    fn redo(&mut self) -> String {
+    pub(super) fn redo(&mut self) -> String {
         crate::undo::redo(&mut self.app);
         self.note()
     }
-    fn select(&mut self, names: &[&str]) {
+    pub(super) fn select(&mut self, names: &[&str]) {
         self.app.reload(None);
         let hits: Vec<usize> = (0..self.app.tab().entries.len()).filter(|&i| names.contains(&self.app.tab().entries[i].name.as_str())).collect();
         assert_eq!(hits.len(), names.len());

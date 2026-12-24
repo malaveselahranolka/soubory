@@ -116,6 +116,8 @@ const C_OPEN_BESIDE: u32 = OWN + 168;
 const C_HIDDEN0: u32 = OWN + 108; // +0..15: parents with no room on the path bar
 const HIDDEN_MAX: usize = 16;
 pub(crate) const C_PROGRESS: u32 = OWN + 171;
+const C_SHELVE: u32 = OWN + 200;
+const C_UNSHELVE: u32 = OWN + 201;
 // The highest one in use is C_PROGRESS. Given out to what is being built next: 175 to 189 quick
 // actions, 190 to 194 duplicates, 195 to 199 comparing, 200 to 207 the shelf, 208 and 209 „Domů“.
 

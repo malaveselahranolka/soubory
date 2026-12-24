@@ -399,7 +399,7 @@ pub fn is_cut(p: &Path) -> bool {
 /// How strongly an item's icon and name are drawn: hidden items are pale, of cut ones only the
 /// icon (Explorer): they are still selected then, and the name must stay readable.
 pub fn dim(e: &Entry, path: impl FnOnce() -> PathBuf) -> (f32, f32) {
-    if e.is_hidden() {
+    if e.is_hidden() || e.missing() {
         (0.55, 0.55)
     } else if CUT.with(|c| !c.borrow().is_empty()) && is_cut(&path()) {
         (0.5, 1.0)

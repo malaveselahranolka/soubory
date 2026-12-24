@@ -987,6 +987,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         if std::env::args().any(|a| a == "--dev-first-run") {
             app.welcome();
         }
+        crate::shelf::opened(app);
         Some(hwnd)
     }
 }

@@ -290,6 +290,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
     let dirs = idx.iter().all(|&i| t.entries[i].is_dir);
     let first = idx[0];
     let bin = matches!(&t.loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id));
+    let shelf = t.loc == Loc::Shelf;
     let paths = match &sel {
         Sel::Paths(p) => p.clone(),
         Sel::Ids(_) => Vec::new(),
@@ -336,6 +337,9 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             append(m, C_PANE_COPY, "Kopírovat do druhého panelu\tCtrl+Shift+K", false, can);
             append(m, C_PANE_MOVE, "Přesunout do druhého panelu\tCtrl+Shift+M", false, can);
         }
+        if !shelf && crate::shelf::takes_selection(app) {
+            append(m, C_SHELVE, "Odložit na poličku\tCtrl+Shift+O", false, true);
+        }
         if !paths.is_empty() {
             append(m, C_COPY_PATH, "Kopírovat cestu\tCtrl+Shift+C", false, true);
         }
@@ -351,7 +355,11 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         sep(m);
         if files {
             append(m, C_RENAME, "Přejmenovat\tF2", false, true);
-            append(m, C_DELETE, if shift { "Trvale odstranit\tShift+Delete" } else { "Přesunout do koše\tDelete" }, false, true);
+            if shelf {
+                append(m, C_UNSHELVE, "Odebrat z poličky\tDelete", false, true);
+            }
+            // On the shelf the key is not for files.
+            append(m, C_DELETE, if shelf { "Přesunout do koše" } else if shift { "Trvale odstranit\tShift+Delete" } else { "Přesunout do koše\tDelete" }, false, true);
         }
         sep(m);
         if files {
@@ -428,7 +436,10 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_CUT => verb_on_selection(app, "cut"),
             C_COPY => verb_on_selection(app, "copy"),
             C_RENAME => crate::win::begin_rename(app),
+            C_DELETE if shelf => crate::shelf::recycle_selection(app),
             C_DELETE => delete(app, shift),
+            C_SHELVE => crate::shelf::add_selection(app),
+            C_UNSHELVE => crate::shelf::remove_selection(app),
             C_PROPS => properties(app),
             C_COPY_PATH => copy_path(app),
             C_DUPLICATE => duplicate(app),
@@ -449,6 +460,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                 let Some(s) = shown else { return };
                 match s.verb(c).as_str() {
                     "rename" => crate::win::begin_rename(app),
+                    "delete" if shelf => crate::shelf::recycle_selection(app),
                     "delete" => delete(app, shift),
                     v @ ("copy" | "cut") => verb_on_selection(app, if v == "cut" { "cut" } else { "copy" }),
                     // The shell's own would hold the drive.

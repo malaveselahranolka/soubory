@@ -7,7 +7,9 @@
 //! A second process (a window run as administrator) has a list of its own, and whoever writes last
 //! wins; only the list can suffer by that, never a file. The process of a picker, pictures, tests
 //! and `--dev-*` runs have no file at all (`--dev-shelf FILE` gives a run one).
-use crate::app::App;
+use crate::app::{App, Loc};
+use crate::panes;
+use crate::shell::items_text;
 use crate::shell::ops::{Fact, Report, key};
 use crate::tags::{at, binned};
 use std::{
@@ -263,6 +265,13 @@ pub fn start() {
     }
 }
 
+/// The first window is there: it says what went wrong with the list, if anything.
+pub fn opened(app: &mut App) {
+    if app.pick.is_none() && let Some(text) = SAY.take() {
+        app.fail(text);
+    }
+}
+
 fn open(file: PathBuf) {
     let mut tries = 0;
     let read = loop {
@@ -368,14 +377,112 @@ pub fn paths() -> Vec<PathBuf> {
     SHELF.with_borrow(|s| s.items.iter().map(|i| i.1.clone()).collect())
 }
 
-/// Changes the list. `app`: the window whose code is running, None from the hub.
-fn change<R>(_app: Option<&mut App>, f: impl FnOnce(&mut Shelf) -> R) -> R {
+/// Changes the list, and every window with it. `app`: the one whose code is running, None from the
+/// hub.
+fn change<R>(app: Option<&mut App>, f: impl FnOnce(&mut Shelf) -> R) -> R {
     let before = paths();
     let r = SHELF.with_borrow_mut(f);
     if paths() != before {
         save();
+        let me = app.as_ref().map_or(HWND::default(), |a| a.hwnd);
+        if let Some(a) = app {
+            changed(a);
+        }
+        crate::win::for_each_other_app(me, changed);
     }
     r
+}
+
+/// Where „Polička“ is open it lists again: hidden tabs when they are shown, a window in the middle
+/// of a press, a drag or a rename after it (App::flush_deferred).
+fn changed(app: &mut App) {
+    let shown: Vec<usize> = panes::shown(app).collect();
+    for (k, t) in app.tabs.iter_mut().enumerate() {
+        t.stale |= t.loc == Loc::Shelf && !shown.contains(&k);
+        t.cols_left.iter_mut().filter(|p| p.place == Some(Loc::Shelf)).for_each(|p| p.due = true);
+    }
+    panes::each_shown(app, |a| {
+        if a.tab().loc != Loc::Shelf {
+        } else if a.busy() {
+            a.tab_mut().stale = true;
+        } else {
+            a.reload(None);
+        }
+    });
+    app.invalidate();
+}
+
+/// What the shelf takes: a file or a folder at a path. No drive, nothing in the Bin, in an archive
+/// or on a phone.
+fn fits(p: &Path) -> bool {
+    p.is_absolute() && p.parent().is_some() && !binned(p)
+}
+
+/// Whether „Odložit na poličku“ does something with what is selected.
+pub fn takes_selection(app: &App) -> bool {
+    app.pick.is_none() && app.tab().selected_paths().iter().any(|p| fits(p))
+}
+
+/// „Odložit na poličku“.
+pub fn add_selection(app: &mut App) {
+    let (n, paths) = (app.tab().sel.count(), app.tab().selected_paths());
+    if app.pick.is_none() && n > 0 {
+        add(app, paths, n);
+    }
+}
+
+/// Puts these on the shelf and says how it went; `asked`: how many things that was to be.
+pub fn add(app: &mut App, mut paths: Vec<PathBuf>, asked: usize) {
+    paths.retain(|p| fits(p));
+    let (n, not) = (paths.len(), asked - paths.len());
+    if n == 0 {
+        return app.fail("Na poličku lze dát jen soubory a složky na disku.");
+    }
+    let new = change(Some(app), |s| s.put(&paths));
+    app.note(&match (new, not) {
+        (_, 1..) => format!("{} {}, {not} na poličku dát nelze.", many(n, ["Odložena", "Odloženy", "Odloženo"]), items_text(n)),
+        (0, _) => many(n, ["Na poličce už je.", "Na poličce už jsou.", "Na poličce už jsou."]).into(),
+        _ => format!("Na poličce {} {}.", many(count(), ["je", "jsou", "je"]), items_text(count())),
+    });
+}
+
+/// The word for one, for two to four, and for more.
+fn many(n: usize, words: [&'static str; 3]) -> &'static str {
+    words[match n {
+        1 => 0,
+        2..=4 => 1,
+        _ => 2,
+    }]
+}
+
+/// „Odebrat z poličky“: the selected rows of „Polička“. The files stay where they are.
+pub fn remove_selection(app: &mut App) {
+    let paths = app.tab().selected_paths();
+    change(Some(app), |s| s.take(&paths));
+}
+
+/// „Přesunout do koše“ in „Polička“, the one command there that deletes files. They leave the shelf
+/// when they are in the Bin.
+pub fn recycle_selection(app: &mut App) {
+    let paths = app.tab().selected_paths();
+    if !paths.is_empty() && (!app.prefs.ask_delete || crate::shell::sure(app, &paths)) {
+        crate::shell::discard(app.hwnd, paths, false, crate::shell::nothing_after());
+    }
+}
+
+pub fn show(app: &mut App) {
+    app.go(Loc::Shelf);
+}
+
+/// „Vyprázdnit poličku“.
+pub fn empty(app: &mut App) {
+    if count() < 2 || crate::win::confirm(app, "Vyprázdnit poličku? Soubory zůstanou, kde jsou.") {
+        change(Some(app), |s| {
+            s.items.clear();
+            s.away.clear();
+            s.again.clear();
+        });
+    }
 }
 
 /// An operation ended. `back` as in `Shelf::follow`, `restored` from `unbinned`.
