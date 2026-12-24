@@ -221,7 +221,12 @@ pub fn serve() -> i32 {
 fn document_text(path: &Path, max: usize) -> Result<String, u8> {
     let ext = path.extension().ok_or(NONE)?.to_string_lossy().to_ascii_lowercase();
     if PACKAGES.contains(&ext.as_str()) {
-        return package_text(path).map_err(|_| BROKEN);
+        // (An old document may have a new name.)
+        return match std::fs::File::open(path).ok().and_then(crate::docread::old_kind) {
+            Some("") => Err(PASSWORD),
+            Some(kind) => filter_text(path, kind, max),
+            None => package_text(path).map_err(|_| BROKEN),
+        };
     }
     // Many a program writes RTF and calls it .doc; the filter for .doc knows only the real ones.
     let rtf = ext == "doc" && start_of(path).is_ok_and(|s| s.starts_with(RTF_START));

@@ -41,6 +41,7 @@ pub fn read(j: &Job) -> Made {
         Err(Fail::Zip(Bad::Unread(e))) => unread(&e),
         Err(Fail::Zip(Bad::Damaged)) => cannot(DAMAGED),
         Err(Fail::Zip(Bad::Locked)) => cannot(LOCKED),
+        Err(Fail::Old) => crate::contents::old_text(j),
         Err(Fail::Empty) => cannot(NO_TEXT),
         Err(Fail::Late) => Content::Stuck.into(),
     }
@@ -49,6 +50,8 @@ pub fn read(j: &Job) -> Made {
 #[derive(Debug)]
 enum Fail {
     Zip(Bad),
+    /// An old document under a new name.
+    Old,
     Empty,
     /// The time was up before there was anything to show.
     Late,
@@ -96,9 +99,12 @@ impl<'a> Stop<'a> {
 fn document(mut file: impl Read + Seek, stop: &Stop) -> Result<Doc, Fail> {
     let mut head = Vec::new();
     file.by_ref().take(8).read_to_end(&mut head)?;
-    // Office puts a document with a password into a file of the old format.
-    if head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
-        return Err(Bad::Locked.into());
+    if head.starts_with(OLD) {
+        return Err(match old_kind(&mut file) {
+            Some("") => Bad::Locked.into(),
+            Some(_) => Fail::Old,
+            None => Bad::Damaged.into(),
+        });
     }
     let mut pack = Pack { zip: Zip::open(file)?, stop };
     if pack.aside(Some("META-INF/manifest.xml")).contains("encryption-data") {
@@ -138,6 +144,36 @@ fn document(mut file: impl Read + Seek, stop: &Stop) -> Result<Doc, Fail> {
         doc.pieces.push(Piece::Text(Para::new(Look::Note, MORE)));
     }
     Ok(doc)
+}
+
+/// How a file of the old format starts, whatever wrote it.
+const OLD: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0];
+
+/// What is in a file of the old format, by the names in its directory: the extension of an old
+/// document, "" for a new one with a password, which Office puts into such a file.
+pub fn old_kind(mut file: impl Read + Seek) -> Option<&'static str> {
+    const KINDS: [(&str, &str); 5] = [("EncryptedPackage", ""), ("WordDocument", "doc"), ("Workbook", "xls"), ("Book", "xls"), ("PowerPoint Document", "ppt")];
+    let mut at = |place: u64, n: usize| {
+        let mut b = vec![0; n];
+        file.seek(std::io::SeekFrom::Start(place)).and_then(|_| file.read_exact(&mut b)).ok().map(|_| b)
+    };
+    let u32_in = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let head = at(0, 512).filter(|h| h.starts_with(OLD))?;
+    let size = if head[0x1E] == 12 { 4096 } else { 512 };
+    let place = |sector: u32| (sector as u64 + 1) * size as u64;
+    let mut sector = u32_in(&head, 0x30);
+    for _ in 0..64 {
+        for e in at(place(sector), size)?.chunks(128) {
+            let name: Vec<u16> = e[..64].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
+            if let Some(k) = KINDS.iter().find(|k| k.0.encode_utf16().eq(name.iter().copied())) {
+                return Some(k.1);
+            }
+        }
+        // Where the next sector of the directory is, the table of sectors says; where that is, the head.
+        let (table, i) = (sector as usize / (size / 4), sector as usize % (size / 4));
+        sector = u32_in(&at(place(u32_in(head.get(0x4C + 4 * table..)?.first_chunk::<4>()?, 0)), size)?, 4 * i);
+    }
+    None
 }
 
 struct Pack<'a, F> {

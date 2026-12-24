@@ -551,6 +551,27 @@ fn open_slides_and_what_is_locked() {
 
 // ---- all kinds -----------------------------------------------------------------------------------
 
+/// A file of the old format with these names in its directory, four to a sector: the head, the table
+/// of sectors, then the directory with something else between its parts.
+fn old_file(names: &[&str]) -> Vec<u8> {
+    let parts: Vec<&[&str]> = names.chunks(4).collect();
+    let mut b = vec![0u8; 512 * (2 + 2 * parts.len())];
+    b[..4].copy_from_slice(OLD);
+    b[0x1E] = 9;
+    b[0x30..0x34].copy_from_slice(&1u32.to_le_bytes());
+    // (Sector 0, right after the head, is the table.)
+    for (k, part) in parts.iter().enumerate() {
+        let sector = 1 + 2 * k;
+        let next = if k + 1 < parts.len() { sector as u32 + 2 } else { 0xFFFF_FFFE };
+        b[512 + 4 * sector..][..4].copy_from_slice(&next.to_le_bytes());
+        for (i, name) in part.iter().enumerate() {
+            let at = 512 * (sector + 1) + 128 * i;
+            name.encode_utf16().enumerate().for_each(|(j, c)| b[at + 2 * j..][..2].copy_from_slice(&c.to_le_bytes()));
+        }
+    }
+    b
+}
+
 #[test]
 fn a_package_that_cannot_be_read_says_why() {
     let why = |b: Vec<u8>| {
@@ -564,7 +585,12 @@ fn a_package_that_cannot_be_read_says_why() {
     let good = docx(&p("", None, "text"));
     // The handler has nothing to say here: there is no window.
     assert_eq!(why(good.clone()), ("text".into(), SIMPLE.into()));
-    assert_eq!(why([&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1][..], &[0; 600]].concat()).0, LOCKED);
+    // The old format holds a package with a password, or an old document under a new name.
+    assert_eq!(why(old_file(&["EncryptionInfo", "EncryptedPackage"])).0, LOCKED);
+    assert_eq!(why(old_file(&["EncryptedPackage"])[..700].to_vec()).0, DAMAGED);
+    for (names, kind) in [(&["Root Entry", "Data", "1Table", "WordDocument"][..], Some("doc")), (&["Workbook"], Some("xls")), (&["a", "b", "c", "d", "PowerPoint Document"], Some("ppt")), (&["__properties"], None)] {
+        assert_eq!(old_kind(Cursor::new(old_file(names))), kind, "{names:?}");
+    }
     assert_eq!(why(good[..good.len() / 2].to_vec()).0, DAMAGED);
     assert_eq!(why(b"neco uplne jineho".to_vec()).0, DAMAGED);
     assert_eq!(why(package(&[("a.txt", "a")])).0, DAMAGED);
