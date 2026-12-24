@@ -16,13 +16,14 @@ use crate::player::Player;
 use crate::pool::Pool;
 use crate::scroll::{self, Area, Bar};
 use crate::theme::{Color, Theme};
+pub use hold::{Hold, hold, let_go, released};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::c_void,
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
         mpsc::{Receiver, Sender, channel},
     },
@@ -40,6 +41,8 @@ use windows::{
     },
     core::*,
 };
+
+mod hold;
 
 /// A preview's content is ready (hub): lparam = boxed `Arrived`.
 pub const WM_APP_PREVIEW: u32 = WM_APP + 66;
@@ -106,6 +109,10 @@ pub enum What {
     Made(Made),
     Page(crate::pdf::Answer),
     Player(crate::player::Event),
+    /// An operation needs these files and folders.
+    Gone(HashSet<String>),
+    /// It is done; whether they are still there.
+    Back(HashMap<String, bool>),
 }
 
 /// What the owner of such an answer has the preview do.
@@ -152,6 +159,10 @@ pub enum Value {
 
 const INTERNET: &str = "Soubor je z internetu, náhled se proto neotevírá. Odblokujete ho ve Vlastnostech.";
 const STUCK: &str = "Náhled neodpovídá. Soubor můžete otevřít v jeho programu.";
+/// The reason when [`hold`] refuses. It ends the attempts: they begin anew after the operation.
+pub const BUSY: &str = "Se souborem se právě pracuje.";
+/// It was renamed, moved or deleted, and nothing else is selected now.
+const GONE: &str = "Soubor tu už není.";
 const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
 
@@ -386,6 +397,8 @@ impl Preview {
             self.content = Content::Cloud;
         } else if e.size == 0 && !e.is_dir && !self.left.is_empty() {
             self.content = Content::Cannot("Soubor je prázdný.".into());
+        } else if hold::away(&self.path) {
+            self.content = Content::Cannot(BUSY.into());
         } else {
             self.next();
         }
@@ -413,7 +426,11 @@ impl Preview {
         }
         let failed = m.content.failed();
         if let Some(n) = failed {
-            if Some(n) > self.why.failed() {
+            let busy = matches!(&m.content, Content::Cannot(why) if why == BUSY);
+            if busy {
+                self.left.clear();
+            }
+            if busy || Some(n) > self.why.failed() {
                 self.why = m.content;
             }
             (self.pages, self.player) = (None, None);
@@ -470,9 +487,16 @@ impl Preview {
         let Some(clsid) = handler_for(&ext).filter(|_| !offscreen) else { return Content::Icon };
         let composed = self.composed;
         let h = self.host.get_or_insert_with(|| Host::new(composed));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, state) = (stop.clone(), h.shared.clone());
+        let free = move || {
+            s.store(true, SeqCst);
+            state.wake();
+        };
+        let Some(held) = hold(&j.path, Some(Box::new(free))) else { return Content::Cannot(BUSY.into()) };
         let c = |v: f32| (v * 255.0).round() as u32;
         h.shared.ground.store(c(self.ground.r) | c(self.ground.g) << 8 | c(self.ground.b) << 16, SeqCst);
-        h.send(j.generation, Cmd::Show(Show { _held: Held::new(&j.path), id: j.id, generation: j.generation, clsid, ext, path: j.path.clone(), size: (self.place.right - self.place.left, self.place.bottom - self.place.top) }));
+        h.send(j.generation, Cmd::Show(Show { _held: held, stop, id: j.id, generation: j.generation, clsid, ext, path: j.path.clone(), size: (self.place.right - self.place.left, self.place.bottom - self.place.top) }));
         crate::win::watch_pools();
         Content::Loading
     }
@@ -485,6 +509,7 @@ impl Preview {
             What::Made(m) => return self.made(m),
             What::Page(a) => self.pages.as_mut().map(|p| p.accept(a)),
             What::Player(e) => self.player.as_mut().map(|p| p.accept(e)),
+            What::Gone(_) | What::Back(_) => None,
         };
         match step {
             Some(Step::Sizes(v)) => self.made(Content::Flow(Doc { pieces: v.into_iter().map(|(w, h)| Piece::Page(w, h)).collect(), ..Default::default() }).into()),
@@ -498,6 +523,35 @@ impl Preview {
             self.next();
         }
         self.seat();
+    }
+
+    /// An operation needs its file, open for this preview or about to be. False: it is not.
+    fn gone(&mut self) -> bool {
+        let open = matches!(self.content, Content::Loading | Content::Handler | Content::Media) || self.pages.is_some() || self.player.is_some();
+        if open {
+            self.reset();
+            self.content = Content::Cannot(BUSY.into());
+        }
+        open
+    }
+
+    /// The operation is done. A renamed one is `there` under another name, which the list brings.
+    fn back(&mut self, there: bool) -> bool {
+        let was = self.why() == Some(BUSY);
+        if was {
+            self.reset();
+            if there {
+                self.start();
+            } else {
+                self.content = Content::Cannot(GONE.into());
+            }
+        }
+        was
+    }
+
+    /// Something else is about to be shown: worth a moment, instead of blinking.
+    pub fn waits(&self) -> bool {
+        matches!(self.content, Content::Loading) || matches!(self.why(), Some(BUSY | GONE))
     }
 
     /// Why nothing of the file is shown; None when it is, or when there is just no preview for it.
@@ -665,39 +719,11 @@ thread_local! {
     static LEFT: RefCell<Vec<Arc<HostState>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The drives whose files handlers have open or are about to open, one entry per preview.
-static HELD: (Mutex<Vec<String>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
-
-struct Held(String);
-
-impl Held {
-    fn new(p: &Path) -> Option<Held> {
-        let root = fsys::root_key(p)?;
-        HELD.0.lock().unwrap().push(root.clone());
-        Some(Held(root))
-    }
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let mut v = HELD.0.lock().unwrap();
-        if let Some(i) = v.iter().position(|r| *r == self.0) {
-            v.swap_remove(i);
-        }
-        HELD.1.notify_all();
-    }
-}
-
-/// Waits until no handler has a file of the drive `root` open, but not longer than `limit`.
-/// Not on the UI thread. The previews must have been told to end.
-pub fn released(root: &str, limit: Duration) -> bool {
-    let v = HELD.0.lock().unwrap();
-    !HELD.1.wait_timeout_while(v, limit, |v| v.iter().any(|r| r == root)).unwrap().1.timed_out()
-}
-
 struct Show {
     /// Goes with it, once it was unloaded or passed over.
-    _held: Option<Held>,
+    _held: Hold,
+    /// An operation needs the file.
+    stop: Arc<AtomicBool>,
     id: usize,
     generation: u64,
     clsid: GUID,
@@ -726,6 +752,19 @@ struct HostState {
     busy: Mutex<Option<(Instant, String)>>,
 }
 
+impl HostState {
+    /// Has the thread look at what is asked of it. Without a window yet, it looks into the channel
+    /// once it has made it.
+    fn wake(&self) {
+        let h = HWND(self.hwnd.load(SeqCst) as *mut c_void);
+        if !h.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 /// A thread with its own message loop that owns a window and one preview handler at a time.
 struct Host {
     shared: Arc<HostState>,
@@ -748,12 +787,7 @@ impl Host {
     fn send(&self, generation: u64, cmd: Cmd) {
         self.shared.wanted.store(generation, SeqCst);
         let _ = self.tx.send(cmd);
-        // Without a window yet, the thread looks into the channel once it has made it.
-        if !self.hwnd().is_invalid() {
-            unsafe {
-                let _ = PostMessageW(Some(self.hwnd()), WM_NULL, WPARAM(0), LPARAM(0));
-            }
-        }
+        self.shared.wake();
     }
 
     fn attach(&self, window: HWND, r: RECT, visible: bool) {
@@ -845,7 +879,7 @@ fn host_thread(s: &HostState, rx: &Receiver<Cmd>, composed: bool) {
                 }
                 shown = finish(s, shown);
                 let Cmd::Show(j) = cmd else { continue };
-                if s.wanted.load(SeqCst) != j.generation {
+                if s.wanted.load(SeqCst) != j.generation || j.stop.load(SeqCst) {
                     continue;
                 }
                 let _ = SetWindowPos(hwnd, None, 0, 0, j.size.0.max(1), j.size.1.max(1), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
@@ -865,6 +899,9 @@ fn host_thread(s: &HostState, rx: &Receiver<Cmd>, composed: bool) {
                 asked = Instant::now();
                 SetTimer(Some(hwnd), 1, PING_EVERY, None);
                 post(id, generation, What::Made(content.into()));
+            }
+            if shown.as_ref().is_some_and(|s| s.1.stop.load(SeqCst)) {
+                shown = finish(s, shown);
             }
             let mut msg = MSG::default();
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1072,7 +1109,11 @@ fn queue(job: Job) {
 
 /// Hands `what` to the preview a [`Job`] was for, from any thread. Too late, it is dropped.
 pub fn post(id: usize, generation: u64, what: What) {
-    let a = Box::into_raw(Box::new(Arrived { id, generation, what }));
+    send(Arrived { id, generation, what });
+}
+
+fn send(a: Arrived) {
+    let a = Box::into_raw(Box::new(a));
     unsafe {
         if PostMessageW(Some(HWND(HUB.load(SeqCst) as *mut c_void)), WM_APP_PREVIEW, WPARAM(0), LPARAM(a as isize)).is_err() {
             drop(Box::from_raw(a));
@@ -1084,6 +1125,12 @@ fn read(j: &Job) -> Made {
     if fsys::hung(&j.path) {
         return cannot(NO_DRIVE);
     }
+    // Not `wanted` any more, unless the preview asked for something else meanwhile.
+    let (newest, mine) = (j.newest.clone(), j.generation);
+    let stop = move || {
+        let _ = newest.compare_exchange(mine, u64::MAX, SeqCst, SeqCst);
+    };
+    let Some(_held) = hold(&j.path, Some(Box::new(stop))) else { return cannot(BUSY) };
     crate::pool::maybe_fake_stuck(&j.path);
     match j.way {
         Way::Folder => crate::listing::folder(j),
@@ -1112,6 +1159,11 @@ pub fn unread(e: &std::io::Error) -> Made {
 /// WM_APP_PREVIEW in the hub: to the preview it is for.
 pub fn arrived(l: LPARAM) {
     let a = *unsafe { Box::from_raw(l.0 as *mut Arrived) };
+    match &a.what {
+        What::Gone(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some() && p.gone()),
+        What::Back(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some_and(|&there| p.back(there))),
+        _ => {}
+    }
     let id = a.id;
     let mut a = Some(a);
     each(|p| {
@@ -1433,6 +1485,39 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_steps_back_for_an_operation_and_returns() {
+        let d = std::env::temp_dir().join(format!("fm-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.txt");
+        std::fs::write(&f, "text").unwrap();
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        let mut e = entry("a.txt", 4);
+        p.show(&f, &e);
+        assert!(!p.gone() && p.state() == "text", "read already: nothing to give back");
+        // Asked for while it is away.
+        let away = let_go([&*d]);
+        e.modified += 1;
+        p.show(&f, &e);
+        assert!(p.why() == Some(BUSY) && p.waits());
+        assert!(matches!(read(&p.job(Way::Text).unwrap()).content, Content::Cannot(w) if w == BUSY));
+        drop(away);
+        assert!(p.back(true) && p.state() == "text" && !p.back(true));
+        // On its way when the operation came: what it brings later does not count.
+        p.content = Content::Loading;
+        let was = p.generation;
+        assert!(p.gone() && p.why() == Some(BUSY));
+        p.accept(Arrived { id: p.id, generation: was, what: What::Made(Content::Flow(Doc::default()).into()) });
+        assert_eq!(p.why(), Some(BUSY));
+        assert!(p.back(false) && p.why() == Some(GONE) && p.waits());
+        // A refusal in the middle of the ways ends them, and counts more than a reason before it.
+        let mut p = quick("a.docx", 9);
+        (p.why, p.left) = (Content::Cannot("Jiný.".into()), vec![Way::Office]);
+        p.made(cannot(BUSY));
+        assert_eq!(p.why(), Some(BUSY));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn what_cannot_be_read_says_why() {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let d = std::env::temp_dir().join(format!("fm-why-{}", std::process::id()));
@@ -1462,21 +1547,6 @@ mod tests {
         p.show(&d.join("zlom.png"), &entry("zlom.png", 5));
         assert_eq!((p.why(), p.state()), (None, "icon"));
         std::fs::remove_dir_all(&d).unwrap();
-    }
-
-    #[test]
-    fn a_drive_is_free_once_its_previews_ended() {
-        let p = Path::new(r"R:\a.pdf");
-        let root = fsys::root_key(p).unwrap();
-        let (a, b) = (Held::new(p), Held::new(p));
-        let _other = Held::new(Path::new(r"S:\a.pdf"));
-        drop(a);
-        assert!(!released(&root, Duration::from_millis(20)));
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            drop(b);
-        });
-        assert!(released(&root, Duration::from_secs(5)));
     }
 
     #[test]

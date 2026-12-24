@@ -168,6 +168,18 @@ impl Ql {
         }
     }
 
+    /// The content changed. Most files are read and most operations done in a moment: what was
+    /// shown stays that long instead of blinking.
+    fn changed(&self) {
+        if self.view.waits() && self.rt.is_some() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_LOADING, 150, None);
+            }
+        } else {
+            self.invalidate();
+        }
+    }
+
     /// The place for a handler's preview: all below the bar.
     fn place_host(&mut self) {
         let r = content_rect(self);
@@ -199,7 +211,7 @@ pub fn repaint() {
 pub fn with_preview(f: &mut dyn FnMut(&mut Preview) -> bool) {
     with_ql(|ql| {
         if f(&mut ql.view) {
-            ql.invalidate();
+            ql.changed();
         }
     });
 }
@@ -316,14 +328,7 @@ fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
         ql.entry = entry;
         ql.own = own;
         ql.index = index;
-        // Most files are read in a moment: what was shown stays that long instead of blinking.
-        if matches!(ql.view.content, Content::Loading) && ql.rt.is_some() {
-            unsafe {
-                SetTimer(Some(ql.hwnd), TIMER_LOADING, 150, None);
-            }
-        } else {
-            ql.invalidate();
-        }
+        ql.changed();
     });
 }
 
