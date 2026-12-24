@@ -270,6 +270,7 @@ fn refresh(a: &mut App) {
         if t.loc.lists_paths() {
             if k == cur && !busy { now = true } else { t.stale = true }
         }
+        t.cols_left.iter_mut().filter(|p| p.place.as_ref().is_some_and(crate::app::Loc::lists_paths)).for_each(|p| p.due = true);
     }
     if now {
         a.reload(None);

@@ -732,6 +732,17 @@ fn door_cut() {
     refused("door-cut", |app| verb_on_selection(app, "cut"));
 }
 
+/// Windows' own commands that change a file or put one beside it.
+#[test]
+fn door_verbs_of_windows() {
+    for verb in ["link", "rotate90", "rotate270"] {
+        refused(&format!("door-{verb}"), |app| {
+            let paths = app.tab().sel.indices().into_iter().map(|i| app.tab().path_of(i)).collect::<Vec<_>>();
+            assert!(own_verb(app, verb, &paths), "{verb} goes to Windows");
+        });
+    }
+}
+
 #[test]
 fn door_rename() {
     // What a field already open does at its end: win/edits.rs.
@@ -838,6 +849,58 @@ fn door_drag_out() {
     }
 }
 
+/// Back in the left column after a look into a folder, the place is still itself.
+#[test]
+fn door_columns() {
+    type Back = fn(&mut App);
+    let ways: [Back; 2] = [|app| assert!(crate::views::column_left(app)), |app| {
+        let sub = app.tab().cols_left[0].entries.iter().position(|e| e.name == "sub");
+        crate::views::column_click(app, 0, sub);
+    }];
+    for (n, back) in ways.into_iter().enumerate() {
+        let (mut b, _) = doors_bench(&format!("door-columns{n}"));
+        let before = b.tree();
+        let looked_into = |b: &mut Bench, loc: &Loc| {
+            b.shown_in(loc.clone());
+            b.app.tab_mut().view = crate::app::View::Columns;
+            let sub = b.app.tab().entries.iter().position(|e| e.name == "sub").unwrap();
+            b.app.tab_mut().sel.select_only(sub);
+            crate::views::sync_columns(&mut b.app);
+            assert!(crate::views::column_right(&mut b.app, true));
+            assert_eq!((b.app.tab().loc.clone(), b.app.tab().focused_name().as_deref()), (Loc::Folder(b.p("sub")), Some("in.txt")));
+        };
+        for loc in [Loc::Home, Loc::Shelf, Loc::Recents] {
+            looked_into(&mut b, &loc);
+            // Listed again while it is not the active one: it is no folder, nothing to read there.
+            if loc == Loc::Recents {
+                crate::views::refresh_columns(&mut b.app);
+                assert_eq!(b.app.tab().cols_left[0].entries.len(), 4);
+                b.app.tab_mut().cols_left[0].due = false;
+            }
+            back(&mut b.app);
+            let t = b.app.tab();
+            assert_eq!((t.loc.clone(), t.loc.title(), t.entries.len(), t.focused_name().as_deref()), (loc.clone(), loc.title(), 4, Some("sub")));
+        }
+        looked_into(&mut b, &Loc::Home);
+        back(&mut b.app);
+        for command in [(|app| delete(app, false)) as Back, |app| delete(app, true), crate::win::begin_rename, |app| verb_on_selection(app, "cut")] {
+            b.note();
+            command(&mut b.app);
+            assert_eq!(b.note(), Loc::Home.refusal().unwrap());
+        }
+        looked_into(&mut b, &Loc::Shelf);
+        back(&mut b.app);
+        delete(&mut b.app, false);
+        assert_eq!((b.tree(), crate::undo::next(true)), (before, None));
+        // Two folders deep and back by the history: the columns are the folders'.
+        std::fs::create_dir_all(b.p("sub/deep/er")).unwrap();
+        looked_into(&mut b, &Loc::Home);
+        b.app.go(Loc::Folder(b.p("sub/deep")));
+        b.app.back();
+        assert!(b.app.tab().cols_left.iter().all(|p| p.dir.is_absolute()));
+    }
+}
+
 /// A drive in „Domů“ is no file for the commands that take files, alone or among them.
 #[test]
 fn door_selected_files() {
@@ -855,8 +918,9 @@ fn door_selected_files() {
 /// The menu of files has no row that changes them, or makes something beside them; the rest is there.
 #[test]
 fn door_item_menu() {
-    // Windows' own rows come later and are taken out by their verbs: elsewhere these two stay.
-    assert!(menus::OWN_ITEM.ends_with(&["rotate90", "rotate270"]));
+    // Windows' own rows come later and are taken out by their verbs: elsewhere these stay.
+    assert!(menus::OWN_ITEM.ends_with(&["link", "rotate90", "rotate270"]));
+    assert!(menus::OWN_SHELL.ends_with(&["link"]), "with a drive among them");
     let (mut b, places) = doors_bench("door-menu");
     let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
     let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];

@@ -155,7 +155,7 @@ impl Step {
         let look = crate::viewstore::Look::of(t);
         // Left before its list came: what was to be set back in it still is.
         let at = t.back.clone().unwrap_or_else(|| At { item: t.sel.focus.and_then(|i| t.entries.get(i)).map(|e| (e.shell.clone(), e.id().to_os_string())), scroll: t.scroll });
-        let chain = if t.cols_left.is_empty() { t.chain.clone() } else { t.cols_left.iter().map(|p| p.dir.clone()).collect() };
+        let chain = if t.cols_left.is_empty() { t.chain.clone() } else { crate::views::left_dirs(t) };
         Step { loc: t.loc.clone(), at, look: Some(look).filter(|l| *l != crate::viewstore::look(&t.loc)), by_rank: t.by_rank, closed: t.closed.clone(), chain }
     }
 
@@ -269,7 +269,7 @@ pub struct ListReq {
 
 /// What a place's list is kept under (Tab::loaded_dir): the folder, or a name for the lists fm
 /// makes itself on a worker. None: always listed at once, or by its own module.
-fn list_key(loc: &Loc) -> Option<PathBuf> {
+pub(crate) fn list_key(loc: &Loc) -> Option<PathBuf> {
     match loc {
         Loc::Folder(p) => Some(p.clone()),
         Loc::Recents => Some("::recents".into()),
@@ -1452,7 +1452,7 @@ impl App {
         let t = self.tab_mut();
         let before = crate::listsort::Order::of(t, first);
         if t.view == View::Columns {
-            t.chain = t.cols_left.iter().map(|p| p.dir.clone()).collect();
+            t.chain = crate::views::left_dirs(t);
             if v != t.view && own && t.loc.folder().is_some() {
                 // The order was the columns' common one: the folder's own is not lost for it.
                 crate::viewstore::look(&t.loc).put(t);

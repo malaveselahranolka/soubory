@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 pub struct Pane {
     pub dir: PathBuf,
+    /// Set for the column of a place that is no folder (Domů, a tag): its rows lie anywhere and
+    /// `dir` is empty. Nothing here can list it, so while `due` it waits to be the active one.
+    pub place: Option<Loc>,
     pub entries: Vec<Entry>,
     pub sel: Selection,
     pub scroll: f32,
@@ -33,7 +36,11 @@ pub struct Pane {
 
 impl Pane {
     pub fn new(dir: PathBuf) -> Pane {
-        Pane { dir, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, took: Duration::ZERO, want: None }
+        Pane { dir, place: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, took: Duration::ZERO, want: None }
+    }
+
+    pub fn loc(&self) -> Loc {
+        self.place.clone().unwrap_or_else(|| Loc::Folder(self.dir.clone()))
     }
 
     /// The listing came: selection by name and scroll stay.
@@ -84,9 +91,14 @@ fn panes_mut(t: &mut crate::app::Tab) -> impl Iterator<Item = &mut Pane> {
     t.cols_left.iter_mut().chain(t.col_right.as_mut())
 }
 
+/// The folders to the left of the active column, for a chain built anew.
+pub fn left_dirs(t: &crate::app::Tab) -> Vec<PathBuf> {
+    t.cols_left.iter().filter(|p| p.place.is_none()).map(|p| p.dir.clone()).collect()
+}
+
 /// Folders of the columns beside the active one, for the watch.
 pub fn pane_dirs(t: &crate::app::Tab) -> Vec<PathBuf> {
-    t.cols_left.iter().chain(t.col_right.as_ref()).filter(|p| !(p.due && p.since.is_some())).map(|p| p.dir.clone()).collect()
+    t.cols_left.iter().chain(t.col_right.as_ref()).filter(|p| p.place.is_none() && !(p.due && p.since.is_some())).map(|p| p.dir.clone()).collect()
 }
 
 fn arm_panes(app: &App, after: Duration) {
@@ -103,7 +115,7 @@ pub fn load_panes(app: &mut App) {
         let hidden = app.prefs.show_hidden;
         let (left, right) = (std::mem::take(&mut app.tab_mut().cols_left), app.tab_mut().col_right.take());
         let list = |mut p: Pane| {
-            if std::mem::take(&mut p.due) {
+            if p.place.is_none() && std::mem::take(&mut p.due) {
                 p.take(app, fsys::list_shown(&p.dir, hidden));
             }
             p
@@ -113,7 +125,7 @@ pub fn load_panes(app: &mut App) {
         (t.cols_left, t.col_right) = (left, right);
         return;
     }
-    let due: Vec<PathBuf> = panes_mut(app.tab_mut()).filter_map(|p| (p.req == 0 && std::mem::take(&mut p.due)).then(|| p.dir.clone())).collect();
+    let due: Vec<PathBuf> = panes_mut(app.tab_mut()).filter_map(|p| (p.place.is_none() && p.req == 0 && std::mem::take(&mut p.due)).then(|| p.dir.clone())).collect();
     if due.is_empty() {
         return;
     }
@@ -311,9 +323,12 @@ fn take_active(app: &mut App) -> Pane {
         arm_panes(app, PANE_QUIET);
     }
     let t = app.tab_mut();
-    let dir = t.dir();
+    let place = Some(t.loc.clone()).filter(|l| l.folder().is_none());
+    // The answer for a place goes to a tab that is there: asked for again on the way back.
+    let asked = place.is_some() && t.req.take().is_some_and(|r| r.id != 0);
     Pane {
-        dir,
+        dir: t.dir(),
+        place,
         entries: std::mem::take(&mut t.entries),
         sel: std::mem::take(&mut t.sel),
         scroll: t.scroll,
@@ -323,7 +338,7 @@ fn take_active(app: &mut App) -> Pane {
         // A reply still on its way finds the column by its number.
         req: t.req.take().map_or(0, |r| r.id),
         waiting: std::mem::take(&mut t.waiting),
-        due: std::mem::take(&mut t.again) || sorting,
+        due: std::mem::take(&mut t.again) || sorting || asked,
         took: t.took,
         want: None,
     }
@@ -331,10 +346,11 @@ fn take_active(app: &mut App) -> Pane {
 
 fn set_active(app: &mut App, p: Pane) {
     let hidden = app.prefs.show_hidden;
+    let loc = p.loc();
     let t = app.tab_mut();
     t.loading = p.since.is_some();
     t.since = p.since;
-    t.loaded_dir = (p.since.is_none() && p.error.is_none()).then(|| p.dir.clone());
+    t.loaded_dir = (p.since.is_none() && p.error.is_none()).then(|| crate::app::list_key(&loc)).flatten();
     t.error = p.error;
     t.req = (p.req != 0).then(|| crate::app::ListReq { id: p.req, dir: p.dir.clone(), hidden });
     t.waiting = p.waiting;
@@ -347,13 +363,18 @@ fn set_active(app: &mut App, p: Pane) {
     let own = crate::viewstore::own_order(&p.dir);
     t.shared = own.map(|_| others);
     (t.sort, t.asc) = own.unwrap_or(others);
-    t.loc = Loc::Folder(p.dir);
+    t.loc = loc;
     t.entries = p.entries;
     t.groups.clear();
     t.sel = p.sel;
     t.scroll = p.scroll;
     t.icon_idx = p.icon_idx;
     crate::win::set_title(app);
+    if p.place.is_some() {
+        // The bar and the search text it has above it.
+        crate::win::sync_search_field(app);
+        app.relayout();
+    }
     crate::win::watch_current(app);
     crate::search::request_sizes(app);
     // Not asked for yet (keys faster than SKIM), or changed a moment ago.

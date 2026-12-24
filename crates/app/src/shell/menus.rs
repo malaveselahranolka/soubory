@@ -258,12 +258,14 @@ pub(super) fn run_shell(app: &mut App, s: &Shown, id: u32, dir: Option<PathBuf>,
 pub(super) const OWN_ITEM: &[&str] = &[
     "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "cut", "copy", "delete", "rename", "properties", "copyaspath",
     "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "extract", "windows.modernshare",
-    // Windows' own that change the file: left out only where the items are only shown (CHANGES).
-    "rotate90", "rotate270",
+    // Windows' own that change the file or put one beside it: left out only where the items are
+    // only shown (CHANGES).
+    "link", "rotate90", "rotate270",
 ];
 /// In "Tento počítač" and in a shell place (a phone, a ZIP) the shell says what its items can do.
-/// The first is fm's own only for what has a path ("Vlastnosti" of a drive).
-const OWN_SHELL: &[&str] = &["properties", "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete"];
+/// The first is fm's own only for what has a path ("Vlastnosti" of a drive), the last is left out
+/// only where the items are only shown.
+pub(super) const OWN_SHELL: &[&str] = &["properties", "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete", "link"];
 /// A folder's background.
 const OWN_FOLDER: &[&str] = &[
     "paste", "refresh", "properties", "view", "arrange", "groupby", "new", "opennewwindow", "opennewtab", "pintohome", "unpinfromhome",
@@ -398,7 +400,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         }
         tidy_separators(m);
         let flags = CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU | if shift { CMF_EXTENDEDVERBS } else { 0 };
-        let without = if files { &OWN_ITEM[..OWN_ITEM.len() - 2 * !shows as usize] } else { &OWN_SHELL[paths.is_empty() as usize..] };
+        let without = if files { &OWN_ITEM[..OWN_ITEM.len() - 3 * !shows as usize] } else { &OWN_SHELL[paths.is_empty() as usize..OWN_SHELL.len() - !shows as usize] };
         let slots = if hung {
             Vec::new()
         } else {

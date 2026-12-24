@@ -791,6 +791,10 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
         Want::None => (Hit::None, Want::None, None),
         w => (Hit::Empty, w, Some((app.lay.body, true))),
     };
+    let column = |k: usize| match crate::views::pane(app, k).map(|p| into(&p.loc())) {
+        None | Some(Want::None) => (Hit::None, Want::None, None),
+        Some(w) => (Hit::ColEmpty(k), w, Some((crate::views::col_rect(app, k), true))),
+    };
     if let Some((at, line)) = crate::sidebar::pin_slot(app, x, y)
         && !ST.with(|s| {
             let mut s = s.borrow_mut();
@@ -828,23 +832,12 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
         }
         Hit::ColRow(k, r) => {
             let Some(pane) = crate::views::pane(app, k) else { return here() };
-            match pane.entries.get(r) {
-                Some(e) if e.is_dir => (
-                    h,
-                    Want::Path(e.path_in(&pane.dir)),
-                    Some((crate::views::col_row_rect(app, k, r), false)),
-                ),
-                _ => (
-                    Hit::ColEmpty(k),
-                    Want::Path(pane.dir.clone()),
-                    Some((crate::views::col_rect(app, k), true)),
-                ),
+            match pane.entries.get(r).filter(|e| e.is_dir).map(|e| e.path_in(&pane.dir)) {
+                Some(p) if p.is_absolute() && into(&pane.loc()) != Want::Bin => (h, Want::Path(p), Some((crate::views::col_row_rect(app, k, r), false))),
+                _ => column(k),
             }
         }
-        Hit::ColEmpty(k) => match crate::views::pane(app, k) {
-            Some(pane) => (h, Want::Path(pane.dir.clone()), Some((crate::views::col_rect(app, k), true))),
-            None => here(),
-        },
+        Hit::ColEmpty(k) => column(k),
         Hit::SideRow(k) => {
             let r = crate::paint::side_row_rect(app, k);
             match app.side_rows.get(k) {
@@ -1210,6 +1203,20 @@ mod tests {
                 let want = if is_dir { Want::Path(p) } else if name == "a.zip" && loc == Loc::Shelf { Want::Item(p) } else { Want::None };
                 assert_eq!(on_row(&app), want, "{loc:?} {name}");
             }
+        }
+        // Beside an open folder, as a column to the left: the same.
+        for (loc, empty) in [(Loc::Home, Want::None), (Loc::Shelf, Want::None), (crate::shellns::recycle_bin().unwrap(), Want::Bin), (Loc::Folder(dir.clone()), Want::Path(dir.clone()))] {
+            app.tab_mut().loc = loc.clone();
+            app.tab_mut().view = View::Columns;
+            (app.tab_mut().entries[0].is_dir, app.tab_mut().entries[0].full) = (true, Some(dir.join("in")));
+            app.tab_mut().sel.select_only(0);
+            app.relayout();
+            crate::views::sync_columns(&mut app);
+            assert!(crate::views::column_right(&mut app, false));
+            let r = crate::views::col_row_rect(&app, 0, 0);
+            let row = if empty == Want::Bin { Want::Bin } else { Want::Path(dir.join("in")) };
+            assert_eq!([r.cy(), r.b() + 60.0].map(|y| resolve(&app, r.x + 12.0, y).1), [row, empty], "{loc:?}");
+            crate::views::column_left(&mut app);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
