@@ -358,8 +358,32 @@ impl IDropTarget_Impl for Target_Impl {
 /// Does the drop and returns what the source is told. A move is reported as done (the shell's
 /// "optimized move"), or the source would delete the files itself.
 #[allow(clippy::too_many_arguments)]
-fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, pt: &POINTL, effect: u32, allowed: u32) -> u32 {
+fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u32, pt: &POINTL, mut effect: u32, allowed: u32) -> u32 {
     let files = what.files.to_vec();
+    // A shortcut is what it points to: Windows would let two files of one name replace each other
+    // in the folder or archive behind it.
+    if let Want::Item(p) = &cur.want
+        && ext(p) == "lnk"
+        && !files.is_empty()
+    {
+        let to = linked(p.clone());
+        if !matches!(to, Some(Want::Item(_)))
+            && let Some(t) = cur.inner.take()
+        {
+            let _ = unsafe { t.DragLeave() };
+        }
+        let Some(to) = to else {
+            app.fail(crate::shell::HUNG);
+            return 0;
+        };
+        if let Want::Path(dir) = &to {
+            effect = effect_for(what, dir, keys, alt_down(), allowed);
+            if effect == 0 {
+                return 0;
+            }
+        }
+        cur.want = to;
+    }
     match (&cur.want, cur.inner) {
         (Want::Tag(i), _) => {
             crate::tags::add(&files, *i);
@@ -449,6 +473,12 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
             e.0
         }
     }
+}
+
+/// Where a drop on the shortcut `p` goes: into a folder, or onto a file (the shortcut itself where
+/// it names none). None: a drive did not answer.
+fn linked(p: PathBuf) -> Option<Want> {
+    crate::bg::within(crate::shell::DRAG_WAIT, move || crate::shell::link_folder(&p).map(Want::Path).unwrap_or_else(|| Want::Item(crate::shell::link_target(&p).unwrap_or(p))))
 }
 
 /// Files that only Windows can give their names, into `dir`.
@@ -1303,6 +1333,53 @@ mod tests {
             crate::undo::redo(&mut app);
             assert_eq!(there(), both);
         }
+    }
+
+    /// The drop on the file `p`, over which the pointer was.
+    fn dropped_on(app: &mut App, d: &IDataObject, p: &Path, keys: u32) -> u32 {
+        let (all, mut e) = (COPY | MOVE | LINK, DROPEFFECT(COPY | MOVE | LINK));
+        let inner = crate::shell::drop_target(HWND::default(), p).filter(|t| unsafe { t.DragEnter(d, MODIFIERKEYS_FLAGS(keys), POINTL::default(), &mut e) }.is_ok());
+        let cur = Cur { pane: 0, hit: Hit::Empty, want: Want::Item(p.to_path_buf()), inner, since: Instant::now(), sprung: false };
+        drop_here(app, cur, d, &What::of(d), keys, &POINTL::default(), e.0, all)
+    }
+
+    /// A shortcut to a folder takes files as the folder itself does.
+    #[test]
+    fn a_shortcut_to_a_folder_is_that_folder() {
+        let o = Own::new("lnk");
+        let to = o.0.join("cil");
+        crate::shell::make_links(HWND::default(), vec![to.clone()], o.0.clone(), crate::shell::nothing_after());
+        let lnk = o.0.join("cil – zástupce.lnk");
+        let mut app = offscreen();
+        let (a, b) = (o.file("one/a.txt"), o.file("two/a.txt"));
+        let there = || {
+            let mut v: Vec<_> = std::fs::read_dir(&to).unwrap().flatten().map(|e| (ops::name(&e.path()), std::fs::read_to_string(e.path()).unwrap())).collect();
+            v.sort();
+            v
+        };
+        let both = [("a (2).txt", "two/a.txt"), ("a.txt", "one/a.txt")].map(|(n, t)| (n.to_string(), t.to_string()));
+        let d = crate::shell::data_object(HWND::default(), &[a.clone(), b.clone()]).unwrap();
+        assert_eq!(dropped_on(&mut app, &d, &lnk, MK_SHIFT.0), 0, "a move is complete");
+        assert_eq!((&there()[..], a.exists(), b.exists()), (&both[..], false, false));
+        crate::undo::undo(&mut app);
+        assert_eq!((there().len(), a.exists(), b.exists()), (0, true, true));
+        assert_eq!(dropped_on(&mut app, &d, &lnk, MK_CONTROL.0), COPY);
+        assert_eq!((&there()[..], a.exists(), b.exists()), (&both[..], true, true));
+        // Into itself: nothing.
+        let d = crate::shell::data_object(HWND::default(), &[to.clone()]).unwrap();
+        assert_eq!(dropped_on(&mut app, &d, &lnk, MK_CONTROL.0), 0);
+        assert_eq!(there().len(), 2);
+        // One to an archive: only one of the two would get in, and a move would delete both.
+        std::fs::write(o.0.join("c.zip"), [b"PK\x05\x06".as_slice(), &[0; 18]].concat()).unwrap();
+        crate::shell::make_links(HWND::default(), vec![o.0.join("c.zip")], o.0.clone(), crate::shell::nothing_after());
+        let zip = o.0.join("c.zip – zástupce.lnk");
+        let d = crate::shell::data_object(HWND::default(), &[a.clone(), b.clone()]).unwrap();
+        assert_eq!(dropped_on(&mut app, &d, &zip, MK_SHIFT.0), 0);
+        assert!(app.status_note.take().unwrap().text.contains("„a.txt“") && a.exists() && b.exists());
+        // It leads nowhere: the file stays where it is.
+        std::fs::remove_dir_all(&to).unwrap();
+        dropped_on(&mut app, &crate::shell::data_object(HWND::default(), &[a.clone()]).unwrap(), &lnk, MK_SHIFT.0);
+        assert!(a.exists());
     }
 
     /// Undo takes back what came out of the bin and leaves what the folder there had.
