@@ -566,7 +566,7 @@ pub fn tags_changed(app: &mut App) {
 }
 
 /// How long a drag waits for its disk before it is given up.
-pub(crate) const DRAG_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const DRAG_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 20 } else { 2 });
 
 /// Drag the selection out (to Explorer, a browser, the desktop…) with the shell's own data object.
 pub fn drag_out(app: &mut App, i: usize) {

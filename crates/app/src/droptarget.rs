@@ -1410,6 +1410,8 @@ mod tests {
         for (loc, empty) in [(Loc::Home, Want::None), (Loc::Shelf, Want::Shelf), (crate::shellns::recycle_bin().unwrap(), Want::Bin), (Loc::Folder(dir.clone()), Want::Path(dir.clone()))] {
             app.tab_mut().loc = loc.clone();
             app.tab_mut().view = View::Columns;
+            // (What the real Bin holds is not for this test.)
+            app.tab_mut().entries.truncate(1);
             (app.tab_mut().entries[0].is_dir, app.tab_mut().entries[0].full) = (true, Some(dir.join("in")));
             app.tab_mut().sel.select_only(0);
             app.relayout();
