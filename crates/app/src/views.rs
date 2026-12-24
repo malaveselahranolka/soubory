@@ -207,7 +207,16 @@ pub fn panes_answered(app: &mut App) {
     load_panes(app);
 }
 
-const PREVIEW_MIN: f32 = 300.0;
+/// The room the preview beside the active column takes at least. With two panes it is content with
+/// less, and where not even that is left there is none instead of a cut strip of it.
+fn preview_min(app: &App) -> f32 {
+    const PANES: f32 = 250.0;
+    match app.lay.body.w - COL_W {
+        _ if !crate::panes::both(app) => 300.0,
+        w if w < PANES => 0.0,
+        _ => PANES,
+    }
+}
 
 // ---- column geometry ------------------------------------------------------------------------------------
 
@@ -226,7 +235,7 @@ pub fn column_height(n: usize) -> f32 {
 
 /// All columns side by side, with the one right of the active column (or the preview there).
 pub fn columns_width(app: &App) -> f32 {
-    let right = if app.tab().col_right.is_some() { COL_W } else { PREVIEW_MIN };
+    let right = if app.tab().col_right.is_some() { COL_W } else { preview_min(app) };
     (active_index(app) + 1) as f32 * COL_W + right
 }
 
@@ -250,7 +259,7 @@ pub fn reveal_columns(app: &mut App) {
 fn preview_w(app: &App) -> f32 {
     let b = app.lay.body;
     let used = col_x(app, active_index(app)) + COL_W - b.x;
-    (b.w - used).max(PREVIEW_MIN)
+    (b.w - used).max(preview_min(app))
 }
 
 /// After the selection in the active column changed: show the selected folder's contents (or the

@@ -154,7 +154,7 @@ fn divide(app: &mut App, new: Tab) -> bool {
     if !both(app) {
         part(app, app.cur + 1);
         app.relayout();
-        app.note(NARROW);
+        app.fail(NARROW);
         return false;
     }
     crate::win::watch_current(app);
@@ -187,7 +187,7 @@ pub fn open(app: &mut App, loc: Loc) {
         t.stale = true;
         divide(app, t);
     } else if beside(app, |a| a.go(loc)).is_none() {
-        app.note(NARROW);
+        app.fail(NARROW);
     }
 }
 
@@ -219,7 +219,7 @@ pub fn send(app: &mut App, moving: bool) {
             let after = crate::shell::select_made(dir.clone(), Instant::now());
             crate::shell::transfer(app.hwnd, files, dir, moving, Box::new(after));
         }
-        Err(why) => app.note(why),
+        Err(why) => app.fail(why),
     }
 }
 
@@ -691,6 +691,27 @@ pub(crate) mod tests {
         assert_eq!(places(&app), is(&[("a", false)]));
         tabs::reopen(&mut app);
         assert_eq!((places(&app), app.cur, both(&app)), (is(&[("a", false), ("b", false), ("b", true)]), 2, true));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Columns in a pane: the preview beside the active column is whole or not there, never a cut strip.
+    #[test]
+    fn columns_have_a_whole_preview_or_none() {
+        let (mut app, d) = real("columns");
+        let mut seen = [false; 2];
+        for w in 760..1300 {
+            app.w = w as f32;
+            app.relayout();
+            for k in shown(&app).collect::<Vec<_>>() {
+                with_pane(&mut app, k, |a| {
+                    a.tab_mut().view = View::Columns;
+                    let (all, room) = (crate::views::columns_width(a), a.lay.body.w);
+                    assert!(all <= room, "{w}: {all} in {room}");
+                    seen[(all > crate::layout::COL_W) as usize] = true;
+                });
+            }
+        }
+        assert_eq!(seen, [true; 2]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
