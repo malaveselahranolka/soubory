@@ -26,6 +26,9 @@ impl App {
         if let Some(h) = crate::suggest::hit(self, x, y) {
             return h;
         }
+        if let Some(h) = crate::progress::view::hit(self, x, y) {
+            return h;
+        }
         if l.pick.is_some_and(|b| b.contains(x, y)) {
             return crate::pick::hit(self, x, y);
         }
@@ -460,6 +463,8 @@ impl App {
             Hit::Suggest(k) => crate::suggest::pick(self, k),
             Hit::Pick(k) => crate::pick::click(self, k),
             Hit::Note => self.status_note = None,
+            Hit::Progress => crate::progress::view::toggle(self),
+            Hit::ProgressBtn(id, what) => crate::progress::view::press(self, id, what),
             _ => {}
         }
         self.invalidate();
@@ -506,6 +511,9 @@ impl App {
 
     pub fn right_click(&mut self, x: f32, y: f32, screen: POINT) {
         let mut h = self.hit(x, y);
+        if matches!(h, Hit::Progress | Hit::ProgressBtn(..) | Hit::ProgressCard) {
+            return;
+        }
         if self.lay.header.is_some_and(|r| r.contains(x, y)) {
             let over = match h {
                 Hit::Header(c) | Hit::HeaderEdge(c) => Some(c),
@@ -559,7 +567,7 @@ impl App {
             crate::settings::wheel(self, delta);
             return;
         }
-        if self.batch.is_some() {
+        if self.batch.is_some() || matches!(self.hit(x, y), Hit::ProgressBtn(..) | Hit::ProgressCard) {
             return;
         }
         if ctrl {
@@ -603,6 +611,9 @@ impl App {
         }
         self.kb = true;
         crate::win::slow_off();
+        if vk == VK_ESCAPE && crate::progress::view::close(self) {
+            return true;
+        }
         if crate::focus::key(self, vk, ctrl, shift, alt) {
             return true;
         }

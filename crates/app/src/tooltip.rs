@@ -222,6 +222,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
         // The open field says so itself.
         Hit::Search if l.search_icon => "Hledat (Ctrl+F)".into(),
         Hit::NewTab => "Nová karta (Ctrl+T)".into(),
+        Hit::Progress => crate::progress::view::tip()?,
         Hit::TabClose(_) => "Zavřít kartu (Ctrl+W)".into(),
         Hit::IconSlider => "Velikost ikon (Ctrl+kolečko myši)".into(),
         Hit::Tab(k) => {

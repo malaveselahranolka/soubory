@@ -387,3 +387,131 @@ fn the_strip_has_its_place_in_any_bar_and_none_while_nothing_runs() {
         assert!(g.measure(if short { "100 %" } else { "100 %, zbývá několik sekund" }, Font::Caption) <= room);
     }
 }
+
+// ---- the panel --------------------------------------------------------------------------------------
+
+/// A window of its own size that shows `ops`.
+fn window_with(w: f32, h: f32, ops: &[&str]) -> crate::app::App {
+    // Text is measured with the real fonts.
+    let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+    let mut app = crate::app::App::new(crate::app::Loc::Computer);
+    app.offscreen = true;
+    (app.w, app.h) = (w, h);
+    app.tab_mut().view = crate::app::View::List;
+    app.relayout();
+    ops.iter().for_each(|s| fake(s));
+    app
+}
+
+fn click(app: &mut crate::app::App, h: crate::app::Hit) {
+    let r = crate::focus::rect(app, h).unwrap();
+    assert_eq!(app.hit(r.cx(), r.cy()), h);
+    app.mouse_down(r.cx(), r.cy(), false, false);
+    app.mouse_up(r.cx(), r.cy(), false, false);
+}
+
+#[test]
+fn a_click_on_the_strip_opens_the_panel_above_it() {
+    use crate::app::Hit;
+    for (w, h, wide) in [(1100.0, 700.0, 380.0), (420.0, 500.0, 380.0), (420.0, 500.0, 284.0)] {
+        all().iter().for_each(|o| {
+            end(o);
+        });
+        let mut app = window_with(w, h, &["run:42", "pause"]);
+        if wide < 380.0 {
+            // A card that has only a part of the window.
+            app.lay.card = crate::geom::Rect::new(120.0, app.lay.card.y, 300.0, app.lay.card.h);
+        }
+        click(&mut app, Hit::Progress);
+        let (p, strip) = (view::panel_rect(&app).unwrap(), view::strip_rect(&app).unwrap());
+        assert!((p.w - wide).abs() < 1.5 && p.b() <= strip.y && p.r() <= app.lay.card.r() - 8.0 + 0.01 && p.x >= app.lay.card.x, "{p:?} {strip:?}");
+        // It lets nothing through to the list, and every button is where it looks.
+        assert_eq!(app.hit(p.x + 3.0, p.y + 3.0), Hit::ProgressCard);
+        let rows = view::shown_rows(&app);
+        assert_eq!(rows.len(), 2);
+        for h in view::controls(&app) {
+            let r = crate::focus::rect(&app, h).unwrap();
+            assert!(r.x > p.x && r.r() < p.r() && app.hit(r.cx(), r.cy()) == h, "{h:?}");
+        }
+        assert_eq!(rows[0].1.buttons, [Do::Pause, Do::Cancel]);
+        click(&mut app, Hit::ProgressBtn(rows[0].1.id, Do::Pause));
+        assert_eq!(view::shown_rows(&app)[0].1.buttons, [Do::Resume, Do::Cancel]);
+        assert!(all()[0].lock().paused);
+        click(&mut app, Hit::ProgressBtn(rows[1].1.id, Do::Cancel));
+        assert!(all()[1].lock().cancel && view::shown_rows(&app)[1].1.buttons.is_empty());
+        click(&mut app, Hit::Progress);
+        assert!(!app.progress_open && view::panel_rect(&app).is_none());
+    }
+}
+
+#[test]
+fn the_panel_holds_five_and_says_how_many_more() {
+    let mut app = window_with(1100.0, 900.0, &["run:42"; 7]);
+    fake("ask");
+    view::toggle(&mut app);
+    let rows = view::shown_rows(&app);
+    assert_eq!((rows.len(), rows[0].1.now), (5, Now::Asking), "the one that needs the user comes first");
+    assert_eq!(view::more(&app), 3);
+    // A low window has room for fewer, but the panel never reaches over the toolbar.
+    (app.w, app.h) = (700.0, 340.0);
+    app.relayout();
+    let p = view::panel_rect(&app).unwrap();
+    assert!(p.y >= app.lay.toolbar.b() && view::shown_rows(&app).len() + view::more(&app) == 8, "{p:?}");
+}
+
+#[test]
+fn the_panel_by_keyboard() {
+    use crate::app::{Focus, Hit};
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let mut app = window_with(1100.0, 700.0, &["run:42", "wait"]);
+    app.kb = true;
+    // Tab: the path, then the strip.
+    let mut order = Vec::new();
+    for _ in 0..6 {
+        app.key(VK_TAB, false, false, false);
+        order.push(app.focus);
+        if app.focus == Focus::Bar(Hit::Progress) {
+            break;
+        }
+    }
+    assert!(matches!(order[..], [.., Focus::Bar(Hit::Crumb(_) | Hit::PathBar), Focus::Bar(Hit::Progress)]), "{order:?}");
+    app.key(VK_RETURN, false, false, false);
+    let all_buttons = view::controls(&app);
+    assert_eq!(app.focus, Focus::Bar(all_buttons[0]));
+    for (vk, k) in [(VK_RIGHT, 1), (VK_RIGHT, 2), (VK_LEFT, 1), (VK_DOWN, 2), (VK_UP, 1), (VK_LEFT, 0)] {
+        app.key(vk, false, false, false);
+        assert_eq!(app.focus, Focus::Bar(all_buttons[k]), "{vk:?}");
+    }
+    // The button in focus turns into another one: focus stays with it.
+    app.key(VK_SPACE, false, false, false);
+    let Hit::ProgressBtn(id, Do::Pause) = all_buttons[0] else { panic!("{all_buttons:?}") };
+    assert_eq!(app.focus, Focus::Bar(Hit::ProgressBtn(id, Do::Resume)));
+    // Esc closes it first and goes back to the list.
+    assert!(app.key(VK_ESCAPE, false, false, false));
+    assert_eq!((app.progress_open, app.focus), (false, Focus::Content));
+    // It closes by itself once nothing runs.
+    view::toggle(&mut app);
+    all().iter().for_each(|o| {
+        end(o);
+    });
+    SHOWN.with(|s| s.replace(look()));
+    view::changed(&mut app);
+    assert_eq!((app.progress_open, app.focus), (false, Focus::Content));
+}
+
+#[test]
+fn suggestions_and_notes_make_room_for_the_panel() {
+    let mut app = window_with(700.0, 600.0, &["run:42"]);
+    app.note("Hotovo: kopírování 312 položek, a k tomu ještě delší věta, aby poznámka byla široká");
+    let below = crate::paint::note_rect(&app).unwrap();
+    view::toggle(&mut app);
+    let (note, p) = (crate::paint::note_rect(&app).unwrap(), view::panel_rect(&app).unwrap());
+    assert!(below.b() > p.y && note.b() <= p.y && note.x == below.x, "{below:?} {note:?} {p:?}");
+    // Where the window has been is among the recent addresses.
+    app.go(crate::app::Loc::Folder(std::env::temp_dir()));
+    app.go(crate::app::Loc::Computer);
+    crate::suggest::recent(&mut app, crate::history::Kind::Address);
+    assert!(app.suggest.is_some() && !app.progress_open);
+    view::toggle(&mut app);
+    assert!(app.suggest.is_none() && app.progress_open);
+}

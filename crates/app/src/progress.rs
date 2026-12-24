@@ -305,6 +305,38 @@ pub fn any() -> bool {
     SHOWN.with(|s| s.borrow().strip.is_some())
 }
 
+/// The operations as the panel lists them.
+fn rows() -> Vec<Row> {
+    SHOWN.with(|s| s.borrow().rows.clone())
+}
+
+/// What the user wants of an operation.
+fn act(id: u64, what: Do) {
+    let Some(op) = all().into_iter().find(|o| o.id == id) else { return };
+    match what {
+        Do::Pause => op.change(|s| s.paused = true),
+        Do::Resume => op.change(|s| s.paused = false),
+        Do::Start => op.change(|s| s.go = true),
+        Do::Show => {
+            if let Some(q) = op.question() {
+                unsafe {
+                    if IsIconic(q).as_bool() {
+                        let _ = ShowWindow(q, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(q);
+                }
+            }
+        }
+        // The question goes with it: whoever asks it hears "cancel".
+        Do::Cancel => {
+            op.change(|s| s.cancel = true);
+            if let Some(q) = op.question() {
+                let _ = unsafe { PostMessageW(Some(q), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+}
+
 /// Hub timer: it runs only while an operation does.
 pub const TIMER: usize = 0xC7;
 
@@ -325,6 +357,9 @@ pub fn tick() {
             }
             a.invalidate();
         });
+    }
+    if new.rows != old.rows {
+        crate::win::for_each_app(view::changed);
     }
     for op in &ops {
         op.follow();

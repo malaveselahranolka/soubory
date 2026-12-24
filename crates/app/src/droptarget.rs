@@ -842,6 +842,7 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
             Some(l @ (Loc::Folder(_) | Loc::Shell { .. })) => (h, into(&l), crate::paint::crumb_rect(app, k).map(|r| (r, false))),
             _ => (Hit::None, Want::None, None),
         },
+        Hit::Progress | Hit::ProgressBtn(..) | Hit::ProgressCard => (Hit::None, Want::None, None),
         Hit::Empty | Hit::Header(_) => here(),
         _ if app.lay.body.contains(x, y) => here(),
         _ => (Hit::None, Want::None, None),

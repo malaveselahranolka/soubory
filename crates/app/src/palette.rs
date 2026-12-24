@@ -113,6 +113,9 @@ const COMMANDS: &[(&str, &str, Act)] = &[
 
 fn items(app: &App) -> Vec<Item> {
     let mut v: Vec<Item> = COMMANDS.iter().map(|(l, k, a)| Item { label: (*l).into(), keys: k, act: a.clone() }).collect();
+    if crate::progress::any() {
+        v.push(Item { label: "Průběh operací".into(), keys: "", act: Act::Own(crate::shell::C_PROGRESS) });
+    }
     if crate::shell::can_tag(app) {
         v.extend(crate::theme::TAGS.iter().enumerate().map(|(i, t)| Item { label: format!("Přidat nebo odebrat štítek: {}", t.1), keys: "", act: Act::Tag(i) }));
     }

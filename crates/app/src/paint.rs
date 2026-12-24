@@ -151,6 +151,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     crate::scroll::paint(app, c, &t);
     status(app, c, &t);
     crate::pick::paint(app, c, &t);
+    crate::progress::view::paint_panel(app, c, &t);
     crate::focus::draw(app, c, &t);
     crate::suggest::paint(app, c, &t);
     crate::batch::paint(app, c, &t);
@@ -1711,7 +1712,10 @@ pub fn note_rect(app: &App) -> Option<Rect> {
     let w = (gfx.measure(&n.text, Font::Small) + 1.0).min(max - 50.0);
     let (_, h) = gfx.text_layout(&n.text, Font::Small, w)?;
     let (w, h) = (w + 50.0, h + 20.0);
-    Some(Rect::new(b.cx() - w / 2.0, b.b() - h - 14.0, w, h))
+    let r = Rect::new(b.cx() - w / 2.0, b.b() - h - 14.0, w, h);
+    // Not under the panel of file operations: above it.
+    let up = crate::progress::view::panel_rect(app).filter(|p| p.x < r.r() && r.x < p.r() && p.y < r.b()).map_or(0.0, |p| r.b() + 8.0 - p.y);
+    Some(r.offset(0.0, -up))
 }
 
 /// A result or an error in a small card, above everything in the window.
