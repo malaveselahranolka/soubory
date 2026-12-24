@@ -73,7 +73,9 @@ impl Preview {
             p => self.rect(p).into_iter().collect(),
         };
         for r in r {
-            c.round_stroke(r, if p == Part::Doc { 3.0 } else { t.round(4.0, r.h) }, t.focus, 1.5);
+            // (The pane's button that starts a video is round in both looks.)
+            let round = if p == Part::Play && self.player.is_none() { r.h / 2.0 } else { t.round(4.0, r.h) };
+            c.round_stroke(r, if p == Part::Doc { 3.0 } else { round }, t.focus, 1.5);
         }
     }
 
@@ -187,6 +189,11 @@ impl Preview {
         if let Some(q) = &mut self.player {
             q.pause();
         }
+    }
+
+    /// A video or a sound has its controls, whether it plays now or not.
+    pub fn plays(&self) -> bool {
+        matches!(self.content, Content::Media) && self.player.is_some()
     }
 
     pub(super) fn play(&mut self, after: Duration) {

@@ -560,7 +560,7 @@ impl Preview {
 
     /// An operation needs its file, open for this preview or about to be. False: it is not.
     fn gone(&mut self) -> bool {
-        let open = matches!(self.content, Content::Loading | Content::Handler | Content::Media) || self.pages.is_some() || self.player.is_some();
+        let open = matches!(self.content, Content::Loading | Content::Handler) || self.pages.is_some() || self.player.is_some();
         if open {
             self.reset();
             self.content = Content::Cannot(BUSY.into());

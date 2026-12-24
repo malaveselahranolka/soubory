@@ -823,8 +823,32 @@ fn pane_content_h(r: Rect) -> f32 {
     (r.h - 270.0).max(r.h * 0.5).max(0.0)
 }
 
+/// Where the picture or the icon stands above the facts.
+fn picture_in(r: Rect, column: bool) -> Rect {
+    let inner = r.inset(20.0, 20.0);
+    inner.top((inner.w * if column { 0.75 } else { 0.8 }).min(inner.h * 0.5).min(320.0))
+}
+
+/// The controls under a video or a sound that plays in the pane.
+const PLAYER_H: f32 = 32.0;
+
+/// The round button in the middle of a video or a sound, which the pane plays only when asked.
+/// `view`: what the panel shows of itself.
+fn play_button(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, view: Rect) {
+    let (top, end) = (r.y.max(view.y), r.b().min(view.b()));
+    app.pane.play = (top < end).then_some(Rect::new(r.x, top, r.w, end - top));
+    let hit = Hit::Preview(crate::preview::Part::Play);
+    c.round(r, r.h / 2.0, t.card);
+    if app.hover == hit {
+        c.round(r, r.h / 2.0, if app.pressed == hit { t.press } else { t.hover });
+    }
+    c.round_stroke(r, r.h / 2.0, if t.mode == crate::theme::Mode::HighContrast { t.ink } else { t.edge }, 0.0);
+    // The triangle looks centred a little to the right.
+    c.icon(crate::phosphor::Ico::Play, crate::phosphor::Weight::Fill, r.offset(1.0, 0.0), 20.0, t.ink2);
+}
+
 /// The inside of the file at the top of the pane (text, or the type's preview handler). False
-/// where the picture or icon shows: pictures, folders, types without a preview.
+/// where the picture or icon shows: pictures, folders, types without a preview, and what plays.
 fn pane_content(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry) -> bool {
     use crate::preview::Content;
     // Asked to be removed: the file would hold its drive (removal.rs).
@@ -836,15 +860,19 @@ fn pane_content(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, 
     let area = Rect::new(r.x + 1.0, r.y, r.w - 1.0, pane_content_h(r)).snap(c.scale);
     let hwnd = app.hwnd;
     let px = |v: f32| (v * c.scale).round() as i32;
-    let sheet = app.sheet_open();
+    let pic = picture_in(r, false).snap(c.scale);
+    let media = |app: &App| matches!(app.pane.content, Content::Media);
+    // A handler's window is square: in the glass look it keeps clear of the sheet's round corner.
+    let page = if media(app) { pic } else if t.glass.is_some() { area.inset(10.0, 10.0) } else { area };
+    // Windows in the pane lie above all that is painted.
+    let covered = app.sheet_open() || crate::progress::view::panel_rect(app).is_some_and(|p| p.y < page.b() && p.x < page.r());
     app.pane.in_window(hwnd);
-    app.pane.cover(sheet);
+    app.pane.cover(covered);
     app.pane.ground = t.card;
     app.pane.hidden = app.prefs.show_hidden;
-    // A handler's window is square: in the glass look it keeps clear of the sheet's round corner.
-    let page = if t.glass.is_some() { area.inset(10.0, 10.0) } else { area };
     app.pane.put(windows::Win32::Foundation::RECT { left: px(page.x), top: px(page.y), right: px(page.r()), bottom: px(page.b()) });
     app.pane.show(path, e);
+    let area = if media(app) { pic } else { area };
     let shown = app.pane.draw(c, t, area, (12.0, 12.0)) || matches!(app.pane.content, Content::Handler);
     if shown {
         c.hline(r.x, r.r(), area.b(), t.edge);
@@ -861,19 +889,35 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     }
     // The inside of the file keeps its place (a handler's window cannot be cut off by a scroll),
     // the facts scroll below it. Without it the panel scrolls whole; the column shows what fits.
+    // What plays keeps the place it had when the panel was at its top, for its window's sake too.
     let content = !column && pane_content(app, c, t, r, path, e);
+    let plays = !column && app.pane.plays();
+    if plays && app.preview_top == 0.0 {
+        app.preview_scroll = 0.0;
+    }
     let scroll = if column { 0.0 } else { app.preview_scroll };
-    let r = if content { r.cut_top(pane_content_h(r) + 1.0) } else { r };
-    let inner = r.inset(pad, if content { 12.0 } else { pad }).offset(0.0, -scroll);
+    let pic = picture_in(r, column);
+    if plays {
+        big_preview(app, c, t, pic, path, e, None);
+        let of = |h| if let Hit::Preview(p) = h { Some(p) } else { None };
+        let focus = if let Focus::Bar(h) = app.focus { of(h) } else { None };
+        app.pane.draw_strip(c, t, Rect::new(pic.x, pic.b(), pic.w, PLAYER_H), (of(app.hover), focus));
+    }
+    let r = if content { r.cut_top(pane_content_h(r) + 1.0) } else if plays { r.cut_top(pic.b() + PLAYER_H - r.y) } else { r };
+    let inner = r.inset(pad, if content { 12.0 } else if plays { 16.0 } else { pad }).offset(0.0, -scroll);
     c.push_clip(r);
-    let mut y = if content {
+    let mut y = if content || plays {
         inner.y
     } else {
-        let img_h = (inner.w * if column { 0.75 } else { 0.8 }).min(inner.h * 0.5).min(320.0);
-        if big_preview(app, c, t, inner.top(img_h), path, e, None) && !column {
+        let pic = pic.offset(0.0, -scroll);
+        let bare = big_preview(app, c, t, pic, path, e, None);
+        if bare && !column {
             app.pane.no_thumbnail();
         }
-        inner.y + img_h + 16.0
+        if !column && matches!(app.pane.content, crate::preview::Content::Media) {
+            play_button(app, c, t, pic.center(44.0, 44.0), r);
+        }
+        pic.b() + 16.0
     };
     let name_h = c.g.measure_wrapped(e.shown(app.prefs.show_ext), Font::BodyStrong, inner.w).min(60.0);
     c.text_wrapped(e.shown(app.prefs.show_ext), Rect::new(inner.x, y, inner.w, name_h + 2.0), Font::BodyStrong, t.ink, Align::Center);
@@ -882,7 +926,8 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
     let kind = if status.is_empty() { kind_and_size(e) } else { format!("{status} – {}", kind_and_size(e)) };
     c.text(&kind, Rect::new(inner.x, y, inner.w, 18.0), Font::Small, t.ink2, Align::Center);
     y += 26.0;
-    if let Some(why) = app.pane.why().filter(|_| !column) {
+    if let Some(why) = app.pane.why().map(str::to_string).or_else(|| app.pane.says()).filter(|_| !column) {
+        let why = &why;
         let h = c.g.measure_wrapped(why, Font::Caption, inner.w);
         c.text_wrapped(why, Rect::new(inner.x, y, inner.w, h + 2.0), Font::Caption, t.ink3, Align::Center);
         y += h + 10.0;
@@ -933,8 +978,11 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
         y += 20.0;
     }
     c.pop_clip();
+    if plays && scroll > 0.0 {
+        c.hline(r.x, r.r(), r.y, t.edge);
+    }
     if !column {
-        app.preview_top = if content { app.lay.preview.map_or(0.0, |p| r.y - p.y) } else { 0.0 };
+        app.preview_top = if content || plays { app.lay.preview.map_or(0.0, |p| r.y - p.y) } else { 0.0 };
         app.preview_h = y - inner.y + 2.0 * (inner.y + scroll - r.y);
         app.preview_scroll = scroll.min((app.preview_h - r.h).max(0.0));
     }
@@ -1016,6 +1064,66 @@ pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pane plays only when asked; then the picture stays, and the facts go on below the controls.
+    #[test]
+    fn what_plays_stays_above_the_facts() {
+        use crate::preview::Part;
+        let d = std::env::temp_dir().join(format!("fm-plays-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["a.mp4", "b.mp3", "c.txt", "d.mid"] {
+            std::fs::write(d.join(n), "x").unwrap();
+        }
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let mut app = App::new(Loc::Folder(d.clone()));
+        app.offscreen = true;
+        (app.w, app.h, app.preview_on) = (1100.0, 420.0, true);
+        app.reload(None);
+        app.relayout();
+        let g = crate::gfx::Gfx::new().unwrap();
+        let out = d.join("obraz.png");
+        let paint = |app: &mut App| g.render_png(&out, app.w, app.h, 1.0, |c| crate::paint::paint(app, c)).unwrap();
+        let pick = |app: &mut App, i| {
+            app.tab_mut().sel.select_only(i);
+            paint(app);
+            app.pane.parts()
+        };
+        let pic = picture_in(app.lay.preview.unwrap(), false);
+        assert_eq!(pick(&mut app, 0), [(Part::Play, pic.center(44.0, 44.0))]);
+        // Scrolled with the panel, as far as it can be seen.
+        app.preview_scroll = 20.0;
+        paint(&mut app);
+        assert_eq!((app.preview_scroll, app.pane.rect(Part::Play).unwrap()), (20.0, pic.offset(0.0, -20.0).center(44.0, 44.0)));
+        app.pane.press(Part::Play);
+        paint(&mut app);
+        let strip = app.pane.parts();
+        assert_eq!((app.preview_scroll, app.preview_top, strip.iter().map(|p| p.0).collect::<Vec<_>>()), (0.0, 20.0 + pic.h + 32.0, vec![Part::Play, Part::Mute]));
+        assert!(strip.iter().all(|p| p.1.y == pic.b() + 2.0 && p.1.x >= pic.x && p.1.r() <= pic.r()), "{strip:?}");
+        // The picture pauses, the panel scrolls below it.
+        assert_eq!((app.hit(pic.cx(), pic.cy()), app.hit(pic.cx(), pic.y - 4.0)), (Hit::Preview(Part::Play), app.hit(pic.cx(), app.lay.preview.unwrap().b() - 4.0)));
+        app.wheel(pic.cx(), pic.cy(), -120.0, false);
+        assert_eq!(app.preview_scroll, 0.0);
+        app.wheel(pic.cx(), app.lay.preview.unwrap().b() - 10.0, -120.0, false);
+        paint(&mut app);
+        assert!(app.preview_scroll > 0.0 && app.pane.parts() == strip);
+        // It goes on while the file grows, and ends with its tab, its selection and its pane.
+        let on = |app: &App| app.pane.plays() && !app.pane.dev().contains("left");
+        app.tab_mut().entries[0].size += 9;
+        paint(&mut app);
+        assert!(on(&app));
+        app.after_tab_switch();
+        assert!(!on(&app) && app.pane.plays());
+        app.pane.press(Part::Play);
+        assert!(on(&app));
+        // Neither a text nor MIDI has anything to press.
+        assert_eq!((pick(&mut app, 1).len(), app.pane.plays(), pick(&mut app, 2).iter().any(|p| p.0 == Part::Play), pick(&mut app, 3).len()), (1, false, false, 0));
+        pick(&mut app, 0);
+        app.pane.press(Part::Play);
+        app.preview_on = false;
+        app.relayout();
+        assert!(!app.pane.plays());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn a_columns_listing_goes_to_the_pane_that_asked() {

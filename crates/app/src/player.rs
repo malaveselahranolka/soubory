@@ -396,6 +396,11 @@ impl Player {
         self.begin();
     }
 
+    /// It plays, and was not ended from elsewhere meanwhile.
+    fn on(&self) -> bool {
+        self.playing && !self.run.left()
+    }
+
     fn say(&self, line: impl Into<String>) {
         let _ = self.todo.send(Do::Say(line.into()));
     }
@@ -407,7 +412,18 @@ impl Player {
         crate::win::watch_pools();
     }
 
-    pub fn accept(&mut self, Event(n, said): Event) -> Step {
+    pub fn accept(&mut self, e: Event) -> Step {
+        let had = self.note.is_some();
+        let step = self.took(e);
+        // What Quick Look says a screen reader hears by itself.
+        let news = if let Step::Failed(why) = &step { Some(why) } else { self.note.as_ref().filter(|_| !had) };
+        if let Some(why) = news.filter(|_| self.job.in_pane()) {
+            crate::uia::say(self.window, why);
+        }
+        step
+    }
+
+    fn took(&mut self, Event(n, said): Event) -> Step {
         if n != self.run.n {
             return Step::Repaint;
         }
@@ -526,7 +542,8 @@ impl Player {
     /// What is painted below the video: its thumbnail, seen until the first picture and wherever the
     /// video is covered. False: there is none, or it is a sound.
     pub fn picture(&self, c: &mut Canvas, t: &Theme, area: Rect) -> bool {
-        if !self.video() {
+        // The pane draws it itself, also for what does not play.
+        if !self.video() || self.job.in_pane() {
             return false;
         }
         let e = &self.job.entry;
@@ -564,7 +581,7 @@ impl Player {
         for &(p, r) in &self.parts {
             let hot = hover == Some(p);
             let ico = match p {
-                Part::Play if self.playing => Ico::Pause,
+                Part::Play if self.on() => Ico::Pause,
                 Part::Play => Ico::Play,
                 Part::Mute if muted() || volume() == 0.0 => Ico::SpeakerX,
                 Part::Mute => Ico::SpeakerHigh,
@@ -607,7 +624,7 @@ impl Player {
     /// Its name and its key in Quick Look.
     pub fn label(&self, p: Part) -> (String, &'static str) {
         let (name, key) = match p {
-            Part::Play => (if self.playing { "Pozastavit" } else { "Přehrát" }, "K"),
+            Part::Play => (if self.on() { "Pozastavit" } else { "Přehrát" }, "K"),
             Part::Mute => (if muted() { "Zapnout zvuk" } else { "Ztlumit" }, "M"),
             Part::Seek => ("Pozice", ""),
             _ => ("Hlasitost", ""),
@@ -617,7 +634,7 @@ impl Player {
 
     pub fn press(&mut self, p: Part) {
         match p {
-            Part::Play if self.playing => self.pause(),
+            Part::Play if self.on() => self.pause(),
             Part::Play if self.run.left() => self.again(),
             Part::Play => {
                 if self.ended {
@@ -704,7 +721,7 @@ impl Player {
     }
 
     pub fn pause(&mut self) {
-        if self.playing && !self.run.left() {
+        if self.on() {
             self.playing = false;
             self.ask("pause");
         }
@@ -736,7 +753,7 @@ impl Player {
 
     /// The second line of the card: title and artist, or what does not work.
     pub fn says(&self) -> Option<String> {
-        self.note.clone().or_else(|| if self.video() { None } else { crate::media::song(&self.job.path, &self.job.entry) })
+        self.note.clone().or_else(|| if self.video() || self.job.in_pane() { None } else { crate::media::song(&self.job.path, &self.job.entry) })
     }
 }
 
