@@ -144,7 +144,7 @@ mod tests {
         t.file(r"a\smlouva.docx", b"x");
         t.file("jiné.txt", b"x");
         // A junction back to the top would never end.
-        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(t.0.join(r"a\zpet")).arg(&t.0).output().unwrap();
+        let ok = crate::helper::quiet("cmd").args(["/c", "mklink", "/J"]).arg(t.0.join(r"a\zpet")).arg(&t.0).output().unwrap();
         assert!(ok.status.success());
         let (v, p) = walk(&t.0, "smlouva");
         assert_eq!(v, ["Smlouva.pdf", r"a\smlouva.docx", r"a\b\smlouva hluboko.txt"]);

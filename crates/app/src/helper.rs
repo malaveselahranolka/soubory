@@ -59,6 +59,15 @@ struct State {
     lent: Vec<usize>,
 }
 
+/// A console program for a test. The tests are no console program themselves: without this Windows
+/// opens a terminal window on the user's screen for each one, and it stays there.
+#[cfg(test)]
+pub fn quiet(exe: &str) -> Command {
+    let mut c = Command::new(exe);
+    c.creation_flags(CREATE_NO_WINDOW.0);
+    c
+}
+
 impl Child {
     /// `memory`: bytes the child may use.
     pub fn start(switch: &str, memory: Option<usize>) -> io::Result<Child> {
