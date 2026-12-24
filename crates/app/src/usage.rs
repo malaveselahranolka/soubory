@@ -544,7 +544,7 @@ impl Ask {
 
 fn measure(ask: &Ask, s: &Shared) {
     if let Some(u) = from_tree(&ask.dir, s) {
-        return s.send(News { done: true, ..news_of(ask, &u, &HashMap::new(), 0, false) });
+        return s.send(News { done: true, ..news_of(ask, &u, &Skipped::default(), 0, false) });
     }
     if ask.covered {
         match ask.index(s) {
@@ -568,7 +568,8 @@ fn failed(e: &std::io::Error) -> News {
 
 /// The index's answer, then the folders it leaves out, one after another.
 fn indexed(ask: &Ask, s: &Shared, mut base: Usage) {
-    let mut got: HashMap<String, Arc<Total>> = HashMap::new();
+    let mut got = Skipped::default();
+    remembered(&ask.dir).into_iter().for_each(|(p, t)| got.add(p, t));
     let (mut sent, mut asked) = (None::<Instant>, Instant::now());
     loop {
         if s.ask_now(asked.elapsed()) {
@@ -577,15 +578,22 @@ fn indexed(ask: &Ask, s: &Shared, mut base: Usage) {
             }
             asked = Instant::now();
         }
-        let missing = |base: &Usage, got: &mut HashMap<String, Arc<Total>>| -> Vec<String> {
-            let mut known = |p: &String| got.contains_key(p) || remembered(p).is_some_and(|t| got.insert(p.clone(), t).is_none());
+        let missing = |base: &Usage, got: &mut Skipped| -> Vec<String> {
+            // Another tab may have measured one meanwhile.
+            let mut known = |p: &str| {
+                let new = if got.get(p).is_none() { TOTALS.lock().unwrap().get(&p.to_lowercase()).filter(|t| t.fresh()).cloned() } else { None };
+                new.into_iter().for_each(|t| got.add(p.to_lowercase(), t));
+                got.get(p).is_some()
+            };
             base.skipped.iter().map(|x| &x.1).filter(|p| !known(p)).cloned().collect()
         };
         let left = missing(&base, &mut got);
-        let Some(next) = left.first().filter(|_| ask.skipped).cloned() else {
+        // In their order, so that no file found later leaves a folder that was shown with it.
+        let first = left.iter().min_by_key(|p| PathBuf::from(p.to_lowercase()));
+        let Some(next) = first.filter(|_| ask.skipped).cloned() else {
             return s.send(News { done: true, live: true, ..news_of(ask, &base, &got, left.len(), false) });
         };
-        let tell = |base: &Usage, got: &HashMap<String, Arc<Total>>, left: usize, silent: bool| {
+        let tell = |base: &Usage, got: &Skipped, left: usize, silent: bool| {
             s.send(News { live: true, silent, ..news_of(ask, base, got, left, true) });
         };
         if sent.is_none_or(|t| t.elapsed() >= SEND_EVERY) {
@@ -609,31 +617,97 @@ fn indexed(ask: &Ask, s: &Shared, mut base: Usage) {
             }
         });
         let Some(t) = total else { return };
-        let Some(u) = t.usage(Path::new(&next), s) else { return };
-        let total = Arc::new(Total { sum: u.total(), big: u.big, denied: t.denied.len(), at: Instant::now() });
+        let Some(u) = t.usage(Path::new(&next), &HashSet::new(), s) else { return };
+        let sum = u.total();
+        let id = |b: &Big| t.index.lookup(&b.path).map_or(0, |i| t.index.file_id(i));
+        let total = Arc::new(Total { sum, big: u.big.into_iter().map(|b| (id(&b), b)).collect(), denied: t.denied.len(), files: t.files(), at: Instant::now() });
         let mut all = TOTALS.lock().unwrap();
-        all.retain(|_, t| t.at.elapsed() < REMEMBER);
+        all.retain(|_, t| t.fresh());
         all.insert(next.to_lowercase(), total.clone());
-        got.insert(next, total);
+        drop(all);
+        got.add(next.to_lowercase(), total);
     }
 }
 
-/// What a skipped folder holds.
+/// What a skipped folder holds, as if no other of them had any of its files.
 struct Total {
     sum: Sum,
-    big: Vec<Big>,
+    /// With their ids.
+    big: Vec<(u64, Big)>,
     denied: usize,
+    /// The files that count here, by their ids, with size and attributes; none where ids say nothing.
+    files: Vec<(u64, u64, u32)>,
     at: Instant,
+}
+
+impl Total {
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < REMEMBER
+    }
 }
 
 /// Measured skipped folders, by path in lower case.
 static TOTALS: Mutex<std::collections::BTreeMap<String, Arc<Total>>> = Mutex::new(std::collections::BTreeMap::new());
 
-fn remembered(p: &str) -> Option<Arc<Total>> {
-    TOTALS.lock().unwrap().get(&p.to_lowercase()).filter(|t| t.at.elapsed() < REMEMBER).cloned()
+/// Those on the drive of `dir` that are still there.
+fn remembered(dir: &Path) -> Vec<(String, Arc<Total>)> {
+    let drive = fsys::root_key(dir);
+    let all = TOTALS.lock().unwrap().clone();
+    all.into_iter().filter(|(p, t)| t.fresh() && fsys::root_key(Path::new(p)) == drive && Path::new(p).exists()).collect()
 }
 
-fn news_of(ask: &Ask, u: &Usage, got: &HashMap<String, Arc<Total>>, left: usize, going_on: bool) -> News {
+/// The skipped folders measured so far, also outside the folder on show. Package managers link one
+/// file into many of them: it counts in the first one by path, whichever was measured first or is
+/// looked at, so a folder has the same size as a row and from inside.
+#[derive(Default)]
+struct Skipped {
+    all: Vec<Part>,
+    /// Path in lower case to the place in `all`.
+    at: HashMap<String, usize>,
+    /// Which of them a file counts in, by its id.
+    owner: HashMap<u64, usize>,
+}
+
+struct Part {
+    path: PathBuf,
+    total: Arc<Total>,
+    /// Without the files that count in others, which are `gone`.
+    sum: Sum,
+    gone: HashSet<u64>,
+}
+
+impl Skipped {
+    fn get(&self, p: &str) -> Option<&Part> {
+        self.at.get(&p.to_lowercase()).map(|&k| &self.all[k])
+    }
+
+    /// `path` in lower case, not here yet.
+    fn add(&mut self, path: String, total: Arc<Total>) {
+        use std::collections::hash_map::Entry::*;
+        let me = self.all.len();
+        self.all.push(Part { path: PathBuf::from(&path), sum: total.sum, gone: HashSet::new(), total: total.clone() });
+        self.at.insert(path, me);
+        for f in &total.files {
+            let loser = match self.owner.entry(f.0) {
+                Vacant(o) => {
+                    o.insert(me);
+                    continue;
+                }
+                Occupied(mut o) if self.all[me].path < self.all[*o.get()].path => o.insert(me),
+                Occupied(_) => me,
+            };
+            let part = &mut self.all[loser];
+            // By the size it has there: Windows keeps an old one in some of the names.
+            if let Ok(k) = part.total.files.binary_search_by_key(&f.0, |x| x.0) {
+                let (id, size, attrs) = part.total.files[k];
+                part.sum.leave(&Sum::of(attrs, size));
+                part.gone.insert(id);
+            }
+        }
+    }
+}
+
+fn news_of(ask: &Ask, u: &Usage, got: &Skipped, left: usize, going_on: bool) -> News {
     let mut lines: Vec<(Entry, Sum, Is)> = Vec::with_capacity(u.rows.len());
     for r in &u.rows {
         let mut e = entry(&ask.dir.join(&r.name), r.is_dir, r.attrs, r.mtime);
@@ -653,9 +727,9 @@ fn news_of(ask: &Ask, u: &Usage, got: &HashMap<String, Arc<Total>>, left: usize,
         match got.get(p) {
             Some(t) => {
                 l.1.add(&t.sum);
-                big.extend(t.big.iter().cloned());
-                denied += t.denied;
-                if t.denied > 0 {
+                big.extend(t.total.big.iter().filter(|b| !t.gone.contains(&b.0)).map(|b| b.1.clone()));
+                denied += t.total.denied;
+                if t.total.denied > 0 {
                     l.2 = Is::AtLeast;
                 } else if l.2 == Is::Unsure {
                     l.2 = Is::Known;
@@ -667,7 +741,7 @@ fn news_of(ask: &Ask, u: &Usage, got: &HashMap<String, Arc<Total>>, left: usize,
     }
     // A folder skipped later in the list must not turn one still being measured into a known one.
     if going_on {
-        u.skipped.iter().filter(|(_, p)| !got.contains_key(p)).for_each(|(k, _)| lines[*k].2 = Is::Measuring);
+        u.skipped.iter().filter(|(_, p)| got.get(p).is_none()).for_each(|(k, _)| lines[*k].2 = Is::Measuring);
     }
     sort_big(&mut big, TOP);
     let of = u.skipped.len();
@@ -748,14 +822,14 @@ fn walk(ask: &Ask, s: &Shared) {
     let tree = if ask.indexed { Tree::walk(&Win32DirSource, &ask.dir, ask, s, false, Some(&sink), &mut on) } else { Tree::walk(&FindSource, &ask.dir, ask, s, false, Some(&sink), &mut on) };
     let Some(mut tree) = tree else { return };
     tree.follow();
-    let Some(u) = tree.usage(&ask.dir, s) else { return };
+    let Some(u) = tree.usage(&ask.dir, &tree.others(), s) else { return };
     let mut trees = TREES.lock().unwrap();
     trees.retain(|t| !under(&t.0, &ask.dir));
     trees.insert(0, (ask.dir.clone(), Arc::new(Mutex::new(tree))));
     // Each holds every name below its folder; more than two places are rarely looked at in turn.
     trees.truncate(2);
     drop(trees);
-    s.send(News { done: true, ..news_of(ask, &u, &HashMap::new(), 0, false) });
+    s.send(News { done: true, ..news_of(ask, &u, &Skipped::default(), 0, false) });
 }
 
 /// A folder walked here, for walking around in it afterwards.
@@ -786,7 +860,7 @@ fn from_tree(dir: &Path, s: &Shared) -> Option<Usage> {
     trees_with(dir).iter().find_map(|t| {
         let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
         t.follow();
-        t.usage(dir, s)
+        t.usage(dir, &t.others(), s)
     })
 }
 
@@ -887,8 +961,38 @@ impl Tree {
         self.asof = now;
     }
 
-    /// None when the walk did not get into `dir`, or stopped.
-    fn usage(&self, dir: &Path, s: &Shared) -> Option<Usage> {
+    /// Its files for [`Total::files`]: what [`Index::usage`] counts here, each once.
+    fn files(&self) -> Vec<(u64, u64, u32)> {
+        if !self.links {
+            return Vec::new();
+        }
+        let of = |i: u32| (self.index.file_id(i), i, self.index.meta(i).size, self.index.meta(i).attrs);
+        let mut v: Vec<_> = self.index.iter_ids().filter(|&i| !self.index.is_dir(i)).map(of).filter(|f| f.0 != 0 && !self.elsewhere.contains(&f.0)).collect();
+        v.sort_unstable_by_key(|f| (f.0, f.1));
+        v.dedup_by(|b, a| {
+            let same = a.0 == b.0;
+            if same {
+                a.2 = a.2.max(b.2);
+            }
+            same
+        });
+        v.into_iter().map(|f| (f.0, f.2, f.3)).collect()
+    }
+
+    /// Ids of its files that count in another skipped folder, by the rule of [`Skipped`].
+    fn others(&self) -> HashSet<u64> {
+        if !self.links {
+            return HashSet::new();
+        }
+        let me = PathBuf::from(self.root.to_string_lossy().to_lowercase());
+        let before = |p: &Path| p < me && !me.starts_with(p);
+        let all = remembered(&self.root);
+        all.iter().filter(|(p, _)| before(Path::new(p))).flat_map(|(_, t)| &t.files).map(|f| f.0).filter(|&id| self.index.by_file_id(id).is_some()).collect()
+    }
+
+    /// None when the walk did not get into `dir`, or stopped. `others`: ids of files that count
+    /// outside the tree, besides those the index knows.
+    fn usage(&self, dir: &Path, others: &HashSet<u64>, s: &Shared) -> Option<Usage> {
         let id = self.index.lookup(&dir.to_string_lossy())?;
         let at = |rel: &String| if rel.is_empty() { None } else { self.index.lookup(&self.root.join(rel).to_string_lossy()) };
         let denied: Vec<_> = self.denied.iter().filter_map(at).collect();
@@ -896,8 +1000,8 @@ impl Tree {
         if dir != self.root && (denied.contains(&id) || self.index.meta(id).attrs & LINKED != 0 && self.index.subtree_size(id).1 == 0) {
             return None;
         }
-        let elsewhere = (!self.elsewhere.is_empty()).then_some(&self.elsewhere);
-        let u = self.index.usage(id, Counting { top: TOP, all: true, links: self.links, elsewhere, denied: &denied }, &s.token)?;
+        let elsewhere: HashSet<u64> = self.elsewhere.union(others).copied().collect();
+        let u = self.index.usage(id, Counting { top: TOP, all: true, links: self.links, elsewhere: Some(&elsewhere), denied: &denied }, &s.token)?;
         Some(Usage { denied_known: true, ..u })
     }
 }
@@ -1471,6 +1575,9 @@ mod tests {
     use crate::fsys::SortKey;
     use crate::app::Step;
 
+    /// What is remembered of a drive is shared by all tests: held where one needs it or drops it.
+    static REMEMBERED: Mutex<()> = Mutex::new(());
+
     /// A folder of its own, gone at the end.
     struct Dir(PathBuf);
 
@@ -1745,6 +1852,62 @@ mod tests {
         assert_eq!((missing(app.tab()).as_str(), labels(&app).len()), ("", 2));
     }
 
+    /// A package manager links its cache into every project; none of these folders is in the index.
+    #[test]
+    fn a_file_with_names_in_several_skipped_folders_counts_once() {
+        let _alone = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
+        let d = Dir::new("once");
+        const PKG: u64 = 2_000_000;
+        d.file(r"disk\a\node_modules\pkg.bin", PKG as usize).file(r"disk\a\node_modules\own.bin", 1000).file(r"disk\a.txt", 10);
+        for p in ["b", "c"] {
+            d.file(&format!(r"disk\{p}\node_modules\own.bin"), 3000).file(&format!(r"disk\{p}\{p}.txt"), 500);
+            std::fs::hard_link(d.0.join(r"disk\a\node_modules\pkg.bin"), d.0.join(format!(r"disk\{p}\node_modules\pkg.bin"))).unwrap();
+        }
+        let disk = d.0.join("disk");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let heard = move |e| if matches!(e, fm_index::win::service::Event::Ready { .. }) { _ = tx.lock().unwrap().send(()) };
+        let svc = Arc::new(Service::start(vec![disk.to_string_lossy().into_owned()], d.0.join("data"), Box::new(heard)));
+        rx.recv_timeout(Duration::from_secs(300)).expect("the index is ready");
+        // What the overview of `at` comes to: per row bytes and those counted elsewhere; the files.
+        let see = |at: &Path| {
+            let ask = Ask { dir: at.to_path_buf(), svc: Some(Arc::downgrade(&svc)), covered: true, indexed: true, skipped: true };
+            let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) };
+            measure(&ask, &s);
+            let n = s.slot().news.take().unwrap();
+            assert!(n.done && n.left == 0 && n.error.is_none());
+            let rows: std::collections::BTreeMap<String, (u64, u64)> = n.lines.iter().map(|l| (l.e.name.clone(), (l.sum.bytes, l.sum.linked))).collect();
+            (rows, n.big.iter().filter(|b| b.bytes == PKG).count(), n.lines.iter().map(|l| l.sum.files).sum::<u64>())
+        };
+        let rows = |v: &[(&str, u64, u64)]| v.iter().map(|r| (r.0.to_string(), (r.1, r.2))).collect::<std::collections::BTreeMap<_, _>>();
+        let forget = || {
+            TOTALS.lock().unwrap().retain(|p, _| !under(Path::new(p), &disk));
+            TREES.lock().unwrap().retain(|t| !under(&t.0, &disk));
+        };
+        let all = (rows(&[("a", PKG + 1000, 0), ("b", 3500, PKG), ("c", 3500, PKG), ("a.txt", 10, 0)]), 1, 7);
+        assert_eq!(see(&disk), all);
+        // Inside it is the same as its row, in the folders the index leaves out too.
+        let (project, inside) = (disk.join("c"), disk.join(r"c\node_modules"));
+        let c = (rows(&[("node_modules", 3000, PKG), ("c.txt", 500, 0)]), 0, 2);
+        assert_eq!(see(&project), c);
+        assert_eq!(see(&inside), (rows(&[("own.bin", 3000, 0), ("pkg.bin", 0, PKG)]), 0, 1));
+        // Whichever is looked at first. Alone nobody knows of the other names.
+        forget();
+        assert_eq!(see(&inside).0["pkg.bin"], (PKG, 0));
+        assert_eq!(see(&project).0["node_modules"], (PKG + 3000, 0));
+        assert_eq!(see(&disk), all);
+        assert_eq!(see(&project), c);
+        assert_eq!(see(&inside).0["pkg.bin"], (0, PKG));
+        // Another program deletes the folder it counts in.
+        std::fs::remove_dir_all(disk.join("a")).unwrap();
+        assert_eq!(see(&project).0["node_modules"], (3000, PKG), "`b` has it now");
+        std::fs::remove_dir_all(disk.join("b")).unwrap();
+        assert_eq!(see(&project).0["node_modules"], (PKG + 3000, 0));
+        assert_eq!(see(&inside).0["pkg.bin"], (PKG, 0));
+        forget();
+        Arc::into_inner(svc).unwrap().stop();
+    }
+
     #[test]
     fn while_folders_are_measured_the_index_is_asked_as_seldom_as_after() {
         let mut app = App::new(Loc::Computer);
@@ -1888,6 +2051,7 @@ mod tests {
 
     #[test]
     fn a_removed_drive_takes_the_walk_with_it() {
+        let _alone = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
         let d = Dir::new("eject");
         d.file("b.txt", 3000);
         let mut app = window(over(&d.0));

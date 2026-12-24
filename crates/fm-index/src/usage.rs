@@ -78,6 +78,15 @@ impl Sum {
         self.packed += o.packed;
     }
 
+    /// Takes out a file that counts under another name.
+    pub fn leave(&mut self, file: &Sum) {
+        self.bytes -= file.bytes;
+        self.files -= file.files;
+        self.online -= file.online;
+        self.packed -= file.packed;
+        self.linked += file.bytes + file.online;
+    }
+
     /// The file or folder holds nothing that is known of.
     #[must_use]
     pub fn is_empty(&self) -> bool {
