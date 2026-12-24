@@ -1067,52 +1067,54 @@ pub fn leave_drive(root: &str) {
 
 /// Sidebars, "Tento počítač" and tabs on drives that went away, in every window.
 fn follow_drives(left: impl Fn(&Path) -> bool) {
+    for_each_app(|a| follow_drives_in(a, &left));
+}
+
+pub(crate) fn follow_drives_in(a: &mut App, left: impl Fn(&Path) -> bool) {
     let gone = |loc: &Loc| loc.dir_shown().is_some_and(&left);
-    for_each_app(|a| {
-        crate::sidebar::rebuild(a);
-        crate::placebar::drives_changed(a);
-        // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
-        // cancelled first so its edit does not outlive the item.
-        let (cur, focus) = (a.cur, a.focus);
-        for i in 0..a.tabs.len() {
-            let on_gone = gone(&a.tabs[i].loc);
-            // What could not be shown may be there now (another stick on that letter).
-            if !on_gone && a.tabs[i].error.is_some() {
-                a.tabs[i].stale = true;
-                if i == cur && !a.busy() {
-                    a.reload(None);
-                }
-                continue;
-            }
-            if !on_gone && i != cur && matches!(a.tabs[i].loc, Loc::Computer) {
-                a.tabs[i].stale = true;
-                continue;
-            }
-            if !on_gone && !(i == cur && matches!(a.tabs[i].loc, Loc::Computer)) {
-                continue;
-            }
-            a.cur = i;
-            if on_gone {
-                if i == cur {
-                    commit_rename(a, true);
-                }
-                a.go(Loc::Computer);
-            } else if a.busy() {
-                // Under a press or band: flush_deferred lists it once the rows may move.
-                a.tabs[i].stale = true;
-            } else {
+    crate::sidebar::rebuild(a);
+    crate::placebar::drives_changed(a);
+    // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
+    // cancelled first so its edit does not outlive the item.
+    let (cur, focus) = (a.cur, a.focus);
+    for i in 0..a.tabs.len() {
+        let on_gone = gone(&a.tabs[i].loc);
+        // What could not be shown may be there now (another stick on that letter).
+        if !on_gone && a.tabs[i].error.is_some() {
+            a.tabs[i].stale = true;
+            if i == cur && !a.busy() {
                 a.reload(None);
             }
+            continue;
         }
-        // Layout, search field, focus, watch and title are per window: back to the visible tab.
-        a.cur = cur;
-        a.focus = focus;
-        sync_search_field(a);
-        a.relayout();
-        watch_current(a);
-        set_title(a);
-        a.invalidate();
-    });
+        if !on_gone && i != cur && matches!(a.tabs[i].loc, Loc::Computer) {
+            a.tabs[i].stale = true;
+            continue;
+        }
+        if !on_gone && !(i == cur && matches!(a.tabs[i].loc, Loc::Computer)) {
+            continue;
+        }
+        a.cur = i;
+        if on_gone {
+            if i == cur {
+                commit_rename(a, true);
+            }
+            a.go(Loc::Computer);
+        } else if a.busy() {
+            // Under a press or band: flush_deferred lists it once the rows may move.
+            a.tabs[i].stale = true;
+        } else {
+            a.reload(None);
+        }
+    }
+    // Layout, search field, focus, watch and title are per window: back to the visible tab.
+    a.cur = cur;
+    a.focus = focus;
+    sync_search_field(a);
+    a.relayout();
+    watch_current(a);
+    set_title(a);
+    a.invalidate();
 }
 
 /// Late answers of drive probes: names, icons, sizes, and whether a disc is in.
