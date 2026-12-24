@@ -1,5 +1,6 @@
 //! Mouse and keyboard: what lies under a point, and what a click, a drag or a key does.
 use super::*;
+use crate::placebar::Above;
 
 impl App {
     pub fn hit(&self, x: f32, y: f32) -> Hit {
@@ -444,8 +445,11 @@ impl App {
                 self.eat_dblclk = true;
                 crate::palette::run(self, Some(k))
             }
-            Hit::Scope(k) if crate::search::on(self.tab()) => crate::search::pick_pill(self, k),
-            Hit::Scope(k) => crate::placebar::click(self, k),
+            Hit::Scope(k) => match crate::placebar::above(self) {
+                Some(Above::Search) => crate::search::pick_pill(self, k),
+                Some(Above::Place) => crate::placebar::click(self, k),
+                None => {}
+            },
             Hit::Crumb(k) => {
                 if let Some(p) = crate::paint::crumb_path(self, k) {
                     self.go(p);

@@ -39,6 +39,7 @@ mod layout;
 mod open;
 mod listsort;
 mod paint;
+mod panes;
 mod phosphor;
 mod placebar;
 mod pick;

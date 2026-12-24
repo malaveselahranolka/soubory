@@ -12,9 +12,10 @@
 //! posted to the window (WM_APP_UIA) and done there.
 // UIA constants are named like the SDK (UIA_NamePropertyId) and used as match patterns.
 #![allow(non_upper_case_globals)]
-use crate::app::{App, Focus, Hit, View};
+use crate::app::{App, Focus, Hit};
 use crate::fsys;
 use crate::geom::Rect;
+use crate::placebar::Above;
 use crate::sidebar::Row;
 use std::{
     cell::RefCell,
@@ -203,7 +204,7 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
             (0..n).flat_map(|k| [Hit::Crumb(k), Hit::CrumbMenu(k)]).take((n * 2).saturating_sub(1)).chain([Hit::PathBar]).collect()
         }
         Kind::Suggest => (0..crate::suggest::labels(app).len()).map(Hit::Suggest).collect(),
-        Kind::Status if app.tab().view == View::Icons => vec![Hit::IconSlider],
+        Kind::Status if crate::paint::bar_slots(app).slider.w > 0.0 => vec![Hit::IconSlider],
         Kind::PickBar => crate::pick::buttons(app).into_iter().map(Hit::Pick).collect(),
         Kind::Palette => (0..crate::palette::rows(app).len()).map(Hit::Palette).collect(),
         Kind::Batch => crate::batch::controls(app).into_iter().map(|c| Hit::Batch(c.0)).collect(),
@@ -240,13 +241,13 @@ fn group_end(app: &App, g: usize) -> Option<Kind> {
 /// and whether it can be used.
 fn pill(app: &App, k: usize) -> Option<(String, Option<bool>, bool)> {
     use crate::search::Pill;
-    if !crate::search::on(app.tab()) {
-        return crate::placebar::labels(app).get(k).map(|b| (b.0.to_string(), None, b.1));
+    match crate::placebar::above(app)? {
+        Above::Search => crate::search::pills(app).into_iter().nth(k).map(|(p, name, on)| match p {
+            Pill::Filter => (name, None, true),
+            _ => (format!("Hledat: {name}"), Some(on), true),
+        }),
+        Above::Place => crate::placebar::labels(app).get(k).map(|b| (b.0.to_string(), None, b.1)),
     }
-    crate::search::pills(app).into_iter().nth(k).map(|(p, name, on)| match p {
-        Pill::Filter => (name, None, true),
-        _ => (format!("Hledat: {name}"), Some(on), true),
-    })
 }
 
 fn setting(app: &App, code: u16) -> Option<(String, crate::settings::Role, Rect)> {
@@ -444,7 +445,7 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
             Hit::PathBar => crate::paint::path_rest(app),
             Hit::Suggest(k) => crate::suggest::rects(app).and_then(|r| r.1.get(*k).copied()).unwrap_or_default(),
             Hit::CrumbMenu(k) => crate::paint::crumb_rect(app, *k).map(crate::paint::chevron_rect).unwrap_or_default(),
-            Hit::IconSlider => crate::paint::slider_rect(app),
+            Hit::IconSlider => crate::paint::bar_slots(app).slider,
             Hit::Palette(k) => crate::palette::parts(app).rows.get(*k).copied().unwrap_or_default(),
             Hit::Batch(c) => batch_control(app, *c).map(|c| c.2).unwrap_or_default(),
             h => crate::focus::rect(app, *h).unwrap_or_default(),
@@ -805,7 +806,10 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Tabs, UIA_ControlTypePropertyId) => control(UIA_TabControlTypeId),
             (Kind::Tabs, UIA_NamePropertyId) => VARIANT::from("Karty"),
             (Kind::Scope, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
-            (Kind::Scope, UIA_NamePropertyId) => VARIANT::from(if crate::search::on(app.tab()) { "Kde hledat" } else { "Místo" }),
+            (Kind::Scope, UIA_NamePropertyId) => VARIANT::from(match crate::placebar::above(app) {
+                Some(Above::Search) => "Kde hledat",
+                Some(Above::Place) | None => "Místo",
+            }),
             (Kind::Headers, UIA_ControlTypePropertyId) => control(UIA_HeaderControlTypeId),
             (Kind::Headers, UIA_NamePropertyId) => VARIANT::from("Záhlaví sloupců"),
             (Kind::Path, UIA_ControlTypePropertyId) => control(UIA_ToolBarControlTypeId),
@@ -1404,6 +1408,7 @@ pub fn after_paint(app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::View;
 
     #[test]
     fn runtime_ids_are_stable_and_distinct() {

@@ -70,9 +70,21 @@ fn gone(p: &Path) -> bool {
     p.ancestors().last().is_some_and(|root| crate::devices::gone(root).is_some())
 }
 
-/// The bar has something to offer here.
-pub fn shown(app: &App) -> bool {
-    !acts(app).is_empty()
+/// What can fill the bar above the list.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Above {
+    Search,
+    Place,
+}
+
+/// What fills it now. Layout, painting, clicks and screen readers all ask here (Tab goes by what
+/// they laid out and drew); for one more bar the compiler names every place to fill in.
+pub fn above(app: &App) -> Option<Above> {
+    if crate::search::on(app.tab()) {
+        Some(Above::Search)
+    } else {
+        (!acts(app).is_empty()).then_some(Above::Place)
+    }
 }
 
 fn enabled(app: &App, a: Act) -> bool {
@@ -300,6 +312,26 @@ mod tests {
         assert_eq!(share(Path::new(r"\\nas\data\filmy\1")).as_deref(), Some(r"\\nas\data"));
         assert_eq!(share(Path::new(r"\\nas")).as_deref(), Some(r"\\nas\IPC$"));
         assert_eq!(share(Path::new(r"C:\Users")), None);
+    }
+
+    #[test]
+    fn one_bar_at_a_time_above_the_list() {
+        let mut app = App::new(Loc::Folder(PathBuf::from(r"X:\a")));
+        app.offscreen = true;
+        let laid = |app: &mut App| {
+            app.relayout();
+            (above(app), app.lay.scope.is_some())
+        };
+        assert_eq!(laid(&mut app), (None, false));
+        app.tab_mut().error = Some("x".into());
+        failed(&mut app, &std::io::Error::from_raw_os_error(LOCKED));
+        assert_eq!(laid(&mut app), (Some(Above::Place), true));
+        // Narrowed by a search, or a search of its own: that comes first.
+        app.tab_mut().find.filter = "a".into();
+        assert_eq!(laid(&mut app), (Some(Above::Search), true));
+        app.tab_mut().find.filter.clear();
+        app.tab_mut().loc = Loc::Search { text: "a".into(), scope: None };
+        assert_eq!(laid(&mut app), (Some(Above::Search), true));
     }
 
     #[test]

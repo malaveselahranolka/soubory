@@ -132,6 +132,10 @@ impl Step {
 }
 
 pub struct Tab {
+    /// Its own number in this run of fm, also in another window: work that comes back later finds
+    /// its tab by it, because a place can be open twice.
+    #[allow(dead_code)] // until two panes or the space overview ask for it
+    pub id: u64,
     pub loc: Loc,
     pub entries: Vec<Entry>,
     pub icon_idx: Vec<i32>,
@@ -226,7 +230,9 @@ fn list_key(loc: &Loc) -> Option<PathBuf> {
 
 impl Tab {
     pub fn new(loc: Loc, view: View) -> Tab {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Tab {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             loc,
             entries: Vec::new(),
             icon_idx: Vec::new(),
@@ -707,7 +713,7 @@ impl App {
             caption_w: self.caption_w,
             top: self.top_inset,
             tabs: self.tabs.len() > 1,
-            scope: crate::search::on(t) || crate::placebar::shown(self),
+            scope: crate::placebar::above(self).is_some(),
             header: matches!(t.view, View::List)
                 || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),

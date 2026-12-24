@@ -5,6 +5,7 @@ use crate::fsys;
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
 use crate::layout::{self, Col, INSET, SIDE_ROW};
+use crate::placebar::Above;
 use crate::sidebar::Row;
 use crate::theme::{Color, Mode, Theme};
 use windows::Win32::Foundation::POINT;
@@ -491,8 +492,9 @@ pub fn scope_hit(app: &App, x: f32, y: f32) -> Hit {
 }
 
 fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
-    if !crate::search::on(app.tab()) {
-        return crate::placebar::draw(app, c, t, bar);
+    match crate::placebar::above(app) {
+        Some(Above::Search) => {}
+        Some(Above::Place) | None => return crate::placebar::draw(app, c, t, bar),
     }
     c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
     let pills = scope_pills(app, c);
@@ -1483,18 +1485,68 @@ fn band(app: &App, c: &mut Canvas, t: &Theme) {
 
 // ---- status / path bar -------------------------------------------------------------------------------------
 
-/// The crumbs end where the status text (and the icon-size slider) begin.
-fn path_end(app: &App, gfx: &crate::gfx::Gfx) -> f32 {
-    let text_w = gfx.measure(&status_line(app), Font::Caption).min(260.0);
-    let slider_w = if app.tab().view == View::Icons { slider_rect(app).w + 24.0 } else { 0.0 };
-    app.lay.status.r() - 12.0 - slider_w - text_w - 20.0
+/// Who gets which part of the bottom bar, left to right: path, progress strip, count, icon-size
+/// slider, the button that closes a pane. What is not there has width 0.
+#[derive(Clone, Copy, Debug)]
+pub struct BarSlots {
+    /// The crumbs start 12 px into the bar and end here; left of their start: no room for them.
+    pub path_end: f32,
+    #[allow(dead_code)] // until there is a strip
+    pub strip: Rect,
+    /// As wide as its text, at most 260; the text ends at its right edge.
+    pub count: Rect,
+    pub slider: Rect,
+    #[allow(dead_code)] // until there are two panes
+    pub close: Rect,
+    /// What the path may take while it is typed: all up to the strip, else to the close button.
+    pub edit: Rect,
+}
+
+/// The path keeps this much beside a progress strip; the count goes first.
+const PATH_MIN: f32 = 160.0;
+
+/// The bottom bar's parts. Painting, clicks, Tab and screen readers all take them from here.
+pub fn bar_slots(app: &App) -> BarSlots {
+    let s = app.lay.status;
+    let text_w = app.gfx().map_or(0.0, |g| g.measure(&status_line(app), Font::Caption));
+    slots(s, app.tab().view == View::Icons, text_w, strip_w(app, s), close_w(app))
+}
+
+/// Width of the progress strip in the bar `s`: none yet.
+fn strip_w(_app: &App, _s: Rect) -> f32 {
+    0.0
+}
+
+/// Width of the button that closes this pane, with the space around it: none yet.
+fn close_w(_app: &App) -> f32 {
+    0.0
+}
+
+fn slots(s: Rect, slider: bool, text_w: f32, strip_w: f32, close_w: f32) -> BarSlots {
+    let close = s.right(close_w);
+    let s = s.cut_right(close_w);
+    let slider = if slider { s.right(150.0).inset(16.0, 0.0) } else { Rect::default() };
+    let slider_w = if slider.w > 0.0 { slider.w + 24.0 } else { 0.0 };
+    let text_w = text_w.min(260.0);
+    let right = s.cut_right(12.0).cut_right(slider_w);
+    let mut count = right.right(text_w.min((right.w - 8.0).max(0.0)));
+    if strip_w <= 0.0 {
+        return BarSlots { path_end: s.r() - 12.0 - slider_w - text_w - 20.0, strip: Rect::default(), count, slider, close, edit: s };
+    }
+    // Beside a strip the count is whole or not there: half a number says nothing.
+    if 12.0 + PATH_MIN + 20.0 + strip_w + 16.0 + text_w > right.w {
+        count = right.right(0.0);
+    }
+    let end = if count.w > 0.0 { count.x - 16.0 } else { right.r() };
+    let strip = Rect::new(s.x, s.y, end - s.x, s.h).cut_left(12.0).right(strip_w);
+    BarSlots { path_end: strip.x - 20.0, strip, count, slider, close, edit: s.cut_right(s.r() - strip.x) }
 }
 
 /// The empty part of the path bar, after the crumbs.
 pub fn path_rest(app: &App) -> Rect {
     let s = app.lay.status;
     let x = crumb_layout(app).last().map_or(s.x + 12.0, |c| c.0.r());
-    let end = app.gfx().map_or(x, |g| path_end(app, g)).max(x);
+    let end = bar_slots(app).path_end.max(x);
     Rect::new(x, s.y, end - x, s.h)
 }
 
@@ -1517,7 +1569,7 @@ pub fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
     };
     let Some(gfx) = app.gfx() else { return out };
     let mut x = s.x + 12.0;
-    let max_x = path_end(app, gfx);
+    let max_x = bar_slots(app).path_end;
     // Collapse leading crumbs when the bar is too narrow.
     let widths: Vec<f32> = crumbs
         .iter()
@@ -1548,12 +1600,12 @@ pub fn crumb_path(app: &App, k: usize) -> Option<Loc> {
     crumb_layout(app).into_iter().nth(k).map(|c| c.1)
 }
 
-pub fn slider_rect(app: &App) -> Rect {
-    app.lay.status.right(150.0).inset(16.0, 0.0)
-}
-
 pub fn slider_set(app: &mut App, x: f32) {
-    let r = slider_rect(app);
+    let r = bar_slots(app).slider;
+    // Another view was picked by keyboard while the slider was held.
+    if r.w <= 0.0 {
+        return;
+    }
     let f = ((x - r.x) / r.w).clamp(0.0, 1.0);
     let size = (32.0 + f * (256.0 - 32.0)).round() / 8.0 * 8.0;
     if size != app.icon_size() {
@@ -1567,7 +1619,8 @@ pub fn status_hit(app: &App, x: f32, y: f32) -> Hit {
     if crate::win::path_editing(app) {
         return Hit::PathBar;
     }
-    if app.tab().view == View::Icons && slider_rect(app).inset(-4.0, 0.0).contains(x, y) {
+    let slider = bar_slots(app).slider;
+    if slider.w > 0.0 && slider.inset(-4.0, 0.0).contains(x, y) {
         return Hit::IconSlider;
     }
     let crumbs = crumb_layout(app);
@@ -1619,10 +1672,8 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
             c.icon(g::RIGHT, crate::phosphor::Weight::Bold, ch, 10.0, t.ink3);
         }
     }
-    let tab = app.tab();
-    let mut right = s.cut_right(12.0);
-    if tab.view == View::Icons {
-        let sr = slider_rect(app);
+    let BarSlots { count, slider: sr, .. } = bar_slots(app);
+    if sr.w > 0.0 {
         let f = (app.icon_size() - 32.0) / (256.0 - 32.0);
         c.round(Rect::new(sr.x, sr.cy() - 2.0, sr.w, 4.0), 2.0, t.field);
         c.round(
@@ -1643,17 +1694,12 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
         );
         c.circle_stroke(kx, sr.cy(), 7.0, t.edge, 1.0);
         c.circle(kx, sr.cy(), 3.5, t.accent_glyph);
-        right = right.cut_right(sr.w + 24.0);
     }
-    let text = status_line(app);
-    let w = 260f32.min(right.r() - s.x - 8.0);
-    c.text(
-        &text,
-        Rect::new(right.r() - w, s.y, w, s.h),
-        Font::Caption,
-        t.ink3,
-        Align::End,
-    );
+    if count.w > 0.0 {
+        // The box is wider than the text, so that rounding never cuts its end.
+        let w = 260f32.min(count.r() - s.x - 8.0);
+        c.text(&status_line(app), Rect::new(count.r() - w, s.y, w, s.h), Font::Caption, t.ink3, Align::End);
+    }
 }
 
 /// A slow lookup under way, or the item count.
@@ -1764,6 +1810,68 @@ pub fn menu_point_for_focus(app: &App) -> POINT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_parts_of_the_bottom_bar_never_overlap() {
+        for (bar, slider, text, strip, close) in (260..=1700).flat_map(|w| {
+            let on = [false, true].into_iter();
+            on.flat_map(move |i| [0.0, 48.5, 171.3, 400.0].into_iter().flat_map(move |t| [0.0, 84.0, 230.0].into_iter().flat_map(move |p| [0.0, 28.0].into_iter().map(move |x| (w as f32, i, t, p, x)))))
+        }) {
+            let s = Rect::new(208.0, 670.0, bar, 30.0);
+            let b = slots(s, slider, text, strip, close);
+            let at = format!("bar {bar}, slider {slider}, text {text}, strip {strip}, close {close}: {b:?}");
+            let path = Rect::new(s.x + 12.0, s.y, (b.path_end - s.x - 12.0).max(0.0), s.h);
+            let there: Vec<Rect> = [path, b.strip, b.count, b.slider, b.close].into_iter().filter(|r| r.w > 0.0).collect();
+            assert!(there.windows(2).all(|p| p[0].r() <= p[1].x + 0.01), "{at}");
+            assert!(there.iter().all(|r| r.x >= s.x && r.r() <= s.r() + 0.01), "{at}");
+            assert_eq!((b.slider.w > 0.0, b.close.w), (slider, close), "{at}");
+            // Typing the path stops before the strip and the button.
+            assert!(b.edit.r() <= if b.strip.w > 0.0 { b.strip.x } else { b.close.x } + 0.01, "{at}");
+            if strip == 0.0 {
+                assert_eq!(b.strip.w, 0.0, "{at}");
+            } else {
+                // The count goes before the path does, and it goes whole.
+                assert!(b.count.w == 0.0 || (b.count.w - text.min(260.0)).abs() < 0.01 && path.w >= PATH_MIN - 0.01, "{at}");
+                assert!(b.strip.w == strip || path.w == 0.0, "{at}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_strip_and_button_the_bar_is_what_it_was() {
+        for w in 260..=1700 {
+            for (x, text) in [(0.0, 0.0), (208.0, 171.3), (216.8, 400.0)] {
+                let s = Rect::new(x, 670.0, w as f32, 30.0);
+                for icons in [false, true] {
+                    let b = slots(s, icons, text, 0.0, 0.0);
+                    let old = s.right(150.0).inset(16.0, 0.0);
+                    let slider_w = if icons { old.w + 24.0 } else { 0.0 };
+                    assert_eq!(b.path_end, s.r() - 12.0 - slider_w - text.min(260.0) - 20.0);
+                    assert_eq!(b.slider, if icons { old } else { Rect::default() });
+                    assert!((b.count.r() - (s.r() - 12.0 - slider_w)).abs() < 0.001);
+                    assert_eq!(b.edit, s);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_slider_is_hit_only_in_icons() {
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        (app.w, app.h) = (1100.0, 700.0);
+        app.relayout();
+        let s = app.lay.status;
+        let at = |app: &App| status_hit(app, s.r() - 60.0, s.cy()) == Hit::IconSlider;
+        assert!(!at(&app));
+        app.tab_mut().view = View::Icons;
+        assert!(at(&app));
+        // Held while the keyboard picks another view: the icon size stays a number.
+        app.tab_mut().view = View::List;
+        let size = app.icon_size();
+        slider_set(&mut app, s.r() - 60.0);
+        assert_eq!(app.icon_size(), size);
+    }
 
     #[test]
     fn a_tile_centres_the_lines_it_has() {

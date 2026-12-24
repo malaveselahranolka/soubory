@@ -341,7 +341,7 @@ pub fn hidden_parents(app: &App) -> Vec<Loc> {
 
 /// The field's frame over the path bar; a lookup under way keeps its place beside it.
 pub fn field_rect(app: &App) -> Rect {
-    let s = app.lay.status;
+    let s = crate::paint::bar_slots(app).edit;
     let taken = match waiting(app) {
         Some(m) => app.gfx().map_or(0.0, |g| g.measure(&m, crate::gfx::Font::Caption)).min(260.0) + 20.0,
         None => 0.0,
@@ -366,7 +366,7 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) -> bool {
     c.round(f, r, crate::win::address_ground(t));
     c.round_stroke(f, r, t.focus, 1.5);
     if let Some(m) = waiting(app) {
-        let s = app.lay.status;
+        let s = crate::paint::bar_slots(app).edit;
         c.text(&m, Rect::new(s.r() - 272.0, s.y, 260.0, s.h), crate::gfx::Font::Caption, t.ink3, crate::gfx::Align::End);
     }
     true
