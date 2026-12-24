@@ -37,6 +37,8 @@ struct Ql {
     gfx: Gfx,
     rt: Option<ID2D1HwndRenderTarget>,
     view: Preview,
+    /// TIMER_LOADING is on: what is painted meanwhile may be over in a moment.
+    quiet: bool,
     path: PathBuf,
     entry: Entry,
     index: (usize, usize),
@@ -143,7 +145,7 @@ impl Ql {
     fn new(hwnd: HWND, gfx: Gfx, entry: Entry, theme: Theme) -> Ql {
         let view = Preview::new(hwnd, false, 2560);
         let (path, index, size, scale) = (PathBuf::new(), (1, 1), (0.0, 0.0), 1.0);
-        Ql { hwnd, owner: HWND::default(), gfx, rt: None, view, path, entry, index, size, scale, hover: None, pressed: None, focus: None, theme, own: None }
+        Ql { hwnd, owner: HWND::default(), gfx, rt: None, view, quiet: false, path, entry, index, size, scale, hover: None, pressed: None, focus: None, theme, own: None }
     }
 
     /// The frame in the theme's colours. The glass look brings its opaque tokens, not real glass:
@@ -175,11 +177,12 @@ impl Ql {
     }
 
     /// The content changed. Most files are read and most operations done in a moment: what was
-    /// shown stays that long instead of blinking.
-    fn changed(&self) {
-        if self.view.waits() && self.rt.is_some() {
+    /// shown stays that long instead of blinking. A renamed file is gone until the list has it.
+    fn changed(&mut self) {
+        self.quiet = self.view.waits() && self.rt.is_some();
+        if self.quiet {
             unsafe {
-                SetTimer(Some(self.hwnd), TIMER_LOADING, 150, None);
+                SetTimer(Some(self.hwnd), TIMER_LOADING, if self.view.returns() { 150 } else { 500 }, None);
             }
         } else {
             self.invalidate();
@@ -549,7 +552,8 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
     let (area, strip) = areas(ql);
     c.fill(Rect::new(0.0, BAR_H, w, h - BAR_H), t.card);
     draw_content(ql, c, t, area);
-    ql.view.draw_strip(c, t, strip, (ql.hover, ql.focus));
+    let focus = ql.focused();
+    ql.view.draw_strip(c, t, strip, (ql.hover, focus));
     // After the content, which says how large it is now.
     c.fill(top, t.chrome);
     c.hline(0.0, w, BAR_H - 1.0 / c.scale, t.edge);
@@ -562,7 +566,7 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
         draw_button(ql, c, t, p, b);
     }
     c.text(&middle_text(ql), bar.middle, Font::Small, t.ink3, Align::Center);
-    if let Some(p) = ql.focus {
+    if let Some(p) = focus {
         match bar.buttons.iter().find(|b| b.0 == p) {
             Some(b) => c.round_stroke(b.1.inset(1.0, 1.0), t.round(5.0, b.1.h - 2.0), t.focus, 1.5),
             None => ql.view.ring(c, t, p),
@@ -588,7 +592,7 @@ fn note(ql: &Ql) -> String {
 /// status comes first, for the end is what gets cut.
 fn middle_text(ql: &Ql) -> String {
     let link = |p: Option<Part>| p.filter(|p| matches!(p, Part::Link(_))).and_then(|p| ql.view.tip(p));
-    if let Some(address) = link(ql.hover).or_else(|| link(ql.focus)) {
+    if let Some(address) = link(ql.hover).or_else(|| link(ql.focused())) {
         return address;
     }
     facts(ql)
@@ -643,7 +647,13 @@ fn draw_content(ql: &mut Ql, c: &mut Canvas, t: &Theme, area: Rect) {
         (None, None) => {}
     }
     c.text(&ql.entry.name, Rect::new(mid.x, mid.y + s + 16.0, mid.w, 24.0), Font::BodyStrong, t.ink, Align::Center);
-    c.text(&note(ql), Rect::new(mid.x - 40.0, mid.y + s + 42.0, mid.w + 80.0, 20.0), Font::Small, t.ink3, Align::Center);
+    let (why, y) = (note(ql), mid.y + s + 42.0);
+    let wide = (area.w - 32.0).min(mid.w + 80.0);
+    if c.measure(&why, Font::Small) <= wide {
+        return c.text(&why, Rect::new(mid.x - 40.0, y, mid.w + 80.0, 20.0), Font::Small, t.ink3, Align::Center);
+    }
+    let h = c.g.measure_wrapped(&why, Font::Small, wide);
+    c.text_wrapped(&why, Rect::new(area.cx() - wide / 2.0, y, wide, h + 2.0), Font::Small, t.ink3, Align::Center);
 }
 
 /// `--render --quicklook file`: all that is inside the window, once the file is read. `keys`, one
@@ -739,6 +749,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_TIMER if w.0 == TIMER_LOADING => {
                 let _ = KillTimer(Some(hwnd), TIMER_LOADING);
+                with_ql(|ql| ql.quiet = false);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
@@ -916,11 +927,47 @@ mod tests {
         (ql, g)
     }
 
-    fn frame(ql: &mut Ql, g: &Gfx) {
+    /// Its pixels, four bytes each.
+    fn frame(ql: &mut Ql, g: &Gfx) -> Vec<u8> {
         let out = std::env::temp_dir().join(format!("fm-ql-{}-{:?}.png", std::process::id(), std::thread::current().id()));
-        let t = ql.theme.clone();
-        g.render_png(&out, 900.0, 500.0, 1.0, |c| draw(ql, c, &t)).unwrap();
+        let (t, (w, h)) = (ql.theme.clone(), ql.size);
+        g.render_png(&out, w, h, 1.0, |c| draw(ql, c, &t)).unwrap();
+        let (iw, ih, px) = crate::preview::decode_image(&out, 4096).unwrap();
         let _ = std::fs::remove_file(&out);
+        assert_eq!((iw as f32, ih as f32), (w, h));
+        px
+    }
+
+    /// The content had the focus, and another file without anything to focus came: no ring stays.
+    #[test]
+    fn nothing_is_ringed_without_the_focus() {
+        let (mut ql, g) = painted();
+        ql.focus = Some(Part::Doc);
+        let ringed = frame(&mut ql, &g);
+        ql.focus = None;
+        assert!(ringed != frame(&mut ql, &g), "a text that scrolls has one");
+        ql.view.content = Content::Image { w: 2, h: 2, data: vec![255; 16] };
+        let bare = frame(&mut ql, &g);
+        for p in [Part::Doc, Part::Link(0), Part::ZoomIn] {
+            ql.focus = Some(p);
+            assert_eq!(ql.focused(), None);
+            assert!(frame(&mut ql, &g) == bare, "{p:?}");
+        }
+    }
+
+    /// The reason stays inside the window, however narrow it is.
+    #[test]
+    fn a_reason_is_whole_in_a_narrow_window() {
+        let (mut ql, g) = painted();
+        ql.view.content = Content::Internet;
+        for w in [200.0, 300.0, 420.0, 520.0, 900.0] {
+            ql.size.0 = w;
+            let px = frame(&mut ql, &g);
+            let row = w as usize * 4;
+            let ground = &px[px.len() - 4..];
+            let edge = |x: usize| (BAR_H as usize + 1..500).all(|y| &px[y * row + x * 4..][..4] == ground);
+            assert!((0..8).chain(w as usize - 8..w as usize).all(edge), "{w}");
+        }
     }
 
     /// Tab goes round the content, its links and the bar, and Esc goes out by one step; the keys of

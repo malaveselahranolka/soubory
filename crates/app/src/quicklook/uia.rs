@@ -460,7 +460,7 @@ pub fn after_paint(hwnd: HWND) {
     }
     let now = with_ql(|ql| Seen {
         path: ql.path.clone(),
-        name: if ql.view.waits() { String::new() } else { ql.tells() },
+        name: if ql.quiet || ql.view.returns() { String::new() } else { ql.tells() },
         page: ql.view.flow.page_now(),
         note: note(ql),
         parts: ql.all().iter().map(|p| (of(ql, p.0), ql.view.value(p.0))).collect(),
