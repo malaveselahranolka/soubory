@@ -193,7 +193,7 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
     match k {
         // The open search field is a window of its own.
         Kind::Toolbar => BUTTONS.iter().copied().filter(|&h| crate::focus::rect(app, h).is_some() && !(h == Hit::Search && crate::win::search_active(app))).collect(),
-        Kind::Tabs if app.lay.tabs.is_some() => (0..app.tabs.len()).map(Hit::Tab).chain(crate::tabs::list_rect(app).map(|_| Hit::TabList)).chain([Hit::NewTab]).collect(),
+        Kind::Tabs if app.lay.tabs.is_some() => crate::panes::starts(&app.tabs).map(Hit::Tab).chain(crate::tabs::list_rect(app).map(|_| Hit::TabList)).chain([Hit::NewTab]).collect(),
         Kind::Scope if app.lay.scope.is_some() => (0..).take_while(|&k| pill(app, k).is_some()).map(Hit::Scope).collect(),
         Kind::Headers if app.lay.header.is_some() => crate::columns::rects(app).iter().map(|c| Hit::Header(c.0)).collect(),
         // So is the address being edited.
@@ -377,7 +377,7 @@ pub fn button_name(app: &App, h: Hit) -> String {
         Hit::PathBar => "Upravit cestu",
         Hit::IconSlider => "Velikost ikon",
         Hit::Pick(k) => return crate::pick::button_name(app, k),
-        Hit::Tab(i) => return app.tabs.get(i).map(|t| t.loc.title()).unwrap_or_default(),
+        Hit::Tab(i) => return crate::panes::title(&app.tabs, i),
         Hit::Scope(k) => return pill(app, k).map(|p| p.0).unwrap_or_default(),
         Hit::Suggest(k) => return crate::suggest::labels(app).into_iter().nth(k).map(|r| r.0).unwrap_or_default(),
         Hit::Header(c) => {
@@ -404,7 +404,7 @@ fn batch_control(app: &App, code: u8) -> Option<(u8, &'static str, Rect, Option<
 fn button_picked(app: &App, h: Hit) -> Option<bool> {
     match h {
         Hit::View(v) => Some(app.tab().view as usize == v),
-        Hit::Tab(i) => Some(i == app.cur),
+        Hit::Tab(i) => Some(i == crate::panes::start(&app.tabs, app.cur)),
         Hit::Scope(k) => pill(app, k)?.1,
         Hit::Suggest(k) => crate::suggest::labels(app).get(k).map(|r| r.1),
         Hit::Palette(k) => crate::palette::rows(app).get(k).map(|r| r.1),
@@ -801,8 +801,8 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Button(h), UIA_ControlTypePropertyId) => control(button_type(app, *h)),
             (Kind::Button(h), UIA_NamePropertyId) => VARIANT::from(button_name(app, *h).as_str()),
             // "2 z 3" is the reader's own wording.
-            (Kind::Button(Hit::Tab(i)), UIA_PositionInSetPropertyId) => VARIANT::from(*i as i32 + 1),
-            (Kind::Button(Hit::Tab(_)), UIA_SizeOfSetPropertyId) => VARIANT::from(app.tabs.len() as i32),
+            (Kind::Button(Hit::Tab(i)), UIA_PositionInSetPropertyId) => VARIANT::from(crate::panes::slot(&app.tabs, *i) as i32 + 1),
+            (Kind::Button(Hit::Tab(_)), UIA_SizeOfSetPropertyId) => VARIANT::from(crate::panes::count(&app.tabs) as i32),
             (Kind::Tabs, UIA_ControlTypePropertyId) => control(UIA_TabControlTypeId),
             (Kind::Tabs, UIA_NamePropertyId) => VARIANT::from("Karty"),
             (Kind::Scope, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
@@ -964,7 +964,7 @@ impl ISelectionProvider_Impl for Node_Impl {
                 .filter(|&p| place_selected(app, p))
                 .map(|p| self.simple(place(app, p)))
                 .collect(),
-            Kind::Tabs => vec![self.simple(Kind::Button(Hit::Tab(app.cur)))],
+            Kind::Tabs => vec![self.simple(Kind::Button(Hit::Tab(crate::panes::start(&app.tabs, app.cur))))],
             _ => return Err(not_now()),
         };
         Ok(provider_array(&v))

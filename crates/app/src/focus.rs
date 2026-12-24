@@ -91,7 +91,7 @@ fn go_round(app: &mut App, back: bool, parts: Vec<Vec<Hit>>) {
         Hit::Search => return crate::win::focus_search(app),
         Hit::PathBar => return crate::win::go_to_folder(app),
         Hit::Crumb(_) => p[p.len() - 1],
-        Hit::Tab(_) => Hit::Tab(app.cur),
+        Hit::Tab(_) => Hit::Tab(crate::panes::start(&app.tabs, app.cur)),
         Hit::SideRow(_) => p
             .iter()
             .copied()

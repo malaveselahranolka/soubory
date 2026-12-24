@@ -7,6 +7,7 @@ use crate::groups::{self, GroupKey, Spot};
 use crate::icons::Icons;
 use crate::keys;
 use crate::layout::{self, Col, Layout, LayoutIn};
+use crate::panes;
 use crate::sel::{History, Selection, TypeSelect};
 use crate::sidebar::{self, Row};
 use crate::theme::Theme;
@@ -134,8 +135,11 @@ impl Step {
 pub struct Tab {
     /// Its own number in this run of fm, also in another window: work that comes back later finds
     /// its tab by it, because a place can be open twice.
-    #[allow(dead_code)] // until two panes or the space overview ask for it
     pub id: u64,
+    /// The right half of a divided card, whose left half is the tab before it (panes.rs).
+    pub right: bool,
+    /// On the left half: the right one was used last.
+    pub right_on: bool,
     pub loc: Loc,
     pub entries: Vec<Entry>,
     pub icon_idx: Vec<i32>,
@@ -233,6 +237,8 @@ impl Tab {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Tab {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            right: false,
+            right_on: false,
             loc,
             entries: Vec::new(),
             icon_idx: Vec::new(),
@@ -700,6 +706,7 @@ impl App {
     }
 
     pub fn relayout(&mut self) {
+        debug_assert!(panes::sound(&self.tabs));
         layout::set_rows(self.prefs.rows);
         let narrow = self.w < layout::SIDE_FITS;
         self.side_peek &= narrow;
@@ -712,7 +719,7 @@ impl App {
             search_open: self.focus == Focus::Search || crate::win::search_active(self),
             caption_w: self.caption_w,
             top: self.top_inset,
-            tabs: self.tabs.len() > 1,
+            tabs: panes::count(&self.tabs) > 1,
             scope: crate::placebar::above(self).is_some(),
             header: matches!(t.view, View::List)
                 || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
@@ -1222,30 +1229,27 @@ impl App {
             self.invalidate();
             return;
         }
-        self.tabs.insert(self.cur + 1, new);
-        self.cur += 1;
-
+        let at = panes::card(&self.tabs, self.cur).end;
+        self.cur = panes::insert(self, at, vec![new]);
         self.reload(None);
         crate::tabs::reveal(self, self.cur);
         self.invalidate();
     }
 
     pub fn close_tab(&mut self, i: usize) {
-        if self.tabs.len() <= 1 {
+        if panes::count(&self.tabs) <= 1 {
             crate::win::close(self);
             return;
         }
         crate::tabs::closing(self, i);
-        self.tabs.remove(i);
-        if self.cur >= self.tabs.len() || self.cur > i {
-            self.cur = self.cur.saturating_sub(1).min(self.tabs.len() - 1);
-        }
+        panes::remove(self, i);
         self.after_tab_switch();
     }
 
+    /// The card of tab `i` opens, in the half that was used last.
     pub fn switch_tab(&mut self, i: usize) {
-        if i < self.tabs.len() && i != self.cur {
-            self.cur = i;
+        if i < self.tabs.len() && panes::start(&self.tabs, i) != panes::start(&self.tabs, self.cur) {
+            self.cur = panes::landing(&self.tabs, i);
             self.after_tab_switch();
         }
     }

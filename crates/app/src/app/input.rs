@@ -725,13 +725,9 @@ impl App {
             (VK_F11, false, false, false) => crate::win::toggle_full(self),
             (VK_W, true, false, false) | (VK_F4, true, false, false) => self.close_tab(self.cur),
             (VK_TAB, true, s, false) => {
-                let n = self.tabs.len();
-                let i = if s {
-                    (self.cur + n - 1) % n
-                } else {
-                    (self.cur + 1) % n
-                };
-                self.switch_tab(i);
+                let (n, k) = (panes::count(&self.tabs), panes::slot(&self.tabs, self.cur));
+                let k = if s { (k + n - 1) % n } else { (k + 1) % n };
+                self.switch_tab(panes::nth(&self.tabs, k));
             }
             (VIRTUAL_KEY(0x31..=0x38), true, true, false) => keys::explorer_view(self, vk.0 - 0x30),
             (VK_1, true, false, false) => self.set_view(View::Icons),

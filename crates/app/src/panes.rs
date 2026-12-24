@@ -1,9 +1,154 @@
-//! The panes on screen. There is one yet, the active tab; once there are two, these functions reach
-//! both, and what calls them needs no change.
+//! Two panes: a card of the window divided in two halves, each with a place of its own.
 //!
-//! `f` gets the window with the pane as `app.tab()`. It only changes data and geometry: no menu,
-//! dialog, file operation or COM call, because messages handled inside would act on the wrong pane.
-use crate::app::{App, Loc};
+//! A pane is a `Tab`. The right half of a card is the tab right after its left half (`Tab::right`),
+//! and the strip, the session and every tab command count cards, not tabs. All of them put tabs in
+//! and take them out through the functions here, so no half is ever left without the other.
+//!
+//! `f` in `each_shown` and `showing` gets the window with the pane as `app.tab()`. It only changes
+//! data and geometry: no menu, dialog, file operation or COM call, because messages handled inside
+//! would act on the wrong pane.
+use crate::app::{App, Loc, Tab};
+use std::ops::Range;
+
+// ---- cards ------------------------------------------------------------------------------------
+
+/// The left half (or the only tab) of the card tab `i` belongs to: what `Hit::Tab` names.
+pub fn start(tabs: &[Tab], i: usize) -> usize {
+    i - tabs.get(i).is_some_and(|t| t.right) as usize
+}
+
+/// The tabs of the card tab `i` belongs to.
+pub fn card(tabs: &[Tab], i: usize) -> Range<usize> {
+    let a = start(tabs, i);
+    a..a + 1 + tabs.get(a + 1).is_some_and(|t| t.right) as usize
+}
+
+/// The first tab of every card.
+pub fn starts(tabs: &[Tab]) -> impl DoubleEndedIterator<Item = usize> {
+    (0..tabs.len()).filter(|&k| !tabs[k].right)
+}
+
+pub fn count(tabs: &[Tab]) -> usize {
+    starts(tabs).count()
+}
+
+/// Which card in the row tab `i` belongs to.
+pub fn slot(tabs: &[Tab], i: usize) -> usize {
+    starts(tabs).take_while(|&k| k <= i).count().saturating_sub(1)
+}
+
+/// Where the card number `slot` starts; behind the last one, where one more would.
+pub fn nth(tabs: &[Tab], slot: usize) -> usize {
+    starts(tabs).nth(slot).unwrap_or(tabs.len())
+}
+
+/// The half of the card of tab `i` that was used last.
+pub fn landing(tabs: &[Tab], i: usize) -> usize {
+    let c = card(tabs, i.min(tabs.len().saturating_sub(1)));
+    c.start + (tabs[c.start].right_on && c.len() > 1) as usize
+}
+
+/// The strip's name for the card: „Dokumenty | Faktury“.
+pub fn title(tabs: &[Tab], i: usize) -> String {
+    tabs.get(card(tabs, i)).unwrap_or_default().iter().map(|t| t.loc.title()).collect::<Vec<_>>().join(" | ")
+}
+
+/// A right half always follows its left one.
+pub fn sound(tabs: &[Tab]) -> bool {
+    tabs.first().is_none_or(|t| !t.right) && !tabs.windows(2).any(|w| w[0].right && w[1].right)
+}
+
+/// A right half that lost its left one is an ordinary tab.
+pub fn normalise(tabs: &mut [Tab]) {
+    let mut left = false;
+    for t in tabs {
+        t.right &= left;
+        left = !t.right;
+    }
+}
+
+/// Puts a card in at `i`, or behind the card that place is inside of. Returns where it is.
+pub fn insert(app: &mut App, i: usize, mut new: Vec<Tab>) -> usize {
+    normalise(&mut new);
+    let at = i.min(app.tabs.len());
+    let at = at + app.tabs.get(at).is_some_and(|t| t.right) as usize;
+    if app.cur >= at {
+        app.cur += new.len();
+    }
+    app.tabs.splice(at..at, new);
+    at
+}
+
+/// Takes the whole card of tab `i` out. Was it the open one, the next is, or the last.
+pub fn remove(app: &mut App, i: usize) -> Vec<Tab> {
+    let c = card(&app.tabs, i);
+    let gone: Vec<Tab> = app.tabs.drain(c.clone()).collect();
+    if app.cur >= c.end {
+        app.cur -= gone.len();
+    } else if app.cur >= c.start && !app.tabs.is_empty() {
+        app.cur = landing(&app.tabs, c.start);
+    }
+    gone
+}
+
+/// Moves the open card to where `to` says, among the others.
+pub fn shift(app: &mut App, to: impl FnOnce(&[Tab]) -> usize) {
+    let c = card(&app.tabs, app.cur);
+    let half = app.cur - c.start;
+    let held: Vec<Tab> = app.tabs.drain(c).collect();
+    let at = to(&app.tabs);
+    app.tabs.splice(at..at, held);
+    app.cur = at + half;
+}
+
+/// The other half of the open card, if it is divided.
+pub fn other(app: &App) -> Option<usize> {
+    let c = card(&app.tabs, app.cur);
+    (c.len() > 1).then(|| c.start + c.end - 1 - app.cur)
+}
+
+/// `new` becomes the right half of the open card, which has one; the work stays in the left one.
+fn join(app: &mut App, mut new: Tab) {
+    new.right = true;
+    app.tabs.insert(app.cur + 1, new);
+    app.tabs[app.cur].right_on = false;
+}
+
+/// Takes one half out of its card; the other stays as an ordinary tab. The open tab stays open,
+/// and when it is the one that goes, the other half opens.
+fn part(app: &mut App, k: usize) -> Tab {
+    let c = card(&app.tabs, k);
+    let mut t = app.tabs.remove(k);
+    t.right = false;
+    let left = &mut app.tabs[c.start];
+    (left.right, left.right_on) = (false, false);
+    if app.cur > c.start {
+        app.cur -= 1;
+    }
+    t
+}
+
+/// The other half is the one in use now.
+fn turn(app: &mut App) {
+    let Some(k) = other(app) else { return };
+    app.cur = k;
+    let a = start(&app.tabs, k);
+    app.tabs[a].right_on = k > a;
+}
+
+/// Tab `i` itself opens, whichever half of its card it is.
+pub fn show(app: &mut App, i: usize) {
+    let a = start(&app.tabs, i);
+    if a != start(&app.tabs, app.cur) {
+        app.tabs[a].right_on = i > a;
+        app.switch_tab(a);
+    } else if i != app.cur {
+        turn(app);
+        app.after_tab_switch();
+    }
+}
+
+// ---- panes on screen --------------------------------------------------------------------------
 
 /// Runs `f` for every pane on screen: something changed that any of them may show.
 #[allow(dead_code)] // until something calls it
@@ -27,7 +172,33 @@ pub fn showing(app: &mut App, loc: &Loc, mut f: impl FnMut(&mut App)) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Tab, View};
+    use crate::app::View;
+    use crate::tabs;
+
+    fn loc(k: usize) -> Loc {
+        Loc::Folder(format!(r"X:\{k}").into())
+    }
+
+    /// `cards` as text, the halves of each: "0", "1|2" (of places X:\0, X:\1 …).
+    pub fn window(cards: &[&str]) -> App {
+        let mut a = App::new(Loc::Computer);
+        a.offscreen = true;
+        (a.w, a.h) = (1120.0, 720.0);
+        a.tabs.clear();
+        for c in cards {
+            for (k, n) in c.split('|').enumerate() {
+                let mut t = Tab::new(loc(n.parse().unwrap()), View::List);
+                t.right = k > 0;
+                a.tabs.push(t);
+            }
+        }
+        a.relayout();
+        a
+    }
+
+    fn cards(a: &App) -> Vec<String> {
+        starts(&a.tabs).map(|k| title(&a.tabs, k)).collect()
+    }
 
     #[test]
     fn only_the_shown_tab_is_reached() {
@@ -40,5 +211,122 @@ mod tests {
         assert!(!showing(&mut app, &Loc::Recents, |a| a.tab_mut().stale = true));
         assert_eq!((app.tabs[0].stale, app.tabs[1].stale), (true, false));
         assert_ne!(app.tabs[0].id, app.tabs[1].id);
+    }
+
+    #[test]
+    fn a_card_is_counted_moved_and_closed_whole() {
+        let mut a = window(&["0", "1|2", "3"]);
+        assert_eq!((count(&a.tabs), slot(&a.tabs, 2), slot(&a.tabs, 3), nth(&a.tabs, 2)), (3, 1, 2, 3));
+        // One divided card alone is one tab: no strip.
+        assert!(a.lay.tabs.is_some() && window(&["0|1"]).lay.tabs.is_none());
+        a.switch_tab(1);
+        turn(&mut a);
+        assert_eq!((a.cur, a.tab().loc.title()), (2, "2".into()));
+        // The half used last opens again.
+        a.switch_tab(0);
+        a.switch_tab(1);
+        assert_eq!(a.cur, 2);
+        shift(&mut a, |t| nth(t, 0));
+        assert_eq!((cards(&a), a.cur), (vec!["1 | 2".into(), "0".into(), "3".into()], 1));
+        // A new tab opens behind the whole card.
+        a.new_tab(loc(7));
+        assert_eq!((cards(&a), a.cur), (vec!["1 | 2".into(), "7".into(), "0".into(), "3".into()], 2));
+        a.switch_tab(0);
+        a.close_tab(a.cur);
+        assert_eq!((cards(&a), a.cur), (vec!["7".into(), "0".into(), "3".into()], 0));
+        tabs::reopen(&mut a);
+        assert_eq!((cards(&a), a.cur), (vec!["1 | 2".into(), "7".into(), "0".into(), "3".into()], 1));
+        // One half alone: the other stays, in use.
+        let gone = part(&mut a, 1);
+        assert_eq!((gone.loc.title(), gone.right, a.cur), ("2".into(), false, 0));
+        assert_eq!(cards(&a), ["1", "7", "0", "3"]);
+    }
+
+    /// The place a closed card had may be inside another one by now.
+    #[test]
+    fn a_card_never_lands_inside_another() {
+        for card in ["8", "8|9"] {
+            window(&["0", "1", card]).close_tab(2);
+            // Its place is a right half here.
+            let mut b = window(&["3", "1|2", "4"]);
+            tabs::reopen(&mut b);
+            assert_eq!(cards(&b), ["3", "1 | 2", &title(&window(&[card]).tabs, 0), "4"]);
+            assert_eq!(b.cur, 3);
+        }
+        let mut a = window(&["1|2"]);
+        assert_eq!(insert(&mut a, 1, window(&["8|9"]).tabs), 2);
+        assert_eq!((cards(&a), a.cur), (vec!["1 | 2".into(), "8 | 9".into()], 0));
+        // A half without its left one is a tab like any other.
+        let mut t = window(&["1|2"]).tabs;
+        t.remove(0);
+        insert(&mut a, 0, t);
+        assert_eq!((cards(&a), a.cur), (vec!["2".into(), "1 | 2".into(), "8 | 9".into()], 1));
+    }
+
+    /// Any order of tab and pane commands leaves whole cards and loses no tab.
+    #[test]
+    fn any_sequence_keeps_the_halves_together() {
+        let mut seed = 20260823u32;
+        let mut dice = |n: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as usize % n
+        };
+        for round in 0..60 {
+            let mut a = window(&["0", "1|2", "3", "4|5"]);
+            let mut next = 6;
+            // Closed ones, the last at the end: what comes back is known.
+            let mut gone: Vec<Vec<usize>> = Vec::new();
+            let num = |t: &Tab| t.loc.title().parse::<usize>().unwrap();
+            let mut here: Vec<usize> = (0..6).collect();
+            for step in 0..60 {
+                let k = nth(&a.tabs, dice(count(&a.tabs)));
+                let c: Vec<usize> = a.tabs[card(&a.tabs, k)].iter().map(num).collect();
+                match dice(10) {
+                    0 => {
+                        a.new_tab(loc(next));
+                        here.push(next);
+                        next += 1;
+                    }
+                    1 if other(&a).is_none() => {
+                        join(&mut a, Tab::new(loc(next), View::List));
+                        here.push(next);
+                        next += 1;
+                    }
+                    2 => turn(&mut a),
+                    3 if other(&a).is_some() => {
+                        let which = if dice(2) == 0 { a.cur } else { other(&a).unwrap() };
+                        let t = part(&mut a, which);
+                        here.retain(|n| *n != num(&t));
+                    }
+                    4 if count(&a.tabs) > 1 => {
+                        a.close_tab(k + dice(c.len()));
+                        here.retain(|n| !c.contains(n));
+                        gone.push(c);
+                    }
+                    5 if !gone.is_empty() => {
+                        tabs::reopen(&mut a);
+                        let back = gone.pop().unwrap();
+                        assert_eq!(a.tabs[card(&a.tabs, a.cur)].iter().map(num).collect::<Vec<_>>(), back);
+                        here.extend(back);
+                    }
+                    6 => {
+                        let to = dice(count(&a.tabs));
+                        shift(&mut a, |t| nth(t, to));
+                    }
+                    7 => a.switch_tab(k),
+                    8 => show(&mut a, k + dice(c.len())),
+                    9 => a.key(windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB, true, dice(2) == 0, false).then_some(()).unwrap(),
+                    _ => {}
+                }
+                a.relayout();
+                assert!(sound(&a.tabs) && a.cur < a.tabs.len(), "{round} {step}");
+                let on = start(&a.tabs, a.cur);
+                assert!(card(&a.tabs, on).len() == 1 || a.tabs[on].right_on == a.tabs[a.cur].right, "{round} {step}: the half in use");
+                let mut have: Vec<usize> = a.tabs.iter().map(num).collect();
+                have.sort();
+                here.sort();
+                assert_eq!(have, here, "{round} {step}");
+            }
+        }
     }
 }

@@ -742,7 +742,7 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     let (rects, plus) = tab_rects(app, r);
     let clipped = crate::tabs::clip(app, c, r);
     for (k, tr) in crate::tabs::shown(app, &rects) {
-        let active = k == app.cur;
+        let active = k == crate::panes::start(&app.tabs, app.cur);
         if active {
             c.fill(*tr, t.card);
             c.vline(tr.x, tr.y, tr.b(), t.edge);
@@ -753,7 +753,7 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
             }
             c.hline(tr.x, tr.r(), tr.b() - 1.0 / c.scale, t.edge);
         }
-        let title = app.tabs[k].loc.title();
+        let title = crate::panes::title(&app.tabs, k);
         c.text(
             &title,
             crate::tabs::label(*tr, app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k)),
@@ -792,14 +792,14 @@ fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     let clipped = crate::tabs::clip(app, c, r);
     for (k, tr) in crate::tabs::shown(app, &rects) {
         let cap = tab_capsule(*tr, k);
-        let active = k == app.cur;
+        let active = k == crate::panes::start(&app.tabs, app.cur);
         let hot = app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k);
         if active {
             raised(c, t, cap);
         } else if hot {
             c.round(cap, cap.h / 2.0, t.hover);
         }
-        c.text(&app.tabs[k].loc.title(), if tr.w < 180.0 { crate::tabs::label(cap, hot) } else { cap.inset(30.0, 0.0) }, Font::Small, if active { t.ink } else { t.ink2 }, Align::Center);
+        c.text(&crate::panes::title(&app.tabs, k), if tr.w < 180.0 { crate::tabs::label(cap, hot) } else { cap.inset(30.0, 0.0) }, Font::Small, if active { t.ink } else { t.ink2 }, Align::Center);
         if hot {
             let x = tr.left(28.0).center(18.0, 18.0).offset(6.0, 1.5);
             if app.hover == Hit::TabClose(k) {

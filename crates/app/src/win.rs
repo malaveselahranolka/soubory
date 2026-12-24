@@ -781,7 +781,7 @@ fn open_as_tab(t: &crate::target::Target, near: Option<HWND>) -> bool {
         return false;
     }
     match app.tabs.iter().position(|t| t.loc == *loc) {
-        Some(i) => app.switch_tab(i),
+        Some(i) => crate::panes::show(app, i),
         None => app.new_tab(loc.clone()),
     }
     if select.is_some() {

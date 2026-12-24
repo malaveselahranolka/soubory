@@ -717,7 +717,7 @@ fn springs(app: &App, hit: Hit) -> bool {
         Hit::Row(i) => app.tab().entries.get(i).is_some_and(|e| e.is_dir),
         Hit::ColRow(..) => true, // resolve() only keeps folder rows as ColRow targets
         Hit::SideRow(k) => matches!(app.side_rows.get(k), Some(Row::Item { loc: Loc::Folder(_), .. })),
-        Hit::Tab(k) => k != app.cur,
+        Hit::Tab(k) => k != crate::panes::start(&app.tabs, app.cur),
         Hit::Crumb(_) => true,
         _ => false,
     }
@@ -834,7 +834,7 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
                 _ => (Hit::None, Want::None, None),
             }
         }
-        Hit::Tab(k) | Hit::TabClose(k) => match app.tabs.get(k).map_or(Want::None, |t| into(&t.loc)) {
+        Hit::Tab(k) | Hit::TabClose(k) => match app.tabs.get(crate::panes::landing(&app.tabs, k)).map_or(Want::None, |t| into(&t.loc)) {
             Want::None => (Hit::Tab(k), Want::None, None),
             w => (Hit::Tab(k), w, crate::paint::tab_rect(app, k).map(|r| (r, false))),
         },
