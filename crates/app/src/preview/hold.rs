@@ -35,9 +35,10 @@ struct Book {
     next: u64,
     held: Vec<Held>,
     away: Vec<Set>,
+    missing: Vec<(u64, PathBuf)>,
 }
 
-static BOOK: Mutex<Book> = Mutex::new(Book { next: 0, held: Vec::new(), away: Vec::new() });
+static BOOK: Mutex<Book> = Mutex::new(Book { next: 0, held: Vec::new(), away: Vec::new(), missing: Vec::new() });
 static FREED: Condvar = Condvar::new();
 
 fn book() -> MutexGuard<'static, Book> {
@@ -159,12 +160,33 @@ impl Drop for Away {
         let mut b = book();
         let Some(i) = b.away.iter().position(|a| a.id == self.0) else { return };
         let set = b.away.swap_remove(i);
+        let missing: Vec<PathBuf> = b.missing.iter().map(|m| m.1.clone()).collect();
         drop(b);
-        if !set.asked.is_empty() {
-            // One that was renamed, moved or deleted has nothing to come back to.
-            let back = set.asked.into_iter().map(|k| (set.paths.get(&k).is_some_and(|p| !fsys::hung(p) && ops::there(p)), k)).map(|(there, k)| (k, there));
-            super::send(Arrived { id: 0, generation: 0, what: What::Back(back.collect()) });
+        let there = |p: &PathBuf| !fsys::hung(p) && ops::there(p);
+        // One that was renamed, moved or deleted has nothing to come back to.
+        let mut back: HashMap<String, bool> = set.asked.into_iter().map(|k| (set.paths.get(&k).is_some_and(there), k)).map(|(there, k)| (k, there)).collect();
+        back.extend(missing.iter().filter(|p| there(p)).map(|p| (key(p), true)));
+        if !back.is_empty() {
+            super::send(Arrived { id: 0, generation: 0, what: What::Back(back) });
         }
+    }
+}
+
+/// A preview whose file an operation took away. While this lives, it is told when one after that
+/// has brought the file back.
+pub struct Missing(u64);
+
+pub fn missing(path: &Path) -> Missing {
+    let mut b = book();
+    b.next += 1;
+    let id = b.next;
+    b.missing.push((id, path.to_path_buf()));
+    Missing(id)
+}
+
+impl Drop for Missing {
+    fn drop(&mut self) {
+        book().missing.retain(|m| m.0 != self.0);
     }
 }
 

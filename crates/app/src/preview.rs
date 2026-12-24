@@ -274,6 +274,8 @@ pub struct Preview {
     way: Option<Way>,
     left: Vec<Way>,
     why: Content,
+    /// While it is [`GONE`].
+    missing: Option<hold::Missing>,
     /// Another file was shown here before: a held arrow key may be going through a folder.
     moved: bool,
     /// The user has hidden items shown.
@@ -321,6 +323,7 @@ impl Preview {
             way: None,
             left: Vec::new(),
             why: Content::Icon,
+            missing: None,
             moved: false,
             hidden: false,
             max_px,
@@ -391,7 +394,7 @@ impl Preview {
         self.renew();
         self.bmp = None;
         self.content = Content::Nothing;
-        (self.pages, self.player, self.grab) = (None, None, None);
+        (self.pages, self.player, self.grab, self.missing) = (None, None, None, None);
         (self.way, self.why) = (None, Content::Icon);
         self.left.clear();
         self.note.clear();
@@ -533,6 +536,10 @@ impl Preview {
     fn made(&mut self, m: Made) {
         if self.came(m) {
             self.next();
+            // The operation may be over by now, and its `back` came before this refusal.
+            if self.why() == Some(BUSY) && !hold::away(&self.path) {
+                self.back(true);
+            }
         }
         self.seat();
     }
@@ -548,14 +555,16 @@ impl Preview {
     }
 
     /// The operation is done. A renamed one is `there` under another name, which the list brings.
+    /// One that was gone may be there again after a later one, by undo.
     fn back(&mut self, there: bool) -> bool {
-        let was = self.why() == Some(BUSY);
+        let was = self.why() == Some(BUSY) || there && self.missing.is_some();
         if was {
             self.reset();
             if there {
                 self.start();
             } else {
                 self.content = Content::Cannot(GONE.into());
+                self.missing = Some(hold::missing(&self.path));
             }
         }
         was
@@ -1558,8 +1567,58 @@ mod tests {
         // A refusal in the middle of the ways ends them, and counts more than a reason before it.
         let mut p = quick("a.docx", 9);
         (p.why, p.left) = (Content::Cannot("Jiný.".into()), vec![Way::Office]);
+        let _away = let_go([&*p.path]);
         p.made(cannot(BUSY));
         assert_eq!(p.why(), Some(BUSY));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Gives `p` what operations have to say (there is no hub: it waits in this thread's queue).
+    fn told(p: &mut Preview) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+        let (mut m, mut any) = (MSG::default(), false);
+        while unsafe { PeekMessageW(&mut m, None, WM_APP_PREVIEW, WM_APP_PREVIEW, PM_REMOVE) }.as_bool() {
+            let a = *unsafe { Box::from_raw(m.lParam.0 as *mut Arrived) };
+            if let What::Back(paths) = &a.what {
+                any |= hold::part_of(&p.path, |k| paths.get(k)).is_some_and(|&there| p.back(there));
+            }
+        }
+        any
+    }
+
+    #[test]
+    fn a_preview_is_not_left_behind_by_an_operation() {
+        let d = std::env::temp_dir().join(format!("fm-left-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (f, g) = (d.join("a.txt"), d.join("b.txt"));
+        std::fs::write(&f, "text").unwrap();
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        let mut e = entry("a.txt", 4);
+        p.show(&f, &e);
+        // The reader is refused, but its answer comes only after the news that the file is free.
+        p.content = Content::Loading;
+        let away = let_go([&*f]);
+        let refused = read(&p.job(Way::Text).unwrap());
+        drop(away);
+        assert!(!told(&mut p) && matches!(&refused.content, Content::Cannot(w) if w == BUSY));
+        p.accept(Arrived { id: p.id, generation: p.generation, what: What::Made(refused) });
+        assert_eq!((p.why(), p.state()), (None, "text"));
+        // Moved away, and later brought back by undo: nothing else was looked at meanwhile.
+        let away = let_go([&*f]);
+        e.modified += 1;
+        p.show(&f, &e);
+        std::fs::rename(&f, &g).unwrap();
+        drop(away);
+        assert!(told(&mut p) && p.why() == Some(GONE));
+        drop(let_go([&*d.join("c.txt")]));
+        assert!(!told(&mut p) && p.why() == Some(GONE), "another operation");
+        let away = let_go([&*g]);
+        std::fs::rename(&g, &f).unwrap();
+        drop(away);
+        assert!(told(&mut p));
+        assert_eq!((p.why(), p.state()), (None, "text"));
+        drop(let_go([&*g]));
+        assert!(!told(&mut p));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
