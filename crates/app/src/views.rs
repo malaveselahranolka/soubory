@@ -919,6 +919,10 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
         let exact = if e.size < 1024 { size } else { format!("{size} ({} {})", group_digits(e.size), fsys::bytes_word(e.size)) };
         rows.push((if crate::facts::drive(path).is_some() { "Kapacita" } else { "Velikost" }, exact));
     }
+    // What is in a folder comes when it is read; the pane is not asked for the open one.
+    if e.is_dir && !column {
+        rows.push(("Obsah", app.pane.status()));
+    }
     rows.extend(crate::media::facts(app, path, e));
     if let Some(free) = crate::facts::free(path) {
         rows.push(("Volné místo", fsys::format_size(free)));

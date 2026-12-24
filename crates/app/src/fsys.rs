@@ -232,9 +232,11 @@ fn see(p: &Path) -> Seen {
         // Not found, no access, not a name: an answer. Anything else came from the way there.
         return if matches!(e.code().0 & 0xFFFF, 2 | 3 | 5 | 123 | 161) { Seen::Gone } else { Seen::Silent };
     }
+    let is_dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
     Seen::There(Entry {
-        is_dir: d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
-        size: ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64,
+        is_dir,
+        // Of a folder NTFS says how long the list of its names is.
+        size: if is_dir { 0 } else { ((d.nFileSizeHigh as u64) << 32) | d.nFileSizeLow as u64 },
         modified: ft(d.ftLastWriteTime),
         created: ft(d.ftCreationTime),
         attrs: d.dwFileAttributes,
@@ -2167,6 +2169,21 @@ mod tests {
         assert_eq!(names, [("b.txt", 3), ("nabídka.pdf", 0), ("a.txt", 1)]);
         assert_eq!(v[1].full.as_deref(), Some(far.as_path()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In Recents and under a tag: the 4 kB or more NTFS gives are not what the folder holds.
+    #[test]
+    fn a_folder_seen_alone_has_no_size() {
+        let dir = std::env::temp_dir().join(format!("fm-dirsize-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("{i} {}", "dlouhý název ".repeat(8).trim())), "").unwrap();
+        }
+        use std::os::windows::fs::MetadataExt;
+        assert!(std::fs::metadata(&dir).unwrap().file_size() > 0, "nothing to test here");
+        let e = entry_of(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(e.is_dir && e.size == 0 && !e.size_known());
     }
 
     /// A folder whose desktop.ini names it: shown and sorted by that name, opened by its own.

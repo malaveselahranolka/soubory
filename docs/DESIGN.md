@@ -58,6 +58,7 @@ Colour moves from the chrome into the content ("Vlastní tvář", chosen 2026-11
 | `field` search/rename | rgba(0,0,0,.05) + edge | rgba(255,255,255,.06) + edge | inset, darker than surround |
 | tags | #FF453A #FF9F0A #FFD60A #32D74B #0A84FF #BF5AF2 #8E8E93 | same | Finder's tag colours |
 | type colours (`fileicons.rs`) | text #5B6B82 · pdf #D93A40 · doc #2F6FED · sheet #1E8E4E · slides #D9591E · archive #A86D14 · image #0B8584 · audio #9B47EC · video #D63C7C · code/data #6E56CF · disk #475569 · other #7A808A | each mixed 22 % toward white | ≥ 3:1 on the card in both modes (tested) |
+| code (`Theme::code`) | keyword #6E40C9 · text #0A6640 · number #9A4A00 · comment #5F6B7A · key and tag #0B5CAD · added #1A6B37 · removed #B3261E | #C4A7FF · #7FD4A0 · #F0B070 · #9AA4B2 · #8CC2FF · #7FD4A0 · #FF9A92 | ≥ 4.5:1 on the card and in a block of code (tested); on glass 15 % nearer to black or white. High contrast: the text's own colour, keywords semibold |
 
 ## Glass look
 The user's choice in Nastavení › Vzhled, next to the classic look; both have light and dark. The sidebar and the content float as panels 8 px from every edge with 14 px corners, over the desktop blurred by Windows. Controls are capsules, menus and sheets blur the window under them. `Theme::glassy` replaces only surfaces; accent, tags and type colours are the classic ones, and so is ink but for `ink3` in dark.

@@ -1137,7 +1137,6 @@ pub struct Job {
     /// Largest side of a decoded picture; 0 in the pane.
     max_px: u32,
     /// The user has hidden items shown.
-    #[allow(dead_code)] // For the listing.
     pub hidden: bool,
     /// The preview's newest generation.
     newest: Arc<AtomicU64>,
@@ -1392,15 +1391,8 @@ fn set_text(ext: &str, text: &str) -> Doc {
     {
         return doc;
     }
-    let mut state = crate::highlight::State::default();
-    let mut piece = |r: std::ops::Range<usize>| {
-        let mut p = Para::new(Look::Mono, &text[r]);
-        if text.len() <= COLOURED {
-            (p.spans, state) = crate::highlight::spans(ext, &p.text, state);
-        }
-        Piece::Text(p)
-    };
-    Doc { pieces: crate::flow::blocks(text).into_iter().map(&mut piece).collect(), ..Default::default() }
+    let lang = if text.len() <= COLOURED { ext } else { "" };
+    Doc { pieces: crate::highlight::pieces(Look::Mono, lang, text), ..Default::default() }
 }
 
 /// UTF-8 (with or without BOM), UTF-16 LE/BE with BOM, else Windows-1250 (Czech ANSI).
