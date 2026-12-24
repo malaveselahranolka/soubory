@@ -133,6 +133,25 @@ pub fn click(app: &mut App, p: Part) {
     }
 }
 
+/// Where the first file can be dropped while there is no bar: in place of the count, as long as
+/// files are dragged over the window. Not over the path or the progress of an operation.
+pub fn chip(app: &App) -> Option<Rect> {
+    if app.guest || app.lay.shelf.is_some() || app.pick.is_some() || !crate::droptarget::offers_shelf(app) || crate::win::path_editing(app) {
+        return None;
+    }
+    let (b, s) = (crate::paint::bar_slots(app), app.lay.status);
+    let w = app.gfx()?.measure(shelf::PUT, Font::Caption) + 42.0;
+    let r = Rect::new(b.count.r() - w, s.cy() - 11.0, w, 22.0);
+    let path = crate::paint::crumb_layout(app).last().map_or(s.x, |c| c.0.r());
+    (b.strip.w <= 0.0 && r.x > path + 8.0).then_some(r)
+}
+
+pub fn paint_chip(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
+    crate::placebar::draw_button(app, c, t, Hit::Shelf(Part::Body), r, "", true);
+    tray(c, Rect::new(r.x + 10.0, r.cy() - 8.0, 16.0, 16.0), t.ink2);
+    c.text(shelf::PUT, r.cut_left(30.0), Font::Caption, t.ink, Align::Start);
+}
+
 pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
     let Some(bar) = app.lay.shelf else { return };
     c.hline(bar.x, bar.r(), bar.y, t.edge);

@@ -55,7 +55,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Přesunout do druhého panelu", "Ctrl+Shift+M", Act::Own(cmd::PANE_MOVE)),
     ("Přejmenovat", "F2", Act::F(crate::win::begin_rename)),
     (TO_BIN, "Delete", Act::F(|a| if a.tab().loc == Loc::Shelf { crate::shelf::recycle_selection(a) } else { crate::shell::delete(a, false) })),
-    ("Odložit na poličku", "Ctrl+Shift+O", Act::F(crate::shelf::add_selection)),
+    (crate::shelf::PUT, "Ctrl+Shift+O", Act::F(crate::shelf::add_selection)),
     (UNSHELVE, "Delete", Act::F(crate::shelf::remove_selection)),
     ("Zobrazit poličku", "", Act::F(crate::shelf::show)),
     ("Vyprázdnit poličku", "", Act::F(crate::shelf::empty)),

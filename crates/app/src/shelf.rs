@@ -515,6 +515,7 @@ pub fn show(app: &mut App) {
     app.go(Loc::Shelf);
 }
 
+pub const PUT: &str = "Odložit na poličku";
 pub const NO_FOLDER: &str = "Nejdřív otevřete složku, kam se to má dát.";
 
 /// Whether a copy or a move from the shelf is under way: each has one of these until its `after` is

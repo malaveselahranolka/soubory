@@ -1816,7 +1816,9 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
         c.circle_stroke(kx, sr.cy(), 7.0, t.edge, 1.0);
         c.circle(kx, sr.cy(), 3.5, t.accent_glyph);
     }
-    if count.w > 0.0 {
+    if let Some(r) = crate::shelfbar::chip(app) {
+        crate::shelfbar::paint_chip(app, c, t, r);
+    } else if count.w > 0.0 {
         // The box is wider than the text, so that rounding never cuts its end.
         let w = if count.w > 260.0 { count.w + 2.0 } else { 260.0 }.min(count.r() - s.x - 8.0);
         c.text(&bar_text(app, app.cur).0, Rect::new(count.r() - w, s.y, w, s.h), Font::Caption, t.ink3, Align::End);

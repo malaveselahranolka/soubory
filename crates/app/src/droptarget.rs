@@ -83,6 +83,18 @@ struct State {
     allowed: u32,
     /// The dragged folders, once somebody asked (a disk is).
     dirs: Option<Vec<PathBuf>>,
+    /// The window over which files are that the shelf would take.
+    shelf: Option<isize>,
+}
+
+/// Files that could go on the shelf are being dragged over this window.
+pub fn offers_shelf(app: &App) -> bool {
+    ST.with(|s| s.borrow().shelf == Some(app.hwnd.0 as isize))
+}
+
+/// Its own things do nothing there. The others stay where they are, which „link“ says.
+fn for_shelf(what: &What, allowed: u32) -> u32 {
+    if what.renamed || crate::shelf::dragging() || !crate::shelf::takes(&what.files) { 0 } else { allowed & LINK }
 }
 
 /// What is being dragged.
@@ -240,6 +252,7 @@ impl IDropTarget_Impl for Target_Impl {
         ST.with(|s| {
             let mut s = s.borrow_mut();
             s.data = data.clone();
+            s.shelf = (for_shelf(&what, allowed) != 0).then_some(self.hwnd);
             s.what = what;
             s.tip = Default::default();
             s.helper = helper.clone();
@@ -248,6 +261,7 @@ impl IDropTarget_Impl for Target_Impl {
             s.allowed = allowed;
         });
         panes::each_shown(app, |a| a.hover = Hit::None);
+        app.invalidate();
         unsafe {
             let _ = SetTimer(Some(app.hwnd), TIMER, 100, None);
         }
@@ -566,6 +580,7 @@ fn end(app: &mut App) {
         let _ = KillTimer(Some(app.hwnd), TIMER);
     }
     panes::each_shown(app, |a| a.drop_hl = None);
+    ST.with(|s| s.borrow_mut().shelf = None);
     app.invalidate();
 }
 
@@ -586,7 +601,7 @@ fn tip(app: Option<&App>, data: Option<&IDataObject>, e: u32, want: &Want) {
         (_, 0) => (DROPIMAGE_INVALID, "", String::new()),
         (Want::Tag(i), _) => (DROPIMAGE_LABEL, "Přidat štítek %1", crate::theme::TAGS[*i].0.to_string()),
         (Want::Pin(_), _) => (DROPIMAGE_LINK, "Přidat do oblíbených", String::new()),
-        (Want::Shelf, _) => (DROPIMAGE_LINK, "Odložit na poličku", String::new()),
+        (Want::Shelf, _) => (DROPIMAGE_LINK, crate::shelf::PUT, String::new()),
         (Want::Bin, _) => (DROPIMAGE_MOVE, "Přesunout do koše", String::new()),
         (Want::Path(p), COPY) => (DROPIMAGE_COPY, "Kopírovat do %1", place(p)),
         (Want::Path(p), MOVE) => (DROPIMAGE_MOVE, "Přesunout do %1", place(p)),
@@ -669,9 +684,7 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
         Want::Tag(_) if what.files.is_empty() => 0,
         Want::Tag(_) | Want::Pin(_) if allowed & LINK != 0 => LINK,
         Want::Tag(_) | Want::Pin(_) => allowed & COPY,
-        // Its own things do nothing there. The others stay where they are, which „link“ says.
-        Want::Shelf if what.renamed || crate::shelf::dragging() || !crate::shelf::takes(&what.files) => 0,
-        Want::Shelf => allowed & LINK,
+        Want::Shelf => for_shelf(&what, allowed),
         Want::Bin if what.renamed || what.files.is_empty() || what.files.iter().any(|f| f.parent().is_none()) => 0,
         Want::Bin => allowed & MOVE,
         Want::Path(p) if crate::fsys::busy(p) => 0,
@@ -853,6 +866,9 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
     if crate::sidebar::moving() {
         return (Hit::None, Want::None, None);
     }
+    if let Some(r) = crate::shelfbar::chip(app).filter(|r| r.contains(x, y)) {
+        return (Hit::Shelf(crate::shelfbar::Part::Body), Want::Shelf, Some((r, false)));
+    }
     let h = app.hit(x, y);
     match h {
         Hit::Row(i) => {
@@ -1020,7 +1036,7 @@ pub fn right_up() -> bool {
 
 /// `--dev-drop SRC WHERE HOLD_MS drop|leave [--dev-out FILE]`: drives this drop target the way
 /// OLE would (DragEnter, DragOver every 50 ms, Drop or DragLeave) without synthesizing input.
-/// WHERE is `row:N`, `beside:N` (the other pane, `-` its empty part), `tag:N`, `fav:N`, `side:LABEL`, `bin`, `shelf` (its bar) or `empty`; SRC may name more files, split by `|`, or be `clipboard`,
+/// WHERE is `row:N`, `beside:N` (the other pane, `-` its empty part), `tag:N`, `fav:N`, `side:LABEL`, `bin`, `shelf` (its bar, or the place for the first file) or `empty`; SRC may name more files, split by `|`, or be `clipboard`,
 /// `shelf` (a drag of its bar) or `zip:ARCHIVE` (what is inside it); `menu:N` instead of `drop` drops with the right button and picks the Nth choice.
 /// `--dev-mods N` holds MK_ keys, `--dev-allow N` is what the source allows (all). Results go to FILE.
 pub fn dev(app: &mut App, args: &[String]) -> String {
@@ -1058,7 +1074,7 @@ pub fn dev(app: &mut App, args: &[String]) -> String {
         let r = crate::sidebar::pin_edge(app, n);
         (r.cx(), r.y)
     } else if at == "shelf" {
-        app.lay.shelf.map(|r| (r.x + 60.0, r.cy())).unwrap_or_default()
+        app.lay.shelf.map_or((app.lay.status.r() - crate::paint::close_w(app) - 40.0, app.lay.status.cy()), |r| (r.x + 60.0, r.cy()))
     } else {
         let b = app.lay.body;
         (b.cx(), b.b() - 8.0)
@@ -1254,6 +1270,52 @@ mod tests {
         let cur = Cur { pane: 0, hit: Hit::Empty, want: Want::Shelf, inner: None, since: Instant::now(), sprung: false };
         assert_eq!(drop_here(&mut app, cur, &data, &What::of(&data), MK_RBUTTON.0, &POINTL::default(), LINK, all), LINK);
         assert_eq!((crate::shelf::paths(), first.exists(), more.exists()), (vec![crate::shell::long_form(&first), crate::shell::long_form(&more)], true, true));
+        ST.with(|s| *s.borrow_mut() = State::default());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// While the shelf is empty there is a place for the first file where the count is, only as long
+    /// as something it takes is over the window; the rest of the bottom bar stays.
+    #[test]
+    fn the_first_file_is_dropped_in_place_of_the_count() {
+        let _ = unsafe { OleInitialize(None) };
+        let (mut app, d) = panes::tests::real("drop-chip");
+        let file = d.join("a").join("a0.txt");
+        let data = crate::shell::data_object(HWND::default(), &[file.clone()]).unwrap();
+        let chip = |app: &App| crate::shelfbar::chip(app);
+        let bar = |app: &App| {
+            let b = crate::paint::bar_slots(app);
+            (b.path_end, b.count, b.slider, b.close, crate::paint::crumb_layout(app).iter().map(|c| c.0).collect::<Vec<_>>())
+        };
+        let all = COPY | MOVE | LINK;
+        let offer = |allowed: u32| ST.with(|s| *s.borrow_mut() = State { shelf: (for_shelf(&What::of(&data), allowed) != 0).then_some(0), what: What::of(&data), ..Default::default() });
+        for w in [900.0, 1120.0, 2400.0] {
+            app.w = w;
+            app.relayout();
+            let was = bar(&app);
+            offer(COPY | MOVE);
+            assert_eq!(chip(&app), None, "{w}");
+            offer(all);
+            let (r, s) = (chip(&app), app.lay.status);
+            // Over the path never: a short count and a long path leave no room.
+            assert!(r.is_some() || w < 2400.0, "{w}");
+            assert!(r.is_none_or(|r| r.x > was.4.last().unwrap().r() && r.r() <= was.1.r() && r.y >= s.y && r.b() <= s.b()), "{w}: {r:?}");
+            assert_eq!(panes::beside(&mut app, |a| chip(a)), Some(None), "{w}: only in the pane in use");
+            assert_eq!(bar(&app), was, "{w}");
+        }
+        let r = chip(&app).unwrap();
+        assert_eq!((over(&mut app, MK_CONTROL.0, &POINTL { x: r.cx() as i32, y: r.cy() as i32 }, all), app.drop_hl), (LINK, Some((r, false))));
+        let cur = ST.with(|s| s.borrow_mut().cur.take()).unwrap();
+        end(&mut app);
+        assert_eq!(chip(&app), None);
+        // An operation's progress goes before it, in the bar where that is: the right one.
+        crate::progress::fake("run:42");
+        offer(all);
+        assert!(chip(&app).is_some());
+        panes::activate(&mut app);
+        assert_eq!(chip(&app), None);
+        assert_eq!(drop_here(&mut app, cur, &data, &What::of(&data), 0, &POINTL::default(), LINK, all), LINK);
+        assert_eq!((crate::shelf::count(), app.lay.shelf.is_some(), file.exists()), (1, true, true));
         ST.with(|s| *s.borrow_mut() = State::default());
         std::fs::remove_dir_all(&d).unwrap();
     }
