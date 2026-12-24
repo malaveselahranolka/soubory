@@ -1100,6 +1100,8 @@ fn window_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
         VK_BACK | VK_DELETE | VK_INSERT | VK_LEFT | VK_RIGHT | VK_HOME | VK_END => false,
         VK_A | VK_X | VK_V | VK_Z | VK_Y => false,
         VK_C if !shift => false,
+        // „Odložit na poličku“ is for the list's selection, which is out of sight for who types here.
+        VK_O if shift => false,
         _ => ctrl,
     }
 }
@@ -1148,6 +1150,7 @@ mod tests {
         }
         assert!(!k(VK_T, false, false, false) && !k(VK_T, false, true, false));
         assert!(!k(VK_NUMPAD6, false, false, true));
+        assert!(!k(VK_O, true, true, false) && !k(VK_V, true, true, false));
         for (vk, c, s, a) in [(VK_T, true, false, false), (VK_W, true, false, false), (VK_TAB, true, false, false), (VK_1, true, false, false), (VK_C, true, true, false), (VK_LEFT, false, false, true), (VK_UP, false, false, true), (VK_F5, false, false, false), (VK_F11, false, false, false), (VK_K, true, false, false)] {
             assert!(k(vk, c, s, a), "{vk:?}");
         }

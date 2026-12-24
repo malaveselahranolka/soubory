@@ -591,6 +591,9 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
             );
         }
 
+        if pick.is_none() {
+            crate::shelf::start();
+        }
         // After OleInitialize: shell places (`::{…}`, `shell:`) parse through COM.
         let first = match pick {
             Some(pipe) => crate::pick::start(pipe),
@@ -984,6 +987,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         if std::env::args().any(|a| a == "--dev-first-run") {
             app.welcome();
         }
+        crate::shelf::opened(app);
         Some(hwnd)
     }
 }
@@ -1186,6 +1190,10 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             }
             WM_APP_RESULTS => {
                 crate::search::arrived(l);
+                Some(LRESULT(0))
+            }
+            crate::shelf::WM_APP_SHELF => {
+                crate::shelf::arrived(*Box::from_raw(l.0 as *mut crate::shelf::News));
                 Some(LRESULT(0))
             }
             crate::bg::WM_APP_BG => {

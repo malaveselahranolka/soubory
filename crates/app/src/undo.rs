@@ -172,6 +172,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter_map(|f| if let Fact::Moved(a, b) | Fact::Recycled(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
     crate::tags::moved(&moved);
     crate::tags::gone(&d.report.nuked);
+    let back = if let Goal::Back(back, _) = &d.goal { Some(*back) } else { None };
     crate::usage::changed(&d.report);
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
@@ -207,6 +208,8 @@ fn finish(d: Done, asking: Option<&mut App>) {
     }
     let owner = app.as_ref().map_or(here, |a| a.hwnd);
     (d.after)(app.as_deref_mut(), &d.report);
+    // After it: what was moved from the shelf is off it by now and does not go along.
+    crate::shelf::follow(app.as_deref_mut(), &d.report, back);
     // Recents, tag places and searches outside the index have no folder watcher: they follow every
     // operation, in every window (hidden tabs when they are shown).
     if let Some(app) = app {
@@ -703,7 +706,9 @@ pub fn out_of_bin<R>(items: &[PathBuf], dir: Option<&Path>, f: impl FnOnce() -> 
         let to = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(new)?;
         Some((o.bin, to, o.mask))
     });
-    crate::tags::came_back(back.collect());
+    let back: Vec<(PathBuf, PathBuf, u8)> = back.collect();
+    crate::shelf::news(crate::shelf::News::Restored(back.iter().map(|b| (b.0.clone(), b.1.clone())).collect()));
+    crate::tags::came_back(back);
     r
 }
 

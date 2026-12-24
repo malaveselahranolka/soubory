@@ -36,10 +36,10 @@ pub enum Loc {
     },
     /// What takes up space in `dir` (usage.rs); `files`: the biggest files instead of its children.
     Usage { dir: PathBuf, files: bool },
-    /// Files of the same contents under the folder, in groups. Like the next two not built yet:
-    /// every site has its answer for them, nothing opens them (only a debug step of win/dev.rs).
+    /// Files of the same contents under the folder, in groups. Like `Home` not built yet: every site
+    /// has its answer for them, nothing opens them (only a debug step of win/dev.rs).
     Duplicates(PathBuf),
-    /// The shelf: what the user put aside, wherever it lies.
+    /// The shelf: what the user put aside, wherever it lies (shelf.rs).
     Shelf,
     /// „Domů“: folders and favourites, drives and recent files.
     Home,
@@ -458,6 +458,8 @@ pub enum Hit {
     Progress,
     ProgressBtn(u64, crate::progress::Do),
     ProgressCard,
+    /// The shelf's bar (shelfbar.rs).
+    Shelf(crate::shelfbar::Part),
     /// Column view: (column index, row) outside the active column.
     ColRow(usize, usize),
     /// Column view: empty space in a column.
@@ -834,6 +836,7 @@ impl App {
             header: mine.1,
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
             pick: self.pick.is_some(),
+            shelf: crate::shelfbar::wanted(self),
             up: self.prefs.up_btn,
             glass: self.theme.glass.is_some(),
         };
@@ -986,7 +989,8 @@ impl App {
                 None if self.offscreen => Some(match self.tab().loc {
                     Loc::Recents => Ok(crate::shell::recent_items(200)),
                     Loc::Tag(i) => Ok(fsys::entries_of(crate::tags::items_with(i))),
-                    Loc::Duplicates(_) | Loc::Shelf | Loc::Home => Ok(Vec::new()),
+                    Loc::Shelf => Ok(fsys::entries_kept(crate::shelf::paths())),
+                    Loc::Duplicates(_) | Loc::Home => Ok(Vec::new()),
                     _ => fsys::list_shown(&p, show_hidden),
                 }),
                 None if self.hwnd.is_invalid() => {
@@ -1016,7 +1020,11 @@ impl App {
                             let tagged = crate::tags::items_with(i);
                             fsys::list_place(hwnd, id, wait, move || fsys::entries_of(tagged))
                         }
-                        Loc::Duplicates(_) | Loc::Shelf | Loc::Home => fsys::ListOutcome::Ready(Ok(Vec::new())),
+                        Loc::Shelf => {
+                            let paths = crate::shelf::paths();
+                            fsys::list_place(hwnd, id, wait, move || fsys::entries_kept(paths))
+                        }
+                        Loc::Duplicates(_) | Loc::Home => fsys::ListOutcome::Ready(Ok(Vec::new())),
                         _ => fsys::list_dir_timed(&p, show_hidden, hwnd, id, wait, move || armed.wait()),
                     };
                     match out {

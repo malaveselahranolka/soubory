@@ -56,6 +56,7 @@ enum Want {
     Tag(usize),
     /// Folders among the favourites, before this one.
     Pin(usize),
+    Shelf,
 }
 
 struct Cur {
@@ -82,6 +83,18 @@ struct State {
     allowed: u32,
     /// The dragged folders, once somebody asked (a disk is).
     dirs: Option<Vec<PathBuf>>,
+    /// The window over which files are that the shelf would take.
+    shelf: Option<isize>,
+}
+
+/// Files that could go on the shelf are being dragged over this window.
+pub fn offers_shelf(app: &App) -> bool {
+    ST.with(|s| s.borrow().shelf == Some(app.hwnd.0 as isize))
+}
+
+/// Its own things do nothing there. The others stay where they are, which „link“ says.
+fn for_shelf(what: &What, allowed: u32) -> u32 {
+    if what.renamed || crate::shelf::dragging() || !crate::shelf::takes(&what.files) { 0 } else { allowed & LINK }
 }
 
 /// What is being dragged.
@@ -239,6 +252,7 @@ impl IDropTarget_Impl for Target_Impl {
         ST.with(|s| {
             let mut s = s.borrow_mut();
             s.data = data.clone();
+            s.shelf = (for_shelf(&what, allowed) != 0).then_some(self.hwnd);
             s.what = what;
             s.tip = Default::default();
             s.helper = helper.clone();
@@ -247,6 +261,7 @@ impl IDropTarget_Impl for Target_Impl {
             s.allowed = allowed;
         });
         panes::each_shown(app, |a| a.hover = Hit::None);
+        app.invalidate();
         unsafe {
             let _ = SetTimer(Some(app.hwnd), TIMER, 100, None);
         }
@@ -403,6 +418,11 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
             crate::sidebar::pin(app, *at, &dirs);
             effect
         }
+        (Want::Shelf, _) => {
+            let n = files.len();
+            crate::shelf::add(app, files, n);
+            LINK
+        }
         (Want::Bin, _) => {
             if app.prefs.ask_delete && !crate::shell::sure(app, &files) {
                 return 0;
@@ -425,9 +445,13 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
             }
             let (owner, dir) = (app.hwnd, dir.clone());
             let select = crate::shell::select_made(dir.clone(), Instant::now());
+            let shelf = crate::shelf::dropped(&files, e == MOVE);
             handed_over(d, e, |after| {
-                let after: crate::undo::After = Box::new(move |app, r| {
+                let after: crate::undo::After = Box::new(move |mut app, r| {
                     after(None, r);
+                    if let Some(f) = shelf {
+                        f(app.as_deref_mut(), r);
+                    }
                     select(app, r);
                 });
                 match e {
@@ -512,6 +536,7 @@ fn choices(can: u32) -> Vec<(u32, &'static str)> {
 /// soon as the drop returns) is held until then.
 fn handed_over(d: &IDataObject, e: u32, start: impl FnOnce(crate::undo::After)) -> u32 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    crate::shelf::dropped_here();
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     // What the source may still do: nothing after a move, that one is complete.
     let told = if e == MOVE { 0 } else { e };
@@ -563,6 +588,7 @@ fn end(app: &mut App) {
         let _ = KillTimer(Some(app.hwnd), TIMER);
     }
     panes::each_shown(app, |a| a.drop_hl = None);
+    ST.with(|s| s.borrow_mut().shelf = None);
     app.invalidate();
 }
 
@@ -583,6 +609,7 @@ fn tip(app: Option<&App>, data: Option<&IDataObject>, e: u32, want: &Want) {
         (_, 0) => (DROPIMAGE_INVALID, "", String::new()),
         (Want::Tag(i), _) => (DROPIMAGE_LABEL, "Přidat štítek %1", crate::theme::TAGS[*i].0.to_string()),
         (Want::Pin(_), _) => (DROPIMAGE_LINK, "Přidat do oblíbených", String::new()),
+        (Want::Shelf, _) => (DROPIMAGE_LINK, crate::shelf::PUT, String::new()),
         (Want::Bin, _) => (DROPIMAGE_MOVE, "Přesunout do koše", String::new()),
         (Want::Path(p), COPY) => (DROPIMAGE_COPY, "Kopírovat do %1", place(p)),
         (Want::Path(p), MOVE) => (DROPIMAGE_MOVE, "Přesunout do %1", place(p)),
@@ -665,6 +692,7 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
         Want::Tag(_) if what.files.is_empty() => 0,
         Want::Tag(_) | Want::Pin(_) if allowed & LINK != 0 => LINK,
         Want::Tag(_) | Want::Pin(_) => allowed & COPY,
+        Want::Shelf => for_shelf(&what, allowed),
         Want::Bin if what.renamed || what.files.is_empty() || what.files.iter().any(|f| f.parent().is_none()) => 0,
         Want::Bin => allowed & MOVE,
         Want::Path(p) if crate::fsys::busy(p) => 0,
@@ -814,11 +842,12 @@ fn takes_drops(p: &Path) -> bool {
 /// What is under (x, y): the hit, what a drop there does, and what to highlight (`true` = the
 /// whole folder view rather than one item).
 fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
-    // Where a drop onto `loc` goes. The shelf will take files; duplicates and „Domů“ never do.
+    // Where a drop onto `loc` goes. „Polička“ takes files; duplicates and „Domů“ never do.
     let into = |loc: &Loc| match loc {
         Loc::Folder(p) => Want::Path(p.clone()),
         Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id) => Want::Bin,
         Loc::Shell { id, .. } => Want::Shell(id.clone()),
+        Loc::Shelf => Want::Shelf,
         _ => Want::None,
     };
     // A sheet over the window has the mouse.
@@ -844,6 +873,9 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
     }
     if crate::sidebar::moving() {
         return (Hit::None, Want::None, None);
+    }
+    if let Some(r) = crate::shelfbar::chip(app).filter(|r| r.contains(x, y)) {
+        return (Hit::Shelf(crate::shelfbar::Part::Body), Want::Shelf, Some((r, false)));
     }
     let h = app.hit(x, y);
     match h {
@@ -893,6 +925,7 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
             _ => (Hit::None, Want::None, None),
         },
         Hit::Progress | Hit::ProgressBtn(..) | Hit::ProgressCard => (Hit::None, Want::None, None),
+        Hit::Shelf(_) => (Hit::Shelf(crate::shelfbar::Part::Body), Want::Shelf, app.lay.shelf.map(|r| (r.inset(4.0, 4.0), false))),
         Hit::Empty | Hit::Header(_) => here(),
         _ if app.lay.body.contains(x, y) => here(),
         _ => (Hit::None, Want::None, None),
@@ -1011,16 +1044,16 @@ pub fn right_up() -> bool {
 
 /// `--dev-drop SRC WHERE HOLD_MS drop|leave [--dev-out FILE]`: drives this drop target the way
 /// OLE would (DragEnter, DragOver every 50 ms, Drop or DragLeave) without synthesizing input.
-/// WHERE is `row:N`, `beside:N` (the other pane, `-` its empty part), `tag:N`, `fav:N`, `side:LABEL`, `bin` or `empty`; SRC may name more files, split by `|`, or be `clipboard`
-/// or `zip:ARCHIVE` (what is inside it); `menu:N` instead of `drop` drops with the right button and picks the Nth choice.
-/// `--dev-mods N` holds MK_ keys. Results go to FILE.
-pub fn dev(app: &mut App, args: &[String]) {
+/// WHERE is `row:N`, `beside:N` (the other pane, `-` its empty part), `tag:N`, `fav:N`, `side:LABEL`, `bin`, `shelf` (its bar, or the place for the first file) or `empty`; SRC may name more files, split by `|`, or be `clipboard`,
+/// `shelf` (a drag of its bar) or `zip:ARCHIVE` (what is inside it); `menu:N` instead of `drop` drops with the right button and picks the Nth choice.
+/// `--dev-mods N` holds MK_ keys, `--dev-allow N` is what the source allows (all). Results go to FILE.
+pub fn dev(app: &mut App, args: &[String]) -> String {
     let val = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
-    let Some(i) = args.iter().position(|a| a == "--dev-drop") else { return };
+    let Some(i) = args.iter().position(|a| a == "--dev-drop") else { return String::new() };
     let (Some(src), Some(at), Some(hold), Some(mode)) =
         (args.get(i + 1), args.get(i + 2), args.get(i + 3), args.get(i + 4))
     else {
-        return;
+        return String::new();
     };
     let out = val("--dev-out");
     let mut log = String::new();
@@ -1048,6 +1081,8 @@ pub fn dev(app: &mut App, args: &[String]) {
         // The edge above the N-th favourite, or below the last place.
         let r = crate::sidebar::pin_edge(app, n);
         (r.cx(), r.y)
+    } else if at == "shelf" {
+        app.lay.shelf.map_or((app.lay.status.r() - crate::paint::close_w(app) - 40.0, app.lay.status.cy()), |r| (r.x + 60.0, r.cy()))
     } else {
         let b = app.lay.body;
         (b.cx(), b.b() - 8.0)
@@ -1061,17 +1096,19 @@ pub fn dev(app: &mut App, args: &[String]) {
         let ids: Vec<ShellId> = crate::shellns::list(app.hwnd, &ShellId::parse(zip)?, false).ok()?.into_iter().filter_map(|e| e.shell).collect();
         crate::shellns::ui_object(app.hwnd, &ids)
     };
-    let data = if src == "clipboard" { unsafe { OleGetClipboard() }.ok() } else if let Some(z) = src.strip_prefix("zip:") { inside(z) } else { crate::shell::data_object(app.hwnd, &src.split('|').map(PathBuf::from).collect::<Vec<_>>()) };
+    let data = if src == "clipboard" { unsafe { OleGetClipboard() }.ok() } else if let Some(z) = src.strip_prefix("zip:") { inside(z) } else if src == "shelf" { crate::shell::data_object(app.hwnd, &crate::shelf::paths()) } else { crate::shell::data_object(app.hwnd, &src.split('|').map(PathBuf::from).collect::<Vec<_>>()) };
     let Some(data) = data else {
         log += "no data object\n";
-        if let Some(o) = out { let _ = std::fs::write(o, log); }
-        return;
+        if let Some(o) = out { let _ = std::fs::write(o, &log); }
+        return log;
     };
     let t: IDropTarget = Target { hwnd: app.hwnd.0 as isize }.into();
     let menu = mode.strip_prefix("menu:").and_then(|n| n.parse::<usize>().ok());
     let mods = val("--dev-mods").and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
     let held = MODIFIERKEYS_FLAGS(mods | if menu.is_some() { MK_RBUTTON.0 } else { 1 });
-    let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    let all = val("--dev-allow").and_then(|n| n.parse().ok()).map_or(DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, DROPEFFECT);
+    crate::shelf::drag_begins(src == "shelf");
+    let mut moved = false;
     unsafe {
         let mut e = all;
         let t0 = Instant::now();
@@ -1098,11 +1135,13 @@ pub fn dev(app: &mut App, args: &[String]) {
             let mut e = all;
             let r = t.Drop(&data, MODIFIERKEYS_FLAGS(mods), pt, &mut e);
             log += &format!("drop {:?} effect={}\n", r.is_ok(), e.0);
+            moved = e.contains(DROPEFFECT_MOVE);
         } else {
             let _ = t.DragLeave();
             log += "leave\n";
         }
     }
+    crate::shelf::drag_ends(&data, moved || crate::shell::moved_away(&data));
     log += &format!("hl after={:?}\n", app.drop_hl);
     if at.starts_with("tag:") {
         let sp = [PathBuf::from(src)];
@@ -1110,8 +1149,9 @@ pub fn dev(app: &mut App, args: &[String]) {
         crate::tags::clear(&sp); // dev runs must not leave tags behind
     }
     if let Some(o) = out {
-        let _ = std::fs::write(o, log);
+        let _ = std::fs::write(o, &log);
     }
+    log
 }
 
 #[cfg(test)]
@@ -1203,6 +1243,117 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Onto the shelf's bar, whichever pane it lies under: files are only noted there.
+    #[test]
+    fn the_bar_of_the_shelf_takes_files_as_a_link() {
+        let (mut app, d) = panes::tests::real("drop-shelf");
+        let (first, more) = (d.join("a").join("a0.txt"), d.join("b").join("b0.txt"));
+        crate::shelf::add(&mut app, vec![first.clone()], 1);
+        let bar = app.lay.shelf.unwrap();
+        let mut at = |x: f32, files: &[&Path], other: bool, keys: u32, allowed: u32| {
+            ST.with(|s| *s.borrow_mut() = State { what: What { files: Rc::new(files.iter().map(|p| p.to_path_buf()).collect()), other, ..Default::default() }, ..Default::default() });
+            let e = over(&mut app, keys, &POINTL { x: x as i32, y: bar.cy() as i32 }, allowed);
+            let want = ST.with(|s| s.borrow().cur.as_ref().unwrap().want.clone());
+            assert_eq!(want, Want::Shelf);
+            let lit = [app.drop_hl, panes::beside(&mut app, |a| a.drop_hl).unwrap()].into_iter().flatten().count();
+            assert_eq!(lit, (e != 0) as usize);
+            e
+        };
+        let all = COPY | MOVE | LINK;
+        for x in [bar.x + 5.0, bar.r() - 5.0] {
+            for keys in [0, MK_CONTROL.0, MK_SHIFT.0, MK_RBUTTON.0] {
+                assert_eq!(at(x, &[&more], false, keys, all), LINK);
+            }
+            // Its source would have to let go of the file, or there is none: the no-drop sign.
+            assert_eq!(at(x, &[&more], false, 0, COPY | MOVE), 0);
+            assert_eq!(at(x, &[], true, 0, all), 0);
+            assert_eq!(at(x, &[Path::new(r"Q:")], false, 0, all), 0);
+            crate::shelf::drag_begins(true);
+            assert_eq!(at(x, &[&first], false, 0, all), 0, "its own");
+            crate::shelf::drag_begins(false);
+        }
+        // The drop itself, by the right button too: no menu, nothing is copied.
+        let _ = unsafe { OleInitialize(None) };
+        let data = crate::shell::data_object(HWND::default(), &[first.clone(), more.clone()]).unwrap();
+        let cur = Cur { pane: 0, hit: Hit::Empty, want: Want::Shelf, inner: None, since: Instant::now(), sprung: false };
+        assert_eq!(drop_here(&mut app, cur, &data, &What::of(&data), MK_RBUTTON.0, &POINTL::default(), LINK, all), LINK);
+        assert_eq!((crate::shelf::paths(), first.exists(), more.exists()), (vec![crate::shell::long_form(&first), crate::shell::long_form(&more)], true, true));
+        ST.with(|s| *s.borrow_mut() = State::default());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// While the shelf is empty there is a place for the first file where the count is, only as long
+    /// as something it takes is over the window; the rest of the bottom bar stays.
+    #[test]
+    fn the_first_file_is_dropped_in_place_of_the_count() {
+        let _ = unsafe { OleInitialize(None) };
+        let (mut app, d) = panes::tests::real("drop-chip");
+        let file = d.join("a").join("a0.txt");
+        let data = crate::shell::data_object(HWND::default(), &[file.clone()]).unwrap();
+        let chip = |app: &App| crate::shelfbar::chip(app);
+        let bar = |app: &App| {
+            let b = crate::paint::bar_slots(app);
+            (b.path_end, b.count, b.slider, b.close, crate::paint::crumb_layout(app).iter().map(|c| c.0).collect::<Vec<_>>())
+        };
+        let all = COPY | MOVE | LINK;
+        let offer = |allowed: u32| ST.with(|s| *s.borrow_mut() = State { shelf: (for_shelf(&What::of(&data), allowed) != 0).then_some(0), what: What::of(&data), ..Default::default() });
+        for w in [900.0, 1120.0, 2400.0] {
+            app.w = w;
+            app.relayout();
+            let was = bar(&app);
+            offer(COPY | MOVE);
+            assert_eq!(chip(&app), None, "{w}");
+            offer(all);
+            let (r, s) = (chip(&app), app.lay.status);
+            // Over the path never: a short count and a long path leave no room.
+            assert!(r.is_some() || w < 2400.0, "{w}");
+            assert!(r.is_none_or(|r| r.x > was.4.last().unwrap().r() && r.r() <= was.1.r() && r.y >= s.y && r.b() <= s.b()), "{w}: {r:?}");
+            assert_eq!(panes::beside(&mut app, |a| chip(a)), Some(None), "{w}: only in the pane in use");
+            assert_eq!(bar(&app), was, "{w}");
+        }
+        let r = chip(&app).unwrap();
+        assert_eq!((over(&mut app, MK_CONTROL.0, &POINTL { x: r.cx() as i32, y: r.cy() as i32 }, all), app.drop_hl), (LINK, Some((r, false))));
+        let cur = ST.with(|s| s.borrow_mut().cur.take()).unwrap();
+        end(&mut app);
+        assert_eq!(chip(&app), None);
+        // An operation's progress goes before it, in the bar where that is: the right one.
+        crate::progress::fake("run:42");
+        offer(all);
+        assert!(chip(&app).is_some());
+        panes::activate(&mut app);
+        assert_eq!(chip(&app), None);
+        assert_eq!(drop_here(&mut app, cur, &data, &What::of(&data), 0, &POINTL::default(), LINK, all), LINK);
+        assert_eq!((crate::shelf::count(), app.lay.shelf.is_some(), file.exists()), (1, true, true));
+        ST.with(|s| *s.borrow_mut() = State::default());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The shelf's things dragged into a folder of fm's own: what was moved leaves the shelf and is
+    /// back with the undo, what was copied stays. A drag from elsewhere only moves the item along.
+    #[test]
+    fn a_drag_from_the_shelf_takes_off_what_was_moved() {
+        let o = Own::new("shelf");
+        let to = o.0.join("cil");
+        let mut app = offscreen();
+        let all = [o.file(r"a\1.txt"), o.file(r"a\2.txt")];
+        crate::shelf::add(&mut app, all.to_vec(), 2);
+        let mut go = |shelf: bool, e: u32| {
+            let d = crate::shell::data_object(HWND::default(), &crate::shelf::paths()).unwrap();
+            crate::shelf::drag_begins(shelf);
+            dropped(&mut app, &d, &to, e);
+            crate::shelf::drag_ends(&d, crate::shell::moved_away(&d));
+            let after = crate::shelf::paths();
+            crate::undo::undo(&mut app);
+            assert_eq!(crate::shelf::paths(), all);
+            assert!(!crate::shelf::running() && !crate::shelf::dragging());
+            after
+        };
+        assert_eq!(go(true, COPY), all);
+        assert_eq!(go(true, LINK), all);
+        assert_eq!(go(true, MOVE), [] as [PathBuf; 0]);
+        assert_eq!(go(false, MOVE), [to.join("1.txt"), to.join("2.txt")]);
+    }
+
     /// Where a drop on a row goes, by the place and by what the row is.
     #[test]
     fn rows_of_shell_places_take_drops_by_their_kind() {
@@ -1238,12 +1389,12 @@ mod tests {
             for (name, is_dir) in [("in", true), ("a.zip", false), ("a.txt", false)] {
                 let p = dir.join(name);
                 (app.tab_mut().entries[0].is_dir, app.tab_mut().entries[0].full) = (is_dir, Some(p.clone()));
-                let want = if is_dir { Want::Path(p) } else if name == "a.zip" && loc == Loc::Shelf { Want::Item(p) } else { Want::None };
+                let want = if is_dir { Want::Path(p) } else if loc != Loc::Shelf { Want::None } else if name == "a.zip" { Want::Item(p) } else { Want::Shelf };
                 assert_eq!(on_row(&app), want, "{loc:?} {name}");
             }
         }
         // Beside an open folder, as a column to the left: the same.
-        for (loc, empty) in [(Loc::Home, Want::None), (Loc::Shelf, Want::None), (crate::shellns::recycle_bin().unwrap(), Want::Bin), (Loc::Folder(dir.clone()), Want::Path(dir.clone()))] {
+        for (loc, empty) in [(Loc::Home, Want::None), (Loc::Shelf, Want::Shelf), (crate::shellns::recycle_bin().unwrap(), Want::Bin), (Loc::Folder(dir.clone()), Want::Path(dir.clone()))] {
             app.tab_mut().loc = loc.clone();
             app.tab_mut().view = View::Columns;
             (app.tab_mut().entries[0].is_dir, app.tab_mut().entries[0].full) = (true, Some(dir.join("in")));

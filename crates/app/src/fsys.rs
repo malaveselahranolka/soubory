@@ -166,7 +166,12 @@ pub struct Entry {
 impl Entry {
     /// Files always; a folder once the index has reported it (or when it carries a size).
     pub fn size_known(&self) -> bool {
-        !self.is_dir || self.sized || self.size > 0
+        !self.missing() && (!self.is_dir || self.sized || self.size > 0)
+    }
+    /// A row of [`entries_kept`] with nothing at its path now: its drive may be unplugged. (No item
+    /// on a disk is without attributes, and only folders are `sized`.)
+    pub fn missing(&self) -> bool {
+        self.attrs == 0 && self.sized
     }
     pub fn ext(&self) -> &str {
         if self.is_dir {
@@ -274,10 +279,26 @@ pub fn entry_of(p: &Path) -> Option<Entry> {
 /// does not answer within ANSWER_FOR gives what it said last time (at worst just the names).
 /// When it answers after all and that changes the list, WM_APP_KNOWN (KNOWN_ITEMS) tells.
 pub fn entries_of(paths: Vec<PathBuf>) -> Vec<Entry> {
+    seen_of(paths).into_iter().filter_map(|(p, s)| match s {
+        Some(Seen::There(e)) => Some(e),
+        Some(Seen::Gone) => None,
+        _ => Some(bare_entry(&p)),
+    }).collect()
+}
+
+/// The same for a list that loses nothing by itself: what is not there, or does not answer, stays as
+/// a row that says so ([`Entry::missing`]).
+pub fn entries_kept(paths: Vec<PathBuf>) -> Vec<Entry> {
+    seen_of(paths).into_iter().map(|(p, s)| if let Some(Seen::There(e)) = s { e } else { Entry { sized: true, ..bare_entry(&p) } }).collect()
+}
+
+/// Drives and shares being asked, since when: a dead server is not asked by a second thread meanwhile.
+static ASKING: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// What is known of each path after the wait.
+fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
     const ANSWER_FOR: Duration = Duration::from_secs(2);
     static LAST: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
-    // Drives and shares being asked: a dead server is not asked by a second thread meanwhile.
-    static ASKING: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for p in &paths {
         groups.entry(root_key(p).unwrap_or_default()).or_default().push(p.clone());
@@ -285,15 +306,29 @@ pub fn entries_of(paths: Vec<PathBuf>) -> Vec<Entry> {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let late = Arc::new(Mutex::new(false));
     for (key, group) in groups {
-        {
+        // Another list asks there now: this one after it, unless that one waits for a dead server.
+        // Then what was known last has to do.
+        let free = |key: &String| {
             let mut asking = ASKING.lock().unwrap();
-            if asking.contains(&key) {
-                continue;
+            let since = asking.iter().find(|a| a.0 == *key).map(|a| a.1);
+            if since.is_none() {
+                asking.push((key.clone(), Instant::now()));
             }
-            asking.push(key.clone());
+            since
+        };
+        let mut taken = free(&key);
+        if taken.is_some_and(|t| t.elapsed() >= ANSWER_FOR) {
+            continue;
         }
         let (tx, late) = (tx.clone(), late.clone());
         std::thread::spawn(move || {
+            while let Some(since) = taken {
+                if since.elapsed() >= ANSWER_FOR {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                taken = free(&key);
+            }
             let mut news = false;
             for p in group {
                 let seen = see(&p);
@@ -307,7 +342,7 @@ pub fn entries_of(paths: Vec<PathBuf>) -> Vec<Entry> {
                 news = true;
                 last.insert(p, seen);
             }
-            ASKING.lock().unwrap().retain(|k| *k != key);
+            ASKING.lock().unwrap().retain(|a| a.0 != key);
             // Done and "too late" are told apart under one lock, so no news falls in between.
             let too_late = late.lock().unwrap();
             drop(tx);
@@ -322,12 +357,10 @@ pub fn entries_of(paths: Vec<PathBuf>) -> Vec<Entry> {
         *late.lock().unwrap() = true;
     }
     let last = LAST.lock().unwrap();
-    let entry = |p: PathBuf| match last.get(&p) {
-        Some(Seen::There(e)) => Some(e.clone()),
-        Some(Seen::Gone) => None,
-        _ => Some(bare_entry(&p)),
-    };
-    paths.into_iter().filter_map(entry).collect()
+    paths.into_iter().map(|p| {
+        let seen = last.get(&p).cloned();
+        (p, seen)
+    }).collect()
 }
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -555,6 +588,9 @@ thread_local! {
 
 /// Localized type name ("Dokument PDF", "Složka souborů"), cached per extension.
 pub fn kind_name(e: &Entry) -> String {
+    if e.missing() {
+        return "Nenalezeno".into();
+    }
     let key = if e.is_dir {
         "\u{1}dir".to_string()
     } else {
@@ -2184,6 +2220,27 @@ mod tests {
         let e = entry_of(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(e.is_dir && e.size == 0 && !e.size_known());
+    }
+
+    /// Two lists ask the same drive at once (the shelf in two windows): the second one asks after the
+    /// first and gets its own answers. One that does not answer is not waited for again.
+    #[test]
+    fn a_drive_asked_by_another_list_is_asked_after_it() {
+        let f = std::env::temp_dir().join(format!("fm-asked-{}.txt", std::process::id()));
+        std::fs::write(&f, "x").unwrap();
+        let key = root_key(&f).unwrap();
+        ASKING.lock().unwrap().push((key.clone(), Instant::now()));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            ASKING.lock().unwrap().retain(|a| a.0 != key);
+        });
+        assert!(!entries_kept(vec![f.clone()])[0].missing());
+        std::fs::remove_file(&f).unwrap();
+        ASKING.lock().unwrap().push((r"Q:\".into(), Instant::now() - Duration::from_secs(60)));
+        let t = Instant::now();
+        assert!(entries_kept(vec![PathBuf::from(r"Q:\nic\a.txt")])[0].missing());
+        assert!(t.elapsed() < Duration::from_millis(1500));
+        ASKING.lock().unwrap().retain(|a| a.0 != r"Q:\");
     }
 
     /// A folder whose desktop.ini names it: shown and sorted by that name, opened by its own.

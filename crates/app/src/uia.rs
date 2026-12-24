@@ -106,6 +106,8 @@ enum Kind {
     /// The panel of running file operations, and one of them (its number).
     Progress,
     Op(u64),
+    /// The bar of the shelf; what is in it are `Button(Hit::Shelf(_))`.
+    Shelf,
 }
 
 /// What each of two panes has for itself. All else belongs to the window and speaks of the pane in use.
@@ -215,6 +217,9 @@ fn top_level(app: &App) -> Vec<(Kind, bool)> {
     if app.progress_open {
         v.push((Kind::Progress, false));
     }
+    if app.lay.shelf.is_some() {
+        v.push((Kind::Shelf, false));
+    }
     v
 }
 
@@ -251,6 +256,7 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
         }
         Kind::Progress => crate::progress::view::controls(app),
         Kind::PickBar => crate::pick::buttons(app).into_iter().map(Hit::Pick).collect(),
+        Kind::Shelf => crate::shelfbar::parts(app).into_iter().map(|p| Hit::Shelf(p.0)).collect(),
         Kind::Palette => (0..crate::palette::rows(app).len()).map(Hit::Palette).collect(),
         Kind::Batch => crate::batch::controls(app).into_iter().map(|c| Hit::Batch(c.0)).collect(),
         _ => Vec::new(),
@@ -279,6 +285,7 @@ fn bar_of(h: Hit) -> Kind {
         Hit::IconSlider | Hit::Progress | Hit::PaneClose(_) => Kind::Status,
         Hit::ProgressBtn(..) => Kind::Progress,
         Hit::Pick(_) => Kind::PickBar,
+        Hit::Shelf(_) => Kind::Shelf,
         Hit::Palette(_) => Kind::Palette,
         Hit::Batch(_) => Kind::Batch,
         _ => Kind::Toolbar,
@@ -321,6 +328,7 @@ fn resolve(app: &App, k: &Kind) -> Option<Kind> {
         Kind::Sidebar if !app.sidebar_on => None,
         Kind::PickBar if app.pick.is_none() => None,
         Kind::Progress if !app.progress_open => None,
+        Kind::Shelf if app.lay.shelf.is_none() => None,
         Kind::Op(id) => operation(app, *id).map(|_| k.clone()),
         Kind::Part(..) => shown_parts(app).contains(k).then(|| k.clone()),
         Kind::Settings if app.settings.is_none() => None,
@@ -459,6 +467,7 @@ pub fn button_name(app: &App, h: Hit) -> String {
         Hit::IconSlider => "Velikost ikon",
         Hit::PaneClose(_) => "Zavřít panel",
         Hit::Pick(k) => return crate::pick::button_name(app, k),
+        Hit::Shelf(p) => crate::shelfbar::label(p),
         Hit::Progress => return format!("Průběh operací: {}", crate::progress::strip().map(|s| s.text).unwrap_or_default()),
         // Which operation: "Zrušit" alone says little to who does not see the row.
         Hit::ProgressBtn(id, what) => return format!("{}: {}", what.label(), operation(app, id).map(|r| r.1.title).unwrap_or_default()),
@@ -515,6 +524,7 @@ fn button_enabled(app: &App, h: Hit) -> bool {
         Hit::Fwd => app.tab().hist.can_forward(),
         Hit::Up => app.can_up(),
         Hit::Pick(k) => crate::pick::button_enabled(app, k),
+        Hit::Shelf(p) => crate::shelfbar::enabled(app, p),
         Hit::Scope(k) => pill(app, k).is_some_and(|p| p.2),
         _ => true,
     }
@@ -557,6 +567,7 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
         Kind::Settings => crate::settings::card(app),
         Kind::Setting(c) => setting(app, *c).map_or(Rect::default(), |e| e.2),
         Kind::PickBar => l.pick.unwrap_or_default(),
+        Kind::Shelf => l.shelf.unwrap_or_default(),
         Kind::Suggest => crate::suggest::rects(app).map(|r| r.0).unwrap_or_default(),
         Kind::Progress => crate::progress::view::panel_rect(app).unwrap_or_default(),
         Kind::Op(id) => operation(app, *id).map(|r| r.0).unwrap_or_default(),
@@ -671,9 +682,11 @@ fn runtime_id(k: &Kind, right: bool) -> Vec<i32> {
         Kind::Progress => (22, 0),
         Kind::Op(id) => (23, *id as i32),
         Kind::Part(p, of) => (24 + parts::id(*p)[0], parts::id(*p)[1] ^ (*of as i32) << 16),
+        Kind::Shelf => (26, 0),
     };
     let mut v = vec![UiaAppendRuntimeId as i32, tag, id];
-    v.extend(right.then_some(1));
+    // What is the window's is one element, whichever pane it was reached from.
+    v.extend((right && paned(k)).then_some(1));
     v
 }
 
@@ -945,6 +958,8 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::PickBar, UIA_NamePropertyId) => VARIANT::from("Výběr souboru"),
             (Kind::Progress, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Progress, UIA_NamePropertyId) => VARIANT::from("Průběh operací"),
+            (Kind::Shelf, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
+            (Kind::Shelf, UIA_NamePropertyId) => VARIANT::from(crate::shelfbar::full_text().as_str()),
             (Kind::Op(_), UIA_ControlTypePropertyId) => control(UIA_ProgressBarControlTypeId),
             (Kind::Op(n), UIA_NamePropertyId) => VARIANT::from(operation(app, *n).map(|r| format!("{} {}", r.1.title, r.1.place)).unwrap_or_default().trim_end()),
             (Kind::Op(n), UIA_HelpTextPropertyId) => VARIANT::from(operation(app, *n).map(|r| r.1.detail).unwrap_or_default().as_str()),
@@ -1604,6 +1619,8 @@ struct Seen {
     page: Option<String>,
     /// The panel of file operations is open, and how many tenths of each are done.
     progress: (bool, Vec<(u64, u32)>),
+    /// How many things the bar of the shelf says there are; 0 without one.
+    shelf: usize,
 }
 
 thread_local! {
@@ -1633,6 +1650,7 @@ fn seen(app: &mut App) -> Seen {
         tree: app.tree.stamp,
         page: Some(app.pane.status()).filter(|s| !s.is_empty() && app.focus == Focus::Bar(Hit::Preview(Part::Doc))),
         progress: (app.progress_open, crate::progress::view::shown_rows(app).iter().filter_map(|r| Some((r.1.id, crate::progress::percent(r.1.part?) / 10))).collect()),
+        shelf: app.lay.shelf.map_or(0, |_| crate::shelf::count()),
     }
 }
 
@@ -1704,6 +1722,14 @@ pub fn after_paint(app: &mut App) {
             }
         }
         let say = |text: &str, kind| notify(hwnd, panes::is_right(app), text, kind);
+        if (prev.shelf > 0) != (now.shelf > 0) {
+            let _ = UiaRaiseStructureChangedEvent(&root(hwnd), StructureChangeType_ChildrenInvalidated, std::ptr::null_mut(), 0);
+        }
+        // All windows have the bar, the one in front speaks. A note of the same moment says more and
+        // comes after it.
+        if prev.shelf != now.shelf && app.active {
+            say(&crate::shelfbar::count_text(), NotificationKind_Other);
+        }
         if let Some(n) = now.note.as_ref().filter(|_| prev.note != now.note) {
             say(&n.text, if n.bad { NotificationKind_ActionAborted } else { NotificationKind_ActionCompleted });
         }
@@ -1836,6 +1862,42 @@ mod tests {
         assert_eq!(percent_done(&app, id), 42.0);
         crate::progress::view::close(&mut app);
         assert_eq!(resolve(&app, &there[0]), None);
+    }
+
+    /// The bar of the shelf is the window's: one group with its buttons, the same from both panes.
+    #[test]
+    fn the_shelf_is_a_group_with_its_buttons() {
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        let (mut app, d) = panes::tests::real("uia-shelf");
+        assert!(!top_level(&app).iter().any(|k| k.0 == Kind::Shelf) && resolve(&app, &Kind::Shelf).is_none());
+        let files: Vec<_> = (0..3).map(|i| d.join("a").join(format!("a{i}.txt"))).collect();
+        crate::shelf::add(&mut app, files, 3);
+        assert_eq!(top_level(&app).last(), Some(&(Kind::Shelf, false)));
+        assert_eq!(crate::shelfbar::full_text(), "Polička: 3 položky, a0.txt, a1.txt, a2.txt");
+        for right in [false, true] {
+            let k = panes::half(&app, right).unwrap();
+            let look = panes::look(&mut app, k);
+            let mut v = Vec::new();
+            let mut at = first_child(&look, &Kind::Shelf, false);
+            while let Some(Kind::Button(h)) = at {
+                let k = Kind::Button(h);
+                assert_eq!((resolve(&look, &k).as_ref(), parent(&k)), (Some(&k), Some(Kind::Shelf)));
+                assert!(rect_of(&look, &k).w > 0.0 && button_enabled(&look, h) && button_type(&look, h) == UIA_ButtonControlTypeId);
+                assert_eq!(runtime_id(&k, true), runtime_id(&k, false));
+                v.push(button_name(&look, h));
+                at = sibling(&look, &k, true);
+            }
+            assert_eq!(v, ["Zobrazit poličku", "Kopírovat sem", "Přesunout sem", "Další možnosti poličky", "Vyprázdnit poličku"]);
+        }
+        // Asked of the element, it goes to the pane in use.
+        act(&mut app, LPARAM(Box::into_raw(Box::new((true, Action::Invoke(Kind::Button(Hit::Shelf(crate::shelfbar::Part::Body)))))) as isize));
+        assert_eq!((app.cur, &app.tab().loc), (0, &crate::app::Loc::Shelf));
+        assert!(!button_enabled(&app, Hit::Shelf(crate::shelfbar::Part::Copy)));
+        app.tab_mut().sel.select_all();
+        crate::shelf::remove_selection(&mut app);
+        assert_eq!(resolve(&app, &Kind::Shelf), None);
+        assert_eq!(crate::shelfbar::count_text(), "Polička je prázdná");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

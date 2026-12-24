@@ -2,6 +2,7 @@
 use super::*;
 use crate::panes;
 use crate::placebar::Above;
+use crate::shelfbar::Part;
 
 impl App {
     pub fn hit(&self, x: f32, y: f32) -> Hit {
@@ -32,6 +33,9 @@ impl App {
         }
         if l.pick.is_some_and(|b| b.contains(x, y)) {
             return crate::pick::hit(self, x, y);
+        }
+        if let Some(h) = crate::shelfbar::hit(self, x, y) {
+            return h;
         }
         if l.toolbar.contains(x, y) {
             if l.sidebar_btn.contains(x, y) {
@@ -149,8 +153,12 @@ impl App {
                     self.mouse_move(x, y);
                 } else {
                     self.drag = Drag::None;
-                    let Some(i) = self.tab().sel.focus else { return };
-                    crate::shell::drag_out(self, i);
+                    if self.pressed == Hit::Shelf(Part::Body) {
+                        crate::shell::drag_shelf(self);
+                    } else {
+                        let Some(i) = self.tab().sel.focus else { return };
+                        crate::shell::drag_out(self, i);
+                    }
                     // The modal drag loop ate the button-up.
                     self.pressed = Hit::None;
                     self.flush_deferred();
@@ -267,6 +275,7 @@ impl App {
                 }
             }
             Hit::PaneResize => self.drag = Drag::Panes { grab: x - self.lay.divider.unwrap_or_default().cx(), was: self.prefs.split },
+            Hit::Shelf(Part::Body) => self.drag = Drag::Pending { at: (x, y), band: None, up: Release::Nothing },
             Hit::Preview(_) => {
                 self.pane.down(x, y);
                 self.drag = Drag::Preview;
@@ -425,6 +434,7 @@ impl App {
         }
         if !self.guest {
             crate::bg::flush(self);
+            crate::shelf::lay_out(self);
             panes::catch_up(self);
         }
         crate::search::replay(self);
@@ -503,6 +513,7 @@ impl App {
             Hit::Note => self.status_note = None,
             Hit::Progress => crate::progress::view::toggle(self),
             Hit::ProgressBtn(id, what) => crate::progress::view::press(self, id, what),
+            Hit::Shelf(p) => crate::shelfbar::click(self, p),
             _ => {}
         }
         self.invalidate();
@@ -586,6 +597,7 @@ impl App {
                 crate::shell::background_menu(self, screen);
             }
             Hit::SideRow(i) => crate::shell::sidebar_menu(self, i, screen),
+            Hit::Shelf(_) => crate::shell::shelf_menu(self, screen),
             Hit::Tab(i) | Hit::TabClose(i) => crate::tabs::menu(self, Some(i), screen),
             Hit::NewTab | Hit::TabList => crate::tabs::menu(self, None, screen),
             h @ (Hit::Back | Hit::Fwd) => crate::tabs::history_menu(self, h == Hit::Back),
@@ -763,6 +775,8 @@ impl App {
             (VK_K, true, false, false) => crate::palette::open(self),
             (VK_K, true, true, false) => panes::send(self, false),
             (VK_M, true, true, false) => panes::send(self, true),
+            (VK_O, true, true, false) => crate::shelf::add_selection(self),
+            (VK_V, true, true, false) => crate::shelf::put_here(self, false),
             (VK_OEM_COMMA, true, false, false) => crate::settings::open(self),
             (VK_F5, false, false, false) | (VK_R, true, false, false) => {
                 self.ask_again();

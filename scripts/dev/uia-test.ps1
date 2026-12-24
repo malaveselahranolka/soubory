@@ -284,6 +284,20 @@ try {
     $strip.GetCurrentPattern($Fold).Collapse(); Start-Sleep -Milliseconds 500
     Check 'panel is closed' ($null -eq (Named $r $CT::Group 'Průběh operací'))
   }
+  Other @('--dev-keys', 'size:1100:700,wait:300,shelve:1,wait:300') {
+    param($r)
+    $bar = Named $r $CT::Group 'Polička: *'; $c = @(Kids $bar)
+    "  shelf: '$($bar.Current.Name)' " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)'" }) -join ', ')
+    Check 'shelf with its buttons' ($bar.Current.Name -match '^Polička: 1 položka, .' -and ($c.Current.Name -join ',') -eq 'Zobrazit poličku,Kopírovat sem,Přesunout sem,Další možnosti poličky,Vyprázdnit poličku' -and $c[1].Current.IsEnabled)
+    $c[0].GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 800
+    $l = Named $r $CT::List 'Polička'; $rows = @(Kids $l | Where-Object { $_.Current.ControlType -eq $CT::ListItem })
+    Check 'the shelf opens' ($rows.Count -eq 1)
+    Check 'nowhere to copy to' (-not $c[1].Current.IsEnabled -and -not $c[2].Current.IsEnabled)
+    $c[3].SetFocus(); Start-Sleep -Milliseconds 300
+    Check 'focus in the shelf bar' ($c[3].Current.HasKeyboardFocus)
+    $c[4].GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 800
+    Check 'an empty shelf has no bar' ($null -eq (Named $r $CT::Group 'Polička: *'))
+  }
   # 11. Two panes: this folder on the left, the one inside it on the right and in use.
   Other @('--dev-keys', "size:1100:700,wait:300,edit:ctrl+shift+d,wait:500,go:$d\$folderName,wait:3000") {
     param($r)

@@ -123,8 +123,8 @@ pub fn delete(app: &mut App, permanent: bool) {
         // Only what is ticked goes, through a door of its own that keeps one copy.
         (Loc::Duplicates(_), false) => return app.fail("Nejdřív označte, co se má přesunout do koše (Insert)."),
         (Loc::Duplicates(_), true) => return app.fail("Odsud jdou soubory jen do koše."),
-        // The key takes things off the shelf and never touches the file. (There is no shelf yet.)
-        (Loc::Shelf, false) => return,
+        // The key takes things off the shelf and never touches the file.
+        (Loc::Shelf, false) => return crate::shelf::remove_selection(app),
         (Loc::Shelf, true) => return app.fail("Klávesy Shift+Delete tu nic neodstraňují. Soubor smažete příkazem Přesunout do koše v nabídce."),
         _ => {}
     }
@@ -533,3 +533,6 @@ pub fn listed(app: &mut App) {
 #[cfg(test)]
 #[path = "fileops_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "shelf_tests.rs"]
+mod shelf_tests;

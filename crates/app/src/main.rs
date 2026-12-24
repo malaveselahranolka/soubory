@@ -67,6 +67,8 @@ mod render;
 mod scroll;
 mod search;
 mod sel;
+mod shelf;
+mod shelfbar;
 mod session;
 mod settings;
 mod share;
