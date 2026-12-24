@@ -1,5 +1,6 @@
-//! What is inside a file, for Quick Look and the preview pane: pictures and text are read by a
-//! small pool, everything else goes to the file type's Windows preview handler (PDF, Office, …).
+//! What is inside a file, for Quick Look and the preview pane. A type has one or more ways to be
+//! shown ([`ways`]): fm's own readers, a small pool, and the type's Windows preview handler. When
+//! one fails the next one starts by itself, and only when none is left it is said why.
 //!
 //! A handler is someone else's code. It runs out of process (prevhost), is driven by a thread of
 //! its own (`Host`), and starts in a hidden window that no fm window knows about; only a finished
@@ -10,6 +11,8 @@ use crate::fsys::{self, Entry, wide};
 use crate::flow::{Doc, Flow, Look, Para, Piece};
 use crate::geom::Rect;
 use crate::gfx::Canvas;
+use crate::pdf::Pages;
+use crate::player::Player;
 use crate::pool::Pool;
 use crate::scroll::{self, Area, Bar};
 use crate::theme::{Color, Theme};
@@ -58,6 +61,8 @@ pub enum Content {
     Image { w: u32, h: u32, data: Vec<u8> },
     /// Text, tables, a listing or pages, on their way to [`Preview::flow`].
     Flow(Doc),
+    /// Video or sound; the player is made when it is to play.
+    Media,
     Handler,
     /// No preview for this type, or it failed.
     Icon,
@@ -66,13 +71,27 @@ pub enum Content {
     Stuck,
     /// Marked as coming from the internet: another program's handler does not get it.
     Internet,
+    /// Why it cannot be shown, a whole sentence.
+    Cannot(String),
+}
+
+impl Content {
+    /// For a way that failed: how much its reason says. fm's own reader knows best.
+    fn failed(&self) -> Option<u8> {
+        match self {
+            Content::Cannot(_) => Some(3),
+            Content::Internet => Some(2),
+            Content::Stuck => Some(1),
+            Content::Icon => Some(0),
+            _ => None,
+        }
+    }
 }
 
 /// What a reader found: the content, and what to say about it next to the kind and the size
 /// („strana 3 z 12“, „4 složky, 120 souborů“).
 pub struct Made {
     pub content: Content,
-    #[allow(dead_code)] // Shown from step 2 on.
     pub note: String,
 }
 
@@ -131,47 +150,76 @@ pub enum Value {
     Range { at: f64, max: f64, step: f64, text: String },
 }
 
-pub const INTERNET: &str = "Soubor je z internetu, náhled se proto neotevírá. Odblokujete ho ve Vlastnostech.";
+const INTERNET: &str = "Soubor je z internetu, náhled se proto neotevírá. Odblokujete ho ve Vlastnostech.";
+const STUCK: &str = "Náhled neodpovídá. Soubor můžete otevřít v jeho programu.";
+const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
+const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
 
-/// What a file is previewed with, by its type alone.
+/// A way to show what is in a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
-    Cloud,
-    Image,
+enum Way {
+    Folder,
+    Picture,
+    Player,
+    Archive,
     Text,
-    Handler(GUID),
-    Stuck,
-    None,
+    Pdf,
+    /// The type's Windows preview handler, another program's code.
+    Handler,
+    /// fm's simplified reading of Office and OpenDocument files.
+    Office,
+    /// Windows' text filter, for the old Office formats.
+    Filter,
+}
+
+/// How a file can be shown, by its type and size alone; the best way comes first.
+fn ways(e: &Entry) -> Vec<Way> {
+    let ext = e.ext().to_ascii_lowercase();
+    if e.is_placeholder() || (e.full.is_none() && e.shell.is_some()) {
+        return Vec::new();
+    }
+    match ext.as_str() {
+        _ if e.is_dir => vec![Way::Folder],
+        x if is_image(x) => vec![Way::Picture],
+        // TypeScript or a video stream; what is not text is refused by the reader.
+        "ts" => vec![Way::Text, Way::Player],
+        x if is_media(x) => vec![Way::Player],
+        x if is_archive(x) => vec![Way::Archive],
+        x if is_text(x) => vec![Way::Text],
+        "" if e.size < 64 * 1024 => vec![Way::Text],
+        "" => Vec::new(),
+        "pdf" => vec![Way::Pdf, Way::Handler],
+        // An installed handler shows the real layout, fm's own reading is simplified.
+        "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" | "odt" | "ods" | "odp" => vec![Way::Handler, Way::Office],
+        "doc" | "dot" | "xls" | "ppt" | "pps" | "rtf" => vec![Way::Handler, Way::Filter],
+        _ => vec![Way::Handler],
+    }
+}
+
+/// Text to read, for which Quick Look takes the shape of a page.
+pub fn reads(e: &Entry) -> bool {
+    ways(e).iter().any(|w| matches!(w, Way::Text | Way::Pdf | Way::Office | Way::Filter))
+}
+
+fn is_media(ext: &str) -> bool {
+    use crate::fileicons::{Cat, category};
+    // Playlists name other files and servers, MIDI has no sound of its own.
+    matches!(category(ext, ""), Cat::Audio | Cat::Video) && !matches!(ext, "m3u" | "m3u8" | "pls" | "mid" | "midi")
+}
+
+fn is_archive(ext: &str) -> bool {
+    matches!(ext, "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "cab" | "jar" | "war" | "apk" | "aab" | "nupkg" | "whl")
 }
 
 pub fn is_text(ext: &str) -> bool {
     matches!(
         ext,
-        "txt" | "md" | "markdown" | "log" | "ini" | "cfg" | "conf" | "toml" | "yaml" | "yml" | "json" | "jsonc" | "xml" | "csv" | "tsv" | "rs" | "c" | "h" | "cpp" | "hpp" | "cs" | "java" | "kt" | "go" | "py" | "rb" | "php" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "css" | "scss" | "less" | "html" | "htm" | "vue" | "svelte" | "sh" | "bash" | "ps1" | "psm1" | "bat" | "cmd" | "sql" | "lua" | "swift" | "dart" | "gitignore" | "editorconfig" | "env" | "reg" | "srt" | "vtt" | "nfo" | "properties" | "gradle" | "lock"
+        "txt" | "md" | "markdown" | "log" | "ini" | "cfg" | "conf" | "toml" | "yaml" | "yml" | "json" | "jsonc" | "xml" | "csv" | "tsv" | "rs" | "c" | "h" | "cpp" | "hpp" | "cs" | "java" | "kt" | "go" | "py" | "rb" | "php" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "css" | "scss" | "less" | "html" | "htm" | "vue" | "svelte" | "sh" | "bash" | "ps1" | "psm1" | "bat" | "cmd" | "sql" | "lua" | "swift" | "dart" | "gitignore" | "editorconfig" | "env" | "reg" | "srt" | "vtt" | "nfo" | "properties" | "gradle" | "lock" | "diff" | "patch"
     )
 }
 
 pub fn is_image(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "jfif" | "png" | "gif" | "bmp" | "dib" | "tif" | "tiff" | "ico" | "webp" | "heic" | "heif" | "avif" | "jxr" | "wdp" | "dds")
-}
-
-fn kind_of(e: &Entry) -> Kind {
-    let ext = e.ext().to_ascii_lowercase();
-    if e.is_placeholder() {
-        Kind::Cloud
-    } else if e.is_dir || (e.full.is_none() && e.shell.is_some()) {
-        Kind::None
-    } else if is_image(&ext) {
-        Kind::Image
-    } else if is_text(&ext) || (e.size < 64 * 1024 && ext.is_empty()) {
-        Kind::Text
-    } else if ext.is_empty() {
-        Kind::None
-    } else if STUCK_TYPES.lock().unwrap().contains(&ext) {
-        Kind::Stuck
-    } else {
-        handler_for(&ext).map_or(Kind::None, Kind::Handler)
-    }
 }
 
 /// The type's preview handler, from the registry once per type.
@@ -205,10 +253,22 @@ pub struct Preview {
     path: PathBuf,
     entry: Option<Entry>,
     pub content: Content,
+    /// What the reader says about it ([`Made::note`]).
+    note: String,
+    /// The way tried now, those left (the next one last), and the best reason so far.
+    way: Option<Way>,
+    left: Vec<Way>,
+    why: Content,
+    /// Another file was shown here before: a held arrow key may be going through a folder.
+    moved: bool,
+    /// The user has hidden items shown.
+    pub hidden: bool,
     /// Largest side of a decoded picture; 0: pictures are left to thumbnails.
     max_px: u32,
     bmp: Option<ID2D1Bitmap>,
     pub flow: Flow,
+    pages: Option<Pages>,
+    player: Option<Player>,
     host: Option<Host>,
     /// Where the handler's preview goes, in the window's pixels.
     place: RECT,
@@ -237,9 +297,17 @@ impl Preview {
             path: PathBuf::new(),
             entry: None,
             content: Content::Nothing,
+            note: String::new(),
+            way: None,
+            left: Vec::new(),
+            why: Content::Icon,
+            moved: false,
+            hidden: false,
             max_px,
             bmp: None,
             flow: Flow::default(),
+            pages: None,
+            player: None,
             host: None,
             place: RECT::default(),
             ground: Color::default(),
@@ -258,7 +326,13 @@ impl Preview {
         if self.path == path && self.entry.as_ref().is_some_and(|o| o.size == e.size && o.modified == e.modified && o.attrs == e.attrs) {
             return;
         }
+        // Playing goes on while the file grows (a download, a recording).
+        if self.path == path && self.player.is_some() {
+            self.entry = Some(e.clone());
+            return;
+        }
         self.reset();
+        self.moved = self.entry.is_some() && self.path != path;
         // The same file again (it changed): stay where the reader was, e.g. a growing log.
         if self.path != path {
             self.flow = Flow::default();
@@ -284,11 +358,20 @@ impl Preview {
         }
     }
 
-    fn reset(&mut self) {
+    /// What was asked for before does not count any more.
+    fn renew(&mut self) {
         self.generation += 1;
         self.newest.store(self.generation, SeqCst);
+    }
+
+    fn reset(&mut self) {
+        self.renew();
         self.bmp = None;
         self.content = Content::Nothing;
+        (self.pages, self.player) = (None, None);
+        (self.way, self.why) = (None, Content::Icon);
+        self.left.clear();
+        self.note.clear();
         if let Some(h) = &self.host {
             h.detach();
             h.send(self.generation, Cmd::Clear);
@@ -297,52 +380,139 @@ impl Preview {
 
     fn start(&mut self) {
         let Some(e) = &self.entry else { return };
-        let kind = kind_of(e);
-        let content = match kind {
-            Kind::Cloud => Content::Cloud,
-            Kind::None => Content::Icon,
-            Kind::Image if self.max_px == 0 => Content::Icon,
-            Kind::Stuck => Content::Stuck,
-            Kind::Image | Kind::Text => {
-                let job = Job { id: self.id, generation: self.generation, path: self.path.clone(), entry: e.clone(), max_px: self.max_px, hidden: false, newest: self.newest.clone(), image: kind == Kind::Image };
-                if crate::win::hub().is_invalid() {
-                    // Offscreen renders show the final state.
-                    read(&job)
-                } else {
-                    queue(job);
-                    Content::Loading
+        self.left = ways(e);
+        self.left.reverse();
+        if e.is_placeholder() {
+            self.content = Content::Cloud;
+        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() {
+            self.content = Content::Cannot("Soubor je prázdný.".into());
+        } else {
+            self.next();
+        }
+    }
+
+    /// Starts the next way, or says why there is nothing to be seen.
+    fn next(&mut self) {
+        while let Some(way) = self.left.pop() {
+            self.renew();
+            self.way = Some(way);
+            let m = self.begin(way);
+            if !self.came(m) {
+                return;
+            }
+        }
+        self.way = None;
+        self.content = std::mem::replace(&mut self.why, Content::Icon);
+    }
+
+    /// Takes what a way brought. True when it failed: its reason is kept, if it says more than
+    /// those before.
+    fn came(&mut self, m: Made) -> bool {
+        if !m.note.is_empty() {
+            self.note = m.note;
+        }
+        let failed = m.content.failed();
+        if let Some(n) = failed {
+            if Some(n) > self.why.failed() {
+                self.why = m.content;
+            }
+            (self.pages, self.player) = (None, None);
+            self.content = Content::Loading;
+            return true;
+        }
+        self.content = m.content;
+        if let Content::Flow(doc) = &mut self.content {
+            self.flow.set(std::mem::take(doc));
+        }
+        false
+    }
+
+    fn job(&self, way: Way) -> Option<Job> {
+        let (id, generation, path, entry) = (self.id, self.generation, self.path.clone(), self.entry.clone()?);
+        Some(Job { id, generation, path, entry, max_px: self.max_px, hidden: self.hidden, newest: self.newest.clone(), way })
+    }
+
+    fn begin(&mut self, way: Way) -> Made {
+        let Some(job) = self.job(way) else { return Content::Icon.into() };
+        let offscreen = crate::win::hub().is_invalid();
+        match way {
+            // The pane leaves pictures to the thumbnail above the facts.
+            Way::Picture if job.in_pane() => Content::Icon.into(),
+            Way::Player if !crate::player::BUILT => self.begin(Way::Handler),
+            Way::Player => {
+                // The pane never plays by itself.
+                if !job.in_pane() {
+                    let after = Duration::from_millis(if self.moved { 250 } else { 0 });
+                    self.player = Some(Player::new(job, self.window, after));
                 }
+                Content::Media.into()
             }
-            // A foreign window cannot be part of a PNG.
-            Kind::Handler(_) if crate::win::hub().is_invalid() => Content::Icon,
-            Kind::Handler(clsid) => {
-                let ext = e.ext().to_ascii_lowercase();
-                let composed = self.composed;
-                let h = self.host.get_or_insert_with(|| Host::new(composed));
-                let c = |v: f32| (v * 255.0).round() as u32;
-                h.shared.ground.store(c(self.ground.r) | c(self.ground.g) << 8 | c(self.ground.b) << 16, SeqCst);
-                h.send(self.generation, Cmd::Show(Show { _held: Held::new(&self.path), id: self.id, generation: self.generation, clsid, ext, path: self.path.clone(), size: (self.place.right - self.place.left, self.place.bottom - self.place.top) }));
-                crate::win::watch_pools();
-                Content::Loading
+            Way::Pdf => {
+                self.pages = Some(Pages::open(job));
+                Content::Loading.into()
             }
-        };
-        self.take(content);
+            Way::Handler => self.ask_handler(&job, offscreen).into(),
+            // Offscreen renders show the final state.
+            _ if offscreen => read(&job),
+            _ => {
+                queue(job);
+                Content::Loading.into()
+            }
+        }
+    }
+
+    fn ask_handler(&mut self, j: &Job, offscreen: bool) -> Content {
+        let ext = j.entry.ext().to_ascii_lowercase();
+        if STUCK_TYPES.lock().unwrap().contains(&ext) {
+            return Content::Stuck;
+        }
+        // A foreign window cannot be part of a PNG.
+        let Some(clsid) = handler_for(&ext).filter(|_| !offscreen) else { return Content::Icon };
+        let composed = self.composed;
+        let h = self.host.get_or_insert_with(|| Host::new(composed));
+        let c = |v: f32| (v * 255.0).round() as u32;
+        h.shared.ground.store(c(self.ground.r) | c(self.ground.g) << 8 | c(self.ground.b) << 16, SeqCst);
+        h.send(j.generation, Cmd::Show(Show { _held: Held::new(&j.path), id: j.id, generation: j.generation, clsid, ext, path: j.path.clone(), size: (self.place.right - self.place.left, self.place.bottom - self.place.top) }));
+        crate::win::watch_pools();
+        Content::Loading
     }
 
     fn accept(&mut self, a: Arrived) {
         if a.generation != self.generation {
             return;
         }
-        let What::Made(m) = a.what else { return };
-        self.take(m.content);
+        let step = match a.what {
+            What::Made(m) => return self.made(m),
+            What::Page(a) => self.pages.as_mut().map(|p| p.accept(a)),
+            What::Player(e) => self.player.as_mut().map(|p| p.accept(e)),
+        };
+        match step {
+            Some(Step::Sizes(v)) => self.made(Content::Flow(Doc { pieces: v.into_iter().map(|(w, h)| Piece::Page(w, h)).collect(), ..Default::default() }).into()),
+            Some(Step::Failed(why)) => self.made(if why.is_empty() { Content::Icon } else { Content::Cannot(why) }.into()),
+            Some(Step::Repaint) | None => {}
+        }
+    }
+
+    fn made(&mut self, m: Made) {
+        if self.came(m) {
+            self.next();
+        }
         self.seat();
     }
 
-    fn take(&mut self, mut content: Content) {
-        if let Content::Flow(doc) = &mut content {
-            self.flow.set(std::mem::take(doc));
+    /// Why nothing of the file is shown; None when it is, or when there is just no preview for it.
+    pub fn why(&self) -> Option<&str> {
+        match &self.content {
+            Content::Internet => Some(INTERNET),
+            Content::Stuck => Some(STUCK),
+            Content::Cannot(why) => Some(why),
+            _ => None,
         }
-        self.content = content;
+    }
+
+    /// What stands before the kind and the size: „strana 3 z 12“, „4 složky, 120 souborů“.
+    pub fn status(&self) -> String {
+        self.flow.page_now().filter(|_| matches!(self.content, Content::Flow(_))).map_or_else(|| self.note.clone(), |(n, of)| format!("strana {n} z {of}"))
     }
 
     pub fn cover(&mut self, on: bool) {
@@ -375,8 +545,8 @@ impl Preview {
         // Its thread gave up a handler that hung with its file on show, and ended.
         if h.shared.left.load(SeqCst) {
             self.host = None;
-            if matches!(self.content, Content::Loading) {
-                self.start();
+            if self.way == Some(Way::Handler) && matches!(self.content, Content::Loading) {
+                self.again();
             }
             return true;
         }
@@ -386,11 +556,18 @@ impl Preview {
         }
         give_up_type(&ext);
         self.host = None;
-        if matches!(self.content, Content::Loading | Content::Handler) {
+        if self.way == Some(Way::Handler) && matches!(self.content, Content::Loading | Content::Handler) {
             // Its own type, or one that waited behind it.
-            self.start();
+            self.again();
         }
         true
+    }
+
+    /// Asks the handler anew, with another host.
+    fn again(&mut self) {
+        self.left.push(Way::Handler);
+        self.content = Content::Loading;
+        self.next();
     }
 
     /// Draws text or a picture into `area`. False when there is nothing of that kind to draw.
@@ -410,8 +587,16 @@ impl Preview {
             }
             Content::Flow(_) => {
                 c.push_clip(area);
-                self.flow.draw(c, t, area, pad, &mut |_, _, _| {});
+                let pages = &mut self.pages;
+                self.flow.draw(c, t, area, pad, &mut |c, n, r| {
+                    if let Some(p) = pages {
+                        p.page(c, t, n, r, area);
+                    }
+                });
                 c.pop_clip();
+                if let Some(p) = pages {
+                    p.ask(self.flow.shown());
+                }
                 true
             }
             _ => false,
@@ -440,11 +625,14 @@ impl Preview {
     pub fn forget_bitmap(&mut self) {
         self.bmp = None;
         self.flow.forget();
+        if let Some(p) = &mut self.pages {
+            p.forget_bitmap();
+        }
     }
 
     /// For `--dev-keys`.
-    pub fn state(&self) -> &'static str {
-        match self.content {
+    pub fn state(&self) -> &str {
+        match &self.content {
             Content::Nothing => "nothing",
             Content::Loading => "loading",
             Content::Image { .. } => "image",
@@ -454,6 +642,8 @@ impl Preview {
             Content::Cloud => "cloud",
             Content::Stuck => "stuck",
             Content::Internet => "internet",
+            Content::Media => "media",
+            Content::Cannot(why) => why,
         }
     }
 }
@@ -837,10 +1027,9 @@ pub struct Job {
     pub hidden: bool,
     /// The preview's newest generation.
     newest: Arc<AtomicU64>,
-    image: bool,
+    way: Way,
 }
 
-#[allow(dead_code)] // For the readers to come.
 impl Job {
     /// Whether anybody still waits for it. The readers are two threads for all windows: whatever
     /// can take longer than 100 ms asks now and then, and ends when not.
@@ -864,14 +1053,14 @@ pub struct Arrived {
 static HUB: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
-    static READERS: RefCell<Option<Pool<Job, Content>>> = const { RefCell::new(None) };
+    static READERS: RefCell<Option<Pool<Job, Made>>> = const { RefCell::new(None) };
 }
 
 fn queue(job: Job) {
     READERS.with(|r| {
         let mut r = r.borrow_mut();
         let p = r.get_or_insert_with(|| {
-            Pool::new(2, |j: &Job| j.path.as_path(), read, |j, content: Content| post(j.id, j.generation, What::Made(content.into())))
+            Pool::new(2, |j: &Job| j.path.as_path(), read, |j, made| post(j.id, j.generation, What::Made(made)))
         });
         // Only the newest file of each preview is worth reading: holding an arrow key down through
         // a folder of photos must not decode them all.
@@ -891,16 +1080,33 @@ pub fn post(id: usize, generation: u64, what: What) {
     }
 }
 
-fn read(j: &Job) -> Content {
+fn read(j: &Job) -> Made {
     if fsys::hung(&j.path) {
-        return Content::Icon;
+        return cannot(NO_DRIVE);
     }
     crate::pool::maybe_fake_stuck(&j.path);
-    if j.image {
-        decode_image(&j.path, j.max_px).map_or(Content::Icon, |(w, h, data)| Content::Image { w, h, data })
-    } else {
-        read_text(j).content
+    match j.way {
+        Way::Folder => crate::listing::folder(j),
+        Way::Archive => crate::listing::archive(j),
+        Way::Office => crate::docread::read(j),
+        Way::Filter => crate::contents::old_text(j),
+        Way::Text => read_text(j),
+        Way::Picture => match std::fs::File::open(&j.path) {
+            Err(e) => unread(&e),
+            Ok(_) => decode_image(&j.path, j.max_px).map_or_else(|| cannot(BAD_PICTURE), |(w, h, data)| Content::Image { w, h, data }.into()),
+        },
+        Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
     }
+}
+
+pub fn cannot(why: impl Into<String>) -> Made {
+    Content::Cannot(why.into()).into()
+}
+
+/// The file could not be read at all.
+pub fn unread(e: &std::io::Error) -> Made {
+    // The reasons speak of an item, „položka“.
+    cannot(format!("Soubor nelze přečíst: {}.", crate::app::io_reason(e).replace("používá ji", "používá ho")))
 }
 
 /// WM_APP_PREVIEW in the hub: to the preview it is for.
@@ -932,10 +1138,11 @@ pub fn watch() -> bool {
     let (late, mut busy) = READERS.with(|r| r.borrow().as_ref().map_or((Vec::new(), false), |p| (p.give_up(crate::pool::LIMIT), !p.idle())));
     each(|p| {
         let was = std::mem::discriminant(&p.content);
-        if late.iter().any(|j| j.id == p.id && j.generation == p.generation) {
-            p.content = Content::Stuck;
+        if let Some(j) = late.iter().find(|j| j.id == p.id && j.generation == p.generation) {
+            p.made(if fsys::hung(&j.path) { cannot(NO_DRIVE) } else { Content::Stuck.into() });
         }
         busy |= p.tick();
+        busy |= p.player.as_mut().is_some_and(Player::tick);
         was != std::mem::discriminant(&p.content)
     });
     // Handlers left behind by a closed preview while they were at work.
@@ -962,7 +1169,8 @@ fn read_text(j: &Job) -> Made {
             }
             Content::Flow(doc).into()
         }
-        _ => Content::Icon.into(),
+        Ok(None) => Content::Icon.into(),
+        Err(e) => unread(&e),
     }
 }
 
@@ -1102,7 +1310,7 @@ mod tests {
 
     fn job(path: PathBuf) -> Job {
         let entry = crate::app::tests::test_entry(&path.file_name().unwrap().to_string_lossy());
-        Job { id: 1, generation: 1, path, entry, max_px: 2560, hidden: false, newest: Arc::new(AtomicU64::new(1)), image: false }
+        Job { id: 1, generation: 1, path, entry, max_px: 2560, hidden: false, newest: Arc::new(AtomicU64::new(1)), way: Way::Text }
     }
 
     fn pieces(m: Made) -> Vec<(Look, String)> {
@@ -1146,6 +1354,114 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         let sizes = [8 << 20, 12 << 20, 100 << 20, 1300 << 10].map(|n| short_size(n).replace(',', ".").replace('\u{a0}', " "));
         assert_eq!(sizes, ["8 MB", "12 MB", "100 MB", "1.27 MB"]);
+    }
+
+    fn entry(name: &str, size: u64) -> Entry {
+        Entry { size, ..crate::app::tests::test_entry(name) }
+    }
+
+    #[test]
+    fn every_type_has_its_ways() {
+        use Way::*;
+        let w = |n: &str| ways(&entry(n, 100_000));
+        let table: &[(&[Way], &str)] = &[
+            (&[Picture], "a.jpg a.HEIC a.webp a.ico"),
+            (&[Player], "a.mp3 a.flac a.mp4 a.MKV a.mov a.wav"),
+            (&[Text, Player], "a.ts"),
+            (&[Archive], "a.zip a.7z a.rar a.tar a.gz a.tgz a.bz2 a.tbz a.tbz2 a.xz a.txz a.zst a.cab a.jar a.war a.apk a.aab a.nupkg a.whl"),
+            (&[Text], "a.txt a.md a.rs a.HTML a.json a.diff a.patch a.lock"),
+            (&[Pdf, Handler], "a.pdf"),
+            (&[Handler, Office], "a.docx a.docm a.dotx a.xlsx a.xlsm a.pptx a.pptm a.ppsx a.odt a.ods a.odp"),
+            (&[Handler, Filter], "a.doc a.dot a.xls a.ppt a.pps a.rtf"),
+            (&[Handler], "a.exe a.msg a.svg a.m3u a.m3u8 a.pls a.mid a.midi a.iso"),
+            (&[], "Makefile .gitignore"),
+        ];
+        for (want, names) in table {
+            for n in names.split(' ') {
+                assert_eq!(w(n), *want, "{n}");
+            }
+        }
+        // Without an extension: a small one may be text.
+        assert_eq!(ways(&entry("Makefile", 65_535)), [Text]);
+        let dir = Entry { is_dir: true, attrs: 0x10, ..entry("Složka.zip", 0) };
+        assert_eq!(ways(&dir), [Folder]);
+        let online = Entry { attrs: fm_fs::attrs::RECALL_ON_DATA_ACCESS, ..entry("a.txt", 9) };
+        assert!(ways(&online).is_empty());
+        assert!(reads(&entry("a.pdf", 1)) && reads(&entry("a.docx", 1)) && !reads(&entry("a.png", 1)));
+    }
+
+    /// A preview as Quick Look has it, without a window: readers answer at once.
+    fn quick(name: &str, size: u64) -> Preview {
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        p.path = PathBuf::from(name);
+        p.entry = Some(entry(name, size));
+        p
+    }
+
+    #[test]
+    fn a_way_that_fails_gives_the_next_its_turn() {
+        let mut p = quick("a.docx", 9);
+        p.left = vec![Way::Handler, Way::Handler, Way::Handler, Way::Handler];
+        // The best reason wins: fm's own over the internet, that over a handler that hung.
+        for c in [Content::Icon, Content::Stuck, Content::Internet, Content::Cannot("První.".into()), Content::Cannot("Druhý.".into()), Content::Stuck] {
+            assert!(p.came(c.into()));
+            assert!(matches!(p.content, Content::Loading), "still waiting");
+        }
+        let was = p.generation;
+        p.next();
+        assert_eq!((p.why(), p.left.len(), p.way), (Some("První."), 0, None));
+        assert!(p.generation >= was + 4, "each way has a generation of its own");
+        // An answer of a way given up changes nothing.
+        p.accept(Arrived { id: p.id, generation: was, what: What::Made(Content::Flow(Doc::default()).into()) });
+        assert_eq!(p.why(), Some("První."));
+        for (c, said) in [(Content::Icon, None), (Content::Stuck, Some(STUCK)), (Content::Internet, Some(INTERNET))] {
+            let mut p = quick("a.docx", 9);
+            p.made(c.into());
+            assert_eq!(p.why(), said);
+        }
+        // A type whose handler hung is not given to it again; what comes after it still is.
+        give_up_type("fmhung");
+        let mut p = quick("a.fmhung", 9);
+        p.start();
+        assert_eq!(p.why(), Some(STUCK));
+        // The pages fail at once in the stub, by a message.
+        let mut p = quick("a.pdf", 9);
+        p.start();
+        assert!(p.way == Some(Way::Pdf) && matches!(p.content, Content::Loading) && p.pages.is_some());
+        p.accept(Arrived { id: p.id, generation: p.generation, what: What::Page(crate::pdf::Answer) });
+        assert!(p.pages.is_none() && matches!(p.content, Content::Icon) && p.why().is_none());
+    }
+
+    #[test]
+    fn what_cannot_be_read_says_why() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let d = std::env::temp_dir().join(format!("fm-why-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let why = |name: &str, size: u64| {
+            let mut p = Preview::new(HWND::default(), false, 2560);
+            p.show(&d.join(name), &entry(name, size));
+            (p.why().map(str::to_string), p.state().to_string())
+        };
+        assert_eq!(why("nic.txt", 0).0.unwrap(), "Soubor je prázdný.");
+        assert_eq!(why("neni.txt", 5).0.unwrap(), "Soubor nelze přečíst: položka tu už není.");
+        assert_eq!(why("neni.png", 5).0.unwrap(), "Soubor nelze přečíst: položka tu už není.");
+        std::fs::write(d.join("zlom.png"), "toto není obrázek").unwrap();
+        assert_eq!(why("zlom.png", 5).0.unwrap(), BAD_PICTURE);
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = d.join("zamcen.txt");
+        std::fs::write(&f, "text").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+        assert_eq!(why("zamcen.txt", 4).0.unwrap(), "Soubor nelze přečíst: používá ho jiný program.");
+        drop(held);
+        assert_eq!(why("zamcen.txt", 4), (None, "text".into()));
+        // A binary file with the name of a text has no reason, there is just no preview.
+        std::fs::write(d.join("film.ts"), [0x47, 0, 0, 1]).unwrap();
+        assert_eq!(why("film.ts", 4), (None, "icon".into()));
+        // In the pane a picture is the thumbnail's matter, also a damaged one.
+        let mut p = Preview::new(HWND::default(), true, 0);
+        p.show(&d.join("zlom.png"), &entry("zlom.png", 5));
+        assert_eq!((p.why(), p.state()), (None, "icon"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

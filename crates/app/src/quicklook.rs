@@ -5,7 +5,7 @@ use crate::app::{App, View};
 use crate::fsys::{self, Entry, wide};
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font, Gfx};
-use crate::preview::{Content, Preview, is_text};
+use crate::preview::{Content, Preview};
 use crate::theme::Theme;
 use std::{
     cell::{Cell, RefCell},
@@ -132,8 +132,7 @@ fn open(app: &mut App) {
 
 fn initial_size(app: &App, e: &Entry) -> (f32, f32) {
     let (mw, mh) = (app.w.max(600.0), app.h.max(400.0));
-    let ext = e.ext().to_ascii_lowercase();
-    if is_text(&ext) {
+    if crate::preview::reads(e) {
         ((mw * 0.7).clamp(560.0, 980.0), (mh * 0.85).clamp(420.0, 900.0))
     } else {
         ((mw * 0.8).clamp(560.0, 1200.0), (mh * 0.85).clamp(420.0, 900.0))
@@ -303,7 +302,7 @@ pub fn follow(app: &mut App) {
 }
 
 fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
-    let own = crate::paint::own_icon(app, &entry);
+    let (own, hidden) = (crate::paint::own_icon(app, &entry), app.prefs.show_hidden);
     with_ql(|ql| {
         let title = wide(&entry.name);
         unsafe {
@@ -311,6 +310,7 @@ fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
         }
         ql.place_host();
         ql.view.ground = ql.theme.card;
+        ql.view.hidden = hidden;
         ql.view.show(&path, &entry);
         ql.path = path;
         ql.entry = entry;
@@ -385,7 +385,15 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme, w: f32, h: f32) {
     c.round(open, r, if ql.hover_open { t.press } else { t.field });
     c.round_stroke(open, r, t.edge, 0.0);
     c.text("Otevřít", open, Font::Small, t.ink, Align::Center);
-    let kind = if !ql.entry.size_known() { fsys::kind_name(&ql.entry) } else { format!("{} – {}", fsys::kind_name(&ql.entry), fsys::format_size(ql.entry.size)) };
+    // The status comes first, for the end is what gets cut.
+    let mut kind = ql.view.status();
+    if !kind.is_empty() {
+        kind += " – ";
+    }
+    kind += &fsys::kind_name(&ql.entry);
+    if ql.entry.size_known() {
+        kind = format!("{kind} – {}", fsys::format_size(ql.entry.size));
+    }
     c.text(&kind, Rect::new(120.0, 0.0, (open.x - 136.0).max(0.0), BAR_H), Font::Small, t.ink3, Align::Center);
 
     let pad = if matches!(ql.view.content, Content::Flow(_)) { (24.0, 16.0) } else { (16.0, 16.0) };
@@ -414,8 +422,7 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme, w: f32, h: f32) {
     let note = match ql.view.content {
         Content::Cloud => "Soubor je jen v OneDrivu. Tlačítkem Otevřít ho stáhnete.",
         Content::Loading => "Načítá se…",
-        Content::Internet => crate::preview::INTERNET,
-        Content::Stuck => "Náhled neodpovídá. Soubor můžete otevřít v jeho programu.",
+        _ if ql.view.why().is_some() => ql.view.why().unwrap_or_default(),
         _ if ql.entry.is_dir => "",
         _ => "Náhled tohoto typu souboru není k dispozici.",
     };
