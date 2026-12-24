@@ -2,7 +2,8 @@
 //! shell's copy engine (`ops`) runs, each recorded for undo.
 use super::ops::{Item, Kind, Report};
 use super::*;
-use crate::undo::{After, run, run_quick};
+use crate::progress::Plan;
+use crate::undo::{After, run, run_plan, run_quick};
 use std::time::Instant;
 
 pub fn nothing_after() -> After {
@@ -21,7 +22,8 @@ fn what(verb: &str, paths: &[PathBuf]) -> String {
 /// original get a new name, a move to where the item already is does nothing.
 pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, after: After) {
     let label = what(if moving { "přesun" } else { "kopírování" }, &paths);
-    run(owner, label, move |h| transfer_now(h, &paths, &dir, moving), after);
+    let plan = Plan { kind: Some(if moving { Kind::Move } else { Kind::Copy }), sources: paths.clone(), target: Some(dir.clone()) };
+    run_plan(owner, label, plan, move |h| transfer_now(h, &paths, &dir, moving), after);
 }
 
 fn transfer_now(owner: HWND, paths: &[PathBuf], dir: &Path, moving: bool) -> Report {
@@ -109,7 +111,8 @@ pub fn sure(app: &mut App, paths: &[PathBuf]) -> bool {
 pub fn discard(owner: HWND, paths: Vec<PathBuf>, permanent: bool, after: After) {
     let label = if permanent { what("trvalé odstranění", &paths) } else { what("přesun do koše", &paths) };
     let kind = if permanent { Kind::Delete } else { Kind::Recycle };
-    run(owner, label, move |h| ops::run(h, kind, paths.iter().map(Item::new).collect()), after);
+    let plan = Plan { kind: Some(kind), sources: paths.clone(), target: None };
+    run_plan(owner, label, plan, move |h| ops::run(h, kind, paths.iter().map(Item::new).collect()), after);
 }
 
 // ---- names ---------------------------------------------------------------------------------------

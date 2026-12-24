@@ -1249,11 +1249,13 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 // Logging off, shutting down, or Restart Manager closing the app: save, then end
                 // (a logoff ends the process anyway; Restart Manager may not).
                 if w.0 != 0 {
+                    let since = crate::progress::cancel_all();
                     for_each_app(|a| {
                         crate::prefs::save(a);
                     });
                     crate::session::end(true);
                     crate::search::stop();
+                    crate::progress::wait_for_end(since);
                     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
                     PostQuitMessage(0);
                 }
@@ -1308,6 +1310,10 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         windows::Win32::System::Com::CoUninitialize();
                     }
                 });
+                Some(LRESULT(0))
+            }
+            WM_TIMER if w.0 == crate::progress::TIMER => {
+                crate::progress::tick();
                 Some(LRESULT(0))
             }
             WM_TIMER if w.0 == crate::session::TIMER => {
@@ -2780,6 +2786,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::prefs::save(app);
                 crate::tabs::window_closing(app);
                 crate::session::closing(app);
+                crate::progress::window_closing(hwnd);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }

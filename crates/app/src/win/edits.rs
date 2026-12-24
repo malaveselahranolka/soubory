@@ -205,7 +205,7 @@ pub(super) fn edit_text(h: HWND) -> String {
     }
 }
 
-pub(super) fn position_edits(app: &App) {
+pub(crate) fn position_edits(app: &App) {
     let list: Vec<(HWND, EditKind, usize)> = EDITS.with(|e| {
         e.borrow()
             .iter()

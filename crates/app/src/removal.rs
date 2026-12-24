@@ -285,6 +285,9 @@ pub fn tick() {
 /// Ejects the drive: every tab leaves it, then Windows is asked. Done by the hub, because every
 /// window takes part and the caller holds this one.
 pub fn eject(app: &mut App, root: &Path) {
+    if let Some(why) = crate::progress::uses(root) {
+        return app.fail(&why);
+    }
     app.note(&format!("Vysouvá se {}…", fsys::display_name(root)));
     post(EJECT, (root.to_path_buf(), app.hwnd.0 as isize));
 }

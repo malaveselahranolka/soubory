@@ -1,5 +1,5 @@
-//! The keyboard outside the list: Tab goes round the window's parts (list, path bar, sidebar,
-//! toolbar, search, tabs, the place's bar, column headers), F6 only between the four big ones
+//! The keyboard outside the list: Tab goes round the window's parts (list, path bar, progress of
+//! file operations and its open panel, sidebar, toolbar, search, tabs, the place's bar, column headers), F6 only between the four big ones
 //! (list, address, sidebar, search). Arrows move inside a part, Enter or Space does what a click
 //! would. The part in focus is `Focus::Bar`, a click target.
 use crate::app::{App, Focus, Hit};
@@ -16,6 +16,8 @@ fn parts(app: &App) -> Vec<Vec<Hit>> {
     let l = &app.lay;
     let hist = &app.tab().hist;
     let mut v = vec![(0..).map(Hit::Crumb).take_while(|h| rect(app, *h).is_some()).collect::<Vec<_>>()];
+    v.push(crate::progress::view::strip_rect(app).map(|_| Hit::Progress).into_iter().collect());
+    v.push(crate::progress::view::controls(app));
     if app.sidebar_on {
         v.push((0..app.side_rows.len()).filter(|&k| matches!(app.side_rows[k], Row::Item { .. } | Row::Tag(_))).map(Hit::SideRow).collect());
     }
@@ -53,6 +55,8 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
         Hit::Scope(k) => app.scope_rects.borrow().get(k).copied(),
         Hit::Header(c) => crate::columns::header_rect(app, c),
         Hit::Pick(k) => crate::pick::button_rect(app, k),
+        Hit::Progress => crate::progress::view::strip_rect(app),
+        Hit::ProgressBtn(id, what) => crate::progress::view::button_rect(app, id, what),
         _ => None,
     }
 }

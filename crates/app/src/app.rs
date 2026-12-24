@@ -382,6 +382,11 @@ pub enum Hit {
     Suggest(usize),
     /// The short message; a click puts it away.
     Note,
+    /// The strip of the running file operations, a button of its panel (operation, what it does),
+    /// and the rest of that panel (progress/view.rs).
+    Progress,
+    ProgressBtn(u64, crate::progress::Do),
+    ProgressCard,
     /// Column view: (column index, row) outside the active column.
     ColRow(usize, usize),
     /// Column view: empty space in a column.
@@ -609,6 +614,8 @@ pub struct App {
     pub tsel: TypeSelect,
     pub search_text: String,
     pub status_note: Option<Note>,
+    /// The panel of running file operations is open.
+    pub progress_open: bool,
     /// The selection's size as the status bar last added it up, and what for (paint.rs).
     pub picked_sum: std::cell::Cell<(u64, u64)>,
     pub last_click: Option<(Instant, usize)>,
@@ -678,6 +685,7 @@ impl App {
             tsel: TypeSelect::default(),
             search_text: String::new(),
             status_note: None,
+            progress_open: false,
             picked_sum: Default::default(),
             last_click: None,
             offscreen: false,

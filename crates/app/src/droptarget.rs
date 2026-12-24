@@ -484,7 +484,7 @@ fn handed_over(d: &IDataObject, e: u32, start: impl FnOnce(crate::undo::After)) 
     }
     let over = Arc::new(AtomicBool::new(false));
     let flag = over.clone();
-    start(Box::new(move |_, r| {
+    crate::progress::held(hold, || start(Box::new(move |_, r| {
         flag.store(true, Ordering::Relaxed);
         let a = WAITING.with(|w| {
             let mut w = w.borrow_mut();
@@ -494,7 +494,7 @@ fn handed_over(d: &IDataObject, e: u32, start: impl FnOnce(crate::undo::After)) 
             let hr = if r.facts.is_empty() { windows::Win32::Foundation::E_ABORT } else { windows::Win32::Foundation::S_OK };
             let _ = unsafe { a.EndOperation(hr, None, told) };
         }
-    }));
+    })));
     while hold && !over.load(Ordering::Relaxed) {
         pump(50);
     }
@@ -842,6 +842,7 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
             Some(l @ (Loc::Folder(_) | Loc::Shell { .. })) => (h, into(&l), crate::paint::crumb_rect(app, k).map(|r| (r, false))),
             _ => (Hit::None, Want::None, None),
         },
+        Hit::Progress | Hit::ProgressBtn(..) | Hit::ProgressCard => (Hit::None, Want::None, None),
         Hit::Empty | Hit::Header(_) => here(),
         _ if app.lay.body.contains(x, y) => here(),
         _ => (Hit::None, Want::None, None),

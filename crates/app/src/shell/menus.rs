@@ -723,6 +723,9 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
             true,
         );
         append(m, C_FULL, "Celá obrazovka\tF11", app.full.is_some(), app.pick.is_none());
+        if crate::progress::any() {
+            append(m, C_PROGRESS, "Průběh operací", app.progress_open, true);
+        }
         sep(m);
         if let Loc::Search { text, scope } = &app.tab().loc {
             let saved = app.prefs.saved.iter().any(|(t, s)| t == text.trim() && s == scope);
@@ -771,6 +774,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_NEW_FOLDER => new_folder(app),
         C_EMPTY_BIN => crate::placebar::empty_bin(app),
         C_RESTORE => crate::placebar::restore(app),
+        C_PROGRESS => crate::progress::view::toggle(app),
         C_REVEAL => reveal(app),
         C_PACK => crate::archive::pack(app),
         C_UNPACK => crate::placebar::unpack(app),

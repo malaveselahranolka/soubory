@@ -535,3 +535,26 @@ fn a_slow_copy_gives_way_to_a_newer_one() {
     let second = copy_begins(&b.app);
     assert!(!copy_is_last(first, seq) && copy_is_last(second, seq));
 }
+
+#[test]
+fn undo_after_a_cancel_takes_back_exactly_what_was_finished() {
+    // Between two files, inside a folder, and a move.
+    for (tag, kind, after) in [("cancel-a", Kind::Copy, 2), ("cancel-b", Kind::Copy, 8), ("cancel-c", Kind::Move, 2)] {
+        let mut b = Bench::new(tag);
+        for i in 0..40 {
+            b.w(&format!("src/X/{i}.txt"), "new");
+            b.w(&format!("src/{}.txt", i % 4), "new");
+        }
+        b.w("dst/old.txt", "old");
+        let before = b.tree();
+        let items = ["src/0.txt", "src/1.txt", "src/2.txt", "src/3.txt", "src/X"].map(|p| Item::into(b.p(p), &b.p("dst"))).to_vec();
+        let (_, r) = crate::progress::tests::as_operation(move |done, _| done >= after, move |h| ops::run(h, kind, items));
+        assert!(r.cancelled && !r.facts.is_empty(), "{tag}: {r:?}");
+        assert_ne!(b.tree(), before, "{tag}");
+        assert!((0..40).any(|i| !b.p(&format!("dst/X/{i}.txt")).exists()), "{tag}: it was over before the cancel");
+        report(&mut b, r);
+        let said = b.undo();
+        assert!(said.starts_with("Vráceno: "), "{tag}: {said}");
+        assert_eq!(b.tree(), before, "{tag}");
+    }
+}

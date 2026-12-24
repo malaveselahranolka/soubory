@@ -39,6 +39,9 @@ pub fn close(app: &mut App) {
 }
 
 fn show(app: &mut App, of: Kind, rows: Vec<Row>, typed: &str) {
+    if !rows.is_empty() {
+        crate::progress::view::close(app);
+    }
     app.suggest = (!rows.is_empty()).then(|| List { of, rows, sel: None, typed: typed.to_string() });
     app.invalidate();
 }

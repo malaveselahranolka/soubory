@@ -2,7 +2,8 @@
 //! The engine asks about conflicts and shows progress; a sink writes down every result, and
 //! undo, tags and messages work only from that record, never from guesses about paths.
 use super::*;
-use std::cell::{Cell, RefCell};
+use crate::progress;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
@@ -174,8 +175,6 @@ struct Sink {
     refused: RefCell<HashSet<String>>,
     /// Windows asks before anything goes for good.
     warns: bool,
-    bar: Option<(ITaskbarList3, HWND)>,
-    drawn: Cell<Option<Instant>>,
 }
 
 fn fs_path(i: &Ref<IShellItem>) -> Option<PathBuf> {
@@ -282,14 +281,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         self.events.borrow_mut().push(Event { src, want: None, before: None, to, dir: true, hr: hr.0 });
         Ok(())
     }
-    /// The window's taskbar button fills up with the operation.
-    fn UpdateProgress(&self, total: u32, done: u32) -> Result<()> {
-        if let Some((bar, hwnd)) = &self.bar {
-            if self.drawn.get().is_none_or(|t| t.elapsed().as_millis() > 100) {
-                self.drawn.set(Some(Instant::now()));
-                let _ = unsafe { bar.SetProgressValue(*hwnd, done as u64, total.max(1) as u64) };
-            }
-        }
+    fn UpdateProgress(&self, _total: u32, _done: u32) -> Result<()> {
         Ok(())
     }
     fn ResetTimer(&self) -> Result<()> {
@@ -468,6 +460,9 @@ enum Ask {
 }
 
 fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report {
+    if progress::cancelled() {
+        return Report { cancelled: true, ..Default::default() };
+    }
     let mut flags = match kind {
         Kind::Recycle => FOF_ALLOWUNDO.0 as u32 | FOFX_RECYCLEONDELETE.0 | FOF_WANTNUKEWARNING.0 as u32,
         Kind::Delete if sure => FOF_NOCONFIRMATION.0 as u32,
@@ -498,6 +493,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                 fo.SetOwnerWindow(owner)?;
             }
             fo.SetOperationFlags(FILEOPERATION_FLAGS(flags))?;
+            progress::watch(&fo);
             let mut dirs: HashMap<PathBuf, IShellItem> = HashMap::new();
             let mut srcs = Items::default();
             for (n, it) in items.iter().enumerate() {
@@ -539,17 +535,10 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             if queued.is_empty() {
                 return Ok((Vec::new(), false));
             }
-            let bar = CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
-                .ok()
-                .filter(|b| !owner.is_invalid() && b.HrInit().is_ok())
-                .map(|b| (b, owner));
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0, bar, drawn: Default::default() });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);
-            if let Some((b, h)) = &sink.bar {
-                let _ = b.SetProgressState(*h, TBPF_NOPROGRESS);
-            }
             let cancelled = res.as_ref().err().is_some_and(|e| is_cancel(e.code().0));
             if let (Err(e), false) = (&res, cancelled) {
                 crate::prefs::log(&format!("file operation: {e}"));
@@ -598,6 +587,7 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
     let mut all = Report::default();
     let mut todo = items;
     let mut how = ask;
+    progress::ready(kind, &todo);
     loop {
         let mut failed = pass_or_nuke(owner, kind, &todo, how, false, &mut all);
         // Rights: the engine's own dialog offers the administrator's prompt. Once.
@@ -605,11 +595,12 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
             let (denied, other): (Vec<Failed>, Vec<Failed>) = failed.into_iter().partition(|f| is_denied(f.hr));
             failed = other;
             if !denied.is_empty() && !crate::win::dev_run() && !cfg!(test) {
-                failed.append(&mut pass_or_nuke(owner, kind, &again(kind, &denied), Ask::All, true, &mut all));
+                failed.append(&mut progress::by_windows(owner, |h| pass_or_nuke(h, kind, &again(kind, &denied), Ask::All, true, &mut all)));
             } else {
                 failed.extend(denied);
             }
         }
+        all.cancelled |= progress::cancelled();
         if failed.is_empty() || all.cancelled {
             all.failed = failed;
             break;
@@ -622,6 +613,8 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
         all.failed = failed;
         break;
     }
+    // Its question was closed by the cancel.
+    all.cancelled |= progress::cancelled();
     // What a move had to leave behind may have followed on a later try.
     if !all.cancelled && kind == Kind::Move {
         let mut left = std::mem::take(&mut all.left);
@@ -732,7 +725,7 @@ fn in_batches(owner: HWND, kind: Kind, batches: &[Vec<Item>], ask: Ask, sure: bo
         }
     }
     for (paths, too_big) in no_bin.iter().zip([false, true]) {
-        if !paths.is_empty() && confirm_nuke(owner, paths, too_big) {
+        if !paths.is_empty() && !progress::cancelled() && confirm_nuke(owner, paths, too_big) {
             let mut r = pass(owner, Kind::Delete, &paths.iter().map(Item::new).collect::<Vec<_>>(), Ask::All, true);
             failed.append(&mut r.failed);
             all.add(r);
@@ -886,6 +879,7 @@ pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)],
         crate::prefs::log(&format!("dialog: {head} | {}", text.replace('\n', " | ")));
         return 0;
     }
+    let _asking = progress::asking();
     let (h, t) = (wide(head), wide(text));
     let labels: Vec<Vec<u16>> = buttons.iter().map(|b| wide(b.1)).collect();
     let mut b: Vec<TASKDIALOG_BUTTON> = buttons.iter().zip(&labels).map(|(b, l)| TASKDIALOG_BUTTON { nButtonID: b.0, pszButtonText: PCWSTR(l.as_ptr()) }).collect();
@@ -893,7 +887,7 @@ pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)],
     b.push(TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(close.as_ptr()) });
     let mut c = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: if unsafe { IsWindow(Some(owner)) }.as_bool() { owner } else { HWND::default() },
+        hwndParent: progress::asks(owner),
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT,
         pszWindowTitle: w!("Soubory"),
         pszMainInstruction: PCWSTR(h.as_ptr()),

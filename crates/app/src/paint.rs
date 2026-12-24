@@ -38,7 +38,7 @@ pub mod g {
     pub const VIEW_GALLERY: Ico = Ico::Slideshow;
 }
 
-fn with_alpha(c: Color, a: f32) -> Color {
+pub fn with_alpha(c: Color, a: f32) -> Color {
     Color { a: c.a * a, ..c }
 }
 
@@ -151,6 +151,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     crate::scroll::paint(app, c, &t);
     status(app, c, &t);
     crate::pick::paint(app, c, &t);
+    crate::progress::view::paint_panel(app, c, &t);
     crate::focus::draw(app, c, &t);
     crate::suggest::paint(app, c, &t);
     crate::batch::paint(app, c, &t);
@@ -1491,7 +1492,6 @@ fn band(app: &App, c: &mut Canvas, t: &Theme) {
 pub struct BarSlots {
     /// The crumbs start 12 px into the bar and end here; left of their start: no room for them.
     pub path_end: f32,
-    #[allow(dead_code)] // until there is a strip
     pub strip: Rect,
     /// As wide as its text, at most 260; the text ends at its right edge.
     pub count: Rect,
@@ -1509,12 +1509,7 @@ const PATH_MIN: f32 = 160.0;
 pub fn bar_slots(app: &App) -> BarSlots {
     let s = app.lay.status;
     let text_w = app.gfx().map_or(0.0, |g| g.measure(&status_line(app), Font::Caption));
-    slots(s, app.tab().view == View::Icons, text_w, strip_w(app, s), close_w(app))
-}
-
-/// Width of the progress strip in the bar `s`: none yet.
-fn strip_w(_app: &App, _s: Rect) -> f32 {
-    0.0
+    slots(s, app.tab().view == View::Icons, text_w, crate::progress::view::strip_w(app, s), close_w(app))
 }
 
 /// Width of the button that closes this pane, with the space around it: none yet.
@@ -1648,6 +1643,7 @@ pub fn chevron_anchor(app: &App, k: usize) -> Option<(f32, f32)> {
 fn status(app: &App, c: &mut Canvas, t: &Theme) {
     let s = app.lay.status;
     c.hline(s.x, s.r(), s.y, t.edge);
+    crate::progress::view::paint_strip(app, c, t);
     if crate::address::paint(app, c, t) {
         return;
     }
@@ -1716,7 +1712,10 @@ pub fn note_rect(app: &App) -> Option<Rect> {
     let w = (gfx.measure(&n.text, Font::Small) + 1.0).min(max - 50.0);
     let (_, h) = gfx.text_layout(&n.text, Font::Small, w)?;
     let (w, h) = (w + 50.0, h + 20.0);
-    Some(Rect::new(b.cx() - w / 2.0, b.b() - h - 14.0, w, h))
+    let r = Rect::new(b.cx() - w / 2.0, b.b() - h - 14.0, w, h);
+    // Not under the panel of file operations: above it.
+    let up = crate::progress::view::panel_rect(app).filter(|p| p.x < r.r() && r.x < p.r() && p.y < r.b()).map_or(0.0, |p| r.b() + 8.0 - p.y);
+    Some(r.offset(0.0, -up))
 }
 
 /// A result or an error in a small card, above everything in the window.

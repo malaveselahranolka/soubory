@@ -235,6 +235,24 @@ try {
     "  batch: " + ($c -join ', ')
     Check 'batch rename' ($c.Count -eq 2 -and $c[1] -eq 'Za název')
   }
+  Other @('--dev-keys', 'progress:run:42,progress:pause,wait:600') {
+    param($r)
+    $Fold = [System.Windows.Automation.ExpandCollapsePattern]::Pattern
+    $strip = Kids (Named $r $CT::StatusBar '*') | Where-Object { $_.Current.ControlType -eq $CT::Button } | Select-Object -First 1
+    "  progress: '$($strip.Current.Name)' $($strip.GetCurrentPattern($Fold).Current.ExpandCollapseState)"
+    Check 'progress strip' ($strip.Current.Name -match '^Průběh operací: 42\s%, 2\soperace$' -and $strip.GetCurrentPattern($Fold).Current.ExpandCollapseState -eq 'Collapsed')
+    $strip.GetCurrentPattern($Fold).Expand(); Start-Sleep -Milliseconds 500
+    $c = @(Kids (Named $r $CT::Group 'Průběh operací'))
+    "  panel: " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)'" }) -join ', ')
+    Check 'panel is open' ($c.Count -eq 6 -and $strip.GetCurrentPattern($Fold).Current.ExpandCollapseState -eq 'Expanded')
+    $v = $c[0].GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern).Current
+    Check 'operation as a progress bar' ($c[0].Current.ControlType -eq $CT::ProgressBar -and $v.Value -eq 42 -and $v.IsReadOnly -and $c[0].Current.Name -eq 'Kopírování 312 položek do složky Záloha' -and $c[0].Current.HelpText -like '7,1*GB z*17,0*GB*')
+    $c[1].GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 500
+    $c = @(Kids (Named $r $CT::Group 'Průběh operací'))
+    Check 'pause from a reader' ($c[1].Current.Name -eq 'Pokračovat: Kopírování 312 položek' -and $c[0].Current.HelpText -like 'Pozastaveno*')
+    $strip.GetCurrentPattern($Fold).Collapse(); Start-Sleep -Milliseconds 500
+    Check 'panel is closed' ($null -eq (Named $r $CT::Group 'Průběh operací'))
+  }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
