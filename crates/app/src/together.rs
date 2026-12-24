@@ -171,6 +171,18 @@ fn a_cancelled_delete_is_not_followed_by_the_note_about_the_bin() {
     assert_eq!(app.status_note.as_ref().unwrap().text, "Zrušeno");
 }
 
+#[test]
+fn a_drive_an_operation_uses_stays_in_both_panes() {
+    let (mut app, d) = beside_an_overview("in-use");
+    let op = progress::begin(app.hwnd, "kopírování „a“".into(), None, progress::Plan { sources: vec![r"Q:\a".into()], target: Some(d.clone()), ..Default::default() });
+    crate::removal::eject(&mut app, Path::new(r"Q:\"));
+    let says = app.status_note.as_ref().map(|n| n.text.clone()).unwrap_or_default();
+    assert!(says.starts_with("Na této jednotce ještě probíhá"), "{says}");
+    assert_eq!((&app.tabs[0].loc, &app.tabs[1].loc), (&Loc::Folder(d.join("a")), &over(&d)));
+    progress::end(&op);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// A drive goes away with a folder in one pane, an overview in the other and one more card on it.
 #[test]
 fn a_drive_that_goes_takes_both_panes_and_hidden_cards_with_it() {

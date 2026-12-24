@@ -376,12 +376,20 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
     if hung(dir) {
         return Err(std::io::Error::from_raw_os_error(1460));
     }
-    list_dir_raw(dir, show_hidden)
+    list_dir_raw(dir, |a| !left_out(a, show_hidden))
+}
+
+/// Everything in a folder, also what lists leave out: for sums.
+pub fn list_all(dir: &Path) -> std::io::Result<Vec<Entry>> {
+    if hung(dir) {
+        return Err(std::io::Error::from_raw_os_error(1460));
+    }
+    list_dir_raw(dir, |_| true)
 }
 
 /// A folder as lists show it: with the names Windows gives some of its folders.
 pub fn list_shown(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
-    let mut v = list_dir_raw(dir, show_hidden)?;
+    let mut v = list_dir_raw(dir, |a| !left_out(a, show_hidden))?;
     localize(&mut v, dir);
     Ok(v)
 }
@@ -410,7 +418,7 @@ pub(crate) fn localize(v: &mut [Entry], dir: &Path) {
     }
 }
 
-fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
+fn list_dir_raw(dir: &Path, keep: impl Fn(u32) -> bool) -> std::io::Result<Vec<Entry>> {
     #[cfg(debug_assertions)]
     maybe_fake_hang(dir);
     #[cfg(debug_assertions)]
@@ -441,7 +449,7 @@ fn list_dir_raw(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
         loop {
             let name = from_wide(&fd.cFileName);
             if name != "." && name != ".." {
-                if !left_out(fd.dwFileAttributes, show_hidden) {
+                if keep(fd.dwFileAttributes) {
                     out.push(Entry {
                         is_dir: fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
                         size: ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64,

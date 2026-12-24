@@ -774,8 +774,8 @@ static CHANGED: Mutex<std::collections::BTreeMap<PathBuf, Instant>> = Mutex::new
 pub fn changed(r: &crate::shell::ops::Report) {
     use crate::shell::ops::Fact::*;
     let facts = r.facts.iter().flat_map(|f| match f {
-        Moved(a, b) => [Some(a), Some(b)],
-        Created(p) | NewDir(p) | DirGone(p) | Recycled(p, _) => [Some(p), None],
+        Moved(a, b) | Recycled(a, b) => [Some(a), Some(b)],
+        Created(p) | NewDir(p) | DirGone(p) => [Some(p), None],
     });
     let (mut dirs, now) = (CHANGED.lock().unwrap(), Instant::now());
     let new: Vec<&Path> = facts.flatten().chain(&r.nuked).chain(&r.made).filter_map(|p| p.parent()).collect();
@@ -843,10 +843,10 @@ impl Tree {
     fn follow(&mut self) {
         let now = Instant::now();
         for d in changed_since(self.asof, &self.root) {
-            let Some(at) = self.index.lookup(&d.to_string_lossy()).filter(|_| !fsys::hung(&d)) else { continue };
-            let Ok(there) = fsys::list_dir(&d, true) else { continue };
-            let names: HashSet<&str> = there.iter().map(|e| e.name.as_str()).collect();
-            let gone: Vec<u32> = self.index.children(at).filter(|&c| !names.contains(self.index.name(c))).collect();
+            let Some(at) = self.index.lookup(&d.to_string_lossy()) else { continue };
+            let Ok(there) = fsys::list_all(&d) else { continue };
+            let names: HashMap<&str, bool> = there.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
+            let gone: Vec<u32> = self.index.children(at).filter(|&c| names.get(self.index.name(c)) != Some(&self.index.is_dir(c))).collect();
             gone.into_iter().for_each(|c| self.index.remove(c));
             for e in &there {
                 let p = d.join(&e.name);
@@ -884,7 +884,7 @@ const LINKED: u32 = fm_fs::attrs::REPARSE_POINT;
 fn graft(to: &mut Index, at: u32, p: &Path, e: &Entry) {
     let id = to.insert(at, &e.name, fm_index::Meta { attrs: e.attrs & !LINK, size: if e.is_dir { 0 } else { e.size }, mtime: e.modified as i64, file_id: 0 });
     if e.is_dir && e.attrs & LINK == 0 {
-        for c in fsys::list_dir(p, true).unwrap_or_default() {
+        for c in fsys::list_all(p).unwrap_or_default() {
             graft(to, id, &p.join(&c.name), &c);
         }
     }
@@ -1727,6 +1727,70 @@ mod tests {
         app.ask_again();
         app.reload(None);
         assert_eq!(rows(&app)[0].0, "e.txt");
+    }
+
+    /// Listing a changed folder again must not lose what fm's lists leave out: Windows' own hidden
+    /// files, links, folders without access.
+    #[test]
+    fn what_lists_leave_out_stays_in_the_numbers() {
+        use windows::Win32::Storage::FileSystem::*;
+        let (d, other) = (Dir::new("protected"), Dir::new("protected-other"));
+        other.file("daleko.bin", 900_000);
+        d.file(r"in\skryty.sys", 7000).file(r"in\a.txt", 100).file(r"in\Slozka\x.bin", 4000).file("b.txt", 3000);
+        link(&d.0.join(r"in\odkaz"), &other.0);
+        for p in [r"in\skryty.sys", r"in\Slozka"] {
+            let p = fsys::wide(&d.0.join(p).to_string_lossy());
+            unsafe { SetFileAttributesW(windows::core::PCWSTR(p.as_ptr()), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) }.unwrap();
+        }
+        let mut app = window(over(&d.0));
+        let was = (rows(&app), total(app.tab()));
+        assert_eq!(was.1.bytes, 14_100);
+        d.file(r"in\c.txt", 50);
+        changed(&crate::shell::ops::Report { made: vec![d.0.join(r"in\c.txt")], ..Default::default() });
+        after_operation(&mut app);
+        assert_eq!((total(app.tab()).bytes, total(app.tab()).files), (14_150, was.1.files + 1));
+        // A folder whose name changed only in its case, and one that became a file.
+        std::fs::rename(d.0.join(r"in\a.txt"), d.0.join(r"in\A.TXT")).unwrap();
+        std::fs::remove_file(d.0.join(r"in\c.txt")).unwrap();
+        std::fs::create_dir(d.0.join(r"in\c.txt")).unwrap();
+        d.file(r"in\c.txt\y.bin", 60);
+        changed(&crate::shell::ops::Report { made: vec![d.0.join(r"in\c.txt")], ..Default::default() });
+        after_operation(&mut app);
+        assert_eq!((total(app.tab()).bytes, total(app.tab()).files), (14_160, was.1.files + 1));
+        // What goes to the bin of a walked drive still takes its space there.
+        std::fs::create_dir_all(d.0.join("bin")).unwrap();
+        std::fs::rename(d.0.join("b.txt"), d.0.join(r"bin\$Rx.txt")).unwrap();
+        let facts = vec![crate::shell::ops::Fact::NewDir(d.0.join("bin")), crate::shell::ops::Fact::Recycled(d.0.join("b.txt"), d.0.join(r"bin\$Rx.txt"))];
+        changed(&crate::shell::ops::Report { facts, ..Default::default() });
+        after_operation(&mut app);
+        assert_eq!((total(app.tab()).bytes, total(app.tab()).files), (14_160, was.1.files + 1));
+    }
+
+    /// By the engine's own reports: a move into a folder of the same name, cancelled halfway, then
+    /// to its end.
+    #[test]
+    fn half_a_move_is_counted_as_it_is_on_the_disk() {
+        use crate::shell::ops::{self, Item, Kind};
+        const REPLACE: u32 = windows::Win32::UI::Shell::FOF_NOCONFIRMATION.0 as u32;
+        let d = Dir::new("half");
+        d.file(r"b\x\stare.bin", 500);
+        for i in 0..40 {
+            d.file(&format!(r"a\x\{i}.bin"), 1000 + i);
+        }
+        let mut app = window(over(&d.0));
+        for cancel in [true, false] {
+            let (x, b) = (d.0.join(r"a\x"), d.0.join("b"));
+            let (_, r) = crate::progress::tests::as_operation(move |done, _| cancel && done >= 5, move |_| ops::silent(Kind::Move, &[Item::into(x, &b)], REPLACE));
+            assert_eq!(r.cancelled, cancel, "{r:?}");
+            changed(&r);
+            after_operation(&mut app);
+            let on_disk = |n: &str| recount(&d.0.join(n)).0;
+            let mut want = vec![("a", on_disk("a")), ("b", on_disk("b"))];
+            want.sort_by_key(|x| std::cmp::Reverse(x.1));
+            assert_eq!(app.tab().entries.iter().map(|e| (&*e.name, e.size)).collect::<Vec<_>>(), want, "{r:?}");
+            assert!(!cancel || want.iter().all(|x| x.1 > 500), "it was not halfway: {want:?}");
+        }
+        assert_eq!(recount(&d.0.join("a")), (0, 0));
     }
 
     #[test]
