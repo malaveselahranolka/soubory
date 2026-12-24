@@ -2090,7 +2090,7 @@ fn draw_failed(app: &mut App, e: &Error) {
 
 fn paint_now(app: &mut App) {
     crate::panes::catch_up(app);
-    crate::scroll::step(app);
+    crate::panes::each_shown(app, crate::scroll::step);
     let Some(mut g) = app.gfx.take() else { return };
     if !g.has_device() {
         // Something else invalidated the window before the next try is due.
@@ -2368,8 +2368,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if !matches!(app.drag, Drag::None) {
                     return LRESULT(0);
                 }
-                app.hover = Hit::None;
-                app.bars_left();
+                crate::panes::each_shown(app, |a| {
+                    a.hover = Hit::None;
+                    a.bars_left();
+                });
                 app.invalidate();
                 LRESULT(0)
             }
@@ -2464,6 +2466,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 app.eat_dblclk = false;
                 let (x, y) = xy(lparam, app.scale);
                 let (ctrl, shift, _) = mods();
+                let named = renaming(app);
+                // After a question about the name the button is long up: nothing to press or drag.
+                if !crate::panes::press(app, x, y) || named && !renaming(app) && GetKeyState(VK_LBUTTON.0 as i32) >= 0 {
+                    app.eat_dblclk = true;
+                    return LRESULT(0);
+                }
                 // Same for a click on an item (it would select or drag whatever moved there).
                 if renaming(app) && matches!(app.hit(x, y), Hit::Row(_) | Hit::Group(_) | Hit::GroupFold(_) | Hit::Empty | Hit::ColRow(..) | Hit::ColEmpty(_)) {
                     // A name that cannot be used keeps its field: the click only says so.
@@ -2488,6 +2496,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
                 let (x, y) = xy(lparam, app.scale);
                 let (ctrl, shift, _) = mods();
+                let before = app.cur;
+                if !crate::panes::press(app, x, y) {
+                    return LRESULT(0);
+                }
+                app.down_on_row &= app.cur == before;
                 // The first click left only its item selected: another item under the pointer
                 // means the list moved in between (a re-sort, live results), so this is a click.
                 let moved = !ctrl && !shift && matches!(app.hit(x, y), Hit::Row(i) if !app.down_on_row || !app.tab().sel.is(i));
@@ -2519,17 +2532,25 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 app.mouse_up(x, y, ctrl, shift);
                 LRESULT(0)
             }
+            WM_MBUTTONDOWN => {
+                let (x, y) = xy(lparam, app.scale);
+                crate::panes::press(app, x, y);
+                LRESULT(0)
+            }
             WM_MBUTTONUP => {
                 // A live left press or drag owns the list (it would carry another item).
                 if !matches!(app.drag, Drag::None) {
                     return LRESULT(0);
                 }
-                // Like the right button: closing a rename is all this click does.
+                // Like the right button: closing a rename is all this click does. In the other
+                // pane its press did that already, or the name cannot be used and stays.
+                let (x, y) = xy(lparam, app.scale);
                 if renaming(app) {
-                    end_rename(app);
+                    if !crate::panes::over(app, x, y) {
+                        end_rename(app);
+                    }
                     return LRESULT(0);
                 }
-                let (x, y) = xy(lparam, app.scale);
                 app.middle_click(x, y);
                 LRESULT(0)
             }
@@ -2548,6 +2569,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_RBUTTONDOWN => {
                 let (x, y) = xy(lparam, app.scale);
+                crate::panes::press(app, x, y);
                 crate::droptarget::right_down(app, x, y);
                 LRESULT(0)
             }
@@ -2557,11 +2579,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
                 // A click that closes a rename does only that: the commit can move the rows
                 // (a re-sort by the new name), so the menu would open on another item.
+                let (x, y) = xy(lparam, app.scale);
                 if renaming(app) {
-                    end_rename(app);
+                    if !crate::panes::over(app, x, y) {
+                        end_rename(app);
+                    }
                     return LRESULT(0);
                 }
-                let (x, y) = xy(lparam, app.scale);
                 let mut p = POINT {
                     x: (lparam.0 & 0xFFFF) as i16 as i32,
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -2583,19 +2607,22 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                     let (ctrl, shift, _) = mods();
                     let (x, y) = (p.x as f32 / app.scale, p.y as f32 / app.scale);
-                    if shift && !ctrl && !app.sheet_open() {
-                        app.wheel_at(x, y, -delta, true);
-                    } else {
-                        app.wheel(x, y, delta, ctrl);
-                    }
+                    crate::panes::under(app, x, y, |app| {
+                        if shift && !ctrl && !app.sheet_open() {
+                            app.wheel_at(x, y, -delta, true);
+                        } else {
+                            app.wheel(x, y, delta, ctrl);
+                        }
+                    });
                 } else if !app.sheet_open() {
-                    app.wheel_at(p.x as f32 / app.scale, p.y as f32 / app.scale, delta, true);
+                    let (x, y) = (p.x as f32 / app.scale, p.y as f32 / app.scale);
+                    crate::panes::under(app, x, y, |app| app.wheel_at(x, y, delta, true));
                 }
                 LRESULT(0)
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT
-                    && (matches!(app.hover, Hit::SideResize | Hit::HeaderEdge(_)) || matches!(app.drag, Drag::Sidebar { .. } | Drag::ColWidth { .. }))
+                    && (matches!(crate::panes::pointed(app).1, Hit::SideResize | Hit::PaneResize | Hit::HeaderEdge(_)) || matches!(app.drag, Drag::Sidebar { .. } | Drag::Panes { .. } | Drag::ColWidth { .. }))
                 {
                     SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
                     return LRESULT(1);

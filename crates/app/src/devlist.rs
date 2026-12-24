@@ -42,6 +42,30 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             };
             *log += &format!("view {:?} {} items loading {} scroll {:.2} across {:.2}/{:.2} selected {} drag {drag} hover {:?} sidebar {} animations {} body {:?}\n", t.view, t.entries.len(), t.loading, t.scroll, t.scroll_x, t.col_scroll, t.sel.count(), app.hover, app.sidebar_on, crate::theme::animations_enabled(), app.lay.body);
         }
+        // What each pane shows, the one in use first.
+        ("panes", _) => {
+            *log += &format!("panes of {} tabs, share {:?}, focus {:?}, title {:?}\n", app.tabs.len(), crate::panes::share(app), app.focus, unsafe {
+                let mut b = [0u16; 260];
+                let n = GetWindowTextW(app.hwnd, &mut b) as usize;
+                String::from_utf16_lossy(&b[..n])
+            });
+            crate::panes::each_shown(app, |a| {
+                let t = a.tab();
+                let picked: Vec<_> = t.sel.indices().iter().map(|&i| t.entries[i].name.clone()).collect();
+                *log += &format!("  {} {} {:?} {} items loading {} scroll {:.1} selected {picked:?} hover {:?} at {:?}\n", if a.guest { "beside" } else { "in use" }, if t.right { "right" } else { "left" }, t.view, t.entries.len(), t.loading, t.scroll, a.hover, a.lay.pane);
+            });
+        }
+        ("mid", [x, y]) => {
+            send(WM_MBUTTONDOWN, 0, at(*x, *y));
+            send(WM_MBUTTONUP, 0, at(*x, *y));
+        }
+        // rpress:X:Y:MS[:PICK]: the right button as the window gets it, the menu taken as `menu` does.
+        ("rpress", [x, y, ..]) => {
+            crate::shell::menudev::arm(step.splitn(4, ':').nth(3).unwrap_or("300"));
+            send(WM_RBUTTONDOWN, 2, at(*x, *y));
+            send(WM_RBUTTONUP, 0, at(*x, *y));
+            *log += &format!("{step}\n{}", crate::shell::menudev::log());
+        }
         // The time the UI thread is held by a click on the column with this number.
         ("sortby", [k]) => {
             let key = [crate::fsys::SortKey::Name, crate::fsys::SortKey::Modified, crate::fsys::SortKey::Kind][*k as usize % 3];

@@ -9,10 +9,10 @@
 //! window alone, the title, the text fields, the rubber band, leaves it out then. What runs inside
 //! only changes data, geometry and pixels: no menu, dialog, file operation or COM call, because
 //! messages handled there would act on the wrong pane.
-use crate::app::{App, Focus, Hit, Loc, Tab};
+use crate::app::{App, Drag, Focus, Hit, Loc, Tab};
 use crate::geom::Rect;
 use crate::gfx::Canvas;
-use crate::layout::{self, Layout};
+use crate::layout::{self, Layout, PANE_MIN};
 use crate::theme::{Mode, Theme};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
@@ -144,35 +144,93 @@ fn turn(app: &mut App) {
     app.tabs[a].right_on = k > a;
 }
 
+const NARROW: &str = "Okno je na dva panely příliš úzké.";
+
+/// `new` opens as the other pane of the card, which has one. False: two do not fit in the window.
+fn divide(app: &mut App, new: Tab) -> bool {
+    join(app, new);
+    app.relayout();
+    if !both(app) {
+        part(app, app.cur + 1);
+        app.relayout();
+        app.note(NARROW);
+        return false;
+    }
+    crate::win::watch_current(app);
+    catch_up(app);
+    app.invalidate();
+    true
+}
+
+/// „Dva panely“: the same place once more on the right, where the work goes on. With two panes the
+/// one not in use closes.
+pub fn toggle(app: &mut App) {
+    if app.pick.is_some() {
+        return;
+    }
+    if let Some(k) = other(app) {
+        return close(app, k);
+    }
+    crate::win::end_rename(app);
+    let new = crate::tabs::copy(app.tab());
+    if divide(app, new) {
+        activate(app);
+    }
+}
+
 /// `loc` in the other pane, which opens for it. The work stays in this one.
 pub fn open(app: &mut App, loc: Loc) {
     if other(app).is_none() {
         let mut t = Tab::new(loc, crate::app::View::List);
         crate::viewstore::enter(&mut t, false);
         t.stale = true;
-        join(app, t);
-        app.relayout();
-        catch_up(app);
-    } else {
-        beside(app, |a| a.go(loc));
+        divide(app, t);
+    } else if beside(app, |a| a.go(loc)).is_none() {
+        app.note(NARROW);
     }
+}
+
+/// Closes pane `k` of the open card; the other one has the card for itself. Like a closed card it
+/// can be opened again, as a tab.
+pub fn close(app: &mut App, k: usize) {
+    crate::win::end_rename(app);
+    if k == app.cur {
+        activate(app);
+    }
+    if other(app) != Some(k) {
+        return;
+    }
+    let t = part(app, k);
+    crate::tabs::closed(app, app.cur + 1, vec![crate::tabs::copy(&t)]);
+    app.relayout();
+    crate::win::watch_current(app);
+    crate::win::set_title(app);
     app.invalidate();
 }
 
 /// The other pane is the one in use now, and the window's own parts follow it.
 pub fn activate(app: &mut App) {
+    if !matches!(app.drag, Drag::None) {
+        return;
+    }
+    crate::win::end_rename(app);
+    crate::win::end_field_focus(app);
+    app.focus = Focus::Content;
+    app.tsel = Default::default();
     if !both(app) {
         turn(app);
         return app.after_tab_switch();
     }
+    let fresh = std::mem::take(&mut app.side.fresh);
+    app.side.second = false;
     swap(app);
     let a = start(&app.tabs, app.cur);
     app.tabs[a].right_on = app.cur > a;
-    app.focus = Focus::Content;
-    app.tsel = Default::default();
     crate::win::set_title(app);
     crate::win::sync_search_field(app);
-    app.flush_deferred();
+    // The search field is as wide as the place needs.
+    app.relayout();
+    if fresh { app.bring_up() } else { app.flush_deferred() }
     app.invalidate();
 }
 
@@ -207,6 +265,8 @@ pub struct Side {
     id: u64,
     /// It came on screen and was not listed since.
     fresh: bool,
+    /// Tab came from this one to the one in use, which is the second list of the round then.
+    pub second: bool,
     lay: Layout,
     hover: Hit,
     drop_hl: Option<(Rect, bool)>,
@@ -291,6 +351,105 @@ pub fn each_shown(app: &mut App, mut f: impl FnMut(&mut App)) {
     beside(app, f);
 }
 
+// ---- the mouse ----------------------------------------------------------------------------------
+
+/// Whether the point is on the pane beside the one in use. What lies over it or belongs to the
+/// window (the line between the panes, their closing buttons) is not that pane, and while
+/// something is dragged only the one in use counts.
+pub fn over(app: &App, x: f32, y: f32) -> bool {
+    let l = &app.side.lay;
+    both(app) && matches!(app.drag, Drag::None) && !app.sheet_open() && (l.pane.contains(x, y) || l.status.contains(x, y)) && app.hit(x, y) == Hit::None
+}
+
+/// Runs `f` for the pane under the point; that does not make it the one in use.
+pub fn under<R>(app: &mut App, x: f32, y: f32, f: impl FnOnce(&mut App) -> R) -> R {
+    let k = if over(app, x, y) { other(app) } else { None };
+    with_pane(app, k.unwrap_or(app.cur), f)
+}
+
+/// The button that closes the pane beside the one in use.
+pub fn close_beside(app: &App, x: f32, y: f32) -> Hit {
+    if both(app) && app.side.lay.status.right(crate::paint::close_w(app)).contains(x, y) { Hit::PaneClose(!app.tab().right as usize) } else { Hit::None }
+}
+
+/// A button goes down: in the other pane it makes that one the one in use, and acts there. False:
+/// the name being typed cannot be used, so the press only says so.
+pub fn press(app: &mut App, x: f32, y: f32) -> bool {
+    if !over(app, x, y) {
+        return true;
+    }
+    if !crate::win::commit_rename(app, false) {
+        return false;
+    }
+    activate(app);
+    true
+}
+
+/// The pointer moved: what it is on in the other pane.
+pub fn hover(app: &mut App, x: f32, y: f32) {
+    let now = match app.hover {
+        h @ Hit::PaneClose(_) => h,
+        _ if over(app, x, y) => beside(app, |a| a.hit(x, y)).unwrap_or_default(),
+        _ => Hit::None,
+    };
+    if app.side.hover != now {
+        app.side.hover = now;
+        app.invalidate();
+    }
+}
+
+/// The pane the pointer is in, and what it is on there.
+pub fn pointed(app: &App) -> (usize, Hit) {
+    match partner(app) {
+        Some(k) if app.hover == Hit::None => (k, app.side.hover),
+        _ => (app.cur, app.hover),
+    }
+}
+
+// ---- the line between ---------------------------------------------------------------------------
+
+/// The left end of the panes, and the width they share.
+fn span(app: &App) -> Option<(f32, f32)> {
+    both(app).then(|| (app.lay.pane.x.min(app.side.lay.pane.x), app.lay.pane.w + app.side.lay.pane.w))
+}
+
+/// How much of it the left one has.
+pub fn share(app: &App) -> Option<f32> {
+    let (x, w) = span(app)?;
+    Some((app.lay.divider?.cx() - 0.5 - x) / w)
+}
+
+/// Gives the left pane that share, as far as neither gets too narrow.
+pub fn set_share(app: &mut App, s: f32) {
+    let Some((_, w)) = span(app) else { return };
+    app.prefs.split = (w * s).clamp(PANE_MIN, w - PANE_MIN) / w;
+    app.relayout();
+    app.invalidate();
+}
+
+/// The dragged line follows the pointer.
+pub fn drag(app: &mut App, x: f32) {
+    if let (Some((x0, w)), Drag::Panes { grab, .. }) = (span(app), &app.drag) {
+        set_share(app, (x - grab - 0.5 - x0) / w);
+    }
+}
+
+/// The line stays where it is now, in every window and the next time; it was at `was`.
+pub fn keep_share(app: &mut App, was: f32) {
+    let now = std::mem::replace(&mut app.prefs.split, was);
+    crate::prefs::change(app, |p| p.split = now);
+    app.relayout();
+}
+
+/// By a step or, with None, to the middle.
+pub fn move_share(app: &mut App, by: Option<f32>) {
+    let was = app.prefs.split;
+    if let Some(s) = share(app) {
+        set_share(app, by.map_or(0.5, |d| s + d));
+        keep_share(app, was);
+    }
+}
+
 /// The window was laid out with both panes of its card.
 pub fn lay_out(app: &mut App, [left, right]: [Layout; 2]) {
     let Some(k) = other(app) else { return };
@@ -340,6 +499,7 @@ pub(crate) mod tests {
     use crate::app::View;
     use crate::tabs;
     use std::path::PathBuf;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
     /// Two panes on folders that exist, `a` with 3 files and `b` with 5; the left one is in use.
     pub fn real(tag: &str) -> (App, PathBuf) {
@@ -416,6 +576,184 @@ pub(crate) mod tests {
         app.pressed = Hit::None;
         app.flush_deferred();
         assert_eq!(rows(&app), [2, 3]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The middle of row `i` of the pane beside the one in use.
+    fn row_beside(app: &mut App, i: usize) -> (f32, f32) {
+        beside(app, |a| (a.row_rect(i).x + 60.0, a.row_rect(i).cy())).unwrap()
+    }
+
+    #[test]
+    fn a_press_in_the_other_pane_acts_there_at_once() {
+        let (mut app, d) = real("press");
+        let (x, y) = row_beside(&mut app, 2);
+        // Under the pointer it lights up and scrolls, without becoming the one in use.
+        app.mouse_move(x, y);
+        assert_eq!((app.hover, app.side.hover, pointed(&app), app.cur), (Hit::None, Hit::Row(2), (1, Hit::Row(2)), 0));
+        app.h = 200.0;
+        app.relayout();
+        under(&mut app, x, y, |a| a.wheel(x, y, -60.0, false));
+        assert!(app.tabs[1].scroll > 0.0 && app.tabs[0].scroll == 0.0 && app.cur == 0);
+        app.tabs[1].scroll = 0.0;
+        app.h = 720.0;
+        app.relayout();
+        assert!(press(&mut app, x, y));
+        app.mouse_down(x, y, false, false);
+        app.mouse_up(x, y, false, false);
+        assert_eq!((app.cur, app.tab().sel.indices(), app.tabs[0].right_on, app.focus), (1, vec![2], true, Focus::Content));
+        // On something of the window it changes nothing.
+        let l = app.lay.clone();
+        for (x, y) in [(l.sidebar.cx(), l.sidebar.b() - 60.0), (l.toolbar.cx(), 5.0), (l.divider.unwrap().cx(), 300.0)] {
+            assert!(press(&mut app, x, y));
+            assert_eq!(app.cur, 1);
+        }
+        // While something is dragged only the pane it began in counts.
+        app.drag = Drag::Band { origin: (0.0, 0.0), now: (0.0, 0.0), keep: Vec::new() };
+        let (x, y) = row_beside(&mut app, 0);
+        assert!(press(&mut app, x, y) && app.cur == 1);
+        app.drag = Drag::None;
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_pane_closes_and_comes_back_as_a_tab() {
+        let (mut app, d) = real("close");
+        let places = |app: &App| app.tabs.iter().map(|t| (t.loc.title(), t.right)).collect::<Vec<_>>();
+        let is = |v: &[(&str, bool)]| v.iter().map(|x| (x.0.to_string(), x.1)).collect::<Vec<_>>();
+        // The button in the other pane's bar closes that one without going there.
+        let s = app.side.lay.status;
+        let at = (s.r() - 20.0, s.cy());
+        app.mouse_move(at.0, at.1);
+        assert_eq!((app.hover, app.side.hover), (Hit::PaneClose(1), Hit::PaneClose(1)));
+        assert!(press(&mut app, at.0, at.1) && app.cur == 0);
+        app.mouse_down(at.0, at.1, false, false);
+        app.mouse_up(at.0, at.1, false, false);
+        assert_eq!((places(&app), app.cur, both(&app)), (is(&[("a", false)]), 0, false));
+        tabs::reopen(&mut app);
+        assert_eq!((places(&app), app.cur), (is(&[("a", false), ("b", false)]), 1));
+        // The same place on the right, where the work goes on; again: the left one goes.
+        toggle(&mut app);
+        assert_eq!((places(&app), app.cur, both(&app)), (is(&[("a", false), ("b", false), ("b", true)]), 2, true));
+        assert_eq!(app.tab().entries.len(), 5);
+        toggle(&mut app);
+        assert_eq!((places(&app), app.cur), (is(&[("a", false), ("b", false)]), 1));
+        // The one in use closes too: the other takes over.
+        toggle(&mut app);
+        app.go(Loc::Folder(d.join("a")));
+        app.activate(Hit::PaneClose(1));
+        assert_eq!((places(&app), app.cur), (is(&[("a", false), ("b", false)]), 1));
+        // A whole card closes and comes back whole.
+        toggle(&mut app);
+        app.close_tab(app.cur);
+        assert_eq!(places(&app), is(&[("a", false)]));
+        tabs::reopen(&mut app);
+        assert_eq!((places(&app), app.cur, both(&app)), (is(&[("a", false), ("b", false), ("b", true)]), 2, true));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn two_panes_need_room() {
+        let (mut app, d) = real("room");
+        app.w = 500.0;
+        app.relayout();
+        // Only the one in use shows, and the strip says that there is more.
+        assert!(!both(&app) && app.lay.tabs.is_some() && app.lay.divider.is_none());
+        open(&mut app, Loc::Computer);
+        assert_eq!(app.status_note.as_ref().map(|n| n.text.as_str()), Some(NARROW));
+        assert_eq!(app.tabs[1].loc, Loc::Folder(d.join("b")));
+        // F6 goes to the hidden one.
+        crate::focus::next_area(&mut app, false);
+        assert_eq!((app.cur, app.tab().entries.len(), app.focus), (1, 5, Focus::Content));
+        crate::focus::next_area(&mut app, true);
+        assert_eq!(app.cur, 0);
+        app.w = 1120.0;
+        app.relayout();
+        assert!(both(&app) && app.lay.tabs.is_none());
+        // With one pane there is nothing to open for in a narrow window.
+        toggle(&mut app);
+        app.w = 500.0;
+        app.relayout();
+        app.status_note = None;
+        toggle(&mut app);
+        assert_eq!((app.tabs.len(), app.lay.tabs.is_some(), app.status_note.as_ref().map(|n| n.text.as_str())), (1, false, Some(NARROW)));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_line_between_moves_by_mouse_and_keys() {
+        let (mut app, d) = real("line");
+        let was = share(&app).unwrap();
+        assert!((was - 0.5).abs() < 0.01);
+        let at = app.lay.divider.unwrap();
+        app.mouse_down(at.x + 1.0, 300.0, false, false);
+        app.mouse_move(at.x + 81.0, 300.0);
+        assert!((app.lay.divider.unwrap().x - at.x - 80.0).abs() <= 1.0);
+        // Neither gets narrower than it may.
+        app.mouse_move(5000.0, 300.0);
+        assert_eq!(app.side.lay.pane.w, PANE_MIN);
+        app.mouse_move(-5000.0, 300.0);
+        assert_eq!(app.lay.pane.w, PANE_MIN);
+        app.mouse_up(-5000.0, 300.0, false, false);
+        let left = share(&app).unwrap();
+        crate::focus::to(&mut app, Hit::PaneResize);
+        assert!(crate::focus::key(&mut app, VK_RIGHT, false, false, false));
+        assert!((share(&app).unwrap() - left - 0.05).abs() < 0.005);
+        assert_eq!(app.focus, Focus::Bar(Hit::PaneResize));
+        crate::focus::key(&mut app, VK_HOME, false, false, false);
+        assert_eq!(app.prefs.split, 0.5);
+        crate::focus::key(&mut app, VK_LEFT, false, false, false);
+        app.double_click(app.lay.divider.unwrap().cx(), 300.0);
+        assert_eq!(app.prefs.split, 0.5);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_keyboard_goes_through_both_lists() {
+        let (mut app, d) = real("keys");
+        let round = |app: &mut App, back| {
+            let mut v = Vec::new();
+            for _ in 0..40 {
+                crate::focus::next(app, back);
+                v.push((app.cur, app.focus));
+                if v.len() > 2 && app.focus == Focus::Content && v.iter().filter(|x| x.1 == Focus::Content).count() == 2 {
+                    break;
+                }
+            }
+            v
+        };
+        // From the left list to the right one, then the parts, the line last, and the left one.
+        let v = round(&mut app, false);
+        assert_eq!((v[0], v[v.len() - 1]), ((1, Focus::Content), (0, Focus::Content)));
+        assert_eq!(v[v.len() - 2], (1, Focus::Bar(Hit::PaneResize)));
+        assert!(v.contains(&(1, Focus::Search)));
+        // Back the same way: past the line to the list Tab was in.
+        let w = round(&mut app, true);
+        assert_eq!((w[0], w[w.len() - 2], w[w.len() - 1]), ((0, Focus::Bar(Hit::PaneResize)), (1, Focus::Content), (0, Focus::Content)));
+        // Begun on the right the left one is the second.
+        activate(&mut app);
+        let v = round(&mut app, false);
+        assert_eq!((v[0].0, v[v.len() - 1].0), (0, 1));
+        // F6 takes them as they lie; the address needs a window.
+        crate::focus::next_area(&mut app, true);
+        assert_eq!((app.cur, app.focus), (0, Focus::Content));
+        crate::focus::next_area(&mut app, false);
+        assert_eq!((app.cur, app.focus), (1, Focus::Content));
+        app.focus = Focus::Search;
+        crate::focus::next_area(&mut app, false);
+        assert_eq!((app.cur, app.focus), (0, Focus::Content));
+        crate::focus::next_area(&mut app, true);
+        assert_eq!((app.cur, app.focus), (0, Focus::Search));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_picker_has_one_pane() {
+        let (mut app, d) = real("pick");
+        toggle(&mut app);
+        app.pick = Some(crate::pick::Picker::offline(Default::default()));
+        app.key(VK_D, true, true, false);
+        assert_eq!(app.tabs.len(), 1);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

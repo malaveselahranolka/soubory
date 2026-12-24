@@ -166,6 +166,11 @@ pub fn cli(args: &[String]) -> i32 {
         if arg(args, "--split-active") == Some("left") {
             crate::panes::activate(&mut app);
         }
+        match arg(args, "--split-hover") {
+            Some("line") => app.hover = Hit::PaneResize,
+            Some("close") => app.hover = Hit::PaneClose(app.tab().right as usize),
+            _ => {}
+        }
     } else {
         select(&mut app, arg(args, "--select"));
     }

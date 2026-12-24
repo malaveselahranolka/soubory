@@ -1569,7 +1569,7 @@ fn strip_w(_app: &App, _s: Rect) -> f32 {
 }
 
 /// Width of the button that closes this pane, with the space around it.
-fn close_w(app: &App) -> f32 {
+pub fn close_w(app: &App) -> f32 {
     if crate::panes::other(app).is_some() { 34.0 } else { 0.0 }
 }
 

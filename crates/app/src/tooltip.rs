@@ -5,6 +5,7 @@ use crate::app::{App, Hit, Loc, View};
 use crate::columns;
 use crate::fsys::{self, Entry};
 use crate::gfx::Font;
+use crate::panes;
 use crate::sidebar::Row;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -25,8 +26,8 @@ struct State {
     /// The tooltip window, its owner, and the scale and theme it was made for.
     tip: Option<(HWND, HWND, f32, bool)>,
     font: Option<HFONT>,
-    /// What the pointer rests on: the item, and whether it is on the item's name.
-    on: (Hit, bool),
+    /// What the pointer rests on: the item, whether it is on the item's name, and the tab.
+    on: (Hit, bool, usize),
     shown: bool,
     /// When the last tip went: the next one comes sooner while the pointer goes along a toolbar.
     gone: Option<Instant>,
@@ -41,7 +42,8 @@ pub fn moved(app: &mut App, x: f32) {
     if app.hwnd.is_invalid() {
         return;
     }
-    let on = (app.hover, matches!(app.hover, Hit::Row(i) if app.on_name(i, x)));
+    let (k, h) = panes::pointed(app);
+    let on = (h, matches!(h, Hit::Row(i) if panes::with_pane(app, k, |a| a.on_name(i, x))), k);
     let (same, soon) = ST.with(|s| {
         let s = s.borrow();
         (s.on == on, s.shown || s.gone.is_some_and(|t| t.elapsed() < Duration::from_millis(300)))
@@ -52,7 +54,7 @@ pub fn moved(app: &mut App, x: f32) {
     hide(app.hwnd);
     ST.with(|s| s.borrow_mut().on = on);
     if let Hit::Row(i) = on.0 {
-        let (p, e) = (app.tab().path_of(i), app.tab().entries[i].clone());
+        let (p, e) = (app.tabs[k].path_of(i), app.tabs[k].entries[i].clone());
         crate::media::soon(app, &p, &e);
     }
     // Nothing is asked for while a sheet is open or a file dragged; the timer checks again.
@@ -94,7 +96,7 @@ pub fn message(hwnd: HWND, msg: u32) {
         hide(hwnd);
         // 0x02A3 is WM_MOUSELEAVE: coming back to the same thing asks again.
         if msg == 0x02A3 {
-            ST.with(|s| s.borrow_mut().on = (Hit::None, false));
+            ST.with(|s| s.borrow_mut().on = (Hit::None, false, 0));
         }
     }
     if msg == WM_DESTROY {
@@ -107,17 +109,17 @@ pub fn message(hwnd: HWND, msg: u32) {
 }
 
 /// TIMER_TIP: the pointer has rested long enough, or the tip has been there long enough.
-pub fn tick(app: &App) {
+pub fn tick(app: &mut App) {
     unsafe {
         let _ = KillTimer(Some(app.hwnd), TIMER_TIP);
         let (on, shown) = ST.with(|s| (s.borrow().on, s.borrow().shown));
         let mut pt = POINT::default();
         let free = matches!(app.drag, crate::app::Drag::None) && app.pressed == Hit::None;
-        if shown || !free || app.sheet_open() || on.0 != app.hover || GetCursorPos(&mut pt).is_err() || WindowFromPoint(pt) != app.hwnd {
+        if shown || !free || app.sheet_open() || (on.2, on.0) != panes::pointed(app) || GetCursorPos(&mut pt).is_err() || WindowFromPoint(pt) != app.hwnd {
             hide(app.hwnd);
             return;
         }
-        if let Some(text) = text(app, on.0, on.1) {
+        if let Some(text) = panes::with_pane(app, on.2, |a| text(a, on.0, on.1)) {
             show(app, &text, pt);
             SetTimer(Some(app.hwnd), TIMER_TIP, STAYS, None);
         }
@@ -223,7 +225,13 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
         Hit::Search if l.search_icon => "Hledat (Ctrl+F)".into(),
         Hit::NewTab => "Nová karta (Ctrl+T)".into(),
         Hit::TabClose(_) => "Zavřít kartu (Ctrl+W)".into(),
+        Hit::PaneClose(_) => "Zavřít panel".into(),
         Hit::IconSlider => "Velikost ikon (Ctrl+kolečko myši)".into(),
+        // A line for each half of a divided card.
+        Hit::Tab(k) if panes::card(&app.tabs, k).len() > 1 => {
+            let line = |t: &crate::app::Tab| t.loc.folder().map_or_else(|| t.loc.title(), |p| p.to_string_lossy().into_owned());
+            app.tabs[panes::card(&app.tabs, k)].iter().map(line).collect::<Vec<_>>().join("\n")
+        }
         Hit::Tab(k) => {
             let loc = &app.tabs.get(k)?.loc;
             match loc.folder() {

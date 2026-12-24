@@ -178,7 +178,7 @@ fn adopt(app: &mut App, new: Prefs) {
     let p = &app.prefs;
     let sidebar = p.side_hidden != old.side_hidden || p.side_tree != old.side_tree || p.favorites != old.favorites || p.saved != old.saved;
     let rows = p.rows != old.rows;
-    let bar = p.up_btn != old.up_btn;
+    let bar = p.up_btn != old.up_btn || p.split != old.split;
     crate::fsys::SHOW_PROTECTED.store(p.show_protected, std::sync::atomic::Ordering::Relaxed);
     let list = p.show_hidden != old.show_hidden || p.show_protected != old.show_protected || p.folders_first != old.folders_first;
     if p.style != old.style {

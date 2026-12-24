@@ -142,7 +142,7 @@ pub fn list_menu(app: &mut App) {
 // ---- opening and closing ----------------------------------------------------------------------
 
 /// The same place seen the same way, without its items: they are listed when it is shown.
-fn copy(t: &Tab) -> Tab {
+pub fn copy(t: &Tab) -> Tab {
     let mut new = Tab::new(t.loc.clone(), t.view);
     crate::viewstore::Look::of(t).put(&mut new);
     new.hist = t.hist.clone();
@@ -159,7 +159,7 @@ pub fn closing(app: &App, i: usize) {
     closed(app, c.start, app.tabs[c].iter().map(copy).collect());
 }
 
-fn closed(app: &App, i: usize, card: Vec<Tab>) {
+pub fn closed(app: &App, i: usize, card: Vec<Tab>) {
     if app.pick.is_none() {
         CLOSED.with(|c| {
             let mut c = c.borrow_mut();

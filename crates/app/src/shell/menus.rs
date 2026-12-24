@@ -720,6 +720,9 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
             app.sidebar_on,
             true,
         );
+        if app.pick.is_none() {
+            append(m, C_SPLIT, "Dva panely\tCtrl+Shift+D", crate::panes::other(app).is_some(), true);
+        }
         append(m, C_FULL, "Celá obrazovka\tF11", app.full.is_some(), app.pick.is_none());
         sep(m);
         if let Loc::Search { text, scope } = &app.tab().loc {
@@ -756,7 +759,7 @@ pub(crate) mod cmd {
         C_GOTO as GOTO, C_HIDDEN as HIDDEN, C_MAP_DRIVE as MAP_DRIVE, C_NEW_FOLDER as NEW_FOLDER, C_NEW_TAB as NEW_TAB,
         C_NEW_WINDOW as NEW_WINDOW, C_PREVIEW as PREVIEW, C_PROPS as PROPS, C_REFRESH as REFRESH, C_SAVE_SEARCH as SAVE_SEARCH,
         C_SELECT_ALL as SELECT_ALL, C_SIDEBAR as SIDEBAR, C_SORT0 as SORT0, C_TERMINAL as TERMINAL, C_UNMAP_DRIVE as UNMAP_DRIVE,
-        C_VIEW0 as VIEW0, C_GROUP0 as GROUP0, C_EMPTY_BIN as EMPTY_BIN, C_REVEAL as REVEAL, C_PACK as PACK,
+        C_VIEW0 as VIEW0, C_GROUP0 as GROUP0, C_EMPTY_BIN as EMPTY_BIN, C_REVEAL as REVEAL, C_PACK as PACK, C_SPLIT as SPLIT,
     };
 }
 
@@ -791,6 +794,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
             app.invalidate();
         }
         C_SIDEBAR => app.toggle_sidebar(),
+        C_SPLIT => crate::panes::toggle(app),
         C_FULL => crate::win::toggle_full(app),
         C_UNDO => crate::undo::undo(app),
         C_REDO => crate::undo::redo(app),

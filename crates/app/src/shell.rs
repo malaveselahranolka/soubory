@@ -106,6 +106,7 @@ const C_SHARE: u32 = OWN + 145;
 pub(crate) const C_FULL: u32 = OWN + 105;
 pub(crate) const C_UNDO: u32 = OWN + 106;
 pub(crate) const C_REDO: u32 = OWN + 107;
+pub(crate) const C_SPLIT: u32 = OWN + 165;
 const C_HIDDEN0: u32 = OWN + 108; // +0..15: parents with no room on the path bar
 const HIDDEN_MAX: usize = 16;
 // Taken by features on their way: two panes OWN + 165..168, what takes up space + 170, progress

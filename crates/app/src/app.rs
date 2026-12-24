@@ -458,6 +458,11 @@ pub enum Drag {
         grab: f32,
         to: Option<(f32, f32)>,
     },
+    /// The line between two panes, held `grab` from its middle; the share it began with.
+    Panes {
+        grab: f32,
+        was: f32,
+    },
     ColWidth {
         col: Col,
         start_x: f32,

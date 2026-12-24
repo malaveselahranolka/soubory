@@ -1,5 +1,6 @@
 //! Mouse and keyboard: what lies under a point, and what a click, a drag or a key does.
 use super::*;
+use crate::panes;
 use crate::placebar::Above;
 
 impl App {
@@ -61,6 +62,9 @@ impl App {
         if self.sidebar_on && l.side_resize.contains(x, y) {
             return Hit::SideResize;
         }
+        if !self.guest && l.divider.is_some_and(|d| d.contains(x, y)) {
+            return Hit::PaneResize;
+        }
         if let Some(a) = crate::scroll::hit(self, x, y) {
             return Hit::Scroll(a);
         }
@@ -98,13 +102,16 @@ impl App {
             let i = self.item_at(x, y).filter(|&i| self.tab().view != View::List || x < self.row_rect(i).r() - crate::scroll::GUTTER);
             return i.map(Hit::Row).unwrap_or(Hit::Empty);
         }
-        Hit::None
+        panes::close_beside(self, x, y)
     }
 
     // ---- mouse --------------------------------------------------------------------------------
 
     pub fn mouse_move(&mut self, x: f32, y: f32) {
         self.bars_near(x, y);
+        if matches!(self.drag, Drag::None) {
+            panes::beside(self, |a| a.bars_near(x, y));
+        }
         match &mut self.drag {
             Drag::Sidebar { start_x, start_w } => {
                 let w = (*start_w + x - *start_x).clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX.min((self.w - layout::CONTENT_MIN).max(layout::SIDEBAR_MIN)));
@@ -150,6 +157,7 @@ impl App {
             }
             Drag::Scroll { .. } => return self.bar_drag(x, y),
             Drag::ColWidth { .. } | Drag::ColMove { .. } => return crate::columns::drag(self, x),
+            Drag::Panes { .. } => return panes::drag(self, x),
             Drag::Page { .. } => return,
             Drag::Out => return,
             Drag::Tab { .. } => {
@@ -166,12 +174,13 @@ impl App {
             self.hover = h;
             self.invalidate();
         }
+        panes::hover(self, x, y);
         crate::tooltip::moved(self, x);
     }
 
     pub fn update_band(&mut self) {
         if let Drag::Band { .. } = &self.drag {
-            let band = self.band_rect().unwrap();
+            let Some(band) = self.band_rect() else { return };
             let Drag::Band { keep, now, .. } = &mut self.drag else {
                 return;
             };
@@ -244,6 +253,7 @@ impl App {
                     start_w: self.side_w(),
                 }
             }
+            Hit::PaneResize => self.drag = Drag::Panes { grab: x - self.lay.divider.unwrap_or_default().cx(), was: self.prefs.split },
             Hit::SideRow(_) if crate::tree::press(self, h, x) => self.pressed = Hit::None,
             Hit::Row(i) => {
                 if !ctrl && !shift {
@@ -335,6 +345,9 @@ impl App {
         let pressed = std::mem::take(&mut self.pressed);
         if matches!(was, Drag::Slider) {
             crate::viewstore::record(self);
+        }
+        if let Drag::Panes { was, .. } = was {
+            panes::keep_share(self, was);
         }
         if crate::columns::release(self, &was) {
             self.invalidate();
@@ -433,6 +446,7 @@ impl App {
             }
             Hit::Tab(i) => self.switch_tab(i),
             Hit::TabClose(i) => self.close_tab(i),
+            Hit::PaneClose(k) => panes::close(self, panes::start(&self.tabs, self.cur) + k),
             Hit::NewTab => {
                 let loc = self.tab().loc.clone();
                 self.new_tab(loc);
@@ -477,6 +491,7 @@ impl App {
             // With Ctrl in a new tab, as Explorer.
             Hit::Row(i) => self.open(i, !self.offscreen && crate::win::mods().0),
             Hit::HeaderEdge(c) => crate::columns::fit(self, c),
+            Hit::PaneResize => panes::move_share(self, None),
             // The first press of the pair already turned the arrow; quick clicks each turn it.
             Hit::Group(g) | Hit::GroupFold(g) => self.fold(g),
             Hit::Drag => crate::win::caption(self, Cap::Max),
@@ -707,6 +722,7 @@ impl App {
             (VK_Z, true, false, false) => crate::undo::undo(self),
             (VK_Y, true, false, false) | (VK_Z, true, true, false) => crate::undo::redo(self),
             (VK_D, true, false, false) => crate::shell::duplicate(self),
+            (VK_D, true, true, false) => panes::toggle(self),
             (VK_DELETE, false, s, false) => crate::shell::delete(self, s),
             (VK_F2, false, false, false) => crate::win::begin_rename(self),
             (VK_K, true, false, false) => crate::palette::open(self),

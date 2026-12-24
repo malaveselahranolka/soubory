@@ -89,6 +89,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Zobrazit nebo skrýt skryté soubory", "Ctrl+Shift+.", Act::Own(cmd::HIDDEN)),
     ("Náhledový panel", "Alt+P", Act::Own(cmd::PREVIEW)),
     ("Postranní panel", "Ctrl+Shift+S", Act::Own(cmd::SIDEBAR)),
+    ("Dva panely", "Ctrl+Shift+D", Act::Own(cmd::SPLIT)),
     ("Celá obrazovka", "F11", Act::F(crate::win::toggle_full)),
     ("Hledat", "Ctrl+F", Act::F(crate::win::focus_search)),
     ("Uložit hledání", "", Act::Own(cmd::SAVE_SEARCH)),
@@ -111,8 +112,13 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Odpojit síťovou jednotku…", "", Act::Own(cmd::UNMAP_DRIVE)),
 ];
 
+/// The commands of two panes only where they do something.
+fn offered(app: &App, act: &Act) -> bool {
+    !matches!(act, Act::Own(cmd::SPLIT)) || app.pick.is_none()
+}
+
 fn items(app: &App) -> Vec<Item> {
-    let mut v: Vec<Item> = COMMANDS.iter().map(|(l, k, a)| Item { label: (*l).into(), keys: k, act: a.clone() }).collect();
+    let mut v: Vec<Item> = COMMANDS.iter().filter(|c| offered(app, &c.2)).map(|(l, k, a)| Item { label: (*l).into(), keys: k, act: a.clone() }).collect();
     if crate::shell::can_tag(app) {
         v.extend(crate::theme::TAGS.iter().enumerate().map(|(i, t)| Item { label: format!("Přidat nebo odebrat štítek: {}", t.1), keys: "", act: Act::Tag(i) }));
     }

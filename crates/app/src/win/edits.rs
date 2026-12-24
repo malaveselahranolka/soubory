@@ -607,12 +607,12 @@ pub fn end_rename(app: &mut App) {
 }
 
 /// Enter, Esc, a click in the list. False: the name cannot be used and the field stays open.
-pub(super) fn commit_rename(app: &mut App, cancel: bool) -> bool {
+pub fn commit_rename(app: &mut App, cancel: bool) -> bool {
     close_rename(app, cancel, true)
 }
 
 fn close_rename(app: &mut App, cancel: bool, keep: bool) -> bool {
-    let Some((h, row, path)) = rename_edit(app) else {
+    let Some((h, row, path)) = rename_edit(app).filter(|_| !app.guest) else {
         return true;
     };
     let text = edit_text(h);
