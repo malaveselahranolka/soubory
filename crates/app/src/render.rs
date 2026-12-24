@@ -170,6 +170,9 @@ pub fn cli(args: &[String]) -> i32 {
         crate::panes::open(&mut app, Loc::Folder(PathBuf::from(p)));
         crate::panes::activate(&mut app);
         app.tab_mut().view = view(arg(args, "--split-view").or(arg(args, "--view")).unwrap_or(""));
+        if let Some(stage) = arg(args, "--split-usage") {
+            crate::usage::demo(&mut app, stage);
+        }
         app.relayout();
         select(&mut app, arg(args, "--split-select"));
         crate::views::sync_columns(&mut app);
