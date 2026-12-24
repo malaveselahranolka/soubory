@@ -1392,7 +1392,7 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
         c.text(label, r.inset(4.0, 0.0), Font::Small, ink, Align::Center);
     }
     if let (Some(r), Some(label)) = (v.get(2), button(app.tab())) {
-        crate::placebar::draw_button(app, c, t, 2, *r, label, true);
+        crate::placebar::draw_button(app, c, t, crate::app::Hit::Scope(2), *r, label, true);
         let text = status(app.tab());
         let room = Rect::new(r.r() + 16.0, bar.y, bar.r() - 16.0 - r.r() - 16.0, bar.h);
         // Whole or not at all; the status bar says it too.

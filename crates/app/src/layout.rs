@@ -13,6 +13,8 @@ pub const ROWS: [f32; 3] = [22.0, 26.0, 34.0];
 pub const STATUS_H: f32 = 28.0;
 pub const TABS_H: f32 = 32.0;
 pub const SCOPE_H: f32 = 36.0;
+/// The shelf's bar under everything else in the card.
+pub const SHELF_H: f32 = 36.0;
 /// The picker's bottom bar (file types, Zrušit, the OK button): the toolbar's height.
 pub const PICK_H: f32 = 52.0;
 pub const CARD_RADIUS: f32 = 8.0;
@@ -75,6 +77,8 @@ pub struct Layout {
     pub divider: Option<Rect>,
     /// The picker's bottom bar, under the sidebar and the card.
     pub pick: Option<Rect>,
+    /// The shelf's bar, over the whole width of the card.
+    pub shelf: Option<Rect>,
 }
 
 pub struct LayoutIn {
@@ -92,6 +96,8 @@ pub struct LayoutIn {
     pub header: bool,
     pub preview: Option<f32>,
     pub pick: bool,
+    /// The shelf holds something.
+    pub shelf: bool,
     /// The user wants the Up arrow.
     pub up: bool,
     /// The glass look: the sidebar and the content float as panels, [`GAP`] from every edge.
@@ -188,6 +194,11 @@ pub fn compute(i: &LayoutIn) -> Layout {
     let side_resize = Rect::new(sw - 3.0 + gap / 2.0, below.y, 6.0, below.h);
     let card = below.cut_left(sw + gap).cut_right(gap);
     let mut inner = card;
+    let shelf = i.shelf.then(|| {
+        let b = inner.bottom(SHELF_H);
+        inner = inner.cut_bottom(SHELF_H);
+        b
+    });
     let tabs = if i.tabs {
         let t = inner.top(TABS_H);
         inner = inner.cut_top(TABS_H);
@@ -231,6 +242,7 @@ pub fn compute(i: &LayoutIn) -> Layout {
         pane,
         divider: None,
         pick,
+        shelf,
     }
 }
 
@@ -336,6 +348,7 @@ mod tests {
             header: true,
             preview: None,
             pick: false,
+            shelf: false,
             up: false,
             glass: false,
         });
@@ -357,7 +370,7 @@ mod tests {
             for side in [None, Some(160.0), Some(208.0), Some(320.0f32)] {
                 for (glass, search_open, up) in (0..8).map(|k| (k & 1 != 0, k & 2 != 0, k & 4 != 0)) {
                     let sidebar = side.map(|s| s.min((w - CONTENT_MIN).max(SIDEBAR_MIN)));
-                    let l = compute(&LayoutIn { w, h: 700.0, sidebar, search_open, caption_w: 3.0 * CAPTION_W, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, up, glass });
+                    let l = compute(&LayoutIn { w, h: 700.0, sidebar, search_open, caption_w: 3.0 * CAPTION_W, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, shelf: false, up, glass });
                     let mut all = vec![l.sidebar_btn, l.back, l.fwd, l.up, l.title, l.more, l.view_btn, l.search, l.caption[0]];
                     all.extend(l.views);
                     all.retain(|r| r.w > 0.0);
@@ -382,7 +395,7 @@ mod tests {
             }
         }
         // The usual window keeps every control where it was.
-        let l = compute(&LayoutIn { w: 1100.0, h: 700.0, sidebar: Some(208.0), search_open: false, caption_w: 138.0, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, up: false, glass: false });
+        let l = compute(&LayoutIn { w: 1100.0, h: 700.0, sidebar: Some(208.0), search_open: false, caption_w: 138.0, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, shelf: false, up: false, glass: false });
         assert_eq!((l.back.x, l.title.x, l.views[0].x, l.more.x, l.search.x, l.search.w), (216.0, 290.0, 554.0, 690.0, 730.0, 220.0));
     }
 
@@ -393,7 +406,7 @@ mod tests {
         for w in (WIN_MIN.0 as i32..=2400).map(|w| w as f32) {
             for (side, glass, preview) in [None, Some(208.0), Some(320.0f32)].into_iter().flat_map(|s| (0..4).map(move |k| (s, k & 1 != 0, k & 2 != 0))) {
                 let sidebar = side.map(|s| s.min((w - CONTENT_MIN).max(SIDEBAR_MIN)));
-                let i = |scope, header| LayoutIn { w, h: 700.0, sidebar, search_open: false, caption_w: 138.0, top: 0.0, tabs: true, scope, header, preview: (preview && w > 900.0).then_some(280.0), pick: false, up: false, glass };
+                let i = |scope, header| LayoutIn { w, h: 700.0, sidebar, search_open: false, caption_w: 138.0, top: 0.0, tabs: true, scope, header, preview: (preview && w > 900.0).then_some(280.0), pick: false, shelf: false, up: false, glass };
                 let one = compute(&i(true, true));
                 let at = format!("{w} {side:?} glass {glass} preview {preview}");
                 let room = one.card.w >= 521.0;
@@ -435,6 +448,7 @@ mod tests {
             header: false,
             preview: None,
             pick: false,
+            shelf: false,
             up: false,
             glass: false,
         });
@@ -458,6 +472,7 @@ mod tests {
             header: true,
             preview: None,
             pick: true,
+            shelf: false,
             up: false,
             glass: false,
         });

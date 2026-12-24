@@ -165,7 +165,11 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     } else if let Some(s) = step.strip_prefix("shelve:") {
         shelve(app, s);
     } else if step == "shelf?" {
-        *log += &format!("shelf {:?} note {:?}\n", crate::shelf::paths(), app.status_note.as_ref().map(|n| n.text.clone()));
+        let names: Vec<_> = crate::shelf::paths().iter().map(|p| crate::fsys::display_name(p)).collect();
+        let bar = |a: &App| crate::shelfbar::parts(a).iter().map(|(p, r)| format!("{p:?}{} {:.0}:{:.0}", if crate::shelfbar::enabled(a, *p) { "" } else { "(off)" }, r.cx(), r.cy())).collect::<Vec<_>>().join(" ");
+        let f = app.tab().sel.focus.filter(|&f| f < app.tab().entries.len()).map(|f| (app.tab().entries[f].name.clone(), app.item_rect(f).b() <= app.lay.body.b()));
+        *log += &format!("shelf {names:?} bar [{}] keys {:?} row {f:?} note {:?}\n", bar(app), app.focus, app.status_note.as_ref().map(|n| n.text.clone()));
+        for_each_other_app(app.hwnd, |a| *log += &format!("  other window: bar [{}] {:?} n={}\n", bar(a), a.tab().loc.title(), a.tab().entries.len()));
     } else if step == "usage" {
         *log += &crate::usage::dump(app);
     } else if step == "objects" {

@@ -118,6 +118,10 @@ const HIDDEN_MAX: usize = 16;
 pub(crate) const C_PROGRESS: u32 = OWN + 171;
 const C_SHELVE: u32 = OWN + 200;
 const C_UNSHELVE: u32 = OWN + 201;
+const C_SHELF_COPY: u32 = OWN + 202;
+const C_SHELF_MOVE: u32 = OWN + 203;
+const C_SHELF_SHOW: u32 = OWN + 204;
+const C_SHELF_EMPTY: u32 = OWN + 205;
 // The highest one in use is C_PROGRESS. Given out to what is being built next: 175 to 189 quick
 // actions, 190 to 194 duplicates, 195 to 199 comparing, 200 to 207 the shelf, 208 and 209 „Domů“.
 

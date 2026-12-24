@@ -495,6 +495,27 @@ fn track_plain(app: &App, m: HMENU, pt: POINT) -> u32 {
     cmd
 }
 
+/// Everything the shelf's bar can do, over its bottom right button or where it was right-clicked.
+pub fn shelf_menu(app: &mut App, pt: POINT) {
+    use crate::shelfbar::{Part, click, enabled, label};
+    const ROWS: [(u32, Part); 4] = [(C_SHELF_COPY, Part::Copy), (C_SHELF_MOVE, Part::Move), (C_SHELF_SHOW, Part::Body), (C_SHELF_EMPTY, Part::Clear)];
+    let Ok(m) = (unsafe { CreatePopupMenu() }) else { return };
+    for (id, p) in ROWS {
+        if p == Part::Body {
+            sep(m);
+        }
+        let keys = if p == Part::Copy { "\tCtrl+Shift+V" } else { "" };
+        append(m, id, &format!("{}{keys}", label(p)), false, enabled(app, p));
+    }
+    let cmd = track_aligned(app, m, pt, TPM_BOTTOMALIGN);
+    unsafe {
+        let _ = DestroyMenu(m);
+    }
+    if let Some(&(_, p)) = ROWS.iter().find(|r| r.0 == cmd) {
+        click(app, p);
+    }
+}
+
 /// "Otevřít v novém okně" for entry `i`.
 pub fn open_in_window(app: &mut App, i: usize) {
     if let Some(loc) = crate::shellns::loc_of(app, i) {

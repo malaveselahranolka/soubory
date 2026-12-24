@@ -7,10 +7,10 @@
 //! A second process (a window run as administrator) has a list of its own, and whoever writes last
 //! wins; only the list can suffer by that, never a file. The process of a picker, pictures, tests
 //! and `--dev-*` runs have no file at all (`--dev-shelf FILE` gives a run one).
-use crate::app::{App, Loc};
+use crate::app::{App, Focus, Hit, Loc};
 use crate::panes;
 use crate::shell::items_text;
-use crate::shell::ops::{Fact, Report, key};
+use crate::shell::ops::{Fact, Report, key, same};
 use crate::tags::{at, binned};
 use std::{
     cell::RefCell,
@@ -222,6 +222,7 @@ struct Disk {
 thread_local! {
     static SHELF: RefCell<Shelf> = RefCell::new(Shelf::default());
     static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
+    static RUNNING: Arc<()> = Arc::default();
     /// What went wrong with the file at the start, for the first window.
     static SAY: RefCell<Option<&'static str>> = const { RefCell::new(None) };
 }
@@ -369,6 +370,9 @@ pub fn arrived(n: News) {
 
 // ---- what the windows use ------------------------------------------------------------------------
 
+/// Said where there is nothing on the shelf.
+const EMPTY: &str = "Polička je prázdná. Soubory sem přidáte příkazem Odložit na poličku (Ctrl+Shift+O).";
+
 pub fn count() -> usize {
     SHELF.with_borrow(|s| s.items.len())
 }
@@ -396,6 +400,7 @@ fn change<R>(app: Option<&mut App>, f: impl FnOnce(&mut Shelf) -> R) -> R {
 /// Where „Polička“ is open it lists again: hidden tabs when they are shown, a window in the middle
 /// of a press, a drag or a rename after it (App::flush_deferred).
 fn changed(app: &mut App) {
+    lay_out(app);
     let shown: Vec<usize> = panes::shown(app).collect();
     for (k, t) in app.tabs.iter_mut().enumerate() {
         t.stale |= t.loc == Loc::Shelf && !shown.contains(&k);
@@ -407,6 +412,31 @@ fn changed(app: &mut App) {
             a.tab_mut().stale = true;
         } else {
             a.reload(None);
+        }
+    });
+    app.invalidate();
+}
+
+/// The bar comes with the first item and goes with the last one: the lists get shorter or longer,
+/// and what the keyboard was on in them stays in sight. A busy window does it afterwards
+/// (App::flush_deferred).
+pub fn lay_out(app: &mut App) {
+    if app.lay.shelf.is_some() == crate::shelfbar::wanted(app) || app.busy() {
+        return;
+    }
+    let mut seen = Vec::new();
+    panes::each_shown(app, |a| {
+        let f = a.tab().sel.focus.filter(|&f| f < a.tab().entries.len());
+        seen.push(f.filter(|&f| a.item_rect(f).intersects(&a.lay.body)));
+    });
+    app.relayout();
+    if app.lay.shelf.is_none() && matches!(app.focus, Focus::Bar(Hit::Shelf(_))) {
+        app.focus = Focus::Content;
+    }
+    let mut seen = seen.into_iter();
+    panes::each_shown(app, |a| {
+        if let Some(f) = seen.next().flatten() {
+            a.reveal(f);
         }
     });
     app.invalidate();
@@ -458,6 +488,7 @@ fn many(n: usize, words: [&'static str; 3]) -> &'static str {
 /// „Odebrat z poličky“: the selected rows of „Polička“. The files stay where they are.
 pub fn remove_selection(app: &mut App) {
     let paths = app.tab().selected_paths();
+    app.status_note = None;
     change(Some(app), |s| s.take(&paths));
 }
 
@@ -474,9 +505,61 @@ pub fn show(app: &mut App) {
     app.go(Loc::Shelf);
 }
 
+pub const NO_FOLDER: &str = "Nejdřív otevřete složku, kam se to má dát.";
+
+/// Whether a copy or a move from the shelf is under way: each has one of these until its `after` is
+/// gone, whether that ran or not.
+pub fn running() -> bool {
+    RUNNING.with(|r| Arc::strong_count(r) > 1)
+}
+
+/// „Kopírovat sem“ and „Přesunout sem“: everything on the shelf goes to the folder of the pane in
+/// use.
+pub fn put_here(app: &mut App, moving: bool) {
+    let paths = paths();
+    if app.pick.is_some() || app.offscreen {
+        return;
+    }
+    if paths.is_empty() {
+        return app.note(EMPTY);
+    }
+    let Some(dir) = crate::shelfbar::here(app) else { return app.fail(NO_FOLDER) };
+    if running() {
+        return app.fail("Věci z poličky se ještě kopírují nebo přesouvají.");
+    }
+    if crate::fsys::hung(&dir) {
+        return app.fail(crate::shell::HUNG);
+    }
+    if moving && paths.iter().all(|p| p.parent().is_some_and(|d| same(d, &dir))) {
+        return app.note("Položky z poličky už v této složce jsou.");
+    }
+    transfer(app.hwnd, paths, dir, moving);
+    app.invalidate();
+    crate::win::for_each_other_app(app.hwnd, |a| a.invalidate());
+}
+
+/// Copies or moves these things of the shelf's; what was moved leaves it.
+pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool) {
+    let (run, all, select) = (RUNNING.with(Arc::clone), paths.clone(), crate::shell::select_made(dir.clone(), std::time::Instant::now()));
+    crate::shell::transfer(owner, paths, dir, moving, Box::new(move |mut app, r| {
+        drop(run);
+        if moving {
+            sent(app.as_deref_mut(), r, &all);
+        }
+        // The buttons are there again.
+        let me = app.as_ref().map_or(HWND::default(), |a| a.hwnd);
+        crate::win::for_each_other_app(me, |a| a.invalidate());
+        if let Some(a) = &app {
+            a.invalidate();
+        }
+        select(app, r);
+    }));
+}
+
 /// „Vyprázdnit poličku“.
 pub fn empty(app: &mut App) {
     if count() < 2 || crate::win::confirm(app, "Vyprázdnit poličku? Soubory zůstanou, kde jsou.") {
+        app.status_note = None;
         change(Some(app), |s| {
             s.items.clear();
             s.away.clear();

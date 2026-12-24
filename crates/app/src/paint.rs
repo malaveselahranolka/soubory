@@ -122,6 +122,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     crate::overlay::ask(app);
     crate::panes::each_shown(app, crate::media::ask);
     crate::panes::paint(app, c, &t);
+    crate::shelfbar::paint(app, c, &t);
     crate::progress::view::paint_strip(app, c, &t);
     crate::pick::paint(app, c, &t);
     crate::progress::view::paint_panel(app, c, &t);

@@ -458,6 +458,8 @@ pub enum Hit {
     Progress,
     ProgressBtn(u64, crate::progress::Do),
     ProgressCard,
+    /// The shelf's bar (shelfbar.rs).
+    Shelf(crate::shelfbar::Part),
     /// Column view: (column index, row) outside the active column.
     ColRow(usize, usize),
     /// Column view: empty space in a column.
@@ -829,6 +831,7 @@ impl App {
             header: mine.1,
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
             pick: self.pick.is_some(),
+            shelf: crate::shelfbar::wanted(self),
             up: self.prefs.up_btn,
             glass: self.theme.glass.is_some(),
         };

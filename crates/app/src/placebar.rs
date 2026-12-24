@@ -105,25 +105,25 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     for (k, (a, label)) in acts(app).into_iter().enumerate() {
         let r = Rect::new(x, bar.cy() - 12.0, c.measure(label, Font::Small) + 24.0, 24.0);
         x = r.r() + 8.0;
-        draw_button(app, c, t, k, r, label, enabled(app, a));
+        draw_button(app, c, t, Hit::Scope(k), r, label, enabled(app, a));
         rects.push(r);
     }
     *app.scope_rects.borrow_mut() = rects;
     c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
 }
 
-/// Button `k` of the bar above the list.
-pub fn draw_button(app: &App, c: &mut Canvas, t: &Theme, k: usize, r: Rect, label: &str, on: bool) {
-    let hot = on && app.hover == Hit::Scope(k);
+/// A button of the bar above the list, or of the shelf's.
+pub fn draw_button(app: &App, c: &mut Canvas, t: &Theme, h: Hit, r: Rect, label: &str, on: bool) {
+    let hot = on && app.hover == h;
     if t.glass.is_some() {
-        crate::paint::glass_button(c, t, r, hot, app.pressed == Hit::Scope(k));
+        crate::paint::glass_button(c, t, r, hot, app.pressed == h);
     } else if hot {
         c.round(r, 6.0, if t.mode == Mode::HighContrast { t.accent } else { t.hover });
     }
     if t.glass.is_none() {
         c.round_stroke(r, 6.0, t.edge, 0.0);
     }
-    let ink = match (on, t.mode == Mode::HighContrast && app.hover == Hit::Scope(k)) {
+    let ink = match (on, t.mode == Mode::HighContrast && app.hover == h) {
         (true, true) => t.on_accent,
         (true, false) => t.ink,
         (false, _) => t.ink3,

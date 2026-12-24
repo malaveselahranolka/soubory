@@ -1,5 +1,5 @@
 //! The keyboard outside the list: Tab goes round the window's parts (list, path bar, progress of
-//! file operations and its open panel, sidebar, toolbar, search, tabs, the place's bar, column headers,
+//! file operations and its open panel, the shelf's bar, sidebar, toolbar, search, tabs, the place's bar, column headers,
 //! the divider and what the preview pane shows of a file), F6 only between the four big ones
 //! (list, address, sidebar, search). Arrows move inside a part, Enter or Space does what a click
 //! would. The part in focus is `Focus::Bar`, a click target. With two panes both lists are on the
@@ -21,6 +21,7 @@ fn parts(app: &App) -> Vec<Vec<Hit>> {
     let mut v = vec![(0..).map(Hit::Crumb).take_while(|h| rect(app, *h).is_some()).collect::<Vec<_>>()];
     v.push(crate::progress::view::strip_rect(app).map(|_| Hit::Progress).into_iter().collect());
     v.push(crate::progress::view::controls(app));
+    v.push(crate::shelfbar::stops(app));
     if app.sidebar_on {
         v.push((0..app.side_rows.len()).filter(|&k| matches!(app.side_rows[k], Row::Item { .. } | Row::Tag(_))).map(Hit::SideRow).collect());
     }
@@ -65,6 +66,7 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
         Hit::Pick(k) => crate::pick::button_rect(app, k),
         Hit::Progress => crate::progress::view::strip_rect(app),
         Hit::ProgressBtn(id, what) => crate::progress::view::button_rect(app, id, what),
+        Hit::Shelf(p) => crate::shelfbar::rect(app, p),
         Hit::PaneResize => l.divider,
         Hit::Preview(p) if l.preview.is_some() => app.pane.rect(p),
         _ => None,
@@ -291,7 +293,7 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme) {
         Hit::Crumb(_) | Hit::Header(_) | Hit::SideRow(_) => (r, 6.0),
         _ => (r, t.round(6.0, r.h)),
     };
-    c.round_stroke(r, rad, t.focus, 1.5);
+    c.round_stroke(r, rad, t.focus, if matches!(h, Hit::Shelf(_)) && t.mode == crate::theme::Mode::HighContrast { 2.0 } else { 1.5 });
     if side {
         c.pop_clip();
     }
