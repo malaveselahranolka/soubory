@@ -123,11 +123,10 @@ fn save(file: &Path, notes: &Notes) -> std::io::Result<()> {
     std::fs::rename(&tmp, file)
 }
 
-/// The bin's folder on its disk that `p` is in, and the deleted item `p` is or is inside of. The
-/// bin of a disk without owners of files may have no folder for each user.
+/// The bin's folder on its disk that `p` is in, and the deleted item `p` is or is inside of.
 fn places(p: &Path) -> (PathBuf, PathBuf) {
-    let deep = 3 + p.components().skip(3).take_while(|c| !c.as_os_str().to_string_lossy().starts_with("$R")).count();
-    (p.components().take(deep).collect(), p.components().take(deep + 1).collect())
+    let item = crate::tags::bin_item(p).unwrap_or_else(|| p.to_path_buf());
+    (item.parent().unwrap_or(p).to_path_buf(), item)
 }
 
 /// Writes down the tagged items that are in the bin, gives the tags back to those that came out
@@ -221,11 +220,18 @@ mod tests {
 
     #[test]
     fn the_deleted_item_in_the_bin() {
-        for bin in [r"C:\$Recycle.Bin\S-1-5-21-1", r"F:\$RECYCLE.BIN"] {
+        // The last two are a disk connected as a folder, and Dokumenty on a server.
+        for bin in [r"C:\$Recycle.Bin\S-1-5-21-1", r"F:\$RECYCLE.BIN", r"D:\disky\foto\$RECYCLE.BIN\S-1-5-21-1", r"\\server\lide\jana\Dokumenty\$RECYCLE.BIN"] {
+            assert!(!crate::undo::deleted(Path::new(bin)) && crate::tags::bin_item(Path::new(bin)).is_none(), "{bin}");
             for tail in ["", r"d\$Rx.txt"] {
                 let item = Path::new(bin).join("$RABC123");
-                assert_eq!(places(&crate::tags::at(&item, Path::new(tail))), (bin.into(), item), "{tail}");
+                let p = crate::tags::at(&item, Path::new(tail));
+                assert_eq!((crate::tags::binned(&p), crate::undo::deleted(&p)), (true, tail.is_empty()), "{bin} {tail}");
+                assert_eq!(places(&p), (bin.into(), item), "{tail}");
             }
+        }
+        for p in [r"C:\$Recycle.Bin", r"C:\$Recycle.Bin\S-1-5-21-1\$IABC123", r"C:\x\$RABC123", r"C:\$RABC123"] {
+            assert!(!crate::undo::deleted(Path::new(p)), "{p}");
         }
     }
 

@@ -197,6 +197,11 @@ impl Op {
         self.s.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The files it was asked to work on.
+    pub fn sources(&self) -> Vec<PathBuf> {
+        self.lock().plan.sources.clone()
+    }
+
     fn change(&self, f: impl FnOnce(&mut State)) {
         f(&mut self.lock());
         let _ = unsafe { SetEvent(self.wake.0) };

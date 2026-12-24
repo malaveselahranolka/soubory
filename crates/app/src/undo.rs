@@ -9,7 +9,7 @@ use crate::shell::ops::{self, Fact, Item, Kind, Report};
 use crate::trace::Id;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
@@ -33,6 +33,8 @@ struct Step {
     lost: Option<String>,
     /// It was asked for once and nothing of it could be done.
     tried: bool,
+    /// Deleted items it made copies of.
+    of: Vec<PathBuf>,
 }
 
 #[derive(Default)]
@@ -176,9 +178,10 @@ fn finish(d: Done, asking: Option<&mut App>) {
     }
     match d.goal {
         Goal::New => {
-            let lost = lost(&d.report);
-            if !d.report.facts.is_empty() || lost.is_some() {
-                push(Step { what: d.op.what.clone(), facts: d.report.facts.iter().filter_map(new_here).collect(), lost, tried: false });
+            let (lost, facts) = (lost(&d.report), to_reverse(&d.report.facts));
+            if !facts.is_empty() || lost.is_some() {
+                let of = d.op.sources().into_iter().filter(|p| crate::tags::binned(p)).collect();
+                push(Step { what: d.op.what.clone(), facts, lost, of, tried: false });
             }
             if let Some(text) = progress::last_word(&d.op, &d.report) {
                 // A file that is missing now is no quiet news.
@@ -226,14 +229,16 @@ pub fn holds_shutdown(hwnd: HWND, l: LPARAM) -> bool {
     true
 }
 
-/// What came out of the bin is a new item for undo, which goes there again: the bin's own names are
-/// nobody else's to give.
-fn new_here(f: &Fact) -> Option<Fact> {
-    match f {
-        Fact::Moved(a, b) if crate::tags::binned(a) => Some(Fact::Created(b.clone())),
-        Fact::DirGone(p) if crate::tags::binned(p) => None,
-        f => Some(f.clone()),
-    }
+/// The facts of a step: a deleted folder that was emptied into another one is never made again.
+fn to_reverse(facts: &[Fact]) -> Vec<Fact> {
+    let gone: HashSet<&Path> = facts.iter().filter_map(|f| if let Fact::DirGone(p) = f { Some(&**p) } else { None }).filter(|p| deleted(p)).collect();
+    facts.iter().filter(|f| !matches!(f, Fact::DirGone(p) if crate::tags::bin_item(p).is_some_and(|i| gone.contains(&*i)))).cloned().collect()
+}
+
+/// What was at `was` goes back into the bin as a deleted item of its own: the bin's names are nobody
+/// else's to give. Only a deleted folder that is still there takes back what was in it.
+fn goes_to_bin(was: &Path) -> bool {
+    crate::tags::bin_item(was).is_some_and(|i| i == was || !ops::there(&i))
 }
 
 /// What of an operation no undo brings back.
@@ -295,13 +300,13 @@ fn push(step: Step) {
 pub fn record(what: String, report: Report) {
     crate::usage::changed(&report);
     let lost = lost(&report);
-    push(Step { what, facts: report.facts, lost, tried: false });
+    push(Step { what, facts: report.facts, lost, ..Default::default() });
 }
 
 /// The shell did something by itself (virtual files, an archive, a program's drop): Ctrl+Z must
 /// not reach past it to an older step without a word.
 pub fn barrier(what: &str) {
-    push(Step { what: what.into(), facts: Vec::new(), lost: Some("udělal to systém Windows sám".into()), tried: false });
+    push(Step { what: what.into(), lost: Some("udělal to systém Windows sám".into()), ..Default::default() });
 }
 
 /// What Ctrl+Z (`back`) or Ctrl+Y would act on, for menus.
@@ -339,14 +344,14 @@ fn step(app: &mut App, back: bool) {
         app.fail(&format!("Nejde vrátit {} ({}).{next}", step.what, step.lost.as_deref().unwrap_or_default()));
         return;
     }
-    let facts = step.facts.clone();
+    let (facts, of) = (step.facts.clone(), step.of.clone());
     let op = progress::begin(app.hwnd, step.what.clone(), Some(back), Plan::default());
     let after: After = Box::new(|app, _| {
         if let Some(app) = app.filter(|a| !a.busy()) {
             app.reload(None);
         }
     });
-    if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse(h, &facts), after, MOMENT) {
+    if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse(h, &facts, &of), after, MOMENT) {
         finish(*d, Some(app));
     }
 }
@@ -363,10 +368,10 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[Strin
         let Stacks { undo, redo } = &mut *s;
         let (from, to) = if back { (undo, redo) } else { (redo, undo) };
         if !kept.is_empty() && !dropped {
-            from.push(Step { what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), tried: in_vain || step.tried && !some });
+            from.push(Step { what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: in_vain || step.tried && !some });
         }
         if some {
-            to.push(Step { what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), tried: false });
+            to.push(Step { what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: false });
         }
         from.last().map(|s| s.what.clone())
     });
@@ -395,8 +400,8 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[Strin
 // ---- taking facts back ---------------------------------------------------------------------------
 
 /// Reverses `facts`, last first. Returns what was done (as facts of its own, for the way
-/// forward), the facts that still hold, and why.
-fn reverse(owner: HWND, facts: &[Fact]) -> Outcome {
+/// forward), the facts that still hold, and why. `of`: see [`Step::of`].
+fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
     let mut out = Report::default();
     let mut kept: Vec<Fact> = Vec::new();
     let mut why: Vec<String> = Vec::new();
@@ -423,7 +428,9 @@ fn reverse(owner: HWND, facts: &[Fact]) -> Outcome {
                 i += 1;
             }
             Fact::DirGone(p) => {
-                make_dirs(p, &mut out.facts);
+                if !goes_to_bin(p) {
+                    make_dirs(p, &mut out.facts);
+                }
                 i += 1;
             }
             Fact::Moved(a, b) if a.parent() == b.parent() => {
@@ -440,7 +447,13 @@ fn reverse(owner: HWND, facts: &[Fact]) -> Outcome {
             first => {
                 // A run of the same kind is one shell operation with one progress window.
                 let n = rev[i..].iter().take_while(|f| same_kind(f, first)).count();
-                run_back(owner, &rev[i..i + n], &mut out, &mut kept, &mut why);
+                // When the bin was emptied since, a copy is all that is left.
+                let to_bin = match first {
+                    Fact::Moved(a, _) => goes_to_bin(a),
+                    Fact::Created(_) => of.iter().any(|p| !ops::there(p)),
+                    _ => false,
+                };
+                run_back(owner, &rev[i..i + n], to_bin, &mut out, &mut kept, &mut why);
                 i += n;
             }
         }
@@ -451,7 +464,7 @@ fn reverse(owner: HWND, facts: &[Fact]) -> Outcome {
 
 fn same_kind(a: &Fact, b: &Fact) -> bool {
     match (a, b) {
-        (Fact::Moved(x, y), Fact::Moved(..)) => x.parent() != y.parent(),
+        (Fact::Moved(x, y), Fact::Moved(first, _)) => x.parent() != y.parent() && goes_to_bin(x) == goes_to_bin(first),
         (Fact::Created(_), Fact::Created(_)) | (Fact::Recycled(..), Fact::Recycled(..)) => true,
         _ => false,
     }
@@ -503,11 +516,13 @@ fn swap_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>,
     out.facts.extend(r.facts);
 }
 
-fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
+/// `to_bin`: these came out of the bin and are the only ones there are.
+fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
     let mut asked: Vec<(&Fact, Item)> = Vec::new();
     let mut gone: Vec<&Path> = Vec::new();
     for f in run {
         let item = match f {
+            Fact::Moved(_, p) if to_bin => Item::new(p),
             Fact::Moved(a, b) => Item::onto(b, a),
             Fact::Created(p) => Item::new(p),
             Fact::Recycled(a, bin) => Item::onto(bin, a),
@@ -543,7 +558,17 @@ fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, 
     }
     let kind = if matches!(run[0], Fact::Created(_)) { Kind::Recycle } else { Kind::Move };
     let tagged = if from_bin { crate::tags::under(&asked.iter().map(|a| a.1.src.clone()).collect::<Vec<_>>()) } else { Vec::new() };
-    let r = ops::run_back(owner, kind, asked.iter().map(|a| a.1.clone()).collect());
+    let r = if to_bin {
+        ops::back_to_bin(owner, asked.iter().map(|(f, item)| (item.src.clone(), if let Fact::Moved(a, _) = f { a.clone() } else { PathBuf::new() })).collect())
+    } else {
+        ops::run_back(owner, kind, asked.iter().map(|a| a.1.clone()).collect())
+    };
+    if let [first, ..] = &r.no_bin[..] {
+        let what = if r.no_bin.len() == 1 { format!("„{}“", ops::name(first)) } else { ops::items(r.no_bin.len()) };
+        let (goes, stays) = if (2..5).contains(&r.no_bin.len()) { ("nejdou", "zůstávají") } else { ("nejde", "zůstává") };
+        let dir = first.ancestors().skip(1).find(|d| r.no_bin.iter().all(|p| p.starts_with(d))).unwrap_or(first);
+        why.push(format!("{what} odsud do koše {goes}, {stays} v „{}“", dir.display()));
+    }
     for (i, (f, item)) in asked.iter().enumerate() {
         let done = r.facts.iter().find_map(|d| match d {
             Fact::Moved(from, to) if ops::same(from, &item.src) => Some(Some(to)),
@@ -578,16 +603,12 @@ fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, 
     }
     out.nuked.extend(r.nuked);
     out.cancelled |= r.cancelled;
-    out.facts.extend(r.facts.into_iter().map(|f| match f {
-        // Back from the bin it is a new item here: redo throws it away again.
-        Fact::Moved(_, to) if from_bin => Fact::Created(to),
-        f => f,
-    }));
+    out.facts.extend(r.facts);
 }
 
 /// An item of the bin (`X:\$Recycle.Bin\<user>\$R…`), by the path alone.
 pub fn deleted(p: &Path) -> bool {
-    crate::tags::binned(p) && p.components().count() == 5 && ops::name(p).starts_with("$R")
+    crate::tags::bin_item(p).is_some_and(|i| i == p)
 }
 
 /// The name it had before it was deleted. None: no deleted item, or not in the bin any more.

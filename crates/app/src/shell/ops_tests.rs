@@ -222,7 +222,7 @@ fn reasons_read_like_a_sentence_part() {
 }
 
 /// A file no bin can hold, which takes no room on the disk.
-fn too_big(p: &Path) {
+pub(in crate::shell) fn too_big(p: &Path) {
     use std::os::windows::io::AsRawHandle;
     let f = std::fs::File::create(p).unwrap();
     let h = HANDLE(f.as_raw_handle());

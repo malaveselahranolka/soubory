@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::time::{Duration, Instant};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::*;
 use windows_core::implement;
 
@@ -60,7 +61,7 @@ impl Item {
 pub enum Fact {
     /// Moved or renamed.
     Moved(PathBuf, PathBuf),
-    /// New here: a copy, a new file, an item brought back from the bin.
+    /// New here: a copy, a new file.
     Created(PathBuf),
     /// A folder made around other items; reversed only when it is empty again.
     NewDir(PathBuf),
@@ -191,6 +192,8 @@ struct Sink {
     refused: RefCell<HashSet<String>>,
     /// Windows asks before anything goes for good.
     warns: bool,
+    /// Nothing is deleted, only `to_bin` is of interest.
+    looks: bool,
 }
 
 fn fs_path(i: &Ref<IShellItem>) -> Option<PathBuf> {
@@ -274,7 +277,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         let src = fs_path(&i).map(|p| long_form(&p)).unwrap_or_default();
         if f & TO_BIN != 0 {
             self.to_bin.borrow_mut().insert(key(&src));
-            return Ok(());
+            return if self.looks { Err(Error::from_hresult(LEAVE_IT)) } else { Ok(()) };
         }
         // Something inside a folder that was on its way to the bin: the folder did not fit (long
         // names), and the shell has just asked and heard yes.
@@ -584,7 +587,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             if queued.is_empty() {
                 return Ok((Vec::new(), false));
             }
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0, looks: false });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);
@@ -632,6 +635,74 @@ pub fn run(owner: HWND, kind: Kind, items: Vec<Item>) -> Report {
 /// The same for undo and redo: a taken name never costs a file, the item gets a new one.
 pub fn run_back(owner: HWND, kind: Kind, items: Vec<Item>) -> Report {
     settle(owner, kind, items, Ask::KeepBoth)
+}
+
+/// Undo: what came out of the bin (where it is now, what it was called there) goes there again. Each
+/// is the only one there is: nobody is asked whether it should be deleted for good instead. What the
+/// bin does not take stays where it is and comes back in `no_bin`.
+pub fn back_to_bin(owner: HWND, items: Vec<(PathBuf, PathBuf)>) -> Report {
+    let takes = bin_takes(items.iter().map(|i| &*i.0)).unwrap_or_default();
+    let (mut all, mut time) = (Report::default(), COUNTING);
+    // Windows also asks when together they are too big for the bin.
+    let mut runs: Vec<(Option<String>, u64, Vec<Item>)> = Vec::new();
+    for (p, was) in items {
+        let (disk, size, room) = (fsys::root_key(&p), size(&p, &mut time), bin_size(&p));
+        // The bin it was in had room for it.
+        let fits = size.zip(room).map_or_else(|| fsys::root_key(&was) == disk, |(n, room)| n <= room);
+        if !fits || !takes.contains(&key(&p)) {
+            all.no_bin.push(p);
+            continue;
+        }
+        let n = size.unwrap_or(u64::MAX);
+        match runs.last_mut().filter(|r| r.0 == disk && r.1.saturating_add(n) <= room.unwrap_or(0)) {
+            Some(r) => {
+                r.1 += n;
+                r.2.push(Item::new(p));
+            }
+            None => runs.push((disk, n, vec![Item::new(p)])),
+        }
+    }
+    for (_, _, items) in runs {
+        all.add(run_back(owner, Kind::Recycle, items));
+        if all.cancelled {
+            break;
+        }
+    }
+    all
+}
+
+/// Which of these Windows would put into a bin. It says so before it deletes each one, and is told
+/// to leave it then.
+fn bin_takes<'a>(paths: impl Iterator<Item = &'a Path>) -> Result<HashSet<String>> {
+    unsafe {
+        let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        fo.SetOperationFlags(FILEOPERATION_FLAGS(FOFX_RECYCLEONDELETE.0 | (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOF_SILENT.0) as u32))?;
+        let mut srcs = Items::default();
+        for p in paths {
+            if let Ok(i) = srcs.get(p) {
+                fo.DeleteItem(&i, None)?;
+            }
+        }
+        let sink = windows_core::ComObject::new(Sink { kind: Kind::Recycle, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false, looks: true });
+        let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
+        let _ = fo.PerformOperations();
+        let _ = fo.Unadvise(cookie);
+        Ok(sink.to_bin.take())
+    }
+}
+
+/// How much the bin of the disk that `p` is on may hold, as the user has it set.
+fn bin_size(p: &Path) -> Option<u64> {
+    let (mut root, mut id) = ([0u16; 1024], [0u16; 64]);
+    unsafe {
+        GetVolumePathNameW(PCWSTR(fsys::wide_path(p).as_ptr()), &mut root).ok()?;
+        GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut id).ok()?;
+    }
+    let id = fsys::from_wide(&id);
+    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", id.strip_prefix(r"\\?\Volume")?.trim_end_matches('\\'));
+    let (mut mb, mut n) = (0u32, 4);
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(wide(&key).as_ptr()), w!("MaxCapacity"), RRF_RT_REG_DWORD, None, Some((&raw mut mb).cast()), Some(&mut n)) }.ok().ok()?;
+    Some(mb as u64 * 1_000_000)
 }
 
 fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {

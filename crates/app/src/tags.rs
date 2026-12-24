@@ -299,8 +299,22 @@ fn follow(m: &mut Map, pairs: &[(PathBuf, PathBuf)]) -> bool {
     changed
 }
 
+/// Which part of the path is the bin's folder. It is not only at the root of a drive: a disk
+/// connected as a folder and a folder of the user's on a server have it in themselves.
+fn bin_part(p: &Path) -> Option<usize> {
+    p.components().position(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
+}
+
 pub fn binned(p: &Path) -> bool {
-    p.components().nth(2).is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
+    bin_part(p).is_some()
+}
+
+/// The deleted item (`$R…`) that `p` is or is inside of, by the path alone. The bin of a disk without
+/// owners of files may have no folder for each user.
+pub fn bin_item(p: &Path) -> Option<PathBuf> {
+    let bin = bin_part(p)?;
+    let item = p.components().enumerate().skip(bin + 1).take(2).find(|(_, c)| c.as_os_str().to_string_lossy().starts_with("$R"))?.0;
+    Some(p.components().take(item + 1).collect())
 }
 
 /// The tagged items that are in the Recycle Bin, as this process knows them.
