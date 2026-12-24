@@ -187,10 +187,10 @@ fn documents_are_read_and_one_that_hangs_is_given_up() {
     // Only this file's name has it, so the other tests do not mind.
     unsafe { std::env::set_var("FM_FAKE_STUCK", "fm-helper-uvizne") };
     let mut c = Child::start("--read-text", None).unwrap();
-    let line = |p: &Path| p.to_string_lossy().into_owned();
+    let line = |p: &Path| format!("1000\t{}", p.display());
     let (kind, text) = c.ask(&line(&rtf), LONG, || true).unwrap();
     assert_eq!((kind, String::from_utf8(text).unwrap().trim()), (1, "Vážená smlouva"));
-    assert_eq!(c.ask(&line(&d.0.join("není.rtf")), LONG, || true).unwrap(), (0, Vec::new()));
+    assert_eq!(c.ask(&line(&d.0.join("není.rtf")), LONG, || true).unwrap(), (3, Vec::new()));
     assert!(c.ask(&line(&stuck), Duration::from_millis(300), || true).is_err());
 }
 

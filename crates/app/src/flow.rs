@@ -44,6 +44,8 @@ pub struct Para {
     pub level: u8,
     /// Depth of quoting: a line at the left for each.
     pub quote: u8,
+    /// In a table: how many of the next columns it reaches over. Their own cells are empty.
+    pub over: u8,
 }
 
 impl Para {
@@ -549,8 +551,9 @@ impl Flow {
                 let (set, h) = dress(c, t, if p.text.is_empty() { " " } else { &p.text }, &p.spans, font, Align::Start, false, (col.w - inset - 2.0 * pad).max(40.0), (inset + pad, above));
                 let mut v: Vec<Set> = set.into_iter().collect();
                 if !p.mark.is_empty() {
-                    let w = (inset - 6.0).max(12.0);
-                    v.extend(dress(c, t, &p.mark, &[], font, Align::End, true, w, (0.0, above)).0);
+                    // A long one („100.“) may stand out into the margin.
+                    let w = (inset - 6.0).max(12.0) + 12.0;
+                    v.extend(dress(c, t, &p.mark, &[], font, Align::End, true, w, (-12.0, above)).0);
                 }
                 // Items of one list stand closer than paragraphs.
                 let list = |q: Option<&Piece>| matches!(q, Some(Piece::Text(q)) if q.level > 0 && !q.mark.is_empty());
@@ -563,7 +566,8 @@ impl Flow {
                 let mut v = Vec::new();
                 let mut high = 17.0f32;
                 for (k, p) in r.cells.iter().enumerate().take(edges.len().saturating_sub(1)) {
-                    let (x, w) = (edges[k] - edges[0], edges[k + 1] - edges[k]);
+                    let end = (k + 1 + p.over as usize).min(edges.len() - 1);
+                    let (x, w) = (edges[k] - edges[0], edges[end] - edges[k]);
                     let font = match (r.head, fit) {
                         (true, true) => Font::BodyStrong,
                         (false, true) => Font::Body,
@@ -755,7 +759,13 @@ impl Flow {
                 }
                 c.hline(x, end, row.b() - 1.0 / c.scale, t.edge);
                 if self.doc.tables.get(r.table as usize).is_some_and(|t| !t.fit) {
-                    edges.iter().for_each(|&x| c.vline(x, row.y, row.b(), t.edge));
+                    let mut next = 0;
+                    for (k, &x) in edges.iter().enumerate().filter(|e| e.0 <= r.cells.len()) {
+                        if k >= next {
+                            c.vline(x, row.y, row.b(), t.edge);
+                            next = k + 1 + r.cells.get(k).map_or(0, |p| p.over as usize);
+                        }
+                    }
                 }
                 sets(c, x, t.ink);
             }
@@ -1080,6 +1090,22 @@ mod tests {
         // On two lines it has two places.
         s.draw(&mut f, 300.0, 500.0);
         assert!(f.links_shown()[0].1.len() <= 2);
+    }
+
+    #[test]
+    fn a_cell_reaches_over_the_next_ones() {
+        let s = Stage::new("over");
+        let cell = |text: &str, over| Para { text: text.into(), over, ..Default::default() };
+        let mut heights = [0.0; 2];
+        for (k, over) in [0, 9].into_iter().enumerate() {
+            let mut f = Flow::default();
+            let row = Row { cells: vec![cell("Nadpis přes celou šířku tabulky", over), cell("", 0), cell("", 0)], ..Default::default() };
+            f.set(Doc { pieces: vec![Piece::Row(row)], tables: vec![Table { widths: vec![1.0, 1.0, 1.0], fit: true }], ..Default::default() });
+            s.draw(&mut f, 324.0, 300.0);
+            heights[k] = f.seen[0].2;
+        }
+        // On one line instead of three; more columns than there are count as the rest of them.
+        assert!(heights[0] > heights[1] + 20.0, "{heights:?}");
     }
 
     #[test]
