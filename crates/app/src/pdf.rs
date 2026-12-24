@@ -4,7 +4,10 @@ use crate::geom::Rect;
 use crate::gfx::Canvas;
 use crate::preview::{Job, Step, What, post};
 use crate::theme::Theme;
+pub use engine::serve;
 use std::ops::Range;
+
+mod engine;
 
 pub struct Pages;
 
@@ -30,9 +33,4 @@ impl Pages {
 
     /// The device the pictures were made for is gone.
     pub fn forget_bitmap(&mut self) {}
-}
-
-/// `fm --read-pdf`.
-pub fn serve() -> i32 {
-    0
 }
