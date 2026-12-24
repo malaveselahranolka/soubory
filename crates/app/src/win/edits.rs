@@ -1031,6 +1031,7 @@ fn field_key(app: &mut App, h: HWND, id: usize, vk: VIRTUAL_KEY) -> bool {
         return true;
     }
     match (vk, ctrl, shift, alt) {
+        (VK_ESCAPE, false, false, false) if crate::progress::view::close(app) => {}
         (VK_ESCAPE, false, false, false) if address => close_address(app),
         (VK_ESCAPE, false, false, false) => clear_search(app),
         (VK_RETURN, ..) if address => {
