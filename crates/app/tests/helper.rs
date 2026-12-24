@@ -113,6 +113,20 @@ fn a_crash_costs_only_the_child() {
 }
 
 #[test]
+fn a_handle_of_the_child_is_copied_into_fm() {
+    let mut c = child();
+    let h = ask(&mut c, "handle").unwrap().parse().unwrap();
+    let exe = std::fs::metadata(env!("CARGO_BIN_EXE_fm")).unwrap().file_size();
+    // It outlives the child, and one that ended gives none.
+    let f = File::from(c.copy(h).unwrap());
+    let p = Process::of(&ask(&mut c, "id").unwrap());
+    assert!(c.copy(usize::MAX - 7).is_none());
+    c.end();
+    assert!(p.ends() && c.copy(h).is_none());
+    assert_eq!(f.metadata().unwrap().file_size(), exe);
+}
+
+#[test]
 fn a_child_that_hangs_is_ended() {
     let mut c = child();
     let p = Process::of(&ask(&mut c, "id").unwrap());
