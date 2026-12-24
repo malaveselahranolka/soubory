@@ -18,37 +18,57 @@ fn what(verb: &str, paths: &[PathBuf]) -> String {
     }
 }
 
-/// Copies or moves files into a folder (paste, drop), as one step for undo. Copies next to the
-/// original get a new name, a move to where the item already is does nothing.
+/// Copies or moves files into a folder (paste, drop, the other pane, the shelf), as one step for
+/// undo. Copies next to the original get a new name, a move to where the item already is does
+/// nothing, and items of one name from several folders never replace each other (`distinct`).
 pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, after: After) {
     let label = what(if moving { "přesun" } else { "kopírování" }, &paths);
-    let plan = Plan { kind: Some(if moving { Kind::Move } else { Kind::Copy }), sources: paths.clone(), target: Some(dir.clone()) };
-    run_plan(owner, label, plan, move |h| transfer_now(h, &paths, &dir, moving), after);
+    let kind = if moving { Kind::Move } else { Kind::Copy };
+    let plan = Plan { kind: Some(kind), sources: paths.clone(), target: Some(dir.clone()) };
+    run_plan(owner, label, plan, move |h| match distinct(&paths, &dir, moving) {
+        items if items.is_empty() => Report::default(),
+        items => ops::run(h, kind, items),
+    }, after);
 }
 
-fn transfer_now(owner: HWND, paths: &[PathBuf], dir: &Path, moving: bool) -> Report {
-    let here = |p: &PathBuf| p.parent().is_some_and(|d| ops::same(d, dir));
+/// Where `paths` go in `dir`, and under which names. The first item of a name keeps it, so what is
+/// in the folder already stays Windows' question. The next ones get " (2)" and so on before anything
+/// starts: a yes to replacing would otherwise cost an item that was moved there a moment ago, the
+/// only one there is. Asks the disk (a worker).
+fn distinct(paths: &[PathBuf], dir: &Path, moving: bool) -> Vec<Item> {
+    let here = |p: &Path| p.parent().is_some_and(|d| ops::same(d, dir));
+    // Two that only read alike are two names (`ops::key`).
+    let low = |p: &Path| ops::key(Path::new(p.file_name().unwrap_or(p.as_os_str())));
+    // Those that are in the folder already keep their names there.
+    let mut used: HashSet<String> = paths.iter().filter(|p| here(p)).map(|p| low(p)).collect();
+    let mut goes = HashSet::new();
+    let mut paths: Vec<&PathBuf> = paths.iter().filter(|p| !(moving && here(p)) && goes.insert(ops::key(p))).collect();
     if moving {
-        let items: Vec<Item> = paths.iter().filter(|p| !here(p)).map(|p| Item::into(p, dir)).collect();
-        return if items.is_empty() { Report::default() } else { ops::run(owner, Kind::Move, items) };
+        // Inside a folder that goes too: it goes with it.
+        paths.retain(|p| !p.ancestors().skip(1).any(|a| goes.contains(&ops::key(a))));
     }
-    let mut taken = if paths.iter().any(here) { names(dir) } else { HashSet::new() };
-    let items = paths
-        .iter()
-        .map(|p| Item { name: here(p).then(|| copy_name(p, &mut taken).into()), ..Item::into(p, dir) })
-        .collect();
-    ops::run(owner, Kind::Copy, items)
+    let keeps: Vec<bool> = paths.iter().map(|p| used.insert(low(p))).collect();
+    if keeps.iter().all(|k| *k) {
+        return paths.iter().map(|p| Item::into(p, dir)).collect();
+    }
+    let there = names(dir);
+    used.extend(there.iter().cloned());
+    let named = |(p, keeps): (&&PathBuf, bool)| Item { name: (!keeps).then(|| new_name(p, if here(p) { " - kopie" } else { "" }, &mut used).into()), ..Item::into(*p, dir) };
+    let mut items: Vec<Item> = paths.iter().zip(keeps).map(named).collect();
+    // What Windows has to ask about goes last: "keep both" then picks a name none of the others needs.
+    items.sort_by_key(|i| i.name.is_none() && there.contains(&low(&i.src)));
+    items
 }
 
-/// "name - kopie.ext" (", 2", …), which is what copying an item into its own folder does in
-/// Explorer.
-fn copy_name(p: &Path, taken: &mut HashSet<String>) -> String {
+/// The name of `p` with `more` behind it, free among `taken`, which gets it: "a - kopie.txt",
+/// "a (2).txt".
+fn new_name(p: &Path, more: &str, taken: &mut HashSet<String>) -> String {
     let name = ops::name(p);
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 && !p.is_dir() => (&name[..i], &name[i + 1..]),
         _ => (&name[..], ""),
     };
-    let new = fm_fs::unique_name(|n| taken.contains(&n.to_lowercase()), &format!("{stem} - kopie"), ext);
+    let new = fm_fs::unique_name(|n| taken.contains(&n.to_lowercase()), &format!("{stem}{more}"), ext);
     taken.insert(new.to_lowercase());
     new
 }

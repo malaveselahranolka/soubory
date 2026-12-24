@@ -176,6 +176,61 @@ fn the_other_pane_gets_the_selection() {
     assert_eq!(b.tree(), before);
 }
 
+/// Names are given so that nothing selected can end up in the place of something else selected.
+#[test]
+fn names_for_a_folder_are_shared_out_before_anything_starts() {
+    let b = Bench::new("names");
+    for f in ["one/a.txt", "two/a.txt", "one/X/in.txt", "dst/a.txt", "dst/a (2).txt", "dst/own.txt", "one/own.txt", ".git/x", "one/.env", "two/.env"] {
+        b.w(f, f);
+    }
+    let of = |from: &[&str], moving| {
+        let paths: Vec<PathBuf> = from.iter().map(|p| b.p(p)).collect();
+        let short = |i: &Item| (i.src.strip_prefix(&b.root).unwrap().to_string_lossy().replace('\\', "/"), i.name.as_ref().map(|n| n.to_string_lossy().into_owned()));
+        distinct(&paths, &b.p("dst"), moving).iter().map(short).collect::<Vec<_>>()
+    };
+    let plain = |s: &str| (s.to_string(), None);
+    let named = |s: &str, n: &str| (s.to_string(), Some(n.to_string()));
+    // Alone it is Windows' question, as ever; the second one is not. The question comes last: "keep
+    // both" looks for a free name when all the others have theirs.
+    assert_eq!(of(&["one/a.txt"], true), [plain("one/a.txt")]);
+    assert_eq!(of(&["one/a.txt", "two/a.txt"], true), [named("two/a.txt", "a (3).txt"), plain("one/a.txt")]);
+    // One of them is there already: nothing takes its place, moved or copied.
+    assert_eq!(of(&["one/own.txt", "dst/own.txt"], true), [named("one/own.txt", "own (2).txt")]);
+    assert_eq!(of(&["one/own.txt", "dst/own.txt"], false), [named("one/own.txt", "own (2).txt"), named("dst/own.txt", "own - kopie.txt")]);
+    // What lies in a folder that goes too, goes with it; a copy of both is what was asked for.
+    assert_eq!(of(&["one/X/in.txt", "one/X"], true), [plain("one/X")]);
+    assert_eq!(of(&["one/X/in.txt", "one/X"], false), [plain("one/X/in.txt"), plain("one/X")]);
+    // The same item twice is one.
+    assert_eq!(of(&["one/a.txt", "ONE/A.txt"], true).len(), 1);
+    assert_eq!(of(&["one/.env", "two/.env"], false), [plain("one/.env"), named("two/.env", ".env (2)")]);
+}
+
+/// Two files of one name from two folders (a search, a tag), moved into a third one: with "replace"
+/// as the answer the second took the place of the first, which was the only one there is.
+#[test]
+fn items_of_one_name_never_replace_each_other() {
+    let mut b = Bench::new("twins");
+    for f in ["one/a.txt", "two/a.txt", "three/A.TXT", "one/a (2).txt", "one/X/n.txt", "two/X/n.txt"] {
+        b.w(f, f);
+    }
+    std::fs::create_dir_all(b.p("dst")).unwrap();
+    let before = b.tree();
+    let all = ["one/a.txt", "two/a.txt", "three/A.TXT", "one/a (2).txt", "one/X", "two/X"].map(|p| b.p(p)).to_vec();
+    let after = |b: &Bench| b.tree().into_iter().filter(|l| l.starts_with("dst/") && l.contains('=')).collect::<Vec<_>>();
+    let apart = ["dst/A (4).TXT=three/A.TXT", "dst/X (2)/n.txt=two/X/n.txt", "dst/X/n.txt=one/X/n.txt", "dst/a (2).txt=one/a (2).txt", "dst/a (3).txt=two/a.txt", "dst/a.txt=one/a.txt"];
+    for moving in [true, false] {
+        transfer(HWND::default(), all.clone(), b.p("dst"), moving, nothing_after());
+        assert_eq!(after(&b), apart, "moving: {moving}");
+        let done = b.tree();
+        assert!(b.undo().starts_with("Vráceno: "));
+        assert_eq!(b.tree(), before);
+        assert!(b.redo().starts_with("Opakováno: "));
+        assert_eq!(b.tree(), done);
+        b.undo();
+        assert_eq!(b.tree(), before);
+    }
+}
+
 #[test]
 fn copies_are_undone_to_the_bin_and_come_back() {
     let mut b = Bench::new("copy");
@@ -583,7 +638,7 @@ fn known_folders_have_a_menu_and_can_be_a_destination() {
 #[test]
 fn what_stayed_of_a_cut_is_known_without_asking_the_disk() {
     let p = |s: &str| PathBuf::from(format!(r"Q:\není\{s}"));
-    let cut = [p("a.txt"), p("Složka"), p("sloučená"), p("b.txt")];
+    let cut = [p("a.txt"), p("Složka"), p(r"Složka\uvnitř.txt"), p("sloučená"), p("b.txt")];
     let r = Report {
         facts: vec![Fact::Moved(p("A.txt"), p("x")), Fact::Moved(p("složka"), p("y")), Fact::Moved(p(r"sloučená\in.txt"), p("z")), Fact::DirGone(p("sloučená"))],
         ..Default::default()

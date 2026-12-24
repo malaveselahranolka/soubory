@@ -501,6 +501,10 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     }
     if cfg!(test) {
         flags |= FOF_SILENT.0 as u32;
+        // Nobody is there to ask: every conflict is answered "replace".
+        if ask == Ask::Conflicts && matches!(kind, Kind::Copy | Kind::Move) {
+            flags |= FOF_NOCONFIRMATION.0 as u32;
+        }
     }
     let before: Vec<Option<u32>> = items.iter().map(|i| i.target(kind).and_then(|t| attrs(&t))).collect();
     let mut failed = Vec::new();
