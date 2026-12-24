@@ -113,6 +113,8 @@ pub fn enter(app: &mut App, text: &str, how: How) {
                     history::add(Kind::Address, &text);
                     crate::panes::with_pane(app, k, |app| app.go_select(loc, select));
                 }
+                // A field with the text would open in the pane in use, whose folder it is not from.
+                (Some(k), Found::Place(Target::Missing(m))) if k != app.cur => app.fail(&m),
                 (Some(_), found) => arrive(app, found, &text, cwd.as_deref(), how),
             }
         },
