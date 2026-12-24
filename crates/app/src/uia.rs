@@ -1,7 +1,8 @@
 //! UI Automation: screen readers (Narrator, NVDA, JAWS) and automation tools see the window as
 //! a toolbar of buttons, the sidebar's places, tabs, column headers, the list of items with its
 //! group headers, the preview pane, the path and the status bar, with names, selection and the
-//! actions Open / Select / Scroll / Fold. Short messages are announced as notifications. What a
+//! actions Open / Select / Scroll / Fold. With two panes each has its own list, headers, path
+//! and status bar, and the line between them is a separator that can be set. Short messages are announced as notifications. What a
 //! folded group holds is not in the tree, as it is not on the screen.
 //!
 //! Providers keep only the window handle and an identity (an item's path, a sidebar row's
@@ -15,6 +16,7 @@
 use crate::app::{App, Focus, Hit};
 use crate::fsys;
 use crate::geom::Rect;
+use crate::panes::{self, Look};
 use crate::placebar::Above;
 use crate::sidebar::Row;
 use std::{
@@ -51,9 +53,14 @@ fn none<T>() -> Result<T> {
     Err(Error::empty())
 }
 
-fn app_at(hwnd: isize) -> Result<&'static App> {
+fn app_at(hwnd: isize) -> Result<&'static mut App> {
     let p = crate::win::app_of(HWND(hwnd as *mut c_void));
-    if p.is_null() { Err(gone()) } else { Ok(unsafe { &*p }) }
+    if p.is_null() {
+        return Err(gone());
+    }
+    let app = unsafe { &mut *p };
+    // Nothing pumps messages while the other pane is read, so no call should ever come then.
+    if app.guest { Err(not_now()) } else { Ok(app) }
 }
 
 /// The toolbar's targets; those a narrow window folds away are not there.
@@ -80,6 +87,8 @@ enum Kind {
     /// The preview pane (facts about the selected item).
     Pane,
     Status,
+    /// The line between two panes.
+    Divider,
     /// The list under a text field.
     Suggest,
     /// The command palette and the batch rename sheet, both over the window.
@@ -90,6 +99,14 @@ enum Kind {
     Setting(u16),
     /// A picker's bottom bar; its buttons are `Button(Hit::Pick(_))`.
     PickBar,
+}
+
+/// What each of two panes has for itself. All else belongs to the window and speaks of the pane in use.
+fn paned(k: &Kind) -> bool {
+    match k {
+        Kind::Button(h) => paned(&bar_of(*h)),
+        k => matches!(k, Kind::Scope | Kind::Headers | Kind::Content | Kind::Item(..) | Kind::Group(..) | Kind::Path | Kind::Status),
+    }
 }
 
 // ---- resolving identities against the live window ------------------------------------------------------
@@ -155,35 +172,38 @@ fn item(app: &App, i: usize) -> Kind {
     Kind::Item(i, app.tab().path_of(i))
 }
 
-fn top_level(app: &App) -> Vec<Kind> {
+/// Everything right under the window, each with whether it is the right pane's.
+fn top_level(app: &App) -> Vec<(Kind, bool)> {
     // The sheet is modal: what it covers is out of reach for a reader too.
     if app.settings.is_some() {
-        return vec![Kind::Settings];
+        return vec![(Kind::Settings, false)];
     }
     if app.palette.is_some() {
-        return vec![Kind::Palette];
+        return vec![(Kind::Palette, false)];
     }
     if app.batch.is_some() {
-        return vec![Kind::Batch];
+        return vec![(Kind::Batch, false)];
     }
-    let mut v = vec![Kind::Toolbar];
-    if app.suggest.is_some() {
-        v.push(Kind::Suggest);
+    let mut v = vec![(Kind::Toolbar, false)];
+    let there = [(app.suggest.is_some(), Kind::Suggest), (app.sidebar_on, Kind::Sidebar), (app.lay.tabs.is_some(), Kind::Tabs)];
+    v.extend(there.into_iter().filter(|t| t.0).map(|t| (t.1, false)));
+    let both = panes::both(app);
+    for right in [false, true] {
+        let Some(k) = panes::half(app, right) else { continue };
+        let l = panes::lay(app, k);
+        let there = [
+            (l.scope.is_some(), Kind::Scope),
+            (l.header.is_some(), Kind::Headers),
+            (true, Kind::Content),
+            (app.lay.preview.is_some() && right == both, Kind::Pane),
+            (true, Kind::Path),
+            (true, Kind::Status),
+            (both && !right, Kind::Divider),
+        ];
+        v.extend(there.into_iter().filter(|t| t.0).map(|t| (t.1, right)));
     }
-    if app.sidebar_on {
-        v.push(Kind::Sidebar);
-    }
-    let l = &app.lay;
-    let there = [(l.tabs, Kind::Tabs), (l.scope, Kind::Scope), (l.header, Kind::Headers)];
-    v.extend(there.into_iter().filter_map(|(r, k)| r.map(|_| k)));
-    v.push(Kind::Content);
-    if l.preview.is_some() {
-        v.push(Kind::Pane);
-    }
-    v.push(Kind::Path);
-    v.push(Kind::Status);
     if app.pick.is_some() {
-        v.push(Kind::PickBar);
+        v.push((Kind::PickBar, false));
     }
     v
 }
@@ -204,7 +224,10 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
             (0..n).flat_map(|k| [Hit::Crumb(k), Hit::CrumbMenu(k)]).take((n * 2).saturating_sub(1)).chain([Hit::PathBar]).collect()
         }
         Kind::Suggest => (0..crate::suggest::labels(app).len()).map(Hit::Suggest).collect(),
-        Kind::Status if crate::paint::bar_slots(app).slider.w > 0.0 => vec![Hit::IconSlider],
+        Kind::Status => {
+            let slider = (crate::paint::bar_slots(app).slider.w > 0.0).then_some(Hit::IconSlider);
+            slider.into_iter().chain(panes::other(app).map(|_| Hit::PaneClose(app.tab().right as usize))).collect()
+        }
         Kind::PickBar => crate::pick::buttons(app).into_iter().map(Hit::Pick).collect(),
         Kind::Palette => (0..crate::palette::rows(app).len()).map(Hit::Palette).collect(),
         Kind::Batch => crate::batch::controls(app).into_iter().map(|c| Hit::Batch(c.0)).collect(),
@@ -219,7 +242,7 @@ fn bar_of(h: Hit) -> Kind {
         Hit::Scope(_) => Kind::Scope,
         Hit::Header(_) => Kind::Headers,
         Hit::Crumb(_) | Hit::CrumbMenu(_) | Hit::PathBar => Kind::Path,
-        Hit::IconSlider => Kind::Status,
+        Hit::IconSlider | Hit::PaneClose(_) => Kind::Status,
         Hit::Pick(_) => Kind::PickBar,
         Hit::Palette(_) => Kind::Palette,
         Hit::Batch(_) => Kind::Batch,
@@ -268,6 +291,7 @@ fn resolve(app: &App, k: &Kind) -> Option<Kind> {
         Kind::Pane if app.lay.preview.is_none() => None,
         Kind::Suggest if app.suggest.is_none() => None,
         Kind::Tabs if app.lay.tabs.is_none() => None,
+        Kind::Divider if app.lay.divider.is_none() => None,
         Kind::Scope if app.lay.scope.is_none() => None,
         Kind::Headers if app.lay.header.is_none() => None,
         Kind::Group(hint, label) => {
@@ -341,12 +365,19 @@ fn sibling(app: &App, k: &Kind, next: bool) -> Option<Kind> {
                 _ => step(*i, app.tab().entries.len()).map(|j| item(app, j)),
             }
         }
-        top => {
-            let v = top_level(app);
-            let at = v.iter().position(|x| x == top)?;
-            step(at, v.len()).map(|j| v[j].clone())
-        }
+        _ => None, // `beside`
     }
+}
+
+/// The next or previous one of `k` in the right (or the left, or the only) pane.
+fn beside(app: &App, k: &Kind, right: bool, next: bool) -> Option<(Kind, bool)> {
+    if parent(k).is_some() {
+        return sibling(app, k, next).map(|k| (k, right));
+    }
+    let v = top_level(app);
+    // What belongs to the window has no side of its own.
+    let at = v.iter().position(|x| x.0 == *k && (x.1 == right || !paned(k)))?;
+    v.get(if next { at + 1 } else { at.checked_sub(1)? }).cloned()
 }
 
 fn parent(k: &Kind) -> Option<Kind> {
@@ -376,6 +407,7 @@ pub fn button_name(app: &App, h: Hit) -> String {
         Hit::TabList => "Seznam karet",
         Hit::PathBar => "Upravit cestu",
         Hit::IconSlider => "Velikost ikon",
+        Hit::PaneClose(_) => "Zavřít panel",
         Hit::Pick(k) => return crate::pick::button_name(app, k),
         Hit::Tab(i) => return crate::panes::title(&app.tabs, i),
         Hit::Scope(k) => return pill(app, k).map(|p| p.0).unwrap_or_default(),
@@ -446,6 +478,7 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
             Hit::Suggest(k) => crate::suggest::rects(app).and_then(|r| r.1.get(*k).copied()).unwrap_or_default(),
             Hit::CrumbMenu(k) => crate::paint::crumb_rect(app, *k).map(crate::paint::chevron_rect).unwrap_or_default(),
             Hit::IconSlider => crate::paint::bar_slots(app).slider,
+            Hit::PaneClose(_) => crate::paint::close_rect(app),
             Hit::Palette(k) => crate::palette::parts(app).rows.get(*k).copied().unwrap_or_default(),
             Hit::Batch(c) => batch_control(app, *c).map(|c| c.2).unwrap_or_default(),
             h => crate::focus::rect(app, *h).unwrap_or_default(),
@@ -466,6 +499,7 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
         Kind::Palette => crate::palette::parts(app).card,
         Kind::Batch => crate::batch::parts(app).sheet,
         Kind::Status => l.status,
+        Kind::Divider => l.divider.unwrap_or_default(),
         Kind::Settings => crate::settings::card(app),
         Kind::Setting(c) => setting(app, *c).map_or(Rect::default(), |e| e.2),
         Kind::PickBar => l.pick.unwrap_or_default(),
@@ -514,6 +548,7 @@ fn focused(app: &App) -> Option<Kind> {
             None => Some(Kind::Content),
         },
         Focus::Bar(Hit::SideRow(k)) => app.side_rows.get(k).and_then(place_key).map(|key| Kind::Place(k, key)),
+        Focus::Bar(Hit::PaneResize) => app.lay.divider.map(|_| Kind::Divider),
         Focus::Bar(h) => controls(app, &bar_of(h)).contains(&h).then_some(Kind::Button(h)),
         Focus::Search => None,
     }
@@ -537,7 +572,8 @@ fn place_selected(app: &App, k: usize) -> bool {
     }
 }
 
-fn runtime_id(k: &Kind) -> [i32; 3] {
+/// One number more for what is in the right one of two panes.
+fn runtime_id(k: &Kind, right: bool) -> Vec<i32> {
     let hash = |s: &str| {
         // FNV-1a folded to 31 bits: stable for the same path within a session.
         let mut h: u32 = 0x811c9dc5;
@@ -563,11 +599,14 @@ fn runtime_id(k: &Kind) -> [i32; 3] {
         Kind::Content => (5, 0),
         Kind::Item(_, p) => (6, hash(&p.to_string_lossy())),
         Kind::Status => (7, 0),
+        Kind::Divider => (21, 0),
         Kind::PickBar => (9, 0),
         Kind::Settings => (10, 0),
         Kind::Setting(c) => (11, *c as i32),
     };
-    [UiaAppendRuntimeId as i32, tag, id]
+    let mut v = vec![UiaAppendRuntimeId as i32, tag, id];
+    v.extend(right.then_some(1));
+    v
 }
 
 fn int_array(v: &[i32]) -> *mut SAFEARRAY {
@@ -619,19 +658,22 @@ struct Root {
 struct Node {
     hwnd: isize,
     kind: Kind,
+    /// Of the right one of two panes.
+    right: bool,
 }
 
-fn node(hwnd: isize, kind: Kind) -> Node {
-    Node { hwnd, kind }
+fn node(hwnd: isize, kind: Kind, right: bool) -> Node {
+    let right = right && paned(&kind);
+    Node { hwnd, kind, right }
 }
 
 fn root(hwnd: isize) -> IRawElementProviderSimple {
     Root { hwnd }.into()
 }
 
-fn fragment(hwnd: isize, k: Option<Kind>) -> Result<IRawElementProviderFragment> {
+fn fragment(hwnd: isize, k: Option<(Kind, bool)>) -> Result<IRawElementProviderFragment> {
     match k {
-        Some(k) => Ok(node(hwnd, k).into()),
+        Some((k, right)) => Ok(node(hwnd, k, right).into()),
         None => none(),
     }
 }
@@ -692,8 +734,14 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             let _ = ScreenToClient(app.hwnd, &mut p);
         }
         let (cx, cy) = (p.x as f32 / app.scale, p.y as f32 / app.scale);
+        let k = panes::at(app, cx, cy);
+        let look = panes::look(app, k);
+        let app = &*look;
         let l = &app.lay;
         let k = match app.hit(cx, cy) {
+            // The other pane's as well: only the pane itself was entered.
+            h @ Hit::PaneClose(k) => return fragment(self.hwnd, Some((Kind::Button(h), k == 1 && panes::both(app)))),
+            Hit::PaneResize => Some(Kind::Divider),
             Hit::Settings(c) => Some(if setting(app, c).is_some() { Kind::Setting(c) } else { Kind::Settings }),
             Hit::Row(i) => Some(item(app, i)),
             Hit::SideRow(k) => app.side_rows.get(k).and_then(place_key).map(|key| Kind::Place(k, key)),
@@ -712,30 +760,35 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             _ if l.status.contains(cx, cy) => Some(Kind::Status),
             _ => None,
         };
-        fragment(self.hwnd, k)
+        fragment(self.hwnd, k.map(|k| (k, panes::is_right(app))))
     }) }
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> { crate::health::guard(|| {
         let app = app_at(self.hwnd)?;
-        fragment(self.hwnd, focused(app))
+        fragment(self.hwnd, focused(app).map(|k| (k, panes::is_right(app))))
     }) }
 }
 
 impl Node_Impl {
-    /// The live element, or "not available" when it is gone.
-    fn live(&self) -> Result<(&'static App, Kind)> {
+    /// The live element, or "not available" when it is gone. The app is the one its pane sees and
+    /// must be bound to a name: the pane is given back when it is dropped.
+    fn live(&self) -> Result<(Look, Kind)> {
         let app = app_at(self.hwnd)?;
-        let k = resolve(app, &self.kind).ok_or_else(gone)?;
-        Ok((app, k))
+        let pane = if paned(&self.kind) { panes::half(app, self.right).ok_or_else(gone)? } else { app.cur };
+        let look = panes::look(app, pane);
+        let k = resolve(&look, &self.kind).ok_or_else(gone)?;
+        Ok((look, k))
     }
     fn simple(&self, k: Kind) -> IRawElementProviderSimple {
-        node(self.hwnd, k).into()
+        node(self.hwnd, k, self.right).into()
     }
     fn percent(&self, vertical: bool) -> Result<f64> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         Ok(scroll_bar(app, &k, vertical).map_or(UIA_ScrollPatternNoScroll, |b| (b.pos / b.max() * 100.0).clamp(0.0, 100.0) as f64))
     }) }
     fn view_size(&self, vertical: bool) -> Result<f64> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         Ok(scroll_bar(app, &k, vertical).map_or(100.0, |b| (b.view / b.len * 100.0) as f64))
     }) }
 }
@@ -745,7 +798,8 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
         Ok(OPTIONS)
     }
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         let has = match k {
             Kind::Setting(c) => {
                 use crate::settings::Role;
@@ -764,14 +818,15 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             Kind::Place(i, _) => twig(app, i).is_some_and(|t| {
                 [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern) || pattern == UIA_ExpandCollapsePatternId && t.open.is_some()
             }),
-            Kind::Button(Hit::IconSlider) => pattern == UIA_RangeValuePatternId,
+            Kind::Button(Hit::IconSlider) | Kind::Divider => pattern == UIA_RangeValuePatternId,
             Kind::Button(h) => pattern == UIA_InvokePatternId || pattern == UIA_SelectionItemPatternId && button_picked(app, h).is_some(),
             _ => false,
         };
-        if has { Ok(node(self.hwnd, k).into()) } else { none() }
+        if has { Ok(node(self.hwnd, k, self.right).into()) } else { none() }
     }) }
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         let control = |c: UIA_CONTROLTYPE_ID| VARIANT::from(c.0);
         let v = match (&k, id) {
             (_, UIA_ProviderDescriptionPropertyId) => VARIANT::from("fm"),
@@ -827,8 +882,11 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Suggest, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
             (Kind::Suggest, UIA_NamePropertyId) => VARIANT::from("Návrhy"),
             (Kind::Button(h), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(matches!(h, Hit::Batch(_)) || crate::focus::reaches(app, *h)),
+            (Kind::Divider, UIA_ControlTypePropertyId) => control(UIA_SeparatorControlTypeId),
+            (Kind::Divider, UIA_NamePropertyId) => VARIANT::from("Hranice panelů"),
+            (Kind::Divider, UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
             (Kind::Place(i, _), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(twig(app, *i).is_some()),
-            (Kind::Button(_) | Kind::Place(..), UIA_HasKeyboardFocusPropertyId) => VARIANT::from(has_focus(app) && focused(app).as_ref() == Some(&k)),
+            (Kind::Button(_) | Kind::Place(..) | Kind::Divider, UIA_HasKeyboardFocusPropertyId) => VARIANT::from(has_focus(app) && focused(app).as_ref() == Some(&k)),
             (Kind::Sidebar, UIA_ControlTypePropertyId) => control(if app.prefs.side_tree { UIA_TreeControlTypeId } else { UIA_ListControlTypeId }),
             (Kind::Sidebar, UIA_NamePropertyId) => VARIANT::from("Postranní panel"),
             (Kind::Place(i, _), UIA_ControlTypePropertyId) => control(match twig(app, *i) {
@@ -840,7 +898,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Place(i, _), UIA_LevelPropertyId) if app.prefs.side_tree => twig(app, *i).map_or_else(VARIANT::default, |t| VARIANT::from(t.depth as i32 + 1)),
             (Kind::Place(i, _), UIA_NamePropertyId) => VARIANT::from(app.side_rows.get(*i).and_then(place_label).unwrap_or_default().as_str()),
             (Kind::Content, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
-            (Kind::Content, UIA_NamePropertyId) => VARIANT::from(app.tab().loc.title().as_str()),
+            (Kind::Content, UIA_NamePropertyId) => VARIANT::from(list_name(app).as_str()),
             (Kind::Content, UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
             (Kind::Content, UIA_HasKeyboardFocusPropertyId) => VARIANT::from(has_focus(app) && focused(app) == Some(Kind::Content)),
             (Kind::Item(..), UIA_ControlTypePropertyId) => control(UIA_ListItemControlTypeId),
@@ -859,6 +917,15 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
     }) }
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
         none()
+    }
+}
+
+/// "Dokumenty", or with two panes also which one it is.
+fn list_name(app: &App) -> String {
+    let title = app.tab().loc.title();
+    match panes::both(app) {
+        false => title,
+        true => format!("{} panel: {title}", if app.tab().right { "Pravý" } else { "Levý" }),
     }
 }
 
@@ -906,30 +973,33 @@ fn pane_text(app: &App) -> String {
     }
 }
 
+/// The keyboard is in the window; never in the pane beside the one in use.
 fn has_focus(app: &App) -> bool {
-    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == app.hwnd }
+    !app.guest && unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == app.hwnd }
 }
 
 impl IRawElementProviderFragment_Impl for Node_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         match direction {
             NavigateDirection_Parent => match parent(&k) {
-                Some(p) => fragment(self.hwnd, Some(p)),
+                Some(p) => fragment(self.hwnd, Some((p, self.right))),
                 None => Ok(Root { hwnd: self.hwnd }.into()),
             },
-            NavigateDirection_NextSibling => fragment(self.hwnd, sibling(app, &k, true)),
-            NavigateDirection_PreviousSibling => fragment(self.hwnd, sibling(app, &k, false)),
-            NavigateDirection_FirstChild => fragment(self.hwnd, first_child(app, &k, false)),
-            NavigateDirection_LastChild => fragment(self.hwnd, first_child(app, &k, true)),
+            NavigateDirection_NextSibling => fragment(self.hwnd, beside(app, &k, self.right, true)),
+            NavigateDirection_PreviousSibling => fragment(self.hwnd, beside(app, &k, self.right, false)),
+            NavigateDirection_FirstChild => fragment(self.hwnd, first_child(app, &k, false).map(|k| (k, self.right))),
+            NavigateDirection_LastChild => fragment(self.hwnd, first_child(app, &k, true).map(|k| (k, self.right))),
             _ => none(),
         }
     }) }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> { crate::health::guard(|| {
-        Ok(int_array(&runtime_id(&self.kind)))
+        Ok(int_array(&runtime_id(&self.kind, self.right)))
     }) }
     fn BoundingRectangle(&self) -> Result<UiaRect> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         let r = rect_of(app, &k);
         let r = match k {
             Kind::Item(..) | Kind::Group(..) => clipped(r, app.lay.body),
@@ -945,7 +1015,7 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
     }
     fn SetFocus(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
-        post(self.hwnd, Action::Focus(k));
+        post(self.hwnd, self.right, Action::Focus(k));
         Ok(())
     }) }
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> { crate::health::guard(|| {
@@ -955,7 +1025,8 @@ impl IRawElementProviderFragment_Impl for Node_Impl {
 
 impl ISelectionProvider_Impl for Node_Impl {
     fn GetSelection(&self) -> Result<*mut SAFEARRAY> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         let v: Vec<IRawElementProviderSimple> = match k {
             // shortcut: at most 5000 selected items are reported; Ctrl+A in a huge folder stays fast.
             Kind::Content => app.tab().sel.indices().into_iter().take(5000).map(|i| self.simple(item(app, i))).collect(),
@@ -981,12 +1052,13 @@ impl ISelectionProvider_Impl for Node_Impl {
 impl ISelectionItemProvider_Impl for Node_Impl {
     fn Select(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
-        post(self.hwnd, Action::Select(k, SelOp::Only));
+        post(self.hwnd, self.right, Action::Select(k, SelOp::Only));
         Ok(())
     }) }
     fn AddToSelection(&self) -> Result<()> { crate::health::guard(|| {
-        match self.live()? {
-            (_, k @ Kind::Item(..)) => post(self.hwnd, Action::Select(k, SelOp::Add)),
+        let (look, k) = self.live()?;
+        match (&*look, k) {
+            (_, k @ Kind::Item(..)) => post(self.hwnd, self.right, Action::Select(k, SelOp::Add)),
             (app, Kind::Place(i, _)) if place_selected(app, i) => {}
             (app, Kind::Button(h)) if button_picked(app, h) == Some(true) => {}
             _ => return Err(not_now()), // one place at a time
@@ -994,8 +1066,9 @@ impl ISelectionItemProvider_Impl for Node_Impl {
         Ok(())
     }) }
     fn RemoveFromSelection(&self) -> Result<()> { crate::health::guard(|| {
-        match self.live()? {
-            (_, k @ Kind::Item(..)) => post(self.hwnd, Action::Select(k, SelOp::Remove)),
+        let (look, k) = self.live()?;
+        match (&*look, k) {
+            (_, k @ Kind::Item(..)) => post(self.hwnd, self.right, Action::Select(k, SelOp::Remove)),
             (app, Kind::Place(i, _)) if !place_selected(app, i) => {}
             (app, Kind::Button(h)) if button_picked(app, h) == Some(false) => {}
             _ => return Err(not_now()),
@@ -1003,7 +1076,8 @@ impl ISelectionItemProvider_Impl for Node_Impl {
         Ok(())
     }) }
     fn IsSelected(&self) -> Result<BOOL> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         Ok(match k {
             Kind::Item(i, _) => app.tab().sel.is(i),
             Kind::Place(i, _) => place_selected(app, i),
@@ -1027,13 +1101,14 @@ impl ISelectionItemProvider_Impl for Node_Impl {
 
 impl IInvokeProvider_Impl for Node_Impl {
     fn Invoke(&self) -> Result<()> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         if let Kind::Button(h) = k {
             if !button_enabled(app, h) {
                 return Err(Error::from_hresult(HRESULT(UIA_E_ELEMENTNOTENABLED as i32)));
             }
         }
-        post(self.hwnd, Action::Invoke(k));
+        post(self.hwnd, self.right, Action::Invoke(k));
         Ok(())
     }) }
 }
@@ -1041,57 +1116,72 @@ impl IInvokeProvider_Impl for Node_Impl {
 impl IToggleProvider_Impl for Node_Impl {
     fn Toggle(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
-        post(self.hwnd, Action::Invoke(k));
+        post(self.hwnd, self.right, Action::Invoke(k));
         Ok(())
     }) }
     fn ToggleState(&self) -> Result<ToggleState> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         let on = matches!(k, Kind::Setting(c) if matches!(setting(app, c), Some((_, crate::settings::Role::Check(true), _))));
         Ok(if on { ToggleState_On } else { ToggleState_Off })
     }) }
 }
 
-/// The icon size slider.
+/// The icon size slider, and the line between two panes: how much of the room the left one has, in percent.
 impl IRangeValueProvider_Impl for Node_Impl {
     fn SetValue(&self, v: f64) -> Result<()> {
         let (_, k) = self.live()?;
-        post(self.hwnd, Action::Set(k, v.clamp(32.0, 256.0) as f32));
+        let v = if k == Kind::Divider { v } else { v.clamp(32.0, 256.0) };
+        post(self.hwnd, self.right, Action::Set(k, v as f32));
         Ok(())
     }
     fn Value(&self) -> Result<f64> {
-        Ok(self.live()?.0.icon_size() as f64)
+        let (look, k) = self.live()?;
+        Ok(if k == Kind::Divider { percent_left(&look) } else { look.icon_size() as f64 })
     }
     fn IsReadOnly(&self) -> Result<BOOL> {
         Ok(false.into())
     }
     fn Maximum(&self) -> Result<f64> {
-        Ok(256.0)
+        let (look, k) = self.live()?;
+        Ok(if k == Kind::Divider { 100.0 - least(&look) } else { 256.0 })
     }
     fn Minimum(&self) -> Result<f64> {
-        Ok(32.0)
+        let (look, k) = self.live()?;
+        Ok(if k == Kind::Divider { least(&look) } else { 32.0 })
     }
     fn LargeChange(&self) -> Result<f64> {
-        Ok(32.0)
+        Ok(if self.kind == Kind::Divider { 5.0 } else { 32.0 })
     }
     fn SmallChange(&self) -> Result<f64> {
-        Ok(16.0)
+        Ok(if self.kind == Kind::Divider { 5.0 } else { 16.0 })
     }
+}
+
+fn percent_left(app: &App) -> f64 {
+    (panes::share(app).unwrap_or(0.5) * 100.0).round() as f64
+}
+
+/// The least a pane can have, in percent.
+fn least(app: &App) -> f64 {
+    (panes::least_share(app) * 100.0).ceil() as f64
 }
 
 /// A group of items, a folder of the sidebar's tree.
 impl IExpandCollapseProvider_Impl for Node_Impl {
     fn Expand(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
-        post(self.hwnd, Action::Fold(k, false));
+        post(self.hwnd, self.right, Action::Fold(k, false));
         Ok(())
     }) }
     fn Collapse(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
-        post(self.hwnd, Action::Fold(k, true));
+        post(self.hwnd, self.right, Action::Fold(k, true));
         Ok(())
     }) }
     fn ExpandCollapseState(&self) -> Result<ExpandCollapseState> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         let closed = match k {
             Kind::Group(g, _) => app.shown_groups()[g].closed,
             Kind::Place(i, _) => match twig(app, i).and_then(|t| t.open) {
@@ -1107,7 +1197,8 @@ impl IExpandCollapseProvider_Impl for Node_Impl {
 /// The list, the sidebar and the preview pane: what their scroll bars do.
 impl IScrollProvider_Impl for Node_Impl {
     fn Scroll(&self, across: ScrollAmount, down: ScrollAmount) -> Result<()> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         for (amount, vertical) in [(across, false), (down, true)] {
             if amount == ScrollAmount_NoAmount {
                 continue;
@@ -1119,12 +1210,13 @@ impl IScrollProvider_Impl for Node_Impl {
                 ScrollAmount_LargeIncrement => b.view,
                 _ => crate::layout::row_h(),
             };
-            post(self.hwnd, Action::Scroll(k.clone(), vertical, b.pos + step));
+            post(self.hwnd, self.right, Action::Scroll(k.clone(), vertical, b.pos + step));
         }
         Ok(())
     }) }
     fn SetScrollPercent(&self, across: f64, down: f64) -> Result<()> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         for (percent, vertical) in [(across, false), (down, true)] {
             if percent == UIA_ScrollPatternNoScroll {
                 continue;
@@ -1133,7 +1225,7 @@ impl IScrollProvider_Impl for Node_Impl {
             if !(0.0..=100.0).contains(&percent) {
                 return Err(Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
             }
-            post(self.hwnd, Action::Scroll(k.clone(), vertical, b.max() * percent as f32 / 100.0));
+            post(self.hwnd, self.right, Action::Scroll(k.clone(), vertical, b.max() * percent as f32 / 100.0));
         }
         Ok(())
     }) }
@@ -1150,11 +1242,13 @@ impl IScrollProvider_Impl for Node_Impl {
         self.view_size(true)
     }
     fn HorizontallyScrollable(&self) -> Result<BOOL> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         Ok(scroll_bar(app, &k, false).is_some().into())
     }) }
     fn VerticallyScrollable(&self) -> Result<BOOL> { crate::health::guard(|| {
-        let (app, k) = self.live()?;
+        let (look, k) = self.live()?;
+        let app = &*look;
         Ok(scroll_bar(app, &k, true).is_some().into())
     }) }
 }
@@ -1162,7 +1256,7 @@ impl IScrollProvider_Impl for Node_Impl {
 impl IScrollItemProvider_Impl for Node_Impl {
     fn ScrollIntoView(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
-        post(self.hwnd, Action::Reveal(k));
+        post(self.hwnd, self.right, Action::Reveal(k));
         Ok(())
     }) }
 }
@@ -1189,8 +1283,8 @@ enum Action {
     Scroll(Kind, bool, f32),
 }
 
-fn post(hwnd: isize, a: Action) {
-    let b = Box::into_raw(Box::new(a));
+fn post(hwnd: isize, right: bool, a: Action) {
+    let b = Box::into_raw(Box::new((right, a)));
     unsafe {
         if PostMessageW(Some(HWND(hwnd as *mut c_void)), crate::win::WM_APP_UIA, WPARAM(0), LPARAM(b as isize)).is_err() {
             drop(Box::from_raw(b));
@@ -1207,7 +1301,7 @@ pub(crate) fn in_menu() -> bool {
 
 /// WM_APP_UIA: a client asked for an action; the element is looked up again first.
 pub fn act(app: &mut App, l: LPARAM) {
-    let a = unsafe { Box::from_raw(l.0 as *mut Action) };
+    let (right, a) = *unsafe { Box::from_raw(l.0 as *mut (bool, Action)) };
     // Not under a press or drag, nor inside a menu (its commands read the selection when
     // chosen): the item under the pointer or a menu's target must not change. Dropped, as a
     // click there would be.
@@ -1216,21 +1310,34 @@ pub fn act(app: &mut App, l: LPARAM) {
     }
     // An open rename closes first, as a click would (the action may move or replace the rows).
     crate::win::end_rename(app);
-    let k = match &*a {
-        Action::Invoke(k) | Action::Select(k, _) | Action::Focus(k) | Action::Reveal(k) | Action::Set(k, _) | Action::Fold(k, _) | Action::Scroll(k, ..) => resolve(app, k),
-    };
-    let Some(k) = k else { return };
+    let (Action::Invoke(kind) | Action::Select(kind, _) | Action::Focus(kind) | Action::Reveal(kind) | Action::Set(kind, _) | Action::Fold(kind, _) | Action::Scroll(kind, ..)) = &a;
+    let pane = if paned(kind) { panes::half(app, right) } else { Some(app.cur) };
+    let Some(pane) = pane else { return };
+    let Some(mut k) = resolve(&panes::look(app, pane), kind) else { return };
     // Under a sheet only its own elements answer.
     if app.sheet_open() && !matches!(k, Kind::Setting(_) | Kind::Button(Hit::Palette(_) | Hit::Batch(_))) {
         return;
     }
-    match (*a, k) {
+    // In the other pane it goes there first, as a press does; its ✕ only closes it.
+    if pane != app.cur && !matches!(k, Kind::Button(Hit::PaneClose(_))) {
+        panes::activate(app);
+        match resolve(app, kind) {
+            Some(there) => k = there,
+            None => return,
+        }
+    }
+    match (a, k) {
         (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Setting(c)) => crate::settings::click(app, c),
         (Action::Invoke(_), Kind::Item(i, _)) => app.open(i, false),
         (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Place(i, _)) => app.activate(Hit::SideRow(i)),
         (Action::Set(_, v), Kind::Button(Hit::IconSlider)) => {
             app.set_icon_size(v);
             app.relayout();
+        }
+        (Action::Set(_, v), Kind::Divider) => {
+            let was = app.prefs.split;
+            panes::set_share(app, v / 100.0);
+            panes::keep_share(app, was);
         }
         (Action::Fold(_, to), Kind::Group(g, _)) if app.shown_groups()[g].closed != to => app.fold(g),
         (Action::Fold(_, to), Kind::Place(i, _)) => crate::tree::fold(app, i, !to),
@@ -1268,6 +1375,7 @@ pub fn act(app: &mut App, l: LPARAM) {
             }
         }
         (Action::Focus(_), Kind::Place(i, _)) => crate::focus::to(app, Hit::SideRow(i)),
+        (Action::Focus(_), Kind::Divider) => crate::focus::to(app, Hit::PaneResize),
         (Action::Focus(_), Kind::Button(h)) if crate::focus::reaches(app, h) => crate::focus::to(app, h),
         (Action::Reveal(_), Kind::Item(i, _)) => app.reveal(i),
         (Action::Reveal(_), Kind::Place(i, _)) => crate::focus::reveal_side(app, i),
@@ -1306,75 +1414,109 @@ pub fn forget(hwnd: HWND) {
     }
 }
 
-#[derive(Clone, PartialEq, Default)]
-struct Seen {
+/// What a reader was told of one pane.
+#[derive(Clone)]
+struct Shown {
     /// The place and its list: a change re-reads the children.
     list: (String, usize, Option<PathBuf>, Option<PathBuf>),
-    focus: Option<Kind>,
     /// The labels of the folded groups.
     folded: Vec<String>,
+    /// Count and the first selected item's path (an index moves when the list reloads).
+    selection: (usize, Option<PathBuf>),
+    /// That index now.
+    first: usize,
+}
+
+#[derive(Clone)]
+struct Seen {
+    /// The left (or only) and the right pane: which of them is in use only moves the focus.
+    panes: [Option<Shown>; 2],
+    focus: Option<(Kind, bool)>,
+    /// What the left pane has of the room.
+    share: f64,
     /// The sidebar's folder tree (Tree::stamp).
     tree: (u64, u64),
     /// The short message in the status bar and the picked row of the palette or of a text field's list:
     /// focus never goes to either, so they are announced.
     note: Option<crate::app::Note>,
     row: Option<String>,
-    /// Count and the first selected item's path (an index moves when the list reloads).
-    selection: (usize, Option<PathBuf>),
 }
 
 thread_local! {
     static SEEN: RefCell<HashMap<isize, Seen>> = RefCell::new(HashMap::new());
 }
 
-fn seen(app: &App) -> Seen {
+fn shown(app: &App) -> Shown {
     let t = app.tab();
     let n = t.entries.len();
-    Seen {
+    let first = t.sel.first();
+    Shown {
         list: (t.loc.title(), n, (n > 0).then(|| t.path_of(0)), (n > 0).then(|| t.path_of(n - 1))),
-        focus: if has_focus(app) { focused(app) } else { None },
+        folded: app.shown_groups().iter().filter(|g| g.closed).map(|g| g.label.clone()).collect(),
+        selection: (t.sel.count(), first.map(|i| t.path_of(i))),
+        first: first.unwrap_or(0),
+    }
+}
+
+fn seen(app: &mut App) -> Seen {
+    let panes = [false, true].map(|right| panes::half(app, right).map(|k| shown(&panes::look(app, k))));
+    Seen {
+        panes,
+        focus: if has_focus(app) { focused(app).map(|k| (k, panes::is_right(app))) } else { None },
+        share: percent_left(app),
         note: app.status_note.clone(),
         row: crate::palette::rows(app).into_iter().chain(crate::suggest::labels(app)).find(|r| r.1).map(|r| r.0),
-        folded: app.shown_groups().iter().filter(|g| g.closed).map(|g| g.label.clone()).collect(),
         tree: app.tree.stamp,
-        selection: (t.sel.count(), t.sel.first().map(|i| t.path_of(i))),
     }
 }
 
 /// After every paint (every state change paints): tells listening clients what changed.
-/// Runs on the window's own turn, never inside a provider call.
-pub fn after_paint(app: &App) {
+/// Runs on the window's own turn, never inside a provider call. Raising an event may ask the
+/// providers at once, so no pane is entered meanwhile.
+pub fn after_paint(app: &mut App) {
     if !unsafe { UiaClientsAreListening() }.as_bool() {
         return;
     }
     let now = seen(app);
-    let key = app.hwnd.0 as isize;
-    let Some(prev) = SEEN.with(|s| s.borrow_mut().insert(key, now.clone())) else { return };
-    let hwnd = key;
+    let hwnd = app.hwnd.0 as isize;
+    let Some(prev) = SEEN.with(|s| s.borrow_mut().insert(hwnd, now.clone())) else { return };
     unsafe {
         let state = |closed: bool| VARIANT::from(if closed { ExpandCollapseState_Collapsed.0 } else { ExpandCollapseState_Expanded.0 });
+        let children = |k: Kind, right: bool| {
+            let mut id = runtime_id(&k, right);
+            let p: IRawElementProviderSimple = node(hwnd, k, right).into();
+            let _ = UiaRaiseStructureChangedEvent(&p, StructureChangeType_ChildrenInvalidated, id.as_mut_ptr(), id.len() as i32);
+        };
         if prev.tree != now.tree {
-            let side: IRawElementProviderSimple = node(hwnd, Kind::Sidebar).into();
-            let mut id = runtime_id(&Kind::Sidebar);
-            let _ = UiaRaiseStructureChangedEvent(&side, StructureChangeType_ChildrenInvalidated, id.as_mut_ptr(), id.len() as i32);
+            children(Kind::Sidebar, false);
             if let Some((k, open)) = crate::tree::turned(app).filter(|_| prev.tree.1 != now.tree.1) {
-                let p: IRawElementProviderSimple = node(hwnd, place(app, k)).into();
+                let p: IRawElementProviderSimple = node(hwnd, place(app, k), false).into();
                 let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ExpandCollapseExpandCollapseStatePropertyId, &state(open), &state(!open));
             }
         }
-        if prev.list == now.list {
-            for (g, x) in app.shown_groups().iter().enumerate().filter(|(_, x)| prev.folded.contains(&x.label) != x.closed) {
-                let p: IRawElementProviderSimple = node(hwnd, Kind::Group(g, x.label.clone())).into();
-                let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ExpandCollapseExpandCollapseStatePropertyId, &state(!x.closed), &state(x.closed));
+        if prev.panes[1].is_some() != now.panes[1].is_some() {
+            let _ = UiaRaiseStructureChangedEvent(&root(hwnd), StructureChangeType_ChildrenInvalidated, std::ptr::null_mut(), 0);
+        } else if now.panes[1].is_some() && prev.share != now.share {
+            let p: IRawElementProviderSimple = node(hwnd, Kind::Divider, false).into();
+            let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_RangeValueValuePropertyId, &VARIANT::from(prev.share), &VARIANT::from(now.share));
+        }
+        for (right, was, is) in [(false, &prev.panes[0], &now.panes[0]), (true, &prev.panes[1], &now.panes[1])] {
+            let (Some(was), Some(is)) = (was, is) else { continue };
+            if was.list == is.list {
+                for label in was.folded.iter().chain(&is.folded).filter(|l| was.folded.contains(l) != is.folded.contains(l)) {
+                    let k = panes::half(app, right).and_then(|k| resolve(&panes::look(app, k), &Kind::Group(0, label.clone())));
+                    let Some(k) = k else { continue };
+                    let closed = is.folded.contains(label);
+                    let p: IRawElementProviderSimple = node(hwnd, k, right).into();
+                    let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ExpandCollapseExpandCollapseStatePropertyId, &state(!closed), &state(closed));
+                }
+            }
+            if (&was.list, &was.folded) != (&is.list, &is.folded) {
+                children(Kind::Content, right);
             }
         }
-        if (&prev.list, &prev.folded) != (&now.list, &now.folded) {
-            let content: IRawElementProviderSimple = node(hwnd, Kind::Content).into();
-            let mut id = runtime_id(&Kind::Content);
-            let _ = UiaRaiseStructureChangedEvent(&content, StructureChangeType_ChildrenInvalidated, id.as_mut_ptr(), id.len() as i32);
-        }
         let say = |text: &str, kind| {
-            let status: IRawElementProviderSimple = node(hwnd, Kind::Status).into();
+            let status: IRawElementProviderSimple = node(hwnd, Kind::Status, panes::is_right(app)).into();
             let _ = UiaRaiseNotificationEvent(&status, kind, NotificationProcessing_ImportantMostRecent, &BSTR::from(text), &BSTR::from("fm"));
         };
         if let Some(n) = now.note.as_ref().filter(|_| prev.note != now.note) {
@@ -1384,20 +1526,25 @@ pub fn after_paint(app: &App) {
             say(r, NotificationKind_Other);
         }
         // By identity: the same item at another row (a reload, a re-sort) did not change.
-        if prev.focus.as_ref().map(runtime_id) != now.focus.as_ref().map(runtime_id) {
-            if let Some(k) = &now.focus {
-                let p: IRawElementProviderSimple = node(hwnd, k.clone()).into();
+        let id = |f: &Option<(Kind, bool)>| f.as_ref().map(|(k, right)| runtime_id(k, *right));
+        if id(&prev.focus) != id(&now.focus) {
+            if let Some((k, right)) = &now.focus {
+                let p: IRawElementProviderSimple = node(hwnd, k.clone(), *right).into();
                 let _ = UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId);
             }
         }
-        if prev.selection != now.selection {
-            match (now.selection.0, app.tab().sel.first()) {
-                (1, Some(i)) => {
-                    let p: IRawElementProviderSimple = node(hwnd, item(app, i)).into();
+        for (right, was, is) in [(false, &prev.panes[0], &now.panes[0]), (true, &prev.panes[1], &now.panes[1])] {
+            let (Some(was), Some(is)) = (was, is) else { continue };
+            if was.selection == is.selection {
+                continue;
+            }
+            match &is.selection {
+                (1, Some(path)) => {
+                    let p: IRawElementProviderSimple = node(hwnd, Kind::Item(is.first, path.clone()), right).into();
                     let _ = UiaRaiseAutomationEvent(&p, UIA_SelectionItem_ElementSelectedEventId);
                 }
                 _ => {
-                    let p: IRawElementProviderSimple = node(hwnd, Kind::Content).into();
+                    let p: IRawElementProviderSimple = node(hwnd, Kind::Content, right).into();
                     let _ = UiaRaiseAutomationEvent(&p, UIA_Selection_InvalidatedEventId);
                 }
             }
@@ -1412,12 +1559,12 @@ mod tests {
 
     #[test]
     fn runtime_ids_are_stable_and_distinct() {
-        let a = runtime_id(&Kind::Item(0, PathBuf::from(r"C:\a\b.txt")));
-        let b = runtime_id(&Kind::Item(7, PathBuf::from(r"C:\a\b.txt")));
-        let c = runtime_id(&Kind::Item(0, PathBuf::from(r"C:\a\c.txt")));
+        let a = runtime_id(&Kind::Item(0, PathBuf::from(r"C:\a\b.txt")), false);
+        let b = runtime_id(&Kind::Item(7, PathBuf::from(r"C:\a\b.txt")), false);
+        let c = runtime_id(&Kind::Item(0, PathBuf::from(r"C:\a\c.txt")), false);
         assert_eq!(a, b, "the index is only a hint");
         assert_ne!(a, c);
-        assert_ne!(runtime_id(&Kind::Content), runtime_id(&Kind::Toolbar));
+        assert_ne!(runtime_id(&Kind::Content, false), runtime_id(&Kind::Toolbar, false));
         assert_eq!(a[0], UiaAppendRuntimeId as i32);
     }
 
@@ -1470,6 +1617,52 @@ mod tests {
         assert_eq!(walk(&app), [g(a), g(b), g(c)]);
         app.fold_all(false);
         assert_eq!(walk(&app).len(), 8);
+    }
+
+    #[test]
+    fn each_pane_has_its_own_elements() {
+        let (mut app, d) = panes::tests::real("uia");
+        panes::beside(&mut app, |a| a.reload(None));
+        let own = [Kind::Headers, Kind::Content, Kind::Path, Kind::Status];
+        let of = |right: bool| own.iter().map(move |k| (k.clone(), right)).collect::<Vec<_>>();
+        let tops = [vec![(Kind::Toolbar, false), (Kind::Sidebar, false)], of(false), vec![(Kind::Divider, false)], of(true)].concat();
+        assert_eq!(top_level(&app), tops);
+        // One after the other there and back, from whichever pane is asked.
+        for w in tops.windows(2) {
+            let (a, b) = (&w[0], &w[1]);
+            let at = |app: &App, r: bool| panes::half(app, r).unwrap();
+            let (left, right) = (at(&app, a.1), at(&app, b.1));
+            assert_eq!(beside(&panes::look(&mut app, left), &a.0, a.1, true).as_ref(), Some(b));
+            assert_eq!(beside(&panes::look(&mut app, right), &b.0, b.1, false).as_ref(), Some(a));
+            assert_ne!(runtime_id(&a.0, a.1), runtime_id(&b.0, b.1));
+        }
+        assert_ne!(runtime_id(&Kind::Content, false), runtime_id(&Kind::Content, true));
+        // Names, items, the ✕ and the focus of each.
+        for right in [false, true] {
+            let k = panes::half(&app, right).unwrap();
+            let look = panes::look(&mut app, k);
+            assert_eq!(list_name(&look), if right { "Pravý panel: b" } else { "Levý panel: a" });
+            assert_eq!(walk(&look).len(), if right { 5 } else { 3 });
+            assert_eq!(controls(&look, &Kind::Status), [Hit::PaneClose(right as usize)]);
+            assert_eq!((rect_of(&look, &Kind::Content), has_focus(&look)), (look.lay.body, !right));
+        }
+        assert!(!app.guest && app.cur == 0);
+        // An action goes to its pane first; the line and the ✕ do not.
+        let ask = |app: &mut App, right: bool, a: Action| act(app, LPARAM(Box::into_raw(Box::new((right, a))) as isize));
+        ask(&mut app, true, Action::Set(Kind::Divider, 40.0));
+        assert_eq!((app.cur, percent_left(&app)), (0, 40.0));
+        ask(&mut app, true, Action::Set(Kind::Divider, 1.0));
+        assert_eq!(percent_left(&app).max(least(&app)), least(&app));
+        ask(&mut app, false, Action::Select(Kind::Item(9, d.join("a").join("a1.txt")), SelOp::Only));
+        assert_eq!((app.cur, app.tab().sel.count()), (0, 1));
+        ask(&mut app, true, Action::Select(Kind::Item(0, d.join("b").join("b2.txt")), SelOp::Only));
+        assert_eq!((app.cur, app.tab().sel.first(), app.tabs[0].sel.count()), (1, Some(2), 1));
+        ask(&mut app, false, Action::Invoke(Kind::Button(Hit::PaneClose(0))));
+        assert_eq!((app.tabs.len(), list_name(&app)), (1, "b".to_string()));
+        // What was the right pane's is gone, the only one is as it always was.
+        assert_eq!((panes::half(&app, true), panes::is_right(&app)), (None, false));
+        assert_eq!(top_level(&app).len(), 6);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

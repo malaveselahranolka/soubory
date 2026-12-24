@@ -66,6 +66,7 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             send(WM_MBUTTONUP, 0, at(*x, *y));
         }
         // rpress:X:Y:MS[:PICK]: the right button as the window gets it, the menu taken as `menu` does.
+        #[cfg(debug_assertions)]
         ("rpress", [x, y, ..]) => {
             crate::shell::menudev::arm(step.splitn(4, ':').nth(3).unwrap_or("300"));
             send(WM_RBUTTONDOWN, 2, at(*x, *y));

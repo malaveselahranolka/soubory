@@ -386,6 +386,48 @@ pub fn each_shown(app: &mut App, mut f: impl FnMut(&mut App)) {
 
 // ---- the mouse ----------------------------------------------------------------------------------
 
+/// The tab in the left or in the right pane on screen. The only one counts as the left.
+pub fn half(app: &App, right: bool) -> Option<usize> {
+    if both(app) { Some(start(&app.tabs, app.cur) + right as usize) } else { (!right).then_some(app.cur) }
+}
+
+/// Whether two panes are open and the one in use is the right one.
+pub fn is_right(app: &App) -> bool {
+    both(app) && app.tab().right
+}
+
+/// Where everything of a pane on screen is.
+pub fn lay(app: &App, k: usize) -> &Layout {
+    if k == app.cur { &app.lay } else { &app.side.lay }
+}
+
+/// `with_pane` for who reads the pane through a reference: this is the app with pane `k` in use,
+/// and dropping it gives the real one back.
+pub struct Look {
+    app: *mut App,
+    was: Option<(Focus, bool)>,
+}
+
+pub fn look(app: &mut App, k: usize) -> Look {
+    let was = (k != app.cur).then(|| enter(app));
+    Look { app, was }
+}
+
+impl std::ops::Deref for Look {
+    type Target = App;
+    fn deref(&self) -> &App {
+        unsafe { &*self.app }
+    }
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        if let Some(was) = self.was.take() {
+            leave(unsafe { &mut *self.app }, was);
+        }
+    }
+}
+
 /// Whether the point is on the pane beside the one in use. What lies over it or belongs to the
 /// window (the line between the panes, their closing buttons) is not that pane.
 fn on_side(app: &App, x: f32, y: f32) -> bool {
@@ -404,10 +446,9 @@ pub fn under<R>(app: &mut App, x: f32, y: f32, f: impl FnOnce(&mut App) -> R) ->
     with_pane(app, k.unwrap_or(app.cur), f)
 }
 
-/// ... for the one a drop there would go to.
-pub fn beneath<R>(app: &mut App, x: f32, y: f32, f: impl FnOnce(&mut App) -> R) -> R {
-    let k = if on_side(app, x, y) { other(app) } else { None };
-    with_pane(app, k.unwrap_or(app.cur), f)
+/// The pane under the point, also during a drag; elsewhere the one in use.
+pub fn at(app: &App, x: f32, y: f32) -> usize {
+    other(app).filter(|_| on_side(app, x, y)).unwrap_or(app.cur)
 }
 
 /// The button that closes the pane beside the one in use.
@@ -460,6 +501,11 @@ fn span(app: &App) -> Option<(f32, f32)> {
 pub fn share(app: &App) -> Option<f32> {
     let (x, w) = span(app)?;
     Some((app.lay.divider?.cx() - 0.5 - x) / w)
+}
+
+/// The smallest share a pane can have.
+pub fn least_share(app: &App) -> f32 {
+    span(app).map_or(0.0, |(_, w)| PANE_MIN / w)
 }
 
 /// Gives the left pane that share, as far as neither gets too narrow.

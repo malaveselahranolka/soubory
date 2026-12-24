@@ -573,7 +573,7 @@ fn tip(app: Option<&App>, data: Option<&IDataObject>, e: u32, want: &Want) {
 /// effect to show.
 fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
     let (x, y) = client(app, pt);
-    let (pane, (hit, want, hl)) = panes::beneath(app, x, y, |a| {
+    let (pane, (hit, want, hl)) = panes::with_pane(app, panes::at(app, x, y), |a| {
         autoscroll(a, x, y);
         (a.tab().id, resolve(a, x, y))
     });
@@ -656,7 +656,7 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
 pub fn tick(app: &mut App) {
     // The sidebar or the list may have changed under the pointer: only what is there now opens.
     let at = ST.with(|s| s.borrow().at);
-    let (pane, (hit, want, _)) = panes::beneath(app, at.0, at.1, |a| (a.tab().id, resolve(a, at.0, at.1)));
+    let (pane, (hit, want, _)) = panes::with_pane(app, panes::at(app, at.0, at.1), |a| (a.tab().id, resolve(a, at.0, at.1)));
     let Some(k) = panes::shown(app).find(|&k| app.tabs[k].id == pane) else { return };
     let springs = panes::with_pane(app, k, |a| springs(a, hit));
     let due = ST.with(|s| {
