@@ -290,6 +290,12 @@ impl Theme {
         self.mode == Mode::Dark
     }
 
+    /// Colour of code in the preview. A stub until the text branch.
+    #[allow(dead_code)]
+    pub fn code(&self, _: crate::highlight::Class) -> Color {
+        self.ink
+    }
+
     pub fn tag(i: usize) -> Color {
         rgb(TAGS[i % TAGS.len()].0)
     }
