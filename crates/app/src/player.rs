@@ -985,6 +985,8 @@ mod tests {
         let mut p = Preview::new(HWND::default(), false, 2560);
         p.show(std::path::Path::new(r"Q:\a.mp3"), &crate::app::tests::test_entry("a.mp3"));
         let run = NOW.with_borrow(|now| now.as_ref().unwrap().0.clone());
+        // Nor does it matter that the file grows meanwhile.
+        p.show(std::path::Path::new(r"Q:\a.mp3"), &crate::fsys::Entry { size: 1 << 20, ..crate::app::tests::test_entry("a.mp3") });
         p.leave("R:\\");
         assert!(p.plays() && !run.left());
         p.leave("Q:\\");

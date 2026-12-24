@@ -381,7 +381,7 @@ try {
       "  ${where}: " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)' $($_.Current.AcceleratorKey)" }) -join ', ')
       $play = $c[0]; Check "$where plays" ($play.Current.Name -eq 'Pozastavit' -and $play.Current.AcceleratorKey -eq $key)
       $play.GetCurrentPattern($Inv).Invoke(); $null = Wait $r 'Přehrát'
-      $v = $seek.GetCurrentPattern($Rng); $v.SetValue(30); Start-Sleep -Milliseconds 500
+      $v = $seek.GetCurrentPattern($Rng); $v.SetValue(30); for ($i = 0; $i -lt 100 -and [Math]::Abs($v.Current.Value - 30) -ge 0.1; $i++) { Start-Sleep -Milliseconds 100 }
       Check "$where position" ($v.Current.Maximum -eq 60 -and $v.Current.LargeChange -gt 0 -and [Math]::Abs($v.Current.Value - 30) -lt 0.1)
       $mute = Kids $r | Where-Object { $_.Current.Name -eq 'Ztlumit' }; $t = $mute.GetCurrentPattern($Tog); $was = $t.Current.ToggleState
       $t.Toggle(); $null = Wait $r 'Zapnout zvuk'
@@ -392,13 +392,13 @@ try {
       param($r)
       $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook'))
       Sounds 'quick look' $ql 'K'
-      $v = (Wait $ql 'Hlasitost').GetCurrentPattern($Rng); $v.SetValue(40); Start-Sleep -Milliseconds 300
+      $v = (Wait $ql 'Hlasitost').GetCurrentPattern($Rng); $v.SetValue(40); for ($i = 0; $i -lt 100 -and $v.Current.Value -ne 40; $i++) { Start-Sleep -Milliseconds 100 }
       Check 'volume' ($v.Current.Maximum -eq 100 -and $v.Current.Value -eq 40)
       $ql.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
       $pane = Named $r $CT::Pane 'Náhled*'; (Wait $pane 'Přehrát').GetCurrentPattern($Inv).Invoke(); Sounds 'pane' $pane ''
       [System.Windows.Automation.Automation]::AddAutomationEventHandler([System.Windows.Automation.AutomationElement]::NotificationEvent, $r, [System.Windows.Automation.TreeScope]::Subtree, [Delegate]::CreateDelegate([System.Windows.Automation.AutomationEventHandler], [Ev].GetMethod('OnSaid')))
-      (Kids (Named $r $CT::List (Split-Path $d -Leaf)) | Where-Object { $_.Current.Name -eq 'b.mp4' }).GetCurrentPattern($Sel).Select(); Start-Sleep -Milliseconds 800
-      (Wait (Named $r $CT::Pane 'Náhled: b*') 'Přehrát').GetCurrentPattern($Inv).Invoke()
+      (Kids (Named $r $CT::List (Split-Path $d -Leaf)) | Where-Object { $_.Current.Name -eq 'b.mp4' }).GetCurrentPattern($Sel).Select()
+      (Wait (Wait $r 'Náhled: b*') 'Přehrát').GetCurrentPattern($Inv).Invoke()
       $null = Wait $r 'Náhled: b*přehrát neumí*'
       for ($i = 0; $i -lt 300 -and [Ev]::Said.Count -eq 0; $i++) { Start-Sleep -Milliseconds 100 }
       "  said: $([Ev]::Said -join ' | '); pane: '$((Named $r $CT::Pane 'Náhled*').Current.Name)'"
