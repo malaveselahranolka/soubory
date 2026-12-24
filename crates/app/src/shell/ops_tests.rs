@@ -517,3 +517,19 @@ fn a_file_goes_into_the_bin_while_it_is_held_and_not_when_it_is_to_be_kept() {
         assert!(r.failed.len() == 1 && r.failed[0].src == keep && is_locked(r.failed[0].hr), "{r:?}");
     }
 }
+
+/// A folder with names too long for the bin's own paths goes there whole and comes back whole.
+#[test]
+fn a_folder_with_very_long_names_comes_back_from_the_bin() {
+    let d = Dir::new("deep");
+    let x = d.p("X");
+    let deep = ["d", "e", "f", "g"].iter().fold(x.clone(), |p, c| p.join(c.repeat(60)));
+    let f = PathBuf::from(format!(r"\\?\{}", deep.join("a.txt").display()));
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(&f, "deep").unwrap();
+    let r = run_binned(HWND::default(), vec![Item::new(&x)]);
+    let [Fact::Recycled(_, bin)] = &r.facts[..] else { panic!("{r:?}") };
+    assert!(!there(&x));
+    let r = run_back(HWND::default(), Kind::Move, vec![Item::onto(bin, &x)]);
+    assert_eq!((r.facts, std::fs::read_to_string(&f).unwrap()), (vec![Fact::Moved(bin.clone(), x)], "deep".to_string()));
+}

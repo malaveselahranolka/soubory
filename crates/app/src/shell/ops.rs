@@ -688,8 +688,8 @@ pub fn run_binned(owner: HWND, items: Vec<Item>) -> Report {
 }
 
 /// The shell's engine puts a thing into the bin with one call, and when that refuses (too big, too long
-/// a path, no bin here) it deletes it with another. Only the first one is made here: there is nothing
-/// that could delete, whatever the reason and however often it is tried, and no question. No
+/// a path, no bin here) it deletes it with another. Only the first one is made here, so no refusal and
+/// no later try turns into a deletion, and no question of Windows is answered for the user. No
 /// administrator either, his process would be the engine again: what lacks the rights stays too.
 fn into_bin(items: &[Item]) -> Report {
     let mut r = Report::default();
@@ -722,7 +722,8 @@ fn into_bin(items: &[Item]) -> Report {
                 fileops::notify(&it.src, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
                 r.facts.push(Fact::Recycled(it.src.clone(), bin));
             }
-            Err(e) if not_for_bin(e.code().0) => r.no_bin.push(it.src.clone()),
+            // (A refusal that cost the item was never seen. Undo would have to say so.)
+            Err(e) if not_for_bin(e.code().0) => if there(&it.src) { &mut r.no_bin } else { &mut r.nuked }.push(it.src.clone()),
             Err(e) => r.failed.push(Failed { src: it.src.clone(), to: None, hr: if e.code().is_ok() { E_FAIL.0 } else { e.code().0 } }),
         }
     }
