@@ -228,14 +228,11 @@ struct Watch {
     thread: Option<std::thread::JoinHandle<()>>,
     /// Shell locations are watched through SHChangeNotifyRegister instead.
     shell: u32,
-    /// Number in WM_APP_PANE.
+    place: Option<crate::shellns::ShellId>,
+    /// Number in WM_APP_FS.
     id: usize,
     dir: PathBuf,
-    /// A column beside the active one.
-    pane: bool,
     armed: Armed,
-    /// The first change no listing has served yet.
-    first: Option<std::time::Instant>,
 }
 
 thread_local! {
@@ -781,7 +778,7 @@ fn open_as_tab(t: &crate::target::Target, near: Option<HWND>) -> bool {
         return false;
     }
     match app.tabs.iter().position(|t| t.loc == *loc) {
-        Some(i) => app.switch_tab(i),
+        Some(i) => crate::panes::show(app, i),
         None => app.new_tab(loc.clone()),
     }
     if select.is_some() {
@@ -1139,6 +1136,7 @@ fn known(what: usize) {
             if places(a.tab()) && !a.busy() {
                 a.reload(None);
             }
+            a.invalidate();
         }
         _ => {
             crate::sidebar::rebuild(a);
@@ -1343,8 +1341,8 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 // The drives' fill bars follow what the operation wrote or freed.
                 for_each_app(|a| {
                     crate::sidebar::refresh_usage(&mut a.side_rows);
-                    let here = a.tab().loc.dir_shown().map(Path::to_path_buf);
-                    crate::facts::ask(a, here.into_iter().collect());
+                    let here = crate::panes::shown(a).filter_map(|k| a.tabs[k].loc.dir_shown().map(Path::to_path_buf)).collect();
+                    crate::facts::ask(a, here);
                     crate::tree::refresh(a);
                     a.invalidate();
                 });
@@ -1968,6 +1966,10 @@ pub fn set_title(app: &App) {
     if app.offscreen || app.hwnd.is_invalid() {
         return;
     }
+    if app.guest {
+        // The title is the other pane's; what comes back after a restart is of both.
+        return crate::session::touch();
+    }
     // A picker carries its dialog's title and stays out of the shell's window list ("Show in
     // folder" must not navigate it).
     if let Some(p) = &app.pick {
@@ -2103,7 +2105,8 @@ fn draw_failed(app: &mut App, e: &Error) {
 }
 
 fn paint_now(app: &mut App) {
-    crate::scroll::step(app);
+    crate::panes::catch_up(app);
+    crate::panes::each_shown(app, crate::scroll::step);
     let Some(mut g) = app.gfx.take() else { return };
     if !g.has_device() {
         // Something else invalidated the window before the next try is due.
@@ -2296,6 +2299,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         let app = &mut *ptr;
+        if app.guest {
+            // Something in panes::with_pane let messages in: this one would act on the wrong pane.
+            crate::prefs::log(&format!("message {msg:#x} while the other pane was served"));
+            debug_assert!(false, "message {msg:#x} inside with_pane");
+        }
         // The caption button under the mouse, for windows that draw them (paint.rs).
         if msg == WM_NCMOUSEMOVE {
             let h = match wparam.0 as u32 {
@@ -2376,8 +2384,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 if !matches!(app.drag, Drag::None) {
                     return LRESULT(0);
                 }
-                app.hover = Hit::None;
-                app.bars_left();
+                crate::panes::each_shown(app, |a| {
+                    a.hover = Hit::None;
+                    a.bars_left();
+                });
                 app.invalidate();
                 LRESULT(0)
             }
@@ -2472,6 +2482,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 app.eat_dblclk = false;
                 let (x, y) = xy(lparam, app.scale);
                 let (ctrl, shift, _) = mods();
+                let named = renaming(app);
+                // After a question about the name the button is long up: nothing to press or drag.
+                if !crate::panes::press(app, x, y) || named && !renaming(app) && GetKeyState(VK_LBUTTON.0 as i32) >= 0 {
+                    app.eat_dblclk = true;
+                    return LRESULT(0);
+                }
                 // Same for a click on an item (it would select or drag whatever moved there).
                 if renaming(app) && matches!(app.hit(x, y), Hit::Row(_) | Hit::Group(_) | Hit::GroupFold(_) | Hit::Empty | Hit::ColRow(..) | Hit::ColEmpty(_)) {
                     // A name that cannot be used keeps its field: the click only says so.
@@ -2496,6 +2512,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
                 let (x, y) = xy(lparam, app.scale);
                 let (ctrl, shift, _) = mods();
+                let before = app.cur;
+                if !crate::panes::press(app, x, y) {
+                    return LRESULT(0);
+                }
+                app.down_on_row &= app.cur == before;
                 // The first click left only its item selected: another item under the pointer
                 // means the list moved in between (a re-sort, live results), so this is a click.
                 let moved = !ctrl && !shift && matches!(app.hit(x, y), Hit::Row(i) if !app.down_on_row || !app.tab().sel.is(i));
@@ -2527,17 +2548,25 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 app.mouse_up(x, y, ctrl, shift);
                 LRESULT(0)
             }
+            WM_MBUTTONDOWN => {
+                let (x, y) = xy(lparam, app.scale);
+                crate::panes::press(app, x, y);
+                LRESULT(0)
+            }
             WM_MBUTTONUP => {
                 // A live left press or drag owns the list (it would carry another item).
                 if !matches!(app.drag, Drag::None) {
                     return LRESULT(0);
                 }
-                // Like the right button: closing a rename is all this click does.
+                // Like the right button: closing a rename is all this click does. In the other
+                // pane its press did that already, or the name cannot be used and stays.
+                let (x, y) = xy(lparam, app.scale);
                 if renaming(app) {
-                    end_rename(app);
+                    if !crate::panes::over(app, x, y) {
+                        end_rename(app);
+                    }
                     return LRESULT(0);
                 }
-                let (x, y) = xy(lparam, app.scale);
                 app.middle_click(x, y);
                 LRESULT(0)
             }
@@ -2556,6 +2585,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_RBUTTONDOWN => {
                 let (x, y) = xy(lparam, app.scale);
+                crate::panes::press(app, x, y);
                 crate::droptarget::right_down(app, x, y);
                 LRESULT(0)
             }
@@ -2565,11 +2595,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
                 // A click that closes a rename does only that: the commit can move the rows
                 // (a re-sort by the new name), so the menu would open on another item.
+                let (x, y) = xy(lparam, app.scale);
                 if renaming(app) {
-                    end_rename(app);
+                    if !crate::panes::over(app, x, y) {
+                        end_rename(app);
+                    }
                     return LRESULT(0);
                 }
-                let (x, y) = xy(lparam, app.scale);
                 let mut p = POINT {
                     x: (lparam.0 & 0xFFFF) as i16 as i32,
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -2591,19 +2623,22 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     }
                     let (ctrl, shift, _) = mods();
                     let (x, y) = (p.x as f32 / app.scale, p.y as f32 / app.scale);
-                    if shift && !ctrl && !app.sheet_open() {
-                        app.wheel_at(x, y, -delta, true);
-                    } else {
-                        app.wheel(x, y, delta, ctrl);
-                    }
+                    crate::panes::under(app, x, y, |app| {
+                        if shift && !ctrl && !app.sheet_open() {
+                            app.wheel_at(x, y, -delta, true);
+                        } else {
+                            app.wheel(x, y, delta, ctrl);
+                        }
+                    });
                 } else if !app.sheet_open() {
-                    app.wheel_at(p.x as f32 / app.scale, p.y as f32 / app.scale, delta, true);
+                    let (x, y) = (p.x as f32 / app.scale, p.y as f32 / app.scale);
+                    crate::panes::under(app, x, y, |app| app.wheel_at(x, y, delta, true));
                 }
                 LRESULT(0)
             }
             WM_SETCURSOR => {
                 if (lparam.0 & 0xFFFF) as u32 == HTCLIENT
-                    && (matches!(app.hover, Hit::SideResize | Hit::HeaderEdge(_)) || matches!(app.drag, Drag::Sidebar { .. } | Drag::ColWidth { .. }))
+                    && (matches!(crate::panes::pointed(app).1, Hit::SideResize | Hit::PaneResize | Hit::HeaderEdge(_)) || matches!(app.drag, Drag::Sidebar { .. } | Drag::Panes { .. } | Drag::ColWidth { .. }))
                 {
                     SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
                     return LRESULT(1);
@@ -2687,14 +2722,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 match wparam.0 {
                     // While busy (press, drag, rename) the timer keeps ticking: the reload comes
                     // once the rows may move.
-                    TIMER_FS if !app.busy() => {
-                        let _ = KillTimer(Some(hwnd), TIMER_FS);
-                        changes_served(hwnd);
-                        crate::thumbs::refresh();
-                        crate::tree::folder_changed(app);
-                        app.reload(None);
-                        app.invalidate();
-                    }
+                    TIMER_FS if !app.busy() => list_changed(app),
                     TIMER_FS => {}
                     TIMER_NOTE => {
                         let _ = KillTimer(Some(hwnd), TIMER_NOTE);
@@ -2716,7 +2744,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     TIMER_PICK => crate::pick::tick(app),
                     crate::views::TIMER_PANE => {
                         let _ = KillTimer(Some(hwnd), crate::views::TIMER_PANE);
-                        crate::views::load_panes(app);
+                        crate::panes::each_shown(app, crate::views::load_panes);
                         app.invalidate();
                     }
                     TIMER_WAIT => {
@@ -2740,14 +2768,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 LRESULT(0)
             }
             WM_APP_FS => {
-                // Coalesce bursts (a copy of 1 000 files) into one reload.
-                folder_changed(app);
-                LRESULT(0)
-            }
-            WM_APP_PANE => {
-                if let Some(dir) = pane_of(hwnd, wparam.0) {
-                    crate::views::pane_changed(app, &dir);
-                }
+                watch_told(app, wparam.0, lparam.0 != 0);
                 LRESULT(0)
             }
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {

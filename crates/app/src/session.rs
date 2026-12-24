@@ -5,6 +5,7 @@
 //! program opens before the user asked for their tabs does not: closing it again would leave them
 //! with that one folder.
 use crate::app::{App, Loc, Tab, View};
+use crate::panes;
 use crate::shellns::ShellId;
 use crate::viewstore::Look;
 use std::cell::{Cell, RefCell};
@@ -36,6 +37,7 @@ struct Session {
 #[derive(Debug, PartialEq)]
 struct Window {
     place: Option<Place>,
+    /// The open card's number.
     cur: usize,
     tabs: Vec<Kept>,
 }
@@ -46,6 +48,8 @@ struct Kept {
     /// None: a line fm does not understand; the place opens as it was last shown.
     look: Option<Look>,
     by_rank: bool,
+    /// The right half of the card before it, and whether that half was used last.
+    right: Option<bool>,
 }
 
 pub(crate) fn place_text(loc: &Loc) -> String {
@@ -104,7 +108,9 @@ fn write_text(s: &Session) -> String {
         t.push_str(&format!("window={l},{tp},{r},{b},{},{}\n", max as u8, w.cur));
         for k in &w.tabs {
             let look = k.look.as_ref().map(Look::write).unwrap_or_default();
-            t.push_str(&format!("tab={look}/{}\t{}\n", k.by_rank as u8, place_text(&k.loc)));
+            // A right half has a name of its own: a fm without panes passes over it.
+            let (name, on) = k.right.map_or(("tab", String::new()), |on| ("pane", format!("/{}", on as u8)));
+            t.push_str(&format!("{name}={look}/{}{on}\t{}\n", k.by_rank as u8, place_text(&k.loc)));
         }
     }
     t
@@ -113,6 +119,8 @@ fn write_text(s: &Session) -> String {
 /// What of the file makes sense; a line that does not is left out.
 fn read_text(text: &str) -> Session {
     let mut s = Session::default();
+    // The line before was a card's left half, so a right one belongs to it.
+    let mut left = false;
     for line in text.lines() {
         match line.split_once('=') {
             Some(("open", v)) => s.open = v == "1",
@@ -122,11 +130,14 @@ fn read_text(text: &str) -> Session {
                 let place = (r - l >= 200 && b - t >= 150).then_some(([l, t, r, b], max == 1));
                 s.windows.push(Window { place, cur: cur.max(0) as usize, tabs: Vec::new() });
             }
-            Some(("tab", v)) => {
+            Some((name @ ("tab" | "pane"), v)) => {
+                let half = std::mem::replace(&mut left, false) && name == "pane";
                 let (Some(w), Some((how, loc))) = (s.windows.last_mut(), v.split_once('\t')) else { continue };
                 let Some(loc) = place_of(loc) else { continue };
+                let (how, on) = if name == "pane" { how.rsplit_once('/').unwrap_or((how, "")) } else { (how, "") };
                 let (look, rank) = how.rsplit_once('/').unwrap_or((how, ""));
-                w.tabs.push(Kept { loc, look: Look::read(look), by_rank: rank != "0" });
+                w.tabs.push(Kept { loc, look: Look::read(look), by_rank: rank != "0", right: half.then_some(on == "1") });
+                left = !half;
             }
             _ => {}
         }
@@ -194,8 +205,9 @@ fn save(open: bool) {
     let mut s = Session { open, windows: Vec::new() };
     crate::win::for_each_app(|a| {
         if a.pick.is_none() {
-            let kept = |t: &Tab| Kept { loc: t.loc.clone(), look: Some(Look::of(t)), by_rank: t.by_rank };
-            s.windows.push(Window { place: crate::prefs::placement(a), cur: a.cur, tabs: a.tabs.iter().map(kept).collect() });
+            let on = |k: usize| a.tabs[k].right.then(|| a.tabs[k - 1].right_on);
+            let kept = |(k, t): (usize, &Tab)| Kept { loc: t.loc.clone(), look: Some(Look::of(t)), by_rank: t.by_rank, right: on(k) };
+            s.windows.push(Window { place: crate::prefs::placement(a), cur: panes::slot(&a.tabs, a.cur), tabs: a.tabs.iter().enumerate().map(kept).collect() });
         }
     });
     if s.windows.is_empty() {
@@ -252,27 +264,13 @@ fn restore(only_open: bool) -> Option<HWND> {
     }
     let mut last = None;
     for w in s.windows {
-        let cur = w.cur.min(w.tabs.len() - 1);
+        let (tabs, cur) = opened(w.tabs, w.cur);
         PLACE.with(|p| p.set(w.place));
-        let h = crate::win::open_window(w.tabs[cur].loc.clone(), None, None);
+        let h = crate::win::open_window(tabs[cur].loc.clone(), None, None);
         PLACE.with(|p| p.set(None));
         let Some(app) = h.and_then(crate::win::app_at) else { continue };
-        // Only the shown tab is listed; the others when they are switched to.
-        app.tabs = w
-            .tabs
-            .into_iter()
-            .map(|k| {
-                let mut t = Tab::new(k.loc, View::List);
-                match k.look {
-                    Some(l) => l.put(&mut t),
-                    None => crate::viewstore::enter(&mut t, false),
-                }
-                (t.by_rank, t.stale) = (k.by_rank, true);
-                crate::search::landed(&mut t);
-                t
-            })
-            .collect();
-        app.cur = cur;
+        // Only the shown card is listed; the others when they are switched to.
+        (app.tabs, app.cur) = (tabs, cur);
         app.after_tab_switch();
         last = h;
     }
@@ -283,6 +281,27 @@ fn restore(only_open: bool) -> Option<HWND> {
         }
     }
     last
+}
+
+/// The tabs of a window, and which of them is open: the half used last of card `cur`.
+fn opened(kept: Vec<Kept>, cur: usize) -> (Vec<Tab>, usize) {
+    let mut tabs: Vec<Tab> = Vec::new();
+    for k in kept {
+        let mut t = Tab::new(k.loc, View::List);
+        match k.look {
+            Some(l) => l.put(&mut t),
+            None => crate::viewstore::enter(&mut t, false),
+        }
+        (t.by_rank, t.stale) = (k.by_rank, true);
+        crate::search::landed(&mut t);
+        if let (Some(on), Some(left)) = (k.right, tabs.last_mut()) {
+            (t.right, left.right_on) = (true, on);
+        }
+        tabs.push(t);
+    }
+    let cur = panes::nth(&tabs, cur.min(panes::count(&tabs) - 1));
+    let cur = panes::landing(&tabs, cur);
+    (tabs, cur)
 }
 
 /// open_window: where the window being restored was.
@@ -306,7 +325,33 @@ mod tests {
 
     fn kept(loc: Loc) -> Kept {
         let look = Look { view: View::Tiles, icon: 96.0, sort: SortKey::Location, asc: false, group: GroupKey::Kind, group_asc: Some(true), cols: vec![(SortKey::Name, 0.0), (SortKey::Size, 90.0)] };
-        Kept { loc, look: Some(look), by_rank: false }
+        Kept { loc, look: Some(look), by_rank: false, right: None }
+    }
+
+    /// Both halves of every card come back, the open card and its half in use too; a fm without
+    /// panes skips the right halves and opens the same card.
+    #[test]
+    fn a_divided_card_keeps_both_halves() {
+        let dir = |n: &str| kept(Loc::Folder(format!(r"X:\{n}").into()));
+        let right = |n: &str, on: bool| Kept { right: Some(on), ..dir(n) };
+        let tabs = vec![dir("a"), right("b", false), dir("c"), dir("d"), right("e", true)];
+        let s = Session { open: true, windows: vec![Window { place: Some(([0, 0, 900, 700], false)), cur: 2, tabs }] };
+        let text = write_text(&s);
+        assert_eq!(read_text(&text), s);
+        let names = |t: &[Tab]| t.iter().map(|t| t.loc.title()).collect::<Vec<_>>();
+        let (tabs, cur) = opened(s.windows[0].tabs.clone(), 2);
+        assert_eq!((names(&tabs), cur), (["a", "b", "c", "d", "e"].map(String::from).to_vec(), 4));
+        assert_eq!(tabs.iter().map(|t| (t.right, t.right_on)).collect::<Vec<_>>(), [(false, false), (true, false), (false, false), (false, true), (true, false)]);
+        assert_eq!(opened(s.windows[0].tabs.clone(), 0).1, 0);
+        // What a fm without panes makes of it: its left halves alone, in the lines it knows.
+        let old: String = text.lines().filter(|l| !l.starts_with("pane=")).map(|l| format!("{l}\n")).collect();
+        let left = Session { open: true, windows: vec![Window { place: Some(([0, 0, 900, 700], false)), cur: 2, tabs: vec![dir("a"), dir("c"), dir("d")] }] };
+        assert_eq!(old, write_text(&left));
+        assert_eq!(opened(read_text(&old).windows.remove(0).tabs, 2).1, 2);
+        // A right half whose left one makes no sense is a tab of its own, and no card moves up.
+        let s = read_text("window=0,0,900,900,0,1\ntab=/1\ttag\t99\npane=/1/1\tcomputer\npane=/1/1\trecents\ntab=/1\trecents");
+        let (tabs, cur) = opened(s.windows[0].tabs.clone(), 1);
+        assert_eq!((tabs.len(), panes::count(&tabs), cur), (3, 2, 2));
     }
 
     #[test]

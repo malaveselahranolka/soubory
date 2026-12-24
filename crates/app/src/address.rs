@@ -20,7 +20,7 @@ const SLOW: Duration = Duration::from_millis(300);
 pub struct State {
     /// The newest lookup; an older one's answer is dropped.
     generation: u64,
-    waiting: Option<(String, Instant)>,
+    waiting: Option<(String, Instant, u64)>,
     /// A suggestion is being put into the field: that is not typing.
     pub filling: bool,
 }
@@ -81,8 +81,8 @@ pub fn enter(app: &mut App, text: &str, how: How) {
     }
     let cwd = app.tab().loc.dir_shown().map(Path::to_path_buf);
     let generation = app.address.generation;
-    let from = app.tab().loc.clone();
-    app.address.waiting = Some((text.clone(), Instant::now()));
+    let (id, from) = (app.tab().id, app.tab().loc.clone());
+    app.address.waiting = Some((text.clone(), Instant::now(), id));
     if !app.offscreen {
         unsafe {
             SetTimer(Some(app.hwnd), TIMER, SLOW.as_millis() as u32 + 20, None);
@@ -105,9 +105,15 @@ pub fn enter(app: &mut App, text: &str, how: How) {
             }
             app.address.waiting = None;
             app.invalidate();
-            // The user went elsewhere meanwhile.
-            if app.tab().loc == from {
-                arrive(app, found, &text, cwd.as_deref(), how);
+            match (crate::panes::still(app, id, &from), found) {
+                // The user went elsewhere meanwhile.
+                (None, _) => {}
+                // ... to the other pane: the place still opens where it was asked for.
+                (Some(k), Found::Place(Target::Open { loc, select })) if k != app.cur && how == How::Here => {
+                    history::add(Kind::Address, &text);
+                    crate::panes::with_pane(app, k, |app| app.go_select(loc, select));
+                }
+                (Some(_), found) => arrive(app, found, &text, cwd.as_deref(), how),
             }
         },
     );
@@ -153,9 +159,9 @@ fn arrive(app: &mut App, found: Found, text: &str, cwd: Option<&Path>, how: How)
     app.invalidate();
 }
 
-/// "Hledám…" in the status bar while a slow lookup runs.
-pub fn waiting(app: &App) -> Option<String> {
-    let (text, since) = app.address.waiting.as_ref()?;
+/// "Hledám…" in the status bar of pane `k` while a slow lookup runs.
+pub fn waiting(app: &App, k: usize) -> Option<String> {
+    let (text, since, _) = app.address.waiting.as_ref().filter(|w| w.2 == app.tabs[k].id)?;
     (since.elapsed() >= SLOW).then(|| {
         let server = text.starts_with(r"\\").then(|| text.trim_start_matches('\\').split('\\').next().unwrap_or_default());
         match server {
@@ -342,7 +348,7 @@ pub fn hidden_parents(app: &App) -> Vec<Loc> {
 /// The field's frame over the path bar; a lookup under way keeps its place beside it.
 pub fn field_rect(app: &App) -> Rect {
     let s = crate::paint::bar_slots(app).edit;
-    let taken = match waiting(app) {
+    let taken = match waiting(app, app.cur) {
         Some(m) => app.gfx().map_or(0.0, |g| g.measure(&m, crate::gfx::Font::Caption)).min(260.0) + 20.0,
         None => 0.0,
     };
@@ -365,7 +371,7 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) -> bool {
     let r = t.round(6.0, f.h);
     c.round(f, r, crate::win::address_ground(t));
     c.round_stroke(f, r, t.focus, 1.5);
-    if let Some(m) = waiting(app) {
+    if let Some(m) = waiting(app, app.cur) {
         let s = crate::paint::bar_slots(app).edit;
         c.text(&m, Rect::new(s.r() - 272.0, s.y, 260.0, s.h), crate::gfx::Font::Caption, t.ink3, crate::gfx::Align::End);
     }

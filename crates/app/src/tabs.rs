@@ -4,6 +4,7 @@
 use crate::app::{App, Drag, Hit, Loc, Tab};
 use crate::geom::Rect;
 use crate::gfx::Canvas;
+use crate::panes;
 use crate::theme::Theme;
 use std::cell::RefCell;
 use windows::Win32::Foundation::POINT;
@@ -20,8 +21,8 @@ const CAP: usize = 20;
 pub const TIMER: usize = 0xD0A2;
 
 thread_local! {
-    /// Closed tabs of all windows, the last one at the end, each with the place it had.
-    static CLOSED: RefCell<Vec<(usize, Tab)>> = const { RefCell::new(Vec::new()) };
+    /// Closed cards of all windows, the last one at the end, each with the place it had.
+    static CLOSED: RefCell<Vec<(usize, Vec<Tab>)>> = const { RefCell::new(Vec::new()) };
 }
 
 struct Strip {
@@ -36,7 +37,7 @@ struct Strip {
 fn strip(app: &App, r: Rect) -> Strip {
     let plus = r.right(36.0);
     let mut area = r.cut_right(36.0);
-    let n = app.tabs.len() as f32;
+    let n = panes::count(&app.tabs) as f32;
     let mut s = Strip { area, list: None, plus, w: area.w / n, scroll: 0.0 };
     if s.w < MIN_W {
         s.list = Some(area.right(LIST_W));
@@ -48,24 +49,24 @@ fn strip(app: &App, r: Rect) -> Strip {
     s
 }
 
-/// Every tab's rect, and the plus button's.
+/// Every tab's rect (both halves of a card have the same one), and the plus button's.
 pub fn rects(app: &App, r: Rect) -> (Vec<Rect>, Rect) {
     let s = strip(app, r);
-    let mut v: Vec<Rect> = (0..app.tabs.len()).map(|k| Rect::new(s.area.x - s.scroll + s.w * k as f32, r.y, s.w, r.h)).collect();
+    let mut v: Vec<Rect> = (0..app.tabs.len()).map(|k| Rect::new(s.area.x - s.scroll + s.w * panes::slot(&app.tabs, k) as f32, r.y, s.w, r.h)).collect();
     // The dragged one is under the pointer, not in its slot.
     if let Drag::Tab { grab, to: Some((x, y)), .. } = app.drag {
         if !out(app, y) {
-            v[app.cur].x = (x - grab).clamp(s.area.x, (s.area.r() - s.w).max(s.area.x));
+            v[panes::start(&app.tabs, app.cur)].x = (x - grab).clamp(s.area.x, (s.area.r() - s.w).max(s.area.x));
         }
     }
     (v, s.plus)
 }
 
 /// The tabs to draw, in the order to draw them: a dragged one over the others.
-pub fn shown<'a>(app: &App, rects: &'a [Rect]) -> impl Iterator<Item = (usize, &'a Rect)> {
-    let last = matches!(app.drag, Drag::Tab { to: Some(_), .. }).then_some(app.cur);
+pub fn shown<'a>(app: &'a App, rects: &'a [Rect]) -> impl Iterator<Item = (usize, &'a Rect)> {
+    let last = matches!(app.drag, Drag::Tab { to: Some(_), .. }).then_some(panes::start(&app.tabs, app.cur));
     let view = app.lay.tabs.unwrap_or_default();
-    let all = move |k: &(usize, &Rect)| k.1.r() > view.x && k.1.x < view.r();
+    let all = move |k: &(usize, &Rect)| !app.tabs[k.0].right && k.1.r() > view.x && k.1.x < view.r();
     rects.iter().enumerate().filter(move |(k, _)| Some(*k) != last).chain(last.and_then(|k| rects.get(k).map(|r| (k, r)))).filter(all)
 }
 
@@ -114,7 +115,7 @@ pub fn reveal(app: &mut App, k: usize) {
     let Some(r) = app.lay.tabs else { return };
     let s = strip(app, r);
     if s.list.is_some() {
-        let x = s.w * k as f32;
+        let x = s.w * panes::slot(&app.tabs, k) as f32;
         app.tabs_scroll = s.scroll.clamp((x + s.w - s.area.w).max(0.0), x.max(0.0));
     }
 }
@@ -124,7 +125,7 @@ pub fn wheel(app: &mut App, x: f32, y: f32, delta: f32) -> bool {
     let Some(r) = app.lay.tabs.filter(|r| r.contains(x, y)) else { return false };
     let s = strip(app, r);
     if s.list.is_some() {
-        app.tabs_scroll = (s.scroll - delta / 120.0 * s.w).clamp(0.0, (s.w * app.tabs.len() as f32 - s.area.w).max(0.0));
+        app.tabs_scroll = (s.scroll - delta / 120.0 * s.w).clamp(0.0, (s.w * panes::count(&app.tabs) as f32 - s.area.w).max(0.0));
         app.invalidate();
     }
     true
@@ -132,31 +133,37 @@ pub fn wheel(app: &mut App, x: f32, y: f32, delta: f32) -> bool {
 
 pub fn list_menu(app: &mut App) {
     let Some(b) = list_rect(app) else { return };
-    let items: Vec<(String, bool)> = app.tabs.iter().enumerate().map(|(k, t)| (t.loc.title(), k == app.cur)).collect();
+    let items: Vec<(String, bool)> = panes::starts(&app.tabs).map(|k| (panes::title(&app.tabs, k), k == panes::start(&app.tabs, app.cur))).collect();
     if let Some(k) = crate::shell::pick_menu(app, &items, crate::win::to_screen(app, b.x, b.b() + 2.0)) {
-        app.switch_tab(k);
+        app.switch_tab(panes::nth(&app.tabs, k));
     }
 }
 
 // ---- opening and closing ----------------------------------------------------------------------
 
 /// The same place seen the same way, without its items: they are listed when it is shown.
-fn copy(t: &Tab) -> Tab {
+pub fn copy(t: &Tab) -> Tab {
     let mut new = Tab::new(t.loc.clone(), t.view);
     crate::viewstore::Look::of(t).put(&mut new);
     new.hist = t.hist.clone();
     crate::app::Step::of(t).put(&mut new);
     new.find.from = t.find.from.clone();
     new.stale = true;
+    (new.right, new.right_on) = (t.right, t.right_on);
     new
 }
 
-/// Tab `i` is being closed: Ctrl+Shift+T brings it back. A picker's go with it.
+/// The card of tab `i` is being closed: Ctrl+Shift+T brings it back. A picker's go with it.
 pub fn closing(app: &App, i: usize) {
+    let c = panes::card(&app.tabs, i);
+    closed(app, c.start, app.tabs[c].iter().map(copy).collect());
+}
+
+pub fn closed(app: &App, i: usize, card: Vec<Tab>) {
     if app.pick.is_none() {
         CLOSED.with(|c| {
             let mut c = c.borrow_mut();
-            c.push((i, copy(&app.tabs[i])));
+            c.push((i, card));
             if c.len() > CAP {
                 c.remove(0);
             }
@@ -166,7 +173,8 @@ pub fn closing(app: &App, i: usize) {
 
 /// Its tabs can come back in another window, the shown one first.
 pub fn window_closing(app: &App) {
-    (0..app.tabs.len()).filter(|&k| k != app.cur).chain([app.cur]).for_each(|k| closing(app, k));
+    let cur = panes::start(&app.tabs, app.cur);
+    panes::starts(&app.tabs).filter(|&k| k != cur).chain([cur]).for_each(|k| closing(app, k));
 }
 
 /// Runs `f` with the tabs it opens put behind the others (the middle button).
@@ -184,35 +192,34 @@ pub fn reopen(app: &mut App) {
     put(app, i, t);
 }
 
-fn put(app: &mut App, i: usize, t: Tab) {
+fn put(app: &mut App, i: usize, card: Vec<Tab>) {
     crate::win::end_rename(app);
-    let i = i.min(app.tabs.len());
-    app.tabs.insert(i, t);
-    app.cur = i;
+    let i = panes::insert(app, i, card);
+    app.cur = panes::landing(&app.tabs, i);
     app.after_tab_switch();
 }
 
 fn duplicate(app: &mut App, i: usize) {
-    let t = copy(&app.tabs[i]);
-    put(app, i + 1, t);
+    let c = panes::card(&app.tabs, i);
+    let new = app.tabs[c.clone()].iter().map(copy).collect();
+    put(app, c.end, new);
 }
 
-/// Closes all tabs but those `keep` wants; tab `i` is one of them and becomes the current one.
+/// Closes all cards but those `keep` wants (asked with the first tab of each); card `i` is one of
+/// them and becomes the current one.
 fn close_but(app: &mut App, i: usize, keep: impl Fn(usize) -> bool) {
     crate::win::end_rename(app);
-    let kept_current = keep(app.cur);
-    for k in (0..app.tabs.len()).rev().filter(|&k| !keep(k)) {
+    let kept_current = keep(panes::start(&app.tabs, app.cur));
+    let out: Vec<usize> = panes::starts(&app.tabs).filter(|&k| !keep(k)).collect();
+    for k in out.into_iter().rev() {
         closing(app, k);
-        app.tabs.remove(k);
-        if k < app.cur {
-            app.cur -= 1;
-        }
+        panes::remove(app, k);
     }
     if kept_current {
         app.relayout();
         app.invalidate();
     } else {
-        app.cur = i.min(app.tabs.len() - 1);
+        app.cur = panes::landing(&app.tabs, i);
         app.after_tab_switch();
     }
     crate::session::touch();
@@ -221,7 +228,7 @@ fn close_but(app: &mut App, i: usize, keep: impl Fn(usize) -> bool) {
 /// The menu of tab `i`, or of the strip's free space.
 pub fn menu(app: &mut App, i: Option<usize>, pt: POINT) {
     let closed = app.pick.is_none() && CLOSED.with(|c| !c.borrow().is_empty());
-    let n = app.tabs.len();
+    let n = panes::count(&app.tabs);
     let k = unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let sep = || {
@@ -230,7 +237,7 @@ pub fn menu(app: &mut App, i: Option<usize>, pt: POINT) {
         if let Some(i) = i {
             crate::shell::append(m, 1, "Zavřít kartu\tCtrl+W", false, true);
             crate::shell::append(m, 2, "Zavřít ostatní karty", false, n > 1);
-            crate::shell::append(m, 3, "Zavřít karty vpravo", false, i + 1 < n);
+            crate::shell::append(m, 3, "Zavřít karty vpravo", false, panes::card(&app.tabs, i).end < app.tabs.len());
             sep();
             crate::shell::append(m, 4, "Duplikovat kartu", false, true);
             if app.pick.is_none() {
@@ -290,12 +297,10 @@ pub fn drag(app: &mut App, x: f32, y: f32) {
         }
         let s = strip(app, r);
         // The slot its middle is over.
-        let k = ((x - grab + s.w / 2.0 - s.area.x + s.scroll) / s.w).clamp(0.0, app.tabs.len() as f32 - 1.0) as usize;
-        if k != app.cur {
-            let t = app.tabs.remove(app.cur);
-            app.tabs.insert(k, t);
-            app.cur = k;
-            reveal(app, k);
+        let k = ((x - grab + s.w / 2.0 - s.area.x + s.scroll) / s.w).clamp(0.0, panes::count(&app.tabs) as f32 - 1.0) as usize;
+        if k != panes::slot(&app.tabs, app.cur) {
+            panes::shift(app, |t| panes::nth(t, k));
+            reveal(app, app.cur);
             crate::session::touch();
         }
     }
@@ -323,9 +328,7 @@ pub fn drop(app: &mut App, x: f32, y: f32) -> bool {
 pub fn cancel(app: &mut App) {
     if let Drag::Tab { i, to, .. } = std::mem::replace(&mut app.drag, Drag::None) {
         if to.is_some() {
-            let t = app.tabs.remove(app.cur);
-            app.tabs.insert(i, t);
-            app.cur = i;
+            panes::shift(app, |_| i);
         }
     }
     app.pressed = Hit::None;
@@ -333,24 +336,23 @@ pub fn cancel(app: &mut App) {
     app.invalidate();
 }
 
-/// Takes tab `i` out of a window that keeps others.
-fn take(app: &mut App, i: usize) -> Tab {
+/// Takes the card of tab `i` out of a window that keeps others.
+fn take(app: &mut App, i: usize) -> Vec<Tab> {
     crate::win::end_rename(app);
-    let mut t = app.tabs.remove(i);
-    // Listings under way come back to this window: the other one asks anew.
-    t.stale |= t.loading || t.req.is_some();
-    (t.req, t.pending_list, t.pending_order, t.again, t.waiting) = (None, None, None, false, false);
-    crate::views::forget_requests(&mut t);
-    if app.cur > i || app.cur == app.tabs.len() {
-        app.cur = app.cur.saturating_sub(1);
+    let mut card = panes::remove(app, i);
+    for t in &mut card {
+        // Listings under way come back to this window: the other one asks anew.
+        t.stale |= t.loading || t.req.is_some();
+        (t.req, t.pending_list, t.pending_order, t.again, t.waiting) = (None, None, None, false, false);
+        crate::views::forget_requests(t);
     }
     app.after_tab_switch();
-    t
+    card
 }
 
 fn to_window(app: &mut App, h: windows::Win32::Foundation::HWND, pt: POINT) {
     let Some(there) = crate::win::app_at(h) else { return };
-    if there.pick.is_some() || there.sheet_open() || there.busy() || app.tabs.len() < 2 {
+    if there.pick.is_some() || there.sheet_open() || there.busy() || panes::count(&app.tabs) < 2 {
         return;
     }
     let (x, y) = crate::win::to_client(there, pt);
@@ -360,10 +362,10 @@ fn to_window(app: &mut App, h: windows::Win32::Foundation::HWND, pt: POINT) {
     }
     let k = there.lay.tabs.map_or(there.tabs.len(), |r| {
         let s = strip(there, r);
-        (((x - s.area.x + s.scroll) / s.w).round().max(0.0) as usize).min(there.tabs.len())
+        panes::nth(&there.tabs, ((x - s.area.x + s.scroll) / s.w).round().max(0.0) as usize)
     });
-    let t = take(app, app.cur);
-    put(there, k, t);
+    let card = take(app, app.cur);
+    put(there, k, card);
     unsafe {
         let _ = SetForegroundWindow(there.hwnd);
     }
@@ -371,14 +373,13 @@ fn to_window(app: &mut App, h: windows::Win32::Foundation::HWND, pt: POINT) {
 
 /// Tab `i` in a window of its own: under the pointer, or down and right of this one.
 fn to_new_window(app: &mut App, i: usize, pt: Option<POINT>) {
-    if app.tabs.len() < 2 {
+    if panes::count(&app.tabs) < 2 {
         return;
     }
-    let Some(h) = crate::win::open_window(app.tabs[i].loc.clone(), Some(app.hwnd), None) else { return };
+    let Some(h) = crate::win::open_window(app.tabs[panes::landing(&app.tabs, i)].loc.clone(), Some(app.hwnd), None) else { return };
     let Some(there) = crate::win::app_at(h) else { return };
-    let t = take(app, i);
-    there.tabs = vec![t];
-    there.cur = 0;
+    there.tabs = take(app, i);
+    there.cur = panes::landing(&there.tabs, 0);
     (there.side_pref, there.sidebar_w, there.preview_on) = (app.side_pref, app.sidebar_w, app.preview_on);
     there.after_tab_switch();
     if let Some(p) = pt {

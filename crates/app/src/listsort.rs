@@ -7,7 +7,7 @@ use crate::groups;
 use crate::media::Prop;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Globalization::{LCMAP_SORTKEY, LCMapStringEx, NORM_IGNORECASE, SORT_DIGITSASNUMBERS};
@@ -43,7 +43,7 @@ pub fn away(app: &mut App, mut v: Vec<Entry>, select: Option<&str>) {
     static NO: AtomicU64 = AtomicU64::new(1);
     let no = NO.fetch_add(1, AtomicOrdering::Relaxed);
     let t = app.tab();
-    let (dir, select) = (t.dir(), select.map(str::to_string));
+    let (id, dir, select) = (t.id, t.dir(), select.map(str::to_string));
     let order = Order::of(t, app.prefs.folders_first);
     let by = order.group.map(|_| groups::ctx(t, app.prefs.folders_first));
     if let Some(f) = crate::pick::filter_of(app) {
@@ -58,25 +58,31 @@ pub fn away(app: &mut App, mut v: Vec<Entry>, select: Option<&str>) {
         (v, g)
     };
     crate::bg::run(app, work, move |app, (v, g)| {
-        let here = |t: &Tab| t.loc.folder() == Some(dir.as_path());
-        let cur = app.cur;
+        let shown: Vec<usize> = crate::panes::shown(app).collect();
         for (k, t) in app.tabs.iter_mut().enumerate() {
-            t.stale |= k != cur && here(t) && t.sorted_no < no;
+            t.stale |= !shown.contains(&k) && t.loc.folder() == Some(&dir) && t.sorted_no < no;
         }
-        let folders_first = app.prefs.folders_first;
-        let t = app.tab_mut();
-        // A later one may have overtaken this one, but an earlier one still counts: in a folder
-        // that changes all the time each would otherwise be dropped for the next.
-        if !here(t) || no < t.sorted_no || order != Order::of(t, folders_first) {
-            return;
+        if let Some(k) = shown.into_iter().find(|&k| app.tabs[k].id == id) {
+            crate::panes::with_pane(app, k, |app| sorted(app, no, dir, v, (order, g), select.as_deref()));
+            app.invalidate();
         }
-        t.sorted_no = no;
-        t.pending_list = Some((dir, Ok(v)));
-        t.pending_order = Some((order, g));
-        app.reload(select.as_deref());
-        crate::app::rename_listed(app);
-        app.invalidate();
     });
+}
+
+/// The listing number `no` of `dir`, sorted, is back in the pane that asked.
+fn sorted(app: &mut App, no: u64, dir: PathBuf, v: Vec<Entry>, by: (Order, Vec<groups::Group>), select: Option<&str>) {
+    let folders_first = app.prefs.folders_first;
+    let t = app.tab_mut();
+    // A later one may have overtaken this one, but an earlier one still counts: in a folder
+    // that changes all the time each would otherwise be dropped for the next.
+    if t.loc.folder() != Some(&dir) || no < t.sorted_no || by.0 != Order::of(t, folders_first) {
+        return;
+    }
+    t.sorted_no = no;
+    t.pending_list = Some((dir, Ok(v)));
+    t.pending_order = Some(by);
+    app.reload(select);
+    crate::app::rename_listed(app);
 }
 
 /// Bytes that compare like [`fsys::name_cmp`]; empty when Windows refuses the text.
@@ -183,6 +189,20 @@ fn permute<T>(v: &mut [T], order: &mut [usize]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The other pane asked for its big folder to be sorted; the one in use shows the same folder.
+    #[test]
+    fn a_sorted_folder_goes_to_the_pane_that_asked() {
+        let (mut app, d) = crate::panes::tests::real("sorted");
+        crate::panes::open(&mut app, crate::app::Loc::Folder(d.join("a")));
+        let new = || fsys::list_dir(&d.join("a"), false).unwrap().into_iter().take(1).collect::<Vec<_>>();
+        crate::panes::beside(&mut app, |a| away(a, new(), None));
+        assert_eq!((app.tabs[0].entries.len(), app.tabs[1].entries.len()), (3, 1));
+        away(&mut app, new(), None);
+        assert_eq!((app.tabs[0].entries.len(), app.cur), (1, 0));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     use std::cmp::Ordering;
     use std::time::Instant;
 

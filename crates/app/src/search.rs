@@ -78,10 +78,10 @@ struct State {
     rerun_armed: bool,
     /// Folder sizes the index reported, by full path (the list view's Size column).
     sizes: HashMap<PathBuf, u64>,
-    /// Per window: the running folder-size request's token.
-    size_tokens: HashMap<isize, CancelToken>,
-    /// Per window: when it last asked for folder sizes.
-    sized_at: HashMap<isize, std::time::Instant>,
+    /// Per pane (its window, whether it is the right one): the running folder-size request's token.
+    size_tokens: HashMap<(isize, bool), CancelToken>,
+    /// Per pane: when it last asked for folder sizes.
+    sized_at: HashMap<(isize, bool), std::time::Instant>,
     /// Windows whose results arrived under an open rename field (run again once it closes).
     deferred: HashSet<isize>,
 }
@@ -213,6 +213,10 @@ pub fn known_sizes(entries: &mut [Entry], dir: &Path) {
     });
 }
 
+fn pane_key(app: &App) -> (isize, bool) {
+    (app.hwnd.0 as isize, app.tab().right)
+}
+
 /// Asks the index for the sizes of the current tab's folders; they arrive as WM_APP_SIZES.
 pub fn request_sizes(app: &App) {
     let Some(svc) = ST.with(|s| s.borrow().svc.clone()) else { return };
@@ -231,7 +235,7 @@ pub fn request_sizes(app: &App) {
     if paths.is_empty() {
         return;
     }
-    let key = app.hwnd.0 as isize;
+    let (hwnd, key) = (app.hwnd.0 as isize, pane_key(app));
     let token = ST.with(|s| {
         let mut s = s.borrow_mut();
         let token = match s.size_tokens.get(&key) {
@@ -266,7 +270,7 @@ pub fn request_sizes(app: &App) {
         }
         let r = Box::into_raw(Box::new(Sizes { loc, paths, sizes }));
         unsafe {
-            if PostMessageW(Some(HWND(key as *mut std::ffi::c_void)), crate::win::WM_APP_SIZES, WPARAM(0), LPARAM(r as isize)).is_err() {
+            if PostMessageW(Some(HWND(hwnd as *mut std::ffi::c_void)), crate::win::WM_APP_SIZES, WPARAM(0), LPARAM(r as isize)).is_err() {
                 drop(Box::from_raw(r));
             }
         }
@@ -311,7 +315,7 @@ pub fn sizes_message(app: &mut App, l: LPARAM) {
         }
     });
     let folders_first = app.prefs.folders_first;
-    let cur = app.cur;
+    let shown: Vec<usize> = crate::panes::shown(app).collect();
     let mut repaint = false;
     for k in 0..app.tabs.len() {
         let t = &mut app.tabs[k];
@@ -332,19 +336,21 @@ pub fn sizes_message(app: &mut App, l: LPARAM) {
                 e.sized = false;
             }
         }
-        repaint |= changed && k == cur;
-        // Sorted by size: the folders move to their places. The shown tab waits for a press,
+        repaint |= changed && shown.contains(&k);
+        // Sorted by size: the folders move to their places. A shown tab waits for a press,
         // drag or rename to end (flush_deferred), so nothing moves under the pointer or the field.
         let sorted = t.sort == fsys::SortKey::Size && !(matches!(t.loc, Loc::Search { .. }) && t.by_rank);
         if changed && sorted {
-            if k == cur {
+            if shown.contains(&k) {
                 t.resort_pending = true;
             } else {
                 t.resort(folders_first);
             }
         }
     }
-    app.picked_sum.take();
+    crate::panes::each_shown(app, |a| {
+        a.picked_sum.take();
+    });
     app.flush_deferred();
     if repaint {
         app.invalidate();
@@ -356,9 +362,11 @@ pub fn forget(hwnd: HWND) {
         let mut s = s.borrow_mut();
         let key = hwnd.0 as isize;
         // A closed window's size requests stop (closing the app waits for them).
-        s.sized_at.remove(&key);
-        if let Some(t) = s.size_tokens.remove(&key) {
-            t.cancel();
+        for right in [false, true] {
+            s.sized_at.remove(&(key, right));
+            if let Some(t) = s.size_tokens.remove(&(key, right)) {
+                t.cancel();
+            }
         }
         s.deferred.remove(&key);
     });
@@ -441,7 +449,7 @@ pub fn index_event(w: WPARAM, l: LPARAM) {
                 s.progress = entries;
             });
             crate::win::for_each_app(|a| {
-                if matches!(a.tab().loc, Loc::Search { .. } | Loc::Usage { .. }) {
+                if crate::panes::shown(a).any(|k| matches!(a.tabs[k].loc, Loc::Search { .. } | Loc::Usage { .. })) {
                     a.invalidate();
                 }
             });
@@ -459,9 +467,7 @@ pub fn index_event(w: WPARAM, l: LPARAM) {
             if arm {
                 let mut after = rerun_after(Default::default());
                 crate::win::for_each_app(|a| {
-                    if matches!(a.tab().loc, Loc::Search { .. }) {
-                        after = after.max(rerun_after(a.tab().find.took));
-                    }
+                    after = searches(a).map(|t| rerun_after(t.find.took)).fold(after, u32::max);
                 });
                 unsafe {
                     SetTimer(Some(crate::win::hub()), TIMER_RERUN, after, None);
@@ -469,6 +475,11 @@ pub fn index_event(w: WPARAM, l: LPARAM) {
             }
         }
     }
+}
+
+/// The searches a window shows.
+fn searches(a: &App) -> impl Iterator<Item = &Tab> {
+    crate::panes::shown(a).map(|k| &a.tabs[k]).filter(|t| matches!(t.loc, Loc::Search { .. }))
 }
 
 /// Hub timer.
@@ -485,19 +496,18 @@ pub fn tick(id: usize) {
             if unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(a.hwnd).as_bool() } {
                 return;
             }
-            crate::panes::each_shown(a, |a| later = later.max(crate::usage::tick(a)));
-            if matches!(a.tab().loc, Loc::Search { .. }) {
-                rerun(a);
-                return;
-            }
-            if matches!(a.tab().loc, Loc::Usage { .. }) {
-                return;
-            }
-            let ago = ST.with(|s| s.borrow().sized_at.get(&(a.hwnd.0 as isize)).map(|t| t.elapsed()));
-            match ago.and_then(|t| SIZES_EVERY.checked_sub(t)) {
-                Some(left) if !left.is_zero() => later = later.max(Some(left)),
-                _ => request_sizes(a),
-            }
+            crate::panes::each_shown(a, |a| {
+                match a.tab().loc {
+                    Loc::Search { .. } => return rerun(a),
+                    Loc::Usage { .. } => return later = later.max(crate::usage::tick(a)),
+                    _ => {}
+                }
+                let ago = ST.with(|s| s.borrow().sized_at.get(&pane_key(a)).map(|t| t.elapsed()));
+                match ago.and_then(|t| SIZES_EVERY.checked_sub(t)) {
+                    Some(left) if !left.is_zero() => later = later.max(Some(left)),
+                    _ => request_sizes(a),
+                }
+            });
         });
         if let Some(left) = later {
             ST.with(|s| s.borrow_mut().rerun_armed = true);
@@ -510,12 +520,11 @@ pub fn tick(id: usize) {
 
 fn rerun_all() {
     crate::win::for_each_app(|a| {
-        crate::panes::each_shown(a, crate::usage::index_ready);
-        if matches!(a.tab().loc, Loc::Search { .. }) {
-            rerun(a);
-        } else {
-            request_sizes(a);
-        }
+        crate::panes::each_shown(a, |a| match a.tab().loc {
+            Loc::Search { .. } => rerun(a),
+            Loc::Usage { .. } => crate::usage::index_ready(a),
+            _ => request_sizes(a),
+        });
     });
 }
 
@@ -529,9 +538,11 @@ fn rerun(app: &mut App) {
 
 /// A file operation of fm's ended: walks have no index to tell them what is gone.
 pub fn after_operation(a: &mut App) {
-    let mut soon = false;
-    crate::panes::each_shown(a, |a| soon |= crate::usage::after_operation(a));
-    if soon {
+    crate::panes::each_shown(a, clean_up);
+}
+
+fn clean_up(a: &mut App) {
+    if crate::usage::after_operation(a) {
         rerun_soon();
     }
     if a.tab().find.running.as_ref().is_some_and(|r| r.walk.is_none()) {
@@ -541,12 +552,14 @@ pub fn after_operation(a: &mut App) {
     let (generation, paths) = (r.generation, a.tab().entries.iter().filter_map(|e| e.full.clone()).collect::<Vec<_>>());
     let gone = move || paths.into_iter().filter(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)).collect::<HashSet<_>>();
     crate::bg::run(a, gone, move |a, gone| {
-        let Some(w) = a.tab_mut().find.running.as_mut().filter(|r| r.generation == generation).and_then(|r| r.walk.as_mut()) else { return };
-        if !gone.is_empty() {
-            w.found.retain(|e| e.full.as_ref().is_none_or(|p| !gone.contains(p)));
-            w.fresh = true;
-            show_walk(a);
-        }
+        crate::panes::each_shown(a, |a| {
+            let Some(w) = a.tab_mut().find.running.as_mut().filter(|r| r.generation == generation).and_then(|r| r.walk.as_mut()) else { return };
+            if !gone.is_empty() {
+                w.found.retain(|e| e.full.as_ref().is_none_or(|p| !gone.contains(p)));
+                w.fresh = true;
+                show_walk(a);
+            }
+        });
     });
 }
 
@@ -1046,54 +1059,57 @@ pub fn run(app: &mut App) {
 pub fn arrived(l: LPARAM) {
     let reply = unsafe { Box::from_raw(l.0 as *mut Reply) };
     let mut reply = Some(*reply);
-    crate::win::for_each_app(|app| {
-        let mine = |t: &Tab| reply.as_ref().is_some_and(|r| t.find.running.as_ref().is_some_and(|x| x.generation == r.generation));
-        let Some(k) = app.tabs.iter().position(mine) else { return };
-        let Some(r) = reply.take() else { return };
-        match r.kind {
-            Results::Walk(v, p) => {
-                let w = app.tabs[k].find.running.as_mut().unwrap().walk.get_or_insert_default();
-                // The first report clears what the last query found.
-                w.fresh |= !v.is_empty() || p.done || w.progress == Progress { at: w.progress.at.clone(), ..Default::default() };
-                w.found.extend(v);
-                w.progress = p;
-                if k == app.cur {
-                    show_walk(app);
-                    app.invalidate();
-                }
-            }
-            // A hidden tab asks again when it is shown.
-            Results::Index(..) if k != app.cur => {}
-            // Never replace the list under a press, drag or open rename field: the drag, click
-            // or rename would act on whatever moved into that row. flush_deferred runs it again.
-            Results::Index(..) if app.busy() => ST.with(|s| {
-                s.borrow_mut().deferred.insert(app.hwnd.0 as isize);
-            }),
-            Results::Index(found, created, took) => {
-                (app.tab_mut().find.total, app.tab_mut().find.took) = (found.total, took);
-                let entries = found
-                    .hits
-                    .into_iter()
-                    .enumerate()
-                    .map(|(k, h)| Entry {
-                        name: h.name,
-                        is_dir: h.is_dir,
-                        size: h.size,
-                        modified: h.mtime.max(0) as u64,
-                        created: created.get(k).copied().unwrap_or(0),
-                        attrs: h.attrs,
-                        full: Some(PathBuf::from(h.path)),
-                        shell: None,
-                        origin: None,
-                        sized: false,
-                        label: None,
-                    })
-                    .collect();
-                set_entries(app, entries);
+    crate::win::for_each_app(|app| take(app, &mut reply));
+}
+
+fn take(app: &mut App, reply: &mut Option<Reply>) {
+    let mine = |t: &Tab| reply.as_ref().is_some_and(|r| t.find.running.as_ref().is_some_and(|x| x.generation == r.generation));
+    let Some(k) = app.tabs.iter().position(mine) else { return };
+    let Some(r) = reply.take() else { return };
+    let shown = crate::panes::shown(app).any(|s| s == k);
+    match r.kind {
+        Results::Walk(v, p) => {
+            let w = app.tabs[k].find.running.as_mut().unwrap().walk.get_or_insert_default();
+            // The first report clears what the last query found.
+            w.fresh |= !v.is_empty() || p.done || w.progress == Progress { at: w.progress.at.clone(), ..Default::default() };
+            w.found.extend(v);
+            w.progress = p;
+            if shown {
+                crate::panes::with_pane(app, k, show_walk);
                 app.invalidate();
             }
         }
-    });
+        // A hidden tab asks again when it is shown.
+        Results::Index(..) if !shown => {}
+        // Never replace the list under a press, drag or open rename field: the drag, click
+        // or rename would act on whatever moved into that row. flush_deferred runs it again.
+        Results::Index(..) if app.busy() => ST.with(|s| {
+            s.borrow_mut().deferred.insert(app.hwnd.0 as isize);
+        }),
+        Results::Index(found, created, took) => {
+            (app.tabs[k].find.total, app.tabs[k].find.took) = (found.total, took);
+            let entries = found
+                .hits
+                .into_iter()
+                .enumerate()
+                .map(|(k, h)| Entry {
+                    name: h.name,
+                    is_dir: h.is_dir,
+                    size: h.size,
+                    modified: h.mtime.max(0) as u64,
+                    created: created.get(k).copied().unwrap_or(0),
+                    attrs: h.attrs,
+                    full: Some(PathBuf::from(h.path)),
+                    shell: None,
+                    origin: None,
+                    sized: false,
+                    label: None,
+                })
+                .collect();
+            crate::panes::with_pane(app, k, |app| set_entries(app, entries));
+            app.invalidate();
+        }
+    }
 }
 
 /// Brings the list up to what the shown tab's walk has found.
@@ -1206,6 +1222,53 @@ fn run_listing(app: &mut App, text: &str, scope: Option<&Path>) {
 mod tests {
     use super::*;
     use crate::app::View;
+
+    #[test]
+    fn an_answer_goes_to_the_pane_that_searched() {
+        let (mut app, d) = crate::panes::tests::real("find");
+        for (k, generation) in [(0, u64::MAX - 1), (1, u64::MAX)] {
+            let t = &mut app.tabs[k];
+            t.loc = Loc::Search { text: "x".into(), scope: None };
+            (t.entries, t.sel) = (Vec::new(), crate::sel::Selection::new(0));
+            t.find.running = Some(Running { token: CancelToken::new(), generation, walk: None });
+        }
+        app.relayout();
+        let rows = |app: &App| [0, 1].map(|k| (app.tabs[k].entries.len(), app.tabs[k].find.total));
+        let hit = |p: &str| fm_index::win::service::Hit { path: p.into(), name: p[3..].into(), is_dir: false, size: 1, mtime: 1, attrs: 0x20 };
+        let found = Found { hits: vec![hit(r"X:\1"), hit(r"X:\2")], total: 7, covered: true };
+        take(&mut app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default()) }));
+        assert_eq!((rows(&app), app.cur), ([(0, 0), (2, 7)], 0));
+        // From a walk, under a press: the other pane waits as well, and has it once it is over.
+        let e = fsys::list_dir(&d.join("a"), false).unwrap();
+        app.pressed = crate::app::Hit::Row(0);
+        take(&mut app, &mut Some(Reply { generation: u64::MAX, kind: Results::Walk(e, Progress { done: true, ..Default::default() }) }));
+        assert_eq!(rows(&app), [(0, 0), (2, 7)]);
+        app.pressed = crate::app::Hit::None;
+        app.flush_deferred();
+        assert_eq!(rows(&app), [(0, 0), (3, 3)]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn both_panes_take_the_sizes_of_their_folders() {
+        let (mut app, d) = crate::panes::tests::real("sizes");
+        for n in ["x", "y"] {
+            std::fs::create_dir_all(d.join("a").join(n)).unwrap();
+        }
+        crate::panes::open(&mut app, folder(&d.join("a").to_string_lossy()));
+        app.tabs[1].sort = fsys::SortKey::Size;
+        crate::panes::each_shown(&mut app, |a| a.reload(None));
+        let r = Sizes { loc: app.tab().loc.clone(), paths: vec![d.join("a").join("x"), d.join("a").join("y")], sizes: vec![Some(5), Some(3)] };
+        sizes_message(&mut app, LPARAM(Box::into_raw(Box::new(r)) as isize));
+        let top = |app: &App| [0, 1].map(|k| app.tabs[k].entries.iter().take(2).map(|e| (e.name.clone(), e.size)).collect::<Vec<_>>());
+        let (x, y) = (("x".to_string(), 5), ("y".to_string(), 3));
+        // By name, and by size, smallest first or largest first as that column starts.
+        let [by_name, by_size] = top(&app);
+        assert_eq!(by_name, [x.clone(), y.clone()]);
+        assert_eq!(by_size, if app.tabs[1].asc { [y, x] } else { [x, y] });
+        assert!(!app.tabs[1].resort_pending);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     fn folder(p: &str) -> Loc {
         Loc::Folder(PathBuf::from(p))

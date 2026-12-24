@@ -361,6 +361,9 @@ pub fn search_active(app: &App) -> bool {
 }
 
 pub fn renaming_index(app: &App) -> Option<usize> {
+    if app.guest {
+        return None;
+    }
     rename_edit(app).and_then(|e| e.1)
 }
 
@@ -398,7 +401,7 @@ pub fn rename_rect(app: &App) -> Option<crate::geom::Rect> {
 }
 
 pub fn path_editing(app: &App) -> bool {
-    edit_of(app.hwnd, EditKind::Path).is_some()
+    !app.guest && edit_of(app.hwnd, EditKind::Path).is_some()
 }
 
 pub fn focus_search(app: &mut App) {
@@ -458,6 +461,9 @@ pub(super) fn search_changed(app: &mut App, text: String) {
 /// The search field shows the current tab's query: after Back/Forward, a tab switch or a saved
 /// search it would otherwise keep a stale one, and the next keystroke would search for that.
 pub fn sync_search_field(app: &mut App) {
+    if app.guest {
+        return;
+    }
     let want = crate::search::text_of(app.tab()).to_string();
     if app.search_text == want {
         return;
@@ -604,12 +610,12 @@ pub fn end_rename(app: &mut App) {
 }
 
 /// Enter, Esc, a click in the list. False: the name cannot be used and the field stays open.
-pub(super) fn commit_rename(app: &mut App, cancel: bool) -> bool {
+pub fn commit_rename(app: &mut App, cancel: bool) -> bool {
     close_rename(app, cancel, true)
 }
 
 fn close_rename(app: &mut App, cancel: bool, keep: bool) -> bool {
-    let Some((h, row, path)) = rename_edit(app) else {
+    let Some((h, row, path)) = rename_edit(app).filter(|_| !app.guest) else {
         return true;
     };
     let text = edit_text(h);
@@ -678,7 +684,16 @@ pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
     if !is_dir && loses_type(&old_name, &new_name) && !confirm(app, "Pokud změníte příponu názvu souboru, nemusí jít soubor otevřít.\n\nChcete ji opravdu změnit?") {
         return;
     }
-    crate::shell::rename(app, &old, &new_name, renamed);
+    let id = app.tab().id;
+    crate::shell::rename(app, &old, &new_name, move |app, old, name, r| {
+        let k = crate::panes::shown(app).find(|&k| app.tabs[k].id == id);
+        match (k, r) {
+            (Some(k), Ok(())) if k != app.cur => crate::panes::with_pane(app, k, |app| renamed(app, old, name, Ok(()))),
+            // Listed when it is shown.
+            (None, Ok(())) => {}
+            (_, r) => renamed(app, old, name, r),
+        }
+    });
 }
 
 /// The disk has answered: the list follows the new name, or the typed one goes back into the

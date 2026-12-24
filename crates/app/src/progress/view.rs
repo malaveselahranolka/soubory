@@ -4,6 +4,7 @@ use crate::app::{App, Focus, Hit};
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
 use crate::paint::{glass_button, over, with_alpha};
+use crate::panes;
 use crate::theme::{Color, Mode, Theme};
 
 /// A bar narrower than this has room for a short strip only.
@@ -26,9 +27,10 @@ pub fn strip_w(app: &App, s: Rect) -> f32 {
     bar + text + 3.0 * GAP
 }
 
-/// The strip as a button.
+/// The strip as a button. It belongs to the window: with two panes it is in the bar of the right
+/// one, whichever of them is in use.
 pub fn strip_rect(app: &App) -> Option<Rect> {
-    let r = crate::paint::bar_slots(app).strip;
+    let r = crate::paint::slots_of(app, panes::last(app)).strip;
     (r.w > 0.0).then(|| r.inset(0.0, 3.0))
 }
 
@@ -60,9 +62,10 @@ pub fn paint_strip(app: &App, c: &mut Canvas, t: &Theme) {
     if app.hover == Hit::Progress || app.progress_open {
         c.round(r, t.round(5.0, r.h), if app.pressed == Hit::Progress { t.press } else { t.hover });
     }
-    let (w, _) = strip_parts(app, app.lay.status);
+    let foot = panes::lay(app, panes::last(app)).status;
+    let (w, _) = strip_parts(app, foot);
     bar(c, t, Rect::new(r.x + GAP, r.cy() - 2.0, w, 4.0), s.part, s.now);
-    let text = if app.lay.status.w < NARROW { &s.short } else { &s.text };
+    let text = if foot.w < NARROW { &s.short } else { &s.text };
     c.text(text, Rect::new(r.x + 2.0 * GAP + w, r.y, r.r() - r.x - 2.0 * GAP - w, r.h), Font::Caption, if s.now == Now::Asking { t.danger } else { t.ink2 }, Align::Start);
 }
 

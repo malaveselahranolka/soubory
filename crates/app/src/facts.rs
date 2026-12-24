@@ -112,7 +112,9 @@ pub fn shown(app: &App) -> Vec<PathBuf> {
 
 /// A disk or server said something new after [`ask`] had taken its last word. No disk is asked.
 pub fn follow(app: &mut App) {
-    for p in shown(app) {
+    let mut places = Vec::new();
+    crate::panes::each_shown(app, |a| places.extend(shown(a)));
+    for p in places {
         if !fsys::hung(&p)
             && let Some((total, free)) = fsys::disk_space(&p)
         {
@@ -124,8 +126,8 @@ pub fn follow(app: &mut App) {
 
 /// Network drives in "Tento počítač" get their capacity once the server has said it.
 fn learned(app: &mut App) {
-    let t = app.tab_mut();
-    if t.loc == Loc::Computer {
+    crate::panes::showing(app, &Loc::Computer, |app| {
+        let t = app.tab_mut();
         for e in &mut t.entries {
             e.size = e.full.as_deref().and_then(drive).map_or(e.size, |d| d.0);
         }
@@ -133,6 +135,6 @@ fn learned(app: &mut App) {
             t.resort_pending = true;
             app.flush_deferred();
         }
-    }
+    });
     app.invalidate();
 }

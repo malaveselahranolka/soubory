@@ -255,9 +255,7 @@ pub fn forget_recent(app: &mut App) {
         app,
         move || forget_in(&dir, &paths),
         |app, _| {
-            if matches!(app.tab().loc, Loc::Recents) {
-                app.reload(None);
-            }
+            crate::panes::showing(app, &Loc::Recents, |app| app.reload(None));
         },
     );
 }
@@ -284,9 +282,7 @@ fn clear_recent(app: &mut App) {
         app,
         || unsafe { SHAddToRecentDocs(SHARD_PIDL.0 as u32, None) },
         |app, ()| {
-            if matches!(app.tab().loc, Loc::Recents) {
-                app.reload(None);
-            }
+            crate::panes::showing(app, &Loc::Recents, |app| app.reload(None));
         },
     );
 }

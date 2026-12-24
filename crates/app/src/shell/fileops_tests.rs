@@ -2,6 +2,26 @@ use super::ops::Fact;
 use super::*;
 use crate::app::App;
 
+/// What was copied is selected in the pane with its folder, although the other one lists first.
+#[test]
+fn what_was_made_is_selected_in_its_own_pane() {
+    let (mut app, d) = crate::panes::tests::real("made");
+    let (a, b) = (d.join("a"), d.join("b"));
+    std::fs::write(b.join("a0.txt"), "x").unwrap();
+    app.tab_mut().sel.select_only(0);
+    let made = |p: PathBuf| Report { made: vec![p], ..Default::default() };
+    select_made(b.clone(), Instant::now())(Some(&mut app), &made(b.join("a0.txt")));
+    let picked = |app: &App| [0, 1].map(|k| app.tabs[k].selected_paths());
+    assert_eq!((picked(&app), app.cur), ([vec![a.join("a0.txt")], vec![b.join("a0.txt")]], 0));
+    // Not there yet when the panes list: the request waits for its own.
+    show(&mut app, vec![b.join("late.txt")], false);
+    app.reload(None);
+    std::fs::write(b.join("late.txt"), "x").unwrap();
+    crate::panes::beside(&mut app, |app| app.reload(None));
+    assert_eq!(picked(&app), [vec![a.join("a0.txt")], vec![b.join("late.txt")]]);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// A window-less App in a fresh folder; operations run through and undo is this thread's own.
 struct Bench {
     app: App,
@@ -107,6 +127,53 @@ fn undo_of_keep_both_replace_and_merge_touches_only_its_own_files() {
     let note = b.undo();
     assert!(note.contains("nahrazené soubory vrátit nejde"), "{note}");
     assert_eq!(b.tree(), ["dst/", "dst/X/", "dst/X/old.txt=old", "src/", "src/X/", "src/X/in/", "src/X/in/q.txt=new", "src/X/n.txt=new", "src/X/same.txt=new", "src/a.txt=new"]);
+}
+
+/// „Kopírovat (Přesunout) do druhého panelu“, and what stands in the way of it.
+#[test]
+fn the_other_pane_gets_the_selection() {
+    let mut b = Bench::new("across");
+    for (f, text) in [("a/x.txt", "1"), ("a/y.txt", "2"), ("b/old.txt", "3")] {
+        b.w(f, text);
+    }
+    let before = b.tree();
+    let (left, right) = (b.p("a"), b.p("b"));
+    let says = |b: &mut Bench, moving| {
+        crate::panes::send(&mut b.app, moving);
+        b.note()
+    };
+    b.app.go(Loc::Folder(left.clone()));
+    b.select(&["x.txt"]);
+    assert_eq!(says(&mut b, false), "Druhý panel není otevřený. Otevřete ho klávesami Ctrl+Shift+D.");
+    crate::panes::open(&mut b.app, Loc::Folder(left.clone()));
+    assert_eq!(says(&mut b, true), "Oba panely ukazují stejnou složku.");
+    crate::panes::open(&mut b.app, Loc::Computer);
+    assert_eq!(says(&mut b, false), "V druhém panelu není složka, do které by šlo kopírovat.");
+    crate::panes::open(&mut b.app, Loc::Search { text: "x".into(), scope: Some(right.clone()) });
+    assert_eq!(says(&mut b, true), "V druhém panelu není složka, do které by šlo kopírovat.");
+    crate::panes::open(&mut b.app, Loc::Folder(right.clone()));
+    b.app.tab_mut().sel.clear();
+    assert_eq!(says(&mut b, false), "Nejdřív vyberte, co chcete kopírovat.");
+    assert_eq!(says(&mut b, true), "Nejdřív vyberte, co chcete přesunout.");
+    b.select(&["x.txt"]);
+    b.app.tab_mut().loc = Loc::Computer;
+    assert_eq!(says(&mut b, true), "Tyto položky nejsou soubory na disku.");
+    b.app.tab_mut().loc = Loc::Folder(left.clone());
+    assert_eq!(b.tree(), before);
+    // Each is one step for undo, and the work stays where it was.
+    assert_eq!((says(&mut b, true), b.app.cur), (String::new(), 0));
+    assert_eq!(b.tree(), ["a/", "a/y.txt=2", "b/", "b/old.txt=3", "b/x.txt=1"]);
+    assert!(b.undo().starts_with("Vráceno: "));
+    assert_eq!(b.tree(), before);
+    // What a search found is a source as well: its rows know where they are.
+    b.app.tab_mut().loc = Loc::Search { text: "y".into(), scope: Some(left.clone()) };
+    b.app.tab_mut().entries = crate::fsys::entries_of(vec![left.join("y.txt")]);
+    b.app.tab_mut().sel = crate::sel::Selection::new(1);
+    b.app.tab_mut().sel.select_only(0);
+    assert_eq!(says(&mut b, false), "");
+    assert_eq!(b.tree(), ["a/", "a/x.txt=1", "a/y.txt=2", "b/", "b/old.txt=3", "b/y.txt=2"]);
+    b.undo();
+    assert_eq!(b.tree(), before);
 }
 
 #[test]

@@ -265,6 +265,30 @@ try {
     $strip.GetCurrentPattern($Fold).Collapse(); Start-Sleep -Milliseconds 500
     Check 'panel is closed' ($null -eq (Named $r $CT::Group 'Průběh operací'))
   }
+  # 11. Two panes: this folder on the left, the one inside it on the right and in use.
+  Other @('--dev-keys', "size:1100:700,wait:300,edit:ctrl+shift+d,wait:500,go:$d\$folderName,wait:3000") {
+    param($r)
+    $two = @(Kids $r | Where-Object { $_.Current.Name -like '* panel: *' })
+    "  panes: " + (($two | ForEach-Object { "'$($_.Current.Name)' $(@(Kids $_).Count)" }) -join ', ')
+    Check 'both lists' ($two.Count -eq 2 -and $two[0].Current.Name -eq "Levý panel: $leaf" -and $two[1].Current.Name -eq "Pravý panel: $folderName" -and $r.Current.Name -eq $folderName)
+    Check 'a bar for each' (@(Kids $r | Where-Object { $_.Current.ControlType -eq $CT::StatusBar }).Count -eq 2)
+    $line = Named $r $CT::Separator 'Hranice panelů'
+    $rv = $line.GetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern)
+    $rv.SetValue(40); Start-Sleep -Milliseconds 400
+    "  line: $($rv.Current.Value) % of $($rv.Current.Minimum) to $($rv.Current.Maximum)"
+    Check 'the line can be set' ($rv.Current.Value -eq 40 -and $rv.Current.Minimum -gt 0)
+    $it = @(Kids $two[0])[2]; $b = $it.Current.BoundingRectangle; $l = $two[0].Current.BoundingRectangle
+    Check 'item in its own pane' ($b.Left -ge $l.Left -and $b.Right -le $l.Right -and $l.Right -le $two[1].Current.BoundingRectangle.Left)
+    $at = $A::FromPoint((New-Object System.Windows.Point (($b.Left + 40), (($b.Top + $b.Bottom) / 2))))
+    Check 'from point in the other pane' ($at -eq $it -and $W.GetParent($at) -eq $two[0])
+    Check 'the other pane has no focus' (-not $it.Current.HasKeyboardFocus)
+    $s = $it.GetCurrentPattern($Sel); $s.Select(); Start-Sleep -Milliseconds 400
+    Check 'select goes to its pane' ($s.Current.IsSelected -and $r.Current.Name -eq $leaf -and $two[1].Current.Name -eq "Pravý panel: $folderName")
+    $x = @(Kids $r | Where-Object { $_.Current.ControlType -eq $CT::StatusBar } | ForEach-Object { Kids $_ })
+    Check 'close buttons' ($x.Count -eq 2 -and $x[1].Current.Name -eq 'Zavřít panel')
+    $x[1].GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 400
+    Check 'one pane is as before' (@(Kids $r | Where-Object { $_.Current.Name -like '* panel: *' }).Count -eq 0 -and $null -ne (Named $r $CT::List $leaf) -and $null -eq (Named $r $CT::Separator 'Hranice panelů'))
+  }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }

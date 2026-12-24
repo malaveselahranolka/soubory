@@ -109,10 +109,14 @@ const C_USAGE_BUTTON: u32 = OWN + 169;
 pub(crate) const C_FULL: u32 = OWN + 105;
 pub(crate) const C_UNDO: u32 = OWN + 106;
 pub(crate) const C_REDO: u32 = OWN + 107;
+pub(crate) const C_SPLIT: u32 = OWN + 165;
+pub(crate) const C_PANE_COPY: u32 = OWN + 166;
+pub(crate) const C_PANE_MOVE: u32 = OWN + 167;
+const C_OPEN_BESIDE: u32 = OWN + 168;
 const C_HIDDEN0: u32 = OWN + 108; // +0..15: parents with no room on the path bar
 const HIDDEN_MAX: usize = 16;
 pub(crate) const C_PROGRESS: u32 = OWN + 171;
-// Taken by a feature on its way: two panes OWN + 165..168. The highest one in use is C_PROGRESS.
+// The highest one in use is C_PROGRESS.
 
 /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
 /// hundreds of .lnk files is what made Recents slow; Windows rewrites one when it changes.

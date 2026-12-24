@@ -46,8 +46,9 @@ thread_local! {
     /// Shown, and not read yet.
     static WANTED: RefCell<Vec<(PathBuf, u64)>> = RefCell::default();
     static BUSY: Cell<bool> = const { Cell::new(false) };
-    /// The list whose sorting has all it needs: its folder's entries, their number, the key.
-    static WHOLE: Cell<(usize, usize, Option<Prop>)> = const { Cell::new((0, 0, None)) };
+    /// The list whose sorting has all it needs, of either pane: its folder's entries, their
+    /// number, the key.
+    static WHOLE: [Cell<(usize, usize, Option<Prop>)>; 2] = const { [Cell::new((0, 0, None)), Cell::new((0, 0, None))] };
 }
 
 /// Files that have any of this. The rest is never opened.
@@ -144,8 +145,8 @@ pub fn ask(app: &mut App) {
     let mut list = WANTED.with(|w| std::mem::take(&mut *w.borrow_mut()));
     let t = app.tab();
     let by = if let SortKey::Media(p) = t.sort { Some(p) } else { None };
-    let whole = (t.entries.as_ptr() as usize, t.entries.len(), by);
-    let sorting = by.is_some() && !t.loading && WHOLE.with(Cell::get) != whole;
+    let (side, whole) = (t.right as usize, (t.entries.as_ptr() as usize, t.entries.len(), by));
+    let sorting = by.is_some() && !t.loading && WHOLE.with(|w| w[side].get()) != whole;
     if sorting {
         let dir = t.dir();
         let k = KNOWN.lock().unwrap();
@@ -154,7 +155,7 @@ pub fn ask(app: &mut App) {
         // Enough for this round and to know whether there is more.
         list.extend(missing.take(200));
         if list.is_empty() {
-            WHOLE.with(|w| w.set(whole));
+            WHOLE.with(|w| w[side].set(whole));
         }
     }
     list.retain(|x| !fsys::hung(&x.0));
@@ -162,7 +163,7 @@ pub fn ask(app: &mut App) {
     list.truncate(200);
     if list.is_empty() {
         if sorting {
-            WHOLE.with(|w| w.set(whole));
+            WHOLE.with(|w| w[side].set(whole));
         }
         return;
     }
@@ -171,13 +172,15 @@ pub fn ask(app: &mut App) {
     crate::bg::run(app, move || read_all(list), move |app, _| {
         drop(free);
         // The last part of a sorted folder: now it can be put in order.
-        let t = app.tab();
-        if sorting && t.loc == loc && by.is_some_and(|p| t.sort == SortKey::Media(p)) && complete(app) {
+        crate::panes::showing(app, &loc, |app| {
+            if !sorting || by.is_none_or(|p| app.tab().sort != SortKey::Media(p)) || !complete(app) {
+                return;
+            }
             app.tab_mut().resort_pending = true;
             app.flush_deferred();
             let t = app.tab();
-            WHOLE.with(|w| w.set((t.entries.as_ptr() as usize, t.entries.len(), by)));
-        }
+            WHOLE.with(|w| w[t.right as usize].set((t.entries.as_ptr() as usize, t.entries.len(), by)));
+        });
         app.invalidate();
     });
 }

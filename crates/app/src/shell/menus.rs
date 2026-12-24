@@ -243,9 +243,7 @@ pub(super) fn run_shell(app: &mut App, s: &Shown, id: u32, dir: Option<PathBuf>,
     let place = app.tab().loc.clone();
     let again = matches!(place, Loc::Shell { .. } | Loc::Computer).then(|| {
         crate::bg::reply(app, move |app, ()| {
-            if app.tab().loc == place {
-                app.reload(None);
-            }
+            crate::panes::showing(app, &place, |app| app.reload(None));
         })
     });
     left_to_windows(&s.verb(id));
@@ -307,6 +305,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             let _ = SetMenuDefaultItem(m, C_OPEN, 0);
             if n == 1 && dirs && own {
                 append(m, C_NEW_TAB, "Otevřít v nové kartě", false, true);
+                append(m, C_OPEN_BESIDE, "Otevřít v druhém panelu", false, true);
                 append(m, C_OPEN_WINDOW, "Otevřít v novém okně", false, true);
             }
             if files && folder.is_none() && n == 1 {
@@ -323,6 +322,11 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         if files {
             append(m, C_CUT, "Vyjmout\tCtrl+X", false, true);
             append(m, C_COPY, "Kopírovat\tCtrl+C", false, true);
+        }
+        if own && crate::panes::other(app).is_some() {
+            let can = crate::panes::across(app, false).is_ok();
+            append(m, C_PANE_COPY, "Kopírovat do druhého panelu\tCtrl+Shift+K", false, can);
+            append(m, C_PANE_MOVE, "Přesunout do druhého panelu\tCtrl+Shift+M", false, can);
         }
         if !paths.is_empty() {
             append(m, C_COPY_PATH, "Kopírovat cestu\tCtrl+Shift+C", false, true);
@@ -393,6 +397,11 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             0 => {}
             C_OPEN => app.open_selection(),
             C_NEW_TAB => app.open(first, true),
+            C_OPEN_BESIDE => {
+                if let Some(loc) = crate::shellns::loc_of(app, first) {
+                    crate::panes::open(app, loc);
+                }
+            }
             C_OPEN_WINDOW => open_in_window(app, first),
             C_REVEAL => reveal(app),
             C_FORGET => forget_recent(app),
@@ -409,6 +418,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_PROPS => properties(app),
             C_COPY_PATH => copy_path(app),
             C_DUPLICATE => duplicate(app),
+            C_PANE_COPY | C_PANE_MOVE => crate::panes::send(app, cmd == C_PANE_MOVE),
             C_WHO_USES => lockers::ask(app, paths),
             C_NEW_FOLDER_WITH => new_folder_with_selection(app),
             C_FAVORITE => toggle_favorite(app, &paths[0]),
@@ -734,6 +744,9 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
             app.sidebar_on,
             true,
         );
+        if app.pick.is_none() {
+            append(m, C_SPLIT, "Dva panely\tCtrl+Shift+D", crate::panes::other(app).is_some(), true);
+        }
         append(m, C_FULL, "Celá obrazovka\tF11", app.full.is_some(), app.pick.is_none());
         if crate::progress::any() {
             append(m, C_PROGRESS, "Průběh operací", app.progress_open, true);
@@ -780,7 +793,8 @@ pub(crate) mod cmd {
         C_GOTO as GOTO, C_HIDDEN as HIDDEN, C_MAP_DRIVE as MAP_DRIVE, C_NEW_FOLDER as NEW_FOLDER, C_NEW_TAB as NEW_TAB,
         C_NEW_WINDOW as NEW_WINDOW, C_PREVIEW as PREVIEW, C_PROPS as PROPS, C_REFRESH as REFRESH, C_SAVE_SEARCH as SAVE_SEARCH,
         C_SELECT_ALL as SELECT_ALL, C_SIDEBAR as SIDEBAR, C_SORT0 as SORT0, C_TERMINAL as TERMINAL, C_UNMAP_DRIVE as UNMAP_DRIVE,
-        C_VIEW0 as VIEW0, C_GROUP0 as GROUP0, C_EMPTY_BIN as EMPTY_BIN, C_REVEAL as REVEAL, C_PACK as PACK,
+        C_VIEW0 as VIEW0, C_GROUP0 as GROUP0, C_EMPTY_BIN as EMPTY_BIN, C_REVEAL as REVEAL, C_PACK as PACK, C_SPLIT as SPLIT,
+        C_PANE_COPY as PANE_COPY, C_PANE_MOVE as PANE_MOVE,
     };
 }
 
@@ -818,6 +832,8 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
             app.invalidate();
         }
         C_SIDEBAR => app.toggle_sidebar(),
+        C_SPLIT => crate::panes::toggle(app),
+        C_PANE_COPY | C_PANE_MOVE => crate::panes::send(app, cmd == C_PANE_MOVE),
         C_FULL => crate::win::toggle_full(app),
         C_UNDO => crate::undo::undo(app),
         C_REDO => crate::undo::redo(app),

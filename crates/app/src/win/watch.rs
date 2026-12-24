@@ -1,11 +1,10 @@
-//! Watching the folders a window shows, each on a thread of its own: the active folder and, in
-//! column view, the columns beside it. A change posts WM_APP_FS (WM_APP_PANE for a column).
+//! Watching the folders a window shows, each once and on a thread of its own: the folder of every
+//! pane on screen and, in column view, the columns beside it. A change posts WM_APP_FS, and every
+//! pane that shows the folder follows it, as its list or as a column.
 use super::*;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// A change in a column beside the active one: wparam = the watch's id.
-pub const WM_APP_PANE: u32 = WM_APP + 46;
 /// Repaints a view that waits for a slow disk or server when what it says changes.
 pub const TIMER_WAIT: usize = 0xB1;
 
@@ -80,62 +79,77 @@ fn take(mut which: impl FnMut(isize, &Watch) -> bool) -> Vec<Watch> {
     WATCHES.with(|w| w.borrow_mut().extract_if(.., |(h, w)| which(*h, w)).map(|x| x.1).collect())
 }
 
-/// Watches the current folder (not its subtree) and the columns beside it. Watches already
-/// running stay; call it before listing, and have the listing wait for the result.
+/// Watches the folders on screen (not their subtrees). Watches already running stay; call it
+/// before listing, and have the listing wait for the result, the open folder's watch.
 pub fn watch_current(app: &mut App) -> Armed {
     if app.offscreen || app.hwnd.is_invalid() {
         return Armed::done();
     }
     let hwnd = app.hwnd.0 as isize;
-    if let Loc::Shell { id, .. } = &app.tab().loc {
-        stop_watch(app.hwnd);
-        let reg = crate::shellns::watch(app.hwnd, id);
-        if let Ok(ev) = unsafe { CreateEventW(None, true, false, None) } {
-            let w = Watch { stop: Arc::new(StopEvent(ev)), thread: None, shell: reg, id: 0, dir: PathBuf::new(), pane: false, armed: Armed::done(), first: None };
-            WATCHES.with(|v| v.borrow_mut().push((hwnd, w)));
+    let (mut dirs, mut places) = (Vec::new(), Vec::new());
+    for t in crate::panes::shown(app).map(|k| &app.tabs[k]) {
+        match &t.loc {
+            Loc::Shell { id, .. } => places.push(id.clone()),
+            l => dirs.extend(l.folder().map(Path::to_path_buf)),
         }
-        return Armed::done();
+        dirs.extend(crate::views::pane_dirs(t));
     }
-    let main = app.tab().loc.folder().map(Path::to_path_buf);
-    let mut want: Vec<(PathBuf, bool)> = main.iter().map(|d| (d.clone(), false)).collect();
-    want.extend(crate::views::pane_dirs(app).into_iter().map(|d| (d, true)));
     // A finished thread is a watch that gave up (it never does on its own) or was stopped.
-    take(|h, w| h == hwnd && !want.iter().any(|(d, pane)| *d == w.dir && *pane == w.pane)).into_iter().for_each(|w| {
+    let wanted = |w: &Watch| w.place.as_ref().map_or_else(|| dirs.contains(&w.dir), |p| places.contains(p));
+    take(|h, w| h == hwnd && !wanted(w)).into_iter().for_each(|w| {
         stop(w);
     });
-    let have: Vec<PathBuf> = WATCHES.with(|v| v.borrow().iter().filter(|(h, _)| *h == hwnd).map(|(_, w)| w.dir.clone()).collect());
-    for (dir, pane) in want {
-        if !have.contains(&dir) && !crate::fsys::hung(&dir) && !crate::removal::away(&dir) {
-            start(app.hwnd, dir, pane, false);
+    let have = |is: &dyn Fn(&Watch) -> bool| WATCHES.with(|v| v.borrow().iter().any(|(h, w)| *h == hwnd && is(w)));
+    for dir in dirs {
+        if !have(&|w| w.place.is_none() && w.dir == dir) && !crate::fsys::hung(&dir) && !crate::removal::away(&dir) {
+            start(app.hwnd, dir, false);
         }
     }
-    WATCHES.with(|v| v.borrow().iter().find(|(h, w)| *h == hwnd && !w.pane).map(|(_, w)| w.armed.clone())).unwrap_or_else(Armed::done)
+    for id in places {
+        if !have(&|w| w.place.as_ref() == Some(&id))
+            && let shell @ 1.. = crate::shellns::watch(app.hwnd, &id)
+            && let Ok(ev) = unsafe { CreateEventW(None, true, false, None) }
+        {
+            let w = Watch { stop: Arc::new(StopEvent(ev)), thread: None, shell, place: Some(id), id: 0, dir: PathBuf::new(), armed: Armed::done() };
+            WATCHES.with(|v| v.borrow_mut().push((hwnd, w)));
+        }
+    }
+    app.tab().loc.folder().map_or_else(Armed::done, |dir| armed_for(app.hwnd, dir))
 }
 
 /// The machine woke up: a watch over the network may be dead without knowing it. Every one arms
 /// again, and lists its folder once it is up (a share is often back only seconds later).
 pub fn rearm(app: &mut App) {
     let hwnd = app.hwnd.0 as isize;
-    for w in take(|h, w| h == hwnd && w.shell == 0) {
-        let (dir, pane) = (w.dir.clone(), w.pane);
+    for w in take(|h, w| h == hwnd && w.place.is_none()) {
+        let dir = w.dir.clone();
         stop(w);
-        start(app.hwnd, dir, pane, true);
+        start(app.hwnd, dir, true);
     }
-    let cur = app.cur;
-    app.tabs.iter_mut().enumerate().filter(|(k, _)| *k != cur).for_each(|(_, t)| t.stale = true);
+    let shown: Vec<usize> = crate::panes::shown(app).collect();
+    app.tabs.iter_mut().enumerate().filter(|(k, _)| !shown.contains(k)).for_each(|(_, t)| t.stale = true);
 }
 
-/// The watch of a column, for the listing that follows it.
+/// The watch of a folder on show, for the listing that follows it.
 pub fn armed_for(hwnd: HWND, dir: &Path) -> Armed {
-    WATCHES.with(|v| v.borrow().iter().find(|(h, w)| *h == hwnd.0 as isize && w.dir == dir).map(|(_, w)| w.armed.clone())).unwrap_or_else(Armed::done)
+    WATCHES.with(|v| v.borrow().iter().find(|(h, w)| *h == hwnd.0 as isize && w.place.is_none() && w.dir == dir).map(|(_, w)| w.armed.clone())).unwrap_or_else(Armed::done)
 }
 
-/// The column a WM_APP_PANE came for.
-pub fn pane_of(hwnd: HWND, id: usize) -> Option<PathBuf> {
-    WATCHES.with(|v| v.borrow().iter().find(|(h, w)| *h == hwnd.0 as isize && w.id == id).map(|(_, w)| w.dir.clone()))
+/// WM_APP_FS from the watch number `id`, or from the shell for one of its places.
+pub fn watch_told(app: &mut App, id: usize, shell: bool) {
+    let hwnd = app.hwnd.0 as isize;
+    let dir = WATCHES.with(|v| v.borrow().iter().find(|(h, w)| *h == hwnd && w.place.is_none() && w.id == id).map(|(_, w)| w.dir.clone())).filter(|_| !shell);
+    crate::panes::each_shown(app, |app| {
+        if shell && matches!(app.tab().loc, Loc::Shell { .. }) || dir.is_some() && app.tab().loc.folder() == dir.as_deref() {
+            folder_changed(app);
+        }
+        if let Some(d) = &dir {
+            crate::views::pane_changed(app, d);
+        }
+    });
 }
 
-fn start(hwnd: HWND, dir: PathBuf, pane: bool, again: bool) {
+fn start(hwnd: HWND, dir: PathBuf, again: bool) {
     static IDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Ok(ev) = (unsafe { CreateEventW(None, true, false, None) }) else { return };
@@ -146,13 +160,12 @@ fn start(hwnd: HWND, dir: PathBuf, pane: bool, again: bool) {
         let (ev, dir, armed) = (ev.clone(), dir.clone(), armed.clone());
         move || {
             let changed = || unsafe {
-                let msg = if pane { WM_APP_PANE } else { WM_APP_FS };
-                let _ = PostMessageW(Some(HWND(target as *mut c_void)), msg, WPARAM(id), LPARAM(0));
+                let _ = PostMessageW(Some(HWND(target as *mut c_void)), WM_APP_FS, WPARAM(id), LPARAM(0));
             };
             watch(&ev, &dir, &armed, again, &changed);
         }
     });
-    let w = Watch { stop: ev, thread: Some(thread), shell: 0, id, dir, pane, armed, first: None };
+    let w = Watch { stop: ev, thread: Some(thread), shell: 0, place: None, id, dir, armed };
     WATCHES.with(|v| v.borrow_mut().push((hwnd.0 as isize, w)));
 }
 
@@ -217,7 +230,7 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
 
 /// For the dev script's `state`.
 pub fn watch_state(app: &App) -> String {
-    let show = |w: &Watch| format!("{}{} first={:?} running={} id={}", w.dir.file_name().unwrap_or_default().to_string_lossy(), if w.pane { "*" } else { "" }, w.first.map(|f| f.elapsed()), w.thread.as_ref().is_some_and(|t| !t.is_finished()), w.id);
+    let show = |w: &Watch| format!("{} running={} id={}", w.dir.file_name().unwrap_or_default().to_string_lossy(), w.thread.as_ref().is_some_and(|t| !t.is_finished()), w.id);
     WATCHES.with(|v| v.borrow().iter().filter(|(h, _)| *h == app.hwnd.0 as isize).map(|(_, w)| show(w)).collect::<Vec<_>>().join(", ")) + if app.busy() { " BUSY" } else { "" }
 }
 
@@ -225,29 +238,55 @@ pub fn watch_state(app: &App) -> String {
 /// first one not served yet, so a stream that never pauses cannot hold the listing off. A folder
 /// that takes long to list is listed in proportion, not back to back.
 fn delay(since_first: Duration, took: Duration) -> Duration {
-    let latest = (took * 4).clamp(AT_LEAST, AT_MOST);
-    QUIET.max(took).min(latest.saturating_sub(since_first)).max(Duration::from_millis(10))
+    QUIET.max(took).min(latest(took).saturating_sub(since_first)).max(Duration::from_millis(10))
 }
 
-/// The active folder changed (WM_APP_FS).
+/// How long after the first change the listing may be put off by the ones that follow.
+fn latest(took: Duration) -> Duration {
+    (took * 4).clamp(AT_LEAST, AT_MOST)
+}
+
+/// The open folder changed on disk. Bursts (a copy of 1 000 files) become one listing.
 pub fn folder_changed(app: &mut App) {
     let now = Instant::now();
-    let hwnd = app.hwnd.0 as isize;
-    let first = WATCHES.with(|v| v.borrow_mut().iter_mut().find(|(h, w)| *h == hwnd && !w.pane).map(|(_, w)| *w.first.get_or_insert(now)));
-    let waited = now - first.unwrap_or(now);
+    let t = app.tab_mut();
+    let first = t.changed.map_or(now, |c| c.0);
     // Overdue: the timer set before fires next. Setting it again and again would hold it off.
-    if waited > (app.tab().took * 4).clamp(AT_LEAST, AT_MOST) {
+    if now - first > latest(t.took) {
         return;
     }
-    let d = delay(waited, app.tab().took);
+    t.changed = Some((first, now + delay(now - first, t.took)));
+    arm_changes(app);
+}
+
+/// The timer for the first pane due.
+fn arm_changes(app: &App) {
+    let Some(due) = app.tabs.iter().filter_map(|t| t.changed).map(|c| c.1).min() else { return };
     unsafe {
-        SetTimer(Some(app.hwnd), TIMER_FS, d.as_millis() as u32, None);
+        SetTimer(Some(app.hwnd), TIMER_FS, due.saturating_duration_since(Instant::now()).as_millis() as u32, None);
     }
 }
 
-/// The changes so far are being listed.
-pub fn changes_served(hwnd: HWND) {
-    WATCHES.with(|v| v.borrow_mut().iter_mut().filter(|(h, w)| *h == hwnd.0 as isize && !w.pane).for_each(|(_, w)| w.first = None));
+/// TIMER_FS: lists the panes whose folder changed.
+pub fn list_changed(app: &mut App) {
+    unsafe {
+        let _ = KillTimer(Some(app.hwnd), TIMER_FS);
+    }
+    let shown: Vec<usize> = crate::panes::shown(app).collect();
+    // A hidden tab lists again when it is shown.
+    app.tabs.iter_mut().enumerate().filter(|(k, _)| !shown.contains(k)).for_each(|(_, t)| t.changed = None);
+    crate::thumbs::refresh();
+    // The timer may be a little early.
+    let now = Instant::now() + Duration::from_millis(20);
+    crate::panes::each_shown(app, |app| {
+        if app.tab().changed.is_some_and(|c| c.1 <= now) {
+            app.tab_mut().changed = None;
+            crate::tree::folder_changed(app);
+            app.reload(None);
+        }
+    });
+    arm_changes(app);
+    app.invalidate();
 }
 
 /// A column says that it loads only after this long: most are listed before.
@@ -259,11 +298,12 @@ pub fn arm_waiting(app: &App) {
     if app.offscreen || app.hwnd.is_invalid() {
         return;
     }
-    let t = app.tab();
-    let since = t.since.filter(|_| t.loading && t.loaded_dir.is_none());
-    let panes = t.cols_left.iter().chain(t.col_right.as_ref()).filter(|p| p.req != 0 || p.waiting).filter_map(|p| p.since);
+    let since = crate::panes::shown(app).map(|k| &app.tabs[k]).flat_map(|t| {
+        let columns = t.cols_left.iter().chain(t.col_right.as_ref()).filter(|p| p.req != 0 || p.waiting).filter_map(|p| p.since);
+        t.since.filter(|_| t.loading && t.loaded_dir.is_none()).into_iter().chain(columns)
+    });
     let steps = [SHOW_WAIT, Duration::from_secs(3), Duration::from_secs(20)];
-    let next = since.into_iter().chain(panes).filter_map(|s| steps.iter().find_map(|d| d.checked_sub(s.elapsed()))).min();
+    let next = since.filter_map(|s| steps.iter().find_map(|d| d.checked_sub(s.elapsed()))).min();
     if let Some(d) = next {
         unsafe {
             SetTimer(Some(app.hwnd), TIMER_WAIT, d.as_millis() as u32 + 30, None);
@@ -274,6 +314,73 @@ pub fn arm_waiting(app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every folder on screen is watched once, and a change reaches each pane that shows it.
+    #[test]
+    fn both_panes_follow_their_folders() {
+        use crate::app::Loc;
+        let (mut app, d) = crate::panes::tests::real("watch");
+        // A window for messages only, this test's own.
+        app.hwnd = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.unwrap();
+        let hwnd = app.hwnd.0 as isize;
+        app.offscreen = false;
+        let dirs = || WATCHES.with(|v| v.borrow().iter().filter(|(h, _)| *h == hwnd).map(|(_, w)| w.place.as_ref().map_or_else(|| w.dir.file_name().unwrap().to_string_lossy().into_owned(), |_| "::".into())).collect::<Vec<_>>());
+        let id_of = |dir: &Path| WATCHES.with(|v| v.borrow().iter().find(|(h, w)| *h == hwnd && w.dir == dir).unwrap().1.id);
+        let told = |app: &App| [0, 1].map(|k| app.tabs[k].changed.is_some());
+        watch_current(&mut app).wait();
+        assert_eq!(dirs(), ["a", "b"]);
+        let (a, b) = (id_of(&d.join("a")), id_of(&d.join("b")));
+        watch_told(&mut app, b, false);
+        assert_eq!(told(&app), [false, true]);
+        watch_told(&mut app, a, false);
+        assert_eq!(told(&app), [true, true]);
+        // A real change arrives under the same number.
+        std::fs::write(d.join("b").join("new.txt"), "x").unwrap();
+        let (mut msg, start) = (MSG::default(), Instant::now());
+        while !unsafe { PeekMessageW(&mut msg, Some(app.hwnd), WM_APP_FS, WM_APP_FS, PM_REMOVE) }.as_bool() {
+            assert!(start.elapsed() < Duration::from_secs(20), "no change came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((msg.wParam.0, msg.lParam.0), (b, 0));
+        // The same folder twice.
+        app.tabs.iter_mut().for_each(|t| t.changed = None);
+        app.tabs[1].loc = Loc::Folder(d.join("a"));
+        watch_current(&mut app);
+        assert_eq!(dirs(), ["a"]);
+        watch_told(&mut app, a, false);
+        assert_eq!(told(&app), [true, true]);
+        // A folder that is a column in the other pane: its list and the column both follow.
+        app.tabs.iter_mut().for_each(|t| t.changed = None);
+        app.tabs[0].view = crate::app::View::Columns;
+        app.tabs[1].loc = Loc::Folder(d.join("b"));
+        app.tabs[0].sel = crate::sel::Selection::new(app.tabs[0].entries.len());
+        let mut column = crate::views::Pane::new(d.join("b"));
+        (column.due, column.since) = (false, None);
+        app.tabs[0].col_right = Some(column);
+        watch_current(&mut app);
+        assert_eq!(dirs(), ["a", "b"]);
+        watch_told(&mut app, id_of(&d.join("b")), false);
+        assert_eq!((told(&app), app.tabs[0].col_right.as_ref().unwrap().due), ([false, true], true));
+        // A place of the shell beside a folder: neither stops the other's watch.
+        (app.tabs[0].col_right, app.tabs[1].changed) = (None, None);
+        let id = crate::shellns::ShellId::parse(&d.join("b").to_string_lossy()).unwrap();
+        app.tabs[1].loc = Loc::Shell { id, name: "b".into() };
+        for _ in 0..2 {
+            watch_current(&mut app);
+            assert_eq!(dirs(), ["a", "::"]);
+        }
+        watch_told(&mut app, 12345, true);
+        assert_eq!(told(&app), [false, true]);
+        // An older message of the shell's carries a number too, but only its kind counts.
+        app.tabs[1].changed = None;
+        watch_told(&mut app, a, false);
+        assert_eq!(told(&app), [true, false]);
+        stop_watch(app.hwnd);
+        assert!(dirs().is_empty());
+        let _ = unsafe { DestroyWindow(app.hwnd) };
+        app.hwnd = HWND::default();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn a_steady_stream_of_changes_is_still_listed() {

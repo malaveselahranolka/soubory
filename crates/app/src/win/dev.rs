@@ -137,14 +137,14 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         let field: Vec<String> = field.into_iter().map(|(k, h)| format!("{k}{}={:?}", if h == focus { "*" } else { "" }, edit_text(h))).collect();
         *log += &format!(
             "ui tab {}/{} {:?} hist {}{} n={} fields [{}] note {:?} bar {:?} list {} first {:?}\n",
-            app.cur + 1,
-            app.tabs.len(),
+            crate::panes::slot(&app.tabs, app.cur) + 1,
+            crate::panes::count(&app.tabs),
             app.tab().loc,
             if app.tab().hist.can_back() { "<" } else { "" },
             if app.tab().hist.can_forward() { ">" } else { "" },
             app.tab().entries.len(),
             field.join(" "),
-            crate::address::waiting(app).or_else(|| app.status_note.as_ref().map(|n| n.text.clone())),
+            crate::address::waiting(app, app.cur).or_else(|| app.status_note.as_ref().map(|n| n.text.clone())),
             crate::search::status(app),
             app.suggest.is_some(),
             app.tab().entries.iter().take(3).map(|e| e.name.as_str()).collect::<Vec<_>>()

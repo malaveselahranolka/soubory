@@ -44,7 +44,7 @@ pub fn items(app: &mut App, idx: &[usize], new_tab: bool) {
         act(app, items.into_iter().map(resolve).collect(), tabs);
         return;
     }
-    let from = app.tab().loc.clone();
+    let (id, from) = (app.tab().id, app.tab().loc.clone());
     let mount = items.iter().any(|i| matches!(i, Item::Ask(p) if is_image(p)));
     if mount {
         app.note("Připojuje se obraz disku…");
@@ -57,8 +57,14 @@ pub fn items(app: &mut App, idx: &[usize], new_tab: bool) {
                 app.status_note = None;
             }
             // The user went on in the meantime: programs still start, places no longer interest.
-            let here = app.tab().loc == from;
-            act(app, what.into_iter().filter(|w| here || !matches!(w, What::Place(_))).collect(), tabs);
+            // One opens in the pane it was asked for in, though the user may be in the other now.
+            let (places, rest): (Vec<What>, Vec<What>) = what.into_iter().partition(|w| matches!(w, What::Place(_)));
+            match crate::panes::still(app, id, &from) {
+                Some(k) if !tabs => crate::panes::with_pane(app, k, |app| act(app, places, tabs)),
+                Some(_) => act(app, places, tabs),
+                None => {}
+            }
+            act(app, rest, tabs);
         },
     );
 }
@@ -182,13 +188,16 @@ pub fn as_folder(p: &Path) -> Option<Loc> {
 
 /// "Procházet jako složku": an archive opens in fm whatever program its type belongs to.
 pub fn browse(app: &mut App, p: PathBuf) {
-    let from = app.tab().loc.clone();
+    let (id, from) = (app.tab().id, app.tab().loc.clone());
     crate::bg::run(
         app,
         move || as_folder(&p),
         move |app, loc| match loc {
-            Some(l) if app.tab().loc == from => app.go(l),
-            Some(_) => {}
+            Some(l) => {
+                if let Some(k) = crate::panes::still(app, id, &from) {
+                    crate::panes::with_pane(app, k, |app| app.go(l));
+                }
+            }
             None => app.fail("Windows tento archiv neumí otevřít jako složku."),
         },
     );

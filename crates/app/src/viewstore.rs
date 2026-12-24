@@ -423,8 +423,10 @@ fn follow(app: &mut App) {
         enter(t, false);
         t.stale |= k != cur;
     }
-    crate::views::reset_columns(app);
-    app.tab_mut().scroll = 0.0;
+    crate::panes::each_shown(app, |app| {
+        crate::views::reset_columns(app);
+        app.tab_mut().scroll = 0.0;
+    });
     app.reload(None);
     app.invalidate();
 }

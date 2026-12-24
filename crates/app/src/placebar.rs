@@ -204,8 +204,12 @@ pub fn empty_bin(app: &mut App) {
         |app, any| {
             if !any {
                 app.note("Koš je prázdný.");
-            } else if matches!(&app.tab().loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)) {
-                app.reload(None);
+            } else {
+                crate::panes::each_shown(app, |app| {
+                    if matches!(&app.tab().loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)) {
+                        app.reload(None);
+                    }
+                });
             }
         },
     );
@@ -269,9 +273,11 @@ fn sign_in(app: &mut App, p: &Path, ask: bool) {
         move |app, code| match code {
             // The sidebar has it as a connected drive again.
             0 if again => crate::win::check_drives(),
-            0 if app.tab().loc == here => app.reload(None),
+            0 => {
+                crate::panes::showing(app, &here, |app| app.reload(None));
+            }
             // The user closed the dialog.
-            0 | 1223 => {}
+            1223 => {}
             1219 => app.fail("K tomuto serveru už jste připojeni pod jiným jménem. Nejdřív to připojení odpojte."),
             _ if ask || again => app.fail(&format!("Připojení se nepodařilo: {}.", crate::app::io_reason(&std::io::Error::from_raw_os_error(code as i32)))),
             _ => {}
@@ -305,9 +311,11 @@ fn open_elevated(app: &App, p: &Path) {
 
 /// Drives came or went: a locked or disconnected one may be open now.
 pub fn drives_changed(app: &mut App) {
-    if error(app).is_some_and(|e| e.0.as_os_str().to_string_lossy().get(1..2) == Some(":")) {
-        app.reload(None);
-    }
+    crate::panes::each_shown(app, |app| {
+        if error(app).is_some_and(|e| e.0.as_os_str().to_string_lossy().get(1..2) == Some(":")) {
+            app.reload(None);
+        }
+    });
 }
 
 #[cfg(test)]

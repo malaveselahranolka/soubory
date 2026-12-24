@@ -69,6 +69,10 @@ pub struct Layout {
     pub body: Rect,
     pub status: Rect,
     pub preview: Option<Rect>,
+    /// This pane, from the tab strip down over its bottom bar; the preview is beside it.
+    pub pane: Rect,
+    /// The handle between two panes, over the line in its middle.
+    pub divider: Option<Rect>,
     /// The picker's bottom bar, under the sidebar and the card.
     pub pick: Option<Rect>,
 }
@@ -101,6 +105,11 @@ pub const CONTENT_MIN: f32 = 392.0;
 pub const WIN_MIN: (f32, f32) = (420.0, 320.0);
 /// What the title keeps before the toolbar folds further.
 const TITLE_MIN: f32 = 80.0;
+/// The narrowest of two panes: a window over half of a 1920 px screen at 125 % holds both beside
+/// the sidebar, in both looks.
+pub const PANE_MIN: f32 = 260.0;
+/// The divider's width for the pointer; to see, it is a hairline.
+const DIVIDER_W: f32 = 7.0;
 
 /// Space around the glass look's panels, and their corners.
 pub const GAP: f32 = 8.0;
@@ -193,20 +202,8 @@ pub fn compute(i: &LayoutIn) -> Layout {
         inner = inner.cut_right(pw);
         p
     });
-    let scope = if i.scope {
-        let s = inner.top(SCOPE_H);
-        inner = inner.cut_top(SCOPE_H);
-        Some(s)
-    } else {
-        None
-    };
-    let header = if i.header {
-        let h = inner.top(HEADER_H);
-        inner = inner.cut_top(HEADER_H);
-        Some(h)
-    } else {
-        None
-    };
+    let pane = Rect::new(inner.x, inner.y, inner.w, inner.h + STATUS_H);
+    let (scope, header, body) = stack(inner, i.scope, i.header);
     Layout {
         size: (i.w, i.h),
         toolbar,
@@ -228,11 +225,50 @@ pub fn compute(i: &LayoutIn) -> Layout {
         tabs,
         scope,
         header,
-        body: inner,
+        body,
         status,
         preview,
+        pane,
+        divider: None,
         pick,
     }
+}
+
+/// The bar above the list, the headers and what is left for the list.
+fn stack(mut inner: Rect, scope: bool, header: bool) -> (Option<Rect>, Option<Rect>, Rect) {
+    let mut cut = |on: bool, h: f32| {
+        on.then(|| {
+            let r = inner.top(h);
+            inner = inner.cut_top(h);
+            r
+        })
+    };
+    let (scope, header) = (cut(scope, SCOPE_H), cut(header, HEADER_H));
+    (scope, header, inner)
+}
+
+/// Both halves of a divided card. `i` says which bars the left one has, `right` the other's (above
+/// the list, headers); `share` is the left one's part of the width. The preview goes before a pane
+/// does. None: the window has no room for two.
+pub fn compute_two(i: &LayoutIn, right: (bool, bool), share: f32) -> Option<[Layout; 2]> {
+    let room = |preview| Some(compute(&LayoutIn { scope: false, header: false, preview, ..*i })).filter(|l| l.body.w >= 2.0 * PANE_MIN + 1.0);
+    let l = room(i.preview).or_else(|| room(None))?;
+    let (area, w) = (l.body, l.body.w - 1.0);
+    let x = area.x + (w * share).round().clamp(PANE_MIN, w - PANE_MIN);
+    let half = |x0: f32, x1: f32, end: f32, bars: (bool, bool)| {
+        let (scope, header, body) = stack(Rect::new(x0, area.y, x1 - x0, area.h), bars.0, bars.1);
+        Layout {
+            pane: Rect::new(x0, area.y, x1 - x0, area.h + STATUS_H),
+            scope,
+            header,
+            body,
+            // The right one's goes on under the preview.
+            status: Rect::new(x0, l.status.y, end - x0, STATUS_H),
+            divider: Some(Rect::new(x + 0.5 - DIVIDER_W / 2.0, area.y, DIVIDER_W, area.h + STATUS_H)),
+            ..l.clone()
+        }
+    };
+    Some([half(area.x, x, x, (i.scope, i.header)), half(x + 1.0, area.r(), l.status.r(), right)])
 }
 
 /// A list column is what the list can be sorted by (columns.rs).
@@ -348,6 +384,41 @@ mod tests {
         // The usual window keeps every control where it was.
         let l = compute(&LayoutIn { w: 1100.0, h: 700.0, sidebar: Some(208.0), search_open: false, caption_w: 138.0, top: 0.0, tabs: false, scope: false, header: true, preview: None, pick: false, up: false, glass: false });
         assert_eq!((l.back.x, l.title.x, l.views[0].x, l.more.x, l.search.x, l.search.w), (216.0, 290.0, 554.0, 690.0, 730.0, 220.0));
+    }
+
+    /// Two panes at every width: both keep their minimum, nothing overlaps, and the preview goes
+    /// before a pane does. A window over half of a 1920 px screen at 125 % holds them in both looks.
+    #[test]
+    fn two_panes_share_the_card_or_do_not_open() {
+        for w in (WIN_MIN.0 as i32..=2400).map(|w| w as f32) {
+            for (side, glass, preview) in [None, Some(208.0), Some(320.0f32)].into_iter().flat_map(|s| (0..4).map(move |k| (s, k & 1 != 0, k & 2 != 0))) {
+                let sidebar = side.map(|s| s.min((w - CONTENT_MIN).max(SIDEBAR_MIN)));
+                let i = |scope, header| LayoutIn { w, h: 700.0, sidebar, search_open: false, caption_w: 138.0, top: 0.0, tabs: true, scope, header, preview: (preview && w > 900.0).then_some(280.0), pick: false, up: false, glass };
+                let one = compute(&i(true, true));
+                let at = format!("{w} {side:?} glass {glass} preview {preview}");
+                let room = one.card.w >= 521.0;
+                assert_eq!(room, compute_two(&i(true, true), (false, true), 0.5).is_some(), "{at}");
+                if w >= 768.0 && side.unwrap_or(0.0) <= 208.0 {
+                    assert!(room, "{at}");
+                }
+                for share in [0.0, 0.3, 0.5, 0.9, 1.0] {
+                    let Some([l, r]) = compute_two(&i(true, true), (false, true), share) else { continue };
+                    assert!(l.pane.w >= PANE_MIN - 0.01 && r.pane.w >= PANE_MIN - 0.01, "{at} {share}");
+                    assert_eq!((l.pane.x, l.status.x), (one.card.x, one.card.x), "{at}");
+                    assert!((r.pane.x - l.pane.r() - 1.0).abs() < 0.01 && (r.status.x - l.status.r() - 1.0).abs() < 0.01, "{at}");
+                    let end = r.preview.map_or(one.card.r(), |p| p.x);
+                    assert!((r.pane.r() - end).abs() < 0.01 && (r.status.r() - one.card.r()).abs() < 0.01, "{at}");
+                    assert_eq!(r.preview.is_some(), one.preview.is_some() && one.card.w - 280.0 >= 521.0, "{at}");
+                    // The line is in the middle of the handle, between the two.
+                    assert!((l.divider.unwrap().cx() - l.pane.r() - 0.5).abs() < 0.01 && l.divider == r.divider, "{at}");
+                    assert_eq!((l.scope.is_some(), r.scope, r.header.unwrap().y), (true, None, r.pane.y), "{at}");
+                    for h in [&l, &r] {
+                        assert_eq!((h.body.x, h.body.w, h.status.y), (h.pane.x, h.pane.w, one.status.y), "{at}");
+                        assert!((h.body.b() - h.status.y).abs() < 0.01 && (h.pane.b() - h.status.b()).abs() < 0.01, "{at}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

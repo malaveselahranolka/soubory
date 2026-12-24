@@ -487,9 +487,7 @@ fn copy(app: &App, ids: Vec<ShellId>, cut: bool) {
 pub fn relist(app: &App) -> crate::bg::Reply<Option<String>> {
     let from = app.tab().loc.clone();
     crate::bg::reply(app, move |app, select: Option<String>| {
-        if app.tab().loc == from {
-            app.reload(select.as_deref());
-        }
+        crate::panes::showing(app, &from, |app| app.reload(select.as_deref()));
     })
 }
 
@@ -554,9 +552,7 @@ pub fn new_folder(app: &mut App) -> bool {
                 return;
             };
             crate::undo::barrier("vytvoření složky");
-            if app.tab().loc == from {
-                app.reload(Some(&made));
-            }
+            crate::panes::showing(app, &from, |app| app.reload(Some(&made)));
         },
     );
     true
@@ -602,9 +598,7 @@ pub fn rename(app: &mut App, i: usize, name: &str) -> bool {
             Ok(_) if drive => crate::win::check_drives(),
             Ok(name) => {
                 crate::undo::barrier("přejmenování");
-                if app.tab().loc == from {
-                    app.reload(Some(&name));
-                }
+                crate::panes::showing(app, &from, |app| app.reload(Some(&name)));
             }
             // The user said no to Windows' own question.
             Err(e) if e.code().0 as u32 == 0x8007_04C7 || e.code() == E_ABORT => {}
@@ -686,18 +680,19 @@ pub fn message(app: &mut App, l: LPARAM) {
 }
 
 fn finish(app: &mut App, listed: Listed) {
-    // Hidden tabs showing this place list again when shown (the reply goes to the shown tab).
-    let cur = app.cur;
+    // Hidden tabs showing this place list again when shown (the reply goes to the pane that asked).
+    let shown: Vec<usize> = crate::panes::shown(app).collect();
+    let its = |t: &crate::app::Tab| matches!(&t.loc, Loc::Shell { id, .. } if *id == listed.id);
     for (k, t) in app.tabs.iter_mut().enumerate() {
-        if k != cur && matches!(&t.loc, Loc::Shell { id, .. } if *id == listed.id) {
-            t.stale = true;
-        }
+        t.stale |= !shown.contains(&k) && its(t);
     }
     // An older listing may take longer than the one after it: what it read is gone by now.
-    let wanted = app.tab().shell_req == listed.req && matches!(&app.tab().loc, Loc::Shell { id, .. } if *id == listed.id);
-    if !wanted {
-        return;
+    if let Some(k) = shown.into_iter().find(|&k| app.tabs[k].shell_req == listed.req && its(&app.tabs[k])) {
+        crate::panes::with_pane(app, k, |app| take(app, listed));
     }
+}
+
+fn take(app: &mut App, listed: Listed) {
     // Not under a press or band (their rows would change): flush_deferred lists again.
     if app.busy() {
         app.tab_mut().stale = true;
@@ -828,6 +823,28 @@ pub fn icon_index(id: &ShellId) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both panes show the same shell place, each with a listing of its own under way.
+    #[test]
+    fn a_place_goes_to_the_pane_that_asked() {
+        let (mut app, d) = crate::panes::tests::real("place");
+        let id = ShellId::parse(&d.join("b").to_string_lossy()).unwrap();
+        for (k, req) in [(0, 900_001), (1, 900_002)] {
+            app.tabs[k].loc = Loc::Shell { id: id.clone(), name: "b".into() };
+            app.tabs[k].shell_req = req;
+        }
+        app.relayout();
+        let entries = |n| crate::fsys::list_dir(&d.join("b"), false).unwrap().into_iter().take(n).collect::<Vec<_>>();
+        let rows = |app: &App| [0, 1].map(|k| app.tabs[k].entries.len());
+        finish(&mut app, Listed { id: id.clone(), req: 900_002, result: Ok(entries(2)) });
+        assert_eq!((rows(&app), app.cur), ([3, 2], 0));
+        finish(&mut app, Listed { id: id.clone(), req: 900_001, result: Ok(entries(1)) });
+        assert_eq!(rows(&app), [1, 2]);
+        // An older one is nobody's.
+        finish(&mut app, Listed { id, req: 900_000, result: Ok(Vec::new()) });
+        assert_eq!(rows(&app), [1, 2]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     /// Out of an archive and into it, the way Ctrl+C and Ctrl+V go (without the clipboard).
     #[test]

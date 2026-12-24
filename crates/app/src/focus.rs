@@ -1,10 +1,12 @@
 //! The keyboard outside the list: Tab goes round the window's parts (list, path bar, progress of
 //! file operations and its open panel, sidebar, toolbar, search, tabs, the place's bar, column headers), F6 only between the four big ones
 //! (list, address, sidebar, search). Arrows move inside a part, Enter or Space does what a click
-//! would. The part in focus is `Focus::Bar`, a click target.
+//! would. The part in focus is `Focus::Bar`, a click target. With two panes both lists are on the
+//! way: for Tab the one in use first, for F6 the left one.
 use crate::app::{App, Focus, Hit};
 use crate::geom::Rect;
 use crate::gfx::Canvas;
+use crate::panes;
 use crate::sidebar::Row;
 use crate::theme::Theme;
 use windows::Win32::Foundation::POINT;
@@ -29,10 +31,11 @@ fn parts(app: &App) -> Vec<Vec<Hit>> {
     bar.extend((0..4).map(Hit::View).chain([Hit::ViewMenu, Hit::More]).filter(|h| rect(app, *h).is_some()));
     v.push(bar);
     v.push(vec![Hit::Search]);
-    v.push(if l.tabs.is_some() { (0..app.tabs.len()).map(Hit::Tab).collect() } else { Vec::new() });
+    v.push(if l.tabs.is_some() { panes::starts(&app.tabs).map(Hit::Tab).collect() } else { Vec::new() });
     v.push(if l.scope.is_some() { (0..app.scope_rects.borrow().len()).map(Hit::Scope).collect() } else { Vec::new() });
     v.push(if l.header.is_some() { crate::columns::shown(app).into_iter().map(|c| Hit::Header(c.0)).collect() } else { Vec::new() });
     v.push(if l.pick.is_some() { crate::pick::buttons(app).into_iter().filter(|&k| crate::pick::button_enabled(app, k)).map(Hit::Pick).collect() } else { Vec::new() });
+    v.push(l.divider.map(|_| Hit::PaneResize).into_iter().collect());
     v.retain(|p| !p.is_empty());
     v
 }
@@ -57,45 +60,58 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
         Hit::Pick(k) => crate::pick::button_rect(app, k),
         Hit::Progress => crate::progress::view::strip_rect(app),
         Hit::ProgressBtn(id, what) => crate::progress::view::button_rect(app, id, what),
+        Hit::PaneResize => l.divider,
         _ => None,
     }
 }
 
 /// Tab from where the focus is; `back` with Shift.
 pub fn next(app: &mut App, back: bool) {
-    go_round(app, back, parts(app));
+    let mut lists: Vec<usize> = panes::shown(app).collect();
+    // The way goes on past the list Tab came to from the other one, not back to that.
+    if app.side.second {
+        lists.reverse();
+    }
+    let second = lists.get(1).copied();
+    go_round(app, back, lists, parts(app));
+    app.side.second = second == Some(app.cur);
 }
 
-/// F6: the address opens for typing at once, the other parts as with Tab.
+/// F6: the address opens for typing at once, the other parts as with Tab. In a window too narrow
+/// for two panes this is the way to the hidden one.
 pub fn next_area(app: &mut App, back: bool) {
     let mut v = parts(app);
     v.retain(|p| matches!(p[0], Hit::SideRow(_) | Hit::Search));
     v.insert(0, vec![Hit::PathBar]);
-    go_round(app, back, v);
+    go_round(app, back, panes::card(&app.tabs, app.cur).collect(), v);
 }
 
-fn go_round(app: &mut App, back: bool, parts: Vec<Vec<Hit>>) {
-    let n = parts.len();
-    // 0 is the list, k + 1 the part k.
+/// The lists come first, then the parts.
+fn go_round(app: &mut App, back: bool, lists: Vec<usize>, parts: Vec<Vec<Hit>>) {
+    let n = lists.len() + parts.len();
     let path = |h: &Hit| matches!(h, Hit::PathBar | Hit::Crumb(_));
-    let now = match app.focus {
-        _ if crate::win::path_editing(app) => parts.iter().position(|p| path(&p[0])).map_or(0, |k| k + 1),
-        Focus::Content => 0,
-        Focus::Search => parts.iter().position(|p| p[0] == Hit::Search).map_or(0, |k| k + 1),
-        Focus::Bar(h) => parts.iter().position(|p| p.contains(&h) || path(&p[0]) && path(&h)).map_or(0, |k| k + 1),
+    let part = match app.focus {
+        _ if crate::win::path_editing(app) => parts.iter().position(|p| path(&p[0])),
+        Focus::Content => None,
+        Focus::Search => parts.iter().position(|p| p[0] == Hit::Search),
+        Focus::Bar(h) => parts.iter().position(|p| p.contains(&h) || path(&p[0]) && path(&h)),
     };
-    let to = if back { (now + n) % (n + 1) } else { (now + 1) % (n + 1) };
-    if to == 0 {
+    let now = part.map_or_else(|| lists.iter().position(|&k| k == app.cur).unwrap_or(0), |k| lists.len() + k);
+    let to = if back { (now + n - 1) % n } else { (now + 1) % n };
+    if let Some(&k) = lists.get(to) {
+        if k != app.cur {
+            panes::activate(app);
+        }
         return content(app);
     }
-    let p = &parts[to - 1];
+    let p = &parts[to - lists.len()];
     let tab = app.tab();
     // Start at what is shown: the open place, the last folder of the path, the current tab.
     let h = match p[0] {
         Hit::Search => return crate::win::focus_search(app),
         Hit::PathBar => return crate::win::go_to_folder(app),
         Hit::Crumb(_) => p[p.len() - 1],
-        Hit::Tab(_) => Hit::Tab(app.cur),
+        Hit::Tab(_) => Hit::Tab(crate::panes::start(&app.tabs, app.cur)),
         Hit::SideRow(_) => p
             .iter()
             .copied()
@@ -171,6 +187,14 @@ pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
     };
     if !ctrl && !alt && crate::tree::keys(app, h, vk) {
         return true;
+    }
+    if h == Hit::PaneResize && !ctrl && !alt {
+        match vk {
+            VK_LEFT => panes::move_share(app, Some(-0.05)),
+            VK_RIGHT => panes::move_share(app, Some(0.05)),
+            VK_HOME => panes::move_share(app, None),
+            _ => {}
+        }
     }
     let step = match vk {
         VK_UP | VK_LEFT => -1isize,

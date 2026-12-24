@@ -2,6 +2,7 @@
 //! capture. `fm --render out.png --path C:\x [--w 1100 --h 700 --scale 1.5 --text 1.5 --theme dark
 //! --view icons --select 0,2 --hover 3 --tabs 2 --kb --inactive --nosidebar --preview
 //! --tree Projekty,Web --pick [--ok Nahrát] --settings 1 --palette --up
+//! --split D:\y --split-active left --split-view list --split-select 1
 //! --progress run:42,prepare,pause,wait,ask,windows,cancel,open]`
 //! `--usage C:\x [--usage-files]` or `--usage-demo folders|files|measuring`: what takes up space.
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.
@@ -94,14 +95,15 @@ pub fn cli(args: &[String]) -> i32 {
         app.theme = app.theme.glassy(clarity);
         app.relayout();
     }
+    let view = |v: &str| match v {
+        "icons" => View::Icons,
+        "columns" => View::Columns,
+        "gallery" => View::Gallery,
+        "tiles" => View::Tiles,
+        _ => View::List,
+    };
     if let Some(v) = arg(args, "--view") {
-        app.tab_mut().view = match v {
-            "icons" => View::Icons,
-            "columns" => View::Columns,
-            "gallery" => View::Gallery,
-            "tiles" => View::Tiles,
-            _ => View::List,
-        };
+        app.tab_mut().view = view(v);
     }
     app.side_pref = !args.iter().any(|a| a == "--nosidebar");
     app.preview_on = args.iter().any(|a| a == "--preview");
@@ -154,12 +156,33 @@ pub fn cli(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--palette") {
         crate::palette::open(&mut app);
     }
-    if let Some(sel) = arg(args, "--select") {
-        for i in sel.split(',').filter_map(|v| v.parse::<usize>().ok()) {
+    let select = |app: &mut App, sel: Option<&str>| {
+        for i in sel.unwrap_or_default().split(',').filter_map(|v| v.parse::<usize>().ok()) {
             if i < app.tab().entries.len() {
                 app.tab_mut().sel.toggle(i);
             }
         }
+    };
+    // Two panes: what the other switches say goes to the left one, `--split-…` to the right one.
+    if let Some(p) = arg(args, "--split") {
+        select(&mut app, arg(args, "--select"));
+        app.prefs.split = arg(args, "--split-share").and_then(|v| v.parse().ok()).unwrap_or(0.5);
+        crate::panes::open(&mut app, Loc::Folder(PathBuf::from(p)));
+        crate::panes::activate(&mut app);
+        app.tab_mut().view = view(arg(args, "--split-view").or(arg(args, "--view")).unwrap_or(""));
+        app.relayout();
+        select(&mut app, arg(args, "--split-select"));
+        crate::views::sync_columns(&mut app);
+        if arg(args, "--split-active") == Some("left") {
+            crate::panes::activate(&mut app);
+        }
+        match arg(args, "--split-hover") {
+            Some("line") => app.hover = Hit::PaneResize,
+            Some("close") => app.hover = Hit::PaneClose(app.tab().right as usize),
+            _ => {}
+        }
+    } else {
+        select(&mut app, arg(args, "--select"));
     }
     if args.iter().any(|a| a == "--cut") {
         crate::shell::set_cut(&app.tab().selected_paths());
@@ -210,6 +233,7 @@ pub fn cli(args: &[String]) -> i32 {
         app.relayout();
     }
     app.bars.forced = args.iter().any(|a| a == "--bars");
+    app.side.bars.forced = app.bars.forced;
     if let Some(a) = arg(args, "--bar-hover") {
         use crate::scroll::Area;
         app.hover = Hit::Scroll(match a {

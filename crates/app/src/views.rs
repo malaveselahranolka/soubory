@@ -6,7 +6,7 @@ use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
 use crate::layout::{COL_W, INSET, row_h};
 use crate::sel::Selection;
-use crate::theme::{Color, Mode, Theme};
+use crate::theme::{Color, Theme};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,7 @@ pub struct Pane {
 }
 
 impl Pane {
-    fn new(dir: PathBuf) -> Pane {
+    pub fn new(dir: PathBuf) -> Pane {
         Pane { dir, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, took: Duration::ZERO, want: None }
     }
 
@@ -85,8 +85,7 @@ fn panes_mut(t: &mut crate::app::Tab) -> impl Iterator<Item = &mut Pane> {
 }
 
 /// Folders of the columns beside the active one, for the watch.
-pub fn pane_dirs(app: &App) -> Vec<PathBuf> {
-    let t = app.tab();
+pub fn pane_dirs(t: &crate::app::Tab) -> Vec<PathBuf> {
     t.cols_left.iter().chain(t.col_right.as_ref()).filter(|p| !(p.due && p.since.is_some())).map(|p| p.dir.clone()).collect()
 }
 
@@ -151,18 +150,18 @@ fn finish_pane(app: &mut App, dir: &Path, res: std::io::Result<Vec<Entry>>) {
 
 /// A listing no tab asked for: a column's.
 pub fn pane_listed(app: &mut App, listed: fsys::DirListed) {
-    let cur = app.cur;
+    let shown: Vec<usize> = crate::panes::shown(app).collect();
     for (k, t) in app.tabs.iter_mut().enumerate() {
         let Some(p) = panes_mut(t).find(|p| p.req != 0 && p.req == listed.id) else { continue };
         p.req = 0;
         p.took = listed.took;
-        if k != cur {
+        if !shown.contains(&k) {
             // Listed again when its tab is shown (refresh_columns).
             p.due = true;
             return;
         }
         let (dir, due, took) = (p.dir.clone(), p.due, p.took);
-        finish_pane(app, &dir, listed.result);
+        crate::panes::with_pane(app, k, |app| finish_pane(app, &dir, listed.result));
         if due {
             // It changed while it was being read.
             arm_panes(app, PANE_QUIET.max(took * 4));
@@ -172,7 +171,7 @@ pub fn pane_listed(app: &mut App, listed: fsys::DirListed) {
     }
 }
 
-/// A column's folder changed on disk (WM_APP_PANE).
+/// A column's folder changed on disk (win/watch.rs).
 pub fn pane_changed(app: &mut App, dir: &Path) {
     let Some(p) = panes_mut(app.tab_mut()).find(|p| p.dir == dir) else { return };
     let (first, after) = (!p.due, PANE_QUIET.max(p.took * 4));
@@ -191,6 +190,7 @@ pub fn refresh_columns(app: &mut App) {
 
 /// The tab goes to another window, which gets no answer to what this one asked.
 pub fn forget_requests(t: &mut crate::app::Tab) {
+    t.changed = None;
     panes_mut(t).for_each(|p| (p.req, p.waiting, p.due) = (0, false, true));
 }
 
@@ -207,7 +207,16 @@ pub fn panes_answered(app: &mut App) {
     load_panes(app);
 }
 
-const PREVIEW_MIN: f32 = 300.0;
+/// The room the preview beside the active column takes at least. With two panes it is content with
+/// less, and where not even that is left there is none instead of a cut strip of it.
+fn preview_min(app: &App) -> f32 {
+    const PANES: f32 = 200.0;
+    match app.lay.body.w - COL_W {
+        _ if !crate::panes::both(app) => 300.0,
+        w if w < PANES => 0.0,
+        _ => PANES,
+    }
+}
 
 // ---- column geometry ------------------------------------------------------------------------------------
 
@@ -226,7 +235,7 @@ pub fn column_height(n: usize) -> f32 {
 
 /// All columns side by side, with the one right of the active column (or the preview there).
 pub fn columns_width(app: &App) -> f32 {
-    let right = if app.tab().col_right.is_some() { COL_W } else { PREVIEW_MIN };
+    let right = if app.tab().col_right.is_some() { COL_W } else { preview_min(app) };
     (active_index(app) + 1) as f32 * COL_W + right
 }
 
@@ -250,7 +259,7 @@ pub fn reveal_columns(app: &mut App) {
 fn preview_w(app: &App) -> f32 {
     let b = app.lay.body;
     let used = col_x(app, active_index(app)) + COL_W - b.x;
-    (b.w - used).max(PREVIEW_MIN)
+    (b.w - used).max(preview_min(app))
 }
 
 /// After the selection in the active column changed: show the selected folder's contents (or the
@@ -497,10 +506,6 @@ pub fn column_click(app: &mut App, k: usize, row: Option<usize>) {
 
 // ---- column painting --------------------------------------------------------------------------------------
 
-fn sel_colors(app: &App, t: &Theme) -> (Color, Color) {
-    if (app.active && app.focus == Focus::Content) || t.mode == Mode::HighContrast { (t.accent, t.on_accent) } else { (t.sel_inactive, t.ink) }
-}
-
 pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
     let b = app.lay.body;
     let active = active_index(app);
@@ -524,14 +529,14 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             let path = e.path_in(&dir);
             let mask = crate::tags::mask(&path);
             let dim = crate::shell::dim(&e, || path.clone());
-            column_row(app, c, t, r, &e, idx, mask, dim, if selected { Some((t.sel_inactive, t.ink)) } else { None });
+            column_row(app, c, t, r, &e, idx, mask, dim, selected.then(|| crate::paint::quiet(app, t)));
             crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
         }
         c.vline(x + COL_W, b.y, b.b(), t.edge);
     }
     // Active column.
     let x = col_x(app, active);
-    let (sel_fill, sel_ink) = sel_colors(app, t);
+    let look = crate::paint::picked(app, t);
     let n = app.tab().entries.len();
     let renaming = crate::win::renaming_index(app);
     if n == 0 {
@@ -556,7 +561,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
         let path = e.path_in(&dir);
         let mask = crate::tags::mask(&path);
         let dim = crate::shell::dim(&e2, || path.clone());
-        column_row(app, c, t, r, &e2, idx, mask, dim, selected.then_some((sel_fill, sel_ink)));
+        column_row(app, c, t, r, &e2, idx, mask, dim, selected.then_some(look));
         crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
     }
     c.vline(x + COL_W, b.y, b.b(), t.edge);
@@ -580,7 +585,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
         }
         c.vline(rx + COL_W, b.y, b.b(), t.edge);
-    } else if let Some(f) = app.tab().sel.focus.filter(|&f| app.tab().sel.count() == 1 && app.tab().sel.is(f)) {
+    } else if let Some(f) = app.tab().sel.focus.filter(|&f| app.tab().sel.count() == 1 && app.tab().sel.is(f) && preview_min(app) > 0.0) {
         let e = app.tab().entries[f].clone();
         let path = app.tab().path_of(f);
         let r = Rect::new(rx, b.y, preview_w(app).max(b.r() - rx), b.h);
@@ -642,19 +647,18 @@ fn row_icon(r: Rect) -> Rect {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon: Result<crate::fileicons::Own, i32>, tags: u8, (dim, faint): (f32, f32), sel: Option<(Color, Color)>) {
+fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon: Result<crate::fileicons::Own, i32>, tags: u8, (dim, faint): (f32, f32), sel: Option<crate::paint::Picked>) {
     let cap = r.inset(INSET / 2.0, 1.0);
     let (ink, bg) = match sel {
-        Some((fill, ink)) => {
-            c.round(cap, 6.0, fill);
-            (ink, fill)
+        Some(s) => {
+            s.draw(c, cap, 6.0);
+            (s.ink, s.ground(t))
         }
         None => (t.ink, t.card),
     };
     let ir = row_icon(r);
     match icon {
-        // Glyphs take the text colour on the accent fill, keep their own on the inactive one.
-        Ok(o) => crate::fileicons::draw(c, t, o, e, ir, sel.filter(|s| s.0 == t.accent).map(|s| s.1), dim),
+        Ok(o) => crate::fileicons::draw(c, t, o, e, ir, sel.and_then(|s| s.glyph), dim),
         Err(idx) => app.icons.draw(c, idx, ir, dim),
     }
     let mut name_r = Rect::new(cap.x + 28.0, r.y, cap.w - 28.0 - if e.is_dir { 20.0 } else { 6.0 }, r.h);
@@ -737,7 +741,8 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
         }
         crate::overlay::draw(app, c, &path, &e, r.center(48.0, 48.0), 1.0);
         if selected {
-            let (fill, _) = sel_colors(app, t);
+            let look = crate::paint::picked(app, t);
+            let fill = look.ring.unwrap_or(look.fill);
             // The fill of a row is too dark for a line on dark glass.
             let ring = if t.glass.is_some() && fill == t.accent { t.focus } else { fill };
             c.round_stroke(r.inset(-4.0, -4.0), 8.0, ring, 2.5);
@@ -934,7 +939,7 @@ fn picked_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
     }
     let y = img.b() + 16.0;
     c.text(&fsys::format_count(n), Rect::new(inner.x, y, inner.w, 22.0), Font::BodyStrong, t.ink, Align::Center);
-    let bytes = crate::paint::picked_size(app);
+    let bytes = crate::paint::picked_size(app, app.cur);
     if bytes > 0 {
         c.text(&fsys::format_size(bytes), Rect::new(inner.x, y + 24.0, inner.w, 18.0), Font::Small, t.ink2, Align::Center);
     }
@@ -979,6 +984,29 @@ pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_columns_listing_goes_to_the_pane_that_asked() {
+        let (mut app, d) = crate::panes::tests::real("column");
+        // Both show a column of the same folder, each with a listing of its own under way.
+        for (k, req) in [(0, 900_001), (1, 900_002)] {
+            app.tabs[k].view = View::Columns;
+            app.tabs[k].col_right = Some(Pane { req, due: false, ..Pane::new(d.join("b")) });
+        }
+        app.relayout();
+        let rows = |app: &App| [0, 1].map(|k| app.tabs[k].col_right.as_ref().unwrap().entries.len());
+        let came = |id| fsys::DirListed { path: d.join("b"), result: fsys::list_dir(&d.join("b"), false), id, took: Duration::ZERO };
+        pane_listed(&mut app, came(900_002));
+        assert_eq!((rows(&app), app.cur), ([0, 5], 0));
+        pane_listed(&mut app, came(900_001));
+        assert_eq!(rows(&app), [5, 5]);
+        // A tab nobody sees only remembers to ask again.
+        app.new_tab(Loc::Computer);
+        app.tabs[1].col_right.as_mut().unwrap().req = 900_003;
+        pane_listed(&mut app, came(900_003));
+        assert!(app.tabs[1].col_right.as_ref().unwrap().due);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn digit_groups() {

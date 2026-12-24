@@ -7,6 +7,7 @@ use crate::groups::{self, GroupKey, Spot};
 use crate::icons::Icons;
 use crate::keys;
 use crate::layout::{self, Col, Layout, LayoutIn};
+use crate::panes;
 use crate::sel::{History, Selection, TypeSelect};
 use crate::sidebar::{self, Row};
 use crate::theme::Theme;
@@ -138,6 +139,10 @@ pub struct Tab {
     /// Its own number in this run of fm, also in another window: work that comes back later finds
     /// its tab by it, because a place can be open twice.
     pub id: u64,
+    /// The right half of a divided card, whose left half is the tab before it (panes.rs).
+    pub right: bool,
+    /// On the left half: the right one was used last.
+    pub right_on: bool,
     pub loc: Loc,
     pub entries: Vec<Entry>,
     pub icon_idx: Vec<i32>,
@@ -212,6 +217,9 @@ pub struct Tab {
     pub sorted_no: u64,
     /// What takes up space here (Loc::Usage).
     pub usage: crate::usage::State,
+    /// The folder changed on disk and was not listed since: when first, and when it will be
+    /// (win/watch.rs).
+    pub changed: Option<(Instant, Instant)>,
 }
 
 /// A folder listing on its way. `id` 0: made before the window existed, never answered.
@@ -238,6 +246,8 @@ impl Tab {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Tab {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            right: false,
+            right_on: false,
             loc,
             entries: Vec::new(),
             icon_idx: Vec::new(),
@@ -282,6 +292,7 @@ impl Tab {
             pending_order: None,
             sorted_no: 0,
             usage: Default::default(),
+            changed: None,
         }
     }
     pub fn dir(&self) -> PathBuf {
@@ -415,6 +426,10 @@ pub enum Hit {
     Pick(u8),
     /// A scroll bar, thumb or track.
     Scroll(crate::scroll::Area),
+    /// The line between two panes.
+    PaneResize,
+    /// The button that closes the left (0) or the right pane.
+    PaneClose(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -455,6 +470,11 @@ pub enum Drag {
         at: (f32, f32),
         grab: f32,
         to: Option<(f32, f32)>,
+    },
+    /// The line between two panes, held `grab` from its middle; the share it began with.
+    Panes {
+        grab: f32,
+        was: f32,
     },
     ColWidth {
         col: Col,
@@ -523,6 +543,8 @@ pub struct Prefs {
     pub style: crate::theme::Style,
     /// An Up arrow in the toolbar beside Back and Forward.
     pub up_btn: bool,
+    /// The left one's part of the width of two panes.
+    pub split: f32,
     /// Normal (restored) window rect in workspace pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
 }
@@ -546,6 +568,7 @@ impl Default for Prefs {
             saved: Vec::new(),
             style: Default::default(),
             up_btn: false,
+            split: 0.5,
             window: None,
         }
     }
@@ -633,6 +656,10 @@ pub struct App {
     pub address: crate::address::State,
     pub suggest: Option<crate::suggest::List>,
     pub children: crate::suggest::Children,
+    /// What of all this belongs to the other pane on screen (panes.rs).
+    pub side: panes::Side,
+    /// The other pane is being served: it is `tab()`, and the fields above are its own.
+    pub guest: bool,
 }
 
 pub const DEFAULT_SIDEBAR: f32 = 208.0;
@@ -700,6 +727,8 @@ impl App {
             address: Default::default(),
             suggest: None,
             children: None,
+            side: Default::default(),
+            guest: false,
         };
         crate::viewstore::enter(app.tab_mut(), false);
         app.reload(None);
@@ -715,31 +744,58 @@ impl App {
     }
 
     pub fn relayout(&mut self) {
+        debug_assert!(panes::sound(&self.tabs));
         layout::set_rows(self.prefs.rows);
         let narrow = self.w < layout::SIDE_FITS;
         self.side_peek &= narrow;
         self.sidebar_on = if narrow { self.side_peek } else { self.side_pref };
-        let t = self.tab();
-        self.lay = layout::compute(&LayoutIn {
+        let bars = |a: &App| {
+            let t = a.tab();
+            (crate::placebar::above(a).is_some(), matches!(t.view, View::List) || matches!(t.loc, Loc::Search { .. } | Loc::Recents))
+        };
+        let (cur, mine) = (self.cur, bars(self));
+        let other = panes::other(self).map(|k| {
+            self.cur = k;
+            let its = bars(self);
+            self.cur = cur;
+            (k, its)
+        });
+        let i = LayoutIn {
             w: self.w,
             h: self.h,
             sidebar: self.sidebar_on.then(|| self.side_w()),
             search_open: self.focus == Focus::Search || crate::win::search_active(self),
             caption_w: self.caption_w,
             top: self.top_inset,
-            tabs: self.tabs.len() > 1,
-            scope: crate::placebar::above(self).is_some(),
-            header: matches!(t.view, View::List)
-                || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
+            tabs: panes::count(&self.tabs) > 1,
+            scope: mine.0,
+            header: mine.1,
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
             pick: self.pick.is_some(),
             up: self.prefs.up_btn,
             glass: self.theme.glass.is_some(),
+        };
+        let two = other.and_then(|(k, its)| {
+            let (l, r) = if k > cur { (mine, its) } else { (its, mine) };
+            layout::compute_two(&LayoutIn { scope: l.0, header: l.1, ..i }, r, self.prefs.split)
         });
+        match two {
+            Some(halves) => panes::lay_out(self, halves),
+            // The one being served has its place until the window is laid out itself.
+            None if self.guest => return,
+            None => {
+                // Of two panes without room for both only one shows: the strip says that there are more.
+                self.lay = layout::compute(&LayoutIn { tabs: i.tabs || other.is_some(), ..i });
+                panes::alone(self);
+            }
+        }
         if self.lay.preview.is_none() {
             self.pane.clear();
         }
         self.clamp_scroll();
+        if !self.guest {
+            panes::beside(self, |a| a.clamp_scroll());
+        }
         // A taller window may fit the whole sidebar again; Koš then goes back to the bottom.
         self.side_scroll = self.side_scroll.clamp(0.0, (crate::paint::sidebar_height(self) - self.lay.sidebar.h).max(0.0));
     }
@@ -1252,30 +1308,27 @@ impl App {
             self.invalidate();
             return;
         }
-        self.tabs.insert(self.cur + 1, new);
-        self.cur += 1;
-
+        let at = panes::card(&self.tabs, self.cur).end;
+        self.cur = panes::insert(self, at, vec![new]);
         self.reload(None);
         crate::tabs::reveal(self, self.cur);
         self.invalidate();
     }
 
     pub fn close_tab(&mut self, i: usize) {
-        if self.tabs.len() <= 1 {
+        if panes::count(&self.tabs) <= 1 {
             crate::win::close(self);
             return;
         }
         crate::tabs::closing(self, i);
-        self.tabs.remove(i);
-        if self.cur >= self.tabs.len() || self.cur > i {
-            self.cur = self.cur.saturating_sub(1).min(self.tabs.len() - 1);
-        }
+        panes::remove(self, i);
         self.after_tab_switch();
     }
 
+    /// The card of tab `i` opens, in the half that was used last.
     pub fn switch_tab(&mut self, i: usize) {
-        if i < self.tabs.len() && i != self.cur {
-            self.cur = i;
+        if i < self.tabs.len() && panes::start(&self.tabs, i) != panes::start(&self.tabs, self.cur) {
+            self.cur = panes::landing(&self.tabs, i);
             self.after_tab_switch();
         }
     }
@@ -1286,6 +1339,18 @@ impl App {
     }
 
     pub fn after_tab_switch(&mut self) {
+        self.bring_up();
+        crate::win::sync_search_field(self);
+        self.relayout();
+        crate::tabs::reveal(self, self.cur);
+        crate::win::watch_current(self);
+        crate::win::set_title(self);
+        self.invalidate();
+    }
+
+    /// The tab came on screen: lists what may have changed since it was there last.
+    pub fn bring_up(&mut self) {
+        self.tab_mut().changed = None;
         // Stale: tags changed or a shell listing landed while hidden. A search asks the index
         // again (live updates reach only the shown tab); a walk went on and only shows its finds.
         // A tag place has no watcher (renames, deletes and moves of tagged items), so it lists
@@ -1304,12 +1369,6 @@ impl App {
             crate::search::request_sizes(self);
             self.flush_deferred();
         }
-        crate::win::sync_search_field(self);
-        self.relayout();
-        crate::tabs::reveal(self, self.cur);
-        crate::win::watch_current(self);
-        crate::win::set_title(self);
-        self.invalidate();
     }
 
     pub fn set_view(&mut self, v: View) {
@@ -1783,26 +1842,29 @@ pub fn dir_listed(app: &mut App, l: LPARAM) {
     finish_dir_list(app, *listed);
 }
 
-/// A late listing arrived. Only the tab that still waits for that very request takes it; a hidden
-/// one lists again when it is shown.
+/// A late listing arrived. Only the pane that still waits for that very request takes it; a hidden
+/// tab lists again when it is shown.
 pub fn finish_dir_list(app: &mut App, listed: fsys::DirListed) {
-    let cur = app.cur;
-    let mut mine = false;
+    let shown: Vec<usize> = panes::shown(app).collect();
+    let mut mine = None;
     for (k, t) in app.tabs.iter_mut().enumerate() {
         let its = t.req.as_ref().is_some_and(|r| r.id == listed.id && r.dir == listed.path || r.id == listed.id && listed.id != 0);
         if its {
             t.req = None;
         }
-        if k == cur {
-            mine = its;
-        } else if its || t.loc.folder() == Some(listed.path.as_path()) {
+        if its && mine.is_none() && shown.contains(&k) {
+            mine = Some(k);
+        } else if its || !shown.contains(&k) && t.loc.folder() == Some(listed.path.as_path()) {
             t.stale = true;
         }
     }
-    if !mine {
-        crate::views::pane_listed(app, listed);
-        return;
+    match mine {
+        Some(k) => panes::with_pane(app, k, |app| take_dir_list(app, listed)),
+        None => crate::views::pane_listed(app, listed),
     }
+}
+
+fn take_dir_list(app: &mut App, listed: fsys::DirListed) {
     let key = list_key(&app.tab().loc).unwrap_or_default();
     let t = app.tab_mut();
     t.took = listed.took;
@@ -1820,7 +1882,8 @@ pub fn finish_dir_list(app: &mut App, listed: fsys::DirListed) {
 /// The new item somebody waits to name is in the list now, unless that is still being sorted
 /// (listsort::away, which comes here too).
 pub fn rename_listed(app: &mut App) {
-    if !app.tab().loading && std::mem::take(&mut app.tab_mut().rename_on_load) && !app.offscreen && !app.hwnd.is_invalid() {
+    // In the pane that is not in use the item is only selected: its field would take the keyboard.
+    if !app.tab().loading && std::mem::take(&mut app.tab_mut().rename_on_load) && !app.offscreen && !app.hwnd.is_invalid() && !app.guest {
         crate::win::begin_rename(app);
     }
 }
@@ -1843,7 +1906,7 @@ pub fn roots_answered(app: &mut App) {
             }
         }
     }
-    crate::views::panes_answered(app);
+    panes::each_shown(app, crate::views::panes_answered);
     crate::tree::answered(app);
     app.invalidate();
 }
@@ -2314,7 +2377,7 @@ pub(crate) mod tests {
             (t.loc, t.loading, t.since, t.waiting) = (loc, true, None, false);
             t.entries.clear();
             assert_eq!(waiting_text(app.tab()), ("Načítání…", hint));
-            assert_eq!(crate::paint::status_text(&app), "");
+            assert_eq!(crate::paint::status_text(&app, app.cur), "");
         }
     }
 }

@@ -117,18 +117,35 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     if let Some(tr) = l.tabs {
         tabs(app, c, &t, tr);
     }
+    crate::panes::beside(app, |app| paint_pane(app, c, &t));
+    paint_pane(app, c, &t);
+    crate::overlay::ask(app);
+    crate::panes::each_shown(app, crate::media::ask);
+    crate::panes::paint(app, c, &t);
+    crate::progress::view::paint_strip(app, c, &t);
+    crate::pick::paint(app, c, &t);
+    crate::progress::view::paint_panel(app, c, &t);
+    crate::focus::draw(app, c, &t);
+    crate::suggest::paint(app, c, &t);
+    crate::batch::paint(app, c, &t);
+    crate::palette::paint(app, c, &t);
+    crate::settings::paint(app, c, &t);
+    note(app, c, &t);
+}
+
+/// The list of a pane and the bars around it, and with the pane in use what is beside them.
+fn paint_pane(app: &mut App, c: &mut Canvas, t: &Theme) {
+    let l = app.lay.clone();
     let rounded = t.glass.is_some() && c.push_round_clip(l.card, layout::PANE_RADIUS);
     c.push_clip(l.body);
     match app.tab().view {
-        View::Icons => icon_view(app, c, &t),
-        View::Columns => crate::views::paint_columns(app, c, &t),
-        View::Gallery => crate::views::paint_gallery(app, c, &t),
-        View::List => list_view(app, c, &t),
-        View::Tiles => tiles_view(app, c, &t),
+        View::Icons => icon_view(app, c, t),
+        View::Columns => crate::views::paint_columns(app, c, t),
+        View::Gallery => crate::views::paint_gallery(app, c, t),
+        View::List => list_view(app, c, t),
+        View::Tiles => tiles_view(app, c, t),
     }
-    crate::overlay::ask(app);
-    crate::media::ask(app);
-    band(app, c, &t);
+    band(app, c, t);
     if let Some(r) = crate::win::rename_rect(app) {
         let f = r.inset(-5.0, -3.0);
         c.round(f, 5.0, t.card);
@@ -139,25 +156,17 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
         c.pop_round_clip();
     }
     if let Some(h) = l.header {
-        header(app, c, &t, h);
+        header(app, c, t, h);
     }
     if let Some(s) = l.scope {
-        scope_bar(app, c, &t, s);
+        scope_bar(app, c, t, s);
     }
-    if let Some(p) = l.preview {
-        crate::views::paint_inspector(app, c, &t, p);
+    if let Some(p) = l.preview.filter(|_| !app.guest) {
+        crate::views::paint_inspector(app, c, t, p);
     }
-    drop_highlight(app, c, &t);
-    crate::scroll::paint(app, c, &t);
-    status(app, c, &t);
-    crate::pick::paint(app, c, &t);
-    crate::progress::view::paint_panel(app, c, &t);
-    crate::focus::draw(app, c, &t);
-    crate::suggest::paint(app, c, &t);
-    crate::batch::paint(app, c, &t);
-    crate::palette::paint(app, c, &t);
-    crate::settings::paint(app, c, &t);
-    note(app, c, &t);
+    drop_highlight(app, c, t);
+    crate::scroll::paint(app, c, t);
+    status(app, c, t);
 }
 
 // ---- toolbar --------------------------------------------------------------------------------------
@@ -749,7 +758,7 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     let (rects, plus) = tab_rects(app, r);
     let clipped = crate::tabs::clip(app, c, r);
     for (k, tr) in crate::tabs::shown(app, &rects) {
-        let active = k == app.cur;
+        let active = k == crate::panes::start(&app.tabs, app.cur);
         if active {
             c.fill(*tr, t.card);
             c.vline(tr.x, tr.y, tr.b(), t.edge);
@@ -760,7 +769,7 @@ fn tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
             }
             c.hline(tr.x, tr.r(), tr.b() - 1.0 / c.scale, t.edge);
         }
-        let title = app.tabs[k].loc.title();
+        let title = crate::panes::title(&app.tabs, k);
         c.text(
             &title,
             crate::tabs::label(*tr, app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k)),
@@ -799,14 +808,14 @@ fn glass_tabs(app: &App, c: &mut Canvas, t: &Theme, r: Rect) {
     let clipped = crate::tabs::clip(app, c, r);
     for (k, tr) in crate::tabs::shown(app, &rects) {
         let cap = tab_capsule(*tr, k);
-        let active = k == app.cur;
+        let active = k == crate::panes::start(&app.tabs, app.cur);
         let hot = app.hover == Hit::Tab(k) || app.hover == Hit::TabClose(k);
         if active {
             raised(c, t, cap);
         } else if hot {
             c.round(cap, cap.h / 2.0, t.hover);
         }
-        c.text(&app.tabs[k].loc.title(), if tr.w < 180.0 { crate::tabs::label(cap, hot) } else { cap.inset(30.0, 0.0) }, Font::Small, if active { t.ink } else { t.ink2 }, Align::Center);
+        c.text(&crate::panes::title(&app.tabs, k), if tr.w < 180.0 { crate::tabs::label(cap, hot) } else { cap.inset(30.0, 0.0) }, Font::Small, if active { t.ink } else { t.ink2 }, Align::Center);
         if hot {
             let x = tr.left(28.0).center(18.0, 18.0).offset(6.0, 1.5);
             if app.hover == Hit::TabClose(k) {
@@ -927,13 +936,6 @@ fn virtual_place(app: &App) -> bool {
     }
 }
 
-/// The colour a small icon glyph takes on a selected item: the selection's text colour where the
-/// fill is the accent, its own colour on the quiet inactive fill.
-fn sel_glyph(app: &App, t: &Theme) -> Option<Color> {
-    let focused = app.active && app.focus == Focus::Content;
-    (focused || t.mode == Mode::HighContrast).then_some(t.on_accent)
-}
-
 pub fn ensure_icon(app: &mut App, i: usize) -> i32 {
     let tab = &app.tabs[app.cur];
     if tab.icon_idx[i] != i32::MIN {
@@ -977,12 +979,52 @@ fn item_icon(app: &mut App, c: &mut Canvas, t: &Theme, i: usize, e: &fsys::Entry
     }
 }
 
-fn sel_colors(app: &App, t: &Theme) -> (Color, Color) {
-    let focused = app.active && app.focus == Focus::Content;
-    if focused || t.mode == Mode::HighContrast {
-        (t.accent, t.on_accent)
+/// How a selected item looks.
+#[derive(Clone, Copy)]
+pub struct Picked {
+    pub fill: Color,
+    /// Its text.
+    pub ink: Color,
+    /// The colour a small icon glyph takes: the text's where the fill is the accent, its own (None)
+    /// on a quiet one.
+    pub glyph: Option<Color>,
+    /// A frame instead of the fill.
+    pub ring: Option<Color>,
+}
+
+/// The one place that decides it, for every view.
+pub fn picked(app: &App, t: &Theme) -> Picked {
+    let used = app.active && app.focus == Focus::Content && !app.guest;
+    if t.mode == Mode::HighContrast && app.guest {
+        // Its two fills are the same colour, so only a frame tells the pane that is not in use.
+        Picked { fill: with_alpha(t.accent, 0.0), ink: t.ink, glyph: None, ring: Some(t.accent) }
+    } else if used || t.mode == Mode::HighContrast {
+        Picked { fill: t.accent, ink: t.on_accent, glyph: Some(t.on_accent), ring: None }
     } else {
-        (t.sel_inactive, t.ink)
+        quiet(app, t)
+    }
+}
+
+/// What is selected but not where the keyboard is: a passed column, a pane not in use.
+pub fn quiet(app: &App, t: &Theme) -> Picked {
+    let ring = (t.mode == Mode::HighContrast && app.guest).then_some(t.accent);
+    // Where the quiet fill is the accent, a glyph needs the text's colour on it.
+    let glyph = (ring.is_none() && t.sel_inactive == t.accent).then_some(t.ink);
+    Picked { fill: if ring.is_some() { with_alpha(t.accent, 0.0) } else { t.sel_inactive }, ink: t.ink, glyph, ring }
+}
+
+impl Picked {
+    /// The colour behind its text.
+    pub fn ground(&self, t: &Theme) -> Color {
+        if self.ring.is_some() { t.card } else { self.fill }
+    }
+
+    /// The ground of one item: a rounded rect.
+    pub fn draw(&self, c: &mut Canvas, r: Rect, radius: f32) {
+        c.round(r, radius, self.fill);
+        if let Some(x) = self.ring {
+            c.round_stroke(r, radius, x, 2.0);
+        }
     }
 }
 
@@ -1001,7 +1043,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         return;
     }
     let cols = columns::rects(app);
-    let (sel_fill, sel_ink) = sel_colors(app, t);
+    let look = picked(app, t);
     let renaming = crate::win::renaming_index(app);
     let geo_groups = app.shown_groups().to_vec();
     // Each group's rows: stripes restart and selections do not merge across a header.
@@ -1029,8 +1071,8 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                     if next { 0.0 } else { rad },
                     if next { 0.0 } else { rad },
                 ],
-                sel_fill,
-                None,
+                look.fill,
+                look.ring,
             );
         } else if odd {
             c.round(cap, 6.0, t.stripe);
@@ -1040,10 +1082,10 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         }
         let e = app.tab().entries[i].clone();
         let (dim, faint) = crate::shell::dim(&e, || app.tab().path_of(i));
-        let ink = if selected { sel_ink } else { t.ink };
-        let ink2 = if selected { sel_ink } else { t.ink2 };
+        let ink = if selected { look.ink } else { t.ink };
+        let ink2 = if selected { look.ink } else { t.ink2 };
         let own = own_icon(app, &e);
-        let on = if selected { sel_glyph(app, t) } else { None };
+        let on = look.glyph.filter(|_| selected);
         let path = app.tab().path_of(i);
         for (col, cx, cw) in &cols {
             let cell = Rect::new(*cx, r.y, *cw, r.h);
@@ -1061,13 +1103,13 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                     let mut nr = Rect::new(cell.x + 28.0, r.y, cell.w - 36.0, r.h);
                     let status = cloud_glyph(&e);
                     if let Some(gl) = status {
-                        c.icon(gl, crate::phosphor::Weight::Bold, nr.right(18.0), 12.0, if selected { sel_ink } else { t.ink3 });
+                        c.icon(gl, crate::phosphor::Weight::Bold, nr.right(18.0), 12.0, if selected { look.ink } else { t.ink3 });
                         nr = nr.cut_right(22.0);
                     }
                     let mask = crate::tags::mask(&app.tab().path_of(i));
                     if mask != 0 {
                         let bg = if selected {
-                            sel_fill
+                            look.ground(t)
                         } else if odd {
                             over(t.stripe, t.card)
                         } else {
@@ -1087,7 +1129,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                 Col::Tags => {
                     let mask = crate::tags::mask(&app.tab().path_of(i));
                     if mask != 0 {
-                        let bg = if selected { sel_fill } else if odd { over(t.stripe, t.card) } else { t.card };
+                        let bg = if selected { look.ground(t) } else if odd { over(t.stripe, t.card) } else { t.card };
                         tag_dots(c, mask, cell.x + 18.0 + 6.0 * (mask.count_ones() as f32 - 1.0), r.cy(), t.ring(bg));
                     }
                 }
@@ -1303,14 +1345,14 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         empty_state(app, c, t, app.lay.body);
         return;
     }
-    let (sel_fill, sel_ink) = sel_colors(app, t);
+    let look = picked(app, t);
     let renaming = crate::win::renaming_index(app);
     let under_pin = pin_clip(app, c);
     for i in app.visible_items() {
         let r = app.tile_rect(i).inset(4.0, 3.0);
         let selected = app.tab().sel.is(i);
         if selected {
-            c.round(r, 8.0, sel_fill);
+            look.draw(c, r, 8.0);
         } else if app.kb && app.tab().sel.focus == Some(i) && app.focus == Focus::Content {
             c.round_stroke(r, 8.0, t.focus, 1.5);
         }
@@ -1330,17 +1372,17 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                     c.round_stroke(dst, 2.0, t.edge, 0.0);
                 }
             }
-            None => item_icon(app, c, t, i, &e, own, icon, if selected { sel_glyph(app, t) } else { None }, dim),
+            None => item_icon(app, c, t, i, &e, own, icon, look.glyph.filter(|_| selected), dim),
         }
         crate::overlay::draw(app, c, &path, &e, icon, dim);
-        let (ink, ink2) = if selected { (sel_ink, sel_ink) } else { (t.ink, t.ink2) };
+        let (ink, ink2) = if selected { (look.ink, look.ink) } else { (t.ink, t.ink2) };
         let mut name_r = name;
         let mask = crate::tags::mask(&path);
         if mask != 0 {
             let w = 10.0 + 6.0 * (mask.count_ones() as f32 - 1.0);
             let tw = c.measure(e.shown(app.prefs.show_ext), Font::Body);
             let right = (name.x + tw + 8.0 + w).min(name.r() - 2.0);
-            tag_dots(c, mask, right, name.cy(), t.ring(if selected { sel_fill } else { t.card }));
+            tag_dots(c, mask, right, name.cy(), t.ring(if selected { look.ground(t) } else { t.card }));
             name_r = Rect::new(name.x, name.y, (right - w - 6.0 - name.x).max(0.0), name.h);
         }
         if renaming != Some(i) {
@@ -1390,7 +1432,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         empty_state(app, c, t, b);
         return;
     }
-    let (sel_fill, sel_ink) = sel_colors(app, t);
+    let look = picked(app, t);
     let renaming = crate::win::renaming_index(app);
     let under_pin = pin_clip(app, c);
     for i in app.visible_items() {
@@ -1399,7 +1441,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let e = app.tab().entries[i].clone();
         if selected && t.mode == Mode::HighContrast {
             // A faint ground does not show on black: a frame in the system's selection colour.
-            c.round_stroke(icon.inset(-6.0, -6.0), 8.0, sel_fill, 2.0);
+            c.round_stroke(icon.inset(-6.0, -6.0), 8.0, t.accent, 2.0);
         } else if selected {
             c.round(
                 icon.inset(-6.0, -6.0),
@@ -1465,9 +1507,9 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             } else {
                 name
             };
-            c.round(cap, 5.0, sel_fill);
+            look.draw(c, cap, 5.0);
         }
-        let ink = if selected { sel_ink } else { t.ink };
+        let ink = if selected { look.ink } else { t.ink };
         if one_line {
             c.text(
                 e.shown(app.prefs.show_ext),
@@ -1514,7 +1556,6 @@ pub struct BarSlots {
     /// As wide as its text, at most 260; the text ends at its right edge.
     pub count: Rect,
     pub slider: Rect,
-    #[allow(dead_code)] // until there are two panes
     pub close: Rect,
     /// What the path may take while it is typed: all up to the strip, else to the close button.
     pub edit: Rect,
@@ -1525,14 +1566,38 @@ const PATH_MIN: f32 = 160.0;
 
 /// The bottom bar's parts. Painting, clicks, Tab and screen readers all take them from here.
 pub fn bar_slots(app: &App) -> BarSlots {
-    let s = app.lay.status;
-    let text_w = app.gfx().map_or(0.0, |g| g.measure(&status_line(app), Font::Caption));
-    slots(s, app.tab().view == View::Icons, text_w, crate::progress::view::strip_w(app, s), close_w(app))
+    slots_of(app, app.cur)
 }
 
-/// Width of the button that closes this pane, with the space around it: none yet.
-fn close_w(_app: &App) -> f32 {
-    0.0
+/// The same in the bar of pane `k`, which need not be the one in use.
+pub fn slots_of(app: &App, k: usize) -> BarSlots {
+    let s = crate::panes::lay(app, k).status;
+    let text_w = app.gfx().map_or(0.0, |g| g.measure(&bar_text(app, k), Font::Caption));
+    // Half a card has no room for the slider.
+    slots(s, app.tabs[k].view == View::Icons && crate::panes::other(app).is_none(), text_w, crate::progress::view::strip_w(app, s), close_w(app))
+}
+
+/// The bar's text. In a pane too narrow for the path beside it only what comes first in it.
+fn bar_text(app: &App, k: usize) -> String {
+    let mut s = status_line(app, k);
+    let bar = crate::panes::lay(app, k).status;
+    let strip = crate::progress::view::strip_w(app, bar);
+    let room = bar.w - close_w(app) - 44.0 - PATH_MIN - if strip > 0.0 { strip + 16.0 } else { 0.0 };
+    if crate::panes::other(app).is_some() && app.gfx().is_some_and(|g| g.measure(&s, Font::Caption) > room) {
+        s.truncate(s.find(", ").unwrap_or(s.len()));
+    }
+    s
+}
+
+/// Width of the button that closes this pane, with the space around it.
+pub fn close_w(app: &App) -> f32 {
+    if crate::panes::other(app).is_some() { 34.0 } else { 0.0 }
+}
+
+/// The button itself, clear of the glass panel's round corner.
+pub fn close_rect(app: &App) -> Rect {
+    let r = bar_slots(app).close;
+    if r.w > 0.0 { Rect::new(r.x + 2.0, r.cy() - 11.0, 24.0, 22.0) } else { r }
 }
 
 fn slots(s: Rect, slider: bool, text_w: f32, strip_w: f32, close_w: f32) -> BarSlots {
@@ -1633,6 +1698,9 @@ pub fn slider_set(app: &mut App, x: f32) {
 }
 
 pub fn status_hit(app: &App, x: f32, y: f32) -> Hit {
+    if bar_slots(app).close.contains(x, y) {
+        return Hit::PaneClose(app.tab().right as usize);
+    }
     if crate::win::path_editing(app) {
         return Hit::PathBar;
     }
@@ -1665,7 +1733,14 @@ pub fn chevron_anchor(app: &App, k: usize) -> Option<(f32, f32)> {
 fn status(app: &App, c: &mut Canvas, t: &Theme) {
     let s = app.lay.status;
     c.hline(s.x, s.r(), s.y, t.edge);
-    crate::progress::view::paint_strip(app, c, t);
+    let close = close_rect(app);
+    if close.w > 0.0 {
+        let h = Hit::PaneClose(app.tab().right as usize);
+        if app.hover == h {
+            c.round(close, t.round(5.0, close.h), if app.pressed == h { t.press } else { t.hover });
+        }
+        c.icon(g::TAB_CLOSE, crate::phosphor::Weight::Bold, close, 10.0, if app.hover == h { t.ink } else { t.ink3 });
+    }
     if crate::address::paint(app, c, t) {
         return;
     }
@@ -1679,7 +1754,7 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
             name,
             r.inset(5.0, 0.0),
             Font::Small,
-            if k == last { t.ink } else { t.ink2 },
+            if k == last && !app.guest { t.ink } else { t.ink2 },
             Align::Start,
         );
         if k < last {
@@ -1716,20 +1791,21 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     if count.w > 0.0 {
         // The box is wider than the text, so that rounding never cuts its end.
         let w = 260f32.min(count.r() - s.x - 8.0);
-        c.text(&status_line(app), Rect::new(count.r() - w, s.y, w, s.h), Font::Caption, t.ink3, Align::End);
+        c.text(&bar_text(app, app.cur), Rect::new(count.r() - w, s.y, w, s.h), Font::Caption, t.ink3, Align::End);
     }
 }
 
-/// A slow lookup under way, or the item count.
-pub fn status_line(app: &App) -> String {
-    crate::address::waiting(app).unwrap_or_else(|| status_text(app))
+/// A slow lookup under way, or the item count, of pane `k`.
+pub fn status_line(app: &App, k: usize) -> String {
+    crate::address::waiting(app, k).unwrap_or_else(|| status_text(app, k))
 }
 
 /// Where the short message lies: over the bottom of the list, as wide as its text needs.
 pub fn note_rect(app: &App) -> Option<Rect> {
     let n = app.status_note.as_ref()?;
     let gfx = app.gfx()?;
-    let b = app.lay.body;
+    // In the middle of both panes, whichever is in use.
+    let b = crate::panes::bodies(app);
     let max = (b.w - 32.0).min(560.0);
     let w = (gfx.measure(&n.text, Font::Small) + 1.0).min(max - 50.0);
     let (_, h) = gfx.text_layout(&n.text, Font::Small, w)?;
@@ -1760,8 +1836,8 @@ fn note(app: &App, c: &mut Canvas, t: &Theme) {
     }
 }
 
-pub fn status_text(app: &App) -> String {
-    let tab = app.tab();
+pub fn status_text(app: &App, k: usize) -> String {
+    let tab = &app.tabs[k];
     let n = tab.entries.len();
     let sel = tab.sel.count();
     // Nothing is known about a place that is still being listed or failed: not even "0 položek".
@@ -1774,7 +1850,7 @@ pub fn status_text(app: &App) -> String {
         _ => format!("{n} položek"),
     };
     let base = if sel > 0 {
-        let bytes = picked_size(app);
+        let bytes = picked_size(app, k);
         if bytes > 0 {
             format!("Vybráno {sel} z {n}, {}", fsys::format_size(bytes))
         } else {
@@ -1794,11 +1870,11 @@ pub fn status_text(app: &App) -> String {
 
 /// What the selected items take together. Added up once: every frame and every move over the
 /// status bar comes here.
-pub fn picked_size(app: &App) -> u64 {
-    let tab = app.tab();
-    let (rev, sum) = app.picked_sum.get();
+pub fn picked_size(app: &App, k: usize) -> u64 {
+    let (tab, known) = (&app.tabs[k], if k == app.cur { &app.picked_sum } else { &app.side.picked_sum });
+    let (rev, sum) = known.get();
     let bytes = if rev == tab.sel.rev() { sum } else { picked_bytes(tab) };
-    app.picked_sum.set((tab.sel.rev(), bytes));
+    known.set((tab.sel.rev(), bytes));
     bytes
 }
 

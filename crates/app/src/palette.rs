@@ -51,6 +51,8 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Vyjmout", "Ctrl+X", Act::F(|a| crate::shell::verb_on_selection(a, "cut"))),
     ("Vložit", "Ctrl+V", Act::F(crate::shell::paste)),
     ("Duplikovat", "Ctrl+D", Act::F(crate::shell::duplicate)),
+    ("Kopírovat do druhého panelu", "Ctrl+Shift+K", Act::Own(cmd::PANE_COPY)),
+    ("Přesunout do druhého panelu", "Ctrl+Shift+M", Act::Own(cmd::PANE_MOVE)),
     ("Přejmenovat", "F2", Act::F(crate::win::begin_rename)),
     ("Přesunout do koše", "Delete", Act::F(|a| crate::shell::delete(a, false))),
     ("Rychlý náhled", "Mezerník", Act::F(crate::quicklook::toggle)),
@@ -89,6 +91,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Zobrazit nebo skrýt skryté soubory", "Ctrl+Shift+.", Act::Own(cmd::HIDDEN)),
     ("Náhledový panel", "Alt+P", Act::Own(cmd::PREVIEW)),
     ("Postranní panel", "Ctrl+Shift+S", Act::Own(cmd::SIDEBAR)),
+    ("Dva panely", "Ctrl+Shift+D", Act::Own(cmd::SPLIT)),
     ("Celá obrazovka", "F11", Act::F(crate::win::toggle_full)),
     ("Hledat", "Ctrl+F", Act::F(crate::win::focus_search)),
     ("Uložit hledání", "", Act::Own(cmd::SAVE_SEARCH)),
@@ -112,11 +115,19 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Odpojit síťovou jednotku…", "", Act::Own(cmd::UNMAP_DRIVE)),
 ];
 
-/// Not in a picker.
 const USAGE: &str = "Co zabírá místo";
 
+/// The commands that do something here: a picker has one pane and measures nothing.
+fn offered(app: &App, name: &str, act: &Act) -> bool {
+    match act {
+        Act::Own(cmd::SPLIT) => app.pick.is_none(),
+        Act::Own(cmd::PANE_COPY | cmd::PANE_MOVE) => app.pick.is_none() && crate::panes::other(app).is_some(),
+        _ => name != USAGE || app.pick.is_none(),
+    }
+}
+
 fn items(app: &App) -> Vec<Item> {
-    let mut v: Vec<Item> = COMMANDS.iter().filter(|c| c.0 != USAGE || app.pick.is_none()).map(|(l, k, a)| Item { label: (*l).into(), keys: k, act: a.clone() }).collect();
+    let mut v: Vec<Item> = COMMANDS.iter().filter(|c| offered(app, c.0, &c.2)).map(|(l, k, a)| Item { label: (*l).into(), keys: k, act: a.clone() }).collect();
     if crate::progress::any() {
         v.push(Item { label: "Průběh operací".into(), keys: "", act: Act::Own(crate::shell::C_PROGRESS) });
     }
