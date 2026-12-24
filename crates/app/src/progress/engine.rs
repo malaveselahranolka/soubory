@@ -138,6 +138,7 @@ impl Dialog {
         let mut waited = false;
         loop {
             self.button(false, false);
+            let waits = op.queued();
             let status = self.native().map(|d| unsafe { d.GetOperationStatus() }.unwrap_or(PDOPS_RUNNING));
             {
                 let mut s = op.lock();
@@ -146,7 +147,8 @@ impl Dialog {
                 if s.cancel {
                     break PDOPS_CANCELLED;
                 }
-                if !s.paused && status != Some(PDOPS_PAUSED) {
+                s.waits = waits;
+                if s.waits.is_none() && !s.paused && status != Some(PDOPS_PAUSED) {
                     if s.phase == Phase::Running {
                         s.clock.go();
                     }

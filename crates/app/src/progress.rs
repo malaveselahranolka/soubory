@@ -10,7 +10,7 @@ use crate::fsys;
 use crate::shell::ops::{Item, Kind, Report};
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -36,6 +36,14 @@ impl Plan {
     fn of(kind: Kind, items: &[Item]) -> Plan {
         let target = items.first().and_then(|i| i.dir.clone()).filter(|d| items.iter().all(|i| i.dir.as_ref() == Some(d)));
         Plan { kind: Some(kind), sources: items.iter().map(|i| i.src.clone()).collect(), target }
+    }
+
+    /// The drives it reads and writes.
+    fn drives(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.sources.iter().chain(&self.target).filter_map(|p| fsys::root_key(p)).collect();
+        v.sort();
+        v.dedup();
+        v
     }
 }
 
@@ -113,6 +121,16 @@ impl State {
         }
     }
 
+    fn load(&self) -> Load {
+        let drives = self.plan.drives();
+        let writes = match self.plan.kind {
+            Some(Kind::Copy) => true,
+            Some(Kind::Move) => drives.len() > 1,
+            _ => false,
+        };
+        Load { big: writes && (self.bytes.1 >= BIG.0 || self.items.1 >= BIG.1), drives, stands: self.paused || self.asking }
+    }
+
     /// Nothing is said of what ends in a moment, nor of what Windows shows by itself.
     fn shows(&self) -> bool {
         (self.seen || self.waits.is_some()) && !self.over && self.born.is_none_or(|b| b.elapsed() >= Duration::from_millis(500))
@@ -184,6 +202,26 @@ impl Op {
     /// The operations that started before this one and have not ended.
     fn earlier(&self) -> Vec<Arc<Op>> {
         self.list.lock().unwrap().iter().filter(|o| o.id < self.id && !o.lock().over).cloned().collect()
+    }
+
+    /// What it has to wait for before it writes anything: its name and size. Asked once the engine
+    /// has counted; its turn comes once.
+    fn queued(&self) -> Option<(String, u64)> {
+        let me = {
+            let mut s = self.lock();
+            if s.phase != Phase::Running || s.started {
+                return None;
+            }
+            s.started = s.held || s.go;
+            s.load()
+        };
+        let earlier = self.earlier();
+        let loads: Vec<Load> = earlier.iter().map(|o| o.lock().load()).collect();
+        if let (Some(k), false) = (first_of(&me, &loads), self.lock().started) {
+            return Some((earlier[k].what.clone(), earlier[k].lock().bytes.1));
+        }
+        self.lock().started = true;
+        None
     }
 
     fn anchor(&self) -> HWND {
@@ -484,10 +522,62 @@ pub fn ready(kind: Kind, items: &[Item]) {
     let Some(op) = mine() else { return };
     let plan = Plan::of(kind, items);
     let place = plan.target.as_deref().map(place_text);
+    let mut before = op.earlier();
+    before.retain(|o| takes_from(&plan, &o.lock().plan));
     op.change(|s| {
         s.plan = plan;
         s.place = place;
     });
+    // Also one that is paused or asks: its files are not read yet.
+    while let Some(first) = before.iter().find(|o| !o.lock().over) {
+        let name = Some((first.what.clone(), first.lock().bytes.1));
+        {
+            let mut s = op.lock();
+            if s.go || s.cancel || s.held {
+                break;
+            }
+            s.waits = name;
+        }
+        op.wait();
+    }
+    op.lock().waits = None;
+}
+
+// ---- who waits for whom ------------------------------------------------------------------------------
+// Both rules look only at operations that started earlier, so nobody ever waits in a circle.
+
+/// From this many bytes or items on, two copies at once would make one disk jump between them.
+const BIG: (u64, u64) = if cfg!(test) { (8 << 20, 50) } else { (256 << 20, 2000) };
+
+/// What the queue looks at.
+struct Load {
+    /// A copy, or a move to another drive, that is worth waiting for.
+    big: bool,
+    drives: Vec<String>,
+    /// Paused, or its question is open: it holds nobody.
+    stands: bool,
+}
+
+/// The first of `earlier` that has to end before `me` may write.
+fn first_of(me: &Load, earlier: &[Load]) -> Option<usize> {
+    if !me.big {
+        return None;
+    }
+    earlier.iter().position(|o| o.big && !o.stands && o.drives.iter().any(|d| me.drives.contains(d)))
+}
+
+/// `me` would delete or move away something that `earlier` still has to read.
+fn takes_from(me: &Plan, earlier: &Plan) -> bool {
+    if !matches!(me.kind, Some(Kind::Delete | Kind::Recycle | Kind::Move)) || !matches!(earlier.kind, Some(Kind::Copy | Kind::Move)) {
+        return false;
+    }
+    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    // The same item, or one inside the other.
+    let within = |a: &[PathBuf], b: &[PathBuf]| {
+        let b: HashSet<String> = b.iter().map(|p| key(p)).collect();
+        a.iter().any(|p| p.ancestors().any(|x| b.contains(&key(x))))
+    };
+    within(&me.sources, &earlier.sources) || within(&earlier.sources, &me.sources)
 }
 
 /// "do složky Záloha", "na Data (D:)".
@@ -612,4 +702,4 @@ unsafe extern "system" fn anchor_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

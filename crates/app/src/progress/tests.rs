@@ -47,6 +47,24 @@ fn start(kind: Kind, items: Vec<Item>, hook: impl FnMut(&Op) + Send + 'static) -
     (op, t)
 }
 
+/// `f` as the work of an operation, for the tests of what lies below: whether the engine reported to
+/// fm, and the result. `cancel` says at a report (done and total items) whether the user cancels.
+pub fn as_operation(cancel: impl Fn(u64, u64) -> bool + Send + 'static, f: impl FnOnce(HWND) -> Report + Send + 'static) -> (bool, Report) {
+    hook_next(move |o| {
+        let mut s = o.lock();
+        s.cancel |= s.phase == Phase::Running && cancel(s.items.0, s.items.1);
+    });
+    let op = begin(HWND::default(), "zkouška".into(), None, Plan::default());
+    let its = op.clone();
+    let r = std::thread::spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        work(&its, f)
+    });
+    let r = r.join().unwrap();
+    end(&op);
+    (op.lock().seen, r)
+}
+
 /// Until `f`, however slow the machine is.
 fn until(op: &Op, f: impl Fn(&State) -> bool) {
     let start = Instant::now();
@@ -514,4 +532,152 @@ fn suggestions_and_notes_make_room_for_the_panel() {
     assert!(app.suggest.is_some() && !app.progress_open);
     view::toggle(&mut app);
     assert!(app.suggest.is_none() && app.progress_open);
+}
+
+// ---- who waits for whom -----------------------------------------------------------------------------
+
+fn load(big: bool, drives: &[&str], stands: bool) -> Load {
+    Load { big, drives: drives.iter().map(|d| d.to_string()).collect(), stands }
+}
+
+#[test]
+fn a_big_copy_waits_for_an_earlier_big_one_on_the_same_drive() {
+    let me = load(true, &["C:\\", "D:\\"], false);
+    assert_eq!(first_of(&me, &[]), None);
+    assert_eq!(first_of(&me, &[load(false, &["C:\\"], false), load(true, &["D:\\", "E:\\"], false), load(true, &["C:\\"], false)]), Some(1));
+    assert_eq!(first_of(&me, &[load(true, &["E:\\", "F:\\"], false)]), None, "another drive");
+    assert_eq!(first_of(&me, &[load(true, &["C:\\"], true)]), None, "it is paused or asks");
+    assert_eq!(first_of(&load(false, &["C:\\"], false), &[load(true, &["C:\\"], false)]), None, "a small one goes at once");
+}
+
+#[test]
+fn what_makes_a_big_one() {
+    let plan = |kind, from: &str, to: Option<&str>| Plan { kind: Some(kind), sources: vec![from.into()], target: to.map(Into::into) };
+    let big = |plan: Plan, bytes: u64, items: u64| State { plan, bytes: (0, bytes), items: (0, items), ..Default::default() }.load().big;
+    assert!(big(plan(Kind::Copy, r"C:\a", Some(r"C:\b")), BIG.0, 1));
+    assert!(big(plan(Kind::Copy, r"C:\a", Some(r"D:\b")), 0, BIG.1));
+    assert!(!big(plan(Kind::Copy, r"C:\a", Some(r"D:\b")), BIG.0 - 1, BIG.1 - 1));
+    assert!(big(plan(Kind::Move, r"C:\a", Some(r"D:\b")), BIG.0, 1));
+    assert!(!big(plan(Kind::Move, r"C:\a", Some(r"c:\b")), BIG.0, BIG.1), "within a drive nothing is copied");
+    assert!(!big(plan(Kind::Recycle, r"C:\a", None), BIG.0, BIG.1));
+}
+
+#[test]
+fn what_an_unfinished_copy_still_reads_is_left_alone() {
+    let plan = |kind, from: &[&str]| Plan { kind: Some(kind), sources: from.iter().map(Into::into).collect(), target: None };
+    let copy = plan(Kind::Copy, &[r"C:\foto\Léto", r"C:\film.mkv"]);
+    for kind in [Kind::Delete, Kind::Recycle, Kind::Move] {
+        assert!(takes_from(&plan(kind, &[r"c:\FILM.mkv"]), &copy));
+        assert!(takes_from(&plan(kind, &[r"C:\foto"]), &copy), "a folder around it");
+        assert!(takes_from(&plan(kind, &[r"C:\jiné", r"C:\foto\Léto\a\b.jpg"]), &copy), "a part of it");
+        assert!(!takes_from(&plan(kind, &[r"C:\foto\Léto 2", r"C:\film"]), &copy));
+        // A move to another drive reads too, a deletion does not.
+        assert!(takes_from(&plan(kind, &[r"C:\film.mkv"]), &plan(Kind::Move, &[r"C:\film.mkv"])));
+        assert!(!takes_from(&plan(kind, &[r"C:\film.mkv"]), &plan(Kind::Delete, &[r"C:\film.mkv"])));
+    }
+    assert!(!takes_from(&plan(Kind::Copy, &[r"C:\film.mkv"]), &copy));
+}
+
+#[test]
+fn no_three_operations_ever_wait_for_each_other() {
+    let all: Vec<(Kind, &str, &str, bool)> = [Kind::Copy, Kind::Move, Kind::Delete]
+        .into_iter()
+        .flat_map(|k| [(r"C:\a", r"D:\"), (r"D:\a", r"C:\a"), (r"C:\", r"E:\")].into_iter().flat_map(move |(a, b)| [(k, a, b, true), (k, a, b, false)]))
+        .collect();
+    let n = all.len();
+    for i in 0..n * n * n {
+        let ops: Vec<State> = [&all[i / n / n], &all[i / n % n], &all[i % n]].map(|(kind, from, to, big)| State { plan: Plan { kind: Some(*kind), sources: vec![from.into()], target: Some(to.into()) }, bytes: (0, if *big { BIG.0 } else { 1 }), ..Default::default() }).into();
+        let mut over = [false; 3];
+        while over != [true; 3] {
+            // The first one that waits for nobody ends.
+            let free = (0..3).find(|&i| {
+                let earlier: Vec<&State> = (0..i).filter(|&k| !over[k]).map(|k| &ops[k]).collect();
+                !over[i] && first_of(&ops[i].load(), &earlier.iter().map(|s| s.load()).collect::<Vec<_>>()).is_none() && !earlier.iter().any(|s| takes_from(&ops[i].plan, &s.plan))
+            });
+            over[free.expect("nobody can go on")] = true;
+        }
+    }
+}
+
+#[test]
+fn a_big_copy_stands_in_the_queue_until_the_first_one_ends() {
+    let d = Dir::new("queue");
+    d.w("src/a.bin", 16 * MB);
+    d.w("src/b.bin", 9 * MB);
+    d.w("src/c.bin", MB);
+    let (go, stop) = std::sync::mpsc::channel::<()>();
+    // The first one stands inside a report of the engine: it runs, it is not paused.
+    let (one, t1) = start(Kind::Copy, d.put(&["src/a.bin"], "dst"), move |o| {
+        if o.lock().bytes.0 > 0 {
+            let _ = stop.recv();
+        }
+    });
+    until(&one, |s| s.phase == Phase::Running && s.bytes.0 > 0);
+    let (two, t2) = start(Kind::Copy, d.put(&["src/b.bin"], "dst2"), |_| {});
+    until(&two, |s| s.waits.is_some());
+    // A small one does not wait.
+    let (_, t3) = start(Kind::Copy, d.put(&["src/c.bin"], "dst3"), |_| {});
+    assert_eq!(t3.join().unwrap().facts.len(), 1);
+    std::thread::sleep(Duration::from_millis(600));
+    {
+        let s = two.lock();
+        assert_eq!((s.now(), s.waits.clone()), (Now::Waiting, Some(("zkouška".to_string(), 16 * MB as u64))));
+    }
+    assert_eq!(std::fs::read_dir(d.p("dst2")).unwrap().count(), 0, "nothing is written while it waits");
+    drop(go);
+    assert_eq!(t1.join().unwrap().facts.len(), 1);
+    assert_eq!(t2.join().unwrap().facts.len(), 1);
+    assert!(d.same("src/a.bin", "dst/a.bin") && d.same("src/b.bin", "dst2/b.bin"));
+}
+
+/// An earlier operation of which only the plan is real.
+fn earlier(kind: Kind, src: PathBuf) -> Arc<Op> {
+    begin(HWND::default(), "kopírování „a.bin“".into(), None, Plan { kind: Some(kind), sources: vec![src], target: None })
+}
+
+#[test]
+fn a_move_waits_for_a_paused_copy_of_the_same_file() {
+    let d = Dir::new("safe");
+    d.w("src/a.bin", 16 * MB);
+    let mut once = true;
+    let (one, t1) = start(Kind::Copy, d.put(&["src/a.bin"], "dst"), move |o| {
+        let mut s = o.lock();
+        if s.bytes.0 > 0 && std::mem::take(&mut once) {
+            s.paused = true;
+        }
+    });
+    until(&one, stands);
+    let (two, t2) = start(Kind::Move, d.put(&["src/a.bin"], "away"), |_| {});
+    until(&two, |s| s.waits.is_some());
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(d.p("src/a.bin").exists() && !two.lock().seen);
+    one.change(|s| s.paused = false);
+    assert_eq!(t1.join().unwrap().facts.len(), 1);
+    assert_eq!(t2.join().unwrap().facts.len(), 1);
+    assert!(d.same("away/a.bin", "dst/a.bin") && !d.p("src/a.bin").exists());
+}
+
+#[test]
+fn start_now_and_cancel_end_the_waiting() {
+    let d = Dir::new("now");
+    let a = d.w("src/a.bin", 10);
+    let first = earlier(Kind::Copy, a.clone());
+    let (two, t) = start(Kind::Move, d.put(&["src/a.bin"], "away"), |_| {});
+    until(&two, |s| s.waits.is_some());
+    two.change(|s| s.cancel = true);
+    let r = t.join().unwrap();
+    assert!(r.cancelled && r.facts.is_empty() && a.exists(), "{r:?}");
+    let (three, t) = start(Kind::Move, d.put(&["src/a.bin"], "away"), |_| {});
+    until(&three, |s| s.waits.is_some());
+    act(three.id, Do::Start);
+    assert_eq!(t.join().unwrap().facts.len(), 1);
+    assert!(!a.exists() && !first.lock().over);
+    // A program that stands still inside its drop does not wait.
+    d.w("src/a.bin", 10);
+    let items = d.put(&["src/a.bin"], "drop");
+    let mut held_one = None;
+    held(true, || held_one = Some(start(Kind::Move, items, |_| {})));
+    let (op, t) = held_one.unwrap();
+    assert_eq!(t.join().unwrap().facts.len(), 1);
+    assert!(op.lock().held);
 }

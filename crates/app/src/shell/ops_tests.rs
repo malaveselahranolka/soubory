@@ -233,3 +233,29 @@ fn each_disk_and_server_has_a_deletion_of_its_own() {
     assert_eq!(paths(COUNTING), [vec![vec![b.clone(), c.clone(), a.clone()]], rest.clone()].concat());
     assert_eq!(paths(Duration::ZERO), [vec![vec![c.clone(), a.clone()], vec![b.clone()]], rest.clone()].concat());
 }
+
+#[test]
+fn a_cancel_between_two_passes_starts_no_other() {
+    let d = Dir::new("passes");
+    d.w("src/a.txt", "a");
+    d.w("src/b.txt", "b");
+    std::fs::create_dir(d.p("dst")).unwrap();
+    let two = [into(&d, &["src/a.txt"], "dst"), into(&d, &["src/b.txt"], "dst")];
+    let (_, r) = crate::progress::tests::as_operation(|done, all| done == all, move |h| {
+        let mut all = Report::default();
+        all.failed = in_batches(h, Kind::Copy, &two, Ask::Silent(0), true, &mut all);
+        all
+    });
+    assert!(r.cancelled && r.failed.is_empty() && r.facts == [Fact::Created(d.p("dst/a.txt"))], "{r:?}");
+    assert!(!d.p("dst/b.txt").exists());
+}
+
+/// What the user agreed to delete for good is no try with other rights: fm shows it.
+#[test]
+fn what_has_no_bin_goes_under_fms_own_progress() {
+    let d = Dir::new("nobin");
+    let f = d.w("a.txt", "a");
+    let its = f.clone();
+    let (seen, r) = crate::progress::tests::as_operation(|_, _| false, move |h| pass(h, Kind::Delete, &[Item::new(its)], Ask::All, true));
+    assert!(seen && r.nuked == [f.clone()] && !f.exists(), "{r:?}");
+}
