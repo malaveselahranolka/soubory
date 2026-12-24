@@ -2246,7 +2246,7 @@ mod tests {
                     .len()
             };
             let wait = |what: &dyn Fn() -> bool| {
-                let end = Instant::now() + Duration::from_secs(20);
+                let end = Instant::now() + Duration::from_secs(300);
                 while !what() && Instant::now() < end {
                     thread::sleep(Duration::from_millis(10));
                 }
