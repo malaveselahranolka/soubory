@@ -939,6 +939,25 @@ mod tests {
     }
 
     #[test]
+    fn code_takes_the_colours_of_a_new_theme() {
+        let mut s = Stage::new("colours");
+        let doc = Doc { pieces: crate::highlight::pieces(Look::Mono, "rs", "fn a() -> u8 { 7 } // b\nlet c = \"d\";"), ..Default::default() };
+        let mut shown = |f: &mut Flow, t: Theme| {
+            s.t = t;
+            s.draw(f, 400.0, 100.0);
+            std::fs::read(&s.out).unwrap()
+        };
+        let [light, dark] = [Theme::light, Theme::dark].map(|t| t(&AccentPalette::default()));
+        let (mut open, mut fresh) = (Flow::default(), Flow::default());
+        open.set(doc.clone());
+        fresh.set(doc);
+        let before = shown(&mut open, light);
+        open.forget();
+        let after = shown(&mut open, dark.clone());
+        assert!(after != before && after == shown(&mut fresh, dark));
+    }
+
+    #[test]
     fn the_place_survives_another_width_and_a_shorter_file() {
         let s = Stage::new("place");
         let mut f = Flow::default();
