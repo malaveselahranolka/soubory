@@ -1657,6 +1657,44 @@ mod tests {
         assert_eq!((users.name.as_str(), cs(size_text(app.tab(), users)).as_str()), ("Users", "aspoň 173 GB"));
     }
 
+    /// In the bottom bar: "nezařazeno 3…" would read like another number.
+    #[test]
+    fn numbers_are_whole_or_not_there() {
+        use crate::paint::{PATH_MIN, bar_text, slots_of};
+        // Text is measured with the real fonts.
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        (app.w, app.h) = (1100.0, 700.0);
+        app.relayout();
+        demo(&mut app, "folders");
+        let whole = status_line(app.tab());
+        let parts: Vec<&str> = whole.split(", ").collect();
+        let mut seen = HashSet::new();
+        for strip in [false, true] {
+            if strip {
+                crate::progress::fake("run:42");
+            }
+            for (w, view) in (260..=1700).step_by(7).flat_map(|w| [View::List, View::Icons].map(|v| (w as f32, v))) {
+                app.tab_mut().view = view;
+                app.lay.status = crate::geom::Rect::new(208.0, 670.0, w, 30.0);
+                app.lay.card = crate::geom::Rect::new(208.0, 48.0, w, 652.0);
+                let (text, b) = (bar_text(&app, 0).0, slots_of(&app, 0));
+                let at = format!("{w} {view:?} {strip} {text} {b:?}");
+                let n = (1..=3).find(|&n| text == parts[..n].join(", ")).unwrap_or_else(|| panic!("{at}"));
+                // Beside the strip also not there at all.
+                assert!(b.count.w >= app.gfx().unwrap().measure(&text, Font::Caption) - 0.01 || strip && b.count.w == 0.0, "{at}");
+                assert!(n == 1 || b.path_end - 220.0 >= PATH_MIN - 0.01, "the path keeps its place: {at}");
+                seen.insert(n);
+            }
+        }
+        assert_eq!(seen.len(), 3);
+        // A comma in a folder's name ends nothing.
+        app.lay.status.w = 400.0;
+        app.tab_mut().usage.news.as_mut().unwrap().phase = Phase::Walk { at: "Fotky, videa a další velmi dlouhý název složky".into(), seen: 12_000 };
+        assert_eq!(bar_text(&app, 0).0, status_line(app.tab()));
+    }
+
     #[test]
     fn a_stopped_or_left_measurement_says_nothing_more() {
         let d = Dir::new("late");

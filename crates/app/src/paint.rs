@@ -1553,7 +1553,7 @@ pub struct BarSlots {
     /// The crumbs start 12 px into the bar and end here; left of their start: no room for them.
     pub path_end: f32,
     pub strip: Rect,
-    /// As wide as its text, at most 260; the text ends at its right edge.
+    /// As wide as its text ([`bar_text`] says how wide at most); the text ends at its right edge.
     pub count: Rect,
     pub slider: Rect,
     pub close: Rect,
@@ -1561,8 +1561,11 @@ pub struct BarSlots {
     pub edit: Rect,
 }
 
-/// The path keeps this much beside a progress strip; the count goes first.
-const PATH_MIN: f32 = 160.0;
+/// The path keeps this much beside a progress strip and an overview's numbers; the count goes first.
+pub const PATH_MIN: f32 = 160.0;
+
+/// The icon-size slider with the space around it.
+const SLIDER_W: f32 = 142.0;
 
 /// The bottom bar's parts. Painting, clicks, Tab and screen readers all take them from here.
 pub fn bar_slots(app: &App) -> BarSlots {
@@ -1572,21 +1575,31 @@ pub fn bar_slots(app: &App) -> BarSlots {
 /// The same in the bar of pane `k`, which need not be the one in use.
 pub fn slots_of(app: &App, k: usize) -> BarSlots {
     let s = crate::panes::lay(app, k).status;
-    let text_w = app.gfx().map_or(0.0, |g| g.measure(&bar_text(app, k), Font::Caption));
-    // Half a card has no room for the slider.
-    slots(s, app.tabs[k].view == View::Icons && crate::panes::other(app).is_none(), text_w, crate::progress::view::strip_w(app, s), close_w(app))
+    slots(s, has_slider(app, k), bar_text(app, k).1, crate::progress::view::strip_w(app, s), close_w(app))
 }
 
-/// The bar's text. In a pane too narrow for the path beside it only what comes first in it.
-fn bar_text(app: &App, k: usize) -> String {
+/// Half a card has no room for it.
+fn has_slider(app: &App, k: usize) -> bool {
+    app.tabs[k].view == View::Icons && crate::panes::other(app).is_none()
+}
+
+/// The bar's text and its width. In a pane too narrow for the path beside it only what comes first
+/// in it; so in any overview, whose numbers would otherwise end in the middle of one.
+pub fn bar_text(app: &App, k: usize) -> (String, f32) {
     let mut s = status_line(app, k);
+    let Some(g) = app.gfx() else { return (s, 0.0) };
     let bar = crate::panes::lay(app, k).status;
     let strip = crate::progress::view::strip_w(app, bar);
-    let room = bar.w - close_w(app) - 44.0 - PATH_MIN - if strip > 0.0 { strip + 16.0 } else { 0.0 };
-    if crate::panes::other(app).is_some() && app.gfx().is_some_and(|g| g.measure(&s, Font::Caption) > room) {
-        s.truncate(s.find(", ").unwrap_or(s.len()));
+    let room = bar.w - close_w(app) - 44.0 - PATH_MIN - if strip > 0.0 { strip + 16.0 } else { 0.0 } - if has_slider(app, k) { SLIDER_W } else { 0.0 };
+    let overview = matches!(app.tabs[k].loc, Loc::Usage { .. });
+    let mut w = g.measure(&s, Font::Caption);
+    while w > room && (overview || crate::panes::other(app).is_some()) {
+        // A comma in a name is not where a part ends.
+        let Some(end) = s.rfind(", ").filter(|_| !s.contains('„')) else { break };
+        s.truncate(end);
+        w = g.measure(&s, Font::Caption);
     }
-    s
+    (s, w.min(if overview { room.max(260.0) } else { 260.0 }))
 }
 
 /// Width of the button that closes this pane, with the space around it.
@@ -1604,8 +1617,7 @@ fn slots(s: Rect, slider: bool, text_w: f32, strip_w: f32, close_w: f32) -> BarS
     let close = s.right(close_w);
     let s = s.cut_right(close_w);
     let slider = if slider { s.right(150.0).inset(16.0, 0.0) } else { Rect::default() };
-    let slider_w = if slider.w > 0.0 { slider.w + 24.0 } else { 0.0 };
-    let text_w = text_w.min(260.0);
+    let slider_w = if slider.w > 0.0 { SLIDER_W } else { 0.0 };
     let right = s.cut_right(12.0).cut_right(slider_w);
     let mut count = right.right(text_w.min((right.w - 8.0).max(0.0)));
     if strip_w <= 0.0 {
@@ -1790,8 +1802,8 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     }
     if count.w > 0.0 {
         // The box is wider than the text, so that rounding never cuts its end.
-        let w = 260f32.min(count.r() - s.x - 8.0);
-        c.text(&bar_text(app, app.cur), Rect::new(count.r() - w, s.y, w, s.h), Font::Caption, t.ink3, Align::End);
+        let w = if count.w > 260.0 { count.w + 2.0 } else { 260.0 }.min(count.r() - s.x - 8.0);
+        c.text(&bar_text(app, app.cur).0, Rect::new(count.r() - w, s.y, w, s.h), Font::Caption, t.ink3, Align::End);
     }
 }
 
@@ -1931,7 +1943,7 @@ mod tests {
                 assert_eq!(b.strip.w, 0.0, "{at}");
             } else {
                 // The count goes before the path does, and it goes whole.
-                assert!(b.count.w == 0.0 || (b.count.w - text.min(260.0)).abs() < 0.01 && path.w >= PATH_MIN - 0.01, "{at}");
+                assert!(b.count.w == 0.0 || (b.count.w - text).abs() < 0.01 && path.w >= PATH_MIN - 0.01, "{at}");
                 assert!(b.strip.w == strip || path.w == 0.0, "{at}");
             }
         }
@@ -1946,7 +1958,7 @@ mod tests {
                     let b = slots(s, icons, text, 0.0, 0.0);
                     let old = s.right(150.0).inset(16.0, 0.0);
                     let slider_w = if icons { old.w + 24.0 } else { 0.0 };
-                    assert_eq!(b.path_end, s.r() - 12.0 - slider_w - text.min(260.0) - 20.0);
+                    assert_eq!(b.path_end, s.r() - 12.0 - slider_w - text - 20.0);
                     assert_eq!(b.slider, if icons { old } else { Rect::default() });
                     assert!((b.count.r() - (s.r() - 12.0 - slider_w)).abs() < 0.001);
                     assert_eq!(b.edit, s);
