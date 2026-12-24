@@ -391,7 +391,7 @@ pub fn after_rename(app: &mut App, from: &Path, name: &str) {
 
 /// fm's own change will have reached the index by then: shown without the wait that others'
 /// changes have. Restarts the timer when it is already armed (it could fire too early).
-fn rerun_soon() {
+pub fn rerun_soon() {
     ST.with(|s| s.borrow_mut().rerun_armed = true);
     unsafe {
         SetTimer(Some(crate::win::hub()), TIMER_RERUN, 500, None);

@@ -74,8 +74,9 @@ struct Shared {
     slot: Mutex<Slot>,
     stop: AtomicBool,
     token: CancelToken,
-    /// Something changed: the index is asked again between two folders.
+    /// Something changed: the index is asked again, `due` at once, else when its time comes.
     again: AtomicBool,
+    due: AtomicBool,
 }
 
 /// The newest state not shown yet, and the way to the window, which is there once the last one was
@@ -101,6 +102,17 @@ impl Shared {
 
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Something changed and the index may be asked, `since` its last answer. What fm did itself does
+    /// not wait; on a busy disk something changes all the time.
+    fn ask_now(&self, since: Duration) -> bool {
+        let now = self.again.load(Ordering::Relaxed) && (since >= REFRESH || self.due.load(Ordering::Relaxed));
+        if now {
+            self.again.store(false, Ordering::Relaxed);
+            self.due.store(false, Ordering::Relaxed);
+        }
+        now
     }
 }
 
@@ -293,7 +305,7 @@ fn start(app: &mut App) {
         skipped: !app.tab().usage.stopped,
         dir,
     };
-    let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false) });
+    let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) });
     let id = app.tab().id;
     // Tests and offscreen renders have no message loop: bg::run measures at once.
     if !app.offscreen && !crate::win::hub().is_invalid() {
@@ -344,6 +356,11 @@ fn arrived(app: &mut App, id: u64, s: &Arc<Shared>) {
         {
             take(app.tab_mut(), n);
             show(app);
+            // A change the worker did not get to ask about.
+            if app.tab().usage.job.is_none() && s.again.load(Ordering::Relaxed) {
+                app.tab_mut().usage.due |= s.due.load(Ordering::Relaxed);
+                crate::search::rerun_soon();
+            }
             // The index came up while its answer "not yet" was on the way.
             let u = &app.tab().usage;
             if u.due && u.job.is_none() && u.news.as_ref().is_some_and(|n| n.phase == Phase::Indexing) {
@@ -418,6 +435,9 @@ pub fn tick(app: &mut App) -> Option<Duration> {
         return None;
     }
     if let Some(j) = &u.job {
+        if std::mem::take(&mut u.due) {
+            j.s.due.store(true, Ordering::Relaxed);
+        }
         j.s.again.store(true, Ordering::Relaxed);
         return None;
     }
@@ -549,12 +569,13 @@ fn failed(e: &std::io::Error) -> News {
 /// The index's answer, then the folders it leaves out, one after another.
 fn indexed(ask: &Ask, s: &Shared, mut base: Usage) {
     let mut got: HashMap<String, Arc<Total>> = HashMap::new();
-    let mut sent: Option<Instant> = None;
+    let (mut sent, mut asked) = (None::<Instant>, Instant::now());
     loop {
-        if s.again.swap(false, Ordering::Relaxed)
-            && let Answer::Ready(u) = ask.index(s)
-        {
-            base = u;
+        if s.ask_now(asked.elapsed()) {
+            if let Answer::Ready(u) = ask.index(s) {
+                base = u;
+            }
+            asked = Instant::now();
         }
         let missing = |base: &Usage, got: &mut HashMap<String, Arc<Total>>| -> Vec<String> {
             let mut known = |p: &String| got.contains_key(p) || remembered(p).is_some_and(|t| got.insert(p.clone(), t).is_none());
@@ -574,9 +595,12 @@ fn indexed(ask: &Ask, s: &Shared, mut base: Usage) {
         let mut quiet = false;
         let total = Tree::walk(&Win32DirSource, Path::new(&next), ask, s, true, None, &mut |_, silent| {
             // A big one takes minutes; changes elsewhere show meanwhile.
-            let again = s.again.swap(false, Ordering::Relaxed);
-            if again && let Answer::Ready(u) = ask.index(s) {
-                base = u;
+            let again = s.ask_now(asked.elapsed());
+            if again {
+                if let Answer::Ready(u) = ask.index(s) {
+                    base = u;
+                }
+                asked = Instant::now();
             }
             if again || quiet != silent {
                 quiet = silent;
@@ -1434,7 +1458,7 @@ pub fn demo(app: &mut App, stage: &str) {
     take(t, n);
     (t.usage.asked, t.usage.taken) = (None, Some(412 * GB));
     if measuring {
-        let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false) };
+        let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) };
         t.usage.job = Some(Job { s: Arc::new(s), hwnd: 0 });
     }
     app.reload(None);
@@ -1700,7 +1724,7 @@ mod tests {
         let d = Dir::new("late");
         d.file("b.txt", 3000);
         let mut app = window(over(&d.0));
-        let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false) });
+        let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) });
         app.tab_mut().usage.job = Some(Job { s: s.clone(), hwnd: 0 });
         let id = app.tab().id;
         app.go(Loc::Folder(d.0.clone()));
@@ -1722,12 +1746,38 @@ mod tests {
     }
 
     #[test]
+    fn while_folders_are_measured_the_index_is_asked_as_seldom_as_after() {
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        demo(&mut app, "measuring");
+        let s = app.tab().usage.job.as_ref().unwrap().s.clone();
+        assert!(!s.ask_now(REFRESH), "nothing changed");
+        assert_eq!(tick(&mut app), None);
+        assert!(!s.ask_now(REFRESH - Duration::from_millis(1)));
+        assert!(s.ask_now(REFRESH) && !s.ask_now(REFRESH), "the change is kept, and asked about once");
+        // What fm did itself is asked about at once, and once.
+        app.tab_mut().usage.due = true;
+        tick(&mut app);
+        tick(&mut app);
+        assert!(s.ask_now(Duration::ZERO) && !s.ask_now(REFRESH));
+        tick(&mut app);
+        assert!(!s.ask_now(Duration::ZERO));
+        // The worker ends without having asked: the window does.
+        app.tab_mut().usage.due = true;
+        tick(&mut app);
+        s.slot().news = Some(News { done: true, live: true, ..Default::default() });
+        let id = app.tab().id;
+        arrived(&mut app, id, &s);
+        assert!(app.tab().usage.job.is_none() && app.tab().usage.due);
+    }
+
+    #[test]
     fn the_focus_stays_on_its_item_when_rows_change_places() {
         let d = Dir::new("busy");
         d.file("b.txt", 3000).file("c.txt", 1000);
         let mut app = window(over(&d.0));
         focus(&mut app, "c.txt");
-        let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false) });
+        let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) });
         app.tab_mut().usage.job = Some(Job { s: s.clone(), hwnd: 0 });
         let line = |n: &str, bytes: u64| Line { e: Entry { size: bytes, sized: true, ..entry(&d.0.join(n), false, 0x20, 0) }, sum: Sum { bytes, files: 1, ..Default::default() }, is: Is::Known };
         s.slot().news = Some(News { lines: vec![line("b.txt", 3000), line("c.txt", 9000)], done: true, ..Default::default() });
@@ -1841,7 +1891,7 @@ mod tests {
         let d = Dir::new("eject");
         d.file("b.txt", 3000);
         let mut app = window(over(&d.0));
-        let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false) });
+        let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) });
         app.tab_mut().usage.job = Some(Job { s: s.clone(), hwnd: 0 });
         let root = fsys::root_key(&d.0).unwrap();
         leave_drive(app.tab_mut(), &root);
