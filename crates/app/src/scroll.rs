@@ -26,6 +26,9 @@ pub enum Area {
     Pane(usize),
     Side,
     Preview,
+    /// The inside of the file in the preview pane or in Quick Look, and the same sideways.
+    Doc,
+    DocAcross,
 }
 
 pub struct Bar {
@@ -71,7 +74,7 @@ impl Bar {
         }
     }
     /// Content position with the thumb's start at `p` (window coordinate along the bar).
-    fn pos_at(&self, p: f32) -> f32 {
+    pub fn pos_at(&self, p: f32) -> f32 {
         let start = if self.vertical { self.track.y } else { self.track.x };
         let room = self.track_len() - self.thumb_len();
         if room <= 0.0 { 0.0 } else { ((p - start) / room).clamp(0.0, 1.0) * self.max() }
@@ -158,8 +161,20 @@ pub fn bars(app: &App) -> Vec<Bar> {
     }
     if let Some(p) = app.lay.preview.map(|p| p.cut_top(app.preview_top)) {
         add(Area::Preview, true, right(p), app.preview_h, p.h, app.preview_scroll);
+        v.extend(app.pane.bars());
     }
     v
+}
+
+/// The bars of a file's content shown in `area` ([`crate::flow::Flow::place`] and `across`).
+pub fn doc_bars(area: Rect, down: (f32, f32, f32), across: (f32, f32, f32)) -> Vec<Bar> {
+    let wide = across.1 > across.2 + 0.5;
+    let right = if wide { area.cut_bottom(STRIP) } else { area }.right(STRIP);
+    let v = [
+        Bar { area: Area::Doc, vertical: true, track: right, pos: down.0, len: down.1, view: down.2 },
+        Bar { area: Area::DocAcross, vertical: false, track: area.bottom(STRIP), pos: across.0, len: across.1, view: across.2 },
+    ];
+    v.into_iter().filter(|b| b.max() > 0.5 && b.track_len() > THUMB_MIN).collect()
 }
 
 fn bar(app: &App, area: Area) -> Option<Bar> {
@@ -179,6 +194,7 @@ fn pos(app: &App, area: Area) -> f32 {
         Area::Pane(k) => crate::views::pane(app, k).map_or(0.0, |p| p.scroll),
         Area::Side => app.side_scroll,
         Area::Preview => app.preview_scroll,
+        Area::Doc | Area::DocAcross => bar(app, area).map_or(0.0, |b| b.pos),
     }
 }
 
@@ -200,6 +216,7 @@ pub fn set(app: &mut App, area: Area, v: f32) {
         }
         Area::Side => app.side_scroll = v,
         Area::Preview => app.preview_scroll = v,
+        Area::Doc | Area::DocAcross => app.pane.scroll_to(area, v),
     }
 }
 
@@ -530,7 +547,7 @@ pub fn paint(app: &mut App, c: &mut Canvas, t: &Theme) {
     }
 }
 
-fn draw(c: &mut Canvas, t: &Theme, b: &Bar, wide: bool, held: bool, alpha: f32) {
+pub fn draw(c: &mut Canvas, t: &Theme, b: &Bar, wide: bool, held: bool, alpha: f32) {
     let hc = t.mode == Mode::HighContrast;
     let a = |col: Color, k: f32| Color { a: col.a * k * alpha, ..col };
     if wide {

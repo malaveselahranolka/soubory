@@ -243,6 +243,7 @@ pub fn cli(args: &[String]) -> i32 {
             "side" => Area::Side,
             "across" => Area::Across,
             "preview" => Area::Preview,
+            "doc" => Area::Doc,
             _ => Area::Main,
         });
     }

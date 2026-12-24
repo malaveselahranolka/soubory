@@ -7,9 +7,11 @@
 //! its file type is not tried again until fm starts anew. The UI thread never calls into a
 //! handler, and never destroys a window while a host is inside it (that would wait for prevhost).
 use crate::fsys::{self, Entry, wide};
+use crate::flow::{Doc, Flow, Look, Para, Piece};
 use crate::geom::Rect;
-use crate::gfx::{Canvas, Font};
+use crate::gfx::Canvas;
 use crate::pool::Pool;
+use crate::scroll::{self, Area, Bar};
 use crate::theme::{Color, Theme};
 use std::{
     cell::RefCell,
@@ -26,7 +28,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::{Direct2D::ID2D1Bitmap, DirectWrite::IDWriteTextLayout, Gdi::*, Imaging::*},
+        Graphics::{Direct2D::ID2D1Bitmap, Gdi::*, Imaging::*},
         System::Com::*,
         UI::{
             Shell::{PropertiesSystem::*, *},
@@ -38,7 +40,13 @@ use windows::{
 
 /// A preview's content is ready (hub): lparam = boxed `Arrived`.
 pub const WM_APP_PREVIEW: u32 = WM_APP + 66;
-const TEXT_LIMIT: usize = 512 * 1024;
+/// As much of a text is read, for as long. It covers what is ever read by eye.
+const TEXT_MAX: u64 = 8 << 20;
+const TEXT_TIME: Duration = Duration::from_secs(2);
+/// A larger text is data, not code: it is not coloured.
+const COLOURED: usize = 1 << 20;
+/// A larger one is not taken for Markdown.
+const MARKDOWN: usize = 512 << 10;
 const HANDLER_KEY: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
 /// How long a handler may take to show a file, and then to answer when it is asked.
 const HANDLER_LIMIT: Duration = Duration::from_secs(5);
@@ -48,7 +56,8 @@ pub enum Content {
     Nothing,
     Loading,
     Image { w: u32, h: u32, data: Vec<u8> },
-    Text(String),
+    /// Text, tables, a listing or pages, on their way to [`Preview::flow`].
+    Flow(Doc),
     Handler,
     /// No preview for this type, or it failed.
     Icon,
@@ -191,13 +200,15 @@ pub struct Preview {
     /// That window has no surface of its own (composition only): a child needs one (layered).
     composed: bool,
     generation: u64,
+    /// The same for the readers, which ask it from their threads.
+    newest: Arc<AtomicU64>,
     path: PathBuf,
     entry: Option<Entry>,
     pub content: Content,
     /// Largest side of a decoded picture; 0: pictures are left to thumbnails.
     max_px: u32,
     bmp: Option<ID2D1Bitmap>,
-    text: Pages,
+    pub flow: Flow,
     host: Option<Host>,
     /// Where the handler's preview goes, in the window's pixels.
     place: RECT,
@@ -205,6 +216,13 @@ pub struct Preview {
     pub ground: Color,
     /// Something is drawn over the preview; a handler's window would lie on top of it.
     covered: bool,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        // What is still being read for it is not wanted any more.
+        self.newest.store(u64::MAX, SeqCst);
+    }
 }
 
 impl Preview {
@@ -215,12 +233,13 @@ impl Preview {
             window,
             composed,
             generation: 0,
+            newest: Default::default(),
             path: PathBuf::new(),
             entry: None,
             content: Content::Nothing,
             max_px,
             bmp: None,
-            text: Pages::default(),
+            flow: Flow::default(),
             host: None,
             place: RECT::default(),
             ground: Color::default(),
@@ -242,7 +261,7 @@ impl Preview {
         self.reset();
         // The same file again (it changed): stay where the reader was, e.g. a growing log.
         if self.path != path {
-            self.text = Pages::default();
+            self.flow = Flow::default();
         }
         self.path = path.to_path_buf();
         self.entry = Some(e.clone());
@@ -267,8 +286,8 @@ impl Preview {
 
     fn reset(&mut self) {
         self.generation += 1;
+        self.newest.store(self.generation, SeqCst);
         self.bmp = None;
-        self.text.blocks.clear();
         self.content = Content::Nothing;
         if let Some(h) = &self.host {
             h.detach();
@@ -279,13 +298,13 @@ impl Preview {
     fn start(&mut self) {
         let Some(e) = &self.entry else { return };
         let kind = kind_of(e);
-        self.content = match kind {
+        let content = match kind {
             Kind::Cloud => Content::Cloud,
             Kind::None => Content::Icon,
             Kind::Image if self.max_px == 0 => Content::Icon,
             Kind::Stuck => Content::Stuck,
             Kind::Image | Kind::Text => {
-                let job = Job { id: self.id, generation: self.generation, path: self.path.clone(), entry: e.clone(), max_px: self.max_px, hidden: false, newest: Default::default(), image: kind == Kind::Image };
+                let job = Job { id: self.id, generation: self.generation, path: self.path.clone(), entry: e.clone(), max_px: self.max_px, hidden: false, newest: self.newest.clone(), image: kind == Kind::Image };
                 if crate::win::hub().is_invalid() {
                     // Offscreen renders show the final state.
                     read(&job)
@@ -307,6 +326,7 @@ impl Preview {
                 Content::Loading
             }
         };
+        self.take(content);
     }
 
     fn accept(&mut self, a: Arrived) {
@@ -314,8 +334,15 @@ impl Preview {
             return;
         }
         let What::Made(m) = a.what else { return };
-        self.content = m.content;
+        self.take(m.content);
         self.seat();
+    }
+
+    fn take(&mut self, mut content: Content) {
+        if let Content::Flow(doc) = &mut content {
+            self.flow.set(std::mem::take(doc));
+        }
+        self.content = content;
     }
 
     pub fn cover(&mut self, on: bool) {
@@ -381,9 +408,9 @@ impl Preview {
                 }
                 true
             }
-            Content::Text(s) => {
+            Content::Flow(_) => {
                 c.push_clip(area);
-                self.text.draw(c, s, area, pad, t.ink);
+                self.flow.draw(c, t, area, pad, &mut |_, _, _| {});
                 c.pop_clip();
                 true
             }
@@ -393,13 +420,26 @@ impl Preview {
 
     /// Scrolls text by `dy`. False when there is none.
     pub fn wheel(&mut self, dy: f32) -> bool {
-        self.text.pending += dy;
-        matches!(self.content, Content::Text(_))
+        self.flow.by(0.0, dy);
+        matches!(self.content, Content::Flow(_))
+    }
+
+    /// The scroll bars of what is inside the file.
+    pub fn bars(&self) -> Vec<Bar> {
+        match self.content {
+            Content::Flow(_) => scroll::doc_bars(self.flow.area(), self.flow.place(), self.flow.across()),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn scroll_to(&mut self, area: Area, to: f32) {
+        if area == Area::DocAcross { self.flow.to_x(to) } else { self.flow.to(to) }
     }
 
     /// The target the bitmap was made for is gone.
     pub fn forget_bitmap(&mut self) {
         self.bmp = None;
+        self.flow.forget();
     }
 
     /// For `--dev-keys`.
@@ -408,129 +448,13 @@ impl Preview {
             Content::Nothing => "nothing",
             Content::Loading => "loading",
             Content::Image { .. } => "image",
-            Content::Text(_) => "text",
+            Content::Flow(_) => "text",
             Content::Handler => "handler",
             Content::Icon => "icon",
             Content::Cloud => "cloud",
             Content::Stuck => "stuck",
             Content::Internet => "internet",
         }
-    }
-}
-
-/// A long text laid out piece by piece: one layout of half a megabyte takes DirectWrite seconds,
-/// so only the blocks on screen are made. The place is a block and the way into it, which stays
-/// true whatever the heights of the blocks not laid out yet.
-#[derive(Default)]
-struct Pages {
-    width: f32,
-    blocks: Vec<Block>,
-    top: usize,
-    off: f32,
-    /// Scrolled since the last frame.
-    pending: f32,
-}
-
-struct Block {
-    range: std::ops::Range<usize>,
-    made: Option<(IDWriteTextLayout, f32)>,
-}
-
-/// Cuts at line ends, a line too long for one block wherever it has to be.
-fn blocks(s: &str) -> Vec<std::ops::Range<usize>> {
-    const MAX: usize = 4000;
-    let mut out = Vec::new();
-    let mut from = 0;
-    while from < s.len() {
-        let mut to = (from + MAX).min(s.len());
-        while !s.is_char_boundary(to) {
-            to -= 1;
-        }
-        match s[from..to].rfind('\n') {
-            // The break itself stands between the two layouts.
-            Some(n) if to < s.len() => {
-                out.push(from..from + n);
-                from += n + 1;
-            }
-            _ => {
-                out.push(from..to);
-                from = to;
-            }
-        }
-    }
-    out
-}
-
-impl Pages {
-    fn height(&mut self, c: &Canvas, s: &str, i: usize) -> f32 {
-        let b = &mut self.blocks[i];
-        if b.made.is_none() {
-            // A block of blank lines or an empty one is still a line high.
-            let t = &s[b.range.clone()];
-            b.made = c.g.text_layout(if t.is_empty() { " " } else { t }, Font::Mono, self.width);
-        }
-        b.made.as_ref().map_or(0.0, |m| m.1)
-    }
-
-    fn draw(&mut self, c: &mut Canvas, s: &str, area: Rect, pad: (f32, f32), ink: Color) {
-        let inner = area.inset(pad.0, pad.1);
-        if self.blocks.is_empty() {
-            self.blocks = blocks(s).into_iter().map(|range| Block { range, made: None }).collect();
-        }
-        if self.width != inner.w {
-            self.width = inner.w;
-            self.blocks.iter_mut().for_each(|b| b.made = None);
-        }
-        if self.blocks.is_empty() {
-            return;
-        }
-        // The same file reloaded shorter: back within the text.
-        self.top = self.top.min(self.blocks.len() - 1);
-        self.off += std::mem::take(&mut self.pending);
-        while self.off < 0.0 && self.top > 0 {
-            self.top -= 1;
-            self.off += self.height(c, s, self.top);
-        }
-        self.off = self.off.max(0.0);
-        while self.top + 1 < self.blocks.len() && self.off >= self.height(c, s, self.top) {
-            self.off -= self.height(c, s, self.top);
-            self.top += 1;
-        }
-        // Not past the end: the last block's end stays at the bottom.
-        let mut below = -self.off;
-        let mut i = self.top;
-        while i < self.blocks.len() && below < inner.h {
-            below += self.height(c, s, i);
-            i += 1;
-        }
-        let mut back = inner.h - below;
-        while back > 0.0 {
-            if self.off >= back {
-                self.off -= back;
-                break;
-            }
-            back -= self.off;
-            self.off = 0.0;
-            if self.top == 0 {
-                break;
-            }
-            self.top -= 1;
-            self.off = self.height(c, s, self.top);
-        }
-        let mut y = inner.y - self.off;
-        for i in self.top..self.blocks.len() {
-            if y >= area.b() {
-                break;
-            }
-            let h = self.height(c, s, i);
-            if let Some((l, _)) = &self.blocks[i].made {
-                c.draw_layout(l, inner.x, y, ink);
-            }
-            y += h;
-        }
-        // Blocks far behind are let go: a long read must not end up holding all of them.
-        let near = self.top.saturating_sub(8)..self.top + 64;
-        self.blocks.iter_mut().enumerate().filter(|(i, _)| !near.contains(i)).for_each(|(_, b)| b.made = None);
     }
 }
 
@@ -975,7 +899,7 @@ fn read(j: &Job) -> Content {
     if j.image {
         decode_image(&j.path, j.max_px).map_or(Content::Icon, |(w, h, data)| Content::Image { w, h, data })
     } else {
-        read_text(&j.path).map_or(Content::Icon, Content::Text)
+        read_text(j).content
     }
 }
 
@@ -1028,17 +952,88 @@ pub fn watch() -> bool {
     busy
 }
 
-pub fn read_text(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    f.by_ref().take(TEXT_LIMIT as u64).read_to_end(&mut buf).ok()?;
-    let truncated = buf.len() >= TEXT_LIMIT;
-    let mut s = decode_text(&buf)?;
-    if truncated {
-        s.push_str("\n\n…");
+/// A text file, coloured or set by what it is.
+fn read_text(j: &Job) -> Made {
+    match text_of(j) {
+        Ok(Some((text, whole))) => {
+            let mut doc = set_text(&j.entry.ext().to_ascii_lowercase(), &text);
+            if let Some(size) = whole {
+                doc.pieces.push(Piece::Text(Para::new(Look::Note, format!("Zobrazeno prvních {} z {}.", short_size(size.0), short_size(size.1)))));
+            }
+            Content::Flow(doc).into()
+        }
+        _ => Content::Icon.into(),
     }
-    Some(s)
+}
+
+/// „8 MB“, not „8,00 MB“, inside a sentence.
+fn short_size(n: u64) -> String {
+    let s = fsys::format_size(n);
+    let (num, unit) = s.split_at(s.rfind(|c: char| c.is_ascii_digit()).map_or(0, |i| i + 1));
+    let num = if num.contains([',', '.']) { num.trim_end_matches('0').trim_end_matches([',', '.']) } else { num };
+    format!("{num}{unit}")
+}
+
+/// How much of a file was read, and how much there is.
+type Cut = (u64, u64);
+
+/// The text, and when it was not read to its end, how much of it this is. None: not a text.
+fn text_of(j: &Job) -> std::io::Result<Option<(String, Option<Cut>)>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(&j.path)?;
+    let size = f.metadata()?.len();
+    let start = Instant::now();
+    let mut b = Vec::new();
+    while (b.len() as u64) < TEXT_MAX && start.elapsed() < TEXT_TIME && j.wanted() {
+        let first = b.is_empty();
+        if f.by_ref().take((TEXT_MAX - b.len() as u64).min(256 << 10)).read_to_end(&mut b)? == 0 {
+            break;
+        }
+        // Its beginning tells, before a whole video is read.
+        if first && decode_text(&b[..b.len().min(4096)]).is_none() {
+            return Ok(None);
+        }
+    }
+    let cut = (size > b.len() as u64).then_some((b.len() as u64, size));
+    if cut.is_some() {
+        whole_letters(&mut b);
+    }
+    Ok(decode_text(&b).map(|t| (t, cut)))
+}
+
+/// Takes away the letter that the limit cut in two.
+fn whole_letters(b: &mut Vec<u8>) {
+    if b.starts_with(&[0xFF, 0xFE]) || b.starts_with(&[0xFE, 0xFF]) {
+        b.truncate(b.len() & !1);
+        let high = if b[0] == 0xFF { b.len() - 1 } else { b.len() - 2 };
+        // The first half of a pair (emoji).
+        if b.len() > 2 && (0xD8..0xDC).contains(&b[high]) {
+            b.truncate(b.len() - 2);
+        }
+    } else if let Err(e) = std::str::from_utf8(b)
+        && e.error_len().is_none()
+    {
+        b.truncate(e.valid_up_to());
+    }
+}
+
+/// The pieces of a text file with the extension `ext`.
+fn set_text(ext: &str, text: &str) -> Doc {
+    if matches!(ext, "md" | "markdown")
+        && text.len() <= MARKDOWN
+        && let Some(doc) = crate::markdown::read(text)
+    {
+        return doc;
+    }
+    let mut state = crate::highlight::State::default();
+    let mut piece = |r: std::ops::Range<usize>| {
+        let mut p = Para::new(Look::Mono, &text[r]);
+        if text.len() <= COLOURED {
+            (p.spans, state) = crate::highlight::spans(ext, &p.text, state);
+        }
+        Piece::Text(p)
+    };
+    Doc { pieces: crate::flow::blocks(text).into_iter().map(&mut piece).collect(), ..Default::default() }
 }
 
 /// UTF-8 (with or without BOM), UTF-16 LE/BE with BOM, else Windows-1250 (Czech ANSI).
@@ -1105,18 +1100,52 @@ pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
 mod tests {
     use super::*;
 
+    fn job(path: PathBuf) -> Job {
+        let entry = crate::app::tests::test_entry(&path.file_name().unwrap().to_string_lossy());
+        Job { id: 1, generation: 1, path, entry, max_px: 2560, hidden: false, newest: Arc::new(AtomicU64::new(1)), image: false }
+    }
+
+    fn pieces(m: Made) -> Vec<(Look, String)> {
+        let Content::Flow(d) = m.content else { panic!("not a text") };
+        d.pieces.into_iter().map(|p| if let Piece::Text(p) = p { (p.look, p.text) } else { panic!() }).collect()
+    }
+
     #[test]
-    fn long_text_is_cut_into_blocks_without_losing_any() {
-        let lines: String = (0..3000).map(|i| format!("řádek {i}\n")).collect();
-        let b = blocks(&lines);
-        assert!(b.len() > 5 && b.iter().all(|r| r.len() <= 4000));
-        let back: Vec<&str> = b.iter().map(|r| &lines[r.clone()]).collect();
-        assert_eq!(back.join("\n"), lines.trim_end_matches('\n').to_string() + if lines.ends_with('\n') && b.last().unwrap().end == lines.len() { "\n" } else { "" });
-        // One line without an end, of two-byte letters: cut at letters, nothing dropped.
-        let one = "ž".repeat(9000);
-        assert_eq!(blocks(&one).iter().map(|r| &one[r.clone()]).collect::<String>(), one);
-        assert_eq!(blocks("\n\n\n"), vec![0..3]);
-        assert!(blocks("").is_empty());
+    fn a_text_is_read_up_to_its_limit_and_says_so() {
+        let d = std::env::temp_dir().join(format!("fm-text-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let max = TEXT_MAX as usize;
+        // Exactly at the limit: whole, without a note. One endless line.
+        let f = d.join("presne.txt");
+        std::fs::write(&f, vec![b'a'; max]).unwrap();
+        let p = pieces(read_text(&job(f.clone())));
+        assert!(p.iter().all(|p| p.0 == Look::Mono) && p.iter().map(|p| p.1.len()).sum::<usize>() == max);
+        // Cut inside a letter: nothing broken at the end, and the note.
+        let utf8 = "a".to_string() + &"ž".repeat(6 << 20);
+        let utf16 = |s: &str| [0xFF, 0xFE].into_iter().chain(s.encode_utf16().flat_map(|u| u.to_le_bytes())).collect::<Vec<u8>>();
+        let horses = utf16(&("a".to_string() + &"🐴".repeat(3 << 20)));
+        for (name, bytes, letter) in [("utf8.txt", utf8.into_bytes(), 'ž'), ("utf16.txt", horses, '🐴'), ("1250.txt", [vec![b'a'], vec![0x9E; 12 << 20]].concat(), 'ž')] {
+            let f = d.join(name);
+            let size = bytes.len() as u64;
+            std::fs::write(&f, bytes).unwrap();
+            // A loaded machine may not come to the limit in two seconds; the note says how far.
+            let (text, cut) = text_of(&job(f.clone())).unwrap().unwrap();
+            assert_eq!(cut.map(|c| c.1), Some(size), "{name}");
+            assert!(text.starts_with('a') && text.chars().skip(1).all(|c| c == letter), "{name}");
+            let p = pieces(read_text(&job(f)));
+            let (look, said) = (p.last().unwrap().0, p.last().unwrap().1.replace('\u{a0}', " "));
+            assert!(look == Look::Note && said.starts_with("Zobrazeno prvních ") && said.ends_with(" MB."), "{name}: {said}");
+        }
+        // Not a text, and nobody waits any more.
+        let f = d.join("film.ts");
+        std::fs::write(&f, [0x47, 0, 0, 0x10]).unwrap();
+        assert!(matches!(read_text(&job(f)).content, Content::Icon));
+        let late = job(d.join("presne.txt"));
+        late.newest.store(2, SeqCst);
+        assert!(text_of(&late).unwrap().is_none_or(|t| t.0.is_empty()));
+        std::fs::remove_dir_all(&d).unwrap();
+        let sizes = [8 << 20, 12 << 20, 100 << 20, 1300 << 10].map(|n| short_size(n).replace(',', ".").replace('\u{a0}', " "));
+        assert_eq!(sizes, ["8 MB", "12 MB", "100 MB", "1.27 MB"]);
     }
 
     #[test]

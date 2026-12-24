@@ -1009,7 +1009,7 @@ fn scroll_bar(app: &App, k: &Kind, vertical: bool) -> Option<crate::scroll::Bar>
         Area::Main | Area::Across => *k == Kind::Content,
         Area::Side => *k == Kind::Sidebar,
         Area::Preview => *k == Kind::Pane,
-        Area::Pane(_) => false,
+        Area::Pane(_) | Area::Doc | Area::DocAcross => false,
     })
 }
 

@@ -24,7 +24,7 @@ mod docread;
 mod droptarget;
 mod focus;
 mod filters;
-#[allow(dead_code)] // Drawn from step 1 on.
+#[allow(dead_code)] // Used from step 5 on.
 mod flow;
 mod fsys;
 mod geom;

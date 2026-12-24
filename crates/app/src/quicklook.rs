@@ -231,7 +231,7 @@ pub fn dev(what: &str) -> String {
         "space" => VK_SPACE,
         "end" | "top" => {
             with_ql(|ql| {
-                ql.view.wheel(if what == "end" { 1e9 } else { -1e9 });
+                if what == "end" { ql.view.flow.to_end() } else { ql.view.flow.to_start() }
                 ql.invalidate();
             });
             return state;
@@ -388,8 +388,12 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme, w: f32, h: f32) {
     let kind = if !ql.entry.size_known() { fsys::kind_name(&ql.entry) } else { format!("{} – {}", fsys::kind_name(&ql.entry), fsys::format_size(ql.entry.size)) };
     c.text(&kind, Rect::new(120.0, 0.0, (open.x - 136.0).max(0.0), BAR_H), Font::Small, t.ink3, Align::Center);
 
-    let pad = if matches!(ql.view.content, Content::Text(_)) { (24.0, 16.0) } else { (16.0, 16.0) };
+    let pad = if matches!(ql.view.content, Content::Flow(_)) { (24.0, 16.0) } else { (16.0, 16.0) };
     if ql.view.draw(c, t, area, pad) || matches!(ql.view.content, Content::Handler) {
+        // Always there when there is more: this window is for reading.
+        for b in ql.view.bars() {
+            crate::scroll::draw(c, t, &b, false, false, 1.0);
+        }
         return;
     }
     let mid = area.center(area.w.min(420.0), 260.0);
