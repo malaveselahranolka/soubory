@@ -19,8 +19,9 @@ pub(super) struct Sheet {
     /// Pixels by column; the rest have `usual`.
     pub widths: Vec<(std::ops::RangeInclusive<usize>, f32)>,
     pub usual: f32,
-    /// Hidden columns.
+    /// Hidden columns, and rows.
     pub hidden: Vec<std::ops::RangeInclusive<usize>>,
+    pub hidden_rows: Vec<std::ops::RangeInclusive<usize>>,
     /// Joined cells: row and column of the first one, and how many columns it reaches over.
     pub joined: HashMap<(usize, usize), usize>,
     pub more_rows: bool,
@@ -93,7 +94,7 @@ impl Sheet {
         for r in &self.rows {
             // A short gap looks as in the sheet, a long one only shows in the numbers.
             if before > 0 && r.number - before <= 4 {
-                lines.extend((before + 1..r.number).map(|n| (n, vec![Para::default(); cols.len()], 0)));
+                lines.extend((before + 1..r.number).filter(|n| !self.hidden_rows.iter().any(|h| h.contains(n))).map(|n| (n, vec![Para::default(); cols.len()], 0)));
             }
             before = r.number;
             let mut cells = vec![Para::default(); cols.len()];
@@ -171,7 +172,7 @@ pub(super) fn enough(sheets: &[Sheet]) -> bool {
 }
 
 /// „A“, „AB“.
-fn letters(mut col: usize) -> String {
+pub(super) fn letters(mut col: usize) -> String {
     let mut v = Vec::new();
     loop {
         v.push(b'A' + (col % 26) as u8);
@@ -321,6 +322,7 @@ fn cells(text: &str, f: &Formats, s: &mut Sheet, stop: &Stop) {
             Event::Open("row") => {
                 row = x.num("r").filter(|&r| r > row).unwrap_or(row + 1);
                 if x.attr("hidden").is_some() && x.on("hidden") {
+                    s.hidden_rows.push(row..=row);
                     x.skip();
                     continue;
                 }
@@ -496,7 +498,7 @@ fn sections(code: &str) -> Vec<Vec<Bit>> {
 }
 
 /// A number as its format shows it.
-fn shown(v: f64, code: &str, mac: bool) -> String {
+pub(super) fn shown(v: f64, code: &str, mac: bool) -> String {
     let all = sections(code);
     let (bits, v) = match &all[..] {
         [_, _, zero, ..] if v == 0.0 => (zero, v),

@@ -213,7 +213,7 @@ struct Line {
 impl Line {
     fn push(&mut self, s: &str, bold: bool, italic: bool) {
         let from = self.text.len();
-        self.text.push_str(s);
+        self.text.push_str(if from == 0 { s.trim_start() } else { s });
         for style in [bold.then_some(Style::Bold), italic.then_some(Style::Italic)].into_iter().flatten() {
             // Word cuts a sentence into many runs.
             match self.spans.iter_mut().rev().find(|o| o.1 == style && o.0.end == from) {
@@ -242,7 +242,7 @@ impl Line {
         let mut p = Para { text: self.text, look, spans: self.spans, mark, level: level.min(6) as u8, ..Default::default() };
         // The mark stands in the steps of indentation. What has none, or is wider („Článek 1“),
         // goes in front of the text.
-        if p.mark.chars().count() > p.level as usize * 3 + 1 || p.level == 0 {
+        if p.level == 0 || p.mark.chars().count() * 6 > p.level as usize * 24 + 6 {
             into_text(&mut p);
         }
         p
@@ -387,9 +387,11 @@ impl Level {
     /// The steps of indentation for an item `depth` deep (from 1): as many as its longest mark
     /// needs, so that all items of a list begin at the same place.
     fn steps(&self, depth: usize) -> usize {
-        let roman = self.format.ends_with("Roman");
-        let long = if self.format == "bullet" { 1 } else { self.text.chars().count() + if roman { 2 } else { 0 } - self.text.matches('%').count() };
-        depth.max(if long > 9 { 1 } else { long.div_ceil(3) })
+        // Its other numbers have mostly one digit.
+        let own = if self.format.ends_with("Roman") { 3 } else if self.format.ends_with("Letter") { 1 } else { 2 };
+        let long = if self.format == "bullet" { 1 } else { (self.text.chars().count() + own).saturating_sub(self.text.matches('%').count() + 1) };
+        let steps = (long * 5 + 6).div_ceil(24);
+        depth.max(if steps > 3 { 1 } else { steps })
     }
 }
 

@@ -183,7 +183,7 @@ fn word_lists_have_the_numbers_of_the_page() {
     ];
     let want = [
         ">1. první", ">>1.1. první první", ">>1.2. první druhý", ">>>a) písmeno", ">>>b) písmeno", ">2. druhý", ">>2.1. od začátku", "Mezi nimi.", ">3. třetí", ">7. znovu od sedmi", ">8. osm", ">• bod", ">>◦ kolečko", ">>>▪ čtvereček",
-        ">• bod stylem", ">>>Čl. I článek", ">>>Čl. II článek", ">>(2.1) odstavec", ">>>(i) pododstavec", ">01 stylem seznamu", "bez seznamu", "seznam, který není",
+        ">• bod stylem", ">>Čl. I článek", ">>Čl. II článek", ">>(2.1) odstavec", ">>>(i) pododstavec", ">01 stylem seznamu", "bez seznamu", "seznam, který není",
     ];
     assert_eq!(read_lines(docx(&body.concat())), want);
     assert_eq!([1, 4, 26, 27, 28, 53].map(|n| in_format(n, "lowerLetter")), ["a", "d", "z", "aa", "bb", "aaa"]);
@@ -232,6 +232,149 @@ fn a_long_word_document_ends_at_its_limits() {
     // Spans and depths from another world.
     let odd = r#"<w:tbl><w:tr><w:trPr><w:gridBefore w:val="4000000000"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="4000000000"/></w:tcPr><w:p><w:pPr><w:numPr><w:ilvl w:val="900"/><w:numId w:val="1"/></w:numPr><w:outlineLvl w:val="200"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p></w:tc><w:tc/></w:tr></w:tbl>"#;
     let _ = open(docx(&(odd.to_string() + &p("", None, "a"))));
+}
+
+// ---- Excel ---------------------------------------------------------------------------------------
+
+/// A book as Excel writes it: sheets by name, state and content after `<worksheet>`.
+fn xlsx(before: &str, sheets: &[(&str, &str, String)], strings: &str) -> Vec<u8> {
+    let list: String = sheets.iter().enumerate().map(|(i, s)| format!(r#"<sheet name="{}" sheetId="{}"{} r:id="rId{}"/>"#, s.0, i + 5, s.1, i + 1)).collect();
+    let book = format!(r#"{HEAD}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{RELS}"><fileVersion appName="xl"/>{before}<bookViews><workbookView/></bookViews><sheets>{list}</sheets><definedNames><definedName name="x">List1!$A$1</definedName></definedNames></workbook>"#);
+    // Files of the sheets in another order than the sheets.
+    let file = |i: usize| format!("worksheets/sheet{}.xml", sheets.len() - i);
+    let names: Vec<(String, String)> = (0..sheets.len()).map(|i| (format!("rId{}", i + 1), file(i))).collect();
+    let mut links: Vec<(&str, &str, &str)> = names.iter().map(|n| (n.0.as_str(), "worksheet", n.1.as_str())).collect();
+    links.extend([("rId90", "styles", "styles.xml"), ("rId91", "sharedStrings", "sharedStrings.xml")]);
+    let styles = r##"<styleSheet xmlns="x"><numFmts count="2"><numFmt numFmtId="164" formatCode="#,##0.00\ &quot;Kč&quot;"/><numFmt numFmtId="165" formatCode="[$-405]d\.\ mmmm\ yyyy;@"/></numFmts><fonts/><cellStyleXfs count="1"><xf numFmtId="9"/></cellStyleXfs><cellXfs count="6"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="10"/><xf numFmtId="20"/></cellXfs></styleSheet>"##;
+    let content: Vec<(String, String)> = sheets.iter().enumerate().map(|(i, s)| (format!("xl/{}", file(i)), format!(r#"{HEAD}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{RELS}">{}</worksheet>"#, s.2))).collect();
+    let (main, own) = (rels(&[("rId1", "officeDocument", "/xl/workbook.xml")]), rels(&links));
+    let mut m: Vec<(&str, &str)> = vec![("[Content_Types].xml", "<Types/>"), ("_rels/.rels", &main), ("xl/workbook.xml", &book), ("xl/_rels/workbook.xml.rels", &own), ("xl/styles.xml", styles), ("xl/sharedStrings.xml", strings)];
+    m.extend(content.iter().map(|c| (c.0.as_str(), c.1.as_str())));
+    package(&m)
+}
+
+const STRINGS: &str = r#"<sst count="5" uniqueCount="5"><si><t>Datum</t></si><si><r><rPr><b/></rPr><t xml:space="preserve">Část</t></r><r><t>ka &amp; daň</t></r><rPh sb="0" eb="1"><t>カ</t></rPh></si><si><t/></si><si><t xml:space="preserve">dva_x000D_
+řádky </t></si><si><t>nikde</t></si></sst>"#;
+
+#[test]
+fn excel_cells_stand_where_they_are() {
+    let first = r#"<dimension ref="A1:H9"/><sheetFormatPr defaultRowHeight="15"/><cols><col min="2" max="2" width="20.7109375" customWidth="1"/><col min="3" max="3" width="9" hidden="1"/></cols><sheetData>
+<row r="1" spans="1:4"><c r="A1" t="s"><v>0</v></c><c r="B1" s="2" t="s"><v>1</v></c><c r="C1" t="s"><v>4</v></c><c r="D1" t="s"><v>2</v></c></row>
+<row r="2"><c r="A2" s="1"><v>46023</v></c><c r="B2" s="2"><v>1234.5</v></c><c r="C2"><v>9</v></c><c r="D2" s="4"><v>0.21</v></c></row>
+<row r="4" hidden="1"><c r="A4"><v>7</v></c></row>
+<row r="5"><c r="A5" s="3"><v>46380.75</v></c><c r="B5"><f>A1*2</f><v>0.30000000000000004</v></c><c r="D5" t="str"><f>"a"</f><v>výsledek</v></c><c r="E5" t="b"><v>1</v></c><c r="F5" t="e"><v>#N/A</v></c><c r="H5" t="inlineStr"><is><t>přímo</t></is></c></row>
+<row r="6"><c r="A6" s="1"/><c r="B6" s="2"/></row>
+<row><c t="s"><v>3</v></c><c s="5"><v>0.5</v></c></row>
+<row r="4000"><c r="D4000"><f>SUM(D1:D9)</f><v></v></c></row>
+</sheetData><mergeCells count="1"><mergeCell ref="B1:D1"/></mergeCells>"#;
+    let b = xlsx("<workbookPr/>", &[("Přehled &amp; ceny", "", first.into()), ("Skrytý", r#" state="hidden""#, first.into()), ("Velmi", r#" state="veryHidden""#, first.into()), ("Prázdný", "", "<sheetData/>".into())], STRINGS);
+    let d = open(b).unwrap();
+    let want = [
+        "## Přehled & ceny",
+        "H0||A|B|D|E|F|G|H",
+        "0|1»|Datum|Částka & daň+1|||||",
+        "0|2»|1.1.2026»|1\u{a0}234,50 Kč»|21,00%»||||",
+        "0|3»|||||||",
+        "0|5»|24. prosinec 2026»|0,3»|výsledek|PRAVDA|#N/A||přímo",
+        "0|6»|||||||",
+        "0|7»|dva řádky|12:00»|||||",
+        "0|4000»|||=SUM(D1:D9)+1||||",
+        "## Prázdný",
+        "! List je prázdný.",
+    ];
+    assert_eq!(lines(&d), want);
+    let w = &d.tables[0];
+    assert!(!w.fit && w.widths.len() == 8 && w.widths[2] > 140.0 && w.widths[1] > 100.0 && (60.0..70.0).contains(&w.widths[6]), "{:?}", w.widths);
+    // The other system of dates.
+    let one = r#"<sheetData><row r="1"><c r="A1" s="1"><v>44561</v></c></row></sheetData>"#;
+    assert_eq!(read_lines(xlsx(r#"<workbookPr date1904="1"/>"#, &[("a", "", one.into())], ""))[2], "0|1»|1.1.2026»");
+}
+
+#[test]
+fn excel_numbers_look_as_their_format_says() {
+    let n = |v: f64, code: &str| sheet::shown(v, code, false).replace('\u{a0}', " ");
+    let table: &[(f64, &str, &str)] = &[
+        (0.1 + 0.2, "General", "0,3"),
+        (-1234567.0, "General", "-1234567"),
+        (420777123456.0, "", "420777123456"),
+        (1e300, "", "1E+300"),
+        (1.5e-12, "", "1,5E-12"),
+        (-0.0, "", "0"),
+        (2.5, "0", "3"),
+        (1.005, "0.00", "1,01"),
+        (0.5, "#,##0.00", "0,50"),
+        (0.0, "#", "0"),
+        (1234567.891, "#,##0.0", "1 234 567,9"),
+        (1234567.891, "#,##0,", "1 235"),
+        (-1234.5, "#,##0.00\\ \"Kč\"", "-1 234,50 Kč"),
+        (-1234.5, "#,##0\\ \"Kč\";[Red]\\-#,##0\\ \"Kč\"", "-1 235 Kč"),
+        (-7.0, "0;(0)", "(7)"),
+        (-0.001, "0.00", "0,00"),
+        (12.5, "_-* #,##0.00\\ [$€-407]_-;\\-* #,##0.00\\ [$€-407]_-", "12,50 €"),
+        (0.1234, "0.0%", "12,3%"),
+        (1.5, "0.0##", "1,5"),
+        (12345.678, "0.00E+00", "1,23E+04"),
+        (777123456.0, "000\\ 000\\ 000", "777 123 456"),
+        (11000.0, "000\\ 00", "110 00"),
+        (7.0, "0000", "0007"),
+        (3.25, "# ?/?", "3,25"),
+        (3.0, "General\" ks\"", "3 ks"),
+        (5.0, ";;;", ""),
+        (0.0, "0;-0;;@", ""),
+        (1.0, "d.m.yyyy", "1.1.1900"),
+        (59.0, "d.m.yyyy", "28.2.1900"),
+        (60.0, "d.m.yyyy", "29.2.1900"),
+        (61.0, "d.m.yyyy", "1.3.1900"),
+        (46380.0, "yyyy\\-mm\\-dd", "2026-12-24"),
+        (46380.604166667, "yyyy-mm-dd h:mm:ss", "2026-12-24 14:30:00"),
+        (46380.0, "[$-F800]dddd\\,\\ d\\.\\ mmmm\\ yyyy", "čtvrtek, 24. prosinec 2026"),
+        (46023.0, "ddd mmm/yy", "čt led/26"),
+        (0.75, "h:mm AM/PM", "6:00 PM"),
+        (0.0, "hh:mm", "00:00"),
+        (1.5, "[h]:mm:ss", "36:00:00"),
+        (0.0007, "mm:ss.0", "01:00,5"),
+        (-5.0, "d.m.yyyy", "-5"),
+        (1e9, "d.m.yyyy", "1000000000"),
+    ];
+    for (v, code, want) in table {
+        assert_eq!(n(*v, code), *want, "{v} as {code}");
+    }
+    // Any code gives something, or at least ends.
+    for code in ["\"", "\\", "[", "[$", "_", "*", "0.0.0", ",", ".", "%", "E+", "0E+", "@", "/", "AM/PM", "mmmmmm", "[mmm]", "\"a\"0\"b\"0.0\"c\"", "#,#", "0,0,0,,", "ž0ž", "?"] {
+        for v in [0.0, -1.5, 1e15, 46380.5, f64::MAX, f64::MIN_POSITIVE] {
+            n(v, code);
+        }
+    }
+    assert_eq!([0, 25, 26, 701, 702, 16383].map(sheet::letters), ["A", "Z", "AA", "ZZ", "AAA", "XFD"]);
+}
+
+#[test]
+fn a_large_book_ends_at_its_limits() {
+    let sheet = |rows: usize, cols: usize| format!("<sheetData>{}</sheetData>", (1..=rows).map(|r| format!("<row r=\"{r}\">{}</row>", (1..=cols).map(|c| format!("<c><v>{}</v></c>", r * c)).collect::<String>())).collect::<String>());
+    let last = |rows, cols| {
+        let v = read_lines(xlsx("", &[("a", "", sheet(rows, cols))], ""));
+        (v.len(), v.last().unwrap().clone())
+    };
+    assert_eq!(last(200, 30), (202, format!("0|200»|{}", (1..=30).map(|c| format!("{}»", c * 200)).collect::<Vec<_>>().join("|"))));
+    assert_eq!(last(201, 3), (203, "! List pokračuje, zobrazeno je prvních 200 řádků.".into()));
+    assert_eq!(last(5, 31), (8, "! List pokračuje, zobrazeno je prvních 30 sloupců.".into()));
+    assert_eq!(last(500, 40).1, "! List pokračuje, zobrazeno je prvních 200 řádků a 30 sloupců.");
+    let many: Vec<_> = (0..12).map(|_| ("list", "", sheet(1, 1))).collect();
+    let v = read_lines(xlsx("", &many, ""));
+    assert_eq!((v.iter().filter(|l| *l == "## list").count(), v.last().unwrap().as_str()), (10, format!("! {MORE}").as_str()));
+    // A long text goes over empty cells and stays one line; a long number gets its room.
+    let long = format!("<sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>{}</t></is></c><c r=\"F1\"><v>123456789012345</v></c></row></sheetData>", "slovo ".repeat(100));
+    let d = open(xlsx("", &[("a", "", long)], "")).unwrap();
+    let Piece::Row(r) = &d.pieces[2] else { panic!() };
+    assert!(r.cells[1].over == 4 && r.cells[1].text.len() < 310 && d.tables[0].widths[6] > 110.0);
+}
+
+#[test]
+fn damaged_books_do_no_harm() {
+    let s = r#"<cols><col min="1" max="99999999999"/><col min="0" max="0" width="-5"/></cols><sheetData><row r="1"><c r="A1" t="s"><v>1</v></c><c r="ZZZZZZZZZ1"><v>1</v></c><c r="1"><v>x</v></c></row></sheetData><mergeCells><mergeCell ref="A1:XFD1048576"/><mergeCell ref="B2:A1"/></mergeCells>"#;
+    let b = xlsx("", &[("a", "", s.into())], STRINGS);
+    let _ = open(b.clone()).unwrap();
+    survives(&b);
 }
 
 // ---- all kinds -----------------------------------------------------------------------------------
