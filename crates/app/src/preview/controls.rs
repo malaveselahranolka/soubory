@@ -267,9 +267,13 @@ impl Preview {
         }
     }
 
-    /// The button went up elsewhere, or somebody else took the mouse.
+    /// The button went up elsewhere, or somebody else took the mouse. A slider stays where it was.
     pub fn let_loose(&mut self) {
-        self.grab = None;
+        if let Some(Grab::Slider(p)) = self.grab.take()
+            && let Value::Range { at, .. } = self.value(p)
+        {
+            self.set(p, at, true);
+        }
     }
 
     /// The wheel over (x, y): `notches` away from the user, which is so many DIPs to scroll.
