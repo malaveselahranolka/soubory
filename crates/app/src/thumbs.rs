@@ -204,6 +204,19 @@ pub fn image(c: &crate::gfx::Canvas, path: &std::path::Path, mtime: u64, attrs: 
     })
 }
 
+/// `image` for the same found no real thumbnail, and none is on its way.
+pub fn none(c: &crate::gfx::Canvas, path: &std::path::Path, mtime: u64, attrs: u32, dip: f32, own: bool) -> bool {
+    if crate::win::hub().is_invalid() {
+        return image(c, path, mtime, attrs, dip, own).is_none_or(|i| !i.3);
+    }
+    let key = Key { path: path.to_path_buf(), px: bucket(dip * c.scale), mtime, icon: !own, placeholder: fm_fs::attrs::is_cloud_placeholder(attrs) };
+    S.with(|s| match s.borrow().slots.get(&key) {
+        Some(Slot::Failed) => true,
+        Some(Slot::Ready(img, _)) => !img.thumb,
+        _ => false,
+    })
+}
+
 pub fn arrived(_w: WPARAM, l: LPARAM) {
     let res = unsafe { Box::from_raw(l.0 as *mut Res) };
     S.with(|s| {

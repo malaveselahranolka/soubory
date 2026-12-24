@@ -274,6 +274,8 @@ pub struct Preview {
     way: Option<Way>,
     left: Vec<Way>,
     why: Content,
+    /// Asked for the reason why there is no thumbnail ([`Preview::no_thumbnail`]).
+    bare: bool,
     /// While it is [`GONE`].
     missing: Option<hold::Missing>,
     /// Another file was shown here before: a held arrow key may be going through a folder.
@@ -323,6 +325,7 @@ impl Preview {
             way: None,
             left: Vec::new(),
             why: Content::Icon,
+            bare: false,
             missing: None,
             moved: false,
             hidden: false,
@@ -368,6 +371,15 @@ impl Preview {
         self.start();
     }
 
+    /// The pane has no thumbnail for its picture: the reader finds out why.
+    pub fn no_thumbnail(&mut self) {
+        if !self.bare && matches!(self.content, Content::Icon) && self.entry.as_ref().is_some_and(|e| ways(e) == [Way::Picture]) {
+            self.bare = true;
+            self.left.push(Way::Picture);
+            self.next();
+        }
+    }
+
     /// Shows nothing.
     pub fn clear(&mut self) {
         if self.entry.is_some() {
@@ -395,7 +407,7 @@ impl Preview {
         self.bmp = None;
         self.content = Content::Nothing;
         (self.pages, self.player, self.grab, self.missing) = (None, None, None, None);
-        (self.way, self.why) = (None, Content::Icon);
+        (self.way, self.why, self.bare) = (None, Content::Icon, false);
         self.left.clear();
         self.note.clear();
         if let Some(h) = &self.host {
@@ -470,7 +482,7 @@ impl Preview {
         let offscreen = crate::win::hub().is_invalid();
         match way {
             // The pane leaves pictures to the thumbnail above the facts.
-            Way::Picture if job.in_pane() => Content::Icon.into(),
+            Way::Picture if job.in_pane() && !self.bare => Content::Icon.into(),
             Way::Player if !crate::player::BUILT => self.begin(Way::Handler),
             Way::Player => {
                 // The pane never plays by itself.
@@ -1186,7 +1198,12 @@ fn read(j: &Job) -> Made {
         Way::Text => read_text(j),
         Way::Picture => match std::fs::File::open(&j.path) {
             Err(e) => unread(&e),
-            Ok(_) => decode_image(&j.path, j.max_px).map_or_else(|| cannot(BAD_PICTURE), |(w, h, data)| Content::Image { w, h, data }.into()),
+            Ok(_) => match decode_image(&j.path, j.max_px) {
+                None => cannot(BAD_PICTURE),
+                // Only asked whether it can be read.
+                Some(_) if j.in_pane() => Content::Icon.into(),
+                Some((w, h, data)) => Content::Image { w, h, data }.into(),
+            },
         },
         Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
     }
@@ -1655,10 +1672,15 @@ mod tests {
         // A binary file with the name of a text has no reason, there is just no preview.
         std::fs::write(d.join("film.ts"), [0x47, 0, 0, 1]).unwrap();
         assert_eq!(why("film.ts", 4), (None, "icon".into()));
-        // In the pane a picture is the thumbnail's matter, also a damaged one.
-        let mut p = Preview::new(HWND::default(), true, 0);
-        p.show(&d.join("zlom.png"), &entry("zlom.png", 5));
-        assert_eq!((p.why(), p.state()), (None, "icon"));
+        // In the pane a picture is the thumbnail's matter, until there is none.
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/wizard-small-100.png"), d.join("dobry.png")).unwrap();
+        for (name, reason) in [("zlom.png", Some(BAD_PICTURE)), ("dobry.png", None), ("neznamy.qqz", None)] {
+            let mut p = Preview::new(HWND::default(), true, 0);
+            p.show(&d.join(name), &entry(name, 5));
+            assert_eq!((p.why(), p.state()), (None, "icon"));
+            p.no_thumbnail();
+            assert_eq!((p.why(), p.state()), (reason, reason.unwrap_or("icon")), "{name}");
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 

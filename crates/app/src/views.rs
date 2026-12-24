@@ -780,10 +780,14 @@ fn kind_and_size(e: &Entry) -> String {
 }
 
 /// Large image (thumbnail or icon) fitted into `r`; `piled`: one of several, with this many over it.
-fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry, piled: Option<usize>) {
+/// True when there is no thumbnail to be had.
+fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e: &Entry, piled: Option<usize>) -> bool {
     let side = r.w.min(r.h).max(32.0);
     let own = crate::paint::own_icon(app, e);
-    match crate::paint::thumb(c, path, e, own, side.min(1600.0 / c.scale)) {
+    let px = side.min(1600.0 / c.scale);
+    let img = crate::paint::thumb(c, path, e, own, px);
+    let none = !e.is_dir && img.as_ref().is_none_or(|i| !i.3) && crate::thumbs::none(c, path, e.modified, e.attrs, px, own.is_some());
+    match img {
         Some((bmp, w, h, is_thumb)) => {
             let is_thumb = is_thumb && !e.is_dir;
             let k = if is_thumb { (r.w / w).min(r.h / h).min(4.0) } else { (side.min(256.0) / w.max(h)).min(r.w / w) };
@@ -800,7 +804,7 @@ fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e
                     (crate::fileicons::Own::File(cat), Some(k)) => crate::fileicons::draw_piled(c, t, cat, e, r.center(s, s), k == 0),
                     _ => crate::fileicons::draw(c, t, o, e, r.center(s, s), None, 1.0),
                 }
-                return;
+                return none;
             }
             let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
             let idx = match &e.shell {
@@ -811,6 +815,7 @@ fn big_preview(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, e
             app.icons.draw(c, idx.index, r.center(s, s), 1.0);
         }
     }
+    none
 }
 
 /// Height of the pane's text or document: all but what the facts below it need.
@@ -865,7 +870,9 @@ pub fn preview_card(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Pa
         inner.y
     } else {
         let img_h = (inner.w * if column { 0.75 } else { 0.8 }).min(inner.h * 0.5).min(320.0);
-        big_preview(app, c, t, inner.top(img_h), path, e, None);
+        if big_preview(app, c, t, inner.top(img_h), path, e, None) && !column {
+            app.pane.no_thumbnail();
+        }
         inner.y + img_h + 16.0
     };
     let name_h = c.g.measure_wrapped(e.shown(app.prefs.show_ext), Font::BodyStrong, inner.w).min(60.0);
