@@ -476,6 +476,9 @@ pub fn press(app: &mut App, x: f32, y: f32) -> bool {
         return false;
     }
     activate(app);
+    // Like the click that brings the window forward: on the name of what is selected there it does
+    // not begin a rename.
+    crate::win::activated();
     true
 }
 
@@ -680,6 +683,25 @@ pub(crate) mod tests {
     /// The middle of row `i` of the pane beside the one in use.
     fn row_beside(app: &mut App, i: usize) -> (f32, f32) {
         beside(app, |a| (a.row_rect(i).x + 60.0, a.row_rect(i).cy())).unwrap()
+    }
+
+    /// Its item is selected already, but the click only means the pane.
+    #[test]
+    fn the_click_that_changes_the_pane_does_not_begin_a_rename() {
+        let (mut app, d) = real("rename");
+        app.tabs[1].sel.select_only(2);
+        let (x, y) = row_beside(&mut app, 2);
+        let click = |app: &mut App| {
+            assert!(press(app, x, y));
+            app.mouse_down(x, y, false, false);
+            app.mouse_up(x, y, false, false);
+            (app.cur, app.tab().sel.indices(), crate::win::slow_armed())
+        };
+        assert_eq!(click(&mut app), (1, vec![2], false));
+        // Later one there is the slow second click.
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        assert_eq!(click(&mut app), (1, vec![2], true));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

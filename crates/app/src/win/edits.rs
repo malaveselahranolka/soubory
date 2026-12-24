@@ -806,7 +806,7 @@ thread_local! {
     static ACTIVATED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// The click that brings the window forward only does that.
+/// The click that brings the window or the other pane forward only does that.
 pub fn activated() {
     ACTIVATED.with(|a| a.set(Some(std::time::Instant::now())));
 }
@@ -814,6 +814,11 @@ pub fn activated() {
 /// Any press or key: a rename waiting for its time is off.
 pub fn slow_off() {
     SLOW.with(|s| s.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub fn slow_armed() -> bool {
+    SLOW.with(|s| s.borrow().is_some())
 }
 
 /// A press on row `i` before it changes the selection.
