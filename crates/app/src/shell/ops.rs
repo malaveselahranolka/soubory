@@ -237,6 +237,11 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         Ok(())
     }
     fn PreCopyItem(&self, _f: u32, i: Ref<IShellItem>, d: Ref<IShellItem>, name: &PCWSTR) -> Result<()> {
+        if cfg!(debug_assertions) {
+            if let Some(ms) = std::env::var("FM_FAKE_SLOW_COPY").ok().and_then(|v| v.parse().ok()) {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+        }
         self.pre(&i, fs_path(&d), name);
         Ok(())
     }
@@ -542,7 +547,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             let bar = CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
                 .ok()
                 .filter(|b| !owner.is_invalid() && b.HrInit().is_ok())
-                .map(|b| (b, owner));
+                .map(|b| (b, crate::progress::window(owner)));
             let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0, bar, drawn: Default::default() });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
@@ -893,7 +898,7 @@ pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)],
     b.push(TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(close.as_ptr()) });
     let mut c = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: if unsafe { IsWindow(Some(owner)) }.as_bool() { owner } else { HWND::default() },
+        hwndParent: crate::progress::asks(owner),
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT,
         pszWindowTitle: w!("Soubory"),
         pszMainInstruction: PCWSTR(h.as_ptr()),

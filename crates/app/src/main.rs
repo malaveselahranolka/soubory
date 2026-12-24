@@ -49,6 +49,7 @@ mod pool;
 mod palette;
 mod prefs;
 mod preview;
+mod progress;
 mod quicklook;
 mod removal;
 mod render;

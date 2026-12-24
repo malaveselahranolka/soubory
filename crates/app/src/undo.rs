@@ -59,6 +59,7 @@ enum Goal {
 /// A finished operation on its way to the UI thread.
 pub struct Done {
     owner: isize,
+    anchor: isize,
     what: String,
     goal: Goal,
     report: Report,
@@ -99,6 +100,7 @@ struct Slot {
 fn spawn(owner: HWND, what: String, goal: Goal, work: impl FnOnce(HWND) -> Outcome + Send + 'static, after: After, wait: Duration) -> Option<Box<Done>> {
     let hub = crate::win::hub();
     let guard = crate::win::OpGuard::new();
+    let anchor = crate::progress::anchor(owner).0 as isize;
     let (owner, hub) = (owner.0 as isize, hub.0 as isize);
     // Tests have no message loop: the result is waited for.
     let wait = if hub == 0 { Duration::from_secs(600) } else { wait };
@@ -108,7 +110,7 @@ fn spawn(owner: HWND, what: String, goal: Goal, work: impl FnOnce(HWND) -> Outco
     std::thread::spawn(move || unsafe {
         let _guard = guard;
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(HWND(owner as *mut _))));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(HWND(anchor as *mut _))));
         let (report, kept, why) = r.unwrap_or_else(|e| {
             crate::prefs::log(&format!("panic in a file operation: {}", crate::win::panic_text(&e)));
             // What was done of an undo is not known: the step stays, each item is looked at again.
@@ -116,7 +118,7 @@ fn spawn(owner: HWND, what: String, goal: Goal, work: impl FnOnce(HWND) -> Outco
             (Report { unsure: true, ..Default::default() }, kept, Vec::new())
         });
         CoUninitialize();
-        let done = Box::new(Done { owner, what, goal, report, kept, why, after });
+        let done = Box::new(Done { owner, anchor, what, goal, report, kept, why, after });
         let mut s = theirs.0.lock().unwrap();
         if s.late {
             let b = Box::into_raw(done);
@@ -156,6 +158,7 @@ pub fn done(d: Box<Done>) {
 fn finish(d: Done, asking: Option<&mut App>) {
     let here = asking.as_ref().map_or(HWND::default(), |a| a.hwnd);
     let mut app = if asking.is_some() { asking } else { window(d.owner) };
+    crate::progress::drop_anchor(HWND(d.anchor as *mut _));
     RUNNING.with(|r| {
         let mut r = r.borrow_mut();
         if let Some(i) = r.iter().position(|w| *w == d.what) {

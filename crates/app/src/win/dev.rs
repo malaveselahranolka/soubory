@@ -115,6 +115,9 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             let _ = GetClientRect(app.hwnd, &mut c);
             *log += &format!("dpi {n}: content {:.0}x{:.0} in a client area of {}x{}, status bar ends at {:.0}\n", app.w * app.scale, app.h * app.scale, c.right, c.bottom, app.lay.status.b() * app.scale);
         }
+    } else if let (true, Some((how, dir))) = (cfg!(debug_assertions), step.split_once("to:").filter(|s| ["copy", "move"].contains(&s.0))) {
+        // copyto:DIR, moveto:DIR: what is selected, as a paste does it but without the clipboard.
+        crate::shell::transfer(app.hwnd, app.tab().selected_paths(), PathBuf::from(dir), how == "move", crate::shell::nothing_after());
     } else if step == "max" {
         caption(app, Cap::Max);
     } else if step == "active" {

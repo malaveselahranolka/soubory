@@ -2780,6 +2780,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::prefs::save(app);
                 crate::tabs::window_closing(app);
                 crate::session::closing(app);
+                crate::progress::window_closing(hwnd);
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
