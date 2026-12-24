@@ -20,7 +20,7 @@ pub struct Doc {
     pub links: Vec<String>,
 }
 
-#[allow(dead_code)] // Rows, items and rules come with the documents and the listing.
+#[allow(dead_code)] // Pages come with the documents.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Piece {
     Text(Para),
@@ -52,7 +52,6 @@ impl Para {
     }
 }
 
-#[allow(dead_code)] // Headings come with Markdown and the documents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Look {
     /// A plain text file: over the whole width.
@@ -68,7 +67,6 @@ pub enum Look {
     Note,
 }
 
-#[allow(dead_code)] // They come with Markdown, the documents and the colours of code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     Bold,

@@ -784,7 +784,8 @@ mod tests {
         }
     }
 
-    /// The longest coloured file, as one line of JavaScript. `cargo test --release -- --ignored`.
+    /// The longest coloured file, as one line of JavaScript. Such a build of the tests needs
+    /// CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true: `cargo test --release -p fm-app --bin fm -- --ignored --nocapture how_long`.
     #[test]
     #[ignore = "a measurement"]
     fn how_long_a_megabyte_takes() {
