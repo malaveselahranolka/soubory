@@ -1,8 +1,10 @@
 //! Tests of what meets in one window: two panes, running operations, what takes up space.
-use crate::app::{App, Loc};
+use crate::app::{App, Focus, Hit, Loc};
 use crate::panes::{self, tests::real};
+use crate::progress::{self, Do, view};
 use crate::shell::nothing_after;
 use std::path::{Path, PathBuf};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 fn over(dir: &Path) -> Loc {
     Loc::Usage { dir: dir.to_path_buf(), files: false }
@@ -69,5 +71,91 @@ fn an_overview_gives_its_rows_to_the_other_pane() {
     app.tab_mut().sel.select_all();
     let files = panes::across(&app, true).unwrap().0;
     assert!(files.len() == app.tab().entries.len() - 1 && !files.contains(&PathBuf::from(r"C:\$Recycle.Bin")));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// One strip for the window, in its bottom right corner, with either pane in use.
+#[test]
+fn the_strip_belongs_to_the_window() {
+    // Text is measured with the real fonts.
+    let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+    let (mut app, d) = beside_an_overview("strip");
+    progress::fake("run:42");
+    progress::fake("pause");
+    let at = view::strip_rect(&app).unwrap();
+    assert!(at.x > app.lay.divider.unwrap().r() && at.r() <= app.lay.card.r());
+    for k in 0..2 {
+        assert_eq!((app.cur, view::strip_rect(&app), app.hit(at.cx(), at.cy())), (k, Some(at), Hit::Progress));
+        // A click on it leaves the pane in use alone.
+        app.mouse_move(at.cx(), at.cy());
+        assert_eq!(app.hover, Hit::Progress);
+        app.mouse_down(at.cx(), at.cy(), false, false);
+        app.mouse_up(at.cx(), at.cy(), false, false);
+        let p = view::panel_rect(&app).unwrap();
+        assert!(app.progress_open && app.cur == k && p.b() <= at.y, "{p:?}");
+        for h in view::controls(&app).into_iter().filter(|h| *h != Hit::Progress) {
+            let r = crate::focus::rect(&app, h).unwrap();
+            assert_eq!(app.hit(r.cx(), r.cy()), h);
+        }
+        assert_eq!(app.hit(p.x + 3.0, p.y + 3.0), Hit::ProgressCard);
+        app.mouse_down(p.x + 3.0, p.y + 3.0, false, false);
+        app.mouse_up(p.x + 3.0, p.y + 3.0, false, false);
+        assert!(app.progress_open && app.cur == k, "it lets nothing through");
+        // Esc: the panel first, then what it always did.
+        app.tab_mut().sel.select_all();
+        app.key(VK_ESCAPE, false, false, false);
+        assert_eq!((app.progress_open, app.cur, app.tab().sel.count()), (false, k, app.tab().entries.len()));
+        app.key(VK_ESCAPE, false, false, false);
+        assert_eq!(app.tab().sel.count(), 0);
+        panes::activate(&mut app);
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Tab: the list in use, the other one, then the parts as they are listed in ARCHITECTURE.md.
+#[test]
+fn one_ring_goes_through_everything() {
+    let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+    let (mut app, d) = beside_an_overview("ring");
+    app.new_tab(Loc::Computer);
+    app.switch_tab(0);
+    progress::fake("run:42");
+    // The buttons above the overview get their places when they are painted.
+    panes::activate(&mut app);
+    app.scope_rects.replace(vec![app.lay.scope.unwrap(); 3]);
+    panes::activate(&mut app);
+    for k in 0..2 {
+        view::toggle(&mut app);
+        app.focus = Focus::Content;
+        let mut seen = Vec::new();
+        for _ in 0..30 {
+            crate::focus::next(&mut app, false);
+            seen.push(match app.focus {
+                Focus::Content => ["left", "right"][app.cur],
+                Focus::Search => "search",
+                Focus::Bar(Hit::Crumb(_)) => "path",
+                Focus::Bar(Hit::Progress) => "strip",
+                Focus::Bar(Hit::ProgressBtn(_, Do::Pause)) => "panel",
+                Focus::Bar(Hit::SideRow(_)) => "sidebar",
+                Focus::Bar(Hit::SidebarBtn) => "toolbar",
+                Focus::Bar(Hit::Tab(_)) => "tabs",
+                Focus::Bar(Hit::Scope(_)) => "bar",
+                Focus::Bar(Hit::Header(_)) => "headers",
+                Focus::Bar(Hit::PaneResize) => "line",
+                h => panic!("{h:?}"),
+            });
+            if app.cur == k && app.focus == Focus::Content {
+                break;
+            }
+        }
+        // The parts are those of the pane Tab came to last.
+        let mut want = vec![["right", "left"][k], "path", "strip", "panel", "sidebar", "toolbar", "search", "tabs", "bar", "headers", "line", ["left", "right"][k]];
+        if k == 1 {
+            want.retain(|p| *p != "bar");
+        }
+        assert_eq!(seen, want);
+        view::toggle(&mut app);
+        panes::activate(&mut app);
+    }
     std::fs::remove_dir_all(&d).unwrap();
 }
