@@ -45,7 +45,7 @@ struct Reader {
     widths: Vec<usize>,
     /// The element whose content is not for reading: `script`, `style`.
     hidden: Option<&'static str>,
-    /// There was a cell too long.
+    /// There was a cell too long, or a table too wide.
     long: bool,
 }
 
@@ -117,6 +117,8 @@ impl Reader {
             Tag::FootnoteDefinition(n) => self.text(&format!("[{n}] ")),
             Tag::Table(columns) => {
                 self.end(true);
+                // More columns have not even the width of a letter.
+                self.long |= columns.len() > 64;
                 self.widths = vec![0; columns.len()];
                 self.row = Row { table: self.doc.tables.len() as u16, ..Default::default() };
                 self.row.right = columns.iter().take(64).enumerate().filter(|c| *c.1 == Alignment::Right).map(|c| 1 << c.0).sum();
@@ -407,6 +409,7 @@ mod tests {
         assert_eq!((r.right, r.table, &r.cells[0].spans[..]), (0b10, 0, &[(0..1, Bold)][..]));
         // Laid out whole, a giant cell would stop the window.
         assert_eq!(read(&format!("|a|\n|-|\n|{}|\n", "x".repeat(WHOLE + 1))), None);
+        assert_eq!([64, 65].map(|n| read(&format!("{}|\n{}|\n", "|a".repeat(n), "|-".repeat(n))).is_some()), [true, false]);
     }
 
     #[test]
