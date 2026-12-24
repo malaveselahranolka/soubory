@@ -16,7 +16,8 @@ use crate::layout::{self, Layout, PANE_MIN};
 use crate::theme::{Mode, Theme};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 // ---- cards ------------------------------------------------------------------------------------
 
@@ -190,6 +191,38 @@ pub fn open(app: &mut App, loc: Loc) {
     }
 }
 
+/// The files the keyboard is on and the folder of the other pane, or why they cannot go there.
+pub fn across(app: &App, moving: bool) -> Result<(Vec<PathBuf>, PathBuf), &'static str> {
+    let Some(k) = other(app) else { return Err("Druhý panel není otevřený. Otevřete ho klávesami Ctrl+Shift+D.") };
+    if app.tab().sel.count() == 0 {
+        return Err(if moving { "Nejdřív vyberte, co chcete přesunout." } else { "Nejdřív vyberte, co chcete kopírovat." });
+    }
+    let to = app.tabs[k].loc.folder();
+    if app.tab().loc.folder().zip(to).is_some_and(|(a, b)| crate::shell::ops::same(a, b)) {
+        return Err("Oba panely ukazují stejnou složku.");
+    }
+    let to = to.ok_or("V druhém panelu není složka, do které by šlo kopírovat.")?;
+    let files = crate::shellns::selected_files(app).ok_or("Tyto položky nejsou soubory na disku.")?;
+    if files.iter().map(PathBuf::as_path).chain([to]).any(crate::fsys::busy) {
+        return Err("Jednotka neodpovídá.");
+    }
+    Ok((files, to.to_path_buf()))
+}
+
+/// „Kopírovat (Přesunout) do druhého panelu“. The new items are selected there, the work stays here.
+pub fn send(app: &mut App, moving: bool) {
+    if app.pick.is_some() {
+        return;
+    }
+    match across(app, moving) {
+        Ok((files, dir)) => {
+            let after = crate::shell::select_made(dir.clone(), Instant::now());
+            crate::shell::transfer(app.hwnd, files, dir, moving, Box::new(after));
+        }
+        Err(why) => app.note(why),
+    }
+}
+
 /// Closes pane `k` of the open card; the other one has the card for itself. Like a closed card it
 /// can be opened again, as a tab.
 pub fn close(app: &mut App, k: usize) {
@@ -354,16 +387,26 @@ pub fn each_shown(app: &mut App, mut f: impl FnMut(&mut App)) {
 // ---- the mouse ----------------------------------------------------------------------------------
 
 /// Whether the point is on the pane beside the one in use. What lies over it or belongs to the
-/// window (the line between the panes, their closing buttons) is not that pane, and while
-/// something is dragged only the one in use counts.
-pub fn over(app: &App, x: f32, y: f32) -> bool {
+/// window (the line between the panes, their closing buttons) is not that pane.
+fn on_side(app: &App, x: f32, y: f32) -> bool {
     let l = &app.side.lay;
-    both(app) && matches!(app.drag, Drag::None) && !app.sheet_open() && (l.pane.contains(x, y) || l.status.contains(x, y)) && app.hit(x, y) == Hit::None
+    both(app) && !app.sheet_open() && (l.pane.contains(x, y) || l.status.contains(x, y)) && app.hit(x, y) == Hit::None
+}
+
+/// The same for the mouse: while something is dragged only the pane in use counts.
+pub fn over(app: &App, x: f32, y: f32) -> bool {
+    matches!(app.drag, Drag::None) && on_side(app, x, y)
 }
 
 /// Runs `f` for the pane under the point; that does not make it the one in use.
 pub fn under<R>(app: &mut App, x: f32, y: f32, f: impl FnOnce(&mut App) -> R) -> R {
     let k = if over(app, x, y) { other(app) } else { None };
+    with_pane(app, k.unwrap_or(app.cur), f)
+}
+
+/// ... for the one a drop there would go to.
+pub fn beneath<R>(app: &mut App, x: f32, y: f32, f: impl FnOnce(&mut App) -> R) -> R {
+    let k = if on_side(app, x, y) { other(app) } else { None };
     with_pane(app, k.unwrap_or(app.cur), f)
 }
 
@@ -498,7 +541,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::app::View;
     use crate::tabs;
-    use std::path::PathBuf;
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
     /// Two panes on folders that exist, `a` with 3 files and `b` with 5; the left one is in use.

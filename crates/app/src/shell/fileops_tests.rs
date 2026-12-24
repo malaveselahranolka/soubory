@@ -129,6 +129,53 @@ fn undo_of_keep_both_replace_and_merge_touches_only_its_own_files() {
     assert_eq!(b.tree(), ["dst/", "dst/X/", "dst/X/old.txt=old", "src/", "src/X/", "src/X/in/", "src/X/in/q.txt=new", "src/X/n.txt=new", "src/X/same.txt=new", "src/a.txt=new"]);
 }
 
+/// „Kopírovat (Přesunout) do druhého panelu“, and what stands in the way of it.
+#[test]
+fn the_other_pane_gets_the_selection() {
+    let mut b = Bench::new("across");
+    for (f, text) in [("a/x.txt", "1"), ("a/y.txt", "2"), ("b/old.txt", "3")] {
+        b.w(f, text);
+    }
+    let before = b.tree();
+    let (left, right) = (b.p("a"), b.p("b"));
+    let says = |b: &mut Bench, moving| {
+        crate::panes::send(&mut b.app, moving);
+        b.note()
+    };
+    b.app.go(Loc::Folder(left.clone()));
+    b.select(&["x.txt"]);
+    assert_eq!(says(&mut b, false), "Druhý panel není otevřený. Otevřete ho klávesami Ctrl+Shift+D.");
+    crate::panes::open(&mut b.app, Loc::Folder(left.clone()));
+    assert_eq!(says(&mut b, true), "Oba panely ukazují stejnou složku.");
+    crate::panes::open(&mut b.app, Loc::Computer);
+    assert_eq!(says(&mut b, false), "V druhém panelu není složka, do které by šlo kopírovat.");
+    crate::panes::open(&mut b.app, Loc::Search { text: "x".into(), scope: Some(right.clone()) });
+    assert_eq!(says(&mut b, true), "V druhém panelu není složka, do které by šlo kopírovat.");
+    crate::panes::open(&mut b.app, Loc::Folder(right.clone()));
+    b.app.tab_mut().sel.clear();
+    assert_eq!(says(&mut b, false), "Nejdřív vyberte, co chcete kopírovat.");
+    assert_eq!(says(&mut b, true), "Nejdřív vyberte, co chcete přesunout.");
+    b.select(&["x.txt"]);
+    b.app.tab_mut().loc = Loc::Computer;
+    assert_eq!(says(&mut b, true), "Tyto položky nejsou soubory na disku.");
+    b.app.tab_mut().loc = Loc::Folder(left.clone());
+    assert_eq!(b.tree(), before);
+    // Each is one step for undo, and the work stays where it was.
+    assert_eq!((says(&mut b, true), b.app.cur), (String::new(), 0));
+    assert_eq!(b.tree(), ["a/", "a/y.txt=2", "b/", "b/old.txt=3", "b/x.txt=1"]);
+    assert!(b.undo().starts_with("Vráceno: "));
+    assert_eq!(b.tree(), before);
+    // What a search found is a source as well: its rows know where they are.
+    b.app.tab_mut().loc = Loc::Search { text: "y".into(), scope: Some(left.clone()) };
+    b.app.tab_mut().entries = crate::fsys::entries_of(vec![left.join("y.txt")]);
+    b.app.tab_mut().sel = crate::sel::Selection::new(1);
+    b.app.tab_mut().sel.select_only(0);
+    assert_eq!(says(&mut b, false), "");
+    assert_eq!(b.tree(), ["a/", "a/x.txt=1", "a/y.txt=2", "b/", "b/old.txt=3", "b/y.txt=2"]);
+    b.undo();
+    assert_eq!(b.tree(), before);
+}
+
 #[test]
 fn copies_are_undone_to_the_bin_and_come_back() {
     let mut b = Bench::new("copy");

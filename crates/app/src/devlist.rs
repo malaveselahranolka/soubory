@@ -55,6 +55,12 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
                 *log += &format!("  {} {} {:?} {} items loading {} scroll {:.1} selected {picked:?} hover {:?} at {:?}\n", if a.guest { "beside" } else { "in use" }, if t.right { "right" } else { "left" }, t.view, t.entries.len(), t.loading, t.scroll, a.hover, a.lay.pane);
             });
         }
+        // pdrop:N:MODS:HOLD:PATH: PATH held over row N of the other pane (`-` its empty part) for HOLD ms and
+        // dropped, with the MK_ keys MODS.
+        ("pdrop", _) => {
+            let v: Vec<&str> = step.splitn(5, ':').collect();
+            crate::droptarget::dev(app, &["--dev-drop", v[4], &format!("beside:{}", v[1]), v[3], "drop", "--dev-mods", v[2]].map(String::from));
+        }
         ("mid", [x, y]) => {
             send(WM_MBUTTONDOWN, 0, at(*x, *y));
             send(WM_MBUTTONUP, 0, at(*x, *y));

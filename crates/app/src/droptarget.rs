@@ -6,6 +6,7 @@
 //! Dropping onto a tag in the sidebar tags the items, onto Koš it recycles them.
 use crate::app::{App, Hit, Loc, View};
 use crate::geom::Rect;
+use crate::panes;
 use crate::shell::ops;
 use crate::shellns::ShellId;
 use crate::sidebar::Row;
@@ -58,6 +59,8 @@ enum Want {
 }
 
 struct Cur {
+    /// The tab whose pane it is in.
+    pane: u64,
     hit: Hit,
     want: Want,
     inner: Option<IDropTarget>,
@@ -243,7 +246,7 @@ impl IDropTarget_Impl for Target_Impl {
             s.dirs = None;
             s.allowed = allowed;
         });
-        app.hover = Hit::None;
+        panes::each_shown(app, |a| a.hover = Hit::None);
         unsafe {
             let _ = SetTimer(Some(app.hwnd), TIMER, 100, None);
         }
@@ -521,7 +524,7 @@ fn end(app: &mut App) {
     unsafe {
         let _ = KillTimer(Some(app.hwnd), TIMER);
     }
-    app.drop_hl = None;
+    panes::each_shown(app, |a| a.drop_hl = None);
     app.invalidate();
 }
 
@@ -570,8 +573,10 @@ fn tip(app: Option<&App>, data: Option<&IDataObject>, e: u32, want: &Want) {
 /// effect to show.
 fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
     let (x, y) = client(app, pt);
-    autoscroll(app, x, y);
-    let (hit, want, hl) = resolve(app, x, y);
+    let (pane, (hit, want, hl)) = panes::beneath(app, x, y, |a| {
+        autoscroll(a, x, y);
+        (a.tab().id, resolve(a, x, y))
+    });
     let data = ST.with(|s| {
         let mut s = s.borrow_mut();
         s.at = (x, y);
@@ -579,7 +584,7 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
         s.allowed = allowed;
         s.data.clone()
     });
-    let same = ST.with(|s| s.borrow().cur.as_ref().is_some_and(|c| c.hit == hit && c.want == want));
+    let same = ST.with(|s| s.borrow().cur.as_ref().is_some_and(|c| c.pane == pane && c.hit == hit && c.want == want));
     let what = ST.with(|s| s.borrow().what.clone());
     let mut effect = DROPEFFECT(allowed);
     if same {
@@ -606,6 +611,7 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
         let inner = target.zip(data.as_ref()).and_then(|(t, d)| unsafe { t.DragEnter(d, MODIFIERKEYS_FLAGS(keys), *pt, &mut effect).ok().map(|_| t) });
         ST.with(|s| {
             s.borrow_mut().cur = Some(Cur {
+                pane,
                 hit,
                 want: want.clone(),
                 inner,
@@ -636,11 +642,13 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
     if !matches!(want, Want::Item(_) | Want::Shell(_)) {
         tip(Some(app), data.as_ref(), e, &want);
     }
-    let hl = if e != 0 { hl } else { None };
-    if app.drop_hl != hl {
-        app.drop_hl = hl;
-        app.invalidate();
-    }
+    panes::each_shown(app, |a| {
+        let hl = hl.filter(|_| e != 0 && a.tab().id == pane);
+        if a.drop_hl != hl {
+            a.drop_hl = hl;
+            a.invalidate();
+        }
+    });
     e
 }
 
@@ -648,14 +656,16 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
 pub fn tick(app: &mut App) {
     // The sidebar or the list may have changed under the pointer: only what is there now opens.
     let at = ST.with(|s| s.borrow().at);
-    let (hit, want, _) = resolve(app, at.0, at.1);
+    let (pane, (hit, want, _)) = panes::beneath(app, at.0, at.1, |a| (a.tab().id, resolve(a, at.0, at.1)));
+    let Some(k) = panes::shown(app).find(|&k| app.tabs[k].id == pane) else { return };
+    let springs = panes::with_pane(app, k, |a| springs(a, hit));
     let due = ST.with(|s| {
         let mut s = s.borrow_mut();
         let Some(c) = s.cur.as_mut() else { return None };
-        if c.hit != hit || c.want != want {
+        if c.pane != pane || c.hit != hit || c.want != want {
             return Some(false);
         }
-        if c.sprung || c.since.elapsed() < SPRING || !springs(app, hit) || matches!(&want, Want::Path(p) if crate::fsys::busy(p)) {
+        if c.sprung || c.since.elapsed() < SPRING || !springs || matches!(&want, Want::Path(p) if crate::fsys::busy(p)) {
             return None;
         }
         c.sprung = true;
@@ -666,6 +676,13 @@ pub fn tick(app: &mut App) {
         again(app);
         return;
     }
+    panes::with_pane(app, k, |a| spring(a, hit));
+    app.invalidate();
+    again(app);
+}
+
+/// Goes into what was held long enough, in the pane where it is.
+fn spring(app: &mut App, hit: Hit) {
     match hit {
         Hit::Row(i) if app.tab().view == View::Columns => {
             app.tab_mut().sel.select_only(i);
@@ -691,8 +708,6 @@ pub fn tick(app: &mut App) {
         }
         _ => {}
     }
-    app.invalidate();
-    again(app);
 }
 
 /// Resolves the last place again, so that the highlight and the target follow new contents.
@@ -959,7 +974,7 @@ pub fn right_up() -> bool {
 
 /// `--dev-drop SRC WHERE HOLD_MS drop|leave [--dev-out FILE]`: drives this drop target the way
 /// OLE would (DragEnter, DragOver every 50 ms, Drop or DragLeave) without synthesizing input.
-/// WHERE is `row:N`, `tag:N`, `fav:N`, `side:LABEL`, `bin` or `empty`; SRC may name more files, split by `|`, or be `clipboard`
+/// WHERE is `row:N`, `beside:N` (the other pane, `-` its empty part), `tag:N`, `fav:N`, `side:LABEL`, `bin` or `empty`; SRC may name more files, split by `|`, or be `clipboard`
 /// or `zip:ARCHIVE` (what is inside it); `menu:N` instead of `drop` drops with the right button and picks the Nth choice.
 /// `--dev-mods N` holds MK_ keys. Results go to FILE.
 pub fn dev(app: &mut App, args: &[String]) {
@@ -976,6 +991,10 @@ pub fn dev(app: &mut App, args: &[String]) {
     let p = if let Some(n) = at.strip_prefix("row:").and_then(|n| n.parse::<usize>().ok()) {
         let r = app.item_rect(n);
         (r.x + 12.0, r.cy())
+    } else if let Some(n) = at.strip_prefix("beside:") {
+        // Row N of the other pane, or its empty part.
+        let n = n.parse::<usize>().ok();
+        panes::beside(app, |a| n.map_or((a.lay.body.cx(), a.lay.body.b() - 8.0), |n| (a.item_rect(n).x + 12.0, a.item_rect(n).cy()))).unwrap_or_default()
     } else if let Some(n) = at.strip_prefix("tag:").and_then(|n| n.parse::<usize>().ok()) {
         let k = app.side_rows.iter().position(|r| matches!(r, Row::Tag(t) if *t == n)).unwrap_or(0);
         let r = crate::paint::side_row_rect(app, k);
@@ -1107,6 +1126,44 @@ mod tests {
         let w = What::of(&d);
         assert_eq!((w.files.len(), w.other, w.wish), (1, false, None));
         assert!(crate::shell::set_data(&d, CFSTR_DROPDESCRIPTION, &DROPDESCRIPTION::default()));
+    }
+
+    /// The other pane takes a drop as its own: lit and sprung open there, while the work stays here.
+    #[test]
+    fn a_drop_goes_to_the_pane_under_the_pointer() {
+        let (mut app, d) = panes::tests::real("drop");
+        let (a, b) = (d.join("a"), d.join("b"));
+        std::fs::create_dir(b.join("in")).unwrap();
+        panes::beside(&mut app, |a| a.reload(None));
+        app.drag = crate::app::Drag::Out;
+        ST.with(|s| *s.borrow_mut() = State { what: What { files: Rc::new(vec![a.join("a0.txt")]), ..Default::default() }, ..Default::default() });
+        let all = COPY | MOVE | LINK;
+        let pt = |x: f32, y: f32| POINTL { x: x as i32, y: y as i32 };
+        let low = |r: Rect| pt(r.cx(), r.b() - 8.0);
+        let lit = |app: &mut App| (app.drop_hl, panes::beside(app, |a| a.drop_hl).unwrap());
+        let want = || ST.with(|s| s.borrow().cur.as_ref().unwrap().want.clone());
+        let (body, row) = panes::beside(&mut app, |a| (a.lay.body, a.item_rect(a.tab().entries.iter().position(|e| e.is_dir).unwrap()))).unwrap();
+        assert_eq!((over(&mut app, 0, &low(body), all), want()), (MOVE, Want::Path(b.clone())));
+        assert_eq!(lit(&mut app), (None, Some((body, true))));
+        assert_eq!(over(&mut app, MK_CONTROL.0, &low(body), all), COPY);
+        // In its own pane the file is where it is.
+        let own = low(app.lay.body);
+        assert_eq!((over(&mut app, 0, &own, all), want()), (0, Want::Path(a.clone())));
+        assert_eq!(lit(&mut app), (None, None));
+        assert_eq!(over(&mut app, MK_CONTROL.0, &own, all), COPY);
+        assert_eq!(lit(&mut app), (Some((app.lay.body, true)), None));
+        // A folder held for a while opens in its pane, and the drop goes there then.
+        let at = pt(row.x + 12.0, row.cy());
+        assert_eq!((over(&mut app, 0, &at, all), want()), (MOVE, Want::Path(b.join("in"))));
+        assert_eq!(lit(&mut app), (None, Some((row, false))));
+        ST.with(|s| s.borrow_mut().cur.as_mut().unwrap().since = Instant::now() - SPRING);
+        tick(&mut app);
+        assert_eq!((&app.tabs[0].loc, &app.tabs[1].loc, app.cur), (&Loc::Folder(a), &Loc::Folder(b.join("in")), 0));
+        assert_eq!((want(), lit(&mut app)), (Want::Path(b.join("in")), (None, Some((body, true)))));
+        end(&mut app);
+        assert_eq!(lit(&mut app), (None, None));
+        ST.with(|s| *s.borrow_mut() = State::default());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// Where a drop on a row goes, by the place and by what the row is.

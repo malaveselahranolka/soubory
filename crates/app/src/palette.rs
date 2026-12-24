@@ -51,6 +51,8 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Vyjmout", "Ctrl+X", Act::F(|a| crate::shell::verb_on_selection(a, "cut"))),
     ("Vložit", "Ctrl+V", Act::F(crate::shell::paste)),
     ("Duplikovat", "Ctrl+D", Act::F(crate::shell::duplicate)),
+    ("Kopírovat do druhého panelu", "Ctrl+Shift+K", Act::Own(cmd::PANE_COPY)),
+    ("Přesunout do druhého panelu", "Ctrl+Shift+M", Act::Own(cmd::PANE_MOVE)),
     ("Přejmenovat", "F2", Act::F(crate::win::begin_rename)),
     ("Přesunout do koše", "Delete", Act::F(|a| crate::shell::delete(a, false))),
     ("Rychlý náhled", "Mezerník", Act::F(crate::quicklook::toggle)),
@@ -114,7 +116,11 @@ const COMMANDS: &[(&str, &str, Act)] = &[
 
 /// The commands of two panes only where they do something.
 fn offered(app: &App, act: &Act) -> bool {
-    !matches!(act, Act::Own(cmd::SPLIT)) || app.pick.is_none()
+    match act {
+        Act::Own(cmd::SPLIT) => app.pick.is_none(),
+        Act::Own(cmd::PANE_COPY | cmd::PANE_MOVE) => app.pick.is_none() && crate::panes::other(app).is_some(),
+        _ => true,
+    }
 }
 
 fn items(app: &App) -> Vec<Item> {
