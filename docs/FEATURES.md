@@ -69,7 +69,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 |---|---|
 | Unified toolbar, sidebar on Mica, path bar, status bar | 🔶 |
 | Column and gallery views | 🔶 |
-| Quick Look (Space): images, text (the first 8 MB of a long one, and it says so), PDF/Office via preview handlers; scroll bars, enlarging of pages, links; what cannot be shown says why; a stuck file or handler never stops fm; files from the internet are not given to a handler; arrows go in the folder's order | ✅ (harness; Office not) |
+| Quick Look (Space): images, text (the first 8 MB of a long one, and it says so), PDF/Office via preview handlers; a scroll bar; its buttons and content by keyboard; what cannot be shown says why; a stuck file or handler never stops fm; files from the internet are not given to a handler; arrows go in the folder's order | ✅ (harness; Office not) |
 | A previewed file can be renamed, moved, deleted and undone: the preview lets go of it and comes back | ✅ (tests with a handler that holds it; the installed ones did not) |
 | Get Info (Ctrl+I) | 🔶 (Windows Properties) |
 | Colour tags, tag dots, tag sidebar, tag by dropping on a tag | ✅ |
@@ -110,7 +110,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | F3, Ctrl+F, Ctrl+E; Ctrl+Shift+F | Search; search starting in the other scope than last time |
 | F6, Shift+F6 | Items (with two panes the left ones, then the right ones) → address → sidebar → search and back |
 | Ctrl+Shift+D; Ctrl+Shift+K, Ctrl+Shift+M | Opens a second pane, closes the one not in use; copies, moves the selection to the other pane |
-| Tab, Shift+Tab | Round every part of the window: items (of both panes), path bar, progress of file operations and its open panel, sidebar, toolbar, search, tabs, the place's bar, column headers, the line between two panes (← and → move it, Home halves), the preview pane's content (arrows, page keys, Home and End scroll it) and its links (`focus.rs`). Arrows, Home and End move inside a part, Enter or Space presses, the Menu key opens its menu, Esc returns to the items; Delete, F2, Enter with Ctrl, Shift or Alt and the page keys leave the items alone there |
+| Tab, Shift+Tab | Round every part of the window: items (of both panes), path bar, progress of file operations and its open panel, sidebar, toolbar, search, tabs, the place's bar, column headers, the line between two panes (← and → move it, Home halves), the preview pane's text (arrows, page keys, Home and End scroll it) (`focus.rs`). Arrows, Home and End move inside a part, Enter or Space presses, the Menu key opens its menu, Esc returns to the items; Delete, F2, Enter with Ctrl, Shift or Alt and the page keys leave the items alone there |
 | Esc, one step at a time | Closes the panel of file operations; leaves the search; closes a picker; takes back Ctrl+X; leaves full screen; clears the selection |
 | F5, Ctrl+R | Refresh; a drive that failed is asked again |
 | F11 | Full screen |
@@ -120,7 +120,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | Alt+P, Ctrl+Shift+P; Ctrl+Shift+S (Ctrl+/ where the keyboard has it) | Preview pane; sidebar |
 | Ctrl with + and −, also on the number pad | Icon size. On a Czech keyboard + is the 1 key, which stays Ctrl+1: use the number pad |
 | Space; Ctrl+Space | Quick Look; adds or takes the focused item |
-| In Quick Look | Arrows, Home, End: other files. Page Up, Page Down, Ctrl+Home, Ctrl+End: the content. Ctrl with +, − and 0: pages larger, smaller, to the width (on a Czech keyboard the + key too). Tab goes round the content, its links and the buttons; on the content the arrows scroll, Enter or Space presses the rest. Esc leaves that, then closes, Space closes, Enter opens the file |
+| In Quick Look | Arrows, Home, End: other files. Page Up, Page Down, Ctrl+Home, Ctrl+End: scroll a text. Tab goes round the content and „Otevřít“; on the content the arrows scroll. (Links, Ctrl with +, − and 0 for pages and P for „Prostý text“ wait for the readers that show such files.) Esc leaves that, then closes, Space closes, Enter opens the file |
 | Ctrl+K; Ctrl+, | Command palette; settings |
 | Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Ctrl+C, X, V, A; Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
 

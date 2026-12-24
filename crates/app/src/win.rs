@@ -2228,6 +2228,7 @@ fn rescale(app: &mut App) {
     app.h *= k;
     app.top_inset *= k;
     app.caption_w *= k;
+    app.pane.forget_bitmap();
     app.relayout();
     rebuild_edits(app);
     crate::quicklook::restyle(app);
@@ -2439,6 +2440,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             }
             WM_DPICHANGED => {
                 app.scale = scale_of(hwnd, Some((wparam.0 & 0xFFFF) as u32));
+                // Pages are drawn anew in the new number of pixels.
+                app.pane.forget_bitmap();
                 // Full screen keeps to the monitor, not to its own size at the new scale.
                 let asked = *(lparam.0 as *const RECT);
                 let r = app.full.as_ref().and_then(|_| screen(MonitorFromRect(&asked, MONITOR_DEFAULTTONEAREST))).unwrap_or(asked);

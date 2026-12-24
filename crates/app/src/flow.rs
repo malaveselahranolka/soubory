@@ -953,6 +953,12 @@ mod tests {
         assert!((f.off / f.laid[f.top].height.unwrap() - part).abs() < 0.01);
         s.draw(&mut f, 900.0, 400.0);
         assert!(f.top == top && (f.off / f.laid[f.top].height.unwrap() - part).abs() < 0.01);
+        // Nor does another theme or device, which takes the layouts, move it.
+        let at = f.place();
+        f.forget();
+        assert_eq!((made(&f), f.place()), (0, at));
+        s.draw(&mut f, 900.0, 400.0);
+        assert!(made(&f) > 0 && f.place() == at);
         // The same file grew: the reader stays where they are.
         f.set(text(&(long.clone() + "konec\n")));
         s.draw(&mut f, 900.0, 400.0);
