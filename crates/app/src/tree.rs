@@ -431,7 +431,7 @@ pub fn dev(app: &mut App, step: &str, log: &mut String) -> bool {
         return true;
     }
     if let Some((src, name)) = step.strip_prefix("drop:").and_then(|s| s.split_once('>')) {
-        crate::droptarget::dev(app, &["--dev-drop", src, &format!("side:{name}"), "300", "drop"].map(String::from));
+        *log += &crate::droptarget::dev(app, &["--dev-drop", src, &format!("side:{name}"), "300", "drop"].map(String::from));
         return true;
     }
     if step != "tree" {

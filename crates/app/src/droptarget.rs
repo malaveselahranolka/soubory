@@ -1065,16 +1065,14 @@ pub fn dev(app: &mut App, args: &[String]) -> String {
         // Row N of the other pane, or its empty part.
         let n = n.parse::<usize>().ok();
         panes::beside(app, |a| n.map_or((a.lay.body.cx(), a.lay.body.b() - 8.0), |n| (a.item_rect(n).x + 12.0, a.item_rect(n).cy()))).unwrap_or_default()
-    } else if let Some(n) = at.strip_prefix("tag:").and_then(|n| n.parse::<usize>().ok()) {
-        let k = app.side_rows.iter().position(|r| matches!(r, Row::Tag(t) if *t == n)).unwrap_or(0);
-        let r = crate::paint::side_row_rect(app, k);
-        (r.cx(), r.cy())
-    } else if at == "bin" {
-        let k = app.side_rows.iter().position(|r| matches!(r, Row::Item { loc: Loc::Shell { id, .. }, .. } if crate::shellns::is_recycle_bin(id))).unwrap_or(0);
-        let r = crate::paint::side_row_rect(app, k);
-        (r.cx(), r.cy())
-    } else if let Some(n) = at.strip_prefix("side:") {
-        let k = app.side_rows.iter().position(|r| matches!(r, Row::Item { label, .. } if label.contains(n))).unwrap_or(0);
+    } else if ["tag:", "side:", "bin"].iter().any(|k| at.starts_with(k)) {
+        let row = |r: &Row| match r {
+            Row::Tag(t) => at.strip_prefix("tag:").is_some_and(|n| n.parse() == Ok(*t)),
+            Row::Item { label, loc, .. } => at.strip_prefix("side:").is_some_and(|n| label.contains(n)) || at == "bin" && matches!(loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)),
+            _ => false,
+        };
+        // (Never on another one: that may be a folder of the user's.)
+        let Some(k) = app.side_rows.iter().position(row) else { return format!("no row {at}\n") };
         let r = crate::paint::side_row_rect(app, k);
         (r.cx(), r.cy())
     } else if let Some(n) = at.strip_prefix("fav:").and_then(|n| n.parse::<usize>().ok()) {
