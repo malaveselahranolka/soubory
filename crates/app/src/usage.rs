@@ -997,12 +997,8 @@ fn whole(t: &Tab) -> u64 {
     occupied(t).map_or(sum, |o| o.max(sum))
 }
 
-/// With the comma or point the sizes beside it have, which Windows writes.
 fn decimal(v: f64) -> String {
-    static POINT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let point = *POINT.get_or_init(|| fsys::format_size(1536).contains('.'));
-    let s = format!("{v:.1}");
-    if point { s } else { s.replace('.', ",") }
+    fsys::decimal(format!("{v:.1}"))
 }
 
 /// "34 %", "0,4 %"; under a tenth of a percent it says so.
@@ -1056,8 +1052,7 @@ pub fn size_text(t: &Tab, e: &Entry) -> String {
         Is::Known => fsys::format_size(sum.bytes),
         Is::Denied | Is::Link | Is::Unsure => "—".into(),
         _ if sum.bytes == 0 => "—".into(),
-        Is::Measuring => fsys::format_size(sum.bytes),
-        Is::AtLeast => format!("aspoň {}", fsys::format_size(sum.bytes)),
+        Is::Measuring | Is::AtLeast => format!("aspoň {}", fsys::format_size(sum.bytes)),
     }
 }
 
@@ -1157,7 +1152,11 @@ pub fn empty(t: &Tab) -> (&'static str, &'static str) {
 
 /// "Co v přehledu není": only the lines that apply.
 fn missing(t: &Tab) -> String {
-    let (Some((dir, _)), Some(n)) = (place(t), &t.usage.news) else { return String::new() };
+    let (Some((dir, _)), Some(n)) = (place(t), t.usage.news.as_ref().filter(|n| n.error.is_none())) else { return String::new() };
+    if t.usage.stopped && n.lines.is_empty() {
+        let (title, hint) = empty(t);
+        return format!("{title}. {hint}");
+    }
     let (sum, size) = (total(t), fsys::format_size);
     let mut parts = Vec::new();
     let mut lost = Vec::new();
@@ -1211,14 +1210,15 @@ fn missing(t: &Tab) -> String {
 
 const PILLS: [&str; 2] = ["Složky a soubory", "Největší soubory"];
 
-/// The button after the pills.
-pub fn button(t: &Tab) -> &'static str {
-    if t.usage.job.is_some() { "Zastavit" } else { "Co v přehledu není" }
+/// The button after the pills; none where the folder did not open.
+pub fn button(t: &Tab) -> Option<&'static str> {
+    let failed = t.usage.news.as_ref().is_some_and(|n| n.error.is_some());
+    if t.usage.job.is_some() { Some("Zastavit") } else { (!failed).then_some("Co v přehledu není") }
 }
 
 /// The bar has no room for the button: the ⋯ menu offers it.
 pub fn folded(app: &App) -> Option<&'static str> {
-    (crate::placebar::above(app) == Some(crate::placebar::Above::Usage) && app.scope_rects.borrow().len() < 3).then(|| button(app.tab()))
+    (crate::placebar::above(app) == Some(crate::placebar::Above::Usage) && app.scope_rects.borrow().len() < 3).then(|| button(app.tab())).flatten()
 }
 
 /// The pills and, where it fits, the button; what is not here is neither drawn nor reached by keys.
@@ -1231,10 +1231,8 @@ fn rects(app: &App, c: &Canvas, bar: Rect) -> Vec<Rect> {
     let a = Rect::new(bar.x + edge, y, if roomy { w[0] + pad } else { (w[0] + pad).min(most) }, h);
     let b = Rect::new(a.r() + gap, y, if roomy { w[1] + pad } else { (w[1] + pad).min(most) }, h);
     let mut v = vec![a, b];
-    let btn = Rect::new(b.r() + 12.0, y, c.measure(button(app.tab()), Font::Small) + 24.0, h);
-    if btn.r() + 16.0 <= bar.r() {
-        v.push(btn);
-    }
+    let btn = button(app.tab()).map(|s| Rect::new(b.r() + 12.0, y, c.measure(s, Font::Small) + 24.0, h));
+    v.extend(btn.filter(|r| r.r() + 16.0 <= bar.r()));
     v
 }
 
@@ -1245,8 +1243,8 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
         let ink = crate::paint::pill(app, c, t, k, *r, files == (k == 1));
         c.text(label, r.inset(4.0, 0.0), Font::Small, ink, Align::Center);
     }
-    if let Some(r) = v.get(2) {
-        crate::placebar::draw_button(app, c, t, 2, *r, button(app.tab()), true);
+    if let (Some(r), Some(label)) = (v.get(2), button(app.tab())) {
+        crate::placebar::draw_button(app, c, t, 2, *r, label, true);
         let text = status(app.tab());
         let room = Rect::new(r.r() + 16.0, bar.y, bar.r() - 16.0 - r.r() - 16.0, bar.h);
         // Whole or not at all; the status bar says it too.
@@ -1308,7 +1306,7 @@ pub fn set_files(app: &mut App, on: bool) {
 pub fn press_button(app: &mut App) {
     if app.tab().usage.job.is_some() {
         stop(app);
-    } else if app.tab().usage.news.is_some() {
+    } else if app.tab().usage.news.is_some() && button(app.tab()).is_some() {
         let text = missing(app.tab());
         crate::win::tell(app, &text);
     }
@@ -1318,7 +1316,7 @@ pub fn press_button(app: &mut App) {
 /// button).
 pub fn labels(app: &App) -> Vec<(&'static str, Option<bool>)> {
     let files = place(app.tab()).is_some_and(|p| p.1);
-    vec![(PILLS[0], Some(!files)), (PILLS[1], Some(files)), (button(app.tab()), None)]
+    [(PILLS[0], Some(!files)), (PILLS[1], Some(files))].into_iter().chain(button(app.tab()).map(|b| (b, None))).collect()
 }
 
 // ---- getting there -----------------------------------------------------------------------------------------
@@ -1391,7 +1389,7 @@ pub fn after_recycling() -> crate::undo::After {
 /// For scripted test windows: what the overview shows.
 pub fn dump(app: &App) -> String {
     let t = app.tab();
-    let mut s = format!("usage {:?} | {} | measuring {} | button {} folded {}\n", t.loc.title(), status_line(t), t.usage.job.is_some(), button(t), folded(app).is_some());
+    let mut s = format!("usage {:?} | {} | measuring {} | button {} folded {}\n", t.loc.title(), status_line(t), t.usage.job.is_some(), button(t).unwrap_or("-"), folded(app).is_some());
     for (i, e) in t.entries.iter().enumerate().take(40) {
         let mark = if t.sel.focus == Some(i) { ">" } else if t.sel.is(i) { "*" } else { " " };
         s += &format!(" {mark}{} | {} | {}\n", e.shown(true), share(t, e).0, size_text(t, e));
@@ -1648,9 +1646,11 @@ mod tests {
         assert!(cs(status(t)).starts_with("Obsazeno 300 GB") && !status(t).contains("nezařazeno"));
         demo(&mut app, "measuring");
         assert_eq!(status(app.tab()), "Měří se složky mimo index… 12 z 340");
-        assert_eq!(button(app.tab()), "Zastavit");
+        assert_eq!(button(app.tab()), Some("Zastavit"));
+        // Also where no column says that it is measured.
+        assert_eq!(cs(size_text(app.tab(), &app.tab().entries[0])), "aspoň 173 GB");
         press_button(&mut app);
-        assert_eq!((button(app.tab()), app.tab().usage.job.is_some()), ("Co v přehledu není", false));
+        assert_eq!((button(app.tab()), app.tab().usage.job.is_some()), (Some("Co v přehledu není"), false));
         assert!(missing(app.tab()).contains("• složky, které se zatím nezměřily (328)"));
         let users = &app.tab().entries[0];
         assert_eq!(cs(size_text(app.tab(), &app.tab().entries[1])), "96,2 GB");
@@ -1676,6 +1676,11 @@ mod tests {
         let u = &mut app.tab_mut().usage;
         (u.stopped, u.news) = (true, Some(News { done: true, ..Default::default() }));
         assert_eq!(status(app.tab()), "Měření je zastavené");
+        assert_eq!(missing(app.tab()), "Měření je zastavené. Znovu ho spustíte klávesou F5.");
+        // The folder is gone: nothing was measured, so there is nothing to say about it either.
+        let app = window(over(&d.0.join("neni")));
+        assert!(app.tab().error.is_some());
+        assert_eq!((missing(app.tab()).as_str(), labels(&app).len()), ("", 2));
     }
 
     #[test]
