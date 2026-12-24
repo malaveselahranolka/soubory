@@ -16,17 +16,17 @@ mod sheet;
 mod slides;
 mod word;
 
-const LOCKED: &str = "Dokument je chráněný heslem. Otevřete ho v jeho programu.";
-const DAMAGED: &str = "Dokument je poškozený nebo neúplný, náhled nelze zobrazit.";
-const NO_TEXT: &str = "V dokumentu není žádný text.";
-const SIMPLE: &str = "zjednodušený náhled";
-const MORE: &str = "Náhled tu končí, dokument pokračuje.";
+pub const LOCKED: &str = "Dokument je chráněný heslem. Otevřete ho v jeho programu.";
+pub const DAMAGED: &str = "Dokument je poškozený nebo neúplný, náhled nelze zobrazit.";
+pub const NO_TEXT: &str = "V dokumentu není žádný text.";
+pub const SIMPLE: &str = "zjednodušený náhled";
+pub const MORE: &str = "Náhled tu končí, dokument pokračuje.";
 
 /// Two threads read for all windows: what is there after this time is shown.
 const TIME: Duration = Duration::from_secs(3);
 /// One part of the package, unpacked.
 const PART: usize = 8 << 20;
-const PIECES: usize = 3000;
+pub const PIECES: usize = 3000;
 const TEXT: usize = 512 << 10;
 /// Tables in tables, lists, frames in frames: each level is a call in a call, so the text of deeper
 /// ones is read as if they were not there.
@@ -264,7 +264,7 @@ fn into_text(p: &mut Para) {
 }
 
 /// Adds a paragraph, in stretches short enough to be laid out whole.
-fn put(out: &mut Vec<Piece>, mut p: Para) {
+pub fn put(out: &mut Vec<Piece>, mut p: Para) {
     const MAX: usize = 4000;
     while p.text.len() > MAX {
         let mut at = (0..=MAX).rev().find(|&i| p.text.is_char_boundary(i)).unwrap_or(0);
@@ -494,4 +494,4 @@ fn symbol(n: u32, font: &str) -> char {
 type Names<T> = HashMap<String, T>;
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

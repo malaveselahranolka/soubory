@@ -24,7 +24,7 @@ fn open(b: Vec<u8>) -> Result<Doc, Fail> {
 }
 
 /// A document in a form that is easy to compare: a line for each piece.
-fn lines(d: &Doc) -> Vec<String> {
+pub fn lines(d: &Doc) -> Vec<String> {
     let para = |p: &Para| {
         let mut s = p.text.replace('\n', "⏎").replace('\t', "→");
         // From behind, so that places before stay true; the end of one stands before a new one.

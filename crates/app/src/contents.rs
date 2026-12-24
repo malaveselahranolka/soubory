@@ -20,6 +20,9 @@ const TEXT_MAX: u64 = 64 << 20;
 const DOC_MAX: usize = 16 << 20;
 /// A document that takes longer is given up, with the process that reads it.
 const DOC_WAIT: Duration = Duration::from_secs(20);
+/// The same for a preview. Its reader is given up after 10 s, with a thread that could still answer.
+const SHOWN_MAX: usize = 512 << 10;
+const SHOWN_WAIT: Duration = Duration::from_secs(8);
 
 /// Office documents: zip packages of XML parts, read by Windows' packaging component.
 const PACKAGES: &[&str] = &["docx", "docm", "dotx", "xlsx", "xlsm", "pptx", "pptm", "ppsx"];
@@ -101,7 +104,7 @@ impl<'a> Reader<'a> {
         if self.helper.is_none() {
             self.helper = helper::Child::start("--read-text", None).ok();
         }
-        let r = self.helper.as_mut()?.ask(&path.to_string_lossy(), DOC_WAIT, || !self.token.is_cancelled());
+        let r = self.helper.as_mut()?.ask(&request(DOC_MAX, path), DOC_WAIT, || !self.token.is_cancelled());
         if r.is_err() {
             // Crashed, hung or no longer wanted: the next document gets a new one.
             self.helper = None;
@@ -110,10 +113,62 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The text of an old Office file for the preview. A stub until the documents branch.
-#[allow(dead_code)]
-pub fn old_text(_: &crate::preview::Job) -> crate::preview::Made {
-    crate::preview::Content::Icon.into()
+/// The line for the second process.
+fn request(max: usize, path: &Path) -> String {
+    format!("{max}\t{}", path.display())
+}
+
+/// The text of an old Office file for the preview: Windows' filter knows the words and where a
+/// paragraph ends, not how they look.
+pub fn old_text(j: &crate::preview::Job) -> crate::preview::Made {
+    use crate::docread::{DAMAGED, LOCKED, MORE, NO_TEXT, PIECES, SIMPLE};
+    use crate::flow::{Doc, Look, Para, Piece};
+    use crate::preview::{Content, Made, cannot, unread};
+    let start = match start_of(&j.path) {
+        Ok(s) => s,
+        Err(e) => return unread(&e),
+    };
+    // A new document under an old name.
+    if start.starts_with(b"PK") {
+        return crate::docread::read(j);
+    }
+    let answer = helper::Child::start("--read-text", None).ok().and_then(|mut c| c.ask(&request(SHOWN_MAX, &j.path), SHOWN_WAIT, || j.wanted()).ok());
+    let text = match answer {
+        Some((TEXT, b)) => String::from_utf8_lossy(&b).into_owned(),
+        Some((PASSWORD, _)) => return cannot(LOCKED),
+        Some((BROKEN, _)) if start.starts_with(&[0xD0, 0xCF]) || start.starts_with(RTF_START) => return cannot(DAMAGED),
+        // Windows has no filter for the type, or it is a web page that an export called a sheet.
+        Some(_) => return Content::Icon.into(),
+        None => return Content::Stuck.into(),
+    };
+    let mut pieces = paragraphs(&text);
+    if pieces.is_empty() {
+        return cannot(NO_TEXT);
+    }
+    if text.len() >= SHOWN_MAX || pieces.len() > PIECES {
+        pieces.truncate(PIECES);
+        pieces.push(Piece::Text(Para::new(Look::Note, MORE)));
+    }
+    Made { content: Content::Flow(Doc { pieces, ..Default::default() }), note: SIMPLE.into() }
+}
+
+const RTF_START: &[u8] = b"{\\rtf";
+
+fn start_of(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    std::fs::File::open(path)?.take(8).read_to_end(&mut b)?;
+    Ok(b)
+}
+
+fn paragraphs(text: &str) -> Vec<crate::flow::Piece> {
+    let mut pieces = Vec::new();
+    for line in text.split(['\n', '\r', '\u{b}', '\u{c}']) {
+        // Signs of the old formats: the end of a cell, a field, a picture.
+        let line: String = line.chars().map(|c| if c == '\u{7}' { '\t' } else { c }).filter(|&c| c == '\t' || !c.is_control()).collect();
+        crate::docread::put(&mut pieces, crate::flow::Para::new(crate::flow::Look::Body, line.trim()));
+    }
+    pieces
 }
 
 /// White space, line ends included, as single spaces: a phrase may be broken anywhere.
@@ -143,11 +198,13 @@ fn read_text(path: &Path) -> std::io::Result<Option<String>> {
 
 // ---- the second process ----------------------------------------------------------------------
 
-/// Kinds of its answers: the text, or that there is none to be had.
+/// Kinds of its answers: the text, or why there is none to be had.
 const TEXT: u8 = 1;
 const NONE: u8 = 0;
+const PASSWORD: u8 = 2;
+const BROKEN: u8 = 3;
 
-/// The helper process (`main`): a path per line, its text back.
+/// The helper process (`main`): how many characters at most and a path per line, the text back.
 pub fn serve() -> i32 {
     use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
     unsafe {
@@ -155,15 +212,20 @@ pub fn serve() -> i32 {
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     }
     helper::serve(|line| {
-        let path = Path::new(line);
+        let Some((max, path)) = line.split_once('\t').and_then(|(max, path)| Some((max.parse().ok()?, Path::new(path)))) else { return Some((NONE, Vec::new())) };
         crate::pool::maybe_fake_stuck(path);
-        Some(document_text(path).map_or((NONE, Vec::new()), |t| (TEXT, t.into_bytes())))
+        Some(document_text(path, max).map_or_else(|why| (why, Vec::new()), |t| (TEXT, t.into_bytes())))
     })
 }
 
-fn document_text(path: &Path) -> Option<String> {
-    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
-    if PACKAGES.contains(&ext.as_str()) { package_text(path).ok() } else { filter_text(path, &ext) }
+fn document_text(path: &Path, max: usize) -> Result<String, u8> {
+    let ext = path.extension().ok_or(NONE)?.to_string_lossy().to_ascii_lowercase();
+    if PACKAGES.contains(&ext.as_str()) {
+        return package_text(path, max).map_err(|_| BROKEN);
+    }
+    // Many a program writes RTF and calls it .doc; the filter for .doc knows only the real ones.
+    let rtf = ext == "doc" && start_of(path).is_ok_and(|s| s.starts_with(RTF_START));
+    filter_text(path, if rtf { "rtf" } else { &ext }, max)
 }
 
 /// The parts of an Office document that hold its text.
@@ -179,14 +241,14 @@ fn has_text(part: &str) -> bool {
         }
 }
 
-fn package_text(path: &Path) -> windows::core::Result<String> {
+fn package_text(path: &Path, max: usize) -> windows::core::Result<String> {
     let mut text = String::new();
     unsafe {
         let factory: IOpcFactory = CoCreateInstance(&OpcFactory, None, CLSCTX_INPROC_SERVER)?;
         let w = wide_path(path);
         let file = factory.CreateStreamOnFile(PCWSTR(w.as_ptr()), OPC_STREAM_IO_READ, std::ptr::null(), 0)?;
         let parts = factory.ReadPackageFromStream(&file, OPC_READ_DEFAULT)?.GetPartSet()?.GetEnumerator()?;
-        while parts.MoveNext()?.as_bool() && text.len() < DOC_MAX {
+        while parts.MoveNext()?.as_bool() && text.len() < max {
             let part = parts.GetCurrent()?;
             let name = part.GetName()?.GetAbsoluteUri().or_else(|_| part.GetName()?.GetPath())?.to_string();
             let name = name.split_once("//").map_or(name.as_str(), |(_, r)| r.find('/').map_or("", |i| &r[i..]));
@@ -198,7 +260,7 @@ fn package_text(path: &Path) -> windows::core::Result<String> {
             loop {
                 let mut n = 0;
                 s.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut n)).ok()?;
-                if n == 0 || xml.len() > 4 * DOC_MAX {
+                if n == 0 || xml.len() > 4 * max {
                     break;
                 }
                 xml.extend_from_slice(&buf[..n as usize]);
@@ -252,11 +314,12 @@ pub fn unescape(s: &str, out: &mut String) {
 }
 
 /// Text by the IFilter registered for the type.
-fn filter_text(path: &Path, ext: &str) -> Option<String> {
-    let class = windows_filter(ext)?;
+fn filter_text(path: &Path, ext: &str, max: usize) -> Result<String, u8> {
+    let class = windows_filter(ext).ok_or(NONE)?;
+    let why = |r: i32| if r == FILTER_E_PASSWORD.0 { PASSWORD } else { BROKEN };
     let mut text = String::new();
     unsafe {
-        let f: IFilter = CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER).ok()?;
+        let f: IFilter = CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER).map_err(|_| NONE)?;
         let w = wide_path(path);
         let open = || SHCreateStreamOnFileEx(PCWSTR(w.as_ptr()), STGM_READ.0 | STGM_SHARE_DENY_NONE.0, 0, false, None);
         // The PDF filter takes a stream the property system's way, older ones the others.
@@ -267,14 +330,15 @@ fn filter_text(path: &Path, ext: &str) -> Option<String> {
         } else {
             f.cast::<IPersistFile>().and_then(|i| i.Load(PCWSTR(w.as_ptr()), STGM_READ))
         };
-        ready.ok()?;
+        ready.map_err(|e| why(e.code().0))?;
         let mut flags = 0;
         let init = IFILTER_INIT_CANON_PARAGRAPHS.0 | IFILTER_INIT_CANON_HYPHENS.0 | IFILTER_INIT_CANON_SPACES.0 | IFILTER_INIT_APPLY_INDEX_ATTRIBUTES.0;
-        if f.Init(init as u32, &[], &mut flags) < 0 {
-            return None;
+        let r = f.Init(init as u32, &[], &mut flags);
+        if r < 0 {
+            return Err(why(r));
         }
         let mut errors = 0;
-        while text.len() < DOC_MAX && errors < 100 {
+        while text.len() < max && errors < 100 {
             let mut chunk = STAT_CHUNK::default();
             let r = f.GetChunk(&mut chunk);
             if r == FILTER_E_END_OF_CHUNKS.0 {
@@ -289,20 +353,20 @@ fn filter_text(path: &Path, ext: &str) -> Option<String> {
                 continue;
             }
             if chunk.breakType != CHUNK_NO_BREAK {
-                text.push(' ');
+                text.push(if matches!(chunk.breakType, CHUNK_EOP | CHUNK_EOC) { '\n' } else { ' ' });
             }
             loop {
                 let mut buf = [0u16; 4096];
                 let mut n = buf.len() as u32;
                 let r = f.GetText(&mut n, windows::core::PWSTR(buf.as_mut_ptr()));
-                if r < 0 || n == 0 || text.len() >= DOC_MAX {
+                if r < 0 || n == 0 || text.len() >= max {
                     break;
                 }
                 text.push_str(&String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())]));
             }
         }
     }
-    Some(text)
+    Ok(text)
 }
 
 /// The filter Windows itself has for this type. Filters other programs installed are not loaded.
@@ -345,19 +409,32 @@ mod tests {
     #[test]
     fn windows_filters_read_documents() {
         let f = std::env::temp_dir().join(format!("fm-filter-{}.rtf", std::process::id()));
-        std::fs::write(&f, r"{\rtf1\ansi\ansicpg1250\deff0{\fonttbl{\f0\fnil Arial;}}\pard\f0 V\'e1\'9een\'e1 smlouva\par}").unwrap();
+        std::fs::write(&f, WORD.replace("TEXT", &r"slova na ka\'9ed\'fd \'f8\'e1dek\par ".repeat(3000))).unwrap();
         let t = std::thread::spawn({
             let f = f.clone();
             move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                document_text(&f)
+                let doc = f.with_extension("doc");
+                let _ = std::fs::copy(&f, &doc);
+                let r = (document_text(&f, DOC_MAX), document_text(&f, 5000), document_text(&f.with_extension("fm-no-such"), 9), document_text(&doc, DOC_MAX));
+                let _ = std::fs::remove_file(&doc);
+                r
             }
         })
         .join()
         .unwrap();
         let _ = std::fs::remove_file(&f);
-        assert_eq!(one_line(&t.unwrap()), "Vážená smlouva");
+        let (all, short) = (t.0.unwrap(), t.1.unwrap());
+        assert!(one_line(&all).starts_with("Vážená smlouva cena slova na každý řádek slova"), "{}", &all[..200]);
+        assert!(all.len() > 60_000 && (5000..20_000).contains(&short.len()), "{} {}", all.len(), short.len());
+        assert_eq!((t.2, t.3.as_ref()), (Err(NONE), Ok(&all)));
+        let v = crate::docread::tests::lines(&crate::flow::Doc { pieces: paragraphs(&all), ..Default::default() });
+        assert_eq!((v.len(), &v[0][..], &v[v.len() - 1][..]), (3002, "Vážená smlouva", "slova na každý řádek"));
+        assert_eq!(crate::docread::tests::lines(&crate::flow::Doc { pieces: paragraphs("a\u{7}b\u{7}\r\n\n \u{13}c\u{c}"), ..Default::default() }), ["a→b", "c"]);
     }
+
+    /// As Word writes it, with the groups it adds about itself.
+    const WORD: &str = r"{\rtf1\adeflang1025\ansi\ansicpg1250\uc1\deff0\deflang1029{\fonttbl{\f0\fbidi \froman\fcharset238\fprq2{\*\panose 02020603050405020304}Times New Roman;}}{\colortbl;\red0\green0\blue0;}{\stylesheet{\ql \li0\ri0\widctlpar \snext0 Normal;}{\s1\ql \b\fs32 \sbasedon0 heading 1;}}{\*\generator Microsoft Word 15.0;}{\info{\title Titulek}{\author Autor}}\paperw11906\paperh16838\pard\plain \s1\ql {\rtlch\fcs1 \af0 \ltrch\fcs0 \b V\'e1\'9een\'e1 }{smlouva\par }\pard\plain {cena\par TEXT}}";
 
     #[test]
     fn a_crashed_or_missing_helper_only_loses_its_document() {
