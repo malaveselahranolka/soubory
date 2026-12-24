@@ -9,6 +9,8 @@ pub mod query;
 pub mod rank;
 pub mod snapshot;
 #[cfg(windows)]
+pub mod usage;
+#[cfg(windows)]
 pub mod win;
 
 pub use arena::{EntryId, Index, Meta};
