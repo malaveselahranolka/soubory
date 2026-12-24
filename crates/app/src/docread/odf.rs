@@ -416,6 +416,8 @@ impl Odf<'_> {
 
     fn cells(&mut self, x: &mut Xml, row: usize, s: &mut Sheet) -> Vec<SheetCell> {
         let (d, mut col, mut v) = (x.depth(), 0, Vec::new());
+        // A row is one piece of the preview, and `sheet::put_all` counts what it shows of it.
+        let took = (self.stop.pieces.get(), self.stop.text.get());
         while let Some(e) = x.within(d) {
             let Event::Open(n @ ("table-cell" | "covered-table-cell")) = e else { continue };
             let (n, covered) = (times(x, "number-columns-repeated"), n != "table-cell");
@@ -423,7 +425,8 @@ impl Odf<'_> {
             if let over @ 1.. = times(x, "number-columns-spanned") - 1 {
                 s.joined.insert((row, col), over);
             }
-            if covered {
+            // One column more than is shown tells that there are more.
+            if covered || col > sheet::COLS {
                 x.skip();
             } else {
                 let (mut cell, mut tables) = (Vec::new(), Vec::new());
@@ -434,6 +437,8 @@ impl Odf<'_> {
                 }
             }
             col += n;
+            self.stop.pieces.set(took.0);
+            self.stop.text.set(took.1);
         }
         v
     }

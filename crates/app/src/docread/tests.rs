@@ -517,6 +517,17 @@ fn open_sheets_count_what_is_repeated() {
     survives(&b);
 }
 
+/// The limits count what is shown, not the cells read for it.
+#[test]
+fn full_sheets_are_shown_as_far_as_said() {
+    let row = |r: usize| format!("<table:table-row>{}</table:table-row>", (0..35).map(|c| format!(r#"<table:table-cell office:value-type="string"><text:p>{r}.{c}</text:p></table:table-cell>"#)).collect::<String>());
+    let rows: String = (0..210).map(row).collect();
+    let body: String = (1..4).map(|n| format!(r#"<table:table table:name="L{n}">{rows}</table:table>"#)).collect();
+    let v = read_lines(odf("", &format!("<office:spreadsheet>{body}</office:spreadsheet>")));
+    let said = "! List pokračuje, zobrazeno je prvních 200 řádků a 30 sloupců.";
+    assert_eq!((v.len(), v.iter().filter(|l| *l == said).count(), v.last().unwrap().as_str()), (3 * 203, 3, said));
+}
+
 #[test]
 fn open_slides_and_what_is_locked() {
     let auto = r#"<style:style style:name="dp1" style:family="drawing-page"><style:drawing-page-properties presentation:display-footer="true"/></style:style><style:style style:name="dp2" style:family="drawing-page"><style:drawing-page-properties presentation:visibility="hidden"/></style:style><text:list-style style:name="L2"><text:list-level-style-bullet text:level="1" text:bullet-char="●"/></text:list-style>"#;

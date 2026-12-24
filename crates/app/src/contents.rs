@@ -221,7 +221,7 @@ pub fn serve() -> i32 {
 fn document_text(path: &Path, max: usize) -> Result<String, u8> {
     let ext = path.extension().ok_or(NONE)?.to_string_lossy().to_ascii_lowercase();
     if PACKAGES.contains(&ext.as_str()) {
-        return package_text(path, max).map_err(|_| BROKEN);
+        return package_text(path).map_err(|_| BROKEN);
     }
     // Many a program writes RTF and calls it .doc; the filter for .doc knows only the real ones.
     let rtf = ext == "doc" && start_of(path).is_ok_and(|s| s.starts_with(RTF_START));
@@ -241,14 +241,14 @@ fn has_text(part: &str) -> bool {
         }
 }
 
-fn package_text(path: &Path, max: usize) -> windows::core::Result<String> {
+fn package_text(path: &Path) -> windows::core::Result<String> {
     let mut text = String::new();
     unsafe {
         let factory: IOpcFactory = CoCreateInstance(&OpcFactory, None, CLSCTX_INPROC_SERVER)?;
         let w = wide_path(path);
         let file = factory.CreateStreamOnFile(PCWSTR(w.as_ptr()), OPC_STREAM_IO_READ, std::ptr::null(), 0)?;
         let parts = factory.ReadPackageFromStream(&file, OPC_READ_DEFAULT)?.GetPartSet()?.GetEnumerator()?;
-        while parts.MoveNext()?.as_bool() && text.len() < max {
+        while parts.MoveNext()?.as_bool() && text.len() < DOC_MAX {
             let part = parts.GetCurrent()?;
             let name = part.GetName()?.GetAbsoluteUri().or_else(|_| part.GetName()?.GetPath())?.to_string();
             let name = name.split_once("//").map_or(name.as_str(), |(_, r)| r.find('/').map_or("", |i| &r[i..]));
@@ -260,7 +260,7 @@ fn package_text(path: &Path, max: usize) -> windows::core::Result<String> {
             loop {
                 let mut n = 0;
                 s.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut n)).ok()?;
-                if n == 0 || xml.len() > 4 * max {
+                if n == 0 || xml.len() > 4 * DOC_MAX {
                     break;
                 }
                 xml.extend_from_slice(&buf[..n as usize]);
