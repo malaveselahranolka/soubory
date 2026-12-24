@@ -770,12 +770,15 @@ impl Tree {
     /// None when it was stopped. `on` hears a few times a second how many items were seen, and
     /// whether the disk has been silent for long.
     #[allow(clippy::too_many_arguments)]
-    fn walk<S: DirSource>(src: &S, root: &Path, ask: &Ask, s: &Shared, low: bool, sink: Option<&(dyn Fn(WalkBatch) + Sync)>, on: &mut dyn FnMut(usize, bool)) -> Option<Tree>
+    fn walk<S: DirSource>(src: &S, root: &Path, ask: &Ask, s: &Shared, spare: bool, sink: Option<&(dyn Fn(WalkBatch) + Sync)>, on: &mut dyn FnMut(usize, bool)) -> Option<Tree>
     where
         S::Handle: Send,
     {
-        // Few threads: a stick answers one at a time, and the rest of the computer has work too.
-        let opts = WalkOptions { threads: 2, progress_interval: Duration::from_millis(250), low_priority: low, all: true, ..Default::default() };
+        // Few threads: a stick answers one at a time, and the rest of the computer has work too. What
+        // nobody asked for (`spare`) rests half of the time. Not Windows' background priority: on a
+        // busy disk that waits up to seconds for every folder, and WinSxS would take for ever.
+        let duty = if spare { 50 } else { 100 };
+        let opts = WalkOptions { threads: 2, progress_interval: Duration::from_millis(250), duty, all: true, ..Default::default() };
         let mut last = (0, Instant::now());
         let path = root.to_string_lossy();
         let (index, _, report) = walk_with_source_streaming(
@@ -1015,6 +1018,9 @@ pub fn share(t: &Tab, e: &Entry) -> (String, Option<f32>) {
     }
     let all = whole(t);
     let p = percent(sum.bytes, all);
+    if is == Is::AtLeast && p.starts_with("méně") {
+        return ("—".into(), None);
+    }
     (if is == Is::AtLeast { format!("aspoň {p}") } else { p }, (sum.bytes > 0 && all > 0).then(|| (sum.bytes as f64 / all as f64) as f32))
 }
 
@@ -1072,6 +1078,9 @@ pub fn status(t: &Tab) -> String {
         return p;
     }
     let Some(n) = t.usage.news.as_ref().filter(|n| n.error.is_none()) else { return String::new() };
+    if t.usage.stopped && n.lines.is_empty() {
+        return "Měření je zastavené".into();
+    }
     let sum = total(t);
     let size = fsys::format_size;
     if let Some(o) = occupied(t) {
@@ -1618,6 +1627,7 @@ mod tests {
         assert_eq!((button(app.tab()), app.tab().usage.job.is_some()), ("Co v přehledu není", false));
         assert!(missing(app.tab()).contains("• složky, které se zatím nezměřily (328)"));
         let users = &app.tab().entries[0];
+        assert_eq!(cs(size_text(app.tab(), &app.tab().entries[1])), "96,2 GB");
         assert_eq!((users.name.as_str(), cs(size_text(app.tab(), users)).as_str()), ("Users", "aspoň 173 GB"));
     }
 
