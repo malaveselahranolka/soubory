@@ -2,6 +2,7 @@
 //! passwords, the mark of files from the internet, and no way out of the target folder for names
 //! like `..\x` (the shell does not even list those).
 use crate::app::{App, Loc};
+use crate::progress::Plan;
 use crate::shell::ops::{Fact, Report};
 use crate::shellns::{self, ShellId};
 use crate::win::shell_threads;
@@ -21,11 +22,11 @@ use windows::core::PCWSTR;
 type Outcome = Result<Option<PathBuf>, String>;
 
 /// Runs `work` on a thread that serves OLE, then `done` in this window. What it made is one step
-/// for undo.
-fn run(app: &App, what: &str, work: impl FnOnce(HWND) -> Outcome + Send + 'static, done: impl FnOnce(&mut App, Outcome) + Send + 'static) {
+/// for undo. `plan`: what it reads, so that a later deletion of that waits.
+fn run(app: &App, what: &str, plan: Plan, work: impl FnOnce(HWND) -> Outcome + Send + 'static, done: impl FnOnce(&mut App, Outcome) + Send + 'static) {
     let said = Arc::new(Mutex::new(None));
     let out = said.clone();
-    crate::undo::run(app.hwnd, what.into(), move |owner| {
+    crate::undo::run_plan(app.hwnd, what.into(), plan, move |owner| {
         let ole = unsafe { OleInitialize(None) }.is_ok();
         let r = work(owner);
         if ole {
@@ -80,9 +81,11 @@ pub fn pack(app: &mut App) {
     };
     app.note("Balí se do ZIP…");
     let from = app.tab().loc.clone();
+    let plan = Plan { sources: paths.clone(), target: Some(dir.clone()), kind: None };
     run(
         app,
         "zabalení do ZIP",
+        plan,
         move |owner| pack_into(owner, &dir, &name, &paths),
         move |app, r| {
             app.status_note = None;
@@ -234,9 +237,11 @@ fn pump(ms: u32) {
 pub fn unpack(app: &mut App, zip: PathBuf) {
     let from = app.tab().loc.clone();
     app.note("Rozbaluje se…");
+    let plan = Plan { sources: vec![zip.clone()], ..Default::default() };
     run(
         app,
         "rozbalení archivu",
+        plan,
         move |owner| unpack_beside(owner, &zip, true),
         move |app, r| {
             app.status_note = None;

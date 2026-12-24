@@ -576,6 +576,10 @@ fn what_an_unfinished_copy_still_reads_is_left_alone() {
         assert!(!takes_from(&plan(kind, &[r"C:\film.mkv"]), &plan(Kind::Delete, &[r"C:\film.mkv"])));
     }
     assert!(!takes_from(&plan(Kind::Copy, &[r"C:\film.mkv"]), &copy));
+    // Windows packs these into a ZIP; of what has no kind and says nothing nobody waits.
+    let packing = Plan { kind: None, ..copy };
+    assert!(takes_from(&plan(Kind::Delete, &[r"C:\foto"]), &packing) && !takes_from(&plan(Kind::Delete, &[r"C:\jiné"]), &packing));
+    assert!(!takes_from(&plan(Kind::Delete, &[r"C:\foto"]), &Plan::default()));
 }
 
 #[test]

@@ -632,7 +632,8 @@ fn first_of(me: &Load, earlier: &[Load]) -> Option<usize> {
 
 /// `me` would delete or move away something that `earlier` still has to read.
 fn takes_from(me: &Plan, earlier: &Plan) -> bool {
-    if !matches!(me.kind, Some(Kind::Delete | Kind::Recycle | Kind::Move)) || !matches!(earlier.kind, Some(Kind::Copy | Kind::Move)) {
+    // What Windows packs for fm has no kind; it reads its sources too.
+    if !matches!(me.kind, Some(Kind::Delete | Kind::Recycle | Kind::Move)) || !matches!(earlier.kind, None | Some(Kind::Copy | Kind::Move)) {
         return false;
     }
     let key = |p: &Path| p.to_string_lossy().to_lowercase();
