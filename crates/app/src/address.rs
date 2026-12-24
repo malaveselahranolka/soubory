@@ -48,7 +48,7 @@ pub fn text_of(app: &App) -> String {
     let loc = &app.tab().loc;
     match loc {
         Loc::Search { scope: Some(p), .. } => p.to_string_lossy().into_owned(),
-        Loc::Computer | Loc::Recents => loc.title(),
+        Loc::Computer | Loc::Recents | Loc::Shelf | Loc::Home => loc.title(),
         // The Bin and the like go by their names, an archive's folder by its path.
         Loc::Shell { .. } if !of(loc).contains('\\') || of(loc).starts_with("::") => loc.title(),
         _ => of(loc),
@@ -58,7 +58,7 @@ pub fn text_of(app: &App) -> String {
 /// The address of a place for the clipboard ("" when it has none); the field takes it back.
 pub fn of(loc: &Loc) -> String {
     match loc {
-        Loc::Folder(p) | Loc::Usage { dir: p, .. } => p.to_string_lossy().into_owned(),
+        Loc::Folder(p) | Loc::Usage { dir: p, .. } | Loc::Duplicates(p) => p.to_string_lossy().into_owned(),
         Loc::Shell { id, .. } => crate::shellns::parsing_name(id).unwrap_or_default(),
         _ => String::new(),
     }

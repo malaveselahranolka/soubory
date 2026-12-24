@@ -49,11 +49,14 @@ pub fn view_from(s: &str) -> View {
 
 impl Look {
     pub fn of(t: &Tab) -> Look {
-        Look { view: t.view, icon: t.icon, sort: t.sort, asc: t.asc, group: t.group, group_asc: t.group_asc, cols: t.cols.clone() }
+        // The groups of a place that makes its own are not a look others could take.
+        let group = if t.group == GroupKey::Given { GroupKey::None } else { t.group };
+        Look { view: t.view, icon: t.icon, sort: t.sort, asc: t.asc, group, group_asc: t.group_asc, cols: t.cols.clone() }
     }
 
     pub fn put(self, t: &mut Tab) {
-        (t.view, t.icon, t.sort, t.asc, t.group, t.group_asc, t.cols) = (self.view, self.icon, self.sort, self.asc, self.group, self.group_asc, self.cols);
+        let group = if t.loc.gives_groups() { GroupKey::Given } else { self.group };
+        (t.view, t.icon, t.sort, t.asc, t.group, t.group_asc, t.cols) = (self.view, self.icon, self.sort, self.asc, group, self.group_asc, self.cols);
     }
 
     pub fn write(&self) -> String {
@@ -296,6 +299,11 @@ fn key(loc: &Loc) -> (String, Kind) {
         Loc::Tag(i) => (format!(":tag{i}"), Kind::Other),
         Loc::Search { .. } => (":search".into(), Kind::Search),
         Loc::Usage { .. } => (":usage".into(), Kind::Usage),
+        // A list in its own order, as a search.
+        Loc::Duplicates(_) => (":duplicates".into(), Kind::Search),
+        Loc::Shelf => (":shelf".into(), Kind::Other),
+        // Tiles, as "Tento počítač".
+        Loc::Home => (":home".into(), Kind::Computer),
         // The ID list itself may be long; a phone's folder is told apart by its hash.
         Loc::Shell { id, .. } => (format!(":shell{:016x}", id.0.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))), if crate::shellns::is_recycle_bin(id) { Kind::Bin } else { Kind::Other }),
     }
@@ -344,14 +352,14 @@ pub fn newest_first(loc: &Loc, by: (SortKey, bool), grouped: bool) -> bool {
 
 /// The user changed how the current place is shown.
 pub fn record(app: &App) {
-    // An overview always opens the same way.
-    if app.pick.is_some() || matches!(app.tab().loc, Loc::Usage { .. }) {
+    // An overview always opens the same way, and so do duplicates.
+    if app.pick.is_some() || matches!(app.tab().loc, Loc::Usage { .. } | Loc::Duplicates(_)) {
         return;
     }
     let t = app.tab();
     let mut look = Look::of(t);
-    if matches!(t.loc, Loc::Search { .. }) {
-        // Every search starts by relevance.
+    if matches!(t.loc, Loc::Search { .. } | Loc::Shelf) {
+        // Every search starts by relevance, the shelf in the order things were put there.
         (look.sort, look.asc) = (SortKey::Name, true);
     }
     STORE.with(|s| s.borrow_mut().set(key(&t.loc).0, look));

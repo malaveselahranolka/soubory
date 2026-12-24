@@ -222,7 +222,7 @@ pub fn request_sizes(app: &App) {
     let Some(svc) = ST.with(|s| s.borrow().svc.clone()) else { return };
     let t = app.tab();
     // No window yet (open_window asks again once it exists): the reply would have nowhere to go.
-    if matches!(t.loc, Loc::Computer | Loc::Shell { .. } | Loc::Usage { .. }) || app.hwnd.is_invalid() {
+    if matches!(t.loc, Loc::Computer | Loc::Shell { .. } | Loc::Usage { .. } | Loc::Duplicates(_) | Loc::Home) || app.hwnd.is_invalid() {
         return;
     }
     let dir = t.dir();
@@ -339,7 +339,7 @@ pub fn sizes_message(app: &mut App, l: LPARAM) {
         repaint |= changed && shown.contains(&k);
         // Sorted by size: the folders move to their places. A shown tab waits for a press,
         // drag or rename to end (flush_deferred), so nothing moves under the pointer or the field.
-        let sorted = t.sort == fsys::SortKey::Size && !(matches!(t.loc, Loc::Search { .. }) && t.by_rank);
+        let sorted = t.sort == fsys::SortKey::Size && !t.ranked();
         if changed && sorted {
             if shown.contains(&k) {
                 t.resort_pending = true;
@@ -589,7 +589,7 @@ pub fn default_scope(app: &App, from: &Loc) -> Option<PathBuf> {
 
 /// Places whose items are not on a path of their own: the field narrows what is shown.
 fn narrows(loc: &Loc) -> bool {
-    matches!(loc, Loc::Shell { .. } | Loc::Tag(_) | Loc::Usage { .. })
+    matches!(loc, Loc::Shell { .. } | Loc::Tag(_) | Loc::Usage { .. } | Loc::Duplicates(_) | Loc::Shelf)
 }
 
 /// The tab shows a search, or its own items narrowed by one.
@@ -1401,6 +1401,20 @@ mod tests {
         assert_eq!(app.tab().focused_name().as_deref(), Some("soubor11"));
         set_entries(&mut app, all(&[10, 11]));
         assert_eq!(app.tab().focused_name().as_deref(), Some("soubor12"));
+    }
+
+    /// What the field does in the places to come: „Domů“ searches the computer, like "Tento počítač".
+    #[test]
+    fn places_to_come_are_narrowed_or_searched_from() {
+        let mut app = App::new(Loc::Home);
+        app.offscreen = true;
+        assert!(!narrows(&Loc::Home) && default_scope(&app, &Loc::Home).is_none());
+        for loc in [Loc::Shelf, Loc::Duplicates(r"X:\".into())] {
+            app.go(loc.clone());
+            app.tab_mut().entries = ["b", "ab", "c"].map(|n| Entry { name: n.into(), full: Some(format!(r"X:\{n}").into()), ..crate::app::tests::test_entry(n) }).to_vec();
+            typed(&mut app, "b");
+            assert_eq!((app.tab().entries.len(), &app.tab().loc), (2, &loc));
+        }
     }
 
     #[test]

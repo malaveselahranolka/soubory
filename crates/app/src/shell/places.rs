@@ -62,8 +62,9 @@ fn is_root(p: &Path) -> bool {
 }
 
 pub(super) fn place_menu(app: &mut App, to: Loc, eject: bool, side: Option<usize>, pt: POINT) {
-    // An overview's crumb is about the folder; only opening it means the overview.
-    let loc = if let Loc::Usage { dir, .. } = &to { Loc::Folder(dir.clone()) } else { to.clone() };
+    // An overview's crumb is about the folder; only opening it means the overview. So are duplicates.
+    let loc = if let Loc::Usage { dir, .. } | Loc::Duplicates(dir) = &to { Loc::Folder(dir.clone()) } else { to.clone() };
+    let overview = matches!(to, Loc::Usage { .. });
     // A picker opens no windows and changes no lists of the user's.
     let own = app.pick.is_none();
     let bin = matches!(&loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id));
@@ -98,7 +99,7 @@ pub(super) fn place_menu(app: &mut App, to: Loc, eject: bool, side: Option<usize
                 append(m, C_FAVORITE, if fav { "Odebrat z oblíbených" } else { "Přidat do oblíbených" }, false, own);
             }
             if !gone && crate::usage::offered(app, p) {
-                append(m, C_USAGE, "Co zabírá místo", to != loc, true);
+                append(m, C_USAGE, "Co zabírá místo", overview, true);
             }
         }
         match &loc {
@@ -144,7 +145,7 @@ pub(super) fn place_menu(app: &mut App, to: Loc, eject: bool, side: Option<usize
             C_OPEN_WINDOW => {
                 crate::win::open_window(to, Some(app.hwnd), None);
             }
-            C_USAGE if to != loc => app.go(loc),
+            C_USAGE if overview => app.go(loc),
             C_USAGE => {
                 if let Some(p) = loc.folder() {
                     crate::usage::open(app, p.to_path_buf());

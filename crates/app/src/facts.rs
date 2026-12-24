@@ -105,7 +105,7 @@ pub fn ask(app: &mut App, places: Vec<PathBuf>) {
 pub fn shown(app: &App) -> Vec<PathBuf> {
     match &app.tab().loc {
         Loc::Folder(p) | Loc::Usage { dir: p, .. } => vec![p.clone()],
-        Loc::Computer => app.tab().entries.iter().filter_map(|e| e.full.clone()).collect(),
+        Loc::Computer | Loc::Home => app.tab().entries.iter().filter(|e| app.tab().is_drive(e)).filter_map(|e| e.full.clone()).collect(),
         _ => Vec::new(),
     }
 }
@@ -124,17 +124,21 @@ pub fn follow(app: &mut App) {
     learned(app);
 }
 
-/// Network drives in "Tento počítač" get their capacity once the server has said it.
+/// Network drives in "Tento počítač" and „Domů“ get their capacity once the server has said it.
 fn learned(app: &mut App) {
-    crate::panes::showing(app, &Loc::Computer, |app| {
+    let sizes = |app: &mut App| {
         let t = app.tab_mut();
-        for e in &mut t.entries {
+        let drives: Vec<usize> = (0..t.entries.len()).filter(|&i| t.is_drive(&t.entries[i])).collect();
+        for i in drives {
+            let e = &mut t.entries[i];
             e.size = e.full.as_deref().and_then(drive).map_or(e.size, |d| d.0);
         }
         if matches!(t.sort, SortKey::Size | SortKey::Free) {
             t.resort_pending = true;
             app.flush_deferred();
         }
-    });
+    };
+    crate::panes::showing(app, &Loc::Computer, sizes);
+    crate::panes::showing(app, &Loc::Home, sizes);
     app.invalidate();
 }

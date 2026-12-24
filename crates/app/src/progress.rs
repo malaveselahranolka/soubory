@@ -336,7 +336,7 @@ pub fn fake(s: &str) {
         "ask" => s.asking = true,
         "windows" => s.rights = true,
         "cancel" => s.cancel = true,
-        "own" => s.own = Some(("Převádí se 312 obrázků".into(), "Kroměříž 014.heic".into())),
+        "own" => (s.bytes, s.own) = ((0, 0), Some(("Převádí se 312 obrázků".into(), "Kroměříž 014.heic".into()))),
         _ => {}
     }
     drop(s);

@@ -295,11 +295,11 @@ fn fs_path(id: &ShellId) -> Option<PathBuf> {
 pub fn explorer_args(loc: &Loc, focused: Option<&Path>) -> String {
     let quote = |p: &Path| format!("\"{}\"", p.display());
     match loc {
-        Loc::Folder(p) | Loc::Usage { dir: p, .. } => quote(p),
+        Loc::Folder(p) | Loc::Usage { dir: p, .. } | Loc::Duplicates(p) => quote(p),
         Loc::Search { scope: Some(p), .. } => quote(p),
         Loc::Computer => "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into(),
         Loc::Shell { id, .. } => crate::shellns::parsing_name(id).map(|n| format!("\"{n}\"")).unwrap_or_default(),
-        // Recents, tags, a search everywhere: the focused item in its folder.
+        // Recents, tags, the shelf, a search everywhere: the focused item in its folder.
         _ => focused.map(|p| format!("/select,{}", quote(p))).unwrap_or_default(),
     }
 }

@@ -14,6 +14,17 @@ pub enum GroupKey {
     Created,
     Size,
     Tags,
+    /// By the place itself (Loc::gives_groups, `Given`). In no menu and no file: the place always
+    /// has it and no other place can.
+    Given,
+}
+
+/// The groups of a place that makes them itself: their labels, each once, in the order they are
+/// shown, and which of them each path belongs to.
+#[derive(Clone, Debug, Default)]
+pub struct Given {
+    pub labels: Vec<String>,
+    pub of: std::collections::HashMap<std::path::PathBuf, usize>,
 }
 
 /// Menu order: key, menu label, prefs value, palette label.
@@ -74,8 +85,7 @@ pub struct Ctx {
 }
 
 pub fn ctx(t: &crate::app::Tab, folders_first: bool) -> Ctx {
-    let ranked = matches!(t.loc, crate::app::Loc::Search { .. }) && t.by_rank;
-    Ctx { key: t.group, sort: t.sort, asc: t.asc, group_asc: t.group_asc, ranked, folders_first, today: today() }
+    Ctx { key: t.group, sort: t.sort, asc: t.asc, group_asc: t.group_asc, ranked: t.ranked(), folders_first, today: today() }
 }
 
 /// Groups a tab's freshly loaded entries (icon and list views only). Call it before the tab's
@@ -84,9 +94,28 @@ pub fn apply(t: &mut crate::app::Tab, folders_first: bool) {
     t.groups.clear();
     if wanted(t) {
         let (ctx, dir) = (ctx(t, folders_first), t.dir());
-        t.groups = make(&mut t.entries, &ctx, &dir);
+        t.groups = if t.group == GroupKey::Given { given(&mut t.entries, &t.given, &dir) } else { make(&mut t.entries, &ctx, &dir) };
         refold(t);
     }
+}
+
+/// The groups as the place gave them; the order inside them stays. A path it said nothing about
+/// comes last, under a header of its own: every row has to be in a group (App::shown_groups).
+fn given(entries: &mut [Entry], by: &Given, dir: &std::path::Path) -> Vec<Group> {
+    if by.labels.is_empty() {
+        return Vec::new();
+    }
+    let group = |e: &Entry| by.of.get(&e.path_in(dir)).map_or(by.labels.len(), |&g| g.min(by.labels.len()));
+    entries.sort_by_cached_key(group);
+    let mut groups: Vec<Group> = Vec::new();
+    let mut last = None;
+    for (start, g) in entries.iter().map(group).enumerate() {
+        if last.replace(g) != Some(g) {
+            groups.push(Group { label: by.labels.get(g).cloned().unwrap_or_else(|| "Ostatní".into()), start, len: 0, closed: false });
+        }
+        groups.last_mut().unwrap().len += 1;
+    }
+    groups
 }
 
 /// The list has new groups: those the user folded stay so.
@@ -188,7 +217,7 @@ pub fn groups_ascend(ctx: &Ctx) -> bool {
         GroupKey::Modified => (ctx.sort == SortKey::Modified, true),
         GroupKey::Created => (ctx.sort == SortKey::Created, true),
         GroupKey::Size => (ctx.sort == SortKey::Size, true),
-        GroupKey::Tags | GroupKey::None => (false, false),
+        GroupKey::Tags | GroupKey::Given | GroupKey::None => (false, false),
     };
     ctx.group_asc.unwrap_or(if same { ctx.asc } else { !natural_desc })
 }
@@ -202,7 +231,7 @@ pub fn arrange(
     when: &dyn Fn(u64) -> Option<Day>,
     mask: &dyn Fn(&Entry) -> u8,
 ) -> Vec<Group> {
-    if ctx.key == GroupKey::None || entries.is_empty() {
+    if matches!(ctx.key, GroupKey::None | GroupKey::Given) || entries.is_empty() {
         return Vec::new();
     }
     let mut b: Vec<Bucket> = entries
@@ -215,7 +244,7 @@ pub fn arrange(
             GroupKey::Created => date_bucket((e.created != 0).then(|| when(e.created)).flatten(), ctx.today),
             GroupKey::Size => size_bucket(e, ctx.folders_first),
             GroupKey::Tags => tag_bucket(mask(e)),
-            GroupKey::None => unreachable!(),
+            GroupKey::Given | GroupKey::None => unreachable!(),
         })
         .collect();
     if ctx.key == GroupKey::Kind {
@@ -521,6 +550,19 @@ mod tests {
                 assert_eq!(geo.at(-1.0, 0), Spot::Nothing);
             }
         }
+    }
+
+    #[test]
+    fn a_place_gives_its_own_groups() {
+        let mut v: Vec<Entry> = ["c", "a", "new", "b", "d"].map(|n| Entry { full: Some(format!(r"X:\{n}").into()), ..entry(n, 0, 0) }).to_vec();
+        let by = |labels: &[&str]| Given { labels: labels.iter().map(|l| l.to_string()).collect(), of: [("a", 1), ("b", 0), ("c", 1), ("d", 7)].map(|(n, g)| (format!(r"X:\{n}").into(), g)).into() };
+        // Nothing given yet: a plain list.
+        assert!(given(&mut v, &by(&[]), std::path::Path::new("")).is_empty());
+        // In the place's order, each group's rows in theirs. What it did not say comes last.
+        let g = given(&mut v, &by(&["velké", "malé", "žádné"]), std::path::Path::new(""));
+        assert_eq!(labels(&g), [("velké", 0, 1), ("malé", 1, 2), ("Ostatní", 3, 2)]);
+        assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<String>(), "bcanewd");
+        assert!(KEYS.iter().all(|k| k.0 != GroupKey::Given) && GroupKey::Given.pref() == "none");
     }
 
     #[test]

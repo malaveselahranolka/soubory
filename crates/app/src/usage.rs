@@ -168,10 +168,10 @@ enum Is {
 }
 
 impl Loc {
-    /// The folder on show: opened, or measured here.
+    /// The folder on show: opened, measured here, or searched for duplicates.
     pub fn dir_shown(&self) -> Option<&Path> {
         match self {
-            Loc::Usage { dir, .. } => Some(dir),
+            Loc::Usage { dir, .. } | Loc::Duplicates(dir) => Some(dir),
             l => l.folder(),
         }
     }
@@ -1483,7 +1483,7 @@ pub fn toggle(app: &mut App) {
     match place(app.tab()) {
         Some((dir, _)) => app.go(Loc::Folder(dir)),
         None => {
-            if let Some(d) = app.tab().loc.folder().map(Path::to_path_buf) {
+            if let Some(d) = app.tab().loc.dir_shown().map(Path::to_path_buf) {
                 open(app, d);
             }
         }

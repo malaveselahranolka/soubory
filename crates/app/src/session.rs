@@ -54,16 +54,20 @@ struct Kept {
 
 pub(crate) fn place_text(loc: &Loc) -> String {
     match loc {
-        // Measuring a drive is not for signing in: the plain folder opens.
-        Loc::Folder(p) | Loc::Usage { dir: p, .. } => format!("folder\t{}", p.display()),
+        // Measuring a drive is not for signing in, nor is a search for duplicates: the plain folder
+        // opens.
+        Loc::Folder(p) | Loc::Usage { dir: p, .. } | Loc::Duplicates(p) => format!("folder\t{}", p.display()),
         Loc::Computer => "computer".into(),
         Loc::Recents => "recents".into(),
         Loc::Tag(i) => format!("tag\t{i}"),
         Loc::Search { text, scope } => format!("search\t{}\t{text}", scope.as_ref().map_or(String::new(), |s| s.display().to_string())),
         Loc::Shell { id, name } => format!("shell\t{}\t{name}", id.0.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        Loc::Shelf => "shelf".into(),
+        Loc::Home => "home".into(),
     }
 }
 
+/// "shelf" and "home" are read once those places are built; until then such a line is left out.
 fn place_of(text: &str) -> Option<Loc> {
     let (kind, rest) = text.split_once('\t').unwrap_or((text, ""));
     Some(match kind {
@@ -206,7 +210,9 @@ fn save(open: bool) {
     crate::win::for_each_app(|a| {
         if a.pick.is_none() {
             let on = |k: usize| a.tabs[k].right.then(|| a.tabs[k - 1].right_on);
-            let kept = |(k, t): (usize, &Tab)| Kept { loc: t.loc.clone(), look: Some(Look::of(t)), by_rank: t.by_rank, right: on(k) };
+            // Duplicates open as the plain folder, so in its look.
+            let look = |t: &Tab| if let Loc::Duplicates(p) = &t.loc { crate::viewstore::look(&Loc::Folder(p.clone())) } else { Look::of(t) };
+            let kept = |(k, t): (usize, &Tab)| Kept { loc: t.loc.clone(), look: Some(look(t)), by_rank: t.by_rank, right: on(k) };
             s.windows.push(Window { place: crate::prefs::placement(a), cur: panes::slot(&a.tabs, a.cur), tabs: a.tabs.iter().enumerate().map(kept).collect() });
         }
     });
@@ -322,6 +328,12 @@ mod tests {
     use super::*;
     use crate::fsys::SortKey;
     use crate::groups::GroupKey;
+
+    /// A line of a place to come is left out like any other unknown one, whoever wrote it.
+    #[test]
+    fn places_to_come_are_not_opened() {
+        assert_eq!(["shelf", "home", "duplicates\tX:\\a"].map(place_of), [None, None, None]);
+    }
 
     fn kept(loc: Loc) -> Kept {
         let look = Look { view: View::Tiles, icon: 96.0, sort: SortKey::Location, asc: false, group: GroupKey::Kind, group_asc: Some(true), cols: vec![(SortKey::Name, 0.0), (SortKey::Size, 90.0)] };

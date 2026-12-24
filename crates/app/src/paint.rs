@@ -868,8 +868,7 @@ pub fn list_width(app: &App) -> f32 {
 /// Whether the list is sorted by this column, and then whether it ascends.
 pub fn sorted_by(app: &App, col: Col) -> Option<bool> {
     let tab = app.tab();
-    let ranked = matches!(tab.loc, Loc::Search { .. }) && tab.by_rank;
-    (!ranked && tab.sort == col).then_some(tab.asc)
+    (!tab.ranked() && tab.sort == col).then_some(tab.asc)
 }
 
 pub fn name_col_width(app: &App) -> f32 {
@@ -922,17 +921,16 @@ pub fn own_icon(app: &mut App, e: &fsys::Entry) -> Option<crate::fileicons::Own>
     if e.shell.is_some() && matches!(app.tab().loc, Loc::Usage { .. }) {
         return None;
     }
-    let virt = virtual_place(app);
+    let virt = virtual_place(app, e);
     let dir = app.tab().dir();
     crate::fileicons::own_in(&mut app.icons, e, &dir, virt)
 }
 
 /// The current tab shows a shell place whose items keep the shell's icons (all but the bin).
-fn virtual_place(app: &App) -> bool {
+fn virtual_place(app: &App, e: &fsys::Entry) -> bool {
     match &app.tab().loc {
-        Loc::Computer => true,
         Loc::Shell { id, .. } => !crate::shellns::is_recycle_bin(id),
-        _ => false,
+        _ => app.tab().is_drive(e),
     }
 }
 
@@ -944,8 +942,8 @@ pub fn ensure_icon(app: &mut App, i: usize) -> i32 {
     let dir = tab.dir();
     let e = tab.entries[i].clone();
     let icon = match &e.full {
-        _ if matches!(tab.loc, Loc::Shell { .. } | Loc::Computer | Loc::Usage { .. }) && e.shell.is_some() => app.icons.index_for_shell(e.shell.as_ref().unwrap(), &e),
-        Some(p) if matches!(tab.loc, Loc::Computer) => crate::devices::icon(p).map_or_else(|| app.icons.index_for_path(p), crate::icons::settled),
+        _ if matches!(tab.loc, Loc::Shell { .. } | Loc::Computer | Loc::Usage { .. } | Loc::Home) && e.shell.is_some() => app.icons.index_for_shell(e.shell.as_ref().unwrap(), &e),
+        Some(p) if tab.is_drive(&e) => crate::devices::icon(p).map_or_else(|| app.icons.index_for_path(p), crate::icons::settled),
         Some(p) => {
             let parent = p.parent().map(|q| q.to_path_buf()).unwrap_or_default();
             app.icons.index(&parent, &e)
@@ -1292,6 +1290,13 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Zatím žádné nedávné soubory".into(),
             "Objeví se tu soubory, které otevřete.".into(),
         ),
+        (None, Loc::Duplicates(_)) => (g::EMPTY, "Žádné duplicity".into(), String::new()),
+        (None, Loc::Shelf) => (
+            g::EMPTY,
+            "Polička je prázdná".into(),
+            "Soubory sem přidáte příkazem Odložit na poličku (Ctrl+Shift+O).".into(),
+        ),
+        (None, Loc::Home) => (g::EMPTY, "Tady zatím nic není".into(), String::new()),
         (None, Loc::Computer) => (
             g::EMPTY,
             "Žádné jednotky".into(),
@@ -1334,9 +1339,9 @@ pub fn tiles_parts(app: &App, i: usize) -> (Rect, Rect) {
     (icon, Rect::new(x, r.cy() - 9.0 * lines, (r.r() - 10.0 - x).max(0.0), 18.0))
 }
 
-/// A drive in "Tento počítač" whose room is known.
+/// A drive in "Tento počítač" or „Domů“ whose room is known.
 fn drive_of(app: &App, e: &fsys::Entry) -> Option<(u64, u64)> {
-    e.full.as_deref().filter(|_| app.tab().loc == Loc::Computer).and_then(crate::facts::drive)
+    e.full.as_deref().filter(|_| app.tab().is_drive(e)).and_then(crate::facts::drive)
 }
 
 fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
@@ -1658,6 +1663,11 @@ pub fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
             let up = fsys::crumbs(dir).into_iter().map(|(dir, n)| (Loc::Usage { dir, files: false }, n));
             std::iter::once((Loc::Computer, "Tento počítač".to_string())).chain(up).collect()
         }
+        // The folders lead to themselves; what was searched for stands at the end.
+        here @ Loc::Duplicates(root) => {
+            let up = fsys::crumbs(root).into_iter().map(|(p, n)| (Loc::Folder(p), n));
+            std::iter::once((Loc::Computer, "Tento počítač".to_string())).chain(up).chain([(here.clone(), "Duplicity".to_string())]).collect()
+        }
         Loc::Shell { id, name } => crate::shellns::crumbs(id, name),
         other => vec![(other.clone(), other.title())],
     };
@@ -1895,7 +1905,7 @@ fn picked_bytes(tab: &crate::app::Tab) -> u64 {
     let full = |i: usize| tab.entries[i].full.as_deref();
     // Search and tag places list full paths: an item inside a selected folder is already
     // counted in that folder's size.
-    let dirs: std::collections::HashSet<&std::path::Path> = if matches!(tab.loc, Loc::Search { .. } | Loc::Tag(_)) {
+    let dirs: std::collections::HashSet<&std::path::Path> = if matches!(tab.loc, Loc::Search { .. } | Loc::Tag(_) | Loc::Shelf) {
         picked.iter().filter(|&&i| tab.entries[i].is_dir && tab.entries[i].size_known()).filter_map(|&i| full(i)).collect()
     } else {
         Default::default()
@@ -1903,7 +1913,7 @@ fn picked_bytes(tab: &crate::app::Tab) -> u64 {
     picked
         .iter()
         // Folders count with their indexed size; drives in "Tento počítač" carry capacity.
-        .filter(|&&i| !tab.entries[i].is_dir || !matches!(tab.loc, Loc::Computer))
+        .filter(|&&i| !tab.entries[i].is_dir || !tab.is_drive(&tab.entries[i]))
         .filter(|&&i| dirs.is_empty() || !full(i).is_some_and(|p| p.ancestors().skip(1).any(|a| dirs.contains(a))))
         .map(|&i| tab.entries[i].size)
         .sum()
