@@ -59,7 +59,7 @@ pub fn fake_external(root: &str) -> bool {
 }
 
 #[cfg(debug_assertions)]
-fn maybe_fake_hang(p: &Path) {
+pub(crate) fn maybe_fake_hang(p: &Path) {
     let Some(val) = std::env::var_os("FM_FAKE_HANG") else {
         return;
     };
@@ -388,7 +388,7 @@ pub fn list_shown(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> 
 
 /// Localized names of the folders in `dir` (their desktop.ini has one). Bounded: a share full of
 /// read-only folders must not hold its listing up; names read once are remembered.
-fn localize(v: &mut [Entry], dir: &Path) {
+pub(crate) fn localize(v: &mut [Entry], dir: &Path) {
     let start = Instant::now();
     for e in v.iter_mut().filter(|e| e.is_dir && e.attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0) {
         let p = dir.join(&e.name);
@@ -479,6 +479,8 @@ pub enum SortKey {
     Modified,
     Created,
     Size,
+    /// "Co zabírá místo": the part of the whole folder or drive.
+    Share,
     Kind,
     Ext,
     Tags,
@@ -877,6 +879,11 @@ fn fmt_time(st: &SYSTEMTIME) -> String {
     } else {
         String::new()
     }
+}
+
+/// The time now, "14:05".
+pub fn clock() -> String {
+    fmt_time(&unsafe { GetLocalTime() })
 }
 
 /// Finder-style relative date: "Dnes 9:41", "Včera 18:02", else the short date and time.

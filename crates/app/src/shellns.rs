@@ -389,6 +389,9 @@ pub enum Sel {
 
 pub fn selection(app: &App) -> Option<Sel> {
     let t = app.tab();
+    if matches!(t.loc, Loc::Usage { .. }) {
+        return Some(t.selected_paths()).filter(|p| !p.is_empty()).map(Sel::Paths);
+    }
     let idx = t.sel.indices();
     if idx.is_empty() {
         return None;
@@ -751,6 +754,9 @@ fn finish(app: &mut App, listed: Listed) {
 /// The place entry `i` of the shown list is; None for what is not a folder.
 pub fn loc_of(app: &App, i: usize) -> Option<Loc> {
     let t = app.tab();
+    if let Some(loc) = t.usage_of(i) {
+        return Some(loc);
+    }
     let e = t.entries.get(i).filter(|e| e.is_dir)?;
     match (&e.shell, &e.full) {
         // An item of the disk seen through the shell (a network share, a library's folder).

@@ -103,6 +103,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Ukončit Soubory", "", Act::F(crate::win::quit_all)),
     ("Vlastnosti složky", "", Act::Own(cmd::PROPS)),
     ("Otevřít umístění souboru", "", Act::Own(cmd::REVEAL)),
+    (USAGE, "", Act::F(crate::usage::from_palette)),
     ("Který program tuto položku používá…", "", Act::F(crate::shell::ask_selected)),
     ("Sdílet…", "", Act::F(crate::share::share)),
     ("Zabalit do ZIP", "", Act::Own(cmd::PACK)),
@@ -111,8 +112,11 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Odpojit síťovou jednotku…", "", Act::Own(cmd::UNMAP_DRIVE)),
 ];
 
+/// Not in a picker.
+const USAGE: &str = "Co zabírá místo";
+
 fn items(app: &App) -> Vec<Item> {
-    let mut v: Vec<Item> = COMMANDS.iter().map(|(l, k, a)| Item { label: (*l).into(), keys: k, act: a.clone() }).collect();
+    let mut v: Vec<Item> = COMMANDS.iter().filter(|c| c.0 != USAGE || app.pick.is_none()).map(|(l, k, a)| Item { label: (*l).into(), keys: k, act: a.clone() }).collect();
     if crate::progress::any() {
         v.push(Item { label: "Průběh operací".into(), keys: "", act: Act::Own(crate::shell::C_PROGRESS) });
     }

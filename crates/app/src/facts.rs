@@ -104,7 +104,7 @@ pub fn ask(app: &mut App, places: Vec<PathBuf>) {
 /// The places whose free space the window shows.
 pub fn shown(app: &App) -> Vec<PathBuf> {
     match &app.tab().loc {
-        Loc::Folder(p) => vec![p.clone()],
+        Loc::Folder(p) | Loc::Usage { dir: p, .. } => vec![p.clone()],
         Loc::Computer => app.tab().entries.iter().filter_map(|e| e.full.clone()).collect(),
         _ => Vec::new(),
     }

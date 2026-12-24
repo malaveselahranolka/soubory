@@ -58,7 +58,7 @@ pub fn text_of(app: &App) -> String {
 /// The address of a place for the clipboard ("" when it has none); the field takes it back.
 pub fn of(loc: &Loc) -> String {
     match loc {
-        Loc::Folder(p) => p.to_string_lossy().into_owned(),
+        Loc::Folder(p) | Loc::Usage { dir: p, .. } => p.to_string_lossy().into_owned(),
         Loc::Shell { id, .. } => crate::shellns::parsing_name(id).unwrap_or_default(),
         _ => String::new(),
     }
@@ -79,7 +79,7 @@ pub fn enter(app: &mut App, text: &str, how: How) {
         app.reload(None);
         return;
     }
-    let cwd = app.tab().loc.folder().map(Path::to_path_buf);
+    let cwd = app.tab().loc.dir_shown().map(Path::to_path_buf);
     let generation = app.address.generation;
     let from = app.tab().loc.clone();
     app.address.waiting = Some((text.clone(), Instant::now()));
@@ -331,9 +331,9 @@ fn named(s: &str) -> Option<Loc> {
 
 /// Parents of the shown folder with no room on the path bar.
 pub fn hidden_parents(app: &App) -> Vec<Loc> {
-    let Loc::Folder(p) = &app.tab().loc else { return Vec::new() };
+    let Some(p) = app.tab().loc.dir_shown() else { return Vec::new() };
     let Some(first) = crate::paint::crumb_path(app, 0) else { return Vec::new() };
-    let all = std::iter::once(Loc::Computer).chain(crate::fsys::crumbs(p).into_iter().map(|(p, _)| Loc::Folder(p)));
+    let all = std::iter::once(Loc::Computer).chain(crate::fsys::crumbs(p).into_iter().map(|(p, _)| app.tab().loc.alike(p)));
     all.take_while(|l| *l != first).collect()
 }
 

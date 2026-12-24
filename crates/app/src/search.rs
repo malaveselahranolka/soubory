@@ -183,7 +183,7 @@ pub fn stop() {
         (s.svc.take(), std::mem::take(&mut s.size_tokens))
     });
     // Windows still open (logging off) have searches running.
-    crate::win::for_each_app(|a| a.tabs.iter_mut().for_each(|t| t.find.running = None));
+    crate::win::for_each_app(|a| a.tabs.iter_mut().for_each(|t| (t.find.running, t.usage) = (None, Default::default())));
     size_tokens.values().for_each(CancelToken::cancel);
     let Some(mut svc) = svc else { return };
     for _ in 0..100 {
@@ -218,7 +218,7 @@ pub fn request_sizes(app: &App) {
     let Some(svc) = ST.with(|s| s.borrow().svc.clone()) else { return };
     let t = app.tab();
     // No window yet (open_window asks again once it exists): the reply would have nowhere to go.
-    if matches!(t.loc, Loc::Computer | Loc::Shell { .. }) || app.hwnd.is_invalid() {
+    if matches!(t.loc, Loc::Computer | Loc::Shell { .. } | Loc::Usage { .. }) || app.hwnd.is_invalid() {
         return;
     }
     let dir = t.dir();
@@ -441,7 +441,7 @@ pub fn index_event(w: WPARAM, l: LPARAM) {
                 s.progress = entries;
             });
             crate::win::for_each_app(|a| {
-                if matches!(a.tab().loc, Loc::Search { .. }) {
+                if matches!(a.tab().loc, Loc::Search { .. } | Loc::Usage { .. }) {
                     a.invalidate();
                 }
             });
@@ -485,8 +485,12 @@ pub fn tick(id: usize) {
             if unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(a.hwnd).as_bool() } {
                 return;
             }
+            crate::panes::each_shown(a, |a| later = later.max(crate::usage::tick(a)));
             if matches!(a.tab().loc, Loc::Search { .. }) {
                 rerun(a);
+                return;
+            }
+            if matches!(a.tab().loc, Loc::Usage { .. }) {
                 return;
             }
             let ago = ST.with(|s| s.borrow().sized_at.get(&(a.hwnd.0 as isize)).map(|t| t.elapsed()));
@@ -506,6 +510,7 @@ pub fn tick(id: usize) {
 
 fn rerun_all() {
     crate::win::for_each_app(|a| {
+        crate::panes::each_shown(a, crate::usage::index_ready);
         if matches!(a.tab().loc, Loc::Search { .. }) {
             rerun(a);
         } else {
@@ -524,6 +529,11 @@ fn rerun(app: &mut App) {
 
 /// A file operation of fm's ended: walks have no index to tell them what is gone.
 pub fn after_operation(a: &mut App) {
+    let mut soon = false;
+    crate::panes::each_shown(a, |a| soon |= crate::usage::after_operation(a));
+    if soon {
+        rerun_soon();
+    }
     if a.tab().find.running.as_ref().is_some_and(|r| r.walk.is_none()) {
         rerun_soon();
     }
@@ -542,16 +552,19 @@ pub fn after_operation(a: &mut App) {
 
 /// The index has what is in this folder, going by its name: on an indexed drive and in no folder
 /// whose contents stay out. (A folder behind a link is found out by asking it.)
-fn covered(dir: &Path) -> bool {
-    use fm_index::win::walker::{SKIPPED_DIRS, SKIPPED_IN_APPDATA};
-    let Some(rel) = ST.with(|s| s.borrow().roots.iter().find_map(|r| dir.strip_prefix(r).ok().map(Path::to_path_buf))) else { return false };
-    let mut appdata = false;
-    !rel.components().any(|c| {
-        let is = |n: &&str| c.as_os_str().eq_ignore_ascii_case(n);
-        let skipped = SKIPPED_DIRS.iter().any(is) || appdata && SKIPPED_IN_APPDATA.iter().any(is);
-        appdata |= is(&"AppData");
-        skipped
-    })
+pub fn covered(dir: &Path) -> bool {
+    let rel = ST.with(|s| s.borrow().roots.iter().find_map(|r| dir.strip_prefix(r).ok().map(|p| p.to_string_lossy().into_owned())));
+    rel.is_some_and(|r| !fm_index::win::walker::skip_context(&r).0)
+}
+
+/// Which drives are indexed is still being found out (the first moments of fm).
+pub fn starting() -> bool {
+    ST.with(|s| s.borrow().scanning && s.borrow().roots.is_empty())
+}
+
+/// `dir` is on an indexed drive, whether or not the index has it.
+pub fn indexed(dir: &Path) -> bool {
+    ST.with(|s| s.borrow().roots.iter().any(|r| dir.starts_with(r)))
 }
 
 /// Where a new search looks first: where the last one did (Finder starts with the whole
@@ -563,7 +576,7 @@ pub fn default_scope(app: &App, from: &Loc) -> Option<PathBuf> {
 
 /// Places whose items are not on a path of their own: the field narrows what is shown.
 fn narrows(loc: &Loc) -> bool {
-    matches!(loc, Loc::Shell { .. } | Loc::Tag(_))
+    matches!(loc, Loc::Shell { .. } | Loc::Tag(_) | Loc::Usage { .. })
 }
 
 /// The tab shows a search, or its own items narrowed by one.
@@ -598,6 +611,7 @@ pub fn landed(t: &mut Tab) {
         _ => None,
     };
     t.find = Find { from, ..Default::default() };
+    t.usage = Default::default();
 }
 
 /// The field's text changed.
@@ -849,7 +863,11 @@ pub fn walking(t: &Tab) -> bool {
 /// folder or file of theirs holds it.
 pub fn stop_walks_on(root: &str) {
     crate::win::for_each_app(|a| {
-        a.tabs.iter_mut().for_each(|t| stop_walk(t, root));
+        a.tabs.iter_mut().for_each(|t| {
+            stop_walk(t, root);
+            crate::usage::leave_drive(t, root);
+        });
+        crate::usage::forget_drive(root);
         a.invalidate();
     });
 }

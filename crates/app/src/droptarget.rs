@@ -797,6 +797,9 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
             if into(&t.loc) == Want::Bin {
                 return here();
             }
+            if t.bin_row(i) {
+                return (h, Want::Bin, Some((app.item_rect(i), false)));
+            }
             if let (Some(id), None) = (&e.shell, &e.full) {
                 return if e.is_dir { (h, Want::Shell(id.clone()), Some((app.item_rect(i), false))) } else { here() };
             }

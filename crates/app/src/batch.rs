@@ -153,10 +153,11 @@ pub fn open(app: &mut App) {
         return;
     }
     let t = app.tab();
-    if !matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Recents | Loc::Tag(_)) {
+    if !matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Recents | Loc::Tag(_) | Loc::Usage { .. }) {
         return;
     }
-    let idx = t.sel.indices();
+    let mut idx = t.sel.indices();
+    idx.retain(|&i| !t.bin_row(i));
     if idx.len() < 2 {
         return;
     }

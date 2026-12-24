@@ -273,6 +273,9 @@ const OWN_FOLDER: &[&str] = &[
 
 /// Right-click on items: fm's own entries at once, then what the shell and its extensions add.
 pub fn item_menu(app: &mut App, pt: POINT) {
+    if let (1, Some(loc)) = (app.tab().sel.count(), app.tab().sel.first().filter(|&i| app.tab().bin_row(i)).and_then(|i| app.tab().usage_of(i))) {
+        return place_menu(app, loc, false, Some(0), pt);
+    }
     let Some(sel) = crate::shellns::selection(app) else { return };
     let shift = unsafe { GetKeyState(0x10) } < 0;
     let t = app.tab();
@@ -351,6 +354,9 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         if !paths.is_empty() && n == 1 && dirs {
             let fav = app.prefs.favorites.contains(&paths[0]);
             append(m, C_FAVORITE, if fav { "Odebrat z oblíbených" } else { "Přidat do oblíbených" }, false, own);
+            if app.tab().entries[first].attrs & crate::overlay::LINK == 0 && crate::usage::offered(app, &paths[0]) {
+                append(m, C_USAGE, "Co zabírá místo", false, true);
+            }
         }
         let zips = own && files && !dirs && n == 1 && crate::open::archive_type(&paths[0]);
         if own && files {
@@ -406,6 +412,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_WHO_USES => lockers::ask(app, paths),
             C_NEW_FOLDER_WITH => new_folder_with_selection(app),
             C_FAVORITE => toggle_favorite(app, &paths[0]),
+            C_USAGE => crate::usage::open(app, paths[0].clone()),
             C_TAG_CLEAR => {
                 crate::tags::clear(&paths);
                 tags_changed(app);
@@ -614,12 +621,17 @@ pub fn crumb_menu(app: &mut App, k: usize) {
     let hidden = app.prefs.show_hidden;
     let work: Box<dyn FnOnce() -> Vec<(String, Loc)> + Send> = match loc.clone() {
         Loc::Computer => {
-            let drives = fsys::volumes().into_iter().map(|v| (v.label, Loc::Folder(v.root)));
+            let drives = fsys::volumes().into_iter().map(|v| (v.label, app.tab().loc.alike(v.root)));
             let items = drives.chain(crate::devices::found().into_iter().map(|f| (f.name, f.loc))).collect();
             return show_crumb_menu(app, k, items);
         }
         Loc::Folder(p) if fsys::hung(&p) => return app.fail(HUNG),
+        Loc::Usage { dir, .. } if fsys::hung(&dir) => return app.fail(HUNG),
         Loc::Folder(p) => Box::new(move || subfolders(&p, hidden)),
+        here @ Loc::Usage { .. } => Box::new(move || {
+            let of = |l: Loc| if let Loc::Folder(p) = l { here.alike(p) } else { l };
+            subfolders(here.dir_shown().unwrap_or(Path::new("")), hidden).into_iter().map(|(n, l)| (n, of(l))).collect()
+        }),
         Loc::Shell { id, .. } => Box::new(move || crate::shellns::subfolders(&id, hidden)),
         _ => return,
     };
@@ -731,11 +743,18 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
             let saved = app.prefs.saved.iter().any(|(t, s)| t == text.trim() && s == scope);
             append(m, C_SAVE_SEARCH, "Uložit hledání", saved, app.pick.is_none() && !text.trim().is_empty() && !saved);
         }
+        if let Some(b) = crate::usage::folded(app) {
+            append(m, C_USAGE_BUTTON, b, false, true);
+        }
+        if app.tab().loc.dir_shown().is_some_and(|p| crate::usage::offered(app, p)) {
+            append(m, C_USAGE, "Co zabírá místo", !in_folder, true);
+        }
         append(m, crate::viewmenu::C_UP, "Nahoru\tAlt+↑", false, app.can_up());
         append(m, C_GOTO, "Přejít na složku…\tCtrl+L", false, true);
         append(m, C_TERMINAL, "Otevřít v Terminálu", false, in_folder);
         append(m, C_EXPLORER, "Otevřít v Průzkumníkovi", false, true);
-        append(m, C_PROPS, if in_folder { "Vlastnosti složky" } else { "Vlastnosti" }, false, in_folder || matches!(app.tab().loc, Loc::Shell { .. } | Loc::Computer));
+        let folder = app.tab().loc.dir_shown().is_some();
+        append(m, C_PROPS, if folder { "Vlastnosti složky" } else { "Vlastnosti" }, false, folder || matches!(app.tab().loc, Loc::Shell { .. } | Loc::Computer));
         sep(m);
         if matches!(&app.tab().loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)) {
             append(m, C_RESTORE, if app.tab().sel.count() > 0 { "Obnovit vybrané" } else { "Obnovit vše…" }, false, !app.tab().entries.is_empty());
@@ -786,6 +805,8 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_PASTE => paste(app),
         C_TERMINAL => open_terminal(app),
         C_EXPLORER => crate::win::open_in_explorer(app),
+        C_USAGE => crate::usage::toggle(app),
+        C_USAGE_BUTTON => crate::usage::press_button(app),
         C_PROPS => places::place_properties(app, &app.tab().loc),
         C_HIDDEN => app.toggle_hidden(),
         C_FOLDERS_FIRST => {

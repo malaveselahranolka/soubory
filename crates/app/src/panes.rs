@@ -6,7 +6,6 @@
 use crate::app::{App, Loc};
 
 /// Runs `f` for every pane on screen: something changed that any of them may show.
-#[allow(dead_code)] // until something calls it
 pub fn each_shown(app: &mut App, mut f: impl FnMut(&mut App)) {
     f(app);
 }

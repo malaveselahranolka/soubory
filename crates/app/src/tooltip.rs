@@ -233,7 +233,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             }
         }
         Hit::Crumb(k) => match crate::paint::crumb_path(app, k)? {
-            Loc::Folder(p) => cut(app, &fsys::display_name(&p), Font::Small, crate::paint::crumb_rect(app, k)?.w - 10.0).map(|_| p.to_string_lossy().into_owned())?,
+            Loc::Folder(p) | Loc::Usage { dir: p, .. } => cut(app, &fsys::display_name(&p), Font::Small, crate::paint::crumb_rect(app, k)?.w - 10.0).map(|_| p.to_string_lossy().into_owned())?,
             _ => return None,
         },
         Hit::Header(c) => {

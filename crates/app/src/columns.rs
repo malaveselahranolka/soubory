@@ -33,10 +33,11 @@ const fn def(col: Col, id: &'static str, title: &'static str, menu: &'static str
 }
 
 /// Menu order.
-const DEFS: [Def; 16] = [
+const DEFS: [Def; 17] = [
     def(Col::Name, "name", "Název", "Název", 0.0),
     def(Col::Modified, "modified", "Změněno", "Datum změny", 150.0),
     def(Col::Created, "created", "Vytvořeno", "Datum vytvoření", 150.0),
+    def(Col::Share, "share", "Podíl", "Podíl", 150.0),
     def(Col::Size, "size", "Velikost", "Velikost", 92.0),
     def(Col::Kind, "kind", "Druh", "Druh", 150.0),
     def(Col::Ext, "ext", "Přípona", "Přípona", 84.0),
@@ -93,13 +94,13 @@ pub fn right_aligned(col: Col) -> bool {
 
 /// The direction a first click sorts in: dates and sizes newest and largest first.
 pub fn natural_asc(col: Col) -> bool {
-    !matches!(col, Col::Modified | Col::Created | Col::Size | Col::Opened | Col::Free | Col::Media(Prop::Taken))
+    !matches!(col, Col::Modified | Col::Created | Col::Size | Col::Share | Col::Opened | Col::Free | Col::Media(Prop::Taken))
 }
 
 /// The columns that mean something in this place, in menu order.
 pub fn choices(app: &App) -> Vec<Col> {
     let t = app.tab();
-    let listed = matches!(t.loc, Loc::Search { .. } | Loc::Recents | Loc::Tag(_)) || has_origin(app);
+    let listed = matches!(t.loc, Loc::Search { .. } | Loc::Recents | Loc::Tag(_) | Loc::Usage { files: true, .. }) || has_origin(app);
     DEFS.iter()
         .map(|d| d.col)
         .filter(|c| match t.loc {
@@ -108,6 +109,9 @@ pub fn choices(app: &App) -> Vec<Col> {
                 Col::Location => listed,
                 Col::Opened => t.loc == Loc::Recents,
                 Col::Free => false,
+                Col::Share => matches!(t.loc, Loc::Usage { files: false, .. }),
+                // The index does not have it.
+                Col::Created => !matches!(t.loc, Loc::Usage { .. }),
                 // Items of a phone or the Recycle Bin are not files that could be read.
                 Col::Media(_) => !matches!(t.loc, Loc::Shell { .. }),
                 _ => true,
@@ -127,6 +131,8 @@ fn defaults(app: &App) -> Set {
         Loc::Computer => &[Col::Name, Col::Kind, Col::Size, Col::Free],
         Loc::Recents => &[Col::Name, Col::Location, Col::Opened, Col::Size, Col::Kind],
         Loc::Search { .. } | Loc::Tag(_) => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
+        Loc::Usage { files: false, .. } => &[Col::Name, Col::Share, Col::Size, Col::Modified],
+        Loc::Usage { .. } => &[Col::Name, Col::Location, Col::Size, Col::Modified],
         _ if has_origin(app) => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
         _ => crate::media::columns_of(&app.tab().loc).unwrap_or(&[Col::Name, Col::Modified, Col::Size, Col::Kind]),
     };
@@ -135,7 +141,12 @@ fn defaults(app: &App) -> Set {
 
 fn width(app: &App, col: Col) -> f32 {
     // "Celková velikost" needs more room than "Velikost".
-    if col == Col::Size && app.tab().loc == Loc::Computer { 130.0 } else { def_of(col).w }
+    match (col, &app.tab().loc) {
+        (Col::Size, Loc::Computer) => 130.0,
+        // "aspoň 999 GB".
+        (Col::Size, Loc::Usage { .. }) => 110.0,
+        _ => def_of(col).w,
+    }
 }
 
 /// What the list shows now. The place's own set drops columns from the right in a narrow window
@@ -144,8 +155,29 @@ pub fn shown(app: &App) -> Set {
     if !app.tab().cols.is_empty() {
         return app.tab().cols.clone();
     }
-    let mut budget = app.lay.body.w - 260.0;
     let mut v = defaults(app);
+    if matches!(app.tab().loc, Loc::Usage { .. }) {
+        // The size stays the longest, then the share or the place, a little narrower if need be.
+        const NAME: f32 = 130.0;
+        let mut room = app.lay.body.w - 2.0 * layout::INSET - NAME;
+        let mut full = false;
+        for (col, least) in [(Col::Size, 0.0), (v[1].0, 90.0), (Col::Modified, f32::MAX)] {
+            let Some(k) = v.iter().position(|c| c.0 == col) else { continue };
+            full |= room < v[k].1.min(least);
+            if full {
+                v.remove(k);
+            } else {
+                v[k].1 = v[k].1.min(room.max(80.0));
+                room -= v[k].1;
+            }
+        }
+        // Less than an ordinary list leaves the name.
+        if room + NAME < 160.0 {
+            v[0].1 = room.max(0.0) + NAME;
+        }
+        return v;
+    }
+    let mut budget = app.lay.body.w - 260.0;
     v.retain(|(c, w)| {
         if *c == Col::Name {
             return true;
@@ -186,7 +218,7 @@ pub fn location(e: &Entry) -> String {
 /// A cell's text; the name, the tags and what comes from inside the file are the list's own.
 pub fn text(e: &Entry, col: Col) -> String {
     match col {
-        Col::Name | Col::Tags | Col::Media(_) => String::new(),
+        Col::Name | Col::Tags | Col::Media(_) | Col::Share => String::new(),
         Col::Modified => fsys::format_date(e.modified),
         Col::Created => fsys::format_date(e.created),
         // Folders: their size from the index once it has reported it.

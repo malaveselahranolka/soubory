@@ -218,6 +218,18 @@ try {
     "  place bar: " + ($b -join ', ')
     Check 'place bar of the bin' ($b -contains 'Vysypat koš')
   }
+  Other @('--dev-usage') {
+    param($r)
+    $bar = Named $r $CT::Group 'Co zabírá místo'; $b = @(Kids $bar)
+    "  overview bar: " + (($b | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)'" }) -join ', ')
+    Check 'overview pills' ($b.Count -ge 2 -and $b[0].GetCurrentPattern($Sel).Current.IsSelected -and -not $b[1].GetCurrentPattern($Sel).Current.IsSelected)
+    $l = Named $r $CT::List "*$leaf*"; $rows = @(Kids $l | Where-Object { $_.Current.ControlType -eq $CT::ListItem })
+    "  overview rows: " + (($rows | Select-Object -First 3 | ForEach-Object { "$($_.Current.Name): $($_.Current.HelpText)" }) -join ' | ')
+    Check 'overview says the shares' ($rows.Count -gt 0 -and $rows[0].Current.HelpText -match ', podíl ')
+    $b[1].GetCurrentPattern($Sel).Select(); Start-Sleep -Milliseconds 600
+    $b = @(Kids (Named $r $CT::Group 'Co zabírá místo'))
+    Check 'second pill picked' ($b[1].GetCurrentPattern($Sel).Current.IsSelected -and -not $b[0].GetCurrentPattern($Sel).Current.IsSelected)
+  }
   Other @('--dev-palette', 'obnovit') {
     param($r)
     $c = @(Kids (Named $r $CT::List 'Příkazy'))

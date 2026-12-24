@@ -26,7 +26,7 @@ fn shell_id(loc: &Loc) -> Option<crate::shellns::ShellId> {
 
 /// "Vlastnosti" of a place: a folder, the Bin, the computer.
 pub(super) fn place_properties(app: &App, loc: &Loc) {
-    if let Some(p) = loc.folder() {
+    if let Some(p) = loc.dir_shown() {
         show_properties(app.hwnd, p);
     } else if let Some(id) = shell_id(loc) {
         crate::shellns::invoke(app, vec![id], "properties");
@@ -61,7 +61,9 @@ fn is_root(p: &Path) -> bool {
     p.parent().is_none()
 }
 
-pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usize>, pt: POINT) {
+pub(super) fn place_menu(app: &mut App, to: Loc, eject: bool, side: Option<usize>, pt: POINT) {
+    // An overview's crumb is about the folder; only opening it means the overview.
+    let loc = if let Loc::Usage { dir, .. } = &to { Loc::Folder(dir.clone()) } else { to.clone() };
     // A picker opens no windows and changes no lists of the user's.
     let own = app.pick.is_none();
     let bin = matches!(&loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id));
@@ -71,7 +73,7 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
     let network = gone || drive.as_ref().is_some_and(|p| fsys::is_remote(p));
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        if side.is_some() || loc != app.tab().loc {
+        if side.is_some() || to != app.tab().loc {
             append(m, C_OPEN, "Otevřít", false, true);
         }
         append(m, C_NEW_TAB, "Otevřít v nové kartě", false, true);
@@ -94,6 +96,9 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
             // Any other place of the sidebar is there already, unlike a folder in its tree.
             if fav || side.is_none_or(|i| app.side_rows.get(i).is_some_and(crate::tree::grown)) {
                 append(m, C_FAVORITE, if fav { "Odebrat z oblíbených" } else { "Přidat do oblíbených" }, false, own);
+            }
+            if !gone && crate::usage::offered(app, p) {
+                append(m, C_USAGE, "Co zabírá místo", to != loc, true);
             }
         }
         match &loc {
@@ -131,13 +136,19 @@ pub(super) fn place_menu(app: &mut App, loc: Loc, eject: bool, side: Option<usiz
         menus::tidy_separators(m);
         let (cmd, shown) = track_shell(app, m, pt, TPM_TOPALIGN, slot.into_iter().collect());
         match cmd {
-            C_OPEN => match loc {
+            C_OPEN => match to {
                 Loc::Search { text, scope } => app.open_search(text, scope),
                 other => app.go(other),
             },
-            C_NEW_TAB => app.new_tab(loc),
+            C_NEW_TAB => app.new_tab(to),
             C_OPEN_WINDOW => {
-                crate::win::open_window(loc, Some(app.hwnd), None);
+                crate::win::open_window(to, Some(app.hwnd), None);
+            }
+            C_USAGE if to != loc => app.go(loc),
+            C_USAGE => {
+                if let Some(p) = loc.folder() {
+                    crate::usage::open(app, p.to_path_buf());
+                }
             }
             C_COPY_PATH if !address.is_empty() => {
                 if set_clipboard_text(app.hwnd, &address) {

@@ -103,14 +103,16 @@ pub(crate) const C_PACK: u32 = OWN + 139;
 const C_BROWSE: u32 = OWN + 140;
 const C_DISCONNECT: u32 = OWN + 141;
 const C_SHARE: u32 = OWN + 145;
+/// "Co zabírá místo", and the button of its bar where that has no room.
+pub(crate) const C_USAGE: u32 = OWN + 170;
+const C_USAGE_BUTTON: u32 = OWN + 169;
 pub(crate) const C_FULL: u32 = OWN + 105;
 pub(crate) const C_UNDO: u32 = OWN + 106;
 pub(crate) const C_REDO: u32 = OWN + 107;
 const C_HIDDEN0: u32 = OWN + 108; // +0..15: parents with no room on the path bar
 const HIDDEN_MAX: usize = 16;
 pub(crate) const C_PROGRESS: u32 = OWN + 171;
-// Taken by features on their way: two panes OWN + 165..168, what takes up space + 170. The highest
-// one in use is C_PROGRESS.
+// Taken by a feature on its way: two panes OWN + 165..168. The highest one in use is C_PROGRESS.
 
 /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
 /// hundreds of .lnk files is what made Recents slow; Windows rewrites one when it changes.
@@ -367,6 +369,12 @@ pub fn properties(app: &mut App) {
         return;
     }
     match paths.len() {
+        0 if app.tab().sel.count() > 0 => {
+            // The Bin's row among what takes up space.
+            if let Some(loc) = app.tab().sel.first().and_then(|i| app.tab().usage_of(i)) {
+                places::place_properties(app, &loc);
+            }
+        }
         0 => places::place_properties(app, &app.tab().loc),
         1 => show_properties(app.hwnd, &paths[0]),
         asked => {

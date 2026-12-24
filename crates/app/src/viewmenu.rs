@@ -51,15 +51,16 @@ pub fn view_items(app: &App, m: HMENU) {
     for (k, (name, view)) in VIEWS.iter().enumerate() {
         append(v, C_VIEW0 + k as u32, name, app.tab().view == *view, true);
     }
-    view_defaults(v);
+    view_defaults(app, v);
     sort_items(app, submenu(m, "Řadit podle"));
     group_items(app, submenu(m, "Seskupit podle"));
 }
 
 /// How the whole of Zobrazení is kept: one look for every folder, or fm's own.
-fn view_defaults(m: HMENU) {
+fn view_defaults(app: &App, m: HMENU) {
     sep(m);
-    append(m, C_VIEW_ALL, "Použít pro všechny složky", false, true);
+    // How an overview looks is not for folders.
+    append(m, C_VIEW_ALL, "Použít pro všechny složky", false, !matches!(app.tab().loc, Loc::Usage { .. }));
     append(m, C_VIEW_RESET, "Obnovit výchozí zobrazení", false, true);
 }
 
@@ -69,7 +70,9 @@ fn sort_items(app: &App, s: HMENU) {
     let ranked = matches!(t.loc, Loc::Search { .. }) && t.by_rank;
     let here = columns::choices(app);
     for (k, key) in SORTS.iter().enumerate().filter(|(_, k)| here.contains(k)) {
-        append(s, C_SORT0 + k as u32, columns::menu_title(&t.loc, *key), !ranked && t.sort == *key, true);
+        // The share of the whole is the order of the sizes.
+        let on = t.sort == *key || (*key == SortKey::Size && t.sort == SortKey::Share);
+        append(s, C_SORT0 + k as u32, columns::menu_title(&t.loc, *key), !ranked && on, true);
     }
     for (k, key) in media_shown(app).iter().enumerate() {
         append(s, C_SORT_MEDIA + k as u32, columns::menu_title(&t.loc, *key), !ranked && t.sort == *key, true);
@@ -119,7 +122,7 @@ pub fn view_menu(app: &mut App) {
         sep(m);
         sort_items(app, submenu(m, "Řadit podle"));
         group_items(app, submenu(m, "Seskupit podle"));
-        view_defaults(m);
+        view_defaults(app, m);
         let cmd = track(app, m, pt);
         let _ = DestroyMenu(m);
         command(app, cmd);

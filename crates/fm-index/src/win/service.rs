@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use fm_fs::attrs::DIRECTORY;
+use fm_fs::attrs::{DIRECTORY, REPARSE_POINT};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     FlushFileBuffers, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
@@ -20,6 +20,7 @@ use windows::core::PCWSTR;
 
 use crate::arena::Index;
 use crate::query::{CancelToken, Order, SearchOptions, SortEntry, parse_query, ranks};
+use crate::usage::{Counting, Usage};
 use crate::win::walker::{
     DirSource, WalkBatch, WalkFolderRef, WalkFoldersReport, WalkOptions, Win32DirSource,
     drop_skipped_contents, merge_index_with_report, walk_with_source_streaming,
@@ -27,7 +28,7 @@ use crate::win::walker::{
 use crate::win::watcher::{
     DeniedFilter, NoopWatcherFs, NotifyRecord, VolumeWatcher, WatcherConfig, Win32WatcherFs,
     batch_needs_prefetch, collect_parent_hints, prefetch_batch_outside_lock,
-    renames_resolved_in_index, replay_records_filtered,
+    relative_under_root, renames_resolved_in_index, replay_records_filtered,
 };
 use crate::win::{
     is_ntfs_volume, join_child_path, lock_or_recover, normalize_display_path, open_dir_handle,
@@ -124,6 +125,24 @@ pub struct Hit {
     pub attrs: u32,
 }
 
+/// Entries [`Service::usage`] counts before the index may change again: a whole big disk takes
+/// some hundred milliseconds, and the watcher and typing in the search would wait for that long.
+const USAGE_PIECE: usize = 50_000;
+
+/// What [`Service::usage`] can say about a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// Cancelled.
+    Cancelled,
+    /// No managed volume knows what is inside: outside the index, a skipped folder, a link, or one
+    /// that refused access.
+    Unknown,
+    /// The first walk of its volume still runs: sums would be too small.
+    Partial,
+    /// The whole answer.
+    Ready(Usage),
+}
+
 struct RewalkCoord {
     running: bool,
     manual_or_timer_pending: bool,
@@ -189,6 +208,9 @@ struct VolumeState {
     root: String,
     volume_serial: u32,
     index: Arc<RwLock<Index>>,
+    denied: Arc<RwLock<DeniedFilter>>,
+    /// Its file ids are unique (NTFS).
+    use_file_id: bool,
     dirty: Arc<AtomicBool>,
     scanning: Arc<AtomicBool>,
     /// The index holds a first walk that has not finished yet.
@@ -429,6 +451,8 @@ impl Service {
                 root,
                 volume_serial,
                 index,
+                denied: denied_filter,
+                use_file_id,
                 dirty,
                 scanning,
                 partial,
@@ -601,6 +625,71 @@ impl Service {
             }
         }
         Some(out)
+    }
+
+    /// What takes up space in the folder `path`: its direct children and the `top` biggest files
+    /// below it (see [`Index::usage`]), with the folders that refused access.
+    #[must_use]
+    pub fn usage(&self, path: &str, top: usize, cancel: &CancelToken) -> Answer {
+        let Some((vol, rel)) = self.volume_of(path) else { return Answer::Unknown };
+        if vol.partial.load(Ordering::Acquire) {
+            return Answer::Partial;
+        }
+        let mut out = Usage::default();
+        let mut todo: Option<(u32, Vec<u32>)> = None;
+        loop {
+            // The filter first and not kept: whoever fills it may hold the index.
+            let filter = read_or_recover(&vol.denied).clone();
+            let guard = read_or_recover(&vol.index);
+            // A link is listed without contents, like a folder that refused access.
+            let known = guard.lookup(path).filter(|&id| {
+                guard.is_dir(id)
+                    && (guard.meta(id).attrs & REPARSE_POINT == 0
+                        || guard.usage_children(id).is_some_and(|c| !c.is_empty()))
+            });
+            let Some(dir) = known.filter(|_| !filter.matches_rel_dir(rel)) else {
+                return Answer::Unknown;
+            };
+            let children = match todo.take() {
+                Some((d, c)) if d == dir => c,
+                // The first piece, or the folder was replaced meanwhile.
+                _ => {
+                    out = Usage::default();
+                    guard.usage_children(dir).unwrap_or_default()
+                }
+            };
+            let denied: Vec<_> = filter
+                .rel_prefixes_folded
+                .iter()
+                .filter_map(|rel| guard.lookup(&join_child_path(&vol.root, rel)))
+                .collect();
+            let how = Counting { top, links: vol.use_file_id, denied: &denied, ..Default::default() };
+            let Some(n) = guard.usage_of(dir, &children, USAGE_PIECE, how, cancel, &mut out) else {
+                return Answer::Cancelled;
+            };
+            if n == children.len() {
+                return Answer::Ready(Usage { denied_known: filter.whole, ..out });
+            }
+            todo = Some((dir, children[n..].to_vec()));
+        }
+    }
+
+    /// Which of the files with these ids the index of the volume with `path` holds, under whatever
+    /// name. `None` where ids are not unique or no volume is indexed. Ask in batches: the index
+    /// stays locked for each.
+    #[must_use]
+    pub fn known(&self, path: &str, ids: &[u64]) -> Option<Vec<bool>> {
+        let (vol, _) = self.volume_of(path).filter(|(v, _)| v.use_file_id)?;
+        let guard = read_or_recover(&vol.index);
+        Some(ids.iter().map(|&id| guard.by_file_id(id).is_some_and(|e| !guard.is_dir(e))).collect())
+    }
+
+    /// The volume `path` lies on, and the path below its root.
+    fn volume_of<'a>(&self, path: &'a str) -> Option<(&VolumeState, &'a str)> {
+        self.volumes
+            .iter()
+            .filter_map(|v| Some((v, relative_under_root(path, &v.root)?)))
+            .min_by_key(|(_, rel)| rel.len())
     }
 
     /// Returns the total live entry count across all managed volumes.
@@ -1073,7 +1162,8 @@ fn apply_rewalk_result(
             *live = Index::new();
         }
 
-        let active_denied = DeniedFilter::from_walk(&walk_report.denied);
+        let mut active_denied = DeniedFilter::from_walk(&walk_report.denied);
+        active_denied.whole = true;
         *write_or_recover(denied_filter) = active_denied.clone();
         let mut ch = merge_index_with_report(&mut live, fresh, walk_report, use_file_id);
 
