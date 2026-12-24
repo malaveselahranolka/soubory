@@ -18,10 +18,13 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use windows::Win32::{
-    Foundation::{HWND, RECT},
-    UI::Input::KeyboardAndMouse::*,
+    Foundation::*,
+    Graphics::DirectComposition::*,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
+use windows::core::{PCWSTR, w};
 
 /// Seconds (the watch asks once in each) until the process is given up: before it has said
 /// anything about the file, and later while it owes something.
@@ -30,6 +33,8 @@ const ANSWER: u8 = 5;
 /// An arrow key in the position, in seconds, and in the volume, in percent.
 const SKIP: f64 = 5.0;
 const LOUDER: f32 = 5.0;
+/// The line under a video that says what is missing.
+const NOTE: f32 = 28.0;
 
 const GONE: &str = "Přehrávač neodpovídá. Soubor můžete otevřít v jeho programu.";
 const NO_DEVICE: &str = "Není připojené žádné zvukové zařízení.";
@@ -128,6 +133,8 @@ impl Run {
 
 enum Do {
     Say(String),
+    /// A handle of the process: the surface it draws the video on.
+    Copy(usize),
 }
 
 /// What the playing side sends ([`What::Player`]), with the number of its run.
@@ -135,6 +142,7 @@ pub struct Event(usize, Said);
 
 enum Said {
     Frame(Frame),
+    Surface(OwnedHandle),
     /// It did not come to playing, and why.
     Failed(String),
     /// The process is gone.
@@ -148,7 +156,7 @@ fn tell(j: &Job, n: usize, s: Said) {
 }
 
 /// The thread of one run: starts the process and carries the lines, until nobody sends any more.
-fn serve(run: &Arc<Run>, j: &Job, after: Duration, todo: Receiver<Do>) {
+fn serve(run: &Arc<Run>, j: &Job, after: Duration, back: Sender<Do>, todo: Receiver<Do>) {
     let wait = run.state.lock().unwrap();
     if run.over.wait_timeout_while(wait, after, |s| !s.0).unwrap().0.0 {
         return;
@@ -161,14 +169,23 @@ fn serve(run: &Arc<Run>, j: &Job, after: Duration, todo: Receiver<Do>) {
     let (said, job, n) = (child.frames(), j.clone(), run.n);
     std::thread::spawn(move || {
         for f in said {
-            tell(&job, n, Said::Frame(f));
+            match f {
+                (host::SURFACE, b) => _ = back.send(Do::Copy(b.try_into().map_or(0, u64::from_le_bytes) as usize)),
+                f => tell(&job, n, Said::Frame(f)),
+            }
         }
         tell(&job, n, Said::End);
     });
     for d in todo {
-        let Do::Say(line) = d;
-        // One that has ended is told of by the other thread.
-        let _ = child.say(&line);
+        match d {
+            // One that has ended is told of by the other thread.
+            Do::Say(line) => _ = child.say(&line),
+            Do::Copy(h) => {
+                if let Some(s) = child.copy(h) {
+                    tell(j, run.n, Said::Surface(s));
+                }
+            }
+        }
     }
 }
 
@@ -226,10 +243,70 @@ thread_local! {
     static NOW: RefCell<Option<(Arc<Run>, Sender<Do>)>> = const { RefCell::new(None) };
 }
 
+// ---- the picture ---------------------------------------------------------------------------------
+
+/// A window with the video, above what the previewing window paints; the mouse goes through it.
+struct View {
+    hwnd: HWND,
+    _shows: (IDCompositionDevice, IDCompositionTarget, IDCompositionVisual),
+}
+
+impl View {
+    fn new(parent: HWND, surface: OwnedHandle) -> windows::core::Result<View> {
+        unsafe extern "system" fn through(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if msg == WM_NCHITTEST { LRESULT(HTTRANSPARENT as isize) } else { unsafe { DefWindowProcW(h, msg, w, l) } }
+        }
+        unsafe {
+            let class = w!("FmVideo");
+            RegisterClassExW(&WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(through), lpszClassName: class, ..Default::default() });
+            let d: IDCompositionDevice = DCompositionCreateDevice(None)?;
+            let v = d.CreateVisual()?;
+            v.SetContent(&d.CreateSurfaceFromHandle(HANDLE(surface.as_raw_handle()))?)?;
+            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT, class, PCWSTR::null(), WS_CHILD | WS_CLIPSIBLINGS, 0, 0, 1, 1, Some(parent), None, None, None)?;
+            let shown = d.CreateTargetForHwnd(hwnd, true).and_then(|t| {
+                t.SetRoot(&v)?;
+                d.Commit()?;
+                Ok(t)
+            });
+            let t = shown.inspect_err(|_| _ = DestroyWindow(hwnd))?;
+            Ok(View { hwnd, _shows: (d, t, v) })
+        }
+    }
+
+    fn put(&self, r: RECT, on: bool) {
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW });
+        }
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+/// As large as it can be inside, in the shape of `w` to `h`.
+fn fit(r: Rect, w: f32, h: f32) -> Rect {
+    let k = (r.w / w).min(r.h / h).max(0.0);
+    r.center(w * k, h * k)
+}
+
 // ---- the player ----------------------------------------------------------------------------------
 
 pub struct Player {
     job: Job,
+    window: HWND,
+    view: Option<View>,
+    /// The first picture is on the surface.
+    first: bool,
+    /// The area for the picture in the window's pixels, whether something lies over it, and the size
+    /// the process was told.
+    place: RECT,
+    covered: bool,
+    size: (i32, i32),
     run: Arc<Run>,
     todo: Sender<Do>,
     /// It has a length (0: not known), a picture of this size, a sound.
@@ -262,10 +339,16 @@ struct Meta {
 
 impl Player {
     /// Plays the job's file in `window`, not before `after`: a held arrow key must not start fifty.
-    pub fn new(job: Job, _window: HWND, after: Duration) -> Player {
+    pub fn new(job: Job, window: HWND, after: Duration) -> Player {
         let (run, todo) = start(&job, after);
         let mut p = Player {
             job,
+            window,
+            view: None,
+            first: false,
+            place: RECT::default(),
+            covered: false,
+            size: (0, 0),
             run,
             todo,
             meta: None,
@@ -288,8 +371,7 @@ impl Player {
     /// As [`faked`] says; the reason when that is one for which nothing plays.
     pub fn fake(&mut self) -> Option<String> {
         let what = faked()?;
-        let video = crate::fileicons::category(&crate::fileicons::ext_of(&self.job.entry), "") == Cat::Video;
-        let size = if video && what != "3:HEVC" { [1280u32, 720] } else { [0, 0] };
+        let size = if self.video() && what != "3:HEVC" { [1280u32, 720] } else { [0, 0] };
         let (problem, codec) = what.split_once(':').unwrap_or((&what, ""));
         let mut said = vec![(host::META, [&296f64.to_le_bytes()[..], &size[0].to_le_bytes(), &size[1].to_le_bytes(), &[2]].concat()), (host::STATE, vec![(what != "paused") as u8]), (host::TIME, 83f64.to_le_bytes().to_vec())];
         said.extend(problem.parse().ok().map(|n: u8| (host::PROBLEM, [&[n], codec.as_bytes()].concat())));
@@ -309,6 +391,7 @@ impl Player {
         (self.run, self.todo) = start(&self.job, Duration::ZERO);
         self.from = if self.ended { 0.0 } else { self.at };
         (self.at, self.meta, self.playing, self.ended) = (self.from, None, true, false);
+        (self.first, self.size) = (false, (0, 0));
         (self.seeking, self.next, self.owes, self.silent, self.note) = (false, None, false, 0, None);
         self.begin();
     }
@@ -331,11 +414,22 @@ impl Player {
         self.silent = 0;
         let (kind, b) = match said {
             Said::Frame(f) => f,
+            Said::Surface(s) => match View::new(self.window, s) {
+                Ok(v) => {
+                    self.view = Some(v);
+                    self.seat();
+                    return Step::Repaint;
+                }
+                Err(e) => {
+                    crate::prefs::log(&format!("no window for a video: {e}"));
+                    return Step::Failed(GONE.into());
+                }
+            },
             Said::Failed(why) => return Step::Failed(why),
             Said::Silent => return Step::Failed(GONE.into()),
             // Another file plays now; or it crashed.
             Said::End if self.run.left() => {
-                (self.playing, self.owes) = (false, false);
+                (self.playing, self.owes, self.view) = (false, false, None);
                 return Step::Repaint;
             }
             Said::End => return Step::Failed(GONE.into()),
@@ -350,6 +444,11 @@ impl Player {
                     self.seek(self.from, true);
                     self.ask("play");
                 }
+                self.seat();
+            }
+            host::PICTURE => {
+                self.first = true;
+                self.seat();
             }
             host::TIME if !self.seeking => self.at = number(0),
             host::STATE => {
@@ -375,6 +474,7 @@ impl Player {
                     return Step::Failed(sentence(p, &codec));
                 }
                 self.note = Some(sentence(p, &codec));
+                self.seat();
             }
             _ => {}
         }
@@ -397,10 +497,54 @@ impl Player {
         }
     }
 
-    /// Before the first picture its thumbnail stands where the video will be. False: there is none,
-    /// or it is a sound.
-    pub fn picture(&self, _c: &mut Canvas, _t: &Theme, _area: Rect) -> bool {
-        false
+    /// Whether it is a video; its name says so until the process does.
+    fn video(&self) -> bool {
+        self.meta.map_or_else(|| crate::fileicons::category(&crate::fileicons::ext_of(&self.job.entry), &self.job.entry.name) == Cat::Video, |m| m.w > 0)
+    }
+
+    /// The part of the area that is the video's: Quick Look says below it what is missing.
+    fn above_note(&self, area: Rect, scale: f32) -> Rect {
+        if self.note.is_some() && !self.job.in_pane() { area.cut_bottom((NOTE * scale).min(area.h)) } else { area }
+    }
+
+    /// Puts the video where it belongs, in its size.
+    fn seat(&mut self) {
+        let (Some(m), p) = (self.meta.filter(|m| m.w > 0 && m.h > 0), self.place) else { return };
+        let all = Rect::new(p.left as f32, p.top as f32, (p.right - p.left) as f32, (p.bottom - p.top) as f32);
+        let r = fit(self.above_note(all, crate::win::scale_of(self.window, None)), m.w as f32, m.h as f32);
+        let r = RECT { left: r.x.round() as i32, top: r.y.round() as i32, right: r.r().round() as i32, bottom: r.b().round() as i32 };
+        let size = (r.right - r.left, r.bottom - r.top);
+        if size != self.size && size.0 > 0 && size.1 > 0 {
+            self.size = size;
+            self.say(format!("size {} {}", size.0, size.1));
+        }
+        if let Some(v) = &self.view {
+            v.put(r, self.first && !self.covered);
+        }
+    }
+
+    /// What is painted below the video: its thumbnail, seen until the first picture and wherever the
+    /// video is covered. False: there is none, or it is a sound.
+    pub fn picture(&self, c: &mut Canvas, t: &Theme, area: Rect) -> bool {
+        if !self.video() {
+            return false;
+        }
+        let e = &self.job.entry;
+        let thumb = crate::thumbs::image(c, &self.job.path, e.modified, e.attrs, 256.0, true).filter(|i| i.3);
+        if thumb.is_none() && !self.first {
+            return false;
+        }
+        let r = self.above_note(area, 1.0);
+        if let Some((b, w, h, _)) = thumb {
+            // In the exact shape of the video, so that nothing moves when it comes; Windows makes some
+            // thumbnails (turned videos, pixels that are not square) in another one.
+            let (w, h) = self.meta.map(|m| (m.w as f32, m.h as f32)).filter(|m| (m.0 / m.1 * h / w - 1.0).abs() < 0.02).unwrap_or((w, h));
+            c.bitmap(&b, fit(r, w, h).snap(c.scale), 1.0);
+        }
+        if let Some(note) = self.note.as_ref().filter(|_| r.h < area.h) {
+            c.text(note, area.bottom(area.h - r.h), Font::Small, t.ink2, Align::Center);
+        }
+        true
     }
 
     /// The controls, in `strip`; the picture has a window of its own over `area` ([`Player::put`]).
@@ -548,10 +692,16 @@ impl Player {
     }
 
     /// The area of the picture, in the window's pixels.
-    pub fn put(&mut self, _: RECT) {}
+    pub fn put(&mut self, r: RECT) {
+        self.place = r;
+        self.seat();
+    }
 
     /// Something is drawn over the preview.
-    pub fn cover(&mut self, _on: bool) {}
+    pub fn cover(&mut self, on: bool) {
+        self.covered = on;
+        self.seat();
+    }
 
     pub fn pause(&mut self) {
         if self.playing && !self.run.left() {
@@ -580,13 +730,13 @@ impl Player {
     /// `--dev-keys`: whether it plays, where, and what else there is to know.
     pub fn dev(&self) -> String {
         let s = if self.run.left() { "left" } else if self.meta.is_none() { "opens" } else if self.ended { "ended" } else if self.playing { "plays" } else { "paused" };
-        format!("run {} {s} at {:.1} of {:.1}, volume {:.0}{}", self.run.n, self.at, self.long(), volume(), if muted() { " muted" } else { "" })
+        let picture = if self.view.is_none() { "" } else if !self.first || self.covered { " hidden" } else { " shown" };
+        format!("run {} {s} at {:.1} of {:.1}, volume {:.0}{}, picture {}x{}{picture}", self.run.n, self.at, self.long(), volume(), if muted() { " muted" } else { "" }, self.size.0, self.size.1)
     }
 
     /// The second line of the card: title and artist, or what does not work.
     pub fn says(&self) -> Option<String> {
-        let video = self.meta.map_or_else(|| crate::fileicons::category(&crate::fileicons::ext_of(&self.job.entry), &self.job.entry.name) == Cat::Video, |m| m.w > 0);
-        self.note.clone().or_else(|| if video { None } else { crate::media::song(&self.job.path, &self.job.entry) })
+        self.note.clone().or_else(|| if self.video() { None } else { crate::media::song(&self.job.path, &self.job.entry) })
     }
 }
 
@@ -609,8 +759,8 @@ fn start(job: &Job, after: Duration) -> (Arc<Run>, Sender<Do>) {
     }
     // Nothing plays in an offscreen render or in a test.
     if !crate::win::hub().is_invalid() {
-        let (r, j) = (run.clone(), job.clone());
-        std::thread::spawn(move || serve(&r, &j, after, rx));
+        let (r, j, back) = (run.clone(), job.clone(), tx.clone());
+        std::thread::spawn(move || serve(&r, &j, after, back, rx));
         crate::win::watch_pools();
         return (run, tx);
     }
@@ -689,7 +839,7 @@ mod tests {
     }
 
     fn lines() -> Vec<String> {
-        LINES.with_borrow(|l| l.as_ref().unwrap().try_iter().map(|Do::Say(l)| l).collect())
+        LINES.with_borrow(|l| l.as_ref().unwrap().try_iter().filter_map(|d| if let Do::Say(l) = d { Some(l) } else { None }).collect())
     }
 
     fn player(name: &str, pane: bool) -> Player {
@@ -858,6 +1008,39 @@ mod tests {
         assert!(p.tick());
         frame(&mut p, host::STATE, &[&[0]]);
         assert!((0..100).all(|_| !p.tick()) && !p.run.left());
+    }
+
+    #[test]
+    fn a_video_has_its_shape_and_its_size_in_pixels() {
+        let near = |r: Rect, x: f32, y: f32, w: f32, h: f32| [(r.x, x), (r.y, y), (r.w, w), (r.h, h)].iter().all(|(a, b)| (a - b).abs() < 0.01);
+        assert!(near(fit(Rect::new(0.0, 10.0, 160.0, 160.0), 16.0, 9.0), 0.0, 45.0, 160.0, 90.0));
+        assert!(near(fit(Rect::new(0.0, 0.0, 160.0, 160.0), 9.0, 16.0), 35.0, 0.0, 90.0, 160.0));
+        let hwnd = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 9, 9, None, None, None, None) }.unwrap();
+        let mut p = player("a.mp4", false);
+        p.window = hwnd;
+        lines();
+        let window = |w, h| RECT { left: 0, top: 44, right: w, bottom: 44 + h };
+        // Before it is known how large the video is there is nothing to say.
+        p.put(window(900, 600));
+        assert!(p.video() && lines().is_empty());
+        frame(&mut p, host::META, &[&9f64.to_le_bytes(), &1280u32.to_le_bytes(), &720u32.to_le_bytes(), &[3]]);
+        assert_eq!(lines(), ["size 900 506"]);
+        // Once for each size, and none for a window without room.
+        p.put(window(900, 600));
+        p.cover(true);
+        p.put(window(900, 0));
+        assert!(lines().is_empty());
+        p.put(window(320, 600));
+        assert_eq!(lines(), ["size 320 180"]);
+        // The line that says what is missing takes its room from the picture.
+        p.put(window(320, 180));
+        frame(&mut p, host::PROBLEM, &[&[Problem::CodecSound as u8], b"AC-3"]);
+        let high = 180.0 - NOTE * crate::win::scale_of(hwnd, None);
+        assert_eq!(lines(), [format!("size {:.0} {}", (160.0 + high * 8.0 / 9.0).round() - (160.0 - high * 8.0 / 9.0).round(), high.round())]);
+        // A sound has no picture, whatever its name says.
+        meta(&mut p, 9.0, 0);
+        assert!(!p.video());
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
     #[test]
