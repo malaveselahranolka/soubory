@@ -62,6 +62,8 @@ pub struct Done {
     op: Arc<Op>,
     goal: Goal,
     report: Report,
+    /// What of it Ctrl+Z will take back.
+    facts: Vec<Fact>,
     /// Undo: what could not be taken back, and why.
     kept: Vec<Fact>,
     why: Vec<String>,
@@ -120,7 +122,8 @@ fn spawn(op: Arc<Op>, owner: HWND, goal: Goal, work: impl FnOnce(HWND) -> Outcom
             (Report { unsure: true, ..Default::default() }, kept, Vec::new())
         });
         CoUninitialize();
-        let done = Box::new(Done { owner, op, goal, report, kept, why, after });
+        let facts = to_reverse(&report.facts);
+        let done = Box::new(Done { owner, op, goal, report, facts, kept, why, after });
         let mut s = theirs.0.lock().unwrap();
         if s.late {
             let b = Box::into_raw(done);
@@ -179,7 +182,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     }
     match d.goal {
         Goal::New => {
-            let (lost, facts) = (lost(&d.report), to_reverse(&d.report.facts));
+            let (lost, facts) = (lost(&d.report), d.facts);
             if !facts.is_empty() || lost.is_some() {
                 let of = d.op.sources().into_iter().filter(|p| crate::tags::binned(p)).collect();
                 push(Step { what: d.op.what.clone(), facts, lost, of, tried: false });
@@ -232,16 +235,18 @@ pub fn holds_shutdown(hwnd: HWND, l: LPARAM) -> bool {
     true
 }
 
-/// The facts of a step: a deleted folder that was emptied into another one is never made again.
+/// The facts of a step: a deleted folder that was emptied into another one is never made again. On the
+/// worker.
 fn to_reverse(facts: &[Fact]) -> Vec<Fact> {
-    let gone: HashSet<&Path> = facts.iter().filter_map(|f| if let Fact::DirGone(p) = f { Some(&**p) } else { None }).filter(|p| deleted(p)).collect();
+    let gone: HashSet<&Path> = facts.iter().filter_map(|f| if let Fact::DirGone(p) = f { Some(&**p) } else { None }).filter(|p| deleted(p) && crate::tags::real_bin(p)).collect();
     facts.iter().filter(|f| !matches!(f, Fact::DirGone(p) if crate::tags::bin_item(p).is_some_and(|i| gone.contains(&*i)))).cloned().collect()
 }
 
 /// What was at `was` goes back into the bin as a deleted item of its own: the bin's names are nobody
-/// else's to give. Only a deleted folder that is still there takes back what was in it.
+/// else's to give. Only a deleted folder that is still there takes back what was in it. (What was in
+/// the backup of an old disk's bin goes back to its place, like anything else.)
 fn goes_to_bin(was: &Path) -> bool {
-    crate::tags::bin_item(was).is_some_and(|i| i == was || !ops::there(&i))
+    crate::tags::bin_item(was).is_some_and(|i| i == was || !ops::there(&i)) && crate::tags::real_bin(was)
 }
 
 /// What of an operation no undo brings back.
@@ -577,11 +582,13 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
     } else {
         ops::run_back(owner, kind, asked.iter().map(|a| a.1.clone()).collect())
     };
-    if let [first, ..] = &r.no_bin[..] {
-        let what = if r.no_bin.len() == 1 { format!("„{}“", ops::name(first)) } else { ops::items(r.no_bin.len()) };
-        let (goes, stays) = if (2..5).contains(&r.no_bin.len()) { ("nejdou", "zůstávají") } else { ("nejde", "zůstává") };
-        let dir = first.ancestors().skip(1).find(|d| r.no_bin.iter().all(|p| p.starts_with(d))).unwrap_or(first);
-        why.push(format!("{what} odsud do koše {goes}, {stays} v „{}“", dir.display()));
+    for (left, known) in [(&r.no_bin, true), (&r.bin_unknown, false)] {
+        let [first, ..] = &left[..] else { continue };
+        let what = if left.len() == 1 { format!("„{}“", ops::name(first)) } else { ops::items(left.len()) };
+        let (goes, fits, stays) = if (2..5).contains(&left.len()) { ("nejdou", "vejdou", "zůstávají") } else { ("nejde", "vejde", "zůstává") };
+        let why_not = if known { format!("{what} odsud do koše {goes}") } else { format!("{what}: nejde zjistit, zda se do koše {fits}") };
+        let dir = first.ancestors().skip(1).find(|d| left.iter().all(|p| p.starts_with(d))).unwrap_or(first);
+        why.push(format!("{why_not}, {stays} v „{}“", dir.display()));
     }
     for (i, (f, item)) in asked.iter().enumerate() {
         let done = r.facts.iter().find_map(|d| match d {
@@ -660,7 +667,7 @@ pub fn from_bin(items: &[Item], f: impl FnOnce() -> Report) -> Report {
 /// The bin's note about an item (`$I…`) once the item itself is out: nothing else removes it.
 fn drop_record(bin: &Path) {
     let name = ops::name(bin);
-    if let (Some(rest), false) = (name.strip_prefix("$R"), ops::there(bin)) {
+    if let (Some(rest), false, true) = (name.strip_prefix("$R"), ops::there(bin), crate::tags::real_bin(bin)) {
         let _ = std::fs::remove_file(bin.with_file_name(format!("$I{rest}")));
     }
 }
@@ -827,7 +834,7 @@ mod tests {
             let op = progress::begin(app.hwnd, step.what.clone(), Some(true), Plan::default());
             let why = kept.iter().map(|_| "„a.txt“: soubor se používá".to_string()).collect();
             let report = Report { facts: vec![Fact::Moved("D:\\b.txt".into(), "E:\\b.txt".into())], ..Default::default() };
-            finish(Done { owner, op, goal: Goal::Back(true, step.clone()), report, kept, why, after: Box::new(|_, _| {}) }, None);
+            finish(Done { owner, op, goal: Goal::Back(true, step.clone()), report, facts: Vec::new(), kept, why, after: Box::new(|_, _| {}) }, None);
             app_note(app.hwnd)
         };
         let closed = 1;

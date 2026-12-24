@@ -152,6 +152,10 @@ pub fn sweep() -> bool {
             notes.extend(note.map(|n| (k, n)));
             continue;
         }
+        // The backup of an old disk: a file there is one like any other.
+        if note.is_none() && !crate::tags::real_bin(&p) {
+            continue;
+        }
         let (bin, item) = places(&p);
         if ops::there(&p) {
             let new = || {

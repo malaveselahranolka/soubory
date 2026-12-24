@@ -402,3 +402,57 @@ fn a_path_too_long_for_the_bin_takes_nothing_with_it() {
     assert!(small.iter().all(|p| !there(p)) && there(&long), "{r:?}");
     assert_eq!((r.facts.len(), r.nuked.len(), r.failed.len()), (2, 0, 0), "{r:?}");
 }
+
+/// What the engine says to the sink about one file, as it was seen with its real question: first that
+/// it will ask, then the file again, then the question itself, and then how it ended.
+#[test]
+fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_written() {
+    let d = Dir::new("asked");
+    let from = d.w("src/a.log", "new");
+    let to = d.p("dst/a.log");
+    let shell = |p: &Path| Items::default().get(p).unwrap();
+    let ended = |answer: i32, writes: &str, cancelled: bool| {
+        d.w("dst/a.log", "old one");
+        let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false, only_bin: false, looks: false });
+        let says = sink.to_interface::<IFileOperationProgressSink>();
+        let (i, dir) = (shell(&from), shell(&d.p("dst")));
+        let pre = || unsafe { says.PreCopyItem(0, &i, &dir, PCWSTR::null()) }.unwrap();
+        let post = |hr| unsafe { says.PostCopyItem(0, &i, &dir, PCWSTR::null(), HRESULT(hr), None) }.unwrap();
+        pre();
+        post(PENDING);
+        if answer != PENDING {
+            pre();
+        }
+        std::fs::write(&to, writes).unwrap();
+        if answer != PENDING {
+            post(answer);
+        }
+        let mut r = Report { cancelled, ..Default::default() };
+        left_over(&mut r, sink.replacing.take());
+        (r.torn.len(), r.half.len())
+    };
+    const CANCEL: i32 = 0x8027_0000_u32 as i32;
+    let source = std::fs::File::options().write(true).open(&from).unwrap();
+    source.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1 << 30)).unwrap();
+    // Skipped, also with a file that is as long as the new one (a database).
+    assert_eq!(ended(IGNORED, "old one and more", false), (0, 0));
+    assert_eq!(ended(IGNORED, "abc", false), (0, 0));
+    // Cancelled in the question, and before it came to it.
+    assert_eq!(ended(CANCEL, "old one and more", true), (0, 0));
+    assert_eq!(ended(PENDING, "old one and more", true), (0, 0));
+    // Replaced, and cancelled or failed in the middle: that is a file nobody has whole.
+    assert_eq!(ended(CANCEL, "ne\0", true), (0, 1));
+    assert_eq!(ended(E_FAIL.0, "ne\0", false), (0, 1));
+    assert_eq!(ended(E_FAIL.0, "", false), (0, 1));
+}
+
+/// Of files as many go into the bin at once as fit there together, a folder always alone.
+#[test]
+fn what_goes_back_into_the_bin_goes_in_parts_that_fit() {
+    let d = Dir::new("parts");
+    let (a, x, b, big) = (d.w("a.txt", "a"), d.w("X/in.txt", "x").parent().unwrap().to_path_buf(), d.w("b.txt", "b"), d.p("velky.bin"));
+    too_big(&big);
+    let c = d.w("c.txt", "c");
+    let cut = into_bin(&[&a, &x, &b, &big, &c].map(Item::new));
+    assert_eq!(cut.into_iter().map(|v| v.into_iter().map(|i| i.src).collect()).collect::<Vec<Vec<_>>>(), [vec![x], vec![a, b], vec![big], vec![c]]);
+}

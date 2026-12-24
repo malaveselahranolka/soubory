@@ -95,6 +95,8 @@ pub struct Report {
     pub made: Vec<PathBuf>,
     /// Items this place has no bin for; nothing was done with them.
     pub no_bin: Vec<PathBuf>,
+    /// Nor with these: how much the bin there holds is not known, and they are the only ones there are.
+    pub bin_unknown: Vec<PathBuf>,
     /// Source folders of a move that are still there with what stayed behind.
     pub left: Vec<PathBuf>,
     /// Files in the target that were to be replaced and are gone: the engine deletes the old one
@@ -206,6 +208,8 @@ struct Sink {
     refused: RefCell<HashSet<String>>,
     /// Windows asks before anything goes for good.
     warns: bool,
+    /// Nothing goes for good, whatever is answered.
+    only_bin: bool,
     /// Nothing is deleted, only `to_bin` is of interest.
     looks: bool,
 }
@@ -240,9 +244,15 @@ impl Sink {
     fn post(&self, i: &Ref<IShellItem>, hr: HRESULT, made: &Ref<IShellItem>) {
         let Some(raw) = fs_path(i) else { return };
         let (src, want, before, dir) = self.open.borrow().get(&raw).cloned().unwrap_or((raw, None, None, false));
-        // (One skipped after an error may have lost the old file.)
-        if let Some(w) = want.as_ref().filter(|_| hr.is_ok() && ![PENDING, IGNORED].contains(&hr.0)) {
-            self.replacing.borrow_mut().remove(w);
+        // One asked about later: the next Pre… says what it is like then. One that is skipped may have
+        // lost the old file (after an error), but what is in it is no matter of ours: whoever has it
+        // open wrote on while the question stood.
+        if let Some(w) = want.as_ref().filter(|_| hr.is_ok()) {
+            let mut replacing = self.replacing.borrow_mut();
+            match replacing.get_mut(w) {
+                Some(r) if hr.0 == IGNORED => r.0 = None,
+                _ => drop(replacing.remove(w)),
+            }
         }
         let to = fs_path(made).map(|p| long_form(&p));
         let hr = if self.refused.borrow_mut().remove(&key(&src)) { NO_BIN } else { hr.0 };
@@ -294,14 +304,14 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
             return if self.looks { Err(Error::from_hresult(LEAVE_IT)) } else { Ok(()) };
         }
         // Something inside a folder that was on its way to the bin: the folder did not fit (long
-        // names), and the shell has just asked and heard yes.
-        if src.ancestors().skip(1).any(|a| self.to_bin.borrow().contains(&key(a))) {
+        // names, too big), and the shell has just asked and heard yes.
+        if !self.only_bin && src.ancestors().skip(1).any(|a| self.to_bin.borrow().contains(&key(a))) {
             return Ok(());
         }
         // A server has no bin, and no bin takes a path this long: Windows has asked about exactly
         // this. (When some of it was on its way to a bin, the question was about something else.)
         let root = fsys::root_key(&src);
-        if self.warns && (fsys::is_remote(&src) || long(&src)) && !self.to_bin.borrow().iter().any(|b| fsys::root_key(Path::new(b)) == root) {
+        if self.warns && !self.only_bin && (fsys::is_remote(&src) || long(&src)) && !self.to_bin.borrow().iter().any(|b| fsys::root_key(Path::new(b)) == root) {
             return Ok(());
         }
         self.refused.borrow_mut().insert(key(&src));
@@ -374,7 +384,11 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
             continue;
         }
         if e.hr == NO_BIN && kind == Kind::Recycle {
-            r.no_bin.push(e.src.clone());
+            // Of a folder that did not fit, what is in it was refused, one after another.
+            let item = e.src.ancestors().find(|a| tops.contains_key(&key(a))).unwrap_or(&*e.src);
+            if r.no_bin.last().is_none_or(|p| p != item) {
+                r.no_bin.push(item.to_path_buf());
+            }
             continue;
         }
         if is_cancel(e.hr) {
@@ -516,6 +530,9 @@ enum Ask {
     All,
     /// Never overwrites or merges: the item gets another name instead (undo).
     KeepBoth,
+    /// Into the bin or not at all, and nobody is asked (undo of what came out of it). True: with the
+    /// administrator's prompt.
+    IntoBin(bool),
     #[cfg(test)]
     Silent(u32),
 }
@@ -525,14 +542,15 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
         return Report { cancelled: true, ..Default::default() };
     }
     let mut flags = match kind {
+        Kind::Recycle if ask == Ask::IntoBin(false) => FOF_ALLOWUNDO.0 as u32 | FOFX_RECYCLEONDELETE.0 | FOF_NOCONFIRMATION.0 as u32,
         Kind::Recycle => FOF_ALLOWUNDO.0 as u32 | FOFX_RECYCLEONDELETE.0 | FOF_WANTNUKEWARNING.0 as u32,
         Kind::Delete if sure => FOF_NOCONFIRMATION.0 as u32,
         Kind::Delete => FOF_WANTNUKEWARNING.0 as u32,
         _ => FOF_ALLOWUNDO.0 as u32 | FOF_NOCONFIRMMKDIR.0 as u32,
     };
     flags |= match ask {
-        Ask::Conflicts => FOF_NOERRORUI.0 as u32,
-        Ask::All => 0,
+        Ask::Conflicts | Ask::IntoBin(false) => FOF_NOERRORUI.0 as u32,
+        Ask::All | Ask::IntoBin(true) => 0,
         Ask::KeepBoth => (FOF_NOERRORUI.0 | FOF_RENAMEONCOLLISION.0) as u32,
         #[cfg(test)]
         Ask::Silent(f) => (FOF_NOERRORUI.0 | FOF_SILENT.0) as u32 | f,
@@ -601,7 +619,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             if queued.is_empty() {
                 return Ok((Vec::new(), false));
             }
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0, looks: false });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0, only_bin: matches!(ask, Ask::IntoBin(_)), looks: false });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);
@@ -621,16 +639,23 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     let asked_before: Vec<Option<u32>> = queued.iter().map(|&n| before[n]).collect();
     let mut r = reduce(kind, &asked, &asked_before, events, cancelled || progress::cancelled());
     r.failed.extend(failed);
+    left_over(&mut r, replacing);
+    r
+}
+
+/// Which files that were to be replaced (what they were like, and the source) are gone or half written.
+fn left_over(r: &mut Report, replacing: HashMap<PathBuf, (Option<Stamp>, PathBuf)>) {
     for (p, (was, src)) in replacing {
         match stamp(&p) {
             // (Not when the whole place is gone, a stick that was taken out.)
             None if !there(&p) && p.parent().is_some_and(there) => r.torn.push(p),
-            // The whole new file has the time of its source; a stick knows it to two seconds.
-            Some(now) if was.is_some_and(|w| w != now) && !stamp(&src).is_some_and(|s| s.0 == now.0 && s.1.abs_diff(now.1) <= 20_000_000) => r.half.push((p, now)),
+            // The whole new file has the time of its source; a stick knows it to two seconds. (The engine
+            // gives the file its new size before it writes. With another one after a cancel the question
+            // was still open, and whoever has the file open wrote to it.)
+            Some(now) if was.is_some_and(|w| w != now) && stamp(&src).is_none_or(|s| if s.0 == now.0 { s.1.abs_diff(now.1) > 20_000_000 } else { !r.cancelled }) => r.half.push((p, now)),
             _ => {}
         }
     }
-    r
 }
 
 /// One pass with no windows at all, for the tests.
@@ -660,37 +685,46 @@ pub fn run_back(owner: HWND, kind: Kind, items: Vec<Item>) -> Report {
 
 /// Undo: what came out of the bin (where it is now, what it was called there) goes there again. Each
 /// is the only one there is: nobody is asked whether it should be deleted for good instead. What the
-/// bin does not take stays where it is and comes back in `no_bin`.
+/// bin does not take stays where it is and comes back in `no_bin` or `bin_unknown`.
 pub fn back_to_bin(owner: HWND, items: Vec<(PathBuf, PathBuf)>) -> Report {
     let (far, near): (Vec<&Path>, Vec<&Path>) = items.iter().map(|i| &*i.0).partition(|p| long(p));
+    // (After that Windows has also set how much a bin that was never used may hold.)
     let takes: HashSet<String> = [far, near].iter().filter_map(|v| bin_takes(v).ok()).flatten().collect();
-    let (mut all, mut time) = (Report::default(), COUNTING);
-    // Windows also asks when together they are too big for the bin.
-    let mut runs: Vec<(Option<String>, u64, Vec<Item>)> = Vec::new();
+    let (mut go, mut no_bin, mut bin_unknown) = (Vec::new(), Vec::new(), Vec::new());
     for (p, was) in items {
-        let (disk, size, room) = (fsys::root_key(&p), size(&p, &mut time), bin_size(&p));
-        // The bin it was in had room for it.
-        let fits = size.zip(room).map_or_else(|| fsys::root_key(&was) == disk, |(n, room)| n <= room);
-        if !fits || !takes.contains(&key(&p)) {
-            all.no_bin.push(p);
-            continue;
+        let size = stamp(&p).map_or(0, |s| s.0);
+        match bin_size(&p) {
+            _ if !takes.contains(&key(&p)) => no_bin.push(p),
+            // Only the engine knows whether all that is in it fits, and says so before it deletes any.
+            _ if is_dir(&p) => go.push(Item::new(p)),
+            Some(room) if size > room => no_bin.push(p),
+            // The bin it was in had room for it.
+            None if fsys::root_key(&was) != fsys::root_key(&p) => bin_unknown.push(p),
+            _ => go.push(Item::new(p)),
         }
-        let n = size.unwrap_or(u64::MAX);
-        match runs.last_mut().filter(|r| r.0 == disk && r.1.saturating_add(n) <= room.unwrap_or(0)) {
+    }
+    let mut r = settle(owner, Kind::Recycle, go, Ask::IntoBin(false));
+    r.no_bin.extend(no_bin);
+    r.bin_unknown = bin_unknown;
+    r
+}
+
+/// The operations for that. A folder has its own: with one that does not fit, the engine keeps the
+/// others out of the bin too. Of files as many as fit the bin together, or it would delete the first.
+fn into_bin(items: &[Item]) -> Vec<Vec<Item>> {
+    let (dirs, files): (Vec<&Item>, Vec<&Item>) = items.iter().partition(|i| is_dir(&i.src));
+    let mut runs: Vec<(Option<String>, u64, Vec<Item>)> = Vec::new();
+    for it in files {
+        let (disk, n, room) = (fsys::root_key(&it.src), stamp(&it.src).map_or(0, |s| s.0), bin_size(&it.src).unwrap_or(0));
+        match runs.last_mut().filter(|r| r.0 == disk && r.1.saturating_add(n) <= room) {
             Some(r) => {
                 r.1 += n;
-                r.2.push(Item::new(p));
+                r.2.push(it.clone());
             }
-            None => runs.push((disk, n, vec![Item::new(p)])),
+            None => runs.push((disk, n, vec![it.clone()])),
         }
     }
-    for (_, _, items) in runs {
-        all.add(run_back(owner, Kind::Recycle, items));
-        if all.cancelled {
-            break;
-        }
-    }
-    all
+    dirs.into_iter().map(|i| vec![i.clone()]).chain(runs.into_iter().map(|r| r.2)).collect()
 }
 
 /// Which of these Windows would put into a bin. It says so before it deletes each one, and is told
@@ -705,7 +739,7 @@ fn bin_takes(paths: &[&Path]) -> Result<HashSet<String>> {
                 fo.DeleteItem(&i, None)?;
             }
         }
-        let sink = windows_core::ComObject::new(Sink { kind: Kind::Recycle, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false, looks: true });
+        let sink = windows_core::ComObject::new(Sink { kind: Kind::Recycle, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false, only_bin: true, looks: true });
         let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
         let _ = fo.PerformOperations();
         let _ = fo.Unadvise(cookie);
@@ -713,13 +747,17 @@ fn bin_takes(paths: &[&Path]) -> Result<HashSet<String>> {
     }
 }
 
+/// The root of the disk that `p` is on: a drive, or the folder it is connected as.
+pub fn disk_root(p: &Path) -> Option<PathBuf> {
+    let mut root = [0u16; 1024];
+    unsafe { GetVolumePathNameW(PCWSTR(fsys::wide_path(p).as_ptr()), &mut root).ok()? };
+    Some(fsys::from_wide(&root).into())
+}
+
 /// How much the bin of the disk that `p` is on may hold, as the user has it set.
 fn bin_size(p: &Path) -> Option<u64> {
-    let (mut root, mut id) = ([0u16; 1024], [0u16; 64]);
-    unsafe {
-        GetVolumePathNameW(PCWSTR(fsys::wide_path(p).as_ptr()), &mut root).ok()?;
-        GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut id).ok()?;
-    }
+    let mut id = [0u16; 64];
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(fsys::wide_path(&disk_root(p)?).as_ptr()), &mut id).ok()? };
     let id = fsys::from_wide(&id);
     let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", id.strip_prefix(r"\\?\Volume")?.trim_end_matches('\\'));
     let (mut mb, mut n) = (0u32, 4);
@@ -743,7 +781,8 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
             let (denied, other): (Vec<Failed>, Vec<Failed>) = failed.into_iter().partition(|f| is_denied(f.hr));
             failed = other;
             if !denied.is_empty() && !crate::win::dev_run() && !cfg!(test) {
-                failed.append(&mut progress::by_windows(owner, |h| pass_or_nuke(h, kind, &again(kind, &denied), Ask::All, true, &mut all)));
+                let rights = if how == Ask::IntoBin(false) { Ask::IntoBin(true) } else { Ask::All };
+                failed.append(&mut progress::by_windows(owner, |h| pass_or_nuke(h, kind, &again(kind, &denied), rights, true, &mut all)));
             } else {
                 failed.extend(denied);
             }
@@ -848,7 +887,11 @@ fn size(p: &Path, left: &mut Duration) -> Option<u64> {
 
 /// The operation, a deletion in its `batches`.
 fn pass_or_nuke(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool, all: &mut Report) -> Vec<Failed> {
-    let cut = if kind == Kind::Recycle { batches(items, COUNTING) } else { vec![items.to_vec()] };
+    let cut = match (kind, ask) {
+        (Kind::Recycle, Ask::IntoBin(_)) => into_bin(items),
+        (Kind::Recycle, _) => batches(items, COUNTING),
+        _ => vec![items.to_vec()],
+    };
     in_batches(owner, kind, &cut, ask, sure, all)
 }
 
@@ -878,6 +921,10 @@ fn in_batches(owner: HWND, kind: Kind, batches: &[Vec<Item>], ask: Ask, sure: bo
         if all.cancelled {
             return failed;
         }
+    }
+    if matches!(ask, Ask::IntoBin(_)) {
+        all.no_bin.extend(no_bin.concat());
+        return failed;
     }
     for (paths, too_big) in no_bin.iter().zip([false, true]) {
         if !paths.is_empty() && !progress::cancelled() && confirm_nuke(owner, paths, too_big) {

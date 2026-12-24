@@ -305,8 +305,16 @@ fn bin_part(p: &Path) -> Option<usize> {
     p.components().position(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
 }
 
+/// By the path alone: it may only be a copy of a bin, in the backup of an old disk.
 pub fn binned(p: &Path) -> bool {
     bin_part(p).is_some()
+}
+
+/// Whether Windows itself has this bin: it is at the root of a disk or on a server. Asks the disk (on
+/// a worker) when the path does not tell.
+pub fn real_bin(p: &Path) -> bool {
+    let root = |dir: PathBuf| crate::shell::ops::disk_root(&dir).is_some_and(|r| crate::shell::ops::same(&r, &dir));
+    bin_part(p).is_some_and(|n| n == 2 || crate::fsys::is_remote(p) || root(p.components().take(n).collect()))
 }
 
 /// The deleted item (`$R…`) that `p` is or is inside of, by the path alone. The bin of a disk without
@@ -317,15 +325,17 @@ pub fn bin_item(p: &Path) -> Option<PathBuf> {
     Some(p.components().take(item + 1).collect())
 }
 
-/// The tagged items that are in the Recycle Bin, as this process knows them.
+/// The tagged items that are in the Recycle Bin, as this process knows them, by their paths alone.
 pub fn in_bin() -> Vec<PathBuf> {
     with(|s| s.read(|m| m.values().filter(|(_, p)| binned(p)).map(|(_, p)| p.clone()).collect()))
 }
 
-/// Every item carrying tag `i` (fsys::entries_of leaves out what no longer exists, off the UI
-/// thread). What is in the Recycle Bin waits there with its tags and is not listed.
+/// Every item carrying tag `i` (fsys::entries_of leaves out what no longer exists), on a worker.
+/// What is in the Recycle Bin waits there with its tags and is not listed.
 pub fn items_with(i: usize) -> Vec<PathBuf> {
-    with(|s| s.read(|m| m.values().filter(|(mask, p)| mask & (1 << i) != 0 && !binned(p)).map(|(_, p)| p.clone()).collect()))
+    let all: Vec<PathBuf> = with(|s| s.read(|m| m.values().filter(|(mask, _)| mask & (1 << i) != 0).map(|(_, p)| p.clone()).collect()));
+    // (The windows do not wait for that disk: the tags are free again by now.)
+    all.into_iter().filter(|p| !binned(p) || !crate::fsys::hung(p) && !real_bin(p)).collect()
 }
 
 #[cfg(test)]
@@ -347,6 +357,15 @@ mod tests {
         assert!(follow(&mut m, &p));
         assert_eq!(m, map(&[(r"C:\x\b.txt", 1), (r"C:\x\a.txt", 2), (r"D:\Nová\sub\Ž.txt", 4), (r"C:\xy\c.txt", 8)]));
         assert!(!follow(&mut m, &pairs(&[(r"C:\q", r"C:\r")])));
+    }
+
+    #[test]
+    fn a_copy_of_a_bin_is_not_the_bin_of_windows() {
+        for p in [r"C:\$Recycle.Bin\S-1-5-21-1\$RABC", r"Q:\$RECYCLE.BIN\$RABC\in.txt", r"\\server\lide\jana\Dokumenty\$RECYCLE.BIN\$RABC"] {
+            assert!(real_bin(Path::new(p)), "{p}");
+        }
+        let copy = std::env::temp_dir().join(r"$RECYCLE.BIN\S-1-5-21-1\$RABC");
+        assert_eq!((binned(&copy), real_bin(&copy), real_bin(Path::new(r"C:\x"))), (true, false, false));
     }
 
     #[test]

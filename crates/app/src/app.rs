@@ -1016,10 +1016,7 @@ impl App {
                     let hwnd = self.hwnd.0 as usize;
                     let out = match self.tab().loc {
                         Loc::Recents => fsys::list_place(hwnd, id, wait, || crate::shell::recent_items(200)),
-                        Loc::Tag(i) => {
-                            let tagged = crate::tags::items_with(i);
-                            fsys::list_place(hwnd, id, wait, move || fsys::entries_of(tagged))
-                        }
+                        Loc::Tag(i) => fsys::list_place(hwnd, id, wait, move || fsys::entries_of(crate::tags::items_with(i))),
                         Loc::Shelf => {
                             let paths = crate::shelf::paths();
                             fsys::list_place(hwnd, id, wait, move || fsys::entries_kept(paths))
