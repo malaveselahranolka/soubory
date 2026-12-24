@@ -779,6 +779,114 @@ fn start_now_and_cancel_end_the_waiting() {
     assert!(op.lock().held);
 }
 
+// ---- work of fm's own -----------------------------------------------------------------------------
+
+/// Twelve pictures that three threads share, held at the fourth one until `go`.
+#[test]
+fn work_without_the_engine_is_an_operation_like_any_other() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+    let d = Dir::new("own");
+    let pictures: Vec<PathBuf> = (0..12).map(|n| d.w(&format!("src/{n}.png"), 10)).collect();
+    // A big copy on the same drive runs already: this one does not wait for it.
+    let big = earlier(Kind::Copy, d.p("other"));
+    big.change(|s| (s.phase, s.bytes, s.started) = (Phase::Running, (1, BIG.0), true));
+    let op = begin(HWND::default(), "převedení 12 obrázků".into(), None, Plan { sources: pictures.clone(), ..Default::default() });
+    let (its, go) = (op.clone(), Arc::new(AtomicBool::new(false)));
+    let gate = go.clone();
+    let t = std::thread::spawn(move || {
+        work(&its, |_| {
+            own("Převádí se 12 obrázků");
+            let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    s.spawn(helper(|| {
+                        while let n @ ..12 = next.fetch_add(1, SeqCst) {
+                            step(done.load(SeqCst), 12, &format!("{n}.png"));
+                            while n >= 3 && !gate.load(SeqCst) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            if stopped() {
+                                return;
+                            }
+                            step(done.fetch_add(1, SeqCst) + 1, 12, &format!("{n}.png"));
+                        }
+                    }));
+                }
+            });
+            done.into_inner()
+        })
+    });
+    until(&op, |s| s.items.0 == 3);
+    assert!(op.queued().is_none());
+    let row = || words::row(&op, &op.lock());
+    let r = row();
+    assert_eq!((r.title.as_str(), r.now, r.buttons), ("Převádí se 12 obrázků", Now::Running, vec![Do::Pause, Do::Cancel]));
+    assert!(plain(&r.detail).starts_with("3 z 12, ") && r.detail.ends_with(".png") && r.part == Some(0.25), "{:?}", r.detail);
+    // A picture that takes long is no disk that does not answer.
+    assert!(!row().detail.contains("neodpovídá") && op.lock().heard.is_none());
+    // What would take away a file that it still has to read waits for it.
+    let (away, moved) = start(Kind::Move, d.put(&["src/11.png"], "away"), |_| {});
+    until(&away, |s| s.waits.is_some());
+    // Paused it stands, with its clock, in every thread.
+    op.change(|s| s.paused = true);
+    go.store(true, SeqCst);
+    until(&op, |s| s.clock.since.is_none());
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(plain(&row().detail), "Pozastaveno, 3 z 12");
+    assert!(pictures[11].exists());
+    // The last window closes: nobody could resume it, so it goes on, and not "in a window of Windows".
+    window_closing(HWND::default());
+    assert_ne!(op.lock().now(), Now::Windows);
+    assert_eq!(t.join().unwrap(), 12);
+    let s = op.lock();
+    assert!(s.items == (12, 12) && s.over && !s.paused);
+    drop(s);
+    assert_eq!(moved.join().unwrap().facts.len(), 1);
+}
+
+#[test]
+fn work_without_the_engine_ends_at_a_cancel_and_says_how_far_it_came() {
+    let of = |n: usize| {
+        let op = begin(HWND::default(), "převedení 40 obrázků".into(), None, Plan::default());
+        let its = op.clone();
+        std::thread::spawn(move || work(&its, |_| {
+            own("Převádí se 40 obrázků");
+            for i in 0..n {
+                step(i, 40, "a.png");
+            }
+            its.change(|s| s.cancel = true);
+            assert!(stopped());
+        })).join().unwrap();
+        last_word(&op, &Report { cancelled: true, ..Default::default() }).unwrap()
+    };
+    assert_eq!(of(13), "Zastaveno. Hotovo 12 z 40.");
+    assert_eq!(of(0), "Zastaveno.");
+    // Outside an operation there is nothing to stop.
+    assert!(!stopped());
+}
+
+/// Something in it that needs the engine (a file put in place with an administrator's rights) does
+/// not make it forget what it reads.
+#[test]
+fn a_part_done_by_the_engine_keeps_the_list_of_files() {
+    let d = Dir::new("part");
+    let (src, tmp) = (d.w("src/a.png", 10), d.w("tmp/a.jpg", 10));
+    let items = d.put(&["tmp/a.jpg"], "src");
+    let op = begin(HWND::default(), "převedení 1 obrázku".into(), None, Plan { sources: vec![src.clone()], ..Default::default() });
+    let its = op.clone();
+    let r = std::thread::spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        work(&its, |h| {
+            own("Převádí se 1 obrázek");
+            step(0, 1, "a.png");
+            ops::run(h, Kind::Move, items)
+        })
+    }).join().unwrap();
+    assert!(r.facts.len() == 1 && !tmp.exists() && d.p("src/a.jpg").exists(), "{r:?}");
+    assert_eq!(op.lock().plan.sources, [src]);
+    assert_eq!(words::row(&op, &op.lock()).title, "Převádí se 1 obrázek");
+}
+
 // ---- shutting down, ejecting, undo -------------------------------------------------------------------
 
 #[test]

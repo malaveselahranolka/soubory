@@ -125,6 +125,23 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     } else if let Some(s) = step.strip_prefix("progress:") {
         // progress:run:42 and the like: an operation that is only shown.
         crate::progress::fake(s);
+    } else if let (true, Some((n, ms))) = (cfg!(debug_assertions), step.strip_prefix("own:").and_then(|s| s.split_once(':')).and_then(|(n, ms)| Some((n.parse::<usize>().ok()?, ms.parse().ok()?)))) {
+        // own:N:MS: work without the shell's engine on the selected files, N items of MS each, which
+        // changes nothing.
+        use crate::progress::{Plan, helper, own, step, stopped};
+        let plan = Plan { sources: app.tab().selected_paths(), ..Default::default() };
+        let work = move |_| {
+            own(&format!("Převádí se {n} obrázků"));
+            let each = || (0..n).any(|i| {
+                step(i, n, &format!("foto {i}.jpg"));
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                stopped()
+            });
+            let cancelled = std::thread::scope(|s| s.spawn(helper(each)).join().unwrap_or(true));
+            crate::prefs::log(&format!("own work ended, cancelled: {cancelled}"));
+            crate::shell::ops::Report { cancelled, ..Default::default() }
+        };
+        crate::undo::run_plan(app.hwnd, format!("převedení {n} obrázků"), plan, work, crate::shell::nothing_after());
     } else if step == "max" {
         caption(app, Cap::Max);
     } else if step == "active" {

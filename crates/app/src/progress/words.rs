@@ -92,7 +92,9 @@ impl State {
 
     pub(super) fn detail(&self) -> String {
         let done = || {
-            if self.by_items() { part_of(self.items.0, self.items.1) } else { format!("{} z{NB}{}", size(self.bytes.0), size(self.bytes.1)) }
+            if self.own.is_some() {
+                format!("{} z{NB}{}", self.items.0, self.items.1)
+            } else if self.by_items() { part_of(self.items.0, self.items.1) } else { format!("{} z{NB}{}", size(self.bytes.0), size(self.bytes.1)) }
         };
         match self.now() {
             _ if self.silent() => "Disk zatím neodpovídá".into(),
@@ -110,6 +112,7 @@ impl State {
             Now::Preparing => format!("Připravuje se, zatím {} ({})", count(self.items.1), size(self.bytes.1)),
             Now::Running => {
                 let mut v = vec![done()];
+                v.extend(self.own.as_ref().map(|o| o.1.clone()).filter(|n| !n.is_empty()));
                 if !self.by_items() {
                     v.extend(self.clock.speed().filter(|s| *s > 0).map(|s| format!("{}/s", size(s))));
                     v.extend(self.left().map(left));
@@ -220,7 +223,7 @@ pub(super) fn row(op: &Op, s: &State) -> Row {
         _ if s.held => vec![Do::Cancel],
         _ => vec![Do::Pause, Do::Cancel],
     };
-    Row { id: op.id, title: title(&op.what, op.back), place: s.place.clone().unwrap_or_default(), part: s.part(), detail: s.detail(), now, buttons }
+    Row { id: op.id, title: s.own.as_ref().map_or_else(|| title(&op.what, op.back), |o| o.0.clone()), place: s.place.clone().unwrap_or_default(), part: s.part(), detail: s.detail(), now, buttons }
 }
 
 /// What a screen reader says of an operation that was `old` a moment ago.
@@ -255,6 +258,14 @@ pub(super) fn cancelled_note(what: &str, kind: Option<Kind>, done: bool, nuked: 
         Some(Kind::Recycle) if done => format!("Zrušeno: {what}. Co už je v koši, vrátíte Ctrl+Z."),
         _ if done => format!("Zrušeno: {what}. Hotové položky zůstaly, vrátíte je Ctrl+Z."),
         _ => format!("Zrušeno: {what}."),
+    }
+}
+
+/// fm's own work was cancelled: "Zastaveno. Hotovo 12 z 40."
+pub(super) fn stopped_note((done, all): (u64, u64)) -> String {
+    match all {
+        0 => "Zastaveno.".into(),
+        _ => format!("Zastaveno. Hotovo {done} z {all}."),
     }
 }
 
