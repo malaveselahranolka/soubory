@@ -1644,6 +1644,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
         } else if step == "pane?" {
             let focus = unsafe { GetFocus() };
             log += &format!("pane {} focus {} {:?} hover {:?} {}\n", app.pane.state(), if focus == app.hwnd { "fm" } else if focus.is_invalid() { "none here" } else { "other" }, app.focus, app.hover, app.pane.dev());
+            for_each_other_app(hwnd, |a| log += &format!("  other window: {:?} {} {}\n", a.tab().loc.title(), a.pane.state(), a.pane.dev()));
         } else if let (true, Some(v)) = (cfg!(debug_assertions), step.strip_prefix("textsize:")) {
             // Another Windows text size, as the broadcast brings it.
             unsafe {
@@ -1712,6 +1713,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
         } else if let Some(n) = step.strip_prefix("name:") {
             if let Some(i) = app.tab().entries.iter().position(|e| e.name == n) {
                 app.tab_mut().sel.select_only(i);
+                app.invalidate();
             }
         } else if step == "parent" {
             app.up();

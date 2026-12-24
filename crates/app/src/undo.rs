@@ -352,8 +352,15 @@ fn step(app: &mut App, back: bool) {
     }
     let (facts, of) = (step.facts.clone(), step.of.clone());
     let op = progress::begin(app.hwnd, step.what.clone(), Some(back), Plan::default());
-    let after: After = Box::new(|app, _| {
-        if let Some(app) = app.filter(|a| !a.busy()) {
+    let after: After = Box::new(|app, r| {
+        let Some(app) = app.filter(|a| !a.busy()) else { return };
+        // What is back is selected, so that its preview is back too.
+        let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) = f { Some(b.clone()) } else { None }).collect();
+        let pane = crate::panes::with_folder(app, back.first().and_then(|p| p.parent()));
+        if pane.is_some() {
+            crate::shell::show(app, back, false);
+        }
+        if pane != Some(app.cur) {
             app.reload(None);
         }
     });

@@ -499,6 +499,37 @@ fn to_bin(p: &Path) -> PathBuf {
     }
 }
 
+/// The preview follows the selection: what an undo or a redo put back is selected.
+#[test]
+fn what_an_undo_brings_back_is_selected() {
+    let mut b = Bench::new("backsel");
+    let a = b.w("a.txt", "a");
+    b.w("b.txt", "b");
+    b.w("cil/c.txt", "c");
+    b.app.prefs.ask_delete = false;
+    let picked = |b: &Bench| b.app.tab().selected_paths().iter().map(|p| ops::name(p)).collect::<Vec<_>>();
+    rename(&mut b.app, &a, "x.txt", |_, _, _, r| r.unwrap());
+    b.undo();
+    assert_eq!(picked(&b), ["a.txt"]);
+    b.redo();
+    assert_eq!(picked(&b), ["x.txt"]);
+    b.select(&["b.txt", "x.txt"]);
+    transfer(HWND::default(), b.app.tab().selected_paths(), b.p("cil"), true, nothing_after());
+    b.undo();
+    assert_eq!(picked(&b), ["b.txt", "x.txt"]);
+    delete(&mut b.app, false);
+    b.app.reload(None);
+    assert_eq!(picked(&b), [""; 0]);
+    b.undo();
+    assert_eq!(picked(&b), ["b.txt", "x.txt"]);
+    // Nothing of it lies here: what is selected stays.
+    b.redo();
+    b.app.go(crate::app::Loc::Folder(b.p("cil")));
+    b.select(&["c.txt"]);
+    b.undo();
+    assert_eq!(picked(&b), ["c.txt"]);
+}
+
 /// A deleted folder may be opened by its path. What is renamed or moved in it is no deleted item of
 /// its own: Ctrl+Z does the same thing back, and throws nothing away.
 #[test]
