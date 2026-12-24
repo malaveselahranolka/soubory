@@ -59,6 +59,69 @@ pub enum Content {
     Internet,
 }
 
+/// What a reader found: the content, and what to say about it next to the kind and the size
+/// („strana 3 z 12“, „4 složky, 120 souborů“).
+pub struct Made {
+    pub content: Content,
+    #[allow(dead_code)] // Shown from step 2 on.
+    pub note: String,
+}
+
+impl From<Content> for Made {
+    fn from(content: Content) -> Made {
+        Made { content, note: String::new() }
+    }
+}
+
+/// What comes back to a preview from other threads ([`post`]).
+pub enum What {
+    Made(Made),
+    Page(crate::pdf::Answer),
+    Player(crate::player::Event),
+}
+
+/// What the owner of such an answer has the preview do.
+#[allow(dead_code)] // The stubs only ever fail.
+pub enum Step {
+    Repaint,
+    /// The sizes of the pages, in DIPs: they are laid out below one another.
+    Sizes(Vec<(f32, f32)>),
+    /// Why it cannot be shown, "" without a reason of its own. The type's next way comes.
+    Failed(String),
+}
+
+/// What can be pressed, set or scrolled in a preview, in Quick Look and in the pane.
+#[allow(dead_code)] // Used from step 5 on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    /// The content itself, when it scrolls.
+    Doc,
+    Play,
+    Seek,
+    Mute,
+    Volume,
+    /// Markdown as plain text.
+    Plain,
+    ZoomOut,
+    /// The percentage: a press fits the width.
+    Fit,
+    ZoomIn,
+    /// A link of the content ([`crate::flow::Doc::links`]).
+    Link(u16),
+    /// Quick Look's „Otevřít“.
+    Open,
+}
+
+/// The state of a [`Part`], for painting and for screen readers.
+#[allow(dead_code)] // Used from step 5 on.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Value {
+    Button,
+    Toggle(bool),
+    /// `text` is what is read aloud: „1:23 z 4:56“.
+    Range { at: f64, max: f64, step: f64, text: String },
+}
+
 pub const INTERNET: &str = "Soubor je z internetu, náhled se proto neotevírá. Odblokujete ho ve Vlastnostech.";
 
 /// What a file is previewed with, by its type alone.
@@ -172,6 +235,7 @@ impl Preview {
 
     /// Shows `path`; nothing happens when it is shown already and has not changed.
     pub fn show(&mut self, path: &Path, e: &Entry) {
+        HUB.store(crate::win::hub().0 as isize, SeqCst);
         if self.path == path && self.entry.as_ref().is_some_and(|o| o.size == e.size && o.modified == e.modified && o.attrs == e.attrs) {
             return;
         }
@@ -221,7 +285,7 @@ impl Preview {
             Kind::Image if self.max_px == 0 => Content::Icon,
             Kind::Stuck => Content::Stuck,
             Kind::Image | Kind::Text => {
-                let job = Job { id: self.id, generation: self.generation, path: self.path.clone(), max_px: self.max_px, image: kind == Kind::Image };
+                let job = Job { id: self.id, generation: self.generation, path: self.path.clone(), entry: e.clone(), max_px: self.max_px, hidden: false, newest: Default::default(), image: kind == Kind::Image };
                 if crate::win::hub().is_invalid() {
                     // Offscreen renders show the final state.
                     read(&job)
@@ -249,7 +313,8 @@ impl Preview {
         if a.generation != self.generation {
             return;
         }
-        self.content = a.content;
+        let What::Made(m) = a.what else { return };
+        self.content = m.content;
         self.seat();
     }
 
@@ -557,8 +622,8 @@ impl Host {
     fn new(composed: bool) -> Host {
         let shared = Arc::new(HostState { hwnd: AtomicIsize::new(0), wanted: AtomicU64::new(0), ground: AtomicU32::new(0), left: AtomicBool::new(false), busy: Mutex::new(None) });
         let (tx, rx) = channel();
-        let (s, hub) = (shared.clone(), crate::win::hub().0 as isize);
-        std::thread::spawn(move || host_thread(&s, &rx, hub, composed));
+        let s = shared.clone();
+        std::thread::spawn(move || host_thread(&s, &rx, composed));
         Host { shared, tx }
     }
 
@@ -641,7 +706,7 @@ unsafe extern "system" fn host_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     }
 }
 
-fn host_thread(s: &HostState, rx: &Receiver<Cmd>, hub: isize, composed: bool) {
+fn host_thread(s: &HostState, rx: &Receiver<Cmd>, composed: bool) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         let ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | if composed { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
@@ -685,7 +750,7 @@ fn host_thread(s: &HostState, rx: &Receiver<Cmd>, hub: isize, composed: bool) {
                 size = client(hwnd);
                 asked = Instant::now();
                 SetTimer(Some(hwnd), 1, PING_EVERY, None);
-                post(hub, id, generation, content);
+                post(id, generation, What::Made(content.into()));
             }
             let mut msg = MSG::default();
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -709,7 +774,7 @@ fn host_thread(s: &HostState, rx: &Receiver<Cmd>, hub: isize, composed: bool) {
                     // Out of fm's window at once: while it is in, the window it is in hangs too.
                     detach(hwnd);
                     give_up_type(&j.ext);
-                    post(hub, j.id, j.generation, Content::Stuck);
+                    post(j.id, j.generation, What::Made(Content::Stuck.into()));
                     // Unloading would wait for it. This thread stays with its window, for a
                     // window that hangs cannot be destroyed either.
                     std::mem::forget(shown.take());
@@ -833,20 +898,46 @@ fn initialise(h: &IPreviewHandler, path: &Path) -> bool {
 
 // ---- reading pictures and text --------------------------------------------------------------------
 
+/// A file to be read for one preview.
 #[derive(Clone)]
-struct Job {
-    id: usize,
-    generation: u64,
-    path: PathBuf,
+pub struct Job {
+    pub id: usize,
+    pub generation: u64,
+    pub path: PathBuf,
+    #[allow(dead_code)] // For the readers to come.
+    pub entry: Entry,
+    /// Largest side of a decoded picture; 0 in the pane.
     max_px: u32,
+    /// The user has hidden items shown.
+    #[allow(dead_code)] // For the listing.
+    pub hidden: bool,
+    /// The preview's newest generation.
+    newest: Arc<AtomicU64>,
     image: bool,
+}
+
+#[allow(dead_code)] // For the readers to come.
+impl Job {
+    /// Whether anybody still waits for it. The readers are two threads for all windows: whatever
+    /// can take longer than 100 ms asks now and then, and ends when not.
+    pub fn wanted(&self) -> bool {
+        self.newest.load(SeqCst) == self.generation
+    }
+
+    /// For the small preview pane, not for Quick Look.
+    pub fn in_pane(&self) -> bool {
+        self.max_px == 0
+    }
 }
 
 pub struct Arrived {
     id: usize,
     generation: u64,
-    content: Content,
+    what: What,
 }
+
+/// The hub's window, for the threads that send it something.
+static HUB: AtomicIsize = AtomicIsize::new(0);
 
 thread_local! {
     static READERS: RefCell<Option<Pool<Job, Content>>> = const { RefCell::new(None) };
@@ -856,8 +947,7 @@ fn queue(job: Job) {
     READERS.with(|r| {
         let mut r = r.borrow_mut();
         let p = r.get_or_insert_with(|| {
-            let hub = crate::win::hub().0 as isize;
-            Pool::new(2, |j: &Job| j.path.as_path(), read, move |j, content| post(hub, j.id, j.generation, content))
+            Pool::new(2, |j: &Job| j.path.as_path(), read, |j, content: Content| post(j.id, j.generation, What::Made(content.into())))
         });
         // Only the newest file of each preview is worth reading: holding an arrow key down through
         // a folder of photos must not decode them all.
@@ -867,10 +957,11 @@ fn queue(job: Job) {
     crate::win::watch_pools();
 }
 
-fn post(hub: isize, id: usize, generation: u64, content: Content) {
-    let a = Box::into_raw(Box::new(Arrived { id, generation, content }));
+/// Hands `what` to the preview a [`Job`] was for, from any thread. Too late, it is dropped.
+pub fn post(id: usize, generation: u64, what: What) {
+    let a = Box::into_raw(Box::new(Arrived { id, generation, what }));
     unsafe {
-        if PostMessageW(Some(HWND(hub as *mut c_void)), WM_APP_PREVIEW, WPARAM(0), LPARAM(a as isize)).is_err() {
+        if PostMessageW(Some(HWND(HUB.load(SeqCst) as *mut c_void)), WM_APP_PREVIEW, WPARAM(0), LPARAM(a as isize)).is_err() {
             drop(Box::from_raw(a));
         }
     }

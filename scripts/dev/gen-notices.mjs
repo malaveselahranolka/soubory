@@ -35,7 +35,8 @@ const read = (dir, names) => {
 const groups = new Map()
 for (const c of crates) {
   const dir = path.dirname(c.manifest_path)
-  const mit = read(dir, ['license-mit', 'license-mit.md', 'license-mit.txt'])
+  // A crate under MIT alone may call its text just LICENSE.
+  const mit = read(dir, ['license-mit', 'license-mit.md', 'license-mit.txt', ...(c.license === 'MIT' ? ['license'] : [])])
   if (!mit) throw new Error(`no MIT licence file for ${c.name} (${c.license})`)
   const unicode = /Unicode/.test(c.license || '') ? read(dir, ['license-unicode', 'license-unicode.md']) : null
   if (/Unicode/.test(c.license || '') && !unicode) throw new Error(`no Unicode licence file for ${c.name}`)

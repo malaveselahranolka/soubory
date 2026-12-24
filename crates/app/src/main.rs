@@ -19,15 +19,22 @@ mod columns;
 mod defaultfm;
 mod devices;
 mod devlist;
+#[allow(dead_code)] // A stub, not all of it used yet.
+mod docread;
 mod droptarget;
 mod focus;
 mod filters;
+#[allow(dead_code)] // Drawn from step 1 on.
+mod flow;
 mod fsys;
 mod geom;
 mod gfx;
 mod glass;
 mod groups;
 mod health;
+mod helper;
+#[allow(dead_code)] // A stub, not all of it used yet.
+mod highlight;
 mod guard;
 mod history;
 mod facts;
@@ -37,12 +44,22 @@ mod jumplist;
 mod keys;
 mod layout;
 mod open;
+#[allow(dead_code)] // A stub, not all of it used yet.
+mod listing;
 mod listsort;
+#[allow(dead_code)] // A stub, not all of it used yet.
+mod markdown;
 mod paint;
 mod panes;
+#[allow(dead_code)] // A stub, not all of it used yet.
+mod pdf;
+#[allow(dead_code)] // The player's icons and those for turning a picture come before their use.
 mod phosphor;
 mod placebar;
 mod pick;
+#[allow(dead_code)] // A stub, not all of it used yet.
+mod player;
+mod playhost;
 mod media;
 mod overlay;
 mod pool;
@@ -95,8 +112,14 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("--set-default") => std::process::exit(defaultfm::cli(true)),
         Some("--restore-explorer") => std::process::exit(defaultfm::cli(false)),
+        // The second processes of the preview.
+        Some("--read-pdf") => std::process::exit(pdf::serve()),
+        Some("--list-archive") => std::process::exit(listing::serve()),
+        Some("--play") => std::process::exit(playhost::serve()),
         // The reader of documents for a search in contents (contents.rs).
         Some("--read-text") => std::process::exit(contents::serve()),
+        #[cfg(debug_assertions)]
+        Some("--dev-helper") => std::process::exit(helper::dev_child()),
         _ => {}
     }
     if args.iter().any(|a| a == "--quit") {
