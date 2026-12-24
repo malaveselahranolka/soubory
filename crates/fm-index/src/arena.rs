@@ -780,6 +780,12 @@ impl Index {
         if p == NONE { None } else { Some(p) }
     }
 
+    /// What is directly in `id`.
+    pub fn children(&self, id: EntryId) -> impl Iterator<Item = EntryId> + '_ {
+        let some = |c: EntryId| (c != NONE).then_some(c);
+        std::iter::successors(some(self.first_child[id as usize]), move |&c| some(self.next_sibling[c as usize]))
+    }
+
     /// Iterates over all live [`EntryId`]s in the index.
     pub fn iter_ids(&self) -> impl Iterator<Item = EntryId> + '_ {
         self.flags

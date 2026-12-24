@@ -170,6 +170,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter_map(|f| if let Fact::Moved(a, b) | Fact::Recycled(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
     crate::tags::moved(&moved);
     crate::tags::gone(&d.report.nuked);
+    crate::usage::changed(&d.report);
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
     }
@@ -274,6 +275,7 @@ fn push(step: Step) {
 
 /// Records what was already done on the spot (no worker).
 pub fn record(what: String, report: Report) {
+    crate::usage::changed(&report);
     let lost = lost(&report);
     push(Step { what, facts: report.facts, lost, tried: false });
 }

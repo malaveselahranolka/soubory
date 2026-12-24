@@ -198,7 +198,12 @@ pub fn across(app: &App, moving: bool) -> Result<(Vec<PathBuf>, PathBuf), &'stat
         return Err(if moving { "Nejdřív vyberte, co chcete přesunout." } else { "Nejdřív vyberte, co chcete kopírovat." });
     }
     let to = app.tabs[k].loc.folder();
-    if app.tab().loc.folder().zip(to).is_some_and(|(a, b)| crate::shell::ops::same(a, b)) {
+    // The rows of an overview lie in its folder; the biggest files lie all over it.
+    let from = match &app.tab().loc {
+        Loc::Usage { dir, files: false } => Some(dir.as_path()),
+        l => l.folder(),
+    };
+    if from.zip(to).is_some_and(|(a, b)| crate::shell::ops::same(a, b)) {
         return Err("Oba panely ukazují stejnou složku.");
     }
     let to = to.ok_or("V druhém panelu není složka, do které by šlo kopírovat.")?;

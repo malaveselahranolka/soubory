@@ -223,7 +223,7 @@ pub fn list(app: &mut App, select: Option<&str>) -> bool {
             Some(c) => Err(std::io::Error::from_raw_os_error(c)),
             None => Ok(entries(n, files)),
         };
-        let old = n.live && u.job.is_none() && u.asked.is_some_and(|a| a.elapsed() > REFRESH);
+        let old = u.job.is_none() && u.asked.is_some_and(|a| if n.live { a.elapsed() > REFRESH } else { !changed_since(a, &dir).is_empty() });
         app.tab_mut().pending_list = Some((key, rows));
         if old && !app.offscreen && !app.hwnd.is_invalid() {
             start(app);
@@ -435,7 +435,7 @@ pub fn index_ready(app: &mut App) {
 }
 
 /// A file operation of fm's ended. What is gone leaves the list now; the numbers follow from the
-/// index in a moment, or from the walked tree, which is told what changed in this folder.
+/// index in a moment, or from the walked tree, which knows where something changed (`changed`).
 /// True: the index is to be asked soon.
 pub fn after_operation(app: &mut App) -> bool {
     let Some((dir, _)) = place(app.tab()) else { return false };
@@ -444,11 +444,7 @@ pub fn after_operation(app: &mut App) -> bool {
     let paths: Vec<PathBuf> = entries(n, false).into_iter().chain(entries(n, true)).filter_map(|e| e.full).collect();
     let work = move || {
         let lost = |p: &PathBuf| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        let gone: HashSet<PathBuf> = if fsys::hung(&dir) { HashSet::new() } else { paths.into_iter().filter(lost).collect() };
-        if !live {
-            follow(&dir, &gone);
-        }
-        gone
+        if fsys::hung(&dir) { HashSet::new() } else { paths.into_iter().filter(lost).collect::<HashSet<PathBuf>>() }
     };
     crate::bg::run(app, work, move |app, gone| {
         let mut done = false;
@@ -498,7 +494,6 @@ pub fn after_rename(app: &mut App, from: &Path, name: &str) {
             if let Some(id) = t.index.lookup(&from.to_string_lossy()) {
                 t.index.rename(id, &name);
             }
-            t.touched.extend(from.parent().map(Path::to_path_buf));
         }
     });
 }
@@ -727,7 +722,8 @@ fn walk(ask: &Ask, s: &Shared) {
         s.send(News { lines: lines.clone(), phase: Phase::Walk { at, seen }, silent, ..Default::default() });
     };
     let tree = if ask.indexed { Tree::walk(&Win32DirSource, &ask.dir, ask, s, false, Some(&sink), &mut on) } else { Tree::walk(&FindSource, &ask.dir, ask, s, false, Some(&sink), &mut on) };
-    let Some(tree) = tree else { return };
+    let Some(mut tree) = tree else { return };
+    tree.follow();
     let Some(u) = tree.usage(&ask.dir, s) else { return };
     let mut trees = TREES.lock().unwrap();
     trees.retain(|t| !under(&t.0, &ask.dir));
@@ -748,8 +744,8 @@ struct Tree {
     links: bool,
     /// Its files the index knows under another name; they count there.
     elsewhere: HashSet<u64>,
-    /// Folders fm changed something in: an undo changes them again.
-    touched: HashSet<PathBuf>,
+    /// What it says was true then; where fm changed something since is listed again (`follow`).
+    asof: Instant,
 }
 
 type Held = Arc<Mutex<Tree>>;
@@ -763,7 +759,37 @@ fn trees_with(p: &Path) -> Vec<Held> {
 
 /// The walked tree that has `dir`, asked about it.
 fn from_tree(dir: &Path, s: &Shared) -> Option<Usage> {
-    trees_with(dir).iter().find_map(|t| t.lock().unwrap_or_else(|e| e.into_inner()).usage(dir, s))
+    trees_with(dir).iter().find_map(|t| {
+        let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+        t.follow();
+        t.usage(dir, s)
+    })
+}
+
+/// The folders fm changed something in, in whichever pane or window, and when last. The index hears
+/// of changes by itself, a walked tree does not.
+static CHANGED: Mutex<std::collections::BTreeMap<PathBuf, Instant>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// An operation of fm's ended: `r` is what it did.
+pub fn changed(r: &crate::shell::ops::Report) {
+    use crate::shell::ops::Fact::*;
+    let facts = r.facts.iter().flat_map(|f| match f {
+        Moved(a, b) => [Some(a), Some(b)],
+        Created(p) | NewDir(p) | DirGone(p) | Recycled(p, _) => [Some(p), None],
+    });
+    let (mut dirs, now) = (CHANGED.lock().unwrap(), Instant::now());
+    let new: Vec<&Path> = facts.flatten().chain(&r.nuked).chain(&r.made).filter_map(|p| p.parent()).collect();
+    TOTALS.lock().unwrap().retain(|p, _| !new.iter().any(|d| under(d, Path::new(p))));
+    dirs.extend(new.into_iter().map(|d| (d.to_path_buf(), now)));
+    // Which files inside a merged folder were replaced nobody says: measured anew.
+    if r.replaced > 0 || r.unsure {
+        TREES.lock().unwrap().retain(|t| !r.made.iter().any(|p| under(p, &t.0)));
+    }
+}
+
+/// Where in `dir` fm changed something after `then`.
+fn changed_since(then: Instant, dir: &Path) -> Vec<PathBuf> {
+    CHANGED.lock().unwrap().iter().filter(|(d, at)| **at > then && under(d, dir)).map(|x| x.0.clone()).collect()
 }
 
 impl Tree {
@@ -778,6 +804,7 @@ impl Tree {
         // nobody asked for (`spare`) rests half of the time. Not Windows' background priority: on a
         // busy disk that waits up to seconds for every folder, and WinSxS would take for ever.
         let duty = if spare { 50 } else { 100 };
+        let asof = Instant::now();
         let opts = WalkOptions { threads: 2, progress_interval: Duration::from_millis(250), duty, all: true, ..Default::default() };
         let mut last = (0, Instant::now());
         let path = root.to_string_lossy();
@@ -809,7 +836,31 @@ impl Tree {
             }
         }
         let denied = report.denied.into_iter().chain(report.failed).map(|f| f.rel_path).collect();
-        Some(Tree { root: root.to_path_buf(), index, denied, links, elsewhere, touched: HashSet::new() })
+        Some(Tree { root: root.to_path_buf(), index, denied, links, elsewhere, asof })
+    }
+
+    /// Lists again the folders fm changed something in.
+    fn follow(&mut self) {
+        let now = Instant::now();
+        for d in changed_since(self.asof, &self.root) {
+            let Some(at) = self.index.lookup(&d.to_string_lossy()).filter(|_| !fsys::hung(&d)) else { continue };
+            let Ok(there) = fsys::list_dir(&d, true) else { continue };
+            let names: HashSet<&str> = there.iter().map(|e| e.name.as_str()).collect();
+            let gone: Vec<u32> = self.index.children(at).filter(|&c| !names.contains(self.index.name(c))).collect();
+            gone.into_iter().for_each(|c| self.index.remove(c));
+            for e in &there {
+                let p = d.join(&e.name);
+                match self.index.lookup(&p.to_string_lossy()) {
+                    None => graft(&mut self.index, at, &p, e),
+                    Some(id) if !e.is_dir => {
+                        let was = self.index.meta(id);
+                        self.index.update_meta(id, fm_index::Meta { size: e.size, mtime: e.modified as i64, ..was });
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        self.asof = now;
     }
 
     /// None when the walk did not get into `dir`, or stopped.
@@ -828,32 +879,6 @@ impl Tree {
 }
 
 const LINKED: u32 = fm_fs::attrs::REPARSE_POINT;
-
-/// fm changed something, in `dir` or where `gone` was or where it did before: the walked trees that
-/// have it follow.
-fn follow(dir: &Path, gone: &HashSet<PathBuf>) {
-    if fsys::hung(dir) {
-        return;
-    }
-    for t in trees_with(dir) {
-        let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
-        for g in gone {
-            if let Some(id) = t.index.lookup(&g.to_string_lossy()) {
-                t.index.remove(id);
-            }
-        }
-        t.touched.extend(gone.iter().filter_map(|g| g.parent()).map(Path::to_path_buf));
-        for d in t.touched.iter().cloned().chain([dir.to_path_buf()]).collect::<HashSet<_>>() {
-            let Some(at) = t.index.lookup(&d.to_string_lossy()) else { continue };
-            for e in &fsys::list_dir(&d, true).unwrap_or_default() {
-                let p = d.join(&e.name);
-                if t.index.lookup(&p.to_string_lossy()).is_none() {
-                    graft(&mut t.index, at, &p, e);
-                }
-            }
-        }
-    }
-}
 
 /// A new item with everything below it.
 fn graft(to: &mut Index, at: u32, p: &Path, e: &Entry) {
@@ -1672,9 +1697,14 @@ mod tests {
         let d = Dir::new("ops");
         d.file(r"a\x.bin", 5000).file("b.txt", 3000).file("c.txt", 1000);
         let mut app = window(over(&d.0));
+        // An operation that deleted, moved or made this.
+        let did = |app: &mut App, paths: &[&str]| {
+            changed(&crate::shell::ops::Report { nuked: paths.iter().map(|p| d.0.join(p)).collect(), ..Default::default() });
+            after_operation(app);
+        };
         std::fs::remove_file(d.0.join("b.txt")).unwrap();
         d.file(r"novy\n.bin", 9000);
-        after_operation(&mut app);
+        did(&mut app, &["b.txt", "novy"]);
         assert_eq!(rows(&app).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["novy", "a", "c.txt"]);
         assert_eq!(total(app.tab()).bytes, 15_000);
         std::fs::rename(d.0.join("c.txt"), d.0.join("d.txt")).unwrap();
@@ -1685,10 +1715,10 @@ mod tests {
         let deep = d.0.join(r"novy\n.bin");
         std::fs::rename(&deep, d.0.join("n.stranou")).unwrap();
         set_files(&mut app, true);
-        after_operation(&mut app);
+        did(&mut app, &[r"novy\n.bin", "n.stranou"]);
         assert!(app.tab().entries.iter().all(|e| e.name != "n.bin"));
         std::fs::rename(d.0.join("n.stranou"), &deep).unwrap();
-        after_operation(&mut app);
+        did(&mut app, &["n.stranou", r"novy\n.bin"]);
         assert_eq!((rows(&app)[0].0.as_str(), rows(&app).len()), ("n.bin", 3));
         set_files(&mut app, false);
         // Measured anew on F5.

@@ -76,6 +76,8 @@ mod undo;
 mod usage;
 mod theme;
 mod thumbs;
+#[cfg(test)]
+mod together;
 mod viewmenu;
 mod viewstore;
 mod views;
