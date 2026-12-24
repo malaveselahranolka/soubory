@@ -559,10 +559,12 @@ fn a_bin_without_a_folder_for_each_user_gives_names_too() {
         bins.push(bin);
     }
     assert!(crate::archive::twins(&bins).unwrap().contains("„smlouva.txt“"));
+    let was = b.tree();
     transfer(HWND::default(), bins, b.p("cil"), true, nothing_after());
     let out = ["cil/", "cil/smlouva (2).txt=dva", "cil/smlouva.txt=jedna"];
     assert_eq!(b.tree()[3..], out);
-    b.undo();
+    // Here it is no bin of Windows': the files go back into it, and their notes are still there.
+    assert_eq!((b.undo().as_str(), b.tree()), ("Vráceno: přesun z koše", was));
     b.redo();
     assert_eq!(b.tree()[3..], out);
 }
