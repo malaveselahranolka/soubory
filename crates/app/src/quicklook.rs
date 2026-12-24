@@ -202,6 +202,7 @@ impl Ql {
 pub fn restyle(app: &App) {
     with_ql(|ql| {
         ql.theme = app.theme.clone();
+        ql.view.forget_bitmap();
         let s = crate::win::scale_of(ql.hwnd, None);
         if ql.scale != s {
             ql.scale = s;
@@ -243,7 +244,8 @@ pub fn close_on(root: &str) {
 
 /// `--dev-keys`, after "ql:": a key with its modifiers ("ctrl+end", "tab"), a size ("900x700"),
 /// "click:X:Y", "drag:X:Y:X2:Y2", "move:X:Y" and "wheel:X:Y:NOTCHES[:ctrl]" in DIPs, "place": the
-/// parts, the focus and how far it is scrolled; anything else: what it shows.
+/// parts, the focus and how far it is scrolled, "lost": the graphics device is; anything else:
+/// what it shows.
 pub fn dev(what: &str) -> String {
     let Some((h, scale, state)) = with_ql(|ql| (ql.hwnd, ql.scale, format!("{} {} of {}: {}", ql.entry.name, ql.index.0, ql.index.1, ql.view.state()))) else { return "closed".into() };
     if what == "place" {
@@ -252,6 +254,13 @@ pub fn dev(what: &str) -> String {
             format!("focus {:?} hover {:?} {} | {bar:?} | „{}“", ql.focused(), ql.hover, ql.view.dev(), middle_text(ql))
         })
         .unwrap_or_default();
+    }
+    if what == "lost" {
+        with_ql(|ql| {
+            ql.drop_target();
+            ql.invalidate();
+        });
+        return String::new();
     }
     let key = match what {
         "top" | "start" => "ctrl+home",
@@ -643,7 +652,7 @@ pub fn render(app: &mut App, out: &std::path::Path, file: &std::path::Path, keys
     let entry = fsys::entry_of(file).ok_or_else(windows::core::Error::from_thread)?;
     let mut ql = Ql::new(HWND::default(), Gfx::new()?, entry, app.theme.clone());
     (ql.size, ql.scale, ql.index, ql.path) = ((app.w, app.h), app.scale, (3, 12), file.to_path_buf());
-    ql.own = crate::paint::own_icon(app, &ql.entry);
+    ql.own = crate::fileicons::own_in(&mut app.icons, &ql.entry, file.parent().unwrap_or(file), false);
     ql.view.show(file, &ql.entry);
     let (g, t) = (Gfx::new()?, app.theme.clone());
     // Where things are is known after a frame.

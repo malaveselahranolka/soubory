@@ -69,7 +69,8 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 |---|---|
 | Unified toolbar, sidebar on Mica, path bar, status bar | 🔶 |
 | Column and gallery views | 🔶 |
-| Quick Look (Space): images, text, PDF/Office via preview handlers; a stuck file or handler never stops fm; files from the internet are not given to a handler; arrows go in the folder's order | ✅ (harness; Office not) |
+| Quick Look (Space): images, text (the first 8 MB of a long one, and it says so), PDF/Office via preview handlers; scroll bars, enlarging of pages, links; what cannot be shown says why; a stuck file or handler never stops fm; files from the internet are not given to a handler; arrows go in the folder's order | ✅ (harness; Office not) |
+| A previewed file can be renamed, moved, deleted and undone: the preview lets go of it and comes back | ✅ (tests with a handler that holds it; the installed ones did not) |
 | Get Info (Ctrl+I) | 🔶 (Windows Properties) |
 | Colour tags, tag dots, tag sidebar, tag by dropping on a tag | ✅ |
 | fm's own icons (Phosphor, MIT): type-coloured glyphs and tinted pages for every ordinary file type, amber folders with emblems on known folders; the shell keeps programs, shortcuts, custom folders, drives and thumbnails. Sidebar with drive fill bars, tag dots, Koš at the bottom | ✅ (unit tests, offscreen renders at 100/125/150 % in light, dark, high contrast; UIA test; sidebar click and tag drop through the dev hooks) |
@@ -109,7 +110,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | F3, Ctrl+F, Ctrl+E; Ctrl+Shift+F | Search; search starting in the other scope than last time |
 | F6, Shift+F6 | Items (with two panes the left ones, then the right ones) → address → sidebar → search and back |
 | Ctrl+Shift+D; Ctrl+Shift+K, Ctrl+Shift+M | Opens a second pane, closes the one not in use; copies, moves the selection to the other pane |
-| Tab, Shift+Tab | Round every part of the window: items (of both panes), path bar, progress of file operations and its open panel, sidebar, toolbar, search, tabs, the place's bar, column headers, the line between two panes (← and → move it, Home halves) (`focus.rs`). Arrows, Home and End move inside a part, Enter or Space presses, the Menu key opens its menu, Esc returns to the items; Delete, F2, Enter with Ctrl, Shift or Alt and the page keys leave the items alone there |
+| Tab, Shift+Tab | Round every part of the window: items (of both panes), path bar, progress of file operations and its open panel, sidebar, toolbar, search, tabs, the place's bar, column headers, the line between two panes (← and → move it, Home halves), the preview pane's content (arrows, page keys, Home and End scroll it) and its links (`focus.rs`). Arrows, Home and End move inside a part, Enter or Space presses, the Menu key opens its menu, Esc returns to the items; Delete, F2, Enter with Ctrl, Shift or Alt and the page keys leave the items alone there |
 | Esc, one step at a time | Closes the panel of file operations; leaves the search; closes a picker; takes back Ctrl+X; leaves full screen; clears the selection |
 | F5, Ctrl+R | Refresh; a drive that failed is asked again |
 | F11 | Full screen |
@@ -119,6 +120,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | Alt+P, Ctrl+Shift+P; Ctrl+Shift+S (Ctrl+/ where the keyboard has it) | Preview pane; sidebar |
 | Ctrl with + and −, also on the number pad | Icon size. On a Czech keyboard + is the 1 key, which stays Ctrl+1: use the number pad |
 | Space; Ctrl+Space | Quick Look; adds or takes the focused item |
+| In Quick Look | Arrows, Home, End: other files. Page Up, Page Down, Ctrl+Home, Ctrl+End: the content. Ctrl with +, − and 0: pages larger, smaller, to the width (on a Czech keyboard the + key too). Tab goes round the content, its links and the buttons; on the content the arrows scroll, Enter or Space presses the rest. Esc leaves that, then closes, Space closes, Enter opens the file |
 | Ctrl+K; Ctrl+, | Command palette; settings |
 | Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Ctrl+C, X, V, A; Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
 
@@ -127,7 +129,7 @@ From the search and address fields every shortcut works that does not edit text.
 ## Not verified
 - By hand: real drags from Explorer, the desktop and a browser; the Mica look on the user's machine; idle CPU over hours.
 - Two panes by hand: real drags from one to the other with Ctrl and Shift, and from another program into the one not in use (the harness drives fm's own drop target).
-- Screen readers: the UI Automation tree (two panes with the line between them, toolbar buttons, sidebar places, tabs and their list, column headers with their sort, group headers that expand and collapse, items with Select / Open / Scroll into view, search and place bars, suggestions, path, preview pane, status bar, the progress of file operations and its panel, sheets, palette, scrolling; focus also outside the list, selection, structure and notification events) passes `scripts/dev/uia-test.ps1` in list, icons, tiles and columns, but nobody has used Narrator or NVDA with it. Not exposed yet: the column view's other columns, and events while something scrolls.
+- Screen readers: the UI Automation tree (two panes with the line between them, toolbar buttons, sidebar places, tabs and their list, column headers with their sort, group headers that expand and collapse, items with Select / Open / Scroll into view, search and place bars, suggestions, path, preview pane with its text and links, Quick Look, status bar, the progress of file operations and its panel, sheets, palette, scrolling; focus also outside the list, selection, structure and notification events) passes `scripts/dev/uia-test.ps1` in list, icons, tiles and columns, but nobody has used Narrator or NVDA with it. Not exposed yet: the column view's other columns, and events while something scrolls.
 - The switch to fm on the real account (the user's own run of the scripts): Win+E, double-clicked drives, the desktop's This PC and Recycle Bin icons, "Show in folder" when no fm window shows that folder yet, the watcher replacing a window an app opened with `explorer.exe`, "Otevřít v Průzkumníkovi" opening Explorer rather than coming back to fm, the index saved at logoff.
 - Hardware and services nobody had at hand: ejecting a real drive, phones, a NAS or a server that is off, a locked BitLocker drive, cloud files that are only online, sleep and resume, a second monitor with another scale.
 - "Co zabírá místo" on real things: a whole C:, a stick pulled out while it is measured (its drive leaving is covered by unit tests and by a pretended drive), a network share, OneDrive files that are only online, a drive with compressed or sparse files (sizes are the files' lengths, as elsewhere in fm).

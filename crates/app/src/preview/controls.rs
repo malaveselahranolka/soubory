@@ -179,6 +179,14 @@ impl Preview {
         }
     }
 
+    /// The window goes out of sight.
+    #[allow(dead_code)] // For the player: win.rs asks for it on minimising.
+    pub fn pause(&mut self) {
+        if let Some(q) = &mut self.player {
+            q.pause();
+        }
+    }
+
     pub(super) fn play(&mut self, after: Duration) {
         let Some(job) = self.job(Way::Player) else { return };
         let mut p = Player::new(job, self.window, after);

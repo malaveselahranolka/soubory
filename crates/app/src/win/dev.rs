@@ -1,6 +1,6 @@
 //! Steps of `--dev-keys` for the address, search and tabs (scripts/dev): keys and text go to the
 //! field that has the focus in this thread, clicks through the window's own mouse handlers.
-//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `free?`, `objects`, `dpi:144[:same]`.
+//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `lost`, `look:glass:dark`, `free?`, `objects`, `dpi:144[:same]`.
 use super::*;
 
 fn key_named(k: &str) -> Option<VIRTUAL_KEY> {
@@ -60,6 +60,17 @@ pub fn press(to: HWND, keys: &str) -> bool {
     true
 }
 
+/// `--dev-look glass,dark` and the step `look:glass:dark`.
+pub(super) fn look(app: &mut App, l: &str) {
+    use crate::theme::{Clarity, Look, Shade};
+    let has = |s: &str| l.split([',', ':']).any(|x| x == s);
+    crate::prefs::change(app, |p| {
+        p.style.look = if has("glass") { Look::Glass } else { Look::Classic };
+        p.style.shade = if has("dark") { Shade::Dark } else if has("light") { Shade::Light } else { Shade::System };
+        p.style.clarity = if has("calm") { Clarity::Calm } else if has("clear") { Clarity::Clear } else { Clarity::Balanced };
+    });
+}
+
 /// True when the step was one of these.
 pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     // Negative: from the right or the bottom edge.
@@ -110,6 +121,12 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             let _ = unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None) };
             *log += &format!("free shown {:?} free {}\n", crate::facts::free_in(d).map(crate::fsys::format_size), crate::fsys::format_size(free));
         }
+    } else if let Some(l) = step.strip_prefix("look:") {
+        look(app, l);
+    } else if step == "lost" {
+        // The graphics device is gone while a file is previewed.
+        drop_device(app);
+        app.invalidate();
     } else if step == "overview" {
         crate::usage::toggle(app);
     } else if step == "usage" {
