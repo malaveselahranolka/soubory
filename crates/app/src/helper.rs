@@ -8,7 +8,7 @@
 //! that was closed is ended, never asked again. Its value could already name another file.
 //!
 //! Everything here is for worker threads. This file uses nothing of fm: tests/helper.rs includes it.
-#![allow(dead_code)] // The previews of documents, media and archives use the rest.
+#![allow(dead_code)] // The tests that include this file each use only a part of it.
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::mem::ManuallyDrop;

@@ -47,7 +47,7 @@ mod markdown;
 mod paint;
 mod panes;
 mod pdf;
-#[allow(dead_code)] // The player's icons and those for turning a picture come before their use.
+#[allow(dead_code)] // The icons for turning a picture come before their use.
 mod phosphor;
 mod placebar;
 mod pick;

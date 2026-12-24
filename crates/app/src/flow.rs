@@ -20,7 +20,6 @@ pub struct Doc {
     pub links: Vec<String>,
 }
 
-#[allow(dead_code)] // Pages come with the documents.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Piece {
     Text(Para),
