@@ -472,7 +472,8 @@ pub fn press(app: &mut App, x: f32, y: f32) -> bool {
     if !over(app, x, y) {
         return true;
     }
-    if !crate::win::commit_rename(app, false) {
+    // The disk can refuse a name too; it has its field again then.
+    if !crate::win::commit_rename(app, false) || crate::win::renaming(app) {
         return false;
     }
     activate(app);
