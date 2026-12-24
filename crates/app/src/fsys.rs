@@ -290,12 +290,13 @@ pub fn entries_kept(paths: Vec<PathBuf>) -> Vec<Entry> {
     seen_of(paths).into_iter().map(|(p, s)| if let Some(Seen::There(e)) = s { e } else { Entry { sized: true, ..bare_entry(&p) } }).collect()
 }
 
+/// Drives and shares being asked, since when: a dead server is not asked by a second thread meanwhile.
+static ASKING: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
 /// What is known of each path after the wait.
 fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
     const ANSWER_FOR: Duration = Duration::from_secs(2);
     static LAST: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
-    // Drives and shares being asked: a dead server is not asked by a second thread meanwhile.
-    static ASKING: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for p in &paths {
         groups.entry(root_key(p).unwrap_or_default()).or_default().push(p.clone());
@@ -303,15 +304,29 @@ fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let late = Arc::new(Mutex::new(false));
     for (key, group) in groups {
-        {
+        // Another list asks there now: this one after it, unless that one waits for a dead server.
+        // Then what was known last has to do.
+        let free = |key: &String| {
             let mut asking = ASKING.lock().unwrap();
-            if asking.contains(&key) {
-                continue;
+            let since = asking.iter().find(|a| a.0 == *key).map(|a| a.1);
+            if since.is_none() {
+                asking.push((key.clone(), Instant::now()));
             }
-            asking.push(key.clone());
+            since
+        };
+        let mut taken = free(&key);
+        if taken.is_some_and(|t| t.elapsed() >= ANSWER_FOR) {
+            continue;
         }
         let (tx, late) = (tx.clone(), late.clone());
         std::thread::spawn(move || {
+            while let Some(since) = taken {
+                if since.elapsed() >= ANSWER_FOR {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                taken = free(&key);
+            }
             let mut news = false;
             for p in group {
                 let seen = see(&p);
@@ -325,7 +340,7 @@ fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
                 news = true;
                 last.insert(p, seen);
             }
-            ASKING.lock().unwrap().retain(|k| *k != key);
+            ASKING.lock().unwrap().retain(|a| a.0 != key);
             // Done and "too late" are told apart under one lock, so no news falls in between.
             let too_late = late.lock().unwrap();
             drop(tx);
@@ -2188,6 +2203,27 @@ mod tests {
         assert_eq!(names, [("b.txt", 3), ("nabídka.pdf", 0), ("a.txt", 1)]);
         assert_eq!(v[1].full.as_deref(), Some(far.as_path()));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two lists ask the same drive at once (the shelf in two windows): the second one asks after the
+    /// first and gets its own answers. One that does not answer is not waited for again.
+    #[test]
+    fn a_drive_asked_by_another_list_is_asked_after_it() {
+        let f = std::env::temp_dir().join(format!("fm-asked-{}.txt", std::process::id()));
+        std::fs::write(&f, "x").unwrap();
+        let key = root_key(&f).unwrap();
+        ASKING.lock().unwrap().push((key.clone(), Instant::now()));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            ASKING.lock().unwrap().retain(|a| a.0 != key);
+        });
+        assert!(!entries_kept(vec![f.clone()])[0].missing());
+        std::fs::remove_file(&f).unwrap();
+        ASKING.lock().unwrap().push((r"Q:\".into(), Instant::now() - Duration::from_secs(60)));
+        let t = Instant::now();
+        assert!(entries_kept(vec![PathBuf::from(r"Q:\nic\a.txt")])[0].missing());
+        assert!(t.elapsed() < Duration::from_millis(1500));
+        ASKING.lock().unwrap().retain(|a| a.0 != r"Q:\");
     }
 
     /// A folder whose desktop.ini names it: shown and sorted by that name, opened by its own.
