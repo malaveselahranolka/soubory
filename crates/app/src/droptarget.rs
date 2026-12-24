@@ -775,7 +775,7 @@ fn takes_drops(p: &Path) -> bool {
 /// What is under (x, y): the hit, what a drop there does, and what to highlight (`true` = the
 /// whole folder view rather than one item).
 fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
-    // Where a drop onto `loc` goes.
+    // Where a drop onto `loc` goes. The shelf will take files; duplicates and „Domů“ never do.
     let into = |loc: &Loc| match loc {
         Loc::Folder(p) => Want::Path(p.clone()),
         Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id) => Want::Bin,
@@ -818,7 +818,8 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
                 return if e.is_dir { (h, Want::Shell(id.clone()), Some((app.item_rect(i), false))) } else { here() };
             }
             let p = t.path_of(i);
-            if e.is_dir || takes_drops(&p) {
+            // A place that only shows its files gives nothing to them either (an archive would change).
+            if e.is_dir || takes_drops(&p) && !t.loc.only_shows() {
                 (h, if e.is_dir { Want::Path(p) } else { Want::Item(p) }, Some((app.item_rect(i), false)))
             } else {
                 here()

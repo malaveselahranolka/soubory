@@ -35,6 +35,13 @@ pub(super) fn before(m: HMENU) {
     });
 }
 
+/// Tests open no menu: it is only written down.
+#[cfg(test)]
+pub(super) fn written(m: HMENU) -> bool {
+    LOG.with(|l| dump(m, 0, None, &mut 0, &mut l.borrow_mut()));
+    true
+}
+
 /// What the menu answered: `r`, or the entry the script chose.
 pub(super) fn after(r: u32) -> u32 {
     ARMED.with(|a| a.borrow_mut().take()).map_or(r, |a| a.id)

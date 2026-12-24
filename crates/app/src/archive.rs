@@ -66,6 +66,9 @@ fn pack_dir(loc: &Loc, paths: &[PathBuf]) -> Option<PathBuf> {
 
 /// Packs the selection into a new ZIP (`pack_dir`); its rename starts when it is done.
 pub fn pack(app: &mut App) {
+    if app.refuses() {
+        return;
+    }
     // The palette offers it everywhere.
     let Some(paths) = shellns::selected_files(app).filter(|_| app.pick.is_none()) else {
         return app.fail("Nejdřív vyberte soubory nebo složky.");

@@ -258,6 +258,8 @@ pub(super) fn run_shell(app: &mut App, s: &Shown, id: u32, dir: Option<PathBuf>,
 pub(super) const OWN_ITEM: &[&str] = &[
     "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "cut", "copy", "delete", "rename", "properties", "copyaspath",
     "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "extract", "windows.modernshare",
+    // Windows' own that change the file: left out only where the items are only shown (CHANGES).
+    "rotate90", "rotate270",
 ];
 /// In "Tento počítač" and in a shell place (a phone, a ZIP) the shell says what its items can do.
 /// The first is fm's own only for what has a path ("Vlastnosti" of a drive).
@@ -268,6 +270,10 @@ const OWN_FOLDER: &[&str] = &[
     // Terminal's "Otevřít v Terminálu".
     "{9f156763-7844-4dc4-b2b1-901f640f5155}",
 ];
+
+/// The rows of the item menu that change the items or make files beside them: not offered where
+/// they are only shown (Loc::only_shows). Whoever adds such a row adds it here.
+const CHANGES: [u32; 6] = [C_CUT, C_PANE_MOVE, C_RENAME, C_DELETE, C_UNPACK, C_PACK];
 
 /// Right-click on items: fm's own entries at once, then what the shell and its extensions add.
 pub fn item_menu(app: &mut App, pt: POINT) {
@@ -287,7 +293,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         Sel::Ids(_) => Vec::new(),
     };
     // Files and folders on a disk; drives in "Tento počítač" cannot be copied, moved or deleted.
-    let files = !paths.is_empty() && !matches!(t.loc, Loc::Computer);
+    let files = crate::shellns::selected_files(app).is_some();
     // Nothing to ask the shell about.
     if n == 1 && !files && paths.first().is_some_and(|p| crate::devices::gone(p).is_some()) {
         return place_menu(app, Loc::Folder(paths[0].clone()), false, Some(0), pt);
@@ -384,9 +390,15 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             sep(m);
             append(m, C_PROPS, "Vlastnosti\tAlt+Enter", false, !hung);
         }
+        let shows = t.loc.only_shows();
+        if shows {
+            for id in CHANGES {
+                let _ = DeleteMenu(m, id, MF_BYCOMMAND);
+            }
+        }
         tidy_separators(m);
         let flags = CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU | if shift { CMF_EXTENDEDVERBS } else { 0 };
-        let without = if files { OWN_ITEM } else { &OWN_SHELL[paths.is_empty() as usize..] };
+        let without = if files { &OWN_ITEM[..OWN_ITEM.len() - 2 * !shows as usize] } else { &OWN_SHELL[paths.is_empty() as usize..] };
         let slots = if hung {
             Vec::new()
         } else {
@@ -760,7 +772,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
             append(m, C_USAGE_BUTTON, b, false, true);
         }
         if app.tab().loc.dir_shown().is_some_and(|p| crate::usage::offered(app, p)) {
-            append(m, C_USAGE, "Co zabírá místo", !in_folder, true);
+            append(m, C_USAGE, "Co zabírá místo", matches!(app.tab().loc, Loc::Usage { .. }), true);
         }
         append(m, crate::viewmenu::C_UP, "Nahoru\tAlt+↑", false, app.can_up());
         append(m, C_GOTO, "Přejít na složku…\tCtrl+L", false, true);

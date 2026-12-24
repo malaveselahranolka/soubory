@@ -633,6 +633,191 @@ fn known_folders_have_a_menu_and_can_be_a_destination() {
     }
 }
 
+/// The two places that only show their files, and the shelf, which does not, with the same rows:
+/// two files and a folder of the bench, and a drive.
+impl Bench {
+    fn shown_in(&mut self, loc: Loc) {
+        let t = self.app.tab_mut();
+        t.loc = loc;
+        crate::viewstore::enter(t, false);
+        let mut rows = fsys::entries_of(vec![self.p("one/a.txt"), self.p("two/b.jpg"), self.p("sub")]);
+        rows.push(fsys::Entry { name: "Data (Q:)".into(), full: Some(r"Q:\".into()), ..rows[2].clone() });
+        self.app.fill(rows);
+    }
+    /// Exactly these rows are selected, and there are no notes.
+    fn pick(&mut self, names: &[&str]) {
+        self.note();
+        let t = self.app.tab_mut();
+        t.sel.clear();
+        let rows: Vec<usize> = names.iter().map(|n| t.entries.iter().position(|e| e.name == *n).unwrap()).collect();
+        t.sel.set_many(rows, &[]);
+    }
+}
+
+const FILES: [&str; 2] = ["a.txt", "b.jpg"];
+
+fn doors_bench(tag: &str) -> (Bench, [Loc; 2]) {
+    let mut b = Bench::new(tag);
+    b.w("one/a.txt", "a");
+    b.w("two/b.jpg", "b");
+    b.w("sub/in.txt", "in");
+    let places = [Loc::Duplicates(b.root.clone()), Loc::Home];
+    b.shown_in(places[0].clone());
+    (b, places)
+}
+
+/// A command given at both places on the files, on one file and on the folder says why it does
+/// nothing, and does nothing.
+fn refused(tag: &str, command: impl Fn(&mut App)) {
+    let (mut b, places) = doors_bench(tag);
+    let before = b.tree();
+    for loc in places {
+        b.shown_in(loc.clone());
+        for picked in [&FILES[..], &FILES[..1], &["sub"], &["sub", "a.txt"]] {
+            b.pick(picked);
+            command(&mut b.app);
+            assert_eq!(b.note(), loc.refusal().unwrap(), "{loc:?} {picked:?}");
+        }
+    }
+    assert_eq!(b.tree(), before);
+    assert_eq!((crate::undo::next(true), b.app.batch.is_none()), (None, true));
+}
+
+#[test]
+fn door_cut() {
+    refused("door-cut", |app| verb_on_selection(app, "cut"));
+}
+
+#[test]
+fn door_rename() {
+    // What a field already open does at its end: win/edits.rs.
+    refused("door-rename", crate::win::begin_rename);
+}
+
+#[test]
+fn door_batch() {
+    refused("door-batch", crate::batch::open);
+    // The shelf lists files as Nedávné does: there the sheet opens.
+    let (mut b, _) = doors_bench("door-batch2");
+    b.shown_in(Loc::Shelf);
+    b.pick(&FILES);
+    crate::batch::open(&mut b.app);
+    assert_eq!(b.app.batch.take().map(|s| s.items.len()), Some(2));
+}
+
+#[test]
+fn door_new_folder_with_selection() {
+    refused("door-group", new_folder_with_selection);
+}
+
+#[test]
+fn door_pack() {
+    refused("door-pack", crate::archive::pack);
+}
+
+#[test]
+fn door_delete() {
+    refused("door-delete", |app| {
+        // Duplicates have a door of their own, for what is ticked; it is not here yet.
+        for (permanent, says) in [(false, "Nejdřív označte, co se má přesunout do koše (Insert)."), (true, "Odsud jdou soubory jen do koše.")] {
+            delete(app, permanent);
+            if matches!(app.tab().loc, Loc::Duplicates(_)) {
+                assert_eq!(app.status_note.take().unwrap().text, says);
+                app.refuses();
+            }
+        }
+    });
+    // Neither key touches a file on the shelf.
+    let (mut b, _) = doors_bench("door-delete2");
+    let before = b.tree();
+    b.shown_in(Loc::Shelf);
+    b.pick(&["a.txt", "sub"]);
+    delete(&mut b.app, false);
+    assert_eq!(b.note(), "");
+    delete(&mut b.app, true);
+    assert!(b.note().starts_with("Klávesy Shift+Delete tu nic neodstraňují."));
+    assert_eq!((b.tree(), crate::undo::next(true)), (before, None));
+}
+
+/// Moving to the other pane is refused, copying there is not.
+#[test]
+fn door_other_pane() {
+    let (mut b, places) = doors_bench("door-pane");
+    let dst = b.p("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    crate::panes::open(&mut b.app, Loc::Folder(dst));
+    let before = b.tree();
+    for loc in places {
+        b.shown_in(loc.clone());
+        b.pick(&FILES);
+        crate::panes::send(&mut b.app, true);
+        assert_eq!((b.note(), b.tree()), (loc.refusal().unwrap().to_string(), before.clone()));
+        assert_eq!(crate::panes::across(&b.app, false), Ok((vec![b.p("one/a.txt"), b.p("two/b.jpg")], b.p("dst"))));
+    }
+    b.pick(&["Data (Q:)"]);
+    assert_eq!(crate::panes::across(&b.app, false), Err("Tyto položky nejsou soubory na disku."), "a drive in Domů");
+    b.shown_in(Loc::Shelf);
+    b.pick(&FILES);
+    crate::panes::send(&mut b.app, true);
+    assert_eq!(b.tree(), ["dst/", "dst/a.txt=a", "dst/b.jpg=b", "one/", "sub/", "sub/in.txt=in", "two/"], "{}", b.note());
+}
+
+/// Files go out as a copy or a link, never as a move; with a folder or a drive only as a link.
+#[test]
+fn door_drag_out() {
+    let (mut b, places) = doors_bench("door-drag");
+    let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    for loc in places.into_iter().chain([Loc::Shelf]) {
+        b.shown_in(loc.clone());
+        for (picked, only) in [(&FILES[..], DROPEFFECT_COPY | DROPEFFECT_LINK), (&["sub"], DROPEFFECT_LINK), (&["a.txt", "Data (Q:)"], DROPEFFECT_LINK)] {
+            b.pick(picked);
+            assert_eq!(crate::shell::drag_effects(&b.app), if loc == Loc::Shelf { all } else { only }, "{loc:?} {picked:?}");
+        }
+    }
+}
+
+/// A drive in „Domů“ is no file for the commands that take files, alone or among them.
+#[test]
+fn door_selected_files() {
+    let (mut b, _) = doors_bench("door-files");
+    b.shown_in(Loc::Home);
+    for loc in [Loc::Home, Loc::Computer] {
+        b.app.tab_mut().loc = loc.clone();
+        for (picked, n) in [(&["a.txt", "sub"][..], Some(2)), (&["Data (Q:)"], None), (&["a.txt", "Data (Q:)"], None)] {
+            b.pick(picked);
+            assert_eq!(crate::shellns::selected_files(&b.app).map(|f| f.len()), n.filter(|_| loc == Loc::Home), "{loc:?} {picked:?}");
+        }
+    }
+}
+
+/// The menu of files has no row that changes them, or makes something beside them; the rest is there.
+#[test]
+fn door_item_menu() {
+    let (mut b, places) = doors_bench("door-menu");
+    let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
+    let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];
+    b.w("one/c.zip", "");
+    let other = b.p("sub");
+    crate::panes::open(&mut b.app, Loc::Folder(other));
+    let menu = |b: &mut Bench, loc: Loc| {
+        b.shown_in(loc);
+        let row = fsys::entries_of(vec![b.p("one/c.zip")]);
+        b.app.fill(row);
+        b.pick(&["c.zip"]);
+        crate::shell::menudev::log();
+        item_menu(&mut b.app, POINT::default());
+        let log = crate::shell::menudev::log();
+        let has = |name: &&&str| log.lines().any(|l| l.strip_prefix(**name).is_some_and(|r| r.starts_with(" | ") || r.starts_with(" [")));
+        (changes.iter().filter(has).count(), stays.iter().filter(has).count(), log.clone())
+    };
+    let (n, m, log) = menu(&mut b, Loc::Shelf);
+    assert_eq!((n, m), (changes.len(), stays.len()), "{log}");
+    for loc in places {
+        let (n, m, log) = menu(&mut b, loc.clone());
+        assert_eq!((n, m), (0, stays.len()), "{loc:?}\n{log}");
+    }
+}
+
 /// What of a cut stays on the clipboard comes from the operation's own report: the disk it was on
 /// may be slow or gone.
 #[test]

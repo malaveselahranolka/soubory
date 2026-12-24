@@ -87,7 +87,16 @@ pub fn select_made(dir: PathBuf, since: Instant) -> impl FnOnce(Option<&mut App>
 /// Deletes the selection to the Recycle Bin (or permanently with Shift), on a worker thread with
 /// the shell's own progress and confirmation UI.
 pub fn delete(app: &mut App, permanent: bool) {
-    if crate::shellns::command(app, "delete") {
+    match (&app.tab().loc, permanent) {
+        // Only what is ticked goes, through a door of its own that keeps one copy.
+        (Loc::Duplicates(_), false) => return app.fail("Nejdřív označte, co se má přesunout do koše (Insert)."),
+        (Loc::Duplicates(_), true) => return app.fail("Odsud jdou soubory jen do koše."),
+        // The key takes things off the shelf and never touches the file. (There is no shelf yet.)
+        (Loc::Shelf, false) => return,
+        (Loc::Shelf, true) => return app.fail("Klávesy Shift+Delete tu nic neodstraňují. Soubor smažete příkazem Přesunout do koše v nabídce."),
+        _ => {}
+    }
+    if app.refuses() || crate::shellns::command(app, "delete") {
         return;
     }
     let paths = app.tab().selected_paths();
@@ -284,6 +293,9 @@ pub fn make_dir(p: &Path) -> std::io::Result<()> {
 /// Finder's "New Folder with Selection": creates a folder and moves the selection into it. Its
 /// name is asked for once everything is inside.
 pub fn new_folder_with_selection(app: &mut App) {
+    if app.refuses() {
+        return;
+    }
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         app.fail("Tady nelze vytvořit složku.");
         return;

@@ -219,7 +219,7 @@ pub(crate) fn copy_ends(me: u32) -> Option<u32> {
 
 /// Copy ("copy") or cut ("cut") the selection, wherever its items live.
 pub fn verb_on_selection(app: &mut App, verb: &'static str) {
-    if app.offscreen || crate::shellns::command(app, verb) {
+    if verb == "cut" && app.refuses() || app.offscreen || crate::shellns::command(app, verb) {
         return;
     }
     let paths = app.tab().selected_paths();

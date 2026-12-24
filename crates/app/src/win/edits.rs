@@ -570,6 +570,9 @@ pub fn expand_env(s: &str) -> String {
 }
 
 pub fn begin_rename(app: &mut App) {
+    if app.refuses() {
+        return;
+    }
     if app.tab().sel.count() > 1 {
         crate::batch::open(app);
         return;
@@ -672,7 +675,7 @@ fn loses_type(old: &str, new: &str) -> bool {
 }
 
 pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
-    if crate::shellns::rename(app, i, &text) {
+    if app.refuses() || crate::shellns::rename(app, i, &text) {
         return;
     }
     let old = app.tab().path_of(i);
@@ -1199,6 +1202,16 @@ mod tests {
         assert_eq!(names(&app), ["b.txt", "k.txt", "z.txt"]);
         assert!(app.status_note.as_ref().unwrap().text.contains("už existuje"));
         assert!(dir.join("z.txt").exists());
+        // A field that was open when the place became one that only shows its files.
+        for loc in [Loc::Duplicates(dir.clone()), Loc::Home] {
+            let mut rows = app.tab().entries.clone();
+            rows.iter_mut().for_each(|e| e.full = Some(dir.join(&e.name)));
+            app.tab_mut().loc = loc.clone();
+            app.fill(rows);
+            apply_rename(&mut app, 0, "jinak.txt".into());
+            assert_eq!(app.status_note.take().unwrap().text, loc.refusal().unwrap());
+        }
+        assert!(!dir.join("jinak.txt").exists() && crate::undo::next(true).unwrap() == "přejmenování na „k.txt“");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
