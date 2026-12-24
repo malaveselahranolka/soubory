@@ -242,7 +242,7 @@ pub(super) fn changed(app: &mut App) {
 /// A button of the panel.
 pub fn press(app: &mut App, id: u64, what: Do) {
     act(id, what);
-    SHOWN.with(|s| s.replace(look()));
+    renew();
     changed(app);
     crate::win::for_each_other_app(app.hwnd, changed);
 }

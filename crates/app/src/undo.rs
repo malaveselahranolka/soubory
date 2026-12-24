@@ -185,6 +185,8 @@ fn finish(d: Done, asking: Option<&mut App>) {
                 } else if let Some(a) = window(home.0 as isize) {
                     a.note(&text);
                 }
+            } else if let Some(text) = progress::end_in_words(&d.op, &d.report) {
+                crate::uia::say(home, &text);
             }
         }
         Goal::Back(back, step) => {

@@ -22,7 +22,7 @@ mod engine;
 pub mod view;
 mod words;
 pub use engine::watch;
-pub use words::{Do, Row, Strip};
+pub use words::{Do, Row, Strip, percent};
 
 /// What an operation is about to do, known before its thread starts.
 #[derive(Clone, Default)]
@@ -383,15 +383,29 @@ fn act(id: u64, what: Do) {
 /// Hub timer: it runs only while an operation does.
 pub const TIMER: usize = 0xC7;
 
+/// Takes a new snapshot and lets a screen reader say what changed: once, however many windows there
+/// are, in the one that is worked in or else in the operation's own. Returns the new and the old one.
+fn renew() -> (Shown, Shown) {
+    let new = look();
+    let old = SHOWN.with(|s| s.replace(new.clone()));
+    for r in &new.rows {
+        if let Some(text) = words::said(old.rows.iter().find(|o| o.id == r.id), r) {
+            let front = unsafe { GetForegroundWindow() };
+            let own = || all().iter().find(|o| o.id == r.id).map(|o| window(o.anchor()));
+            if let Some(h) = crate::win::windows().into_iter().find(|h| *h == front).or_else(own) {
+                crate::uia::say(h, &text);
+            }
+        }
+    }
+    (new, old)
+}
+
 pub fn tick() {
     let ops = all();
     if ops.is_empty() {
         let _ = unsafe { KillTimer(Some(crate::win::hub()), TIMER) };
     }
-    let (new, old) = SHOWN.with(|s| {
-        let new = look();
-        (new.clone(), s.replace(new))
-    });
+    let (new, old) = renew();
     if new.strip != old.strip {
         crate::win::for_each_app(|a| {
             // An address being typed ends before the strip.
@@ -469,6 +483,12 @@ pub fn last_word(op: &Op, r: &Report) -> Option<String> {
         return Some(words::cancelled_note(&op.what, s.plan.kind, !r.facts.is_empty(), !r.nuked.is_empty()));
     }
     (s.clock.worked() >= Duration::from_secs(10) && r.failed.is_empty() && !r.cancelled).then(|| format!("Hotovo: {}", op.what))
+}
+
+/// What only a screen reader says at the end, when no note does: it was told of the start.
+pub fn end_in_words(op: &Op, r: &Report) -> Option<String> {
+    let told = SHOWN.with(|s| s.borrow().rows.iter().any(|x| x.id == op.id));
+    (told && r.failed.is_empty()).then(|| format!("{}: {}", if r.cancelled { "Zrušeno" } else { "Hotovo" }, op.what))
 }
 
 fn all() -> Vec<Arc<Op>> {

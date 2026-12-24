@@ -90,6 +90,9 @@ enum Kind {
     Setting(u16),
     /// A picker's bottom bar; its buttons are `Button(Hit::Pick(_))`.
     PickBar,
+    /// The panel of running file operations, and one of them (its number).
+    Progress,
+    Op(u64),
 }
 
 // ---- resolving identities against the live window ------------------------------------------------------
@@ -185,7 +188,20 @@ fn top_level(app: &App) -> Vec<Kind> {
     if app.pick.is_some() {
         v.push(Kind::PickBar);
     }
+    if app.progress_open {
+        v.push(Kind::Progress);
+    }
     v
+}
+
+/// The panel in reading order: each operation, then its buttons.
+fn operations(app: &App) -> Vec<Kind> {
+    let rows = crate::progress::view::shown_rows(app);
+    rows.iter().flat_map(|(_, r)| std::iter::once(Kind::Op(r.id)).chain(r.buttons.iter().map(|d| Kind::Button(Hit::ProgressBtn(r.id, *d))))).collect()
+}
+
+fn operation(app: &App, id: u64) -> Option<(Rect, crate::progress::Row)> {
+    crate::progress::view::shown_rows(app).into_iter().find(|r| r.1.id == id)
 }
 
 /// What the bar `k` holds, in reading order.
@@ -204,7 +220,11 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
             (0..n).flat_map(|k| [Hit::Crumb(k), Hit::CrumbMenu(k)]).take((n * 2).saturating_sub(1)).chain([Hit::PathBar]).collect()
         }
         Kind::Suggest => (0..crate::suggest::labels(app).len()).map(Hit::Suggest).collect(),
-        Kind::Status if crate::paint::bar_slots(app).slider.w > 0.0 => vec![Hit::IconSlider],
+        Kind::Status => {
+            let b = crate::paint::bar_slots(app);
+            [(b.strip, Hit::Progress), (b.slider, Hit::IconSlider)].into_iter().filter(|p| p.0.w > 0.0).map(|p| p.1).collect()
+        }
+        Kind::Progress => crate::progress::view::controls(app),
         Kind::PickBar => crate::pick::buttons(app).into_iter().map(Hit::Pick).collect(),
         Kind::Palette => (0..crate::palette::rows(app).len()).map(Hit::Palette).collect(),
         Kind::Batch => crate::batch::controls(app).into_iter().map(|c| Hit::Batch(c.0)).collect(),
@@ -219,7 +239,8 @@ fn bar_of(h: Hit) -> Kind {
         Hit::Scope(_) => Kind::Scope,
         Hit::Header(_) => Kind::Headers,
         Hit::Crumb(_) | Hit::CrumbMenu(_) | Hit::PathBar => Kind::Path,
-        Hit::IconSlider => Kind::Status,
+        Hit::IconSlider | Hit::Progress => Kind::Status,
+        Hit::ProgressBtn(..) => Kind::Progress,
         Hit::Pick(_) => Kind::PickBar,
         Hit::Palette(_) => Kind::Palette,
         Hit::Batch(_) => Kind::Batch,
@@ -261,6 +282,8 @@ fn resolve(app: &App, k: &Kind) -> Option<Kind> {
         Kind::Item(hint, path) => item_index(app, *hint, path).filter(|&i| open(app, i)).map(|i| Kind::Item(i, path.clone())),
         Kind::Sidebar if !app.sidebar_on => None,
         Kind::PickBar if app.pick.is_none() => None,
+        Kind::Progress if !app.progress_open => None,
+        Kind::Op(id) => operation(app, *id).map(|_| k.clone()),
         Kind::Settings if app.settings.is_none() => None,
         Kind::Setting(c) => setting(app, *c).map(|_| Kind::Setting(*c)),
         Kind::Palette if app.palette.is_none() => None,
@@ -299,6 +322,10 @@ fn first_child(app: &App, k: &Kind, last: bool) -> Option<Kind> {
             let e = crate::settings::elements(app);
             if last { e.last() } else { e.first() }.map(|e| Kind::Setting(e.0))
         }
+        Kind::Progress => {
+            let v = operations(app);
+            if last { v.last() } else { v.first() }.cloned()
+        }
         bar => {
             let c = controls(app, bar);
             if last { c.last() } else { c.first() }.map(|&h| Kind::Button(h))
@@ -309,6 +336,11 @@ fn first_child(app: &App, k: &Kind, last: bool) -> Option<Kind> {
 fn sibling(app: &App, k: &Kind, next: bool) -> Option<Kind> {
     let step = |i: usize, n: usize| if next { (i + 1 < n).then(|| i + 1) } else { i.checked_sub(1) };
     match k {
+        Kind::Op(_) | Kind::Button(Hit::ProgressBtn(..)) => {
+            let v = operations(app);
+            let at = v.iter().position(|x| x == k)?;
+            step(at, v.len()).map(|j| v[j].clone())
+        }
         Kind::Button(h) => {
             let c = controls(app, &bar_of(*h));
             let i = c.iter().position(|b| b == h)?;
@@ -355,6 +387,7 @@ fn parent(k: &Kind) -> Option<Kind> {
         Kind::Place(..) => Some(Kind::Sidebar),
         Kind::Item(..) | Kind::Group(..) => Some(Kind::Content),
         Kind::Setting(_) => Some(Kind::Settings),
+        Kind::Op(_) => Some(Kind::Progress),
         _ => None, // the root
     }
 }
@@ -377,6 +410,9 @@ pub fn button_name(app: &App, h: Hit) -> String {
         Hit::PathBar => "Upravit cestu",
         Hit::IconSlider => "Velikost ikon",
         Hit::Pick(k) => return crate::pick::button_name(app, k),
+        Hit::Progress => return format!("Průběh operací: {}", crate::progress::strip().map(|s| s.text).unwrap_or_default()),
+        // Which operation: "Zrušit" alone says little to who does not see the row.
+        Hit::ProgressBtn(id, what) => return format!("{}: {}", what.label(), operation(app, id).map(|r| r.1.title).unwrap_or_default()),
         Hit::Tab(i) => return app.tabs.get(i).map(|t| t.loc.title()).unwrap_or_default(),
         Hit::Scope(k) => return pill(app, k).map(|p| p.0).unwrap_or_default(),
         Hit::Suggest(k) => return crate::suggest::labels(app).into_iter().nth(k).map(|r| r.0).unwrap_or_default(),
@@ -470,6 +506,8 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
         Kind::Setting(c) => setting(app, *c).map_or(Rect::default(), |e| e.2),
         Kind::PickBar => l.pick.unwrap_or_default(),
         Kind::Suggest => crate::suggest::rects(app).map(|r| r.0).unwrap_or_default(),
+        Kind::Progress => crate::progress::view::panel_rect(app).unwrap_or_default(),
+        Kind::Op(id) => operation(app, *id).map(|r| r.0).unwrap_or_default(),
     }
 }
 
@@ -566,6 +604,8 @@ fn runtime_id(k: &Kind) -> [i32; 3] {
         Kind::PickBar => (9, 0),
         Kind::Settings => (10, 0),
         Kind::Setting(c) => (11, *c as i32),
+        Kind::Progress => (21, 0),
+        Kind::Op(id) => (22, *id as i32),
     };
     [UiaAppendRuntimeId as i32, tag, id]
 }
@@ -700,6 +740,10 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             Hit::Group(g) | Hit::GroupFold(g) => group(app, g),
             Hit::TabClose(i) => Some(Kind::Button(Hit::Tab(i))),
             Hit::PaletteCard => Some(Kind::Palette),
+            Hit::ProgressCard => {
+                let rows = crate::progress::view::shown_rows(app);
+                Some(rows.iter().find(|r| r.0.contains(cx, cy)).map_or(Kind::Progress, |r| Kind::Op(r.1.id)))
+            }
             Hit::PathBar if !crate::paint::path_rest(app).contains(cx, cy) => Some(Kind::Status),
             h if controls(app, &bar_of(h)).contains(&h) => Some(Kind::Button(h)),
             _ if app.batch.is_some() => Some(Kind::Batch),
@@ -765,6 +809,8 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern) || pattern == UIA_ExpandCollapsePatternId && t.open.is_some()
             }),
             Kind::Button(Hit::IconSlider) => pattern == UIA_RangeValuePatternId,
+            Kind::Button(Hit::Progress) => [UIA_InvokePatternId, UIA_ExpandCollapsePatternId].contains(&pattern),
+            Kind::Op(id) => pattern == UIA_RangeValuePatternId && operation(app, id).is_some_and(|r| r.1.part.is_some()),
             Kind::Button(h) => pattern == UIA_InvokePatternId || pattern == UIA_SelectionItemPatternId && button_picked(app, h).is_some(),
             _ => false,
         };
@@ -798,6 +844,11 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Toolbar, UIA_NamePropertyId) => VARIANT::from("Panel nástrojů"),
             (Kind::PickBar, UIA_ControlTypePropertyId) => control(UIA_ToolBarControlTypeId),
             (Kind::PickBar, UIA_NamePropertyId) => VARIANT::from("Výběr souboru"),
+            (Kind::Progress, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
+            (Kind::Progress, UIA_NamePropertyId) => VARIANT::from("Průběh operací"),
+            (Kind::Op(_), UIA_ControlTypePropertyId) => control(UIA_ProgressBarControlTypeId),
+            (Kind::Op(n), UIA_NamePropertyId) => VARIANT::from(operation(app, *n).map(|r| format!("{} {}", r.1.title, r.1.place)).unwrap_or_default().trim_end()),
+            (Kind::Op(n), UIA_HelpTextPropertyId) => VARIANT::from(operation(app, *n).map(|r| r.1.detail).unwrap_or_default().as_str()),
             (Kind::Button(h), UIA_ControlTypePropertyId) => control(button_type(app, *h)),
             (Kind::Button(h), UIA_NamePropertyId) => VARIANT::from(button_name(app, *h).as_str()),
             // "2 z 3" is the reader's own wording.
@@ -1051,24 +1102,28 @@ impl IToggleProvider_Impl for Node_Impl {
     }) }
 }
 
-/// The icon size slider.
+/// The icon size slider, and how much of a file operation is done.
 impl IRangeValueProvider_Impl for Node_Impl {
     fn SetValue(&self, v: f64) -> Result<()> {
         let (_, k) = self.live()?;
+        if let Kind::Op(_) = k {
+            return Err(not_now());
+        }
         post(self.hwnd, Action::Set(k, v.clamp(32.0, 256.0) as f32));
         Ok(())
     }
     fn Value(&self) -> Result<f64> {
-        Ok(self.live()?.0.icon_size() as f64)
+        let (app, k) = self.live()?;
+        Ok(if let Kind::Op(id) = k { percent_done(app, id) } else { app.icon_size() as f64 })
     }
     fn IsReadOnly(&self) -> Result<BOOL> {
-        Ok(false.into())
+        Ok(matches!(self.kind, Kind::Op(_)).into())
     }
     fn Maximum(&self) -> Result<f64> {
-        Ok(256.0)
+        Ok(if let Kind::Op(_) = self.kind { 100.0 } else { 256.0 })
     }
     fn Minimum(&self) -> Result<f64> {
-        Ok(32.0)
+        Ok(if let Kind::Op(_) = self.kind { 0.0 } else { 32.0 })
     }
     fn LargeChange(&self) -> Result<f64> {
         Ok(32.0)
@@ -1078,7 +1133,11 @@ impl IRangeValueProvider_Impl for Node_Impl {
     }
 }
 
-/// A group of items, a folder of the sidebar's tree.
+fn percent_done(app: &App, id: u64) -> f64 {
+    operation(app, id).and_then(|r| r.1.part).map_or(0.0, |p| crate::progress::percent(p) as f64)
+}
+
+/// A group of items, a folder of the sidebar's tree, the strip of file operations with its panel.
 impl IExpandCollapseProvider_Impl for Node_Impl {
     fn Expand(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
@@ -1098,6 +1157,7 @@ impl IExpandCollapseProvider_Impl for Node_Impl {
                 Some(open) => !open,
                 None => return Ok(ExpandCollapseState_LeafNode),
             },
+            Kind::Button(Hit::Progress) => !app.progress_open,
             _ => false,
         };
         Ok(if closed { ExpandCollapseState_Collapsed } else { ExpandCollapseState_Expanded })
@@ -1234,6 +1294,7 @@ pub fn act(app: &mut App, l: LPARAM) {
         }
         (Action::Fold(_, to), Kind::Group(g, _)) if app.shown_groups()[g].closed != to => app.fold(g),
         (Action::Fold(_, to), Kind::Place(i, _)) => crate::tree::fold(app, i, !to),
+        (Action::Fold(_, to), Kind::Button(Hit::Progress)) if app.progress_open == to => app.activate(Hit::Progress),
         (Action::Scroll(_, vertical, v), k) => {
             if let Some(area) = scroll_bar(app, &k, vertical).map(|b| b.area) {
                 crate::scroll::set(app, area, v);
@@ -1321,6 +1382,8 @@ struct Seen {
     row: Option<String>,
     /// Count and the first selected item's path (an index moves when the list reloads).
     selection: (usize, Option<PathBuf>),
+    /// The panel of file operations is open, and how many tenths of each are done.
+    progress: (bool, Vec<(u64, u32)>),
 }
 
 thread_local! {
@@ -1338,6 +1401,19 @@ fn seen(app: &App) -> Seen {
         folded: app.shown_groups().iter().filter(|g| g.closed).map(|g| g.label.clone()).collect(),
         tree: app.tree.stamp,
         selection: (t.sel.count(), t.sel.first().map(|i| t.path_of(i))),
+        progress: (app.progress_open, crate::progress::view::shown_rows(app).iter().filter_map(|r| Some((r.1.id, crate::progress::percent(r.1.part?) / 10))).collect()),
+    }
+}
+
+fn notify(hwnd: isize, text: &str, kind: NotificationKind) {
+    let status: IRawElementProviderSimple = node(hwnd, Kind::Status).into();
+    let _ = unsafe { UiaRaiseNotificationEvent(&status, kind, NotificationProcessing_ImportantMostRecent, &BSTR::from(text), &BSTR::from("fm")) };
+}
+
+/// Lets a screen reader say `text`, which no window shows as a note.
+pub fn say(hwnd: HWND, text: &str) {
+    if unsafe { UiaClientsAreListening() }.as_bool() && !hwnd.is_invalid() {
+        notify(hwnd.0 as isize, text, NotificationKind_Other);
     }
 }
 
@@ -1373,10 +1449,17 @@ pub fn after_paint(app: &App) {
             let mut id = runtime_id(&Kind::Content);
             let _ = UiaRaiseStructureChangedEvent(&content, StructureChangeType_ChildrenInvalidated, id.as_mut_ptr(), id.len() as i32);
         }
-        let say = |text: &str, kind| {
-            let status: IRawElementProviderSimple = node(hwnd, Kind::Status).into();
-            let _ = UiaRaiseNotificationEvent(&status, kind, NotificationProcessing_ImportantMostRecent, &BSTR::from(text), &BSTR::from("fm"));
-        };
+        if prev.progress.0 != now.progress.0 {
+            let p: IRawElementProviderSimple = node(hwnd, Kind::Button(Hit::Progress)).into();
+            let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ExpandCollapseExpandCollapseStatePropertyId, &state(!prev.progress.0), &state(!now.progress.0));
+        }
+        for (id, tenths) in &now.progress.1 {
+            if let Some((_, was)) = prev.progress.1.iter().find(|p| p.0 == *id && p.1 != *tenths) {
+                let p: IRawElementProviderSimple = node(hwnd, Kind::Op(*id)).into();
+                let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_RangeValueValuePropertyId, &VARIANT::from(*was as f64 * 10.0), &VARIANT::from(percent_done(app, *id)));
+            }
+        }
+        let say = |text: &str, kind| notify(hwnd, text, kind);
         if let Some(n) = now.note.as_ref().filter(|_| prev.note != now.note) {
             say(&n.text, if n.bad { NotificationKind_ActionAborted } else { NotificationKind_ActionCompleted });
         }
@@ -1442,6 +1525,44 @@ mod tests {
         back.reverse();
         assert_eq!(there, back);
         there
+    }
+
+    #[test]
+    fn the_panel_of_file_operations_is_in_the_tree() {
+        let mut app = App::new(crate::app::Loc::Computer);
+        app.offscreen = true;
+        (app.w, app.h) = (1000.0, 700.0);
+        app.relayout();
+        assert!(!controls(&app, &Kind::Status).contains(&Hit::Progress));
+        crate::progress::fake("run:42");
+        crate::progress::fake("wait");
+        let strip = Kind::Button(Hit::Progress);
+        assert_eq!(resolve(&app, &strip), Some(strip));
+        assert!(button_name(&app, Hit::Progress).starts_with("Průběh operací: 42"));
+        assert!(!top_level(&app).contains(&Kind::Progress));
+        crate::progress::view::toggle(&mut app);
+        assert!(top_level(&app).contains(&Kind::Progress));
+        let run = |back: bool| {
+            let mut v = Vec::new();
+            let mut at = first_child(&app, &Kind::Progress, back);
+            while let Some(k) = at {
+                assert_eq!((resolve(&app, &k).as_ref(), parent(&k)), (Some(&k), Some(Kind::Progress)));
+                assert!(rect_of(&app, &k).w > 0.0);
+                v.push(k.clone());
+                at = sibling(&app, &k, !back);
+            }
+            v
+        };
+        let (there, mut back) = (run(false), run(true));
+        back.reverse();
+        assert_eq!(there, back);
+        let names: Vec<String> = there.iter().map(|k| if let Kind::Button(h) = k { button_name(&app, *h) } else { format!("{k:?}")[..2].to_string() }).collect();
+        let (a, b) = ("Kopírování 312 položek", "Přesun „film.mkv“");
+        assert_eq!(names, ["Op".to_string(), format!("Pozastavit: {a}"), format!("Zrušit: {a}"), "Op".into(), format!("Spustit hned: {b}"), format!("Zrušit: {b}")]);
+        let Kind::Op(id) = there[0] else { panic!() };
+        assert_eq!(percent_done(&app, id), 42.0);
+        crate::progress::view::close(&mut app);
+        assert_eq!(resolve(&app, &there[0]), None);
     }
 
     #[test]

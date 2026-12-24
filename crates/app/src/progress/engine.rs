@@ -135,7 +135,6 @@ impl Dialog {
     /// An answer to the engine, once there is one.
     fn gate(&self) -> PDOPSTATUS {
         let op = &self.op;
-        let mut waited = false;
         loop {
             self.button(false, false);
             let waits = op.queued();
@@ -156,27 +155,14 @@ impl Dialog {
                 }
                 s.clock.stop();
             }
-            if !waited {
-                awake(false);
-                waited = true;
-            }
             op.wait();
         }
     }
 }
 
-/// The computer does not fall asleep by itself while an operation works.
-fn awake(on: bool) {
-    windows_core::link!("kernel32.dll" "system" fn SetThreadExecutionState(flags: u32) -> u32);
-    const CONTINUOUS: u32 = 0x8000_0000;
-    const SYSTEM_REQUIRED: u32 = 1;
-    unsafe { SetThreadExecutionState(if on { CONTINUOUS | SYSTEM_REQUIRED } else { CONTINUOUS }) };
-}
-
 #[allow(non_snake_case)]
 impl IOperationsProgressDialog_Impl for Dialog_Impl {
     fn StartProgressDialog(&self, _owner: HWND, flags: u32) -> Result<()> {
-        awake(true);
         self.said.borrow_mut().0 = flags;
         let mut s = self.op.lock();
         s.seen = true;
@@ -188,7 +174,6 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
         Ok(())
     }
     fn StopProgressDialog(&self) -> Result<()> {
-        awake(false);
         if let Some(d) = self.native.borrow().as_ref() {
             let _ = unsafe { d.StopProgressDialog() };
         }

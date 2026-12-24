@@ -128,6 +128,11 @@ pub(super) struct Brief {
     pub left: Option<Duration>,
 }
 
+/// Whole per cent of a `State::part`, never more than is done.
+pub fn percent(part: f32) -> u32 {
+    (part * 100.0 + 0.01) as u32
+}
+
 /// What the strip in the bottom bar says of all operations together.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Strip {
@@ -144,7 +149,7 @@ pub(super) fn strip_of(ops: &[Brief]) -> Option<Strip> {
     let now = ORDER.into_iter().find(|n| ops.iter().any(|o| o.now == *n))?;
     let n = ops.len();
     let part = ops.iter().any(|o| o.part.is_some()).then(|| ops.iter().filter_map(|o| o.part).sum::<f32>() / n as f32);
-    let percent = part.map(|p| format!("{}{NB}%", (p * 100.0 + 0.01) as u32));
+    let percent = part.map(|p| format!("{}{NB}%", percent(p)));
     let (text, short) = match now {
         Now::Asking => ("Čeká na odpověď", "Dotaz"),
         Now::Paused => ("Pozastaveno", "Pauza"),
@@ -216,6 +221,27 @@ pub(super) fn row(op: &Op, s: &State) -> Row {
         _ => vec![Do::Pause, Do::Cancel],
     };
     Row { id: op.id, title: title(&op.what, op.back), place: s.place.clone().unwrap_or_default(), part: s.part(), detail: s.detail(), now, buttons }
+}
+
+/// What a screen reader says of an operation that was `old` a moment ago.
+pub(super) fn said(old: Option<&Row>, new: &Row) -> Option<String> {
+    let was = old.map(|r| r.now);
+    let state = match new.now {
+        now if was == Some(now) => return None,
+        Now::Asking => "čeká na odpověď",
+        Now::Paused => "pozastaveno",
+        Now::Waiting => "čeká ve frontě",
+        Now::Windows => "pokračuje v okně systému Windows",
+        // Its note comes in a moment.
+        Now::Cancelling => return None,
+        Now::Preparing | Now::Running => match was {
+            None => "spuštěno",
+            // From one phase to the other.
+            Some(Now::Preparing | Now::Running) => return None,
+            _ => "pokračuje",
+        },
+    };
+    Some(format!("{}: {state}", new.title))
 }
 
 // ---- notes and refusals ------------------------------------------------------------------------------

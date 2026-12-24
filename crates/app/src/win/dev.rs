@@ -118,6 +118,9 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     } else if let (true, Some((how, dir))) = (cfg!(debug_assertions), step.split_once("to:").filter(|s| ["copy", "move"].contains(&s.0))) {
         // copyto:DIR, moveto:DIR: what is selected, as a paste does it but without the clipboard.
         crate::shell::transfer(app.hwnd, app.tab().selected_paths(), PathBuf::from(dir), how == "move", crate::shell::nothing_after());
+    } else if let Some(s) = step.strip_prefix("progress:") {
+        // progress:run:42 and the like: an operation that is only shown.
+        crate::progress::fake(s);
     } else if step == "max" {
         caption(app, Cap::Max);
     } else if step == "active" {

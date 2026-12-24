@@ -734,3 +734,33 @@ fn a_forced_end_leaves_no_half_of_a_file() {
     wait_for_end(now);
     assert!(now.elapsed() < Duration::from_secs(2));
 }
+
+// ---- in words for screen readers ---------------------------------------------------------------------
+
+#[test]
+fn each_change_is_said_once() {
+    let row = |s: &str| {
+        all().iter().for_each(|o| {
+            end(o);
+        });
+        fake(s);
+        rows().remove(0)
+    };
+    let said = |old: Option<&str>, new: &str| {
+        let (old, new) = (old.map(row), row(new));
+        words::said(old.as_ref(), &new).unwrap_or_default()
+    };
+    assert_eq!(said(None, "prepare"), "Kopírování 312 položek: spuštěno");
+    assert_eq!(said(Some("prepare"), "run:1"), "");
+    assert_eq!(said(Some("run:1"), "run:80"), "", "the bar's own value tells that");
+    assert_eq!(said(Some("run:42"), "pause"), "Kopírování 312 položek: pozastaveno");
+    assert_eq!(said(Some("pause"), "run:42"), "Kopírování 312 položek: pokračuje");
+    assert_eq!(said(Some("run:42"), "ask"), "Kopírování 312 položek: čeká na odpověď");
+    assert_eq!(said(None, "wait"), "Kopírování 312 položek: čeká ve frontě");
+    assert_eq!(said(Some("run:42"), "cancel"), "", "a note follows");
+    // The end: only of what the strip showed, and not of a failure, which has its own message.
+    fake("run:99");
+    let (shown, hidden) = (all().pop().unwrap(), begin(HWND::default(), "přesun".into(), None, Plan::default()));
+    assert_eq!(end_in_words(&shown, &Report::default()).as_deref(), Some("Hotovo: přesun „film.mkv“"));
+    assert_eq!(end_in_words(&hidden, &Report::default()), None);
+}
