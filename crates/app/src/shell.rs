@@ -575,21 +575,36 @@ pub fn drag_out(app: &mut App, i: usize) {
     }
     let dobj = match crate::shellns::selection(app) {
         Some(crate::shellns::Sel::Ids(ids)) => crate::shellns::ui_object::<IDataObject>(app.hwnd, &ids),
-        Some(crate::shellns::Sel::Paths(p)) => {
-            let asked = p.len();
-            match crate::bg::within(DRAG_WAIT, move || ids(&p).lists()) {
-                Some(found) => {
-                    note_missing(app, found.count(), asked);
-                    found.data_object(app.hwnd)
-                }
-                None => {
-                    app.fail(HUNG);
-                    None
-                }
-            }
-        }
+        Some(crate::shellns::Sel::Paths(p)) => files_to_drag(app, p),
         None => None,
     };
+    let shelf = app.tab().loc == Loc::Shelf;
+    drag(app, dobj, drag_effects(app), shelf);
+}
+
+/// Everything on the shelf goes along with a drag of its bar.
+pub fn drag_shelf(app: &mut App) {
+    let dobj = files_to_drag(app, crate::shelf::paths());
+    drag(app, dobj, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, true);
+}
+
+/// What of `p` is there, for a drag. Says what is not.
+fn files_to_drag(app: &mut App, p: Vec<PathBuf>) -> Option<IDataObject> {
+    let asked = p.len();
+    match crate::bg::within(DRAG_WAIT, move || ids(&p).lists()) {
+        Some(found) => {
+            note_missing(app, found.count(), asked);
+            found.data_object(app.hwnd)
+        }
+        None => {
+            app.fail(HUNG);
+            None
+        }
+    }
+}
+
+/// The drag itself, until its end. `shelf`: the files come from the shelf.
+fn drag(app: &mut App, dobj: Option<IDataObject>, effects: DROPEFFECT, shelf: bool) {
     let Some(dobj) = dobj else {
         app.pressed = crate::app::Hit::None;
         return;
@@ -598,12 +613,16 @@ pub fn drag_out(app: &mut App, i: usize) {
         app.drag = crate::app::Drag::Out;
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         crate::droptarget::TOOK.set(false);
-        let _ = SHDoDragDrop(Some(app.hwnd), &dobj, None, drag_effects(app));
+        crate::shelf::drag_begins(shelf);
+        let done = SHDoDragDrop(Some(app.hwnd), &dobj, None, effects);
+        let moved = moved_away(&dobj);
         // Moved by another program (the desktop, Explorer): Ctrl+Z says so instead of taking back
         // something older. A drop onto a window of ours has recorded itself.
-        if !crate::droptarget::TOOK.get() && moved_away(&dobj) {
+        if !crate::droptarget::TOOK.get() && moved {
             crate::undo::barrier("přetažení");
         }
+        // (Windows' archives answer „copied or moved“.)
+        crate::shelf::drag_ends(&dobj, moved || done.is_ok_and(|e| e.contains(DROPEFFECT_MOVE)));
     }
     app.drag = crate::app::Drag::None;
     app.pressed = crate::app::Hit::None;

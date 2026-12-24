@@ -2,6 +2,7 @@
 use super::*;
 use crate::panes;
 use crate::placebar::Above;
+use crate::shelfbar::Part;
 
 impl App {
     pub fn hit(&self, x: f32, y: f32) -> Hit {
@@ -152,8 +153,12 @@ impl App {
                     self.mouse_move(x, y);
                 } else {
                     self.drag = Drag::None;
-                    let Some(i) = self.tab().sel.focus else { return };
-                    crate::shell::drag_out(self, i);
+                    if self.pressed == Hit::Shelf(Part::Body) {
+                        crate::shell::drag_shelf(self);
+                    } else {
+                        let Some(i) = self.tab().sel.focus else { return };
+                        crate::shell::drag_out(self, i);
+                    }
                     // The modal drag loop ate the button-up.
                     self.pressed = Hit::None;
                     self.flush_deferred();
@@ -270,6 +275,7 @@ impl App {
                 }
             }
             Hit::PaneResize => self.drag = Drag::Panes { grab: x - self.lay.divider.unwrap_or_default().cx(), was: self.prefs.split },
+            Hit::Shelf(Part::Body) => self.drag = Drag::Pending { at: (x, y), band: None, up: Release::Nothing },
             Hit::Preview(_) => {
                 self.pane.down(x, y);
                 self.drag = Drag::Preview;

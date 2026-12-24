@@ -164,6 +164,12 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         place(app, s);
     } else if let Some(s) = step.strip_prefix("shelve:") {
         shelve(app, s);
+    } else if let Some((what, (at, src))) = step.strip_prefix("drop;").and_then(|s| Some((s, s.split_once(';')?))) {
+        // drop;WHERE:MODS:ALLOW;SRC, as `--dev-drop` has them.
+        let mut v = at.rsplitn(3, ':');
+        let (allow, mods, at) = (v.next().unwrap_or_default(), v.next().unwrap_or_default(), v.next().unwrap_or_default());
+        let done = crate::droptarget::dev(app, &["--dev-drop", src, at, "0", "drop", "--dev-mods", mods, "--dev-allow", allow].map(String::from));
+        *log += &format!("{what}\n{done}");
     } else if step == "shelf?" {
         let names: Vec<_> = crate::shelf::paths().iter().map(|p| crate::fsys::display_name(p)).collect();
         let bar = |a: &App| crate::shelfbar::parts(a).iter().map(|(p, r)| format!("{p:?}{} {:.0}:{:.0}", if crate::shelfbar::enabled(a, *p) { "" } else { "(off)" }, r.cx(), r.cy())).collect::<Vec<_>>().join(" ");

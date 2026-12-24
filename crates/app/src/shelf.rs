@@ -13,13 +13,14 @@ use crate::shell::items_text;
 use crate::shell::ops::{Fact, Report, key, same};
 use crate::tags::{at, binned};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering::SeqCst},
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
+    System::Com::IDataObject,
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
 };
 
@@ -29,6 +30,8 @@ pub const WM_APP_SHELF: u32 = WM_APP + 70;
 pub enum News {
     /// Windows took these out of the bin (from, to).
     Restored(Vec<(PathBuf, PathBuf)>),
+    /// Another program moved these away, dragged from the shelf.
+    Gone(Vec<PathBuf>),
     NotSaved,
 }
 
@@ -223,6 +226,7 @@ thread_local! {
     static SHELF: RefCell<Shelf> = RefCell::new(Shelf::default());
     static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
     static RUNNING: Arc<()> = Arc::default();
+    static DRAG: Cell<Drag> = const { Cell::new(Drag::No) };
     /// What went wrong with the file at the start, for the first window.
     static SAY: RefCell<Option<&'static str>> = const { RefCell::new(None) };
 }
@@ -357,6 +361,7 @@ pub fn news(n: News) {
 pub fn arrived(n: News) {
     match n {
         News::Restored(pairs) => change(None, |s| s.follow(&[], &pairs, None)),
+        News::Gone(paths) => change(None, |s| s.take(&paths)),
         News::NotSaved => {
             let said = std::cell::Cell::new(false);
             crate::win::for_each_app(|a| {
@@ -448,9 +453,14 @@ fn fits(p: &Path) -> bool {
     p.is_absolute() && p.parent().is_some() && !binned(p)
 }
 
+/// Whether any of these can be put on the shelf.
+pub fn takes(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|p| fits(p))
+}
+
 /// Whether „Odložit na poličku“ does something with what is selected.
 pub fn takes_selection(app: &App) -> bool {
-    app.pick.is_none() && app.tab().selected_paths().iter().any(|p| fits(p))
+    app.pick.is_none() && takes(&app.tab().selected_paths())
 }
 
 /// „Odložit na poličku“.
@@ -538,22 +548,88 @@ pub fn put_here(app: &mut App, moving: bool) {
     crate::win::for_each_other_app(app.hwnd, |a| a.invalidate());
 }
 
-/// Copies or moves these things of the shelf's; what was moved leaves it.
-pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool) {
-    let (run, all, select) = (RUNNING.with(Arc::clone), paths.clone(), crate::shell::select_made(dir.clone(), std::time::Instant::now()));
+/// Copies or moves these things of the shelf's.
+fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool) {
+    let (ended, select) = (at_work(paths.clone(), moving), crate::shell::select_made(dir.clone(), std::time::Instant::now()));
     crate::shell::transfer(owner, paths, dir, moving, Box::new(move |mut app, r| {
+        ended(app.as_deref_mut(), r);
+        select(app, r);
+    }));
+}
+
+/// An operation on these things of the shelf's begins. Its end goes into what is returned: what was
+/// moved leaves the shelf.
+fn at_work(paths: Vec<PathBuf>, moving: bool) -> impl FnOnce(Option<&mut App>, &Report) + Send + use<> {
+    let run = RUNNING.with(Arc::clone);
+    move |mut app, r| {
         drop(run);
         if moving {
-            sent(app.as_deref_mut(), r, &all);
+            sent(app.as_deref_mut(), r, &paths);
         }
         // The buttons are there again.
         let me = app.as_ref().map_or(HWND::default(), |a| a.hwnd);
         crate::win::for_each_other_app(me, |a| a.invalidate());
-        if let Some(a) = &app {
+        if let Some(a) = app {
             a.invalidate();
         }
-        select(app, r);
-    }));
+    }
+}
+
+// ---- dragging ------------------------------------------------------------------------------------
+
+/// A drag of things from the shelf, by its bar or from „Polička“.
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    No,
+    Under,
+    /// Dropped, and an operation of fm's own does it: its report says what was moved.
+    Ours,
+}
+
+/// `from`: whether the drag that begins is one of the shelf's things.
+pub fn drag_begins(from: bool) {
+    DRAG.set(if from { Drag::Under } else { Drag::No });
+}
+
+pub fn dragging() -> bool {
+    DRAG.get() != Drag::No
+}
+
+/// An operation of fm's own begins with what was dropped.
+pub fn dropped_here() {
+    if dragging() {
+        DRAG.set(Drag::Ours);
+    }
+}
+
+/// What a drop of `files` into a folder has to do for the shelf at its end, if they come from it.
+pub fn dropped(files: &[PathBuf], moving: bool) -> Option<impl FnOnce(Option<&mut App>, &Report) + Send + use<>> {
+    dragging().then(|| at_work(files.to_vec(), moving))
+}
+
+/// The drag is over. `moved`: whoever took the files said that they were moved. Nobody but the disk
+/// knows which of them, and when: Explorer may be at it for a while yet.
+pub fn drag_ends(d: &IDataObject, moved: bool) {
+    if DRAG.replace(Drag::No) == Drag::Under && moved {
+        let mut left = crate::droptarget::hdrop_paths(d);
+        std::thread::spawn(move || {
+            for wait in [0, 1, 2, 5, 15, 60] {
+                std::thread::sleep(std::time::Duration::from_secs(wait));
+                let (gone, there) = left.into_iter().partition(|p| moved_off(p));
+                left = there;
+                news(News::Gone(gone));
+                if left.is_empty() {
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// Not there any more, while its drive is: an unplugged one takes nothing off the shelf.
+fn moved_off(p: &Path) -> bool {
+    let lost = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    !crate::fsys::hung(p) && lost(p) && p.ancestors().last().is_some_and(|root| root.exists())
 }
 
 /// „Vyprázdnit poličku“.
@@ -610,6 +686,15 @@ mod tests {
         assert_eq!(on(&s), [r"C:\x\b.txt", r"C:\x\a.txt", r"C:\x\Složka"]);
         s.take(&v(&[r"C:\X\b.txt", r"C:\x"]));
         assert_eq!(on(&s), [r"C:\x\a.txt", r"C:\x\Složka"]);
+    }
+
+    /// After a drag into another program. A drive that is not there tells nothing about its files.
+    #[test]
+    fn only_a_file_gone_from_a_drive_that_is_there_was_moved() {
+        let dir = std::env::temp_dir();
+        assert!(moved_off(&dir.join("fm-neni").join("a.txt")) && !moved_off(&dir));
+        let free = (b'A'..=b'Z').map(|c| PathBuf::from(format!(r"{}:\", c as char))).find(|r| !r.exists()).unwrap();
+        assert!(!moved_off(&free.join("a.txt")));
     }
 
     #[test]
