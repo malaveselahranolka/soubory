@@ -59,15 +59,15 @@ pub fn view_items(app: &App, m: HMENU) {
 /// How the whole of Zobrazení is kept: one look for every folder, or fm's own.
 fn view_defaults(app: &App, m: HMENU) {
     sep(m);
-    // How an overview looks is not for folders.
-    append(m, C_VIEW_ALL, "Použít pro všechny složky", false, !matches!(app.tab().loc, Loc::Usage { .. }));
+    // How an overview looks is not for folders, nor how a place with groups of its own does.
+    append(m, C_VIEW_ALL, "Použít pro všechny složky", false, !matches!(app.tab().loc, Loc::Usage { .. }) && !app.tab().loc.gives_groups());
     append(m, C_VIEW_RESET, "Obnovit výchozí zobrazení", false, true);
 }
 
 fn sort_items(app: &App, s: HMENU) {
     let t = app.tab();
     // A search by relevance has no sorting to show.
-    let ranked = matches!(t.loc, Loc::Search { .. }) && t.by_rank;
+    let ranked = t.ranked();
     let here = columns::choices(app);
     for (k, key) in SORTS.iter().enumerate().filter(|(_, k)| here.contains(k)) {
         // The share of the whole is the order of the sizes.
@@ -97,9 +97,9 @@ fn group_items(app: &App, g: HMENU) {
         }
         // The date in the Recycle Bin is that of the deletion.
         let name = if *key == crate::groups::GroupKey::Modified { columns::menu_title(&t.loc, SortKey::Modified) } else { name };
-        append(g, C_GROUP0 + k as u32, name, t.group == *key, true);
+        append(g, C_GROUP0 + k as u32, name, t.group == *key, !t.loc.gives_groups());
     }
-    let on = t.group != crate::groups::GroupKey::None;
+    let on = t.group != crate::groups::GroupKey::None && !t.loc.gives_groups();
     let asc = crate::groups::groups_ascend(&crate::groups::ctx(t, app.prefs.folders_first));
     sep(g);
     append(g, C_GROUP_ASC, "Vzestupně", on && asc, on);
@@ -160,7 +160,7 @@ pub fn command(app: &mut App, cmd: u32) {
         c if (C_SORT0..C_SORT0 + SORTS.len() as u32).contains(&c) => {
             let key = SORTS[(c - C_SORT0) as usize];
             let t = app.tab();
-            if t.sort != key || (matches!(t.loc, Loc::Search { .. }) && t.by_rank) {
+            if t.sort != key || t.ranked() {
                 app.sort_by(key, columns::natural_asc(key));
             }
         }

@@ -116,7 +116,8 @@ const C_OPEN_BESIDE: u32 = OWN + 168;
 const C_HIDDEN0: u32 = OWN + 108; // +0..15: parents with no room on the path bar
 const HIDDEN_MAX: usize = 16;
 pub(crate) const C_PROGRESS: u32 = OWN + 171;
-// The highest one in use is C_PROGRESS.
+// The highest one in use is C_PROGRESS. Given out to what is being built next: 175 to 189 quick
+// actions, 190 to 194 duplicates, 195 to 199 comparing, 200 to 207 the shelf, 208 and 209 „Domů“.
 
 /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
 /// hundreds of .lnk files is what made Recents slow; Windows rewrites one when it changes.
@@ -189,6 +190,10 @@ pub(crate) fn track(app: &App, m: HMENU, pt: POINT) -> u32 {
 fn track_aligned(app: &App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) -> u32 {
     unsafe {
         let _ = SetForegroundWindow(app.hwnd);
+        #[cfg(test)]
+        if menudev::written(m) {
+            return 0;
+        }
         #[cfg(debug_assertions)]
         menudev::before(m);
         let r = TrackPopupMenuEx(
@@ -582,12 +587,7 @@ pub fn drag_out(app: &mut App, i: usize) {
         app.drag = crate::app::Drag::Out;
         let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
         crate::droptarget::TOOK.set(false);
-        let _ = SHDoDragDrop(
-            Some(app.hwnd),
-            &dobj,
-            None,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
-        );
+        let _ = SHDoDragDrop(Some(app.hwnd), &dobj, None, drag_effects(app));
         // Moved by another program (the desktop, Explorer): Ctrl+Z says so instead of taking back
         // something older. A drop onto a window of ours has recorded itself.
         if !crate::droptarget::TOOK.get() && moved_away(&dobj) {
@@ -597,6 +597,20 @@ pub fn drag_out(app: &mut App, i: usize) {
     app.drag = crate::app::Drag::None;
     app.pressed = crate::app::Hit::None;
     app.invalidate();
+}
+
+/// What may become of the selection dragged out. A place that only shows its files loses none, and
+/// a folder or drive in it can only be linked to: a drop that copied would take all that is inside.
+/// A row without attributes is known by its name alone (a silent server) and may be a folder.
+fn drag_effects(app: &App) -> DROPEFFECT {
+    let t = app.tab();
+    if !t.loc.only_shows() {
+        DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
+    } else if t.sel.indices().iter().any(|&i| t.entries[i].is_dir || t.entries[i].attrs == 0) {
+        DROPEFFECT_LINK
+    } else {
+        DROPEFFECT_COPY | DROPEFFECT_LINK
+    }
 }
 
 /// Drags a favourite to another place among them. Only as a link: dropped elsewhere it makes a

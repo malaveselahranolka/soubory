@@ -100,7 +100,7 @@ pub fn natural_asc(col: Col) -> bool {
 /// The columns that mean something in this place, in menu order.
 pub fn choices(app: &App) -> Vec<Col> {
     let t = app.tab();
-    let listed = matches!(t.loc, Loc::Search { .. } | Loc::Recents | Loc::Tag(_) | Loc::Usage { files: true, .. }) || has_origin(app);
+    let listed = matches!(t.loc, Loc::Search { .. } | Loc::Recents | Loc::Tag(_) | Loc::Usage { files: true, .. } | Loc::Duplicates(_) | Loc::Shelf | Loc::Home) || has_origin(app);
     DEFS.iter()
         .map(|d| d.col)
         .filter(|c| match t.loc {
@@ -108,7 +108,8 @@ pub fn choices(app: &App) -> Vec<Col> {
             _ => match c {
                 Col::Location => listed,
                 Col::Opened => t.loc == Loc::Recents,
-                Col::Free => false,
+                // Its drives.
+                Col::Free => t.loc == Loc::Home,
                 Col::Share => matches!(t.loc, Loc::Usage { files: false, .. }),
                 // The index does not have it.
                 Col::Created => !matches!(t.loc, Loc::Usage { .. }),
@@ -130,9 +131,10 @@ fn defaults(app: &App) -> Set {
     let cols: &[Col] = match app.tab().loc {
         Loc::Computer => &[Col::Name, Col::Kind, Col::Size, Col::Free],
         Loc::Recents => &[Col::Name, Col::Location, Col::Opened, Col::Size, Col::Kind],
-        Loc::Search { .. } | Loc::Tag(_) => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
+        Loc::Search { .. } | Loc::Tag(_) | Loc::Shelf | Loc::Home => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
         Loc::Usage { files: false, .. } => &[Col::Name, Col::Share, Col::Size, Col::Modified],
         Loc::Usage { .. } => &[Col::Name, Col::Location, Col::Size, Col::Modified],
+        Loc::Duplicates(_) => &[Col::Name, Col::Location, Col::Modified, Col::Size],
         _ if has_origin(app) => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
         _ => crate::media::columns_of(&app.tab().loc).unwrap_or(&[Col::Name, Col::Modified, Col::Size, Col::Kind]),
     };

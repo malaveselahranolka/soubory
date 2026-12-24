@@ -798,11 +798,10 @@ pub fn display_name(p: &Path) -> String {
     name_of(p).map_or_else(|| fallback_display_name(p), |n| n.name)
 }
 
-/// "1,17 MB" in the user's locale (Explorer's own formatter).
 /// "820 položek", "45 tis. položek", "4,2 mil. položek".
 pub fn format_count(n: usize) -> String {
     if n >= 1_000_000 {
-        format!("{} mil. položek", format!("{:.1}", n as f64 / 1e6).replace('.', ","))
+        format!("{} mil. položek", decimal(format!("{:.1}", n as f64 / 1e6)))
     } else if n >= 10_000 {
         format!("{} tis. položek", n / 1000)
     } else {
@@ -823,6 +822,7 @@ pub fn bytes_word(n: u64) -> &'static str {
     }
 }
 
+/// "1,17 MB" in the user's locale (Explorer's own formatter).
 pub fn format_size(bytes: u64) -> String {
     // Windows says "2 bajtů".
     if bytes < 1024 {
@@ -1783,6 +1783,12 @@ mod tests {
             sized: false,
             label: None,
         }
+    }
+
+    #[test]
+    fn counts_follow_the_region_as_sizes_do() {
+        assert_eq!(super::format_count(4_230_000), format!("{} mil. položek", super::decimal("4.2".into())));
+        assert_eq!([2, 5, 45_678].map(super::format_count), ["2 položky", "5 položek", "45 tis. položek"]);
     }
 
     #[test]

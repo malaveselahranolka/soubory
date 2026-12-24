@@ -775,7 +775,7 @@ fn takes_drops(p: &Path) -> bool {
 /// What is under (x, y): the hit, what a drop there does, and what to highlight (`true` = the
 /// whole folder view rather than one item).
 fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
-    // Where a drop onto `loc` goes.
+    // Where a drop onto `loc` goes. The shelf will take files; duplicates and „Domů“ never do.
     let into = |loc: &Loc| match loc {
         Loc::Folder(p) => Want::Path(p.clone()),
         Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id) => Want::Bin,
@@ -818,7 +818,8 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
                 return if e.is_dir { (h, Want::Shell(id.clone()), Some((app.item_rect(i), false))) } else { here() };
             }
             let p = t.path_of(i);
-            if e.is_dir || takes_drops(&p) {
+            // A place that only shows its files gives nothing to them either (an archive would change).
+            if e.is_dir || takes_drops(&p) && !t.loc.only_shows() {
                 (h, if e.is_dir { Want::Path(p) } else { Want::Item(p) }, Some((app.item_rect(i), false)))
             } else {
                 here()
@@ -1197,6 +1198,18 @@ mod tests {
         app.tab_mut().entries[0].full = Some(dir.join("in"));
         app.tab_mut().loc = crate::shellns::recycle_bin().unwrap();
         assert_eq!(on_row(&app), Want::Bin);
+        // The lists of files lying elsewhere take nothing themselves, their folders do. An archive
+        // is changed by what is dropped on it: not where files are only shown.
+        app.tab_mut().entries[0].shell = None;
+        for loc in [Loc::Duplicates(dir.clone()), Loc::Home, Loc::Shelf] {
+            app.tab_mut().loc = loc.clone();
+            for (name, is_dir) in [("in", true), ("a.zip", false), ("a.txt", false)] {
+                let p = dir.join(name);
+                (app.tab_mut().entries[0].is_dir, app.tab_mut().entries[0].full) = (is_dir, Some(p.clone()));
+                let want = if is_dir { Want::Path(p) } else if name == "a.zip" && loc == Loc::Shelf { Want::Item(p) } else { Want::None };
+                assert_eq!(on_row(&app), want, "{loc:?} {name}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

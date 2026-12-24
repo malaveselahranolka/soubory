@@ -179,7 +179,8 @@ fn use_up_cut(app: &mut App, seq: u32, cut: &[PathBuf], r: &Report) {
 /// slow or gone by now.
 pub(super) fn stayed(cut: &[PathBuf], r: &Report) -> Vec<PathBuf> {
     let gone: HashSet<String> = r.facts.iter().filter_map(|f| if let ops::Fact::Moved(p, _) | ops::Fact::DirGone(p) = f { Some(ops::key(p)) } else { None }).collect();
-    cut.iter().filter(|p| !gone.contains(&ops::key(p))).cloned().collect()
+    // With its folder an item inside it went too.
+    cut.iter().filter(|p| !p.ancestors().any(|a| gone.contains(&ops::key(a)))).cloned().collect()
 }
 
 /// Empties the clipboard, unless something newer than `seq` is there.
@@ -218,7 +219,7 @@ pub(crate) fn copy_ends(me: u32) -> Option<u32> {
 
 /// Copy ("copy") or cut ("cut") the selection, wherever its items live.
 pub fn verb_on_selection(app: &mut App, verb: &'static str) {
-    if app.offscreen || crate::shellns::command(app, verb) {
+    if verb == "cut" && app.refuses() || app.offscreen || crate::shellns::command(app, verb) {
         return;
     }
     let paths = app.tab().selected_paths();

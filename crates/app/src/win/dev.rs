@@ -32,6 +32,22 @@ fn focused(app: &App) -> HWND {
 }
 
 /// True when the step was one of these.
+/// "home", "shelf", "dup": a place that is not built yet, listing what is in the open folder, in two
+/// groups where it has them. The only way there (debug builds; also `--render --place`).
+pub fn place(app: &mut App, s: &str) {
+    let dir = app.tab().dir();
+    let mut v = app.tab().entries.clone();
+    v.iter_mut().for_each(|e| e.full = Some(e.path_in(&dir)));
+    let of = v.iter().map(|e| (e.path_in(&dir), !e.is_dir as usize)).collect();
+    app.go(match s {
+        "dup" => Loc::Duplicates(dir),
+        "home" => Loc::Home,
+        _ => Loc::Shelf,
+    });
+    app.tab_mut().given = crate::groups::Given { labels: vec!["Složky".into(), "Nedávné soubory".into()], of };
+    app.fill(v);
+}
+
 pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     // Negative: from the right or the bottom edge.
     let (w, h) = (app.w, app.h);
@@ -97,6 +113,8 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         }
     } else if step == "overview" {
         crate::usage::toggle(app);
+    } else if let (true, Some(s)) = (cfg!(debug_assertions), step.strip_prefix("place:")) {
+        place(app, s);
     } else if step == "usage" {
         *log += &crate::usage::dump(app);
     } else if step == "objects" {
@@ -125,6 +143,23 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     } else if let Some(s) = step.strip_prefix("progress:") {
         // progress:run:42 and the like: an operation that is only shown.
         crate::progress::fake(s);
+    } else if let (true, Some((n, ms))) = (cfg!(debug_assertions), step.strip_prefix("own:").and_then(|s| s.split_once(':')).and_then(|(n, ms)| Some((n.parse::<usize>().ok()?, ms.parse().ok()?)))) {
+        // own:N:MS: work without the shell's engine on the selected files, N items of MS each, which
+        // changes nothing.
+        use crate::progress::{Plan, helper, own, step, stopped};
+        let plan = Plan { sources: app.tab().selected_paths(), ..Default::default() };
+        let work = move |_| {
+            own(&format!("Převádí se {n} obrázků"));
+            let each = || (0..n).any(|i| {
+                step(i, n, &format!("foto {i}.jpg"));
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                stopped()
+            });
+            let cancelled = std::thread::scope(|s| s.spawn(helper(each)).join().unwrap_or(true));
+            crate::prefs::log(&format!("own work ended, cancelled: {cancelled}"));
+            crate::shell::ops::Report { cancelled, ..Default::default() }
+        };
+        crate::undo::run_plan(app.hwnd, format!("převedení {n} obrázků"), plan, work, crate::shell::nothing_after());
     } else if step == "max" {
         caption(app, Cap::Max);
     } else if step == "active" {

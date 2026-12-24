@@ -47,6 +47,44 @@ fn start(kind: Kind, items: Vec<Item>, hook: impl FnMut(&Op) + Send + 'static) -
     (op, t)
 }
 
+/// The engine deletes a file it replaces first, and what it has written of the new one when it is
+/// cancelled: neither is there. The note names it, whatever else was finished.
+#[test]
+fn a_cancel_names_the_file_that_was_being_replaced() {
+    // The file on its own, and one of a folder that is merged; before it a small one that gets done.
+    for (src, torn) in [("src/b.bin", "dst/b.bin"), ("src/X", "dst/X/b.bin")] {
+        let d = Dir::new(&format!("replace{}", src.len()));
+        for f in ["src/b.bin", "src/X/b.bin"] {
+            d.w(f, 64 * MB);
+        }
+        d.w("src/a.bin", 10);
+        let items = d.put(&["src/a.bin", src], "dst");
+        for f in ["dst/a.bin", "dst/b.bin", "dst/X/b.bin", "dst/X/a.bin"] {
+            d.w(f, 100);
+        }
+        let (op, t) = start(Kind::Copy, items, |o| {
+            let mut s = o.lock();
+            s.cancel |= s.bytes.0 > 2 * MB as u64;
+        });
+        let r = t.join().unwrap();
+        end(&op);
+        assert!(r.cancelled && r.torn == [d.p(torn)] && !d.p(torn).exists(), "{r:?}");
+        assert_eq!(std::fs::metadata(d.p(&torn.replacen("dst", "src", 1))).unwrap().len(), 64 * MB as u64, "the source is as it was");
+        assert_eq!(last_word(&op, &r).as_deref(), Some("Zrušeno. „b.bin“ v cíli chybí, nestihl se nahradit."));
+    }
+    // Nothing was in the way: there is nothing to miss.
+    let d = Dir::new("replace-new");
+    d.w("src/b.bin", 64 * MB);
+    let (op, t) = start(Kind::Copy, d.put(&["src/b.bin"], "dst"), |o| {
+        let mut s = o.lock();
+        s.cancel |= s.bytes.0 > 2 * MB as u64;
+    });
+    let r = t.join().unwrap();
+    end(&op);
+    assert!(r.cancelled && r.torn.is_empty() && !d.p("dst/b.bin").exists(), "{r:?}");
+    assert_eq!(last_word(&op, &r).as_deref(), Some("Zrušeno: zkouška."));
+}
+
 /// `f` as the work of an operation, for the tests of what lies below: whether the engine reported to
 /// fm, and the result. `cancel` says at a report (done and total items) whether the user cancels.
 pub fn as_operation(cancel: impl Fn(u64, u64) -> bool + Send + 'static, f: impl FnOnce(HWND) -> Report + Send + 'static) -> (bool, Report) {
@@ -357,6 +395,13 @@ fn the_note_at_the_end() {
     assert_eq!(note(Some(Kind::Copy), true, false), "Zrušeno: kopírování 312 položek. Hotové položky zůstaly, vrátíte je Ctrl+Z.");
     assert_eq!(note(Some(Kind::Copy), false, false), "Zrušeno: kopírování 312 položek.");
     assert_eq!(note(Some(Kind::Delete), false, true), "Zrušeno. Co už bylo odstraněno, vrátit nejde.");
+    let torn = |n: usize, name: &str, done| words::torn_note(&vec![Path::new("C:/dst").join(name); n], done);
+    assert_eq!(torn(1, "a.bin", true), "Zrušeno. „a.bin“ v cíli chybí, nestihl se nahradit. Hotové položky zůstaly, vrátíte je Ctrl+Z.");
+    assert_eq!(torn(3, "a.bin", false), "Zrušeno. V cíli chybí 3 soubory, nestihly se nahradit.");
+    assert_eq!(torn(5, "a.bin", false), "Zrušeno. V cíli chybí 5 souborů, nestihlo se nahradit.");
+    // It never gives way to the sentence about what was finished.
+    let long = "a".repeat(120);
+    assert_eq!(torn(1, &long, true), format!("Zrušeno. „{long}“ v cíli chybí, nestihl se nahradit."));
     let op = begin(HWND::default(), "kopírování 2 položek".into(), None, Plan::default());
     let good = Report { facts: vec![Fact::Created("C:/a".into())], ..Default::default() };
     assert_eq!(last_word(&op, &good), None, "a moment's work needs no word");
@@ -732,6 +777,114 @@ fn start_now_and_cancel_end_the_waiting() {
     let (op, t) = held_one.unwrap();
     assert_eq!(t.join().unwrap().facts.len(), 1);
     assert!(op.lock().held);
+}
+
+// ---- work of fm's own -----------------------------------------------------------------------------
+
+/// Twelve pictures that three threads share, held at the fourth one until `go`.
+#[test]
+fn work_without_the_engine_is_an_operation_like_any_other() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
+    let d = Dir::new("own");
+    let pictures: Vec<PathBuf> = (0..12).map(|n| d.w(&format!("src/{n}.png"), 10)).collect();
+    // A big copy on the same drive runs already: this one does not wait for it.
+    let big = earlier(Kind::Copy, d.p("other"));
+    big.change(|s| (s.phase, s.bytes, s.started) = (Phase::Running, (1, BIG.0), true));
+    let op = begin(HWND::default(), "převedení 12 obrázků".into(), None, Plan { sources: pictures.clone(), ..Default::default() });
+    let (its, go) = (op.clone(), Arc::new(AtomicBool::new(false)));
+    let gate = go.clone();
+    let t = std::thread::spawn(move || {
+        work(&its, |_| {
+            own("Převádí se 12 obrázků");
+            let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    s.spawn(helper(|| {
+                        while let n @ ..12 = next.fetch_add(1, SeqCst) {
+                            step(done.load(SeqCst), 12, &format!("{n}.png"));
+                            while n >= 3 && !gate.load(SeqCst) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            if stopped() {
+                                return;
+                            }
+                            step(done.fetch_add(1, SeqCst) + 1, 12, &format!("{n}.png"));
+                        }
+                    }));
+                }
+            });
+            done.into_inner()
+        })
+    });
+    until(&op, |s| s.items.0 == 3);
+    assert!(op.queued().is_none());
+    let row = || words::row(&op, &op.lock());
+    let r = row();
+    assert_eq!((r.title.as_str(), r.now, r.buttons), ("Převádí se 12 obrázků", Now::Running, vec![Do::Pause, Do::Cancel]));
+    assert!(plain(&r.detail).starts_with("3 z 12, ") && r.detail.ends_with(".png") && r.part == Some(0.25), "{:?}", r.detail);
+    // A picture that takes long is no disk that does not answer.
+    assert!(!row().detail.contains("neodpovídá") && op.lock().heard.is_none());
+    // What would take away a file that it still has to read waits for it.
+    let (away, moved) = start(Kind::Move, d.put(&["src/11.png"], "away"), |_| {});
+    until(&away, |s| s.waits.is_some());
+    // Paused it stands, with its clock, in every thread.
+    op.change(|s| s.paused = true);
+    go.store(true, SeqCst);
+    until(&op, |s| s.clock.since.is_none());
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(plain(&row().detail), "Pozastaveno, 3 z 12");
+    assert!(pictures[11].exists());
+    // The last window closes: nobody could resume it, so it goes on, and not "in a window of Windows".
+    window_closing(HWND::default());
+    assert_ne!(op.lock().now(), Now::Windows);
+    assert_eq!(t.join().unwrap(), 12);
+    let s = op.lock();
+    assert!(s.items == (12, 12) && s.over && !s.paused);
+    drop(s);
+    assert_eq!(moved.join().unwrap().facts.len(), 1);
+}
+
+#[test]
+fn work_without_the_engine_ends_at_a_cancel_and_says_how_far_it_came() {
+    let of = |n: usize| {
+        let op = begin(HWND::default(), "převedení 40 obrázků".into(), None, Plan::default());
+        let its = op.clone();
+        std::thread::spawn(move || work(&its, |_| {
+            own("Převádí se 40 obrázků");
+            for i in 0..n {
+                step(i, 40, "a.png");
+            }
+            its.change(|s| s.cancel = true);
+            assert!(stopped());
+        })).join().unwrap();
+        last_word(&op, &Report { cancelled: true, ..Default::default() }).unwrap()
+    };
+    assert_eq!(of(13), "Zastaveno. Hotovo 12 z 40.");
+    assert_eq!(of(0), "Zastaveno.");
+    // Outside an operation there is nothing to stop.
+    assert!(!stopped());
+}
+
+/// Something in it that needs the engine (a file put in place with an administrator's rights) does
+/// not make it forget what it reads.
+#[test]
+fn a_part_done_by_the_engine_keeps_the_list_of_files() {
+    let d = Dir::new("part");
+    let (src, tmp) = (d.w("src/a.png", 10), d.w("tmp/a.jpg", 10));
+    let items = d.put(&["tmp/a.jpg"], "src");
+    let op = begin(HWND::default(), "převedení 1 obrázku".into(), None, Plan { sources: vec![src.clone()], ..Default::default() });
+    let its = op.clone();
+    let r = std::thread::spawn(move || {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        work(&its, |h| {
+            own("Převádí se 1 obrázek");
+            step(0, 1, "a.png");
+            ops::run(h, Kind::Move, items)
+        })
+    }).join().unwrap();
+    assert!(r.facts.len() == 1 && !tmp.exists() && d.p("src/a.jpg").exists(), "{r:?}");
+    assert_eq!(op.lock().plan.sources, [src]);
+    assert_eq!(words::row(&op, &op.lock()).title, "Převádí se 1 obrázek");
 }
 
 // ---- shutting down, ejecting, undo -------------------------------------------------------------------

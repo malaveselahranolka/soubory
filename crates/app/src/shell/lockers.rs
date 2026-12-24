@@ -126,7 +126,8 @@ pub fn close(l: &[Locker]) -> bool {
 pub fn ask_selected(app: &mut App) {
     let t = app.tab();
     let mut paths = if matches!(t.loc, crate::app::Loc::Computer) { Vec::new() } else { t.selected_paths() };
-    paths.retain(|p| p.is_absolute());
+    // No drives, which „Domů“ has too.
+    paths.retain(|p| p.is_absolute() && p.parent().is_some());
     if paths.is_empty() {
         return app.fail("Nejdřív vyberte soubor nebo složku.");
     }

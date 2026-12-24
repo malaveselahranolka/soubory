@@ -105,7 +105,8 @@ impl Dialog {
             .filter(|o| !(ends && o.id == self.op.id) && window(o.anchor()) == home)
             .filter_map(|o| {
                 let s = o.lock();
-                (s.shows() && !s.rights && !s.native).then(|| s.brief())
+                // (fm's own work has no object like this one that would clear the button after it.)
+                (s.shows() && !s.rights && !s.native && s.own.is_none()).then(|| s.brief())
             })
             .collect();
         let strip = words::strip_of(&briefs);

@@ -176,6 +176,61 @@ fn the_other_pane_gets_the_selection() {
     assert_eq!(b.tree(), before);
 }
 
+/// Names are given so that nothing selected can end up in the place of something else selected.
+#[test]
+fn names_for_a_folder_are_shared_out_before_anything_starts() {
+    let b = Bench::new("names");
+    for f in ["one/a.txt", "two/a.txt", "one/X/in.txt", "dst/a.txt", "dst/a (2).txt", "dst/own.txt", "one/own.txt", ".git/x", "one/.env", "two/.env"] {
+        b.w(f, f);
+    }
+    let of = |from: &[&str], moving| {
+        let paths: Vec<PathBuf> = from.iter().map(|p| b.p(p)).collect();
+        let short = |i: &Item| (i.src.strip_prefix(&b.root).unwrap().to_string_lossy().replace('\\', "/"), i.name.as_ref().map(|n| n.to_string_lossy().into_owned()));
+        distinct(&paths, &b.p("dst"), moving).iter().map(short).collect::<Vec<_>>()
+    };
+    let plain = |s: &str| (s.to_string(), None);
+    let named = |s: &str, n: &str| (s.to_string(), Some(n.to_string()));
+    // Alone it is Windows' question, as ever; the second one is not. The question comes last: "keep
+    // both" looks for a free name when all the others have theirs.
+    assert_eq!(of(&["one/a.txt"], true), [plain("one/a.txt")]);
+    assert_eq!(of(&["one/a.txt", "two/a.txt"], true), [named("two/a.txt", "a (3).txt"), plain("one/a.txt")]);
+    // One of them is there already: nothing takes its place, moved or copied.
+    assert_eq!(of(&["one/own.txt", "dst/own.txt"], true), [named("one/own.txt", "own (2).txt")]);
+    assert_eq!(of(&["one/own.txt", "dst/own.txt"], false), [named("one/own.txt", "own (2).txt"), named("dst/own.txt", "own - kopie.txt")]);
+    // What lies in a folder that goes too, goes with it; a copy of both is what was asked for.
+    assert_eq!(of(&["one/X/in.txt", "one/X"], true), [plain("one/X")]);
+    assert_eq!(of(&["one/X/in.txt", "one/X"], false), [plain("one/X/in.txt"), plain("one/X")]);
+    // The same item twice is one.
+    assert_eq!(of(&["one/a.txt", "ONE/A.txt"], true).len(), 1);
+    assert_eq!(of(&["one/.env", "two/.env"], false), [plain("one/.env"), named("two/.env", ".env (2)")]);
+}
+
+/// Two files of one name from two folders (a search, a tag), moved into a third one: with "replace"
+/// as the answer the second took the place of the first, which was the only one there is.
+#[test]
+fn items_of_one_name_never_replace_each_other() {
+    let mut b = Bench::new("twins");
+    for f in ["one/a.txt", "two/a.txt", "three/A.TXT", "one/a (2).txt", "one/X/n.txt", "two/X/n.txt"] {
+        b.w(f, f);
+    }
+    std::fs::create_dir_all(b.p("dst")).unwrap();
+    let before = b.tree();
+    let all = ["one/a.txt", "two/a.txt", "three/A.TXT", "one/a (2).txt", "one/X", "two/X"].map(|p| b.p(p)).to_vec();
+    let after = |b: &Bench| b.tree().into_iter().filter(|l| l.starts_with("dst/") && l.contains('=')).collect::<Vec<_>>();
+    let apart = ["dst/A (4).TXT=three/A.TXT", "dst/X (2)/n.txt=two/X/n.txt", "dst/X/n.txt=one/X/n.txt", "dst/a (2).txt=one/a (2).txt", "dst/a (3).txt=two/a.txt", "dst/a.txt=one/a.txt"];
+    for moving in [true, false] {
+        transfer(HWND::default(), all.clone(), b.p("dst"), moving, nothing_after());
+        assert_eq!(after(&b), apart, "moving: {moving}");
+        let done = b.tree();
+        assert!(b.undo().starts_with("Vráceno: "));
+        assert_eq!(b.tree(), before);
+        assert!(b.redo().starts_with("Opakováno: "));
+        assert_eq!(b.tree(), done);
+        b.undo();
+        assert_eq!(b.tree(), before);
+    }
+}
+
 #[test]
 fn copies_are_undone_to_the_bin_and_come_back() {
     let mut b = Bench::new("copy");
@@ -578,12 +633,254 @@ fn known_folders_have_a_menu_and_can_be_a_destination() {
     }
 }
 
+/// The two places that only show their files, and the shelf, which does not, with the same rows:
+/// two files and a folder of the bench, and a drive.
+impl Bench {
+    fn shown_in(&mut self, loc: Loc) {
+        let t = self.app.tab_mut();
+        t.loc = loc;
+        crate::viewstore::enter(t, false);
+        // Not by fsys::entries_of: while another test has it ask the drive, it knows only names.
+        self.app.fill(vec![row("a.txt", self.p("one/a.txt"), 0x20), row("b.jpg", self.p("two/b.jpg"), 0x20), row("sub", self.p("sub"), 0x10), row("Data (Q:)", r"Q:\".into(), 0x10)]);
+    }
+    /// Exactly these rows are selected, and there are no notes.
+    fn pick(&mut self, names: &[&str]) {
+        self.note();
+        let t = self.app.tab_mut();
+        t.sel.clear();
+        let rows: Vec<usize> = names.iter().map(|n| t.entries.iter().position(|e| e.name == *n).unwrap()).collect();
+        t.sel.set_many(rows, &[]);
+    }
+}
+
+fn row(name: &str, full: PathBuf, attrs: u32) -> fsys::Entry {
+    fsys::Entry { is_dir: attrs == 0x10, attrs, full: Some(full), ..crate::app::tests::test_entry(name) }
+}
+
+const FILES: [&str; 2] = ["a.txt", "b.jpg"];
+
+fn doors_bench(tag: &str) -> (Bench, [Loc; 2]) {
+    let mut b = Bench::new(tag);
+    b.w("one/a.txt", "a");
+    b.w("two/b.jpg", "b");
+    b.w("sub/in.txt", "in");
+    let places = [Loc::Duplicates(b.root.clone()), Loc::Home];
+    b.shown_in(places[0].clone());
+    (b, places)
+}
+
+/// A command given at both places on the files, on one file and on the folder says why it does
+/// nothing, and does nothing.
+fn refused(tag: &str, command: impl Fn(&mut App)) {
+    let (mut b, places) = doors_bench(tag);
+    let before = b.tree();
+    for loc in places {
+        b.shown_in(loc.clone());
+        for picked in [&FILES[..], &FILES[..1], &["sub"], &["sub", "a.txt"]] {
+            b.pick(picked);
+            command(&mut b.app);
+            assert_eq!(b.note(), loc.refusal().unwrap(), "{loc:?} {picked:?}");
+        }
+    }
+    assert_eq!(b.tree(), before);
+    assert_eq!((crate::undo::next(true), b.app.batch.is_none()), (None, true));
+}
+
+#[test]
+fn door_cut() {
+    refused("door-cut", |app| verb_on_selection(app, "cut"));
+}
+
+#[test]
+fn door_rename() {
+    // What a field already open does at its end: win/edits.rs.
+    refused("door-rename", crate::win::begin_rename);
+}
+
+#[test]
+fn door_batch() {
+    refused("door-batch", crate::batch::open);
+    // The shelf lists files as Nedávné does: there the sheet opens.
+    let (mut b, _) = doors_bench("door-batch2");
+    b.shown_in(Loc::Shelf);
+    b.pick(&FILES);
+    crate::batch::open(&mut b.app);
+    assert_eq!(b.app.batch.take().map(|s| s.items.len()), Some(2));
+}
+
+#[test]
+fn door_new_folder_with_selection() {
+    refused("door-group", new_folder_with_selection);
+}
+
+#[test]
+fn door_pack() {
+    refused("door-pack", crate::archive::pack);
+}
+
+/// What needs a folder of its own to work in has none in these places, nor on the shelf.
+#[test]
+fn door_duplicate_and_new_folder() {
+    let (mut b, places) = doors_bench("door-dup");
+    let before = b.tree();
+    for loc in places.into_iter().chain([Loc::Shelf]) {
+        b.shown_in(loc);
+        b.pick(&["a.txt"]);
+        duplicate(&mut b.app);
+        new_folder(&mut b.app);
+        assert_eq!((b.tree(), b.note()), (before.clone(), "Tady nelze vytvořit složku.".into()));
+    }
+}
+
+#[test]
+fn door_delete() {
+    refused("door-delete", |app| {
+        // Duplicates have a door of their own, for what is ticked; it is not here yet.
+        for (permanent, says) in [(false, "Nejdřív označte, co se má přesunout do koše (Insert)."), (true, "Odsud jdou soubory jen do koše.")] {
+            delete(app, permanent);
+            if matches!(app.tab().loc, Loc::Duplicates(_)) {
+                assert_eq!(app.status_note.take().unwrap().text, says);
+                app.refuses();
+            }
+        }
+    });
+    // Neither key touches a file on the shelf.
+    let (mut b, _) = doors_bench("door-delete2");
+    let before = b.tree();
+    b.shown_in(Loc::Shelf);
+    b.pick(&["a.txt", "sub"]);
+    delete(&mut b.app, false);
+    assert_eq!(b.note(), "");
+    delete(&mut b.app, true);
+    assert!(b.note().starts_with("Klávesy Shift+Delete tu nic neodstraňují."));
+    assert_eq!((b.tree(), crate::undo::next(true)), (before, None));
+}
+
+/// Moving to the other pane is refused, copying there is not.
+#[test]
+fn door_other_pane() {
+    let (mut b, places) = doors_bench("door-pane");
+    let dst = b.p("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    crate::panes::open(&mut b.app, Loc::Folder(dst));
+    let before = b.tree();
+    for loc in places {
+        b.shown_in(loc.clone());
+        b.pick(&FILES);
+        crate::panes::send(&mut b.app, true);
+        assert_eq!((b.note(), b.tree()), (loc.refusal().unwrap().to_string(), before.clone()));
+        assert_eq!(crate::panes::across(&b.app, false), Ok((vec![b.p("one/a.txt"), b.p("two/b.jpg")], b.p("dst"))));
+    }
+    b.pick(&["Data (Q:)"]);
+    assert_eq!(crate::panes::across(&b.app, false), Err("Tyto položky nejsou soubory na disku."), "a drive in Domů");
+    b.shown_in(Loc::Shelf);
+    b.pick(&FILES);
+    crate::panes::send(&mut b.app, true);
+    assert_eq!(b.tree(), ["dst/", "dst/a.txt=a", "dst/b.jpg=b", "one/", "sub/", "sub/in.txt=in", "two/"], "{}", b.note());
+}
+
+/// Files go out as a copy or a link, never as a move; with a folder or a drive only as a link.
+#[test]
+fn door_drag_out() {
+    let (mut b, places) = doors_bench("door-drag");
+    let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    for loc in places.into_iter().chain([Loc::Shelf]) {
+        b.shown_in(loc.clone());
+        for (picked, only) in [(&FILES[..], DROPEFFECT_COPY | DROPEFFECT_LINK), (&["sub"], DROPEFFECT_LINK), (&["a.txt", "Data (Q:)"], DROPEFFECT_LINK)] {
+            b.pick(picked);
+            assert_eq!(crate::shell::drag_effects(&b.app), if loc == Loc::Shelf { all } else { only }, "{loc:?} {picked:?}");
+        }
+        // Its server says nothing: it may be a folder.
+        b.app.fill(vec![row("a.txt", r"\\server\a.txt".into(), 0)]);
+        b.pick(&["a.txt"]);
+        assert_eq!(crate::shell::drag_effects(&b.app), if loc == Loc::Shelf { all } else { DROPEFFECT_LINK });
+    }
+}
+
+/// A drive in „Domů“ is no file for the commands that take files, alone or among them.
+#[test]
+fn door_selected_files() {
+    let (mut b, _) = doors_bench("door-files");
+    b.shown_in(Loc::Home);
+    for loc in [Loc::Home, Loc::Computer] {
+        b.app.tab_mut().loc = loc.clone();
+        for (picked, n) in [(&["a.txt", "sub"][..], Some(2)), (&["Data (Q:)"], None), (&["a.txt", "Data (Q:)"], None)] {
+            b.pick(picked);
+            assert_eq!(crate::shellns::selected_files(&b.app).map(|f| f.len()), n.filter(|_| loc == Loc::Home), "{loc:?} {picked:?}");
+        }
+    }
+}
+
+/// The menu of files has no row that changes them, or makes something beside them; the rest is there.
+#[test]
+fn door_item_menu() {
+    // Windows' own rows come later and are taken out by their verbs: elsewhere these two stay.
+    assert!(menus::OWN_ITEM.ends_with(&["rotate90", "rotate270"]));
+    let (mut b, places) = doors_bench("door-menu");
+    let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
+    let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];
+    b.w("one/c.zip", "");
+    let other = b.p("sub");
+    crate::panes::open(&mut b.app, Loc::Folder(other));
+    let menu = |b: &mut Bench, loc: Loc| {
+        b.shown_in(loc);
+        let zip = b.p("one/c.zip");
+        b.app.fill(vec![row("c.zip", zip, 0x20)]);
+        b.pick(&["c.zip"]);
+        crate::shell::menudev::log();
+        item_menu(&mut b.app, POINT::default());
+        let log = crate::shell::menudev::log();
+        let has = |name: &&&str| log.lines().any(|l| l.strip_prefix(**name).is_some_and(|r| r.starts_with(" | ") || r.starts_with(" [")));
+        (changes.iter().filter(has).count(), stays.iter().filter(has).count(), log.clone())
+    };
+    let (n, m, log) = menu(&mut b, Loc::Shelf);
+    assert_eq!((n, m), (changes.len(), stays.len()), "{log}");
+    for loc in places {
+        let (n, m, log) = menu(&mut b, loc.clone());
+        assert_eq!((n, m), (0, stays.len()), "{loc:?}\n{log}");
+    }
+}
+
+/// A new file comes whole and under a free name, and what is there stays.
+#[test]
+fn a_new_file_never_takes_the_place_of_another() {
+    let b = Bench::new("put-new");
+    b.w("d/foto.jpg", "old");
+    b.w("d/~fm-foto.jpg", "somebody's");
+    let d = b.p("d");
+    assert_eq!(aside(&d, "foto.jpg"), d.join("~fm-foto (2).jpg"));
+    assert_eq!(aside(&d, "nové"), d.join("~fm-nové"));
+    assert_eq!(put_new(&d, "foto.jpg", b"one").unwrap(), d.join("foto (2).jpg"));
+    assert_eq!(put_new(&d, "FOTO.JPG", b"two").unwrap(), d.join("FOTO (3).JPG"));
+    assert_eq!(put_new(&d, ".gitignore", b"").unwrap(), d.join(".gitignore"));
+    let there = ["d/", "d/.gitignore=", "d/FOTO (3).JPG=two", "d/foto (2).jpg=one", "d/foto.jpg=old", "d/~fm-foto.jpg=somebody's"];
+    assert_eq!(b.tree(), there);
+    // What cannot be put there leaves nothing behind.
+    assert_eq!(put_new(&d.join("gone"), "a.txt", b"x").unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    assert!(put_new(&d, "a?.txt", b"x").is_err());
+    assert_eq!(b.tree(), there);
+}
+
+/// Two at once for one name: each gets its own.
+#[test]
+fn new_files_made_at_once_share_no_name() {
+    let b = Bench::new("put-new-both");
+    let d = b.root.clone();
+    let made: Vec<PathBuf> = std::thread::scope(|s| {
+        let t: Vec<_> = (0..8).map(|k| (k, &d)).map(|(k, d)| s.spawn(move || (0..10).map(|n| put_new(d, "a.txt", format!("{k} {n}").as_bytes()).unwrap()).collect::<Vec<_>>())).collect();
+        t.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(made.iter().collect::<HashSet<_>>().len(), 80);
+    let texts: HashSet<String> = made.iter().map(|p| std::fs::read_to_string(p).unwrap()).collect();
+    assert_eq!((texts.len(), std::fs::read_dir(&d).unwrap().count()), (80, 80));
+}
+
 /// What of a cut stays on the clipboard comes from the operation's own report: the disk it was on
 /// may be slow or gone.
 #[test]
 fn what_stayed_of_a_cut_is_known_without_asking_the_disk() {
     let p = |s: &str| PathBuf::from(format!(r"Q:\není\{s}"));
-    let cut = [p("a.txt"), p("Složka"), p("sloučená"), p("b.txt")];
+    let cut = [p("a.txt"), p("Složka"), p(r"Složka\uvnitř.txt"), p("sloučená"), p("b.txt")];
     let r = Report {
         facts: vec![Fact::Moved(p("A.txt"), p("x")), Fact::Moved(p("složka"), p("y")), Fact::Moved(p(r"sloučená\in.txt"), p("z")), Fact::DirGone(p("sloučená"))],
         ..Default::default()

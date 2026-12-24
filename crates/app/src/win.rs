@@ -21,7 +21,7 @@ use windows::{
     core::*,
 };
 
-mod dev;
+pub(crate) mod dev;
 mod edits;
 mod full;
 mod watch;
@@ -1082,6 +1082,8 @@ fn follow_drives(left: impl Fn(&Path) -> bool) {
 
 pub(crate) fn follow_drives_in(a: &mut App, left: impl Fn(&Path) -> bool) {
     let gone = |loc: &Loc| loc.dir_shown().is_some_and(&left);
+    // What the shelf holds comes back with its drive.
+    let drives = |loc: &Loc| matches!(loc, Loc::Computer | Loc::Shelf | Loc::Home);
     crate::sidebar::rebuild(a);
     crate::placebar::drives_changed(a);
     // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
@@ -1097,11 +1099,11 @@ pub(crate) fn follow_drives_in(a: &mut App, left: impl Fn(&Path) -> bool) {
             }
             continue;
         }
-        if !on_gone && i != cur && matches!(a.tabs[i].loc, Loc::Computer) {
+        if !on_gone && i != cur && drives(&a.tabs[i].loc) {
             a.tabs[i].stale = true;
             continue;
         }
-        if !on_gone && !(i == cur && matches!(a.tabs[i].loc, Loc::Computer)) {
+        if !on_gone && !(i == cur && drives(&a.tabs[i].loc)) {
             continue;
         }
         a.cur = i;
@@ -1143,9 +1145,8 @@ fn known(what: usize) {
         }
         crate::fsys::KNOWN_ANSWER => crate::app::roots_answered(a),
         crate::fsys::KNOWN_ITEMS => {
-            let places = |t: &crate::app::Tab| matches!(t.loc, Loc::Recents | Loc::Tag(_));
-            a.tabs.iter_mut().filter(|t| places(t)).for_each(|t| t.stale = true);
-            if places(a.tab()) && !a.busy() {
+            a.tabs.iter_mut().filter(|t| t.loc.lists_paths()).for_each(|t| t.stale = true);
+            if a.tab().loc.lists_paths() && !a.busy() {
                 a.reload(None);
             }
             a.invalidate();

@@ -36,6 +36,13 @@ pub enum Loc {
     },
     /// What takes up space in `dir` (usage.rs); `files`: the biggest files instead of its children.
     Usage { dir: PathBuf, files: bool },
+    /// Files of the same contents under the folder, in groups. Like the next two not built yet:
+    /// every site has its answer for them, nothing opens them (only a debug step of win/dev.rs).
+    Duplicates(PathBuf),
+    /// The shelf: what the user put aside, wherever it lies.
+    Shelf,
+    /// „Domů“: folders and favourites, drives and recent files.
+    Home,
 }
 
 impl Loc {
@@ -54,7 +61,35 @@ impl Loc {
             Loc::Search { text, .. } => format!("Hledání „{text}“"),
             Loc::Shell { name, .. } => name.clone(),
             Loc::Usage { dir, .. } => crate::usage::title(dir),
+            Loc::Duplicates(root) => format!("Duplicity: {}", fsys::display_name(root)),
+            Loc::Shelf => "Polička".into(),
+            Loc::Home => "Domů".into(),
         }
+    }
+    /// Lists in an order of their own until the user sorts them (Tab::ranked): the best matches
+    /// first, or as the place has them.
+    fn has_rank(&self) -> bool {
+        matches!(self, Loc::Search { .. } | Loc::Duplicates(_) | Loc::Shelf | Loc::Home)
+    }
+    /// A list of items that lie anywhere: nothing watches them, so it lists again after operations.
+    pub fn lists_paths(&self) -> bool {
+        matches!(self, Loc::Recents | Loc::Tag(_) | Loc::Duplicates(_) | Loc::Shelf | Loc::Home)
+    }
+    /// The place only points at files that lie elsewhere: nothing in it is deleted, moved, renamed
+    /// or changed. Whoever does that to a selection asks this first (App::refuses says why, too).
+    pub fn only_shows(&self) -> bool {
+        self.refusal().is_some()
+    }
+    pub fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Loc::Duplicates(_) => Some("Seznam na soubory jen odkazuje. Změnit je můžete v jejich umístění."),
+            Loc::Home => Some("Domů na položky jen odkazuje. Smazat, přesunout nebo přejmenovat je můžete v jejich umístění."),
+            _ => None,
+        }
+    }
+    /// The place says itself which group its items are in (GroupKey::Given).
+    pub fn gives_groups(&self) -> bool {
+        matches!(self, Loc::Duplicates(_) | Loc::Home)
     }
 }
 
@@ -171,7 +206,8 @@ pub struct Tab {
     pub shared: Option<(SortKey, bool)>,
     /// Column view: horizontal scroll.
     pub col_scroll: f32,
-    /// Search results in relevance order until a column header is clicked.
+    /// Search results in relevance order until a column header is clicked; so every place with an
+    /// order of its own (`ranked`).
     pub by_rank: bool,
     /// A slow location (network, device) is still being listed.
     pub loading: bool,
@@ -182,6 +218,8 @@ pub struct Tab {
     /// Labels of the groups the user folded here.
     pub closed: std::collections::HashSet<String>,
     pub groups: Vec<groups::Group>,
+    /// Whose they are, where the place makes them (GroupKey::Given).
+    pub given: groups::Given,
     /// Bring the focus into view when the pending async list arrives (after a regroup).
     pub reveal_on_load: bool,
     /// Folder sizes arrived under a press, drag or rename: re-sort once it ends (flush_deferred).
@@ -237,6 +275,9 @@ fn list_key(loc: &Loc) -> Option<PathBuf> {
         Loc::Recents => Some("::recents".into()),
         Loc::Tag(i) => Some(format!("::tag{i}").into()),
         Loc::Usage { dir, files } => Some(crate::usage::key(dir, *files)),
+        Loc::Duplicates(root) => Some(format!("::duplicates{}", root.display()).into()),
+        Loc::Shelf => Some("::shelf".into()),
+        Loc::Home => Some("::home".into()),
         _ => None,
     }
 }
@@ -274,6 +315,7 @@ impl Tab {
             group_asc: None,
             closed: Default::default(),
             groups: Vec::new(),
+            given: Default::default(),
             reveal_on_load: false,
             resort_pending: false,
             stale: false,
@@ -298,6 +340,18 @@ impl Tab {
     pub fn dir(&self) -> PathBuf {
         self.loc.folder().map(Path::to_path_buf).unwrap_or_default()
     }
+    /// The list is in the place's own order, not sorted by a column.
+    pub fn ranked(&self) -> bool {
+        self.loc.has_rank() && self.by_rank
+    }
+    /// A drive or a phone, not a folder: all of "Tento počítač", some rows of „Domů“.
+    pub fn is_drive(&self, e: &Entry) -> bool {
+        match self.loc {
+            Loc::Computer => true,
+            Loc::Home => e.shell.is_some() || e.full.as_deref().is_some_and(|p| p.parent().is_none()),
+            _ => false,
+        }
+    }
     pub fn path_of(&self, i: usize) -> PathBuf {
         self.entries[i].path_in(&self.dir())
     }
@@ -319,8 +373,7 @@ impl Tab {
         let selected: Vec<_> = self.sel.indices().into_iter().map(|i| id(&self.entries[i])).collect();
         let (focus, anchor) = (at(self, self.sel.focus), at(self, self.sel.anchor));
         // A relevance-ordered search keeps its own order; only the groups move.
-        let ranked = matches!(self.loc, Loc::Search { .. }) && self.by_rank;
-        if !ranked {
+        if !self.ranked() {
             crate::listsort::Order::of(self, folders_first).sort(&mut self.entries, &dir);
         }
         groups::apply(self, folders_first);
@@ -924,6 +977,7 @@ impl App {
                 None if self.offscreen => Some(match self.tab().loc {
                     Loc::Recents => Ok(crate::shell::recent_items(200)),
                     Loc::Tag(i) => Ok(fsys::entries_of(crate::tags::items_with(i))),
+                    Loc::Duplicates(_) | Loc::Shelf | Loc::Home => Ok(Vec::new()),
                     _ => fsys::list_shown(&p, show_hidden),
                 }),
                 None if self.hwnd.is_invalid() => {
@@ -953,6 +1007,7 @@ impl App {
                             let tagged = crate::tags::items_with(i);
                             fsys::list_place(hwnd, id, wait, move || fsys::entries_of(tagged))
                         }
+                        Loc::Duplicates(_) | Loc::Shelf | Loc::Home => fsys::ListOutcome::Ready(Ok(Vec::new())),
                         _ => fsys::list_dir_timed(&p, show_hidden, hwnd, id, wait, move || armed.wait()),
                     };
                     match out {
@@ -1000,7 +1055,7 @@ impl App {
         t.since = None;
         t.resort_pending = false;
         let res: std::io::Result<Vec<Entry>> = match &t.loc {
-            Loc::Folder(_) | Loc::Recents | Loc::Tag(_) | Loc::Usage { .. } => listed.unwrap(),
+            Loc::Folder(_) | Loc::Recents | Loc::Tag(_) | Loc::Usage { .. } | Loc::Duplicates(_) | Loc::Shelf | Loc::Home => listed.unwrap(),
             Loc::Computer => Ok(fsys::volumes()
                 .into_iter()
                 .inspect(|v| {
@@ -1034,10 +1089,10 @@ impl App {
                     v.retain(|e| crate::pick::shows(f, e));
                 }
                 // Drives carry their capacity, not an indexed size.
-                if !matches!(t.loc, Loc::Computer | Loc::Usage { .. }) {
+                if !matches!(t.loc, Loc::Computer | Loc::Usage { .. } | Loc::Duplicates(_) | Loc::Home) {
                     crate::search::known_sizes(&mut v, &t.dir());
                 }
-                if ready.is_none() {
+                if ready.is_none() && !t.ranked() {
                     crate::listsort::Order::of(t, folders_first).sort(&mut v, &t.dir());
                 }
                 t.entries = v;
@@ -1111,6 +1166,13 @@ impl App {
         if delivered && again {
             crate::win::folder_changed(self);
         }
+    }
+
+    /// The rows of a place that makes them itself (`Tab::given` has their groups).
+    pub fn fill(&mut self, v: Vec<Entry>) {
+        let t = self.tab_mut();
+        t.pending_list = Some((list_key(&t.loc).unwrap_or_default(), Ok(v)));
+        self.reload(None);
     }
 
     /// The list of a place the user returned to is there: the same item, the same rows on screen.
@@ -1231,7 +1293,7 @@ impl App {
 
     /// Whether there is something above this place (what [`Self::up`] would do).
     pub fn can_up(&self) -> bool {
-        matches!(self.tab().loc, Loc::Folder(_) | Loc::Shell { .. } | Loc::Search { scope: Some(_), .. } | Loc::Usage { .. })
+        !matches!(self.tab().loc, Loc::Computer | Loc::Recents | Loc::Tag(_) | Loc::Search { scope: None, .. })
     }
 
     pub fn up(&mut self) {
@@ -1265,6 +1327,11 @@ impl App {
                 let (loc, name) = (crate::shellns::up_of(id), name.clone());
                 self.go_select(loc, Some(name));
             }
+            Loc::Duplicates(root) => {
+                let root = root.clone();
+                self.go(Loc::Folder(root));
+            }
+            Loc::Shelf | Loc::Home => self.go(Loc::Computer),
             _ => {}
         }
     }
@@ -1355,12 +1422,13 @@ impl App {
         // again (live updates reach only the shown tab); a walk went on and only shows its finds.
         // A tag place has no watcher (renames, deletes and moves of tagged items), so it lists
         // again too, as does a tab grouped by tags. A folder is watched only while its tab is
-        // shown: it lists again as well, behind the rows it had (selection and scroll stay).
+        // shown: it lists again as well, behind the rows it had (selection and scroll stay). What
+        // the shelf and the other lists of paths show may be gone since.
         let t = self.tab();
         if crate::search::keeps(t) && !t.stale {
             crate::search::show_walk(self);
             self.flush_deferred();
-        } else if t.stale || matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Tag(_) | Loc::Usage { .. }) || self.groups_by_tags() {
+        } else if t.stale || !matches!(t.loc, Loc::Computer | Loc::Recents | Loc::Shell { .. }) || self.groups_by_tags() {
             // A tab that was closed or left while it was listed knows its item by name.
             let sel = self.tab_mut().pending_select.take();
             self.reload(sel.as_deref());
@@ -1372,6 +1440,9 @@ impl App {
     }
 
     pub fn set_view(&mut self, v: View) {
+        if v != View::List && matches!(self.tab().loc, Loc::Duplicates(_)) {
+            return self.note(ONLY_LIST);
+        }
         crate::win::end_rename(self);
         let (first, own) = (self.prefs.folders_first, self.pick.is_none());
         let t = self.tab_mut();
@@ -1398,16 +1469,20 @@ impl App {
     }
 
     /// A click on a column header: sorts by it, the next click turns the direction. In a search
-    /// the third click is back at the best matches first.
+    /// the third click is back at the best matches first, in other places at their own order.
     pub fn set_sort(&mut self, key: SortKey) {
         let t = self.tab();
         let natural = crate::columns::natural_asc(key);
-        let ranked = matches!(t.loc, Loc::Search { .. }) && t.by_rank;
-        if t.sort != key || ranked {
+        if t.sort != key || t.ranked() {
             self.sort_by(key, natural);
-        } else if matches!(t.loc, Loc::Search { .. }) && t.asc != natural {
+        } else if t.loc.has_rank() && t.asc != natural {
             self.tab_mut().by_rank = true;
-            crate::search::run(self);
+            if matches!(self.tab().loc, Loc::Search { .. }) {
+                crate::search::run(self);
+            } else {
+                self.reload(None);
+                self.invalidate();
+            }
         } else {
             self.sort_by(key, !t.asc);
         }
@@ -1427,6 +1502,8 @@ impl App {
                 crate::search::resort(self);
             }
         } else {
+            let t = self.tab_mut();
+            t.by_rank &= !t.loc.has_rank();
             self.sort_again();
             crate::views::refresh_columns(self);
         }
@@ -1481,6 +1558,9 @@ impl App {
     }
 
     pub fn set_group(&mut self, key: GroupKey) {
+        if self.tab().loc.gives_groups() {
+            return self.note(if self.tab().loc == Loc::Home { "Domů má vlastní skupiny." } else { ONLY_LIST });
+        }
         crate::win::end_rename(self);
         if self.tab().group == key {
             return;
@@ -1543,6 +1623,14 @@ impl App {
     /// Something did not work: stays longer, in the warning's colour.
     pub fn fail(&mut self, s: &str) {
         self.show_note(s, true, 9000);
+    }
+
+    /// Asked by everything that changes the selected files: true, with the reason on screen, where
+    /// the place only shows them.
+    pub fn refuses(&mut self) -> bool {
+        let why = self.tab().loc.refusal();
+        why.into_iter().for_each(|s| self.fail(s));
+        why.is_some()
     }
 
     fn show_note(&mut self, s: &str, bad: bool, ms: u32) {
@@ -1911,6 +1999,8 @@ pub fn roots_answered(app: &mut App) {
     app.invalidate();
 }
 
+const ONLY_LIST: &str = "Duplicity se zobrazují jen jako seznam.";
+
 const SLOW: &str = "Síťová místa a zařízení mohou chvíli trvat.";
 
 /// What an empty view says while its listing runs: a disk that spins up or a server that does not
@@ -1978,13 +2068,82 @@ pub(crate) mod tests {
     fn up_is_offered_where_it_leads_somewhere() {
         let bin = crate::shellns::recycle_bin().unwrap();
         let search = |scope| Loc::Search { text: "a".into(), scope };
-        for loc in [Loc::Computer, Loc::Recents, Loc::Tag(0), Loc::Folder(r"C:\".into()), Loc::Folder(r"X:\a".into()), bin, search(None), search(Some(r"X:\a".into()))] {
+        for loc in [Loc::Computer, Loc::Recents, Loc::Tag(0), Loc::Folder(r"C:\".into()), Loc::Folder(r"X:\a".into()), bin, search(None), search(Some(r"X:\a".into())), Loc::Duplicates(r"X:\a".into()), Loc::Shelf, Loc::Home] {
             let mut app = App::new(Loc::Computer);
             app.offscreen = true;
             app.tab_mut().loc = loc.clone();
             let can = app.can_up();
             app.up();
             assert_eq!(can, app.tab().loc != loc, "{loc:?}");
+        }
+    }
+
+    /// Duplicates, the shelf and „Domů“ are not built yet; their answers are there, and nothing the
+    /// user does or an older file says leads to them.
+    #[test]
+    fn places_to_come_have_their_answers() {
+        let root = PathBuf::from(r"X:\Fotky");
+        let all = [Loc::Duplicates(root.clone()), Loc::Shelf, Loc::Home];
+        let of = |f: &dyn Fn(&App) -> String| {
+            all.each_ref().map(|l| {
+                let mut app = App::new(l.clone());
+                app.offscreen = true;
+                crate::viewstore::enter(app.tab_mut(), false);
+                f(&app)
+            })
+        };
+        assert_eq!(of(&|a| a.tab().loc.title()), ["Duplicity: Fotky", "Polička", "Domů"]);
+        assert_eq!(of(&|a| format!("{:?}", a.tab().loc.dir_shown())), [r#"Some("X:\\Fotky")"#, "None", "None"]);
+        assert_eq!(of(&crate::address::text_of), [r"X:\Fotky", "Polička", "Domů"]);
+        assert_eq!(of(&|a| crate::address::of(&a.tab().loc)), [r"X:\Fotky", "", ""]);
+        assert_eq!(of(&|a| crate::session::place_text(&a.tab().loc)), ["folder\tX:\\Fotky", "shelf", "home"]);
+        assert_eq!(of(&|a| crate::target::explorer_args(&a.tab().loc, Some(Path::new(r"X:\a.txt")))), [r#""X:\Fotky""#, r#"/select,"X:\a.txt""#, r#"/select,"X:\a.txt""#]);
+        assert_eq!(of(&|a| format!("{:?} {:?} {}", a.tab().view, a.tab().group, a.tab().ranked())), ["List Given true", "List None true", "Tiles Given true"]);
+        assert_eq!(of(&|a| format!("{:?}", crate::columns::shown(a).iter().map(|c| c.0).take(2).collect::<Vec<_>>())), ["[Name, Location]"; 3]);
+        for name in ["Polička", "Domů", "shelf", "home", "Duplicity", "Duplicity: Fotky"] {
+            if let crate::address::Found::Place(crate::target::Target::Open { loc, .. }) = crate::address::resolve(name, None) {
+                assert!(!all.contains(&loc) && !matches!(loc, Loc::Duplicates(_)), "{name}");
+            }
+        }
+        assert!(crate::target::STARTS.iter().all(|s| !all.contains(&crate::target::start_loc(s.0))));
+        assert!(!crate::sidebar::build(&Default::default()).iter().any(|r| matches!(r, crate::sidebar::Row::Item { loc, .. } if all.contains(loc))));
+    }
+
+    /// A place lists in its own order until a column is clicked, the third click is back at it.
+    /// Its own groups stay, whatever is asked for.
+    #[test]
+    fn a_place_keeps_its_own_order_and_groups() {
+        for loc in [Loc::Duplicates(r"X:\".into()), Loc::Shelf, Loc::Home] {
+            let mut app = App::new(loc.clone());
+            app.offscreen = true;
+            crate::viewstore::enter(app.tab_mut(), false);
+            let row = |n: &str| Entry { full: Some(format!(r"X:\{n}").into()), ..test_entry(n) };
+            let rows = || ["z", "a", "m", "b"].map(row).to_vec();
+            let names = |app: &App| app.tab().entries.iter().map(|e| e.name.clone()).collect::<String>();
+            app.tab_mut().given = groups::Given { labels: vec!["2".into(), "1".into()], of: [("z", 1), ("a", 0), ("m", 1), ("b", 0)].map(|(n, g)| (format!(r"X:\{n}").into(), g)).into() };
+            app.fill(rows());
+            let own = loc.gives_groups();
+            assert_eq!(names(&app), if own { "abzm" } else { "zamb" }, "{loc:?}");
+            app.set_group(GroupKey::Kind);
+            app.set_group_asc(false);
+            assert_eq!((app.tab().group, app.status_note.take().is_some()), if own { (GroupKey::Given, true) } else { (GroupKey::Kind, false) });
+            app.set_group(GroupKey::None);
+            // Asked for again, a place lists itself: until it is built, nothing.
+            app.fill(rows());
+            app.set_sort(SortKey::Name);
+            assert_eq!((names(&app).as_str(), app.tab().ranked()), ("abmz", false));
+            app.set_sort(SortKey::Name);
+            assert_eq!(names(&app), if own { "bazm" } else { "zmba" }, "groups do not turn");
+            app.set_sort(SortKey::Name);
+            assert!(app.tab().ranked());
+            app.fill(rows());
+            assert_eq!(names(&app), if own { "abzm" } else { "zamb" });
+            // Its look is not one other places could take over.
+            assert_eq!(crate::viewstore::Look::of(app.tab()).group, GroupKey::None);
+            app.status_note = None;
+            app.set_view(View::Icons);
+            let only_list = matches!(loc, Loc::Duplicates(_));
+            assert_eq!((app.tab().view == View::List, app.status_note.take().map(|n| n.text)), (only_list, only_list.then(|| ONLY_LIST.to_string())));
         }
     }
 

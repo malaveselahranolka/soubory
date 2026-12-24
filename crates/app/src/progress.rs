@@ -74,6 +74,8 @@ struct State {
     plan: Plan,
     /// "do složky Záloha".
     place: Option<String>,
+    /// Work of fm's own, without the shell's engine (`own`): its title, and the item it is at.
+    own: Option<(String, String)>,
     // Set by the user.
     cancel: bool,
     paused: bool,
@@ -113,7 +115,8 @@ impl State {
         match () {
             _ if self.cancel => Now::Cancelling,
             _ if self.asking => Now::Asking,
-            _ if self.rights || self.native => Now::Windows,
+            // Windows' window shows the engine's work alone.
+            _ if self.rights || self.native && self.own.is_none() => Now::Windows,
             _ if self.waits.is_some() => Now::Waiting,
             _ if self.paused => Now::Paused,
             _ if self.phase == Phase::Running => Now::Running,
@@ -310,7 +313,7 @@ fn look() -> Shown {
 }
 
 /// `fm --render --progress`, and tests: an operation in the state `s` ("run:42", "prepare", "pause",
-/// "wait", "ask", "windows"), as of now.
+/// "wait", "ask", "windows", "own"), as of now.
 pub fn fake(s: &str) {
     let (state, percent) = s.split_once(':').map_or((s, 42), |(a, b)| (a, b.parse().unwrap_or(42)));
     const GB: u64 = 1 << 30;
@@ -333,6 +336,7 @@ pub fn fake(s: &str) {
         "ask" => s.asking = true,
         "windows" => s.rights = true,
         "cancel" => s.cancel = true,
+        "own" => (s.bytes, s.own) = ((0, 0), Some(("Převádí se 312 obrázků".into(), "Kroměříž 014.heic".into()))),
         _ => {}
     }
     drop(s);
@@ -479,6 +483,13 @@ pub fn end(op: &Op) -> HWND {
 /// What is said of it at the end, if anything: it was cancelled in fm, or it took long.
 pub fn last_word(op: &Op, r: &Report) -> Option<String> {
     let s = op.lock();
+    // Whoever cancelled it, also Windows' own window.
+    if !r.torn.is_empty() {
+        return Some(words::torn_note(&r.torn, !r.facts.is_empty()));
+    }
+    if s.cancel && s.own.is_some() {
+        return Some(words::stopped_note(s.items));
+    }
     if s.cancel {
         return Some(words::cancelled_note(&op.what, s.plan.kind, !r.facts.is_empty(), !r.nuked.is_empty()));
     }
@@ -548,6 +559,67 @@ pub fn cancelled() -> bool {
     mine().is_some_and(|o| o.lock().cancel)
 }
 
+// Work of fm's own, without the shell's engine (pictures, documents): `undo::run_plan` with a plan
+// of no kind that lists the files it reads, or a deletion started meanwhile would not wait for them.
+// It never waits in the queue. After the last window it goes on and ends without one.
+
+/// The work of this thread's operation is such. `title`: "Převádí se 12 obrázků", in the panel; the
+/// notes and undo have the operation's own words ("převedení 12 obrázků").
+pub fn own(title: &str) {
+    if let Some(op) = mine() {
+        op.lock().own = Some((title.into(), String::new()));
+    }
+}
+
+/// `done` of `total` items are finished, `name` is the one it is at.
+pub fn step(done: usize, total: usize, name: &str) {
+    let Some(op) = mine() else { return };
+    let mut s = op.lock();
+    if let Some(o) = &mut s.own {
+        o.1 = name.into();
+    }
+    // Several threads may say it in another order than they counted.
+    let done = if s.items.1 == total as u64 { s.items.0.max(done as u64) } else { done as u64 };
+    s.items = (done, total as u64);
+    s.points = s.items;
+    s.bytes = (0, 0);
+    s.phase = Phase::Running;
+    s.seen = true;
+    // One item may take long: that is no disk that does not answer.
+    s.heard = None;
+    s.clock.go();
+    let at = s.clock.worked();
+    s.clock.mark(at, 0, done);
+}
+
+/// Whether to stop: asked before each item, and within one that takes long. Stays in here while the
+/// user has it paused.
+pub fn stopped() -> bool {
+    let Some(op) = mine() else { return false };
+    loop {
+        {
+            let mut s = op.lock();
+            if s.cancel || !s.paused {
+                if !s.cancel && s.phase == Phase::Running {
+                    s.clock.go();
+                }
+                return s.cancel;
+            }
+            s.clock.stop();
+        }
+        op.wait();
+    }
+}
+
+/// `f` for a thread that helps this one: `step` and `stopped` mean the same operation there.
+pub fn helper<R>(f: impl FnOnce() -> R) -> impl FnOnce() -> R {
+    let op = mine();
+    move || {
+        MINE.with(|m| *m.borrow_mut() = op);
+        f()
+    }
+}
+
 /// While it lives, a question of this thread's operation is open.
 pub fn asking() -> impl Drop {
     struct Asking(Option<Arc<Op>>);
@@ -589,8 +661,11 @@ pub fn ready(kind: Kind, items: &[Item]) {
     let mut before = op.earlier();
     before.retain(|o| takes_from(&plan, &o.lock().plan));
     op.change(|s| {
-        s.plan = plan;
-        s.place = place;
+        // Of fm's own work this is a part: it goes on reading its files.
+        if s.own.is_none() {
+            s.plan = plan;
+            s.place = place;
+        }
     });
     // Also one that is paused or asks: its files are not read yet.
     while let Some(first) = before.iter().find(|o| !o.lock().over) {

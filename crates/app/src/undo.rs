@@ -3,7 +3,7 @@
 //! item (`ops::Fact`), so undo touches exactly those items; what cannot be taken back (replaced
 //! files, permanent deletion, work the shell did by itself) is said instead of guessed.
 //! Shared by all windows, like Explorer's.
-use crate::app::{App, Loc};
+use crate::app::App;
 use crate::progress::{self, Op, Plan};
 use crate::shell::ops::{self, Fact, Item, Kind, Report};
 use crate::trace::Id;
@@ -181,10 +181,12 @@ fn finish(d: Done, asking: Option<&mut App>) {
                 push(Step { what: d.op.what.clone(), facts: d.report.facts.clone(), lost, tried: false });
             }
             if let Some(text) = progress::last_word(&d.op, &d.report) {
+                // A file that is missing now is no quiet news.
+                let say = |a: &mut App| if d.report.torn.is_empty() { a.note(&text) } else { a.fail(&text) };
                 if let Some(a) = app.as_deref_mut().filter(|a| a.hwnd == home) {
-                    a.note(&text);
+                    say(a);
                 } else if let Some(a) = window(home.0 as isize) {
-                    a.note(&text);
+                    say(a);
                 }
             } else if let Some(text) = progress::end_in_words(&d.op, &d.report) {
                 crate::uia::say(home, &text);
@@ -252,7 +254,7 @@ fn refresh(a: &mut App) {
     let busy = a.busy();
     let mut now = false;
     for (k, t) in a.tabs.iter_mut().enumerate() {
-        if matches!(t.loc, Loc::Recents | Loc::Tag(_)) {
+        if t.loc.lists_paths() {
             if k == cur && !busy { now = true } else { t.stale = true }
         }
     }
@@ -691,7 +693,7 @@ mod tests {
     /// Its window closed meanwhile: the one that has the operation now says what did not go back.
     #[test]
     fn how_an_undo_ended_is_said_in_a_window_that_is_left() {
-        let mut app = Box::new(App::new(Loc::Computer));
+        let mut app = Box::new(App::new(crate::app::Loc::Computer));
         app.offscreen = true;
         crate::win::stand_in(&mut app);
         let fact = Fact::Moved("E:\\a.txt".into(), "D:\\a.txt".into());

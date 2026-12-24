@@ -197,6 +197,9 @@ pub fn across(app: &App, moving: bool) -> Result<(Vec<PathBuf>, PathBuf), &'stat
     if app.tab().sel.count() == 0 {
         return Err(if moving { "Nejdřív vyberte, co chcete přesunout." } else { "Nejdřív vyberte, co chcete kopírovat." });
     }
+    if let Some(why) = app.tab().loc.refusal().filter(|_| moving) {
+        return Err(why);
+    }
     let to = app.tabs[k].loc.folder();
     // The rows of an overview lie in its folder; the biggest files lie all over it.
     let from = match &app.tab().loc {

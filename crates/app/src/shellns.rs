@@ -406,10 +406,11 @@ pub fn selection(app: &App) -> Option<Sel> {
 }
 
 /// The selection as plain files and folders on a disk; None elsewhere (a phone, an archive, the
-/// Bin with its `$R…` names) and for drives.
+/// Bin with its `$R…` names) and for drives. To change them ask `App::refuses` as well.
 pub fn selected_files(app: &App) -> Option<Vec<PathBuf>> {
+    let t = app.tab();
     match selection(app)? {
-        Sel::Paths(p) if app.tab().loc != Loc::Computer => Some(p),
+        Sel::Paths(p) if !t.sel.indices().iter().any(|&i| t.is_drive(&t.entries[i])) => Some(p),
         _ => None,
     }
 }

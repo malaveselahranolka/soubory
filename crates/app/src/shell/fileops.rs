@@ -18,37 +18,57 @@ fn what(verb: &str, paths: &[PathBuf]) -> String {
     }
 }
 
-/// Copies or moves files into a folder (paste, drop), as one step for undo. Copies next to the
-/// original get a new name, a move to where the item already is does nothing.
+/// Copies or moves files into a folder (paste, drop, the other pane, the shelf), as one step for
+/// undo. Copies next to the original get a new name, a move to where the item already is does
+/// nothing, and items of one name from several folders never replace each other (`distinct`).
 pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, after: After) {
     let label = what(if moving { "přesun" } else { "kopírování" }, &paths);
-    let plan = Plan { kind: Some(if moving { Kind::Move } else { Kind::Copy }), sources: paths.clone(), target: Some(dir.clone()) };
-    run_plan(owner, label, plan, move |h| transfer_now(h, &paths, &dir, moving), after);
+    let kind = if moving { Kind::Move } else { Kind::Copy };
+    let plan = Plan { kind: Some(kind), sources: paths.clone(), target: Some(dir.clone()) };
+    run_plan(owner, label, plan, move |h| match distinct(&paths, &dir, moving) {
+        items if items.is_empty() => Report::default(),
+        items => ops::run(h, kind, items),
+    }, after);
 }
 
-fn transfer_now(owner: HWND, paths: &[PathBuf], dir: &Path, moving: bool) -> Report {
-    let here = |p: &PathBuf| p.parent().is_some_and(|d| ops::same(d, dir));
+/// Where `paths` go in `dir`, and under which names. The first item of a name keeps it, so what is
+/// in the folder already stays Windows' question. The next ones get " (2)" and so on before anything
+/// starts: a yes to replacing would otherwise cost an item that was moved there a moment ago, the
+/// only one there is. Asks the disk (a worker).
+fn distinct(paths: &[PathBuf], dir: &Path, moving: bool) -> Vec<Item> {
+    let here = |p: &Path| p.parent().is_some_and(|d| ops::same(d, dir));
+    // Two that only read alike are two names (`ops::key`).
+    let low = |p: &Path| ops::key(Path::new(p.file_name().unwrap_or(p.as_os_str())));
+    // Those that are in the folder already keep their names there.
+    let mut used: HashSet<String> = paths.iter().filter(|p| here(p)).map(|p| low(p)).collect();
+    let mut goes = HashSet::new();
+    let mut paths: Vec<&PathBuf> = paths.iter().filter(|p| !(moving && here(p)) && goes.insert(ops::key(p))).collect();
     if moving {
-        let items: Vec<Item> = paths.iter().filter(|p| !here(p)).map(|p| Item::into(p, dir)).collect();
-        return if items.is_empty() { Report::default() } else { ops::run(owner, Kind::Move, items) };
+        // Inside a folder that goes too: it goes with it.
+        paths.retain(|p| !p.ancestors().skip(1).any(|a| goes.contains(&ops::key(a))));
     }
-    let mut taken = if paths.iter().any(here) { names(dir) } else { HashSet::new() };
-    let items = paths
-        .iter()
-        .map(|p| Item { name: here(p).then(|| copy_name(p, &mut taken).into()), ..Item::into(p, dir) })
-        .collect();
-    ops::run(owner, Kind::Copy, items)
+    let keeps: Vec<bool> = paths.iter().map(|p| used.insert(low(p))).collect();
+    if keeps.iter().all(|k| *k) {
+        return paths.iter().map(|p| Item::into(p, dir)).collect();
+    }
+    let there = names(dir);
+    used.extend(there.iter().cloned());
+    let named = |(p, keeps): (&&PathBuf, bool)| Item { name: (!keeps).then(|| new_name(p, if here(p) { " - kopie" } else { "" }, &mut used).into()), ..Item::into(*p, dir) };
+    let mut items: Vec<Item> = paths.iter().zip(keeps).map(named).collect();
+    // What Windows has to ask about goes last: "keep both" then picks a name none of the others needs.
+    items.sort_by_key(|i| i.name.is_none() && there.contains(&low(&i.src)));
+    items
 }
 
-/// "name - kopie.ext" (", 2", …), which is what copying an item into its own folder does in
-/// Explorer.
-fn copy_name(p: &Path, taken: &mut HashSet<String>) -> String {
+/// The name of `p` with `more` behind it, free among `taken`, which gets it: "a - kopie.txt",
+/// "a (2).txt".
+fn new_name(p: &Path, more: &str, taken: &mut HashSet<String>) -> String {
     let name = ops::name(p);
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 && !p.is_dir() => (&name[..i], &name[i + 1..]),
         _ => (&name[..], ""),
     };
-    let new = fm_fs::unique_name(|n| taken.contains(&n.to_lowercase()), &format!("{stem} - kopie"), ext);
+    let new = fm_fs::unique_name(|n| taken.contains(&n.to_lowercase()), &format!("{stem}{more}"), ext);
     taken.insert(new.to_lowercase());
     new
 }
@@ -67,7 +87,16 @@ pub fn select_made(dir: PathBuf, since: Instant) -> impl FnOnce(Option<&mut App>
 /// Deletes the selection to the Recycle Bin (or permanently with Shift), on a worker thread with
 /// the shell's own progress and confirmation UI.
 pub fn delete(app: &mut App, permanent: bool) {
-    if crate::shellns::command(app, "delete") {
+    match (&app.tab().loc, permanent) {
+        // Only what is ticked goes, through a door of its own that keeps one copy.
+        (Loc::Duplicates(_), false) => return app.fail("Nejdřív označte, co se má přesunout do koše (Insert)."),
+        (Loc::Duplicates(_), true) => return app.fail("Odsud jdou soubory jen do koše."),
+        // The key takes things off the shelf and never touches the file. (There is no shelf yet.)
+        (Loc::Shelf, false) => return,
+        (Loc::Shelf, true) => return app.fail("Klávesy Shift+Delete tu nic neodstraňují. Soubor smažete příkazem Přesunout do koše v nabídce."),
+        _ => {}
+    }
+    if app.refuses() || crate::shellns::command(app, "delete") {
         return;
     }
     let paths = app.tab().selected_paths();
@@ -141,6 +170,56 @@ pub fn rename_raw(old: &Path, new: &Path) -> std::result::Result<(), HRESULT> {
         );
     }
     Ok(())
+}
+
+/// A name in `dir` for what waits there to take the place of `name`, or was put out of its way:
+/// „~fm-a.txt“, numbered when it is taken. Asks the disk (a worker).
+pub fn aside(dir: &Path, name: &str) -> PathBuf {
+    free(dir, &format!("~fm-{name}"), &HashSet::new())
+}
+
+/// The first of "a.txt", "a (2).txt" and so on that is neither in `dir` nor among `tried`.
+fn free(dir: &Path, name: &str, tried: &HashSet<PathBuf>) -> PathBuf {
+    let (stem, ext) = name.rfind('.').filter(|&i| i > 0).map_or((name, ""), |i| (&name[..i], &name[i + 1..]));
+    let taken = |n: &str| tried.contains(&dir.join(n)) || ops::there(&dir.join(n));
+    dir.join(fm_fs::unique_name(taken, stem, ext))
+}
+
+/// Writes a new file and gives back where it is: `name` in `dir`, or the next free name. It lies
+/// aside until every byte is on the disk and is then renamed without replacing, so nobody meets
+/// half a file and none that is there is lost, not even one that came meanwhile. An error leaves
+/// nothing behind. On a worker; without the rights for the folder the engine has to move it there
+/// (as in `make_links`).
+#[cfg_attr(not(test), expect(dead_code, reason = "the first to make files are the quick actions"))]
+pub fn put_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind, Write};
+    let mut tries = 0;
+    let (tmp, mut f) = loop {
+        let p = aside(dir, name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(f) => break (p, f),
+            // Another one took the name in between.
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    let mut tried = HashSet::new();
+    let placed = written.and_then(|_| loop {
+        let new = free(dir, name, &tried);
+        match rename_raw(&tmp, &new).map_err(|hr| Error::from_raw_os_error(hr.0 & 0xFFFF)) {
+            Ok(()) => break Ok(new),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && tried.len() < 100 => {
+                tried.insert(new);
+            }
+            Err(e) => break Err(e),
+        }
+    });
+    if placed.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    placed
 }
 
 /// Renames on a worker thread. Without the rights for it, or while another program has the item
@@ -264,6 +343,9 @@ pub fn make_dir(p: &Path) -> std::io::Result<()> {
 /// Finder's "New Folder with Selection": creates a folder and moves the selection into it. Its
 /// name is asked for once everything is inside.
 pub fn new_folder_with_selection(app: &mut App) {
+    if app.refuses() {
+        return;
+    }
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         app.fail("Tady nelze vytvořit složku.");
         return;
