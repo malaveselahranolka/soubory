@@ -74,6 +74,7 @@ pub fn start() -> String {
 pub fn load(app: &mut App) {
     parse(app, &read());
     crate::fsys::SHOW_PROTECTED.store(app.prefs.show_protected, std::sync::atomic::Ordering::Relaxed);
+    crate::player::set_loudness(app.prefs.volume, app.prefs.muted);
 }
 
 fn parse(app: &mut App, text: &str) {
@@ -94,6 +95,8 @@ fn parse(app: &mut App, text: &str) {
             "up_btn" => app.prefs.up_btn = v == "1",
             "split" => app.prefs.split = v.parse().ok().filter(|s: &f32| (0.0..=1.0).contains(s)).unwrap_or(0.5),
             "search_here" => app.prefs.search_here = v == "1",
+            "volume" => app.prefs.volume = v.parse().ok().filter(|v: &f32| (0.0..=100.0).contains(v)).unwrap_or(100.0),
+            "muted" => app.prefs.muted = v == "1",
             "start" => app.prefs.start = v.to_string(),
             "side_hidden" => app.prefs.side_hidden = v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
             "side_tree" => app.prefs.side_tree = v == "1",
@@ -301,6 +304,9 @@ fn text(app: &App) -> String {
     if p.split != 0.5 {
         s.push_str(&format!("split={}\n", p.split));
     }
+    if p.volume != 100.0 || p.muted {
+        s.push_str(&format!("volume={}\nmuted={}\n", p.volume, p.muted as u8));
+    }
     if !p.side_hidden.is_empty() {
         s.push_str(&format!("side_hidden={}\n", p.side_hidden.join(",")));
     }
@@ -346,6 +352,8 @@ mod tests {
             saved: vec![("druh:pdf".into(), None), ("léto = 1".into(), Some(r"D:\x".into()))],
             style: crate::theme::Style { look: Look::Glass, shade: Shade::Dark, clarity: Clarity::Clear },
             window: Some(([-5, 6, 700, 800], true)),
+            volume: 35.0,
+            muted: true,
         };
         let mut a = App::new(Loc::Computer);
         a.prefs = prefs.clone();
@@ -355,10 +363,10 @@ mod tests {
         assert!(b.prefs == prefs);
         assert_eq!((b.sidebar_w, b.side_pref, b.preview_on), (222.0, false, true));
         // One switch at a time: two that swapped their places in the file would pass above.
-        let switches: [fn(&mut Prefs) -> &mut bool; 10] = [
+        let switches: [fn(&mut Prefs) -> &mut bool; 11] = [
             |p| &mut p.show_hidden, |p| &mut p.show_protected, |p| &mut p.folders_first, |p| &mut p.show_ext,
             |p| &mut p.ask_delete, |p| &mut p.single_click, |p| &mut p.open_in_tab, |p| &mut p.search_here,
-            |p| &mut p.up_btn, |p| &mut p.side_tree,
+            |p| &mut p.up_btn, |p| &mut p.side_tree, |p| &mut p.muted,
         ];
         for f in switches {
             a.prefs = Prefs::default();

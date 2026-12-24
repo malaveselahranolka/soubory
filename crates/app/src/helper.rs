@@ -156,6 +156,15 @@ impl Child {
         Some(code)
     }
 
+    /// fm's own copy of a handle the child has made and told the value of: a surface it draws on.
+    pub fn copy(&self, handle: usize) -> Option<OwnedHandle> {
+        let mut h = HANDLE::default();
+        unsafe {
+            DuplicateHandle(self.proc.handle(), HANDLE(handle as *mut _), GetCurrentProcess(), &mut h, 0, false, DUPLICATE_SAME_ACCESS).ok()?;
+            Some(OwnedHandle::from_raw_handle(h.0))
+        }
+    }
+
     /// Lends the file for reading if it still has the size and date fm knows. Never fetches one
     /// that is only online. The caller has asked `fsys::hung`.
     pub fn lend(&self, path: &Path, size: u64, modified: u64) -> Result<Lent, Refused> {
@@ -581,6 +590,11 @@ pub fn dev_child() -> i32 {
                 std::thread::park();
             },
             "id" => format!("{}", std::process::id()),
+            // A handle of its own, which stays open.
+            "handle" => {
+                let f = ManuallyDrop::new(File::open(std::env::current_exe().unwrap()).unwrap());
+                format!("{}", f.as_raw_handle() as usize)
+            }
             "silent" => return None,
             "twice" => {
                 let _ = send(1, b"first");

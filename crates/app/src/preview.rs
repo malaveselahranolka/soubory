@@ -116,6 +116,8 @@ pub enum What {
     Back(HashMap<String, bool>),
     /// „Prostý text“ was switched.
     Plain,
+    /// The user has set how loud it plays.
+    Loudness,
 }
 
 /// What the owner of such an answer has the preview do.
@@ -146,7 +148,6 @@ impl Step {
 }
 
 /// What can be pressed, set or scrolled in a preview, in Quick Look and in the pane.
-#[allow(dead_code)] // The sliders and the sound are the player's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     /// The content itself, when it scrolls.
@@ -168,7 +169,6 @@ pub enum Part {
 }
 
 /// The state of a [`Part`], for painting and for screen readers.
-#[allow(dead_code)] // The sliders and the sound are the player's.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Value {
     Button,
@@ -503,11 +503,13 @@ impl Preview {
         match way {
             // The pane leaves pictures to the thumbnail above the facts.
             Way::Picture if job.in_pane() && !self.bare => Content::Icon.into(),
-            Way::Player if !crate::player::BUILT => self.begin(Way::Handler),
             Way::Player => {
                 // The pane never plays by itself.
-                if !job.in_pane() {
+                if !job.in_pane() || offscreen && crate::player::faked().is_some() {
                     self.play(Duration::from_millis(if self.moved { 250 } else { 0 }));
+                }
+                if let Some(why) = self.player.as_mut().filter(|_| offscreen).and_then(Player::fake) {
+                    return cannot(why);
                 }
                 Content::Media.into()
             }
@@ -557,7 +559,7 @@ impl Preview {
             What::Made(m) => return self.made(m),
             What::Page(a) => self.pages.as_mut().map(|p| p.accept(a)),
             What::Player(e) => self.player.as_mut().map(|p| p.accept(e)),
-            What::Gone(_) | What::Back(_) | What::Plain => None,
+            What::Gone(_) | What::Back(_) | What::Plain | What::Loudness => None,
         };
         if matches!(step, Some(Step::Last(_))) {
             self.left.clear();
@@ -580,7 +582,7 @@ impl Preview {
 
     /// An operation needs its file, open for this preview or about to be. False: it is not.
     fn gone(&mut self) -> bool {
-        let open = matches!(self.content, Content::Loading | Content::Handler | Content::Media) || self.pages.is_some() || self.player.is_some();
+        let open = matches!(self.content, Content::Loading | Content::Handler) || self.pages.is_some() || self.player.is_some();
         if open {
             self.reset();
             self.content = Content::Cannot(BUSY.into());
@@ -724,6 +726,7 @@ impl Preview {
                 }
                 true
             }
+            Content::Media => self.player.as_ref().is_some_and(|p| p.picture(c, t, area)),
             _ => false,
         }
     }
@@ -1132,7 +1135,6 @@ pub struct Job {
     pub id: usize,
     pub generation: u64,
     pub path: PathBuf,
-    #[allow(dead_code)] // For the readers to come.
     pub entry: Entry,
     /// Largest side of a decoded picture; 0 in the pane.
     max_px: u32,
@@ -1255,6 +1257,7 @@ pub fn arrived(l: LPARAM) {
         What::Gone(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some() && p.gone()),
         What::Back(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some_and(|&there| p.back(there))),
         What::Plain => return each(Preview::reread),
+        What::Loudness => return crate::player::save_loudness(),
         _ => {}
     }
     let id = a.id;
@@ -1458,6 +1461,11 @@ pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A file to play, that is not there.
+    pub fn to_play(name: &str, pane: bool) -> Job {
+        Job { max_px: if pane { 0 } else { 2560 }, way: Way::Player, ..job(Path::new(r"Q:\").join(name)) }
+    }
 
     pub fn job(path: PathBuf) -> Job {
         let entry = crate::app::tests::test_entry(&path.file_name().unwrap().to_string_lossy());
@@ -1719,9 +1727,11 @@ pub(crate) mod tests {
         assert_eq!(why("zamcen.txt", 4).0.unwrap(), "Soubor nelze přečíst: používá ho jiný program.");
         drop(held);
         assert_eq!(why("zamcen.txt", 4), (None, "text".into()));
-        // A binary file with the name of a text has no reason, there is just no preview.
+        // A binary file with the name of a text has no reason, there is just no preview; the other
+        // kind of file with this ending is a video.
+        std::fs::write(d.join("data.log"), [0x47, 0, 0, 1]).unwrap();
         std::fs::write(d.join("film.ts"), [0x47, 0, 0, 1]).unwrap();
-        assert_eq!(why("film.ts", 4), (None, "icon".into()));
+        assert_eq!((why("data.log", 4), why("film.ts", 4)), ((None, "icon".into()), (None, "media".into())));
         // In the pane a picture is the thumbnail's matter, until there is none.
         std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/wizard-small-100.png"), d.join("dobry.png")).unwrap();
         for (name, reason) in [("zlom.png", Some(BAD_PICTURE)), ("dobry.png", None), ("neznamy.qqz", None)] {

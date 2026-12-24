@@ -1662,9 +1662,12 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 a.invalidate();
             });
         } else if let Some(what) = step.strip_prefix("until:") {
-            // Until `ql:place`, or `pane?` without Quick Look, says WHAT: at most a minute.
+            // Until Quick Look, or the pane without it, says WHAT: at most a minute.
             let t = std::time::Instant::now();
-            let said = |app: &App| Some(crate::quicklook::dev("place")).filter(|s| s != "closed").unwrap_or_else(|| app.pane.dev()).contains(what);
+            let said = |app: &App| {
+                let ql = crate::quicklook::dev("place");
+                if ql == "closed" { format!("{} {}", app.pane.state(), app.pane.dev()) } else { format!("{} {ql}", crate::quicklook::dev("?")) }.contains(what)
+            };
             while alive && !said(app) && t.elapsed().as_secs() < 60 {
                 alive = pump(5);
             }
@@ -2444,6 +2447,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     (lparam.0 & 0xFFFF) as u32,
                     ((lparam.0 >> 16) & 0xFFFF) as u32,
                 );
+                if wparam.0 == SIZE_MINIMIZED as usize {
+                    app.pane.pause();
+                    crate::quicklook::pause(hwnd);
+                }
                 if w > 0 && h > 0 {
                     app.maximized = wparam.0 == SIZE_MAXIMIZED as usize || app.full.is_some();
                     fit(app, w, h);

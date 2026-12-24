@@ -11,7 +11,8 @@ Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBas
 using System; using System.Collections.Generic; using System.Windows.Automation;
 public static class Ev {
   public static List<string> Sel = new List<string>(); public static List<string> Focus = new List<string>();
-  public static int Struct = 0; public static int Pid = 0;
+  public static int Struct = 0; public static int Pid = 0; public static List<string> Said = new List<string>();
+  public static void OnSaid(object s, AutomationEventArgs e) { var n = e as NotificationEventArgs; if (n != null) lock (Said) Said.Add(n.DisplayString); }
   public static void OnSel(object s, AutomationEventArgs e) { try { var n = ((AutomationElement)s).Current.Name; lock (Sel) Sel.Add(n); } catch { } }
   public static void OnStruct(object s, StructureChangedEventArgs e) { System.Threading.Interlocked.Increment(ref Struct); }
   // Desktop-wide by nature: anything not from fm's process is dropped before it is read.
@@ -389,6 +390,47 @@ try {
     "  folder in quick look: $(($t -split '\r?\n' | Select-Object -First 3) -join ' / ')"
     Check 'a folder says its items' ($t -like "*$((Get-ChildItem $sub.FullName | Sort-Object PSIsContainer -Descending | Select-Object -First 1).Name)*")
   } }
+  # 15. A sound in Quick Look and in the pane: its controls have names, can be pressed and set. (Silent, as every run with a
+  # --dev- flag is.) What cannot be played is announced.
+  $all = $d; $d = Join-Path $env:TEMP "fm-uia-$PID"; New-Item -ItemType Directory $d | Out-Null
+  try {
+    $n = 60 * 16000; $b = New-Object System.IO.BinaryWriter ([IO.File]::Create("$d\a.wav"))
+    $b.Write([Text.Encoding]::ASCII.GetBytes('RIFF')); $b.Write([int](36 + $n)); $b.Write([Text.Encoding]::ASCII.GetBytes('WAVEfmt ')); $b.Write([int]16)
+    foreach ($v in 1, 1) { $b.Write([int16]$v) }; foreach ($v in 8000, 16000) { $b.Write([int]$v) }; foreach ($v in 2, 16) { $b.Write([int16]$v) }
+    $b.Write([Text.Encoding]::ASCII.GetBytes('data')); $b.Write([int]$n); $b.Write((New-Object byte[] $n)); $b.Close()
+    [IO.File]::WriteAllText("$d\b.mp4", 'This is no video.')
+    $Tog = [System.Windows.Automation.TogglePattern]::Pattern; $Rng = [System.Windows.Automation.RangeValuePattern]::Pattern
+    # Until it is there: starting the player takes a moment.
+    function Wait($r, $name) { for ($i = 0; $i -lt 600; $i++) { $e = Kids $r | Where-Object { $_.Current.Name -like $name } | Select-Object -First 1; if ($e) { return $e }; Start-Sleep -Milliseconds 100 }; throw "no $name" }
+    function Sounds($where, $r, $key) {
+      $seek = Wait $r 'Pozice'; $c = @(Kids $r | Where-Object { $_.Current.Name -match '^(Přehrát|Pozastavit|Pozice|Ztlumit|Zapnout zvuk|Hlasitost)' })
+      "  ${where}: " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)' $($_.Current.AcceleratorKey)" }) -join ', ')
+      $play = $c[0]; Check "$where plays" ($play.Current.Name -eq 'Pozastavit' -and $play.Current.AcceleratorKey -eq $key)
+      $play.GetCurrentPattern($Inv).Invoke(); $null = Wait $r 'Přehrát'
+      $v = $seek.GetCurrentPattern($Rng); $v.SetValue(30); for ($i = 0; $i -lt 100 -and [Math]::Abs($v.Current.Value - 30) -ge 0.1; $i++) { Start-Sleep -Milliseconds 100 }
+      Check "$where position" ($v.Current.Maximum -eq 60 -and $v.Current.LargeChange -gt 0 -and [Math]::Abs($v.Current.Value - 30) -lt 0.1)
+      $mute = Kids $r | Where-Object { $_.Current.Name -eq 'Ztlumit' }; $t = $mute.GetCurrentPattern($Tog); $was = $t.Current.ToggleState
+      $t.Toggle(); $null = Wait $r 'Zapnout zvuk'
+      Check "$where mute" ($was -eq 'Off' -and $t.Current.ToggleState -eq 'On')
+      $t.Toggle()
+    }
+    Other @('--dev-keys', 'size:1100:700,sel:0,pane,wait:500,ql') {
+      param($r)
+      $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook'))
+      Sounds 'quick look' $ql 'K'
+      $v = (Wait $ql 'Hlasitost').GetCurrentPattern($Rng); $v.SetValue(40); for ($i = 0; $i -lt 100 -and $v.Current.Value -ne 40; $i++) { Start-Sleep -Milliseconds 100 }
+      Check 'volume' ($v.Current.Maximum -eq 100 -and $v.Current.Value -eq 40)
+      $ql.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
+      $pane = Named $r $CT::Pane 'Náhled*'; (Wait $pane 'Přehrát').GetCurrentPattern($Inv).Invoke(); Sounds 'pane' $pane ''
+      [System.Windows.Automation.Automation]::AddAutomationEventHandler([System.Windows.Automation.AutomationElement]::NotificationEvent, $r, [System.Windows.Automation.TreeScope]::Subtree, [Delegate]::CreateDelegate([System.Windows.Automation.AutomationEventHandler], [Ev].GetMethod('OnSaid')))
+      (Kids (Named $r $CT::List (Split-Path $d -Leaf)) | Where-Object { $_.Current.Name -eq 'b.mp4' }).GetCurrentPattern($Sel).Select()
+      (Wait (Wait $r 'Náhled: b*') 'Přehrát').GetCurrentPattern($Inv).Invoke()
+      $null = Wait $r 'Náhled: b*přehrát neumí*'
+      for ($i = 0; $i -lt 300 -and [Ev]::Said.Count -eq 0; $i++) { Start-Sleep -Milliseconds 100 }
+      "  said: $([Ev]::Said -join ' | '); pane: '$((Named $r $CT::Pane 'Náhled*').Current.Name)'"
+      Check 'a failure is announced' ([bool]([Ev]::Said -like '*přehrát neumí*'))
+    }
+  } finally { Remove-Item -Recurse -Force $d; $d = $all }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }

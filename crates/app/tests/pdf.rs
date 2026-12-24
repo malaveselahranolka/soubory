@@ -257,7 +257,8 @@ fn its_rights_are_low() {
 }
 
 /// The engine, and what plays media and opens archives, is loaded where it is used: in fm's import
-/// table it would come with every start of every window.
+/// table it would come with every start of every window, and without Media Foundation (Windows N) fm
+/// would not start at all.
 #[test]
 fn fm_starts_without_the_engines() {
     let b = std::fs::read(env!("CARGO_BIN_EXE_fm")).unwrap();
@@ -273,7 +274,7 @@ fn fm_starts_without_the_engines() {
     let table = place(u32_at(pe + 24 + 112 + 8));
     let names: Vec<_> = (0..).map(|i| u32_at(table + 20 * i + 12)).take_while(|n| *n != 0).map(|n| b[place(n)..].split(|b| *b == 0).next().unwrap().to_ascii_lowercase()).map(|n| String::from_utf8(n).unwrap()).collect();
     assert!(names.iter().any(|n| n == "kernel32.dll"), "{names:?}");
-    for n in ["windows.data.pdf", "mfplat", "mfreadwrite", "archiveint"] {
+    for n in ["windows.data.pdf", "archiveint", "mfplat", "mfreadwrite", "mf.", "mfcore", "mfmediaengine", "evr"] {
         assert!(!names.iter().any(|m| m.starts_with(n)), "{n} in {names:?}");
     }
 }

@@ -80,15 +80,25 @@ fn shown(i: &Info, prop: Prop) -> String {
     match prop {
         Prop::Dimensions if i.w > 0 && i.h > 0 => format!("{} × {}", i.w, i.h),
         Prop::Taken => fsys::format_date(i.taken),
-        Prop::Length if i.length > 0 => {
-            let s = (i.length + 5_000_000) / 10_000_000;
-            if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
-        }
+        Prop::Length if i.length > 0 => clock((i.length + 5_000_000) / 10_000_000),
         Prop::Artist => i.artist.clone(),
         Prop::Album => i.album.clone(),
         Prop::Song => i.song.clone(),
         _ => String::new(),
     }
+}
+
+/// Seconds as „1:23“ or „1:02:33“.
+pub fn clock(s: u64) -> String {
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+/// „Skladba – Interpret“, what is known of it.
+pub fn song(p: &Path, e: &Entry) -> Option<String> {
+    // A picture of the window has no second frame.
+    let i = known(p, e).or_else(|| (crate::win::hub().is_invalid() && has(e)).then(|| Arc::new(read(p))))?;
+    let both: Vec<&str> = [&i.song, &i.artist].into_iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    (!both.is_empty()).then(|| both.join(" – "))
 }
 
 /// Sorting: numbers as they are, the rest as text (any thread, from what has been read).
@@ -129,7 +139,7 @@ pub fn facts(app: &App, p: &Path, e: &Entry) -> Vec<(&'static str, String)> {
     }
 }
 
-/// The pointer is on this file: read by the time its tip comes.
+/// The pointer is on this file, or Quick Look shows it: read by the time it is to be said.
 pub fn soon(app: &mut App, p: &Path, e: &Entry) {
     if has(e) && known(p, e).is_none() {
         WANTED.with(|w| w.borrow_mut().push((p.to_path_buf(), e.modified)));
@@ -182,6 +192,7 @@ pub fn ask(app: &mut App) {
             WHOLE.with(|w| w[t.right as usize].set((t.entries.as_ptr() as usize, t.entries.len(), by)));
         });
         app.invalidate();
+        crate::quicklook::repaint();
     });
 }
 

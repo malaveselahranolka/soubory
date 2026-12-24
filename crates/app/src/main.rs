@@ -52,7 +52,6 @@ mod phosphor;
 mod placebar;
 mod pick;
 mod picture;
-#[allow(dead_code)] // A stub, not all of it used yet.
 mod player;
 mod playhost;
 mod media;

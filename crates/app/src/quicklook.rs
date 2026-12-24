@@ -313,6 +313,13 @@ pub fn dev(what: &str) -> String {
     String::new()
 }
 
+/// `window` was minimised, and the preview it opened with it.
+pub fn pause(window: HWND) {
+    if OWNER.get() == window {
+        with_ql(|ql| ql.view.pause());
+    }
+}
+
 /// `window` is closing: a preview it opened goes with it.
 pub fn owner_closed(window: HWND) {
     if OWNER.get() == window {
@@ -366,6 +373,7 @@ pub fn follow(app: &mut App) {
 
 fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
     let (own, hidden) = (crate::paint::own_icon(app, &entry), app.prefs.show_hidden);
+    crate::media::soon(app, &path, &entry);
     with_ql(|ql| {
         let title = wide(&entry.name);
         unsafe {
@@ -632,7 +640,8 @@ fn draw_content(ql: &mut Ql, c: &mut Canvas, t: &Theme, area: Rect) {
         }
         return;
     }
-    let mid = area.center(area.w.min(420.0), 260.0);
+    // Beside a player's controls a low window has less room: the picture and the texts take 190.
+    let mid = area.center(area.w.min(420.0), area.h.clamp(190.0, 260.0));
     let s = 128.0;
     let img = match ql.own {
         Some(crate::fileicons::Own::Folder(_)) => None,
@@ -733,6 +742,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_SIZE => {
+                if w.0 == SIZE_MINIMIZED as usize {
+                    with_ql(|ql| ql.view.pause());
+                }
                 with_ql(Ql::place_host);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)

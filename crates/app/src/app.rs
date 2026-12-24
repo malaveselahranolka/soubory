@@ -604,6 +604,9 @@ pub struct Prefs {
     pub split: f32,
     /// Normal (restored) window rect in workspace pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
+    /// How loud videos and sounds play, in percent, and whether they are silent (player.rs).
+    pub volume: f32,
+    pub muted: bool,
 }
 
 impl Default for Prefs {
@@ -627,6 +630,8 @@ impl Default for Prefs {
             up_btn: false,
             split: 0.5,
             window: None,
+            volume: 100.0,
+            muted: false,
         }
     }
 }
@@ -1379,6 +1384,7 @@ impl App {
             self.invalidate();
             return;
         }
+        crate::player::stop();
         let at = panes::card(&self.tabs, self.cur).end;
         self.cur = panes::insert(self, at, vec![new]);
         self.reload(None);
@@ -1410,6 +1416,7 @@ impl App {
     }
 
     pub fn after_tab_switch(&mut self) {
+        crate::player::stop();
         self.bring_up();
         crate::win::sync_search_field(self);
         self.relayout();

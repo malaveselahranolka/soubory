@@ -112,6 +112,8 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
                 SendMessageW(app.hwnd, m, Some(WPARAM(1)), Some(l));
             }
         }
+    } else if let Some((x, y, n)) = step.strip_prefix("wheel:").and_then(|s| s.rsplit_once(':')).and_then(|(p, n)| Some((point(p)?.0, point(p)?.1, n.parse::<f32>().ok()?))) {
+        app.wheel(x, y, n * 120.0, false);
     } else if let Some((x, y)) = step.strip_prefix("mclick:").and_then(point) {
         app.middle_click(x, y);
     } else if let Some((a, b)) = step.strip_prefix("tabdrag:").and_then(|s| s.split_once('>')).and_then(|(a, b)| Some((point(a)?, point(b)?))) {
@@ -193,6 +195,8 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         crate::undo::run_plan(app.hwnd, format!("převedení {n} obrázků"), plan, work, crate::shell::nothing_after());
     } else if step == "max" {
         caption(app, Cap::Max);
+    } else if step == "min" {
+        caption(app, Cap::Min);
     } else if step == "active" {
         // Windows gives a test window no focus while someone works elsewhere.
         app.active = true;

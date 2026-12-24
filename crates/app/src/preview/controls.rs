@@ -73,7 +73,9 @@ impl Preview {
             p => self.rect(p).into_iter().collect(),
         };
         for r in r {
-            c.round_stroke(r, if p == Part::Doc { 3.0 } else { t.round(4.0, r.h) }, t.focus, 1.5);
+            // (The pane's button that starts a video is round in both looks.)
+            let round = if p == Part::Play && self.player.is_none() { r.h / 2.0 } else { t.round(4.0, r.h) };
+            c.round_stroke(r, if p == Part::Doc { 3.0 } else { round }, t.focus, 1.5);
         }
     }
 
@@ -134,6 +136,9 @@ impl Preview {
     pub fn dev(&self) -> String {
         let (pos, len, view) = self.flow.place();
         let parts: Vec<String> = self.parts().iter().map(|(p, r)| format!("{p:?} {:.0},{:.0} {:.0}x{:.0}", r.x, r.y, r.w, r.h)).collect();
+        if let Some(p) = &self.player {
+            return format!("{} | {}", p.dev(), parts.join("; "));
+        }
         format!("at {pos:.0}+{view:.0} of {len:.0}, across {:.0}, {} | {} | {}", self.flow.across().0, self.percent().unwrap_or_default(), parts.join("; "), self.pages.as_ref().map_or("", Pages::state))
     }
 
@@ -180,11 +185,15 @@ impl Preview {
     }
 
     /// The window goes out of sight.
-    #[allow(dead_code)] // For the player: win.rs asks for it on minimising.
     pub fn pause(&mut self) {
         if let Some(q) = &mut self.player {
             q.pause();
         }
+    }
+
+    /// A video or a sound has its controls, whether it plays now or not.
+    pub fn plays(&self) -> bool {
+        matches!(self.content, Content::Media) && self.player.is_some()
     }
 
     pub(super) fn play(&mut self, after: Duration) {
@@ -267,9 +276,13 @@ impl Preview {
         }
     }
 
-    /// The button went up elsewhere, or somebody else took the mouse.
+    /// The button went up elsewhere, or somebody else took the mouse. A slider stays where it was.
     pub fn let_loose(&mut self) {
-        self.grab = None;
+        if let Some(Grab::Slider(p)) = self.grab.take()
+            && let Value::Range { at, .. } = self.value(p)
+        {
+            self.set(p, at, true);
+        }
     }
 
     /// The wheel over (x, y): `notches` away from the user, which is so many DIPs to scroll.
