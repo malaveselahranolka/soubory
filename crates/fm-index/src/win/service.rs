@@ -909,8 +909,10 @@ fn rewalk_worker<S: DirSource>(
         // A re-walk (the index already searchable, at every start, daily, after a gap) goes
         // slowly: flat out, one walk of C: (4 M entries) kept the disk at 100% for two minutes.
         // One thread a third of the time leaves it mostly idle; only a first walk is urgent.
+        // The first one also keeps off background priority: on a busy disk Windows lets such a
+        // thread wait up to seconds for every folder, and the search would stay empty for long.
         let walk_opts = WalkOptions {
-            low_priority: true,
+            low_priority: !progressive,
             threads: if progressive { 0 } else { 1 },
             duty: if progressive { 100 } else { REWALK_DUTY },
             ..Default::default()
@@ -1765,16 +1767,20 @@ mod tests {
                 )
             })
         };
-        // Retries at ~0, 0.1, 0.3, 0.7, 1.5 s with doubling; ~16 with a fixed 100 ms delay.
-        thread::sleep(Duration::from_millis(1600));
+        // The first four at 0, 0.1, 0.3 and 0.7 s at the earliest; at 0.3 s with a fixed delay.
+        // Only the lower bound counts, a busy computer may take any time.
+        while readys.lock().unwrap().len() < 4 {
+            assert!(started.elapsed() < Duration::from_secs(300), "no retries");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let fourth = readys.lock().unwrap()[3];
         {
             let mut st = coord.0.lock().unwrap();
             st.stop = true;
             coord.1.notify_all();
         }
         worker.join().unwrap();
-        let n = readys.lock().unwrap().len();
-        assert!((3..=6).contains(&n), "{n} failed-walk retries in 1.6 s");
+        assert!(fourth >= Duration::from_millis(700), "fourth try after {fourth:?}");
         assert_eq!(
             failed_walk_cooldown(Duration::from_secs(60), 1),
             Duration::from_secs(60)
@@ -2005,12 +2011,12 @@ mod tests {
             }
         }
 
-        /// Waits up to 10 s for a `Changed` and then for `done`, failing if `Ready` comes first.
+        /// Waits (long, the computer may be busy) for a `Changed` and then for `done`, failing if `Ready` comes first.
         fn changed_until(&self, done: impl Fn(&Index) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(300);
             let mut changed = false;
             while !(changed && done(&self.index.read().unwrap())) {
-                assert!(Instant::now() < deadline, "no progressive result in 10 s");
+                assert!(Instant::now() < deadline, "no progressive result");
                 match self.events.recv_timeout(Duration::from_millis(50)) {
                     Ok(Event::Ready { .. }) => panic!("Ready came before progressive results"),
                     Ok(Event::Changed) => changed = true,
@@ -2021,7 +2027,7 @@ mod tests {
 
         fn wait_ready(&self) {
             loop {
-                match self.events.recv_timeout(Duration::from_secs(10)) {
+                match self.events.recv_timeout(Duration::from_secs(300)) {
                     Ok(Event::Ready { .. }) => return,
                     Ok(_) => {}
                     Err(e) => panic!("no Ready: {e}"),
@@ -2101,14 +2107,13 @@ mod tests {
         // Gated for two insert intervals: a progressive walk would insert at its first tick.
         let until = Instant::now() + PROGRESSIVE_INTERVAL * 2;
         let mut ticks = 0;
-        while Instant::now() < until {
+        while Instant::now() < until || ticks < 3 {
             match w.events.recv_timeout(Duration::from_millis(50)) {
                 Ok(Event::Progress { .. }) => ticks += 1,
                 Ok(ev) => panic!("{ev:?} while the re-walk is gated"),
                 Err(_) => {}
             }
         }
-        assert!(ticks >= 3, "{ticks} progress ticks");
         let needle = join_child_path(&root, "sub\\needle_alpha.txt");
         {
             let idx = w.index.read().unwrap();

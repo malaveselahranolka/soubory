@@ -75,7 +75,7 @@ Coverage of "every dialog" in v1:
 - **Changes:**
   - One `ReadDirectoryChangesExW` (`ReadDirectoryNotifyExtendedInformation`) per volume root, coalesced over 50–100 ms. Each record carries FileId, ParentFileId, size, times and attributes, so size and mtime stay exact.
   - Removes and renames match by FileId inside the parent found via ParentFileId, because an event may carry the 8.3 short name (which name is unspecified). An add whose name contains `~` goes through `GetLongPathNameW`.
-  - Overflow (zero-byte completion or `ERROR_NOTIFY_ENUM_DIR`), app start and a daily timer all run the same thing: a background re-walk at low I/O priority, merged into the live index, one at a time per volume (a request during a running re-walk only marks it to run once more). There is no separate dir-mtime reconcile, because a directory's mtime does not change when a child's contents change.
+  - Overflow (zero-byte completion or `ERROR_NOTIFY_ENUM_DIR`), app start and a daily timer all run the same thing: a background re-walk at low I/O priority (only the very first walk, with nothing to search yet, runs at normal priority), merged into the live index, one at a time per volume (a request during a running re-walk only marks it to run once more). There is no separate dir-mtime reconcile, because a directory's mtime does not change when a child's contents change.
 - **Upgrade behind the same API:** v2, an elevated USN service installed by script, with a named pipe for the user only.
 
 **Dialog helper: a separate process, plus a hook DLL loaded only for one request.** Proved on build 26300 by spikes `da5354d` and `e5970e8` (`spikes/dialog-probe/`): exact folder in ~2 ms in item and legacy dialogs, Chrome and Edge upload dialogs and 32-bit hosts.
