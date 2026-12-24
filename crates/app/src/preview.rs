@@ -1080,7 +1080,7 @@ pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
         let frame = dec.GetFrame(0).ok()?;
         let (mut fw, mut fh) = (0, 0);
         frame.GetSize(&mut fw, &mut fh).ok()?;
-        let orientation = exif_orientation(&frame);
+        let orientation = crate::picture::orientation(&frame);
         let k = (max as f32 / fw.max(fh) as f32).min(1.0);
         let (sw, sh) = (((fw as f32 * k).round() as u32).max(1), ((fh as f32 * k).round() as u32).max(1));
         let scaler = wic.CreateBitmapScaler().ok()?;
@@ -1100,25 +1100,6 @@ pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
         Some((ow, oh, data))
     }
 }
-
-fn exif_orientation(frame: &IWICBitmapFrameDecode) -> Option<WICBitmapTransformOptions> {
-    unsafe {
-        let reader = frame.GetMetadataQueryReader().ok()?;
-        let mut v = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::default();
-        let q = w!("/app1/ifd/{ushort=274}");
-        reader.GetMetadataByName(q, &mut v).ok()?;
-        let n = v.Anonymous.Anonymous.Anonymous.uiVal;
-        match n {
-            3 => Some(WICBitmapTransformRotate180),
-            6 => Some(WICBitmapTransformRotate90),
-            8 => Some(WICBitmapTransformRotate270),
-            2 => Some(WICBitmapTransformFlipHorizontal),
-            4 => Some(WICBitmapTransformFlipVertical),
-            _ => None,
-        }
-    }
-}
-
 
 #[cfg(test)]
 mod tests {
