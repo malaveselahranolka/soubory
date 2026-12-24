@@ -2,11 +2,11 @@
 //! (Word, Excel, PowerPoint, PDF, …) are read by Windows' own components in a second fm process:
 //! a damaged document that crashes or hangs them costs that process, not the windows.
 use crate::fsys::{Entry, wide_path};
+use crate::helper;
 use fm_index::CancelToken;
-use std::io::{BufRead, Read, Write};
+use std::io::Read;
 use std::path::Path;
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows::Win32::Storage::IndexServer::*;
 use windows::Win32::Storage::Packaging::Opc::*;
 use windows::Win32::System::Com::*;
@@ -46,7 +46,7 @@ pub struct Reader<'a> {
     /// Folded, single spaces.
     terms: Vec<String>,
     token: &'a CancelToken,
-    helper: Option<Helper>,
+    helper: Option<helper::Child>,
 }
 
 impl<'a> Reader<'a> {
@@ -99,14 +99,14 @@ impl<'a> Reader<'a> {
 
     fn document(&mut self, path: &Path) -> Option<String> {
         if self.helper.is_none() {
-            self.helper = Helper::start();
+            self.helper = helper::Child::start("--read-text", None).ok();
         }
-        let r = self.helper.as_mut()?.ask(path, self.token);
+        let r = self.helper.as_mut()?.ask(&path.to_string_lossy(), DOC_WAIT, || !self.token.is_cancelled());
         if r.is_err() {
             // Crashed, hung or no longer wanted: the next document gets a new one.
             self.helper = None;
         }
-        r.ok().flatten()
+        r.ok().filter(|(kind, _)| *kind == TEXT).map(|(_, b)| String::from_utf8_lossy(&b).into_owned())
     }
 }
 
@@ -143,79 +143,22 @@ fn read_text(path: &Path) -> std::io::Result<Option<String>> {
 
 // ---- the second process ----------------------------------------------------------------------
 
-/// `fm --read-text`: a path per line in, for each a length and its text out ([`serve`]).
-struct Helper {
-    child: std::process::Child,
-    answers: mpsc::Receiver<Option<String>>,
-}
+/// Kinds of its answers: the text, or that there is none to be had.
+const TEXT: u8 = 1;
+const NONE: u8 = 0;
 
-impl Helper {
-    fn start() -> Option<Helper> {
-        use std::os::windows::process::CommandExt;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new(std::env::current_exe().ok()?)
-            .arg("--read-text")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_4000) // CREATE_NO_WINDOW, BELOW_NORMAL_PRIORITY_CLASS
-            .spawn()
-            .ok()?;
-        let mut out = child.stdout.take()?;
-        let (tx, answers) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut len = [0; 4];
-            while out.read_exact(&mut len).is_ok() {
-                let n = u32::from_le_bytes(len);
-                let mut b = vec![0; if n == u32::MAX { 0 } else { n as usize }];
-                if out.read_exact(&mut b).is_err() || tx.send((n != u32::MAX).then(|| String::from_utf8_lossy(&b).into_owned())).is_err() {
-                    break;
-                }
-            }
-        });
-        Some(Helper { child, answers })
-    }
-
-    /// Err: the helper is of no more use.
-    fn ask(&mut self, path: &Path, token: &CancelToken) -> Result<Option<String>, ()> {
-        let line = format!("{}\n", path.to_string_lossy());
-        self.child.stdin.as_mut().ok_or(())?.write_all(line.as_bytes()).map_err(|_| ())?;
-        let start = Instant::now();
-        loop {
-            match self.answers.recv_timeout(Duration::from_millis(50)) {
-                Ok(t) => return Ok(t),
-                Err(mpsc::RecvTimeoutError::Timeout) if !token.is_cancelled() && start.elapsed() < DOC_WAIT => {}
-                Err(_) => return Err(()),
-            }
-        }
-    }
-}
-
-impl Drop for Helper {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// The helper process (`main`). Ends with its input, so also when fm is gone.
+/// The helper process (`main`): a path per line, its text back.
 pub fn serve() -> i32 {
+    use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        // A crash here is expected of damaged files: no error window.
-        windows::Win32::System::Diagnostics::Debug::SetErrorMode(windows::Win32::System::Diagnostics::Debug::SEM_NOGPFAULTERRORBOX | windows::Win32::System::Diagnostics::Debug::SEM_FAILCRITICALERRORS);
+        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     }
-    let mut out = std::io::stdout().lock();
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        let text = document_text(Path::new(&line));
-        let n = text.as_ref().map_or(u32::MAX, |t| t.len() as u32);
-        let sent = out.write_all(&n.to_le_bytes()).and_then(|()| out.write_all(text.unwrap_or_default().as_bytes())).and_then(|()| out.flush());
-        if sent.is_err() {
-            break;
-        }
-    }
-    0
+    helper::serve(|line| {
+        let path = Path::new(line);
+        crate::pool::maybe_fake_stuck(path);
+        Some(document_text(path).map_or((NONE, Vec::new()), |t| (TEXT, t.into_bytes())))
+    })
 }
 
 fn document_text(path: &Path) -> Option<String> {

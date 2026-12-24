@@ -32,6 +32,7 @@ mod gfx;
 mod glass;
 mod groups;
 mod health;
+mod helper;
 #[allow(dead_code)] // A stub, not all of it used yet.
 mod highlight;
 mod guard;
@@ -118,6 +119,8 @@ fn main() {
         Some("--play") => std::process::exit(playhost::serve()),
         // The reader of documents for a search in contents (contents.rs).
         Some("--read-text") => std::process::exit(contents::serve()),
+        #[cfg(debug_assertions)]
+        Some("--dev-helper") => std::process::exit(helper::dev_child()),
         _ => {}
     }
     if args.iter().any(|a| a == "--quit") {
