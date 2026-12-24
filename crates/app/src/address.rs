@@ -20,7 +20,7 @@ const SLOW: Duration = Duration::from_millis(300);
 pub struct State {
     /// The newest lookup; an older one's answer is dropped.
     generation: u64,
-    waiting: Option<(String, Instant)>,
+    waiting: Option<(String, Instant, u64)>,
     /// A suggestion is being put into the field: that is not typing.
     pub filling: bool,
 }
@@ -81,8 +81,8 @@ pub fn enter(app: &mut App, text: &str, how: How) {
     }
     let cwd = app.tab().loc.folder().map(Path::to_path_buf);
     let generation = app.address.generation;
-    let from = app.tab().loc.clone();
-    app.address.waiting = Some((text.clone(), Instant::now()));
+    let (id, from) = (app.tab().id, app.tab().loc.clone());
+    app.address.waiting = Some((text.clone(), Instant::now(), id));
     if !app.offscreen {
         unsafe {
             SetTimer(Some(app.hwnd), TIMER, SLOW.as_millis() as u32 + 20, None);
@@ -105,9 +105,15 @@ pub fn enter(app: &mut App, text: &str, how: How) {
             }
             app.address.waiting = None;
             app.invalidate();
-            // The user went elsewhere meanwhile.
-            if app.tab().loc == from {
-                arrive(app, found, &text, cwd.as_deref(), how);
+            match (crate::panes::still(app, id, &from), found) {
+                // The user went elsewhere meanwhile.
+                (None, _) => {}
+                // ... to the other pane: the place still opens where it was asked for.
+                (Some(k), Found::Place(Target::Open { loc, select })) if k != app.cur && how == How::Here => {
+                    history::add(Kind::Address, &text);
+                    crate::panes::with_pane(app, k, |app| app.go_select(loc, select));
+                }
+                (Some(_), found) => arrive(app, found, &text, cwd.as_deref(), how),
             }
         },
     );
@@ -155,7 +161,7 @@ fn arrive(app: &mut App, found: Found, text: &str, cwd: Option<&Path>, how: How)
 
 /// "Hledám…" in the status bar while a slow lookup runs.
 pub fn waiting(app: &App) -> Option<String> {
-    let (text, since) = app.address.waiting.as_ref().filter(|_| !app.guest)?;
+    let (text, since, _) = app.address.waiting.as_ref().filter(|w| w.2 == app.tab().id)?;
     (since.elapsed() >= SLOW).then(|| {
         let server = text.starts_with(r"\\").then(|| text.trim_start_matches('\\').split('\\').next().unwrap_or_default());
         match server {

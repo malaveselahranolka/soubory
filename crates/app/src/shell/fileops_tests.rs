@@ -2,6 +2,26 @@ use super::ops::Fact;
 use super::*;
 use crate::app::App;
 
+/// What was copied is selected in the pane with its folder, although the other one lists first.
+#[test]
+fn what_was_made_is_selected_in_its_own_pane() {
+    let (mut app, d) = crate::panes::tests::real("made");
+    let (a, b) = (d.join("a"), d.join("b"));
+    std::fs::write(b.join("a0.txt"), "x").unwrap();
+    app.tab_mut().sel.select_only(0);
+    let made = |p: PathBuf| Report { made: vec![p], ..Default::default() };
+    select_made(b.clone(), Instant::now())(Some(&mut app), &made(b.join("a0.txt")));
+    let picked = |app: &App| [0, 1].map(|k| app.tabs[k].selected_paths());
+    assert_eq!((picked(&app), app.cur), ([vec![a.join("a0.txt")], vec![b.join("a0.txt")]], 0));
+    // Not there yet when the panes list: the request waits for its own.
+    show(&mut app, vec![b.join("late.txt")], false);
+    app.reload(None);
+    std::fs::write(b.join("late.txt"), "x").unwrap();
+    crate::panes::beside(&mut app, |app| app.reload(None));
+    assert_eq!(picked(&app), [vec![a.join("a0.txt")], vec![b.join("late.txt")]]);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// A window-less App in a fresh folder; operations run through and undo is this thread's own.
 struct Bench {
     app: App,

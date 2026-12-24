@@ -197,11 +197,13 @@ fn adopt(app: &mut App, new: Prefs) {
         for t in app.tabs.iter_mut().filter(|t| matches!(t.view, crate::app::View::List | crate::app::View::Columns)) {
             t.scroll *= crate::layout::ROWS[app.prefs.rows as usize] / crate::layout::ROWS[old.rows as usize];
         }
-        app.clamp_scroll();
+        crate::panes::each_shown(app, |app| app.clamp_scroll());
     }
     if list {
-        app.reload(None);
-        crate::views::refresh_columns(app);
+        crate::panes::each_shown(app, |app| {
+            app.reload(None);
+            crate::views::refresh_columns(app);
+        });
         crate::tree::refresh(app);
     }
     app.invalidate();

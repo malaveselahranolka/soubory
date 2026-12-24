@@ -212,6 +212,9 @@ pub struct Tab {
     pub pending_order: Option<(crate::listsort::Order, Vec<groups::Group>)>,
     /// Number of the last sort off the UI thread whose result this list shows.
     pub sorted_no: u64,
+    /// The folder changed on disk and was not listed since: when first, and when it will be
+    /// (win/watch.rs).
+    pub changed: Option<(Instant, Instant)>,
 }
 
 /// A folder listing on its way. `id` 0: made before the window existed, never answered.
@@ -282,6 +285,7 @@ impl Tab {
             find: Default::default(),
             pending_order: None,
             sorted_no: 0,
+            changed: None,
         }
     }
     pub fn dir(&self) -> PathBuf {
@@ -756,6 +760,8 @@ impl App {
         });
         match two {
             Some(halves) => panes::lay_out(self, halves),
+            // The one being served has its place until the window is laid out itself.
+            None if self.guest => return,
             None => {
                 // Of two panes without room for both only one shows: the strip says that there are more.
                 self.lay = layout::compute(&LayoutIn { tabs: i.tabs || other.is_some(), ..i });
@@ -1297,6 +1303,18 @@ impl App {
     }
 
     pub fn after_tab_switch(&mut self) {
+        self.bring_up();
+        crate::win::sync_search_field(self);
+        self.relayout();
+        crate::tabs::reveal(self, self.cur);
+        crate::win::watch_current(self);
+        crate::win::set_title(self);
+        self.invalidate();
+    }
+
+    /// The tab came on screen: lists what may have changed since it was there last.
+    pub fn bring_up(&mut self) {
+        self.tab_mut().changed = None;
         // Stale: tags changed or a shell listing landed while hidden. A search asks the index
         // again (live updates reach only the shown tab); a walk went on and only shows its finds.
         // A tag place has no watcher (renames, deletes and moves of tagged items), so it lists
@@ -1315,12 +1333,6 @@ impl App {
             crate::search::request_sizes(self);
             self.flush_deferred();
         }
-        crate::win::sync_search_field(self);
-        self.relayout();
-        crate::tabs::reveal(self, self.cur);
-        crate::win::watch_current(self);
-        crate::win::set_title(self);
-        self.invalidate();
     }
 
     pub fn set_view(&mut self, v: View) {
@@ -1794,26 +1806,29 @@ pub fn dir_listed(app: &mut App, l: LPARAM) {
     finish_dir_list(app, *listed);
 }
 
-/// A late listing arrived. Only the tab that still waits for that very request takes it; a hidden
-/// one lists again when it is shown.
+/// A late listing arrived. Only the pane that still waits for that very request takes it; a hidden
+/// tab lists again when it is shown.
 pub fn finish_dir_list(app: &mut App, listed: fsys::DirListed) {
-    let cur = app.cur;
-    let mut mine = false;
+    let shown: Vec<usize> = panes::shown(app).collect();
+    let mut mine = None;
     for (k, t) in app.tabs.iter_mut().enumerate() {
         let its = t.req.as_ref().is_some_and(|r| r.id == listed.id && r.dir == listed.path || r.id == listed.id && listed.id != 0);
         if its {
             t.req = None;
         }
-        if k == cur {
-            mine = its;
-        } else if its || t.loc.folder() == Some(listed.path.as_path()) {
+        if its && mine.is_none() && shown.contains(&k) {
+            mine = Some(k);
+        } else if its || !shown.contains(&k) && t.loc.folder() == Some(listed.path.as_path()) {
             t.stale = true;
         }
     }
-    if !mine {
-        crate::views::pane_listed(app, listed);
-        return;
+    match mine {
+        Some(k) => panes::with_pane(app, k, |app| take_dir_list(app, listed)),
+        None => crate::views::pane_listed(app, listed),
     }
+}
+
+fn take_dir_list(app: &mut App, listed: fsys::DirListed) {
     let key = list_key(&app.tab().loc).unwrap_or_default();
     let t = app.tab_mut();
     t.took = listed.took;
@@ -1831,7 +1846,8 @@ pub fn finish_dir_list(app: &mut App, listed: fsys::DirListed) {
 /// The new item somebody waits to name is in the list now, unless that is still being sorted
 /// (listsort::away, which comes here too).
 pub fn rename_listed(app: &mut App) {
-    if !app.tab().loading && std::mem::take(&mut app.tab_mut().rename_on_load) && !app.offscreen && !app.hwnd.is_invalid() {
+    // In the pane that is not in use the item is only selected: its field would take the keyboard.
+    if !app.tab().loading && std::mem::take(&mut app.tab_mut().rename_on_load) && !app.offscreen && !app.hwnd.is_invalid() && !app.guest {
         crate::win::begin_rename(app);
     }
 }
@@ -1854,7 +1870,7 @@ pub fn roots_answered(app: &mut App) {
             }
         }
     }
-    crate::views::panes_answered(app);
+    panes::each_shown(app, crate::views::panes_answered);
     crate::tree::answered(app);
     app.invalidate();
 }

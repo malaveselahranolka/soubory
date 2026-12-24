@@ -120,7 +120,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     crate::panes::beside(app, |app| paint_pane(app, c, &t));
     paint_pane(app, c, &t);
     crate::overlay::ask(app);
-    crate::media::ask(app);
+    crate::panes::each_shown(app, crate::media::ask);
     crate::panes::paint(app, c, &t);
     crate::pick::paint(app, c, &t);
     crate::focus::draw(app, c, &t);

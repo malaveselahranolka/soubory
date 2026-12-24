@@ -243,9 +243,7 @@ pub(super) fn run_shell(app: &mut App, s: &Shown, id: u32, dir: Option<PathBuf>,
     let place = app.tab().loc.clone();
     let again = matches!(place, Loc::Shell { .. } | Loc::Computer).then(|| {
         crate::bg::reply(app, move |app, ()| {
-            if app.tab().loc == place {
-                app.reload(None);
-            }
+            crate::panes::showing(app, &place, |app| app.reload(None));
         })
     });
     left_to_windows(&s.verb(id));

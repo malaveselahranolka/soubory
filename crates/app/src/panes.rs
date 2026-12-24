@@ -16,6 +16,7 @@ use crate::layout::{self, Layout};
 use crate::theme::{Mode, Theme};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
+use std::path::Path;
 
 // ---- cards ------------------------------------------------------------------------------------
 
@@ -175,11 +176,15 @@ pub fn activate(app: &mut App) {
     app.invalidate();
 }
 
-/// Lists the pane beside the one in use when something in it is out of date.
+/// Brings the pane beside the one in use up to date: before every painting, and when a press, a
+/// drag or a rename is over. Whoever learns that it is not only says so (`Tab::stale`) and
+/// repaints the window.
 pub fn catch_up(app: &mut App) {
-    if !app.guest && !app.busy() {
-        beside(app, |a| a.flush_deferred());
+    if app.guest || app.busy() || !both(app) {
+        return;
     }
+    let fresh = std::mem::take(&mut app.side.fresh);
+    beside(app, |a| if fresh { a.bring_up() } else { a.flush_deferred() });
 }
 
 /// Tab `i` itself opens, whichever half of its card it is.
@@ -200,6 +205,8 @@ pub fn show(app: &mut App, i: usize) {
 pub struct Side {
     /// Its tab's number; 0: there is none on screen.
     id: u64,
+    /// It came on screen and was not listed since.
+    fresh: bool,
     lay: Layout,
     hover: Hit,
     drop_hl: Option<(Rect, bool)>,
@@ -210,7 +217,28 @@ pub struct Side {
 
 /// Two panes are on screen, not only in the card.
 pub fn both(app: &App) -> bool {
-    app.side.id != 0
+    partner(app).is_some()
+}
+
+/// The pane beside the one in use. None also between a change of the tabs and the layout after it.
+fn partner(app: &App) -> Option<usize> {
+    other(app).filter(|&k| app.tabs[k].id == app.side.id)
+}
+
+/// The tabs on screen, the one in use first.
+pub fn shown(app: &App) -> impl Iterator<Item = usize> + use<> {
+    std::iter::once(app.cur).chain(partner(app))
+}
+
+/// The pane tab `id` is in, as long as it is on screen and shows `loc`: an answer that was asked
+/// for there.
+pub fn still(app: &App, id: u64, loc: &Loc) -> Option<usize> {
+    shown(app).find(|&k| app.tabs[k].id == id && app.tabs[k].loc == *loc)
+}
+
+/// The pane that shows this folder, the one in use before the other.
+pub fn with_folder(app: &App, dir: Option<&Path>) -> Option<usize> {
+    shown(app).find(|&k| dir.is_some() && app.tabs[k].loc.folder() == dir)
 }
 
 fn swap(app: &mut App) {
@@ -253,12 +281,11 @@ pub fn with_pane<R>(app: &mut App, k: usize, f: impl FnOnce(&mut App) -> R) -> R
 
 /// Runs `f` for the pane beside the one in use, when one is on screen.
 pub fn beside<R>(app: &mut App, f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    let k = other(app).filter(|_| both(app))?;
+    let k = partner(app).filter(|_| !app.guest)?;
     Some(with_pane(app, k, f))
 }
 
 /// Runs `f` for every pane on screen: something changed that any of them may show.
-#[allow(dead_code)] // until something calls it
 pub fn each_shown(app: &mut App, mut f: impl FnMut(&mut App)) {
     f(app);
     beside(app, f);
@@ -268,14 +295,14 @@ pub fn each_shown(app: &mut App, mut f: impl FnMut(&mut App)) {
 pub fn lay_out(app: &mut App, [left, right]: [Layout; 2]) {
     let Some(k) = other(app) else { return };
     if app.side.id != app.tabs[k].id {
-        app.side = Side { id: app.tabs[k].id, ..Default::default() };
+        app.side = Side { id: app.tabs[k].id, fresh: true, ..Default::default() };
     }
     (app.lay, app.side.lay) = if k > app.cur { (left, right) } else { (right, left) };
 }
 
 /// ... with one.
 pub fn alone(app: &mut App) {
-    if both(app) {
+    if app.side.id != 0 {
         app.side = Default::default();
     }
 }
@@ -296,7 +323,6 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
 }
 
 /// Runs `f` for the panes that show `loc`. False: none does.
-#[allow(dead_code)] // until something calls it
 pub fn showing(app: &mut App, loc: &Loc, mut f: impl FnMut(&mut App)) -> bool {
     let mut any = false;
     each_shown(app, |app| {
@@ -309,10 +335,110 @@ pub fn showing(app: &mut App, loc: &Loc, mut f: impl FnMut(&mut App)) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::app::View;
     use crate::tabs;
+    use std::path::PathBuf;
+
+    /// Two panes on folders that exist, `a` with 3 files and `b` with 5; the left one is in use.
+    pub fn real(tag: &str) -> (App, PathBuf) {
+        let d = std::env::temp_dir().join(format!("fm-panes-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for (n, files) in [("a", 3), ("b", 5)] {
+            std::fs::create_dir_all(d.join(n)).unwrap();
+            for i in 0..files {
+                std::fs::write(d.join(n).join(format!("{n}{i}.txt")), "x").unwrap();
+            }
+        }
+        let mut app = App::new(Loc::Folder(d.join("a")));
+        app.offscreen = true;
+        (app.w, app.h) = (1120.0, 720.0);
+        app.reload(None);
+        open(&mut app, Loc::Folder(d.join("b")));
+        assert_eq!((app.tabs.len(), app.cur, app.tabs[0].entries.len(), app.tabs[1].entries.len()), (2, 0, 3, 5));
+        (app, d)
+    }
+
+    #[test]
+    fn serving_the_other_pane_leaves_everything_as_it_was() {
+        let (mut app, d) = real("serve");
+        (app.hover, app.focus, app.kb) = (Hit::Row(1), Focus::Search, true);
+        app.drop_hl = Some((Rect::new(1.0, 2.0, 3.0, 4.0), true));
+        let state = |a: &App| (a.cur, a.guest, a.hover, a.focus, a.kb, a.drop_hl, a.lay.body, a.side.lay.body, a.side.hover, a.side.id);
+        let was = state(&app);
+        let seen = with_pane(&mut app, 1, |a| {
+            let seen = (a.cur, a.guest, a.hover, a.kb, a.drop_hl.is_none(), a.lay.body.x > was.6.r());
+            // What it sets of its own stays with it, what belongs to the window is put back.
+            (a.hover, a.focus) = (Hit::Row(4), Focus::Content);
+            seen
+        });
+        assert_eq!(seen, (1, true, Hit::None, false, true, true));
+        assert_eq!(with_pane(&mut app, 1, |a| a.hover), Hit::Row(4));
+        app.side.hover = Hit::None;
+        assert_eq!(state(&app), was);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_pane(&mut app, 1, |_| panic!("inside"))));
+        assert!(r.is_err());
+        assert_eq!(state(&app), was);
+        // The one in use needs no change, and a pane that is served does not see a third one.
+        assert!(!with_pane(&mut app, 0, |a| a.guest));
+        assert_eq!(beside(&mut app, |a| beside(a, |_| ()).is_none()), Some(true));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_late_listing_goes_to_the_pane_that_asked() {
+        let (mut app, d) = real("late");
+        let come = |app: &mut App, dir: &str, id, n: usize| {
+            let v = crate::fsys::list_dir(&d.join(dir), false).unwrap().into_iter().take(n).collect();
+            crate::app::finish_dir_list(app, crate::fsys::DirListed { path: d.join(dir), result: Ok(v), id, took: Default::default() });
+        };
+        let ask = |app: &mut App, k: usize, id| app.tabs[k].req = Some(crate::app::ListReq { id, dir: app.tabs[k].dir(), hidden: false });
+        let rows = |app: &App| [0, 1].map(|k| app.tabs[k].entries.len());
+        app.tabs[1].sel.select_only(0);
+        ask(&mut app, 1, 900_001);
+        come(&mut app, "b", 900_001, 2);
+        // The selection stays with its item.
+        assert_eq!((rows(&app), app.tabs[1].sel.indices(), app.cur, app.guest), ([3, 2], vec![0], 0, false));
+        // The same folder in both: the number says whose it is.
+        open(&mut app, Loc::Folder(d.join("a")));
+        ask(&mut app, 0, 900_002);
+        ask(&mut app, 1, 900_003);
+        come(&mut app, "a", 900_003, 1);
+        assert_eq!(rows(&app), [3, 1]);
+        come(&mut app, "a", 900_002, 2);
+        assert_eq!(rows(&app), [2, 1]);
+        // Under a press it waits, in either.
+        ask(&mut app, 1, 900_004);
+        app.pressed = Hit::Row(0);
+        come(&mut app, "a", 900_004, 3);
+        assert_eq!(rows(&app), [2, 1]);
+        app.pressed = Hit::None;
+        app.flush_deferred();
+        assert_eq!(rows(&app), [2, 3]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Whoever learns that a pane is out of date only marks it.
+    #[test]
+    fn the_other_pane_catches_up() {
+        let (mut app, d) = real("stale");
+        std::fs::write(d.join("b").join("new.txt"), "x").unwrap();
+        app.tabs[1].stale = true;
+        app.pressed = Hit::Row(0);
+        catch_up(&mut app);
+        assert_eq!(app.tabs[1].entries.len(), 5);
+        app.pressed = Hit::None;
+        catch_up(&mut app);
+        assert_eq!((app.tabs[1].entries.len(), app.tabs[1].stale, app.cur), (6, false, 0));
+        // It was hidden meanwhile: listed again when its card opens.
+        app.new_tab(Loc::Computer);
+        std::fs::remove_file(d.join("b").join("new.txt")).unwrap();
+        app.switch_tab(0);
+        catch_up(&mut app);
+        assert_eq!((app.cur, app.tabs[1].entries.len()), (0, 5));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     fn loc(k: usize) -> Loc {
         Loc::Folder(format!(r"X:\{k}").into())

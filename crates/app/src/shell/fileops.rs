@@ -51,12 +51,12 @@ fn copy_name(p: &Path, taken: &mut HashSet<String>) -> String {
     new
 }
 
-/// The window may show the new items: selects them there, unless they took so long that the
-/// user is doing something else.
+/// A pane of the window may show the new items: selects them there, unless they took so long that
+/// the user is doing something else.
 pub fn select_made(dir: PathBuf, since: Instant) -> impl FnOnce(Option<&mut App>, &Report) + Send {
     move |app, r| {
         let Some(app) = app else { return };
-        if app.tab().loc.folder() == Some(&dir) && !r.made.is_empty() && since.elapsed().as_secs() < 5 && !app.busy() {
+        if crate::panes::with_folder(app, Some(&dir)).is_some() && !r.made.is_empty() && since.elapsed().as_secs() < 5 && !app.busy() {
             show(app, r.made.clone(), false);
         }
     }
@@ -152,7 +152,7 @@ pub fn rename_now(owner: HWND, old: &Path, new_name: impl AsRef<std::ffi::OsStr>
 
 /// Renames `old`; `then` gets the outcome in the window once the disk has answered. Nothing when
 /// the user turned down Windows' own question.
-pub fn rename(app: &mut App, old: &Path, new_name: &str, then: fn(&mut App, &Path, &str, std::result::Result<(), String>)) {
+pub fn rename(app: &mut App, old: &Path, new_name: &str, then: impl FnOnce(&mut App, &Path, &str, std::result::Result<(), String>) + Send + 'static) {
     if let Err(e) = fm_fs::validate_name(new_name) {
         return then(app, old, new_name, Err(e.to_string()));
     }
@@ -198,10 +198,9 @@ pub(super) fn name_it(what: &'static str) -> After {
         match (r.made.first(), r.failed.first()) {
             (Some(p), _) => {
                 let p = p.clone();
-                if app.tab().loc.folder() != p.parent() {
-                    return;
+                if crate::panes::with_folder(app, p.parent()).is_some() {
+                    show(app, vec![p], true);
                 }
-                show(app, vec![p], true);
             }
             (None, Some(f)) => app.fail(&format!("{what} nelze vytvořit: {}.", ops::reason(HRESULT(f.hr)))),
             _ => {}
@@ -225,7 +224,7 @@ pub(super) fn new_item_made(app: &mut App, p: PathBuf, is_dir: bool) {
     let label = what("vytvoření", std::slice::from_ref(&p));
     let fact = if is_dir { ops::Fact::NewDir(p.clone()) } else { ops::Fact::Created(p.clone()) };
     crate::undo::record(label, Report { facts: vec![fact], ..Default::default() });
-    if app.tab().loc.folder() != p.parent() {
+    if crate::panes::with_folder(app, p.parent()).is_none() {
         return;
     }
     let name = ops::name(&p);
@@ -343,9 +342,10 @@ fn write_link(target: &Path, lnk: &Path) -> Result<()> {
 
 // ---- showing what was made -----------------------------------------------------------------------
 
-/// Items to select as soon as the window lists them, and whether to rename the one.
+/// Items to select as soon as the pane (its tab's number) lists them, and whether to rename the one.
 struct Shown {
     hwnd: isize,
+    tab: u64,
     paths: Vec<PathBuf>,
     rename: bool,
     since: Instant,
@@ -355,24 +355,30 @@ thread_local! {
     static SHOWN: RefCell<Vec<Shown>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Lists the place again and selects `paths` in it, now or when a slow folder has answered.
+/// Lists the pane with the folder of `paths` again, or the one in use, and selects them in it, now
+/// or when a slow folder has answered. Only the pane in use gets the field for a name: the other
+/// one's would take the keyboard away.
 pub fn show(app: &mut App, paths: Vec<PathBuf>, rename: bool) {
     let hwnd = app.hwnd.0 as isize;
+    let k = crate::panes::with_folder(app, paths.first().and_then(|p| p.parent())).unwrap_or(app.cur);
+    let (tab, rename) = (app.tabs[k].id, rename && k == app.cur);
     SHOWN.with(|s| {
         let mut s = s.borrow_mut();
         s.retain(|x| x.hwnd != hwnd);
-        s.push(Shown { hwnd, paths, rename, since: Instant::now() });
+        s.push(Shown { hwnd, tab, paths, rename, since: Instant::now() });
     });
-    app.reload(None);
+    crate::panes::with_pane(app, k, |app| app.reload(None));
 }
 
 /// The end of every listing: only the item that was asked for is ever selected and renamed,
 /// never whatever was selected before.
 pub fn listed(app: &mut App) {
-    let hwnd = app.hwnd.0 as isize;
+    let (hwnd, tab) = (app.hwnd.0 as isize, app.tab().id);
+    // The other pane's listing leaves it alone; of a tab no longer on screen nothing is awaited.
+    let other = crate::panes::shown(app).map(|k| app.tabs[k].id).find(|id| *id != tab);
     let Some(want) = SHOWN.with(|s| {
         let mut s = s.borrow_mut();
-        s.iter().position(|x| x.hwnd == hwnd).map(|i| s.remove(i))
+        s.iter().position(|x| x.hwnd == hwnd && Some(x.tab) != other).map(|i| s.remove(i))
     }) else {
         return;
     };
@@ -394,7 +400,8 @@ pub fn listed(app: &mut App) {
     let sel = &mut app.tab_mut().sel;
     (sel.focus, sel.anchor) = (Some(first), Some(first));
     app.reveal_focus();
-    if want.rename {
+    // The user may have gone to the other pane meanwhile.
+    if want.rename && !app.guest {
         crate::win::begin_rename(app);
     }
 }

@@ -681,7 +681,16 @@ pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
     if !is_dir && loses_type(&old_name, &new_name) && !confirm(app, "Pokud změníte příponu názvu souboru, nemusí jít soubor otevřít.\n\nChcete ji opravdu změnit?") {
         return;
     }
-    crate::shell::rename(app, &old, &new_name, renamed);
+    let id = app.tab().id;
+    crate::shell::rename(app, &old, &new_name, move |app, old, name, r| {
+        let k = crate::panes::shown(app).find(|&k| app.tabs[k].id == id);
+        match (k, r) {
+            (Some(k), Ok(())) if k != app.cur => crate::panes::with_pane(app, k, |app| renamed(app, old, name, Ok(()))),
+            // Listed when it is shown.
+            (None, Ok(())) => {}
+            (_, r) => renamed(app, old, name, r),
+        }
+    });
 }
 
 /// The disk has answered: the list follows the new name, or the typed one goes back into the

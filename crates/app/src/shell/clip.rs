@@ -293,13 +293,13 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
         let made = made.lock().unwrap().take();
         if r.cancelled {
             app.fail(if place.is_some() { "Vložení se nepodařilo." } else { "Sem nelze vložit to, co je ve schránce." });
-        } else if app.tab().loc != from || app.busy() {
+        } else if app.busy() {
             // The user went on meanwhile.
-        } else if let Some(p) = made.filter(|p| app.tab().loc.folder() == p.parent()) {
+        } else if let Some(p) = made.filter(|p| crate::panes::with_folder(app, p.parent()).is_some()) {
             show(app, vec![p], false);
         } else if place.is_none() {
             // Not every place reports its changes.
-            app.reload(None);
+            crate::panes::showing(app, &from, |app| app.reload(None));
         }
     }));
 }

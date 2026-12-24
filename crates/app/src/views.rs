@@ -32,7 +32,7 @@ pub struct Pane {
 }
 
 impl Pane {
-    fn new(dir: PathBuf) -> Pane {
+    pub fn new(dir: PathBuf) -> Pane {
         Pane { dir, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, took: Duration::ZERO, want: None }
     }
 
@@ -85,8 +85,7 @@ fn panes_mut(t: &mut crate::app::Tab) -> impl Iterator<Item = &mut Pane> {
 }
 
 /// Folders of the columns beside the active one, for the watch.
-pub fn pane_dirs(app: &App) -> Vec<PathBuf> {
-    let t = app.tab();
+pub fn pane_dirs(t: &crate::app::Tab) -> Vec<PathBuf> {
     t.cols_left.iter().chain(t.col_right.as_ref()).filter(|p| !(p.due && p.since.is_some())).map(|p| p.dir.clone()).collect()
 }
 
@@ -151,18 +150,18 @@ fn finish_pane(app: &mut App, dir: &Path, res: std::io::Result<Vec<Entry>>) {
 
 /// A listing no tab asked for: a column's.
 pub fn pane_listed(app: &mut App, listed: fsys::DirListed) {
-    let cur = app.cur;
+    let shown: Vec<usize> = crate::panes::shown(app).collect();
     for (k, t) in app.tabs.iter_mut().enumerate() {
         let Some(p) = panes_mut(t).find(|p| p.req != 0 && p.req == listed.id) else { continue };
         p.req = 0;
         p.took = listed.took;
-        if k != cur {
+        if !shown.contains(&k) {
             // Listed again when its tab is shown (refresh_columns).
             p.due = true;
             return;
         }
         let (dir, due, took) = (p.dir.clone(), p.due, p.took);
-        finish_pane(app, &dir, listed.result);
+        crate::panes::with_pane(app, k, |app| finish_pane(app, &dir, listed.result));
         if due {
             // It changed while it was being read.
             arm_panes(app, PANE_QUIET.max(took * 4));
@@ -172,7 +171,7 @@ pub fn pane_listed(app: &mut App, listed: fsys::DirListed) {
     }
 }
 
-/// A column's folder changed on disk (WM_APP_PANE).
+/// A column's folder changed on disk (win/watch.rs).
 pub fn pane_changed(app: &mut App, dir: &Path) {
     let Some(p) = panes_mut(app.tab_mut()).find(|p| p.dir == dir) else { return };
     let (first, after) = (!p.due, PANE_QUIET.max(p.took * 4));
@@ -191,6 +190,7 @@ pub fn refresh_columns(app: &mut App) {
 
 /// The tab goes to another window, which gets no answer to what this one asked.
 pub fn forget_requests(t: &mut crate::app::Tab) {
+    t.changed = None;
     panes_mut(t).for_each(|p| (p.req, p.waiting, p.due) = (0, false, true));
 }
 
@@ -975,6 +975,29 @@ pub fn paint_inspector(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_columns_listing_goes_to_the_pane_that_asked() {
+        let (mut app, d) = crate::panes::tests::real("column");
+        // Both show a column of the same folder, each with a listing of its own under way.
+        for (k, req) in [(0, 900_001), (1, 900_002)] {
+            app.tabs[k].view = View::Columns;
+            app.tabs[k].col_right = Some(Pane { req, due: false, ..Pane::new(d.join("b")) });
+        }
+        app.relayout();
+        let rows = |app: &App| [0, 1].map(|k| app.tabs[k].col_right.as_ref().unwrap().entries.len());
+        let came = |id| fsys::DirListed { path: d.join("b"), result: fsys::list_dir(&d.join("b"), false), id, took: Duration::ZERO };
+        pane_listed(&mut app, came(900_002));
+        assert_eq!((rows(&app), app.cur), ([0, 5], 0));
+        pane_listed(&mut app, came(900_001));
+        assert_eq!(rows(&app), [5, 5]);
+        // A tab nobody sees only remembers to ask again.
+        app.new_tab(Loc::Computer);
+        app.tabs[1].col_right.as_mut().unwrap().req = 900_003;
+        pane_listed(&mut app, came(900_003));
+        assert!(app.tabs[1].col_right.as_ref().unwrap().due);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn digit_groups() {

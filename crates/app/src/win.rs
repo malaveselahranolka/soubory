@@ -228,14 +228,11 @@ struct Watch {
     thread: Option<std::thread::JoinHandle<()>>,
     /// Shell locations are watched through SHChangeNotifyRegister instead.
     shell: u32,
-    /// Number in WM_APP_PANE.
+    place: Option<crate::shellns::ShellId>,
+    /// Number in WM_APP_FS.
     id: usize,
     dir: PathBuf,
-    /// A column beside the active one.
-    pane: bool,
     armed: Armed,
-    /// The first change no listing has served yet.
-    first: Option<std::time::Instant>,
 }
 
 thread_local! {
@@ -1132,6 +1129,7 @@ fn known(what: usize) {
             if places(a.tab()) && !a.busy() {
                 a.reload(None);
             }
+            a.invalidate();
         }
         _ => {
             crate::sidebar::rebuild(a);
@@ -1330,8 +1328,8 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 // The drives' fill bars follow what the operation wrote or freed.
                 for_each_app(|a| {
                     crate::sidebar::refresh_usage(&mut a.side_rows);
-                    let here = a.tab().loc.folder().map(Path::to_path_buf);
-                    crate::facts::ask(a, here.into_iter().collect());
+                    let here = crate::panes::shown(a).filter_map(|k| a.tabs[k].loc.folder().map(Path::to_path_buf)).collect();
+                    crate::facts::ask(a, here);
                     crate::tree::refresh(a);
                     a.invalidate();
                 });
@@ -2091,6 +2089,7 @@ fn draw_failed(app: &mut App, e: &Error) {
 }
 
 fn paint_now(app: &mut App) {
+    crate::panes::catch_up(app);
     crate::scroll::step(app);
     let Some(mut g) = app.gfx.take() else { return };
     if !g.has_device() {
@@ -2284,6 +2283,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         let app = &mut *ptr;
+        if app.guest {
+            // Something in panes::with_pane let messages in: this one would act on the wrong pane.
+            crate::prefs::log(&format!("message {msg:#x} while the other pane was served"));
+            debug_assert!(false, "message {msg:#x} inside with_pane");
+        }
         // The caption button under the mouse, for windows that draw them (paint.rs).
         if msg == WM_NCMOUSEMOVE {
             let h = match wparam.0 as u32 {
@@ -2675,14 +2679,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 match wparam.0 {
                     // While busy (press, drag, rename) the timer keeps ticking: the reload comes
                     // once the rows may move.
-                    TIMER_FS if !app.busy() => {
-                        let _ = KillTimer(Some(hwnd), TIMER_FS);
-                        changes_served(hwnd);
-                        crate::thumbs::refresh();
-                        crate::tree::folder_changed(app);
-                        app.reload(None);
-                        app.invalidate();
-                    }
+                    TIMER_FS if !app.busy() => list_changed(app),
                     TIMER_FS => {}
                     TIMER_NOTE => {
                         let _ = KillTimer(Some(hwnd), TIMER_NOTE);
@@ -2704,7 +2701,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     TIMER_PICK => crate::pick::tick(app),
                     crate::views::TIMER_PANE => {
                         let _ = KillTimer(Some(hwnd), crate::views::TIMER_PANE);
-                        crate::views::load_panes(app);
+                        crate::panes::each_shown(app, crate::views::load_panes);
                         app.invalidate();
                     }
                     TIMER_WAIT => {
@@ -2728,14 +2725,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 LRESULT(0)
             }
             WM_APP_FS => {
-                // Coalesce bursts (a copy of 1 000 files) into one reload.
-                folder_changed(app);
-                LRESULT(0)
-            }
-            WM_APP_PANE => {
-                if let Some(dir) = pane_of(hwnd, wparam.0) {
-                    crate::views::pane_changed(app, &dir);
-                }
+                watch_told(app, wparam.0, lparam.0 != 0);
                 LRESULT(0)
             }
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
