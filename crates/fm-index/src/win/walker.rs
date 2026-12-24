@@ -59,7 +59,8 @@ pub(crate) fn under_skipped_dir(path: &str) -> bool {
 
 /// `(skipped, inside AppData)` for the folder at `path` (relative to the walk root). A folder
 /// moved between two paths with the same context keeps the same parts of its subtree indexed.
-pub(crate) fn skip_context(path: &str) -> (bool, bool) {
+#[must_use]
+pub fn skip_context(path: &str) -> (bool, bool) {
     let mut in_appdata = false;
     for seg in path.split('\\') {
         if is_skipped_name(seg, in_appdata) {
@@ -173,6 +174,8 @@ pub struct WalkOptions {
     /// 100 it rests after every [`PACE_SLICE`] of work, so a background re-walk of a few million
     /// entries leaves the disk mostly idle instead of busy for minutes.
     pub duty: u8,
+    /// Enter the skipped folders ([`SKIPPED_DIRS`]) too: a walk that measures, not the index's own.
+    pub all: bool,
 }
 
 /// The work between two rests of a paced walk ([`WalkOptions::duty`]).
@@ -186,6 +189,7 @@ impl Default for WalkOptions {
             low_priority: false,
             max_depth: MAX_WALK_DEPTH,
             duty: 100,
+            all: false,
         }
     }
 }
@@ -744,7 +748,7 @@ where
                                         };
 
                                         let should_descend = is_dir
-                                            && !is_skipped_name(entry.name, in_appdata)
+                                            && (opts.all || !is_skipped_name(entry.name, in_appdata))
                                             && (!is_reparse
                                                 || is_cloud_reparse_tag(entry.reparse_tag))
                                             && task.depth + 1 < opts.max_depth;

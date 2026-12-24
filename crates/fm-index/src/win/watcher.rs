@@ -227,6 +227,8 @@ pub(crate) struct DeniedFilter {
     pub(crate) root_denied: bool,
     pub(crate) file_ids: HashSet<u64>,
     pub(crate) rel_prefixes_folded: Vec<String>,
+    /// A whole walk has filled it: a folder that is not here did not refuse access.
+    pub(crate) whole: bool,
 }
 
 impl DeniedFilter {
@@ -257,7 +259,7 @@ impl DeniedFilter {
         !self.root_denied && self.file_ids.is_empty() && self.rel_prefixes_folded.is_empty()
     }
 
-    fn matches_rel_dir(&self, rel_dir: &str) -> bool {
+    pub(crate) fn matches_rel_dir(&self, rel_dir: &str) -> bool {
         if self.root_denied || under_skipped_dir(rel_dir) {
             return true;
         }
@@ -375,7 +377,7 @@ fn case_key(s: &str) -> String {
     }
 }
 
-fn relative_under_root<'a>(full: &'a str, root_disp: &str) -> Option<&'a str> {
+pub(crate) fn relative_under_root<'a>(full: &'a str, root_disp: &str) -> Option<&'a str> {
     let root_trimmed = root_disp.trim_end_matches('\\');
     if root_trimmed.is_empty() {
         return Some(full.trim_start_matches('\\'));
