@@ -32,7 +32,6 @@ mod glass;
 mod groups;
 mod health;
 mod helper;
-#[allow(dead_code)] // A stub, not all of it used yet.
 mod highlight;
 mod guard;
 mod history;

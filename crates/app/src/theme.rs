@@ -1,4 +1,5 @@
 //! Design tokens (docs/DESIGN.md). Every colour the app paints comes from here.
+use crate::highlight::Class;
 use windows::Win32::{
     Graphics::Direct2D::Common::D2D1_COLOR_F,
     Graphics::Gdi::*,
@@ -290,10 +291,25 @@ impl Theme {
         self.mode == Mode::Dark
     }
 
-    /// Colour of code in the preview. A stub until the text branch.
-    #[allow(dead_code)]
-    pub fn code(&self, _: crate::highlight::Class) -> Color {
-        self.ink
+    /// Colour of code in the preview.
+    pub fn code(&self, class: Class) -> Color {
+        let (light, dark) = match class {
+            Class::Keyword => (0x6E40C9, 0xC4A7FF),
+            Class::Text => (0x0A6640, 0x7FD4A0),
+            Class::Number => (0x9A4A00, 0xF0B070),
+            Class::Comment => (0x5F6B7A, 0x9AA4B2),
+            Class::Key => (0x0B5CAD, 0x8CC2FF),
+            Class::Added => (0x1A6B37, 0x7FD4A0),
+            Class::Removed => (0xB3261E, 0xFF9A92),
+        };
+        // A desktop behind the glass takes from the contrast.
+        let glass = if self.glass.is_some() { 0.15 } else { 0.0 };
+        match self.mode {
+            Mode::Light => crate::paint::over(rgba(0, 0, 0, glass), rgb(light)),
+            Mode::Dark => crate::paint::over(rgba(255, 255, 255, glass), rgb(dark)),
+            // The user's colours are few and mean something else.
+            Mode::HighContrast => self.ink,
+        }
     }
 
     pub fn tag(i: usize) -> Color {
@@ -475,6 +491,26 @@ mod tests {
         assert!(contrast(t.accent, rgb(0xFFFFFF)) >= 4.5);
     }
 
+    #[test]
+    fn code_meets_contrast_on_card() {
+        let p = AccentPalette::default();
+        for base in [Theme::light(&p), Theme::dark(&p)] {
+            for t in [base.clone(), base.glassy(Clarity::Clear)] {
+                // A block of code in Markdown has its own ground.
+                for ground in [t.card, crate::paint::over(t.field, t.card)] {
+                    for class in CODE {
+                        let c = contrast(t.code(class), ground);
+                        assert!(c >= 4.5, "{:?} {class:?} on {ground:?}: {c:.2}", t.mode);
+                    }
+                }
+            }
+        }
+        let t = Theme::high_contrast();
+        assert!(CODE.iter().all(|c| t.code(*c) == t.ink));
+    }
+
+    const CODE: [Class; 7] = [Class::Keyword, Class::Text, Class::Number, Class::Comment, Class::Key, Class::Added, Class::Removed];
+
     /// Every text colour on every glass surface, over a black and over a white desktop, at every
     /// clarity: the glass must never cost legibility.
     #[test]
@@ -501,6 +537,9 @@ mod tests {
                     // Text needs 4.5:1, glyphs 3:1.
                     let picked = |ground: Color| over(lifted(&t), over(g.control, ground));
                     check("the sheet", sheet, &[("ink", t.ink, 7.0), ("ink2", t.ink2, 4.5), ("ink3", t.ink3, 4.5), ("danger", t.danger, 4.5), ("accent", t.accent_glyph, 3.0)]);
+                    let code = CODE.map(|c| ("code", t.code(c), 4.5));
+                    check("the preview", sheet, &code);
+                    check("a block of code", over(t.field, sheet), &code);
                     check("the picked tab", over(lifted(&t), sheet), &[("ink", t.ink, 4.5)]);
                     check("an inactive selection", over(t.sel_inactive, sheet), &[("ink", t.ink, 4.5)]);
                     check("a button on the sheet", over(g.control, sheet), &[("ink", t.ink, 4.5)]);
