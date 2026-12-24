@@ -563,6 +563,32 @@ fn a_bin_without_a_folder_for_each_user_gives_names_too() {
     assert_eq!(b.tree(), out);
 }
 
+/// The window does not wait for a bin whose disk is silent: the drop is refused instead.
+#[test]
+fn a_silent_bin_does_not_hold_the_window() {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+    use windows::Win32::System::{IO::{DeviceIoControl, OVERLAPPED}, Ioctl::FSCTL_REQUEST_OPLOCK_LEVEL_1};
+    let b = Bench::new("silentbin");
+    let bins = [b.w("$RECYCLE.BIN/$RAAAAAA.txt", "a"), b.w("$RECYCLE.BIN/$RBBBBBB.txt", "b")];
+    let note = b.w("$RECYCLE.BIN/$IAAAAAA.txt", "x");
+    // Whoever opens it now waits until it is let go.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(7).custom_flags(FILE_FLAG_OVERLAPPED.0).open(&note).unwrap();
+    let mut o = Box::new(OVERLAPPED::default());
+    let r = unsafe { DeviceIoControl(HANDLE(held.as_raw_handle()), FSCTL_REQUEST_OPLOCK_LEVEL_1, None, 0, None, 0, None, Some(&mut *o)) };
+    assert_eq!(r.unwrap_err().code(), windows::Win32::Foundation::ERROR_IO_PENDING.to_hresult());
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+        drop(held);
+    });
+    let said = crate::archive::twins(&bins);
+    drop(done);
+    t.join().unwrap();
+    assert_eq!(said.as_deref(), Some(crate::shell::HUNG));
+    assert_eq!(crate::archive::twins(&bins), None);
+}
+
 /// What the bin has no readable note about is still there: it keeps the name it has in the bin.
 /// (Files saved from an old disk.)
 #[test]

@@ -67,10 +67,16 @@ fn pack_dir(loc: &Loc, paths: &[PathBuf]) -> Option<PathBuf> {
 /// Why these cannot go into an archive together: of two items of one name (from a search, a tag)
 /// Windows packs the first and leaves the other out without a word.
 pub(crate) fn twins(paths: &[PathBuf]) -> Option<String> {
+    let mut names: Vec<String> = paths.iter().map(|p| crate::shell::ops::name(p)).collect();
+    if paths.iter().any(|p| crate::undo::deleted(p)) {
+        // Deleted ones go in under the names they had, which only their disk knows.
+        let v = paths.to_vec();
+        let had = move || v.iter().map(|p| crate::undo::name_before(p)).collect::<Vec<_>>();
+        let Some(had) = crate::bg::within(crate::shell::DRAG_WAIT, had) else { return Some(crate::shell::HUNG.into()) };
+        names.iter_mut().zip(had).for_each(|(n, had)| *n = had.map_or_else(|| std::mem::take(n), |h| h.to_string_lossy().into_owned()));
+    }
     let mut seen = std::collections::HashSet::new();
-    // Deleted ones go in under the names they had.
-    let name = |p: &PathBuf| crate::undo::name_before(p).map_or_else(|| crate::shell::ops::name(p), |n| n.to_string_lossy().into_owned());
-    let name = paths.iter().map(name).find(|n| !seen.insert(n.to_lowercase()))?;
+    let name = names.into_iter().find(|n| !seen.insert(n.to_lowercase()))?;
     Some(format!("Vybráno je víc položek se jménem „{name}“, v archivu by zůstala jen jedna. Zabalte je zvlášť."))
 }
 
