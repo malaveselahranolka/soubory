@@ -12,8 +12,9 @@ pub enum Event<'a> {
 
 pub struct Xml<'a> {
     rest: &'a str,
-    /// The attributes of the element opened last.
+    /// The attributes of the element opened last, and the prefix of its name.
     tag: &'a str,
+    pub prefix: &'a str,
     /// It was `<a/>`: its end comes next.
     empty: bool,
     depth: usize,
@@ -24,7 +25,7 @@ pub struct Xml<'a> {
 
 impl<'a> Xml<'a> {
     pub fn new(text: &'a str, go: &'a dyn Fn() -> bool) -> Xml<'a> {
-        Xml { rest: text, tag: "", empty: false, depth: 0, go, count: 0 }
+        Xml { rest: text, tag: "", prefix: "", empty: false, depth: 0, go, count: 0 }
     }
 
     /// How many elements are open. After an `Open` this is the element's own depth.
@@ -94,10 +95,11 @@ impl<'a> Xml<'a> {
             }
             let open = tag.strip_suffix('/').unwrap_or(tag);
             self.empty = open.len() < tag.len();
-            let (name, attrs) = open.split_at(open.find(|c: char| c.is_ascii_whitespace()).unwrap_or(open.len()));
+            let (whole, attrs) = open.split_at(open.find(|c: char| c.is_ascii_whitespace()).unwrap_or(open.len()));
             self.tag = attrs;
             self.depth += 1;
-            let name = local(name).1;
+            let name;
+            (self.prefix, name) = local(whole);
             // The same thing once more, for programs that do not know the form before it.
             if name == "Fallback" {
                 self.skip();

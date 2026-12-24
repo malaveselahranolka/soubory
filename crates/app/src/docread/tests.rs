@@ -224,11 +224,11 @@ fn a_long_word_document_ends_at_its_limits() {
     let all: Vec<&Para> = d.pieces.iter().map(|p| if let Piece::Text(p) = p { p } else { panic!() }).collect();
     assert!(all.len() == 4 && all.iter().all(|p| p.text.len() <= 4000 && p.spans == [(0..p.text.trim_end().len().max(p.text.len()), Style::Bold)]), "{all:?}");
     assert_eq!(all.iter().map(|p| p.text.trim()).collect::<Vec<_>>().join(" "), "slovo ".repeat(2000).trim_end());
-    // Tables in tables without an end: deeper ones are left out, nothing overflows.
+    // Tables in tables without an end: nothing overflows, and no text is lost.
     let deep = "<w:tbl><w:tr><w:tc>".repeat(20_000) + &p("", None, "dno");
-    assert!(matches!(open(docx(&(p("", None, "nahoře") + &deep))), Ok(d) if d.pieces.len() == 1));
-    let deep = "<w:p><w:r><w:txbxContent>".repeat(20_000);
-    assert!(matches!(open(docx(&(p("", None, "nahoře") + &deep))), Ok(d) if d.pieces.len() == 1));
+    assert!(matches!(open(docx(&(p("", None, "nahoře") + &deep))), Ok(d) if lines(&d) == ["nahoře", "dno"]));
+    let deep = "<w:p><w:r><w:txbxContent>".repeat(20_000) + "<w:p><w:r><w:t>dno</w:t></w:r></w:p>";
+    assert!(matches!(open(docx(&(p("", None, "nahoře") + &deep))), Ok(d) if lines(&d) == ["nahoře", "dno"]));
     // Spans and depths from another world.
     let odd = r#"<w:tbl><w:tr><w:trPr><w:gridBefore w:val="4000000000"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="4000000000"/></w:tcPr><w:p><w:pPr><w:numPr><w:ilvl w:val="900"/><w:numId w:val="1"/></w:numPr><w:outlineLvl w:val="200"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p></w:tc><w:tc/></w:tr></w:tbl>"#;
     let _ = open(docx(&(odd.to_string() + &p("", None, "a"))));
@@ -375,6 +375,167 @@ fn damaged_books_do_no_harm() {
     let b = xlsx("", &[("a", "", s.into())], STRINGS);
     let _ = open(b.clone()).unwrap();
     survives(&b);
+}
+
+// ---- PowerPoint ----------------------------------------------------------------------------------
+
+/// A presentation whose slides lie in files numbered from the last one.
+fn pptx(slides: &[(&str, String)]) -> Vec<u8> {
+    let n = slides.len();
+    let list: String = (0..n).map(|i| format!(r#"<p:sldId id="{}" r:id="rId{}"/>"#, 256 + i, i + 2)).collect();
+    let main = format!(r#"{HEAD}<p:presentation xmlns:a="a" xmlns:r="{RELS}" xmlns:p="p" saveSubsetFonts="1"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst>{list}</p:sldIdLst><p:sldSz cx="12192000" cy="6858000"/></p:presentation>"#);
+    let names: Vec<(String, String)> = (0..n).map(|i| (format!("rId{}", i + 2), format!("slides/slide{}.xml", n - i))).collect();
+    let mut links = vec![("rId1", "slideMaster", "slideMasters/slideMaster1.xml")];
+    links.extend(names.iter().map(|n| (n.0.as_str(), "slide", n.1.as_str())));
+    let content: Vec<(String, String)> = slides
+        .iter()
+        .zip(&names)
+        .map(|((attrs, shapes), name)| (format!("ppt/{}", name.1), format!(r#"{HEAD}<p:sld xmlns:a="a" xmlns:r="{RELS}" xmlns:p="p"{attrs}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{shapes}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"#)))
+        .collect();
+    let (top, own) = (rels(&[("rId1", "officeDocument", "ppt/presentation.xml")]), rels(&links));
+    let mut m: Vec<(&str, &str)> = vec![("[Content_Types].xml", "<Types/>"), ("_rels/.rels", &top), ("ppt/presentation.xml", &main), ("ppt/_rels/presentation.xml.rels", &own)];
+    m.extend(content.iter().map(|c| (c.0.as_str(), c.1.as_str())));
+    package(&m)
+}
+
+fn shape(ph: &str, paragraphs: &str) -> String {
+    format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Nadpis 1"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr><a:normAutofit/></a:bodyPr><a:lstStyle><a:lvl1pPr><a:buNone/></a:lvl1pPr></a:lstStyle>{paragraphs}</p:txBody></p:sp>"#)
+}
+
+#[test]
+fn slides_in_the_order_of_the_presentation() {
+    let a = |props: &str, text: &str| format!(r#"<a:p>{props}<a:r><a:rPr lang="cs-CZ" dirty="0"/><a:t>{text}</a:t></a:r><a:endParaRPr lang="cs-CZ"/></a:p>"#);
+    let lvl = |n: u8| format!(r#"<a:pPr lvl="{n}"/>"#);
+    let auto = |kind: &str, more: &str| format!(r#"<a:pPr marL="342900"{more}><a:buFont typeface="+mj-lt"/><a:buAutoNum type="{kind}"/></a:pPr>"#);
+    let title = r#"<p:ph type="title"/>"#;
+    let first = shape(r#"<p:ph type="subTitle" idx="1"/>"#, &a("", "Podtitul")) + &shape(r#"<p:ph type="ctrTitle"/>"#, &format!("{}{}", a("", "Výroční"), a("", "zpráva")));
+    let points = shape(title, "<a:p><a:r><a:rPr b=\"1\"/><a:t>Plán</a:t></a:r></a:p>")
+        + &shape(r#"<p:ph idx="1"/>"#, &[a("", "první"), a(&lvl(1), "pod ním"), a(&lvl(2), "hlouběji"), "<a:p><a:endParaRPr/></a:p>".into(), a("<a:pPr marL=\"0\" indent=\"0\"><a:buNone/></a:pPr>", "bez odrážky"), a("<a:pPr><a:buFont typeface=\"Wingdings\"/><a:buChar char=\"\u{fc}\"/></a:pPr>", "hotovo")].concat())
+        + &shape(r#"<p:ph type="sldNum" sz="quarter" idx="12"/>"#, r#"<a:p><a:fld id="{1}" type="slidenum"><a:t>2</a:t></a:fld></a:p>"#)
+        + &shape(r#"<p:ph type="ftr" idx="11"/>"#, &a("", "zápatí"));
+    let numbers = shape("", &[a(&auto("arabicPeriod", ""), "jedna"), a(&auto("arabicPeriod", ""), "dvě"), a(&auto("alphaLcParenR", " lvl=\"1\""), "písmeno"), a(&auto("arabicPeriod", ""), "tři"), a("", "mezi"), a(&auto("romanLcParenBoth", ""), "znovu")].concat())
+        + "<p:grpSp><p:nvGrpSpPr/><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr><p:txBody><a:p><a:r><a:rPr b=\"1\"/><a:t>ve </a:t></a:r><a:r><a:rPr i=\"1\" b=\"0\"><a:solidFill/></a:rPr><a:t>skupině</a:t></a:r><a:br/><a:r><a:t>pod</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>";
+    let cell = |attrs: &str, text: &str| format!("<a:tc{attrs}><a:txBody><a:bodyPr/><a:lstStyle/>{}</a:txBody><a:tcPr/></a:tc>", if text.is_empty() { "<a:p><a:endParaRPr/></a:p>".into() } else { a("", text) });
+    let table = format!(
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvGraphicFramePr><a:graphic><a:graphicData uri="table"><a:tbl><a:tblPr firstRow="1" bandRow="1"><a:tableStyleId>{{5C22544A}}</a:tableStyleId></a:tblPr><a:tblGrid><a:gridCol w="4064000"/><a:gridCol w="4064000"/></a:tblGrid><a:tr h="370840">{}{}</a:tr><a:tr h="370840">{}{}</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame><p:pic><p:nvPicPr/></p:pic>"#,
+        cell("", "Rok"), cell("", "Zisk"), cell(" gridSpan=\"2\"", "2026"), cell(" hMerge=\"1\"", "")
+    );
+    let b = pptx(&[("", first), ("", points), (r#" show="0""#, numbers), ("", table), ("", "<p:pic><p:nvPicPr><p:nvPr><p:ph type=\"pic\"/></p:nvPr></p:nvPicPr></p:pic>".into())]);
+    let want = [
+        "! Snímek 1", "## Výroční zpráva", "Podtitul",
+        "---", "! Snímek 2", "## Plán", ">• první", ">>• pod ním", ">>>• hlouběji", "bez odrážky", ">✓ hotovo",
+        "---", "! Snímek 3 (skrytý)", ">1. jedna", ">2. dvě", ">>a) písmeno", ">3. tři", "mezi", ">>(i) znovu", "*ve */skupině/⏎pod",
+        "---", "! Snímek 4", "H0|Rok|Zisk", "0|2026+1|",
+        "---", "! Snímek 5", "! Snímek bez textu",
+    ];
+    assert_eq!(read_lines(b.clone()), want);
+    survives(&b);
+    // A slide that is not there takes no other with it.
+    let gone = pptx(&[("", shape(title, &a("", "jeden"))), ("", shape(title, &a("", "dva")))]);
+    let at = gone.windows(21).position(|w| w == b"ppt/slides/slide2.xml").unwrap();
+    let mut gone = gone;
+    let list = gone.windows(21).rposition(|w| w == b"ppt/slides/slide2.xml").unwrap();
+    (gone[at], gone[list]) = (b'x', b'x');
+    assert_eq!(read_lines(gone), ["! Snímek 1", "! Snímek nelze přečíst.", "---", "! Snímek 2", "## dva"]);
+}
+
+// ---- OpenDocument --------------------------------------------------------------------------------
+
+const SPACES: &str = r#"xmlns:office="o" xmlns:style="s" xmlns:text="t" xmlns:table="ta" xmlns:draw="d" xmlns:fo="f" xmlns:svg="svg" xmlns:presentation="p" office:version="1.3""#;
+
+/// As LibreOffice writes it: `auto` are the styles of the text itself, `body` its content.
+fn odf(auto: &str, body: &str) -> Vec<u8> {
+    let content = format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content {SPACES}><office:scripts/><office:font-face-decls><style:font-face style:name="Arial"/></office:font-face-decls><office:automatic-styles>{auto}</office:automatic-styles><office:body>{body}</office:body></office:document-content>"#);
+    let level = |n: u8, format: &str, more: &str| format!(r#"<text:outline-level-style text:level="{n}" style:num-format="{format}"{more}><style:list-level-properties/></text:outline-level-style>"#);
+    let styles = format!(r#"<office:document-styles {SPACES}><office:styles><style:default-style style:family="paragraph"/><style:style style:name="Standard" style:family="paragraph" style:class="text"/><style:style style:name="Heading_20_1" style:display-name="Heading 1" style:family="paragraph" style:parent-style-name="Standard" style:default-outline-level="1"><style:text-properties fo:font-weight="bold"/></style:style><style:style style:name="Title" style:family="paragraph" style:parent-style-name="Standard"/><style:style style:name="Silné" style:family="text"><style:text-properties fo:font-weight="bold" style:font-weight-asian="bold"/></style:style><text:outline-style style:name="Outline">{}{}{}</text:outline-style></office:styles><office:automatic-styles><style:style style:name="P1" style:family="paragraph"><style:text-properties fo:font-weight="bold"/></style:style></office:automatic-styles><office:master-styles><style:master-page><style:header><text:p>záhlaví</text:p></style:header></style:master-page></office:master-styles></office:document-styles>"#,
+        level(1, "1", r#" style:num-suffix=".""#), level(2, "1", r#" text:display-levels="2""#), level(3, "", ""));
+    package(&[("mimetype", "application/vnd.oasis.opendocument.text"), ("content.xml", &content), ("styles.xml", &styles), ("META-INF/manifest.xml", "<manifest:manifest><manifest:file-entry manifest:full-path=\"/\"/></manifest:manifest>")])
+}
+
+#[test]
+fn an_open_text_is_read_like_a_word_one() {
+    let auto = r#"<style:style style:name="P1" style:family="paragraph" style:parent-style-name="Title"/><style:style style:name="P2" style:family="paragraph" style:parent-style-name="Standard" style:list-style-name="L1"><style:paragraph-properties fo:text-align="end"/></style:style><style:style style:name="T1" style:family="text"><style:text-properties fo:font-style="italic"/></style:style><style:style style:name="T2" style:family="text"><style:text-properties fo:font-weight="normal"/></style:style><style:style style:name="T3" style:family="text"><style:text-properties text:display="none"/></style:style>
+<style:style style:name="A.A" style:family="table-column"><style:table-column-properties style:column-width="4.0cm" style:rel-column-width="16383*"/></style:style><style:style style:name="A.B" style:family="table-column"><style:table-column-properties style:column-width="8cm"/></style:style>
+<text:list-style style:name="L1"><text:list-level-style-number text:level="1" text:style-name="Numbering" style:num-suffix="." style:num-format="1"/><text:list-level-style-number text:level="2" style:num-suffix=")" style:num-format="a"/></text:list-style><text:list-style style:name="L2"><text:list-level-style-bullet text:level="1" text:bullet-char="•"/><text:list-level-style-bullet text:level="2" text:bullet-char="◦"/></text:list-style>"#;
+    let li = |inner: &str| format!("<text:list-item>{inner}</text:list-item>");
+    let tp = |text: &str| format!("<text:p text:style-name=\"P2\">{text}</text:p>");
+    let body = [
+        r#"<office:text><office:forms form:automatic-focus="false"/><text:tracked-changes><text:changed-region><text:deletion><text:p>smazané</text:p></text:deletion></text:changed-region></text:tracked-changes><text:sequence-decls><text:sequence-decl text:name="Table"/></text:sequence-decls>"#.to_string(),
+        r#"<text:p text:style-name="P1">Zpráva</text:p>"#.into(),
+        r#"<text:h text:style-name="Heading_20_1" text:outline-level="1">Úvod</text:h><text:h text:style-name="Heading_20_2" text:outline-level="2">Cíl</text:h><text:h text:style-name="Heading_20_2" text:outline-level="2">Postup</text:h><text:h text:outline-level="3">Bez čísla</text:h><text:h text:outline-level="1" text:is-list-header="true">Příloha</text:h>"#.into(),
+        "<text:p text:style-name=\"Standard\">Dvě<text:s text:c=\"2\"/>mezery,\n   zalomený <text:span text:style-name=\"Silné\">tučný <text:span text:style-name=\"T1\">oboje</text:span><text:span text:style-name=\"T2\"> ne</text:span></text:span> text<text:note text:note-class=\"footnote\"><text:note-citation>1</text:note-citation><text:note-body><text:p>pod čarou</text:p></text:note-body></text:note><office:annotation><dc:creator>Já</dc:creator><text:p>poznámka</text:p></office:annotation><text:span text:style-name=\"T3\">skrytý</text:span>.<text:line-break/><text:a xlink:href=\"https://example.test\">odkaz</text:a><text:tab/>konec</text:p>".into(),
+        format!(r#"<text:list xml:id="list1" text:style-name="L1">{}{}</text:list>"#, li(&(tp("první") + &tp("druhý odstavec"))), li(&(tp("druhý") + &format!("<text:list>{}{}</text:list>", li(&tp("pod ním")), li(&tp("a dál")))))),
+        "<text:p>Mezi.</text:p>".into(),
+        format!(r#"<text:list text:continue-numbering="true" text:style-name="L1">{}</text:list>"#, li(&tp("třetí"))),
+        format!(r#"<text:list text:style-name="L1">{}<text:list-item text:start-value="9">{}</text:list-item></text:list>"#, li(&tp("znovu")), tp("devět")),
+        format!(r#"<text:list text:style-name="L2">{}</text:list>"#, li(&format!("<text:list>{}</text:list>", li(&tp("bod"))))),
+        r#"<text:p>Obr. <draw:frame draw:name="Obrázek1" text:anchor-type="as-char"><draw:image xlink:href="Pictures/1.svg"/><draw:image xlink:href="Pictures/1.png"/><svg:title>Logo</svg:title><svg:desc>popis</svg:desc></draw:frame><draw:frame><draw:text-box><text:p>v rámci</text:p></draw:text-box></draw:frame></text:p>"#.into(),
+        r#"<table:table table:name="Tabulka1"><table:table-column table:style-name="A.A"/><table:table-column table:style-name="A.B" table:number-columns-repeated="2"/><table:table-header-rows><table:table-row><table:table-cell office:value-type="string"><text:p>Rok</text:p></table:table-cell><table:table-cell table:number-columns-spanned="2"><text:p>Zisk</text:p></table:table-cell><table:covered-table-cell/></table:table-row></table:table-header-rows><table:table-row><table:table-cell><text:p>2026</text:p></table:table-cell><table:table-cell><text:p text:style-name="P2">5</text:p></table:table-cell><table:table-cell><text:p/></table:table-cell></table:table-row></table:table>"#.into(),
+        r#"<text:table-of-content><text:table-of-content-source><text:index-title-template>vzor</text:index-title-template></text:table-of-content-source><text:index-body><text:index-title><text:p>Obsah</text:p></text:index-title></text:index-body></text:table-of-content></office:text>"#.into(),
+    ];
+    let want = [
+        "# Zpráva", "# 1. Úvod", "## 1.1 Cíl", "## 1.2 Postup", "### Bez čísla", "# Příloha", "Dvě  mezery, zalomený *tučný /oboje*/ ne text.⏎odkaz→konec", ">1. první", ">druhý odstavec", ">2. druhý", ">>a) pod ním", ">>b) a dál", "Mezi.", ">3. třetí", ">1. znovu", ">9. devět", ">>◦ bod",
+        "Obr. [obrázek]", "v rámci", "H0|Rok|Zisk+1|", "0|2026|5»|", "Obsah",
+    ];
+    let b = odf(auto, &body.concat());
+    let d = open(b.clone()).unwrap();
+    assert_eq!(lines(&d), want);
+    let w = &d.tables[0].widths;
+    assert!((w[1] / w[0] - 2.0).abs() < 0.01 && w[1] == w[2], "{w:?}");
+    survives(&b);
+    let deep = "<text:list><text:list-item>".repeat(20_000) + "<text:p>dno</text:p>";
+    assert_eq!(read_lines(odf(auto, &format!("<office:text>{deep}"))).len(), 1);
+    let deep = "<table:table><table:table-row><table:table-cell><text:p><draw:frame><draw:text-box>".repeat(20_000) + "<text:p>dno</text:p>";
+    let _ = open(odf(auto, &format!("<office:text>{deep}")));
+}
+
+#[test]
+fn open_sheets_count_what_is_repeated() {
+    let auto = r#"<style:style style:name="co1" style:family="table-column"><style:table-column-properties style:column-width="5cm"/></style:style><style:style style:name="ta1" style:family="table"><style:table-properties table:display="true"/></style:style><style:style style:name="ta2" style:family="table"><style:table-properties table:display="false"/></style:style>"#;
+    let c = |kind: &str, more: &str, text: &str| format!(r#"<table:table-cell office:value-type="{kind}"{more}><text:p>{text}</text:p></table:table-cell>"#);
+    let empty = |n: u32| format!(r#"<table:table-cell table:number-columns-repeated="{n}"/>"#);
+    let row = |more: &str, cells: String| format!("<table:table-row{more}>{cells}</table:table-row>");
+    let first = [
+        row("", c("string", r#" table:number-columns-spanned="3""#, "Rozpočet") + r#"<table:covered-table-cell table:number-columns-repeated="2"/>"# + &empty(16381)),
+        row("", c("date", r#" office:date-value="2026-12-24""#, "24. 12. 26") + &c("float", r#" office:value="1234.5" table:number-columns-repeated="2""#, "1 234,50") + "<table:table-cell office:value-type=\"string\"><office:annotation><text:p>pozn.</text:p></office:annotation><text:p>dva</text:p><text:p>řádky</text:p></table:table-cell>"),
+        row(r#" table:visibility="filter""#, c("string", "", "odfiltrovaný")),
+        row(r#" table:number-rows-repeated="2""#, c("string", "", "dvakrát")),
+        row(r#" table:number-rows-repeated="30""#, empty(16384)),
+        row("", c("string", "", "dole")),
+        row(r#" table:number-rows-repeated="1048540""#, empty(16384)),
+    ];
+    let table = |name: &str, style: &str, rows: &str| format!(r#"<table:table table:name="{name}" table:style-name="{style}"><office:forms/><table:table-column table:style-name="co1"/><table:table-column table:number-columns-repeated="16383"/>{rows}</table:table>"#);
+    let body = format!("<office:spreadsheet><table:calculation-settings/>{}{}{}{}<table:named-expressions/></office:spreadsheet>", table("List1", "ta1", &first.concat()), table("Skrytý", "ta2", &first.concat()), table("Prázdný", "ta1", &row(r#" table:number-rows-repeated="1048576""#, empty(16384))), table("Dlouhý", "ta1", &row(r#" table:number-rows-repeated="1048576""#, c("float", r#" table:number-columns-repeated="16384""#, "1"))));
+    let b = odf(auto, &body);
+    let d = open(b.clone()).unwrap();
+    let v = lines(&d);
+    let want = ["## List1", "H0||A|B|C|D", "0|1»|Rozpočet+2|||", "0|2»|24. 12. 26»|1 234,50»|1 234,50»|dva řádky", "0|4»|dvakrát|||", "0|5»|dvakrát|||", "0|36»|dole|||", "## Prázdný", "! List je prázdný.", "## Dlouhý"];
+    assert_eq!(&v[..10], want);
+    assert_eq!((v.len(), v.last().unwrap().as_str()), (212, "! List pokračuje, zobrazeno je prvních 200 řádků a 30 sloupců."));
+    assert!((d.tables[0].widths[1] - 189.0).abs() < 1.0);
+    survives(&b);
+}
+
+#[test]
+fn open_slides_and_what_is_locked() {
+    let auto = r#"<style:style style:name="dp1" style:family="drawing-page"><style:drawing-page-properties presentation:display-footer="true"/></style:style><style:style style:name="dp2" style:family="drawing-page"><style:drawing-page-properties presentation:visibility="hidden"/></style:style><text:list-style style:name="L2"><text:list-level-style-bullet text:level="1" text:bullet-char="●"/></text:list-style>"#;
+    let page = |style: &str, inner: &str| format!(r#"<draw:page draw:name="page1" draw:style-name="{style}" draw:master-page-name="Default"><office:forms/>{inner}<presentation:notes><draw:frame presentation:class="notes"><draw:text-box><text:p>poznámky</text:p></draw:text-box></draw:frame></presentation:notes></draw:page>"#);
+    let frame = |class: &str, inner: &str| format!(r#"<draw:frame presentation:style-name="pr1" presentation:class="{class}"><draw:text-box>{inner}</draw:text-box></draw:frame>"#);
+    let body = [
+        page("dp1", &(frame("outline", r#"<text:list text:style-name="L2"><text:list-item><text:p>bod</text:p></text:list-item></text:list>"#) + &frame("title", "<text:p><text:span>Nadpis</text:span></text:p>") + &frame("page-number", "<text:p>1</text:p>"))),
+        page("dp2", r#"<draw:custom-shape><text:p>ve tvaru</text:p><draw:enhanced-geometry/></draw:custom-shape><draw:frame><table:table><table:table-column/><table:table-row><table:table-cell><text:p>a</text:p></table:table-cell><table:table-cell><text:p>b</text:p></table:table-cell></table:table-row></table:table><draw:image xlink:href="Pictures/TablePreview1.svm"/></draw:frame>"#),
+        page("dp1", ""),
+    ];
+    let b = odf(auto, &format!("<office:presentation>{}<presentation:settings/></office:presentation>", body.concat()));
+    assert_eq!(read_lines(b.clone()), ["! Snímek 1", "## Nadpis", ">● bod", "---", "! Snímek 2 (skrytý)", "ve tvaru", "0|a|b", "---", "! Snímek 3", "! Snímek bez textu"]);
+    survives(&b);
+    // With a password: the parts are noise, and the manifest says why.
+    let manifest = r#"<manifest:manifest><manifest:file-entry manifest:full-path="content.xml" manifest:size="1"><manifest:encryption-data manifest:checksum="x"/></manifest:file-entry></manifest:manifest>"#;
+    let locked = package(&[("mimetype", "x"), ("content.xml", "\u{1}\u{2}"), ("META-INF/manifest.xml", manifest)]);
+    assert!(matches!(open(locked), Err(Fail::Zip(Bad::Locked))));
+    let whole = package(&[("mimetype", "x"), ("encrypted-package", "\u{1}"), ("META-INF/manifest.xml", manifest)]);
+    assert!(matches!(open(whole), Err(Fail::Zip(Bad::Locked))));
 }
 
 // ---- all kinds -----------------------------------------------------------------------------------

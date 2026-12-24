@@ -28,12 +28,12 @@ pub(super) fn blocks(by: &mut impl Text, x: &mut Xml, out: &mut Vec<Piece>, tabl
     let (d, mut said) = (x.depth(), Said::default());
     while let Some(e) = x.within(d) {
         match e {
-            Event::Open(n) if gone(n) || deep > DEEP => x.skip(),
+            Event::Open(n) if gone(n) => x.skip(),
             Event::Open("p") => {
                 by.stop().took((deep == 0) as usize, 0);
                 said.right = by.paragraph(x, out, tables, deep);
             }
-            Event::Open("tbl") => table(by, x, out, tables, deep),
+            Event::Open("tbl") if deep < DEEP => table(by, x, out, tables, deep),
             Event::Open("gridSpan") => said.span = x.num("val").unwrap_or(1),
             _ => {}
         }
@@ -343,7 +343,7 @@ impl Text for Word<'_> {
                 }
                 Event::Open("r") => r = Run::default(),
                 Event::Open("rPr") => r = run(x),
-                Event::Open("txbxContent") => _ = blocks(self, x, &mut frames, tables, deep + 1),
+                Event::Open("txbxContent") if deep < DEEP => _ = blocks(self, x, &mut frames, tables, deep + 1),
                 _ if r.hidden => {}
                 Event::Open("t") => {
                     let own = r.style.as_ref().map_or((false, false), |s| self.dress(Some(s)));

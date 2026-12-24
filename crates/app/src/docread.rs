@@ -28,7 +28,8 @@ const TIME: Duration = Duration::from_secs(3);
 const PART: usize = 8 << 20;
 const PIECES: usize = 3000;
 const TEXT: usize = 512 << 10;
-/// Tables in tables, frames in frames: deeper ones are left out. Each level is a call in a call.
+/// Tables in tables, lists, frames in frames: each level is a call in a call, so the text of deeper
+/// ones is read as if they were not there.
 const DEEP: usize = 8;
 /// Columns of a table; [`Row::right`] has a bit for each.
 const COLUMNS: usize = 63;
@@ -100,6 +101,9 @@ fn document(mut file: impl Read + Seek, stop: &Stop) -> Result<Doc, Fail> {
         return Err(Bad::Locked.into());
     }
     let mut pack = Pack { zip: Zip::open(file)?, stop };
+    if pack.aside(Some("META-INF/manifest.xml")).contains("encryption-data") {
+        return Err(Bad::Locked.into());
+    }
     let mut doc = if pack.zip.has("content.xml") {
         odf::read(&mut pack)?
     } else {

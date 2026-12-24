@@ -5,7 +5,7 @@ use crate::xml::Event;
 
 const SHEETS: usize = 10;
 const ROWS: usize = 200;
-const COLS: usize = 30;
+pub(super) const COLS: usize = 30;
 /// Longer texts of a cell do not fit into its one line anyway.
 const LETTERS: usize = 300;
 /// Strings are shared by all sheets, in one part.

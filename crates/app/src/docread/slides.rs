@@ -46,7 +46,7 @@ pub(super) fn read<F: Read + Seek>(pack: &mut Pack<F>, main: &str, x: &mut Xml) 
         n += 1;
         // One that is damaged does not take the others with it.
         let Ok(Some((text, cut))) = pack.part(&link.target) else {
-            Slide::default().put(n, &mut doc.pieces);
+            Slide { body: vec![Piece::Text(Para::new(Look::Note, "Snímek nelze přečíst."))], ..Default::default() }.put(n, &mut doc.pieces);
             continue;
         };
         stop.more.set(stop.more.get() || cut);
