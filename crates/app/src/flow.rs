@@ -966,6 +966,95 @@ mod tests {
         assert_eq!(f.shown(), 0..0);
     }
 
+    /// Every kind of piece, a view at a time: each comes into view, only what is seen is laid out,
+    /// and the end is where the bar says.
+    #[test]
+    fn a_document_of_all_kinds_scrolls_through() {
+        let s = Stage::new("kinds");
+        for w in [260.0, 420.0, 900.0] {
+            let mut f = Flow::default();
+            f.set(sample());
+            s.draw(&mut f, w, 500.0);
+            let (mut next, n) = (0, f.laid.len());
+            for _ in 0..40 {
+                let r = f.shown();
+                assert!(r.start <= next && f.seen.windows(2).all(|p| (p[0].1 + p[0].2 - p[1].1).abs() < 0.01), "{w}: {r:?} after {next}");
+                next = next.max(r.end);
+                f.page(true);
+                s.draw(&mut f, w, 500.0);
+            }
+            let (pos, len, view) = f.place();
+            assert!(next == n && (pos + view - len).abs() < 1.0, "{w}: {next} of {n}, {pos} {len} {view}");
+            // Sideways as far as the widest table goes, and only the table moves.
+            f.to_start();
+            s.draw(&mut f, w, 500.0);
+            let link = f.links_shown();
+            f.by(5000.0, 0.0);
+            s.draw(&mut f, w, 500.0);
+            assert_eq!((f.across(), f.links_shown()), ((960.0 - (w - 24.0), 960.0, w - 24.0), link));
+            assert!((f.edges(1).last().unwrap() - (w - 12.0)).abs() < 0.01 && (f.edges(0)[0] - f.column().x).abs() < 0.01);
+            f.by(-9999.0, 0.0);
+            s.draw(&mut f, w, 500.0);
+            assert_eq!(f.across().0, 0.0);
+        }
+        let mut f = Flow::default();
+        f.set(sample());
+        s.draw(&mut f, 900.0, 500.0);
+        assert!(made(&f) < f.laid.len() / 2);
+        // The link is where its words are; a screen reader gets the same text.
+        let (n, r) = f.links_shown().remove(0);
+        assert_eq!((n, r.len(), f.link_at(r[0].cx(), r[0].cy()), f.link_at(r[0].x - 3.0, r[0].cy())), (0, 1, Some(0), None));
+        assert_eq!((f.link_text(0).as_str(), f.link(0)), ("odkazem na návod", Some("https://example.test/navod")));
+        let words = f.words(64 << 10);
+        assert!(words.starts_with("Zpráva o měření\n") && ["1. První krok.\n", "Kabel\tDelší poznámka", "obrázek.png, 1,2 MB\n", "\nA29\t1073\t"].iter().all(|w| words.contains(w)), "{words}");
+        assert!(f.words(100).len() <= 100);
+        // On two lines it has two places.
+        s.draw(&mut f, 300.0, 500.0);
+        assert!(f.links_shown()[0].1.len() <= 2);
+    }
+
+    #[test]
+    fn pages_are_enlarged_around_a_point() {
+        let s = Stage::new("pages");
+        let mut f = Flow::default();
+        // Upright and across, of two sizes.
+        f.set(Doc { pieces: (0..9).map(|i| if i % 3 == 1 { Piece::Page(800.0, 500.0) } else { Piece::Page(500.0, 800.0) }).collect(), ..Default::default() });
+        let mut at = Vec::new();
+        let mut draw = |f: &mut Flow| {
+            at.clear();
+            s.g.render_png(&s.out, 424.0, 600.0, 1.0, |c| f.draw(c, &s.t, Rect::new(0.0, 0.0, 424.0, 600.0), (12.0, 12.0), &mut |_, n, r| at.push((n, r)))).unwrap();
+            at.clone()
+        };
+        // The widest fills the view, the others stand in the middle, 12 px between them.
+        let p = draw(&mut f);
+        assert_eq!((f.scale(), f.page_now()), (0.5, Some((1, 9))));
+        assert_eq!(&p[..2], [(0, Rect::new(87.0, 12.0, 250.0, 400.0)), (1, Rect::new(12.0, 424.0, 400.0, 250.0))]);
+        assert!(p.len() == 2, "{p:?}");
+        f.by(0.0, 1000.0);
+        let mut now = draw(&mut f);
+        for (k, x, y) in [(1.5, 200.0, 300.0), (1.25, 60.0, 500.0), (1.7, 390.0, 40.0), (0.6, 200.0, 300.0)] {
+            let (n, r) = now.iter().copied().find(|(_, r)| r.contains(x, y)).unwrap_or(now[0]);
+            let point = ((x - r.x) / r.w, (y - r.y) / r.h);
+            f.zoom(k, Some((x, y)));
+            now = draw(&mut f);
+            let r = now.iter().find(|p| p.0 == n).unwrap().1;
+            let to = (r.x + point.0 * r.w, r.y + point.1 * r.h);
+            // Sideways it can only stay where there is enough to scroll.
+            assert!((to.1 - y).abs() < 1.5 && (f.across().0 <= 0.0 || f.across().0 >= f.across().1 - f.across().2 - 0.5 || (to.0 - x).abs() < 1.5), "{k} at {x},{y}: {to:?}, across {:?}", f.across());
+        }
+        for (k, to) in [(100.0, 8.0), (0.001, 0.25)] {
+            f.zoom(k, None);
+            draw(&mut f);
+            assert_eq!(f.scale(), to);
+        }
+        f.fit();
+        draw(&mut f);
+        assert_eq!((f.scale(), f.across().0), (0.5, 0.0));
+        // Small paper is not blown up past twice its size.
+        f.set(Doc { pieces: vec![Piece::Page(100.0, 100.0)], ..Default::default() });
+        assert_eq!((draw(&mut f), f.scale(), f.scrolls()), (vec![(0, Rect::new(112.0, 12.0, 200.0, 200.0))], 2.0, false));
+    }
+
     #[test]
     fn styles_are_counted_in_utf16() {
         let text = "Žluťoučký 🐴 kůň";
