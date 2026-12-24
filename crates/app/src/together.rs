@@ -159,3 +159,14 @@ fn one_ring_goes_through_everything() {
     }
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// What was cancelled and how it comes back is said, not what happens to the space.
+#[test]
+fn a_cancelled_delete_is_not_followed_by_the_note_about_the_bin() {
+    let mut app = App::new(Loc::Computer);
+    app.offscreen = true;
+    app.note("Zrušeno");
+    let r = crate::shell::ops::Report { facts: vec![crate::shell::ops::Fact::Recycled(r"C:\x".into(), r"C:\$R".into())], cancelled: true, ..Default::default() };
+    crate::usage::after_recycling()(Some(&mut app), &r);
+    assert_eq!(app.status_note.as_ref().unwrap().text, "Zrušeno");
+}

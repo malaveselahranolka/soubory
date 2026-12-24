@@ -1519,6 +1519,20 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 alive = false;
                 break;
             }
+        } else if step == "ended" || step.starts_with("gone:") {
+            // Until every file operation has ended, until PATH is no longer there: at most a minute.
+            for _ in 0..3000 {
+                if step.strip_prefix("gone:").map_or(!crate::progress::running(), |p| !Path::new(p).exists()) {
+                    break;
+                }
+                alive = pump(20);
+                if !alive {
+                    break;
+                }
+            }
+            if !alive {
+                break;
+            }
         } else if step == "go:bin" || step == "go:net" {
             let loc = if step == "go:bin" { crate::shellns::recycle_bin() } else { crate::shellns::network() };
             if let Some(l) = loc {

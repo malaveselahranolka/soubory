@@ -1378,6 +1378,7 @@ pub fn after_recycling() -> crate::undo::After {
     static SAID: AtomicBool = AtomicBool::new(false);
     Box::new(|app, r| {
         if let Some(app) = app
+            && !r.cancelled
             && r.failed.is_empty()
             && !r.facts.is_empty()
             && !SAID.swap(true, Ordering::Relaxed)

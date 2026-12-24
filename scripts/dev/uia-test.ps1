@@ -1,6 +1,7 @@
 ﻿# Usage: uia-test.ps1 -Path <a scratch folder with several items, at least one of them a folder>
-#        [-Exe fm.exe] [-View list|icons|tiles|columns] [-Group none|kind|modified|...]
-param([Parameter(Mandatory)][string]$Path, [string]$Exe = '', [string]$View = 'list', [string]$Group = 'none')
+#        [-Exe fm.exe] [-View list|icons|tiles|columns] [-Group none|kind|modified|...] [-Bin]
+# -Bin also opens the Recycle Bin of the account it runs under, to read the bar above it: only on a test machine.
+param([Parameter(Mandatory)][string]$Path, [string]$Exe = '', [string]$View = 'list', [string]$Group = 'none', [switch]$Bin)
 . (Join-Path $PSScriptRoot '..\lib\target-dir.ps1'); if (-not $Exe) { $Exe = Join-Path (Get-TargetDir) 'release\fm.exe' }
 # UI Automation client test against fm's OWN test window only (FromHandle on its window; never RootElement).
 $ErrorActionPreference = 'Stop'
@@ -17,10 +18,26 @@ public static class Ev {
   public static void OnFocus(object s, AutomationFocusChangedEventArgs e) { try { var el = (AutomationElement)s; if (el.Current.ProcessId != Pid) return; var n = el.Current.Name; lock (Focus) Focus.Add(n); } catch { } }
 }
 '@
-# The name a text field has for readers. (.NET's old UIA client knows no EDIT and says "Pane".)
+# The name a text field has for readers (.NET's old UIA client knows no EDIT and says "Pane"), and fm's window
+# by its class: Process.MainWindowHandle sometimes names a helper window of fm's.
 Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @'
-using System; using System.Runtime.InteropServices;
+using System; using System.Runtime.InteropServices; using System.Text;
 public static class Acc {
+  delegate bool Each(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(Each f, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  public static IntPtr Window(int pid) {
+    for (int i = 0; i < 300; i++) {
+      var found = IntPtr.Zero;
+      EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); var c = new StringBuilder(64); GetClassName(h, c, 64);
+        if (p == pid && c.ToString() == "FmMainWindow" && IsWindowVisible(h)) found = h; return found == IntPtr.Zero; }, IntPtr.Zero);
+      if (found != IntPtr.Zero) return found;
+      System.Threading.Thread.Sleep(100);
+    }
+    throw new Exception("no window of fm");
+  }
   [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible a);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int hh, uint f);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
@@ -31,11 +48,11 @@ $d = (Resolve-Path $Path).Path
 $leaf = Split-Path $d -Leaf
 $p = Start-Process $Exe -ArgumentList @("`"$d`"", '--new-instance', '--dev-view', $View, '--dev-group', $Group, '--dev-keys', 'ctrl+t,wait:300,pane') -PassThru
 try {
-  for ($i = 0; $i -lt 60 -and $p.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 100; $p.Refresh() }
+  $hwnd = [Acc]::Window($p.Id)
   Start-Sleep -Milliseconds 800
   $A = [System.Windows.Automation.AutomationElement]
   $W = [System.Windows.Automation.TreeWalker]::RawViewWalker
-  $root = $A::FromHandle($p.MainWindowHandle)
+  $root = $A::FromHandle($hwnd)
   $ok = 0; $bad = @()
   function Check($name, $cond) { if ($cond) { $script:ok++ } else { $script:bad += $name } }
   function Kids($e) { $v = @(); $c = $W.GetFirstChild($e); while ($c) { $v += $c; $c = $W.GetNextSibling($c) }; $v }
@@ -174,8 +191,8 @@ try {
   Check 'focus on the toolbar' ($views0.Current.HasKeyboardFocus -and -not $place.Current.HasKeyboardFocus)
   $Scroll = [System.Windows.Automation.ScrollPattern]::Pattern
   # fm's own test window, narrow enough to fold the views.
-  $k = [Acc]::GetDpiForWindow($p.MainWindowHandle) / 96
-  [void][Acc]::SetWindowPos($p.MainWindowHandle, [IntPtr]::Zero, 0, 0, 520 * $k, 340 * $k, 0x16); Start-Sleep -Milliseconds 400
+  $k = [Acc]::GetDpiForWindow($hwnd) / 96
+  [void][Acc]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, 520 * $k, 340 * $k, 0x16); Start-Sleep -Milliseconds 400
   $names = @(Kids $toolbar | ForEach-Object { $_.Current.Name })
   "  small toolbar: " + ($names -join ', ')
   Check 'folded toolbar' ($names -contains 'Zobrazení a řazení' -and $names -notcontains 'Galerie' -and $names -contains 'Hledat')
@@ -199,9 +216,9 @@ try {
   function Other($devArgs, $test) {
     $q = Start-Process $Exe -ArgumentList (@("`"$d`"", '--new-instance') + $devArgs) -PassThru
     try {
-      for ($i = 0; $i -lt 60 -and $q.MainWindowHandle -eq 0; $i++) { Start-Sleep -Milliseconds 100; $q.Refresh() }
+      $h = [Acc]::Window($q.Id)
       Start-Sleep -Milliseconds 1500
-      & $test $A::FromHandle($q.MainWindowHandle)
+      & $test $A::FromHandle($h)
     } finally { if (-not $q.HasExited) { Stop-Process -Id $q.Id -Force } }
   }
   function Named($r, $type, $name) { Kids $r | Where-Object { $_.Current.ControlType -eq $type -and $_.Current.Name -like $name } | Select-Object -First 1 }
@@ -212,12 +229,12 @@ try {
     Check 'search places' ($pills[0].Current.Name -eq 'Hledat: Tento počítač' -and $pills[-1].Current.Name -eq 'Filtr' -and $pills[-1].Current.ControlType -eq $CT::Button)
     Check 'one search place picked' (@($pills | Where-Object { $_.Current.ControlType -eq $CT::RadioButton -and $_.GetCurrentPattern($Sel).Current.IsSelected }).Count -eq 1)
   }
-  Other @('--dev-keys', 'go:bin,wait:300') {
+  if ($Bin) { Other @('--dev-keys', 'go:bin,wait:300') {
     param($r)
     $b = @(Kids (Named $r $CT::Group 'Místo') | ForEach-Object { $_.Current.Name })
     "  place bar: " + ($b -join ', ')
     Check 'place bar of the bin' ($b -contains 'Vysypat koš')
-  }
+  } }
   Other @('--dev-usage') {
     param($r)
     $bar = Named $r $CT::Group 'Co zabírá místo'; $b = @(Kids $bar)
@@ -288,6 +305,25 @@ try {
     Check 'close buttons' ($x.Count -eq 2 -and $x[1].Current.Name -eq 'Zavřít panel')
     $x[1].GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 400
     Check 'one pane is as before' (@(Kids $r | Where-Object { $_.Current.Name -like '* panel: *' }).Count -eq 0 -and $null -ne (Named $r $CT::List $leaf) -and $null -eq (Named $r $CT::Separator 'Hranice panelů'))
+  }
+  # 12. With two panes the strip of file operations is there once, in the right one's bar, also while the left one is
+  # in use, and pressing it does not change which one is. What takes up space is in each pane on its own.
+  Other @('--dev-keys', "size:1100:700,wait:300,edit:ctrl+shift+d,wait:500,go:$d\$folderName,wait:1000,overview,progress:run:42,wait:2500") {
+    param($r)
+    $Fold = [System.Windows.Automation.ExpandCollapsePattern]::Pattern
+    $two = @(Kids $r | Where-Object { $_.Current.Name -like '* panel: *' })
+    "  overview beside a folder: " + (($two | ForEach-Object { "'$($_.Current.Name)'" }) -join ', ')
+    Check 'overview in one pane' ($two.Count -eq 2 -and $two[0].Current.Name -eq "Levý panel: $leaf" -and $two[1].Current.Name -ne "Pravý panel: $folderName" -and $null -ne (Named $r $CT::Group 'Co zabírá místo'))
+    $it = @(Kids $two[0])[2]; $it.GetCurrentPattern($Sel).Select(); Start-Sleep -Milliseconds 400
+    $bars = @(Kids $r | Where-Object { $_.Current.ControlType -eq $CT::StatusBar })
+    $strips = @(foreach ($b in $bars) { ,@(Kids $b | Where-Object { $_.Current.Name -like 'Průběh operací: *' }) })
+    "  strips: $($strips[0].Count) left, $($strips[1].Count) right; title '$($r.Current.Name)'"
+    Check 'one strip, on the right' ($bars.Count -eq 2 -and $strips[0].Count -eq 0 -and $strips[1].Count -eq 1)
+    $strip = $strips[1][0]; $b = $strip.Current.BoundingRectangle
+    Check 'strip can have the keyboard' $strip.Current.IsKeyboardFocusable
+    Check 'strip from point' ($A::FromPoint((New-Object System.Windows.Point (($b.Left + 20), (($b.Top + $b.Bottom) / 2)))) -eq $strip)
+    $strip.GetCurrentPattern($Fold).Expand(); Start-Sleep -Milliseconds 500
+    Check 'the left pane stays in use' ($r.Current.Name -eq $leaf -and $null -ne (Named $r $CT::Group 'Průběh operací'))
   }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
