@@ -332,8 +332,9 @@ pub fn send(kind: u8, payload: &[u8]) -> io::Result<()> {
 const BLOCK: usize = 16 << 10;
 const BLOCKS: usize = 256;
 
-/// The child's view of a file it is lent, request by request. Remembers what it read last, while
-/// the file stays the same. A read fails when nothing is lent.
+/// The child's view of the file it is lent. Remembers what it read last, only until the file is
+/// given back: the next one may be another of the same size and date. A read fails when nothing
+/// is lent.
 #[derive(Clone, Default)]
 pub struct Borrowed(Arc<Mutex<Cache>>);
 
@@ -341,8 +342,8 @@ pub struct Borrowed(Arc<Mutex<Cache>>);
 struct Cache {
     /// Never closed here: only fm closes it.
     file: Option<ManuallyDrop<File>>,
-    /// Size and date.
-    known: (u64, u64),
+    /// Of the file lent last: a stream may be asked for it between requests.
+    size: u64,
     /// Number and content, the last used one last. Shorter than BLOCK only at the end of the file.
     blocks: Vec<(u64, Vec<u8>)>,
 }
@@ -353,7 +354,9 @@ pub struct InUse(Borrowed);
 impl Drop for InUse {
     fn drop(&mut self) {
         // Waits for a read under way on another thread.
-        self.0.0.lock().unwrap().file = None;
+        let mut c = self.0.0.lock().unwrap();
+        c.file = None;
+        c.blocks.clear();
     }
 }
 
@@ -361,18 +364,13 @@ impl Borrowed {
     /// `handle` from the request ([`Lent::handle`]).
     pub fn lend(&self, handle: usize) -> io::Result<InUse> {
         let f = ManuallyDrop::new(unsafe { File::from_raw_handle(handle as *mut _) });
-        let m = f.metadata()?;
-        let mut c = self.0.lock().unwrap();
-        let known = (m.file_size(), m.last_write_time());
-        if c.known != known {
-            *c = Cache { known, ..Default::default() };
-        }
-        c.file = Some(f);
+        let size = f.metadata()?.file_size();
+        *self.0.lock().unwrap() = Cache { file: Some(f), size, blocks: Vec::new() };
         Ok(InUse(self.clone()))
     }
 
     pub fn size(&self) -> u64 {
-        self.0.lock().unwrap().known.0
+        self.0.lock().unwrap().size
     }
 
     /// Less than asked for only at the end.

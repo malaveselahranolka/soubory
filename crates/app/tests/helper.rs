@@ -248,6 +248,19 @@ fn only_the_file_fm_knows_is_lent() {
     assert!(matches!(c.lend(&b, size, modified), Err(Refused::Ended)));
 }
 
+/// Copies and unpacked files share size and date: one child must not mix them up.
+#[test]
+fn a_file_of_the_same_size_and_date_is_another_file() {
+    let d = Dir::new("same");
+    let mut c = child();
+    for text in ["first", "other"] {
+        let p = d.file(text, text.as_bytes());
+        File::options().write(true).open(&p).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        let l = lend(&c, &p);
+        assert_eq!(ask(&mut c, &format!("read {} 0 10", l.handle())).unwrap(), text);
+    }
+}
+
 /// What fm does to the file afterwards: each needs that nobody has it open.
 fn all_goes(d: &Dir, p: &Path) {
     drop(File::options().read(true).write(true).share_mode(0).open(p).unwrap());
