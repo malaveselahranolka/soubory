@@ -215,7 +215,7 @@ try {
 
   # 10. What only some places and commands show, each in a window of its own.
   function Other($devArgs, $test) {
-    $q = Start-Process $Exe -ArgumentList (@("`"$d`"", '--new-instance') + $devArgs) -PassThru
+    $q = Start-Process $Exe -ArgumentList (@("`"$d`"", '--new-instance') + ($devArgs | ForEach-Object { "`"$_`"" })) -PassThru
     try {
       $h = [Acc]::Window($q.Id)
       Start-Sleep -Milliseconds 1500

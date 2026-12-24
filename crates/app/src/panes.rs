@@ -892,6 +892,33 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// One preview stands beside both: whichever pane is in use, it takes the mouse and is one
+    /// Shift+Tab from that pane's list, and a change of the pane gives the keyboard to the list.
+    #[test]
+    fn both_panes_share_the_preview() {
+        use crate::preview::{Content, Part};
+        let (mut app, d) = real("preview");
+        app.w = 1500.0;
+        app.preview_on = true;
+        app.relayout();
+        let p = app.lay.preview.unwrap();
+        assert!(both(&app) && app.side.lay.preview == Some(p) && p.x >= app.side.lay.pane.r());
+        // Shown without reading a file.
+        app.pane.content = Content::Media;
+        app.pane.play = Some(p.center(44.0, 44.0));
+        let play = Hit::Preview(Part::Play);
+        for used in [0, 1] {
+            assert_eq!((app.cur, app.focus, app.hit(p.cx(), p.cy())), (used, Focus::Content, play));
+            assert!(press(&mut app, p.cx(), p.cy()) && !over(&app, p.cx(), p.cy()));
+            crate::focus::next(&mut app, true);
+            assert_eq!((app.cur, app.focus), (used, Focus::Bar(play)));
+            assert!(crate::focus::key(&mut app, VK_ESCAPE, false, false, false) && app.focus == Focus::Content);
+            crate::focus::next(&mut app, true);
+            activate(&mut app);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_picker_has_one_pane() {
         let (mut app, d) = real("pick");
