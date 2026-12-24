@@ -178,7 +178,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
         Goal::New => {
             let lost = lost(&d.report);
             if !d.report.facts.is_empty() || lost.is_some() {
-                push(Step { what: d.op.what.clone(), facts: d.report.facts.clone(), lost, tried: false });
+                push(Step { what: d.op.what.clone(), facts: d.report.facts.iter().filter_map(new_here).collect(), lost, tried: false });
             }
             if let Some(text) = progress::last_word(&d.op, &d.report) {
                 // A file that is missing now is no quiet news.
@@ -224,6 +224,16 @@ pub fn holds_shutdown(hwnd: HWND, l: LPARAM) -> bool {
     let text = crate::fsys::wide(&text);
     let _ = unsafe { ShutdownBlockReasonCreate(hwnd, windows::core::PCWSTR(text.as_ptr())) };
     true
+}
+
+/// What came out of the bin is a new item for undo, which goes there again: the bin's own names are
+/// nobody else's to give.
+fn new_here(f: &Fact) -> Option<Fact> {
+    match f {
+        Fact::Moved(a, b) if crate::tags::binned(a) => Some(Fact::Created(b.clone())),
+        Fact::DirGone(p) if crate::tags::binned(p) => None,
+        f => Some(f.clone()),
+    }
 }
 
 /// What of an operation no undo brings back.
@@ -572,6 +582,36 @@ fn run_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, 
         Fact::Moved(_, to) if from_bin => Fact::Created(to),
         f => f,
     }));
+}
+
+/// An item of the bin (`X:\$Recycle.Bin\<user>\$R…`), by the path alone.
+pub fn deleted(p: &Path) -> bool {
+    crate::tags::binned(p) && p.components().count() == 5 && ops::name(p).starts_with("$R")
+}
+
+/// The name it had before it was deleted. None: no deleted item, or not in the bin any more.
+pub fn name_before(p: &Path) -> Option<std::ffi::OsString> {
+    Some(info_record(p).filter(|_| deleted(p))?.0.file_name()?.to_os_string())
+}
+
+/// `f` moves deleted items elsewhere as an operation of fm's: they have exactly the tags they waited
+/// with, and nothing is left behind.
+pub fn from_bin(items: &[PathBuf], f: impl FnOnce() -> Report) -> Report {
+    let items: Vec<PathBuf> = items.iter().filter(|p| deleted(p)).cloned().collect();
+    if items.is_empty() {
+        return f();
+    }
+    let tagged: Vec<(PathBuf, u8)> = crate::tags::under(&items).into_iter().map(|(i, tail, mask)| (crate::tags::at(&items[i], &tail), mask)).collect();
+    let r = f();
+    let mut back = Vec::new();
+    for (a, b) in r.facts.iter().filter_map(|f| if let Fact::Moved(a, b) = f { Some((a, b)) } else { None }) {
+        // One without tags must not get those of a file it replaces.
+        back.push((a.clone(), b.clone(), 0));
+        back.extend(tagged.iter().filter_map(|(p, mask)| Some((p.clone(), crate::tags::at(b, p.strip_prefix(a).ok()?), *mask))));
+    }
+    crate::tags::came_back(back);
+    items.iter().for_each(|bin| drop_record(bin));
+    r
 }
 
 /// The bin's note about an item (`$I…`) once the item itself is out: nothing else removes it.

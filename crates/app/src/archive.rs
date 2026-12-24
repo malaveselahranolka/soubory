@@ -68,7 +68,9 @@ fn pack_dir(loc: &Loc, paths: &[PathBuf]) -> Option<PathBuf> {
 /// Windows packs the first and leaves the other out without a word.
 pub(crate) fn twins(paths: &[PathBuf]) -> Option<String> {
     let mut seen = std::collections::HashSet::new();
-    let name = paths.iter().map(|p| crate::shell::ops::name(p)).find(|n| !seen.insert(n.to_lowercase()))?;
+    // Deleted ones go in under the names they had.
+    let name = |p: &PathBuf| crate::undo::name_before(p).map_or_else(|| crate::shell::ops::name(p), |n| n.to_string_lossy().into_owned());
+    let name = paths.iter().map(name).find(|n| !seen.insert(n.to_lowercase()))?;
     Some(format!("Vybráno je víc položek se jménem „{name}“, v archivu by zůstala jen jedna. Zabalte je zvlášť."))
 }
 

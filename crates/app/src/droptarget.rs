@@ -90,8 +90,8 @@ struct What {
     files: Rc<Vec<PathBuf>>,
     /// Something without paths that the shell can turn into files.
     other: bool,
-    /// The files are to get other names than they have (deleted ones, `$R…` in the bin): only
-    /// Windows' own target gives them.
+    /// The files are to get other names than they have. fm knows those of deleted ones (`$R…` in the
+    /// bin), for all others only Windows' own target gives them.
     renamed: bool,
     /// The one effect the source asks for, when it asks for one.
     wish: Option<u32>,
@@ -392,7 +392,7 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
                     _ => return 0,
                 }
             }
-            if what.renamed {
+            if what.renamed && !files.iter().all(|p| crate::undo::deleted(p)) {
                 return by_windows(app.hwnd, d, &files, dir, e);
             }
             let (owner, dir) = (app.hwnd, dir.clone());
@@ -1234,14 +1234,20 @@ mod tests {
         }
         fn file(&self, name: &str) -> PathBuf {
             let p = self.0.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, name).unwrap();
             p
         }
         /// Recycled: its file in the bin and what a drag of it carries.
         fn deleted(&self, name: &str) -> (PathBuf, ShellId, IDataObject) {
-            crate::shell::discard(HWND::default(), vec![self.file(name)], false, crate::shell::nothing_after());
+            self.file(name);
+            self.deleted_dir(name)
+        }
+        fn deleted_dir(&self, name: &str) -> (PathBuf, ShellId, IDataObject) {
+            let f = self.0.join(name.replace('/', "\\"));
+            crate::shell::discard(HWND::default(), vec![f.clone()], false, crate::shell::nothing_after());
             let Some(Loc::Shell { id: bin, .. }) = crate::shellns::recycle_bin() else { panic!() };
-            let mine = |e: &crate::fsys::Entry| e.origin.as_ref().is_some_and(|o| crate::shell::long_form(Path::new(o)) == self.0) && name.starts_with(&e.name);
+            let mine = |e: &crate::fsys::Entry| e.origin.as_ref().is_some_and(|o| crate::shell::long_form(Path::new(o)) == f.parent().unwrap()) && ops::name(&f).starts_with(&e.name);
             let e = crate::shellns::list(HWND::default(), &bin, true).unwrap().into_iter().find(mine).unwrap();
             let id = e.shell.unwrap();
             (e.full.unwrap(), id.clone(), crate::shellns::ui_object(HWND::default(), &[id]).unwrap())
@@ -1252,6 +1258,83 @@ mod tests {
             crate::undo::empty_bin_of(&self.0);
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// The drop itself, with effect `e`, into the folder `to`.
+    fn dropped(app: &mut App, d: &IDataObject, to: &Path, e: u32) -> u32 {
+        let cur = Cur { pane: 0, hit: Hit::Empty, want: Want::Path(to.to_path_buf()), inner: None, since: Instant::now(), sprung: false };
+        drop_here(app, cur, d, &What::of(d), 0, &POINTL::default(), e, COPY | MOVE | LINK)
+    }
+
+    fn offscreen() -> App {
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        app
+    }
+
+    /// Deleted from two folders under one name: both arrive, and undo puts both back into the bin.
+    #[test]
+    fn deleted_files_of_one_name_never_replace_each_other() {
+        let o = Own::new("twins");
+        let to = o.0.join("cil");
+        let mut app = offscreen();
+        let (a, b) = (o.deleted("jedna/smlouva.txt"), o.deleted("dva/smlouva.txt"));
+        let d = crate::shellns::ui_object(HWND::default(), &[a.1, b.1]).unwrap();
+        let there = || {
+            let mut v: Vec<_> = std::fs::read_dir(&to).unwrap().flatten().map(|e| (ops::name(&e.path()), std::fs::read_to_string(e.path()).unwrap())).collect();
+            v.sort();
+            v
+        };
+        let both = ["smlouva (2).txt", "smlouva.txt"].iter().zip(["dva/smlouva.txt", "jedna/smlouva.txt"]).map(|(n, t)| (n.to_string(), t.to_string())).collect::<Vec<_>>();
+        assert!(crate::archive::twins(&[a.0.clone(), b.0.clone()]).unwrap().contains("„smlouva.txt“"));
+        assert_eq!(dropped(&mut app, &d, &to, MOVE), 0);
+        assert_eq!((there(), a.0.exists(), b.0.exists()), (both.clone(), false, false));
+        // They are new items here: undo throws them away again, and redo brings them back.
+        for _ in 0..2 {
+            crate::undo::undo(&mut app);
+            assert_eq!((there(), app.status_note.take().unwrap().text), (vec![], "Vráceno: přesun z koše".into()));
+            crate::undo::redo(&mut app);
+            assert_eq!(there(), both);
+        }
+    }
+
+    /// Undo takes back what came out of the bin and leaves what the folder there had.
+    #[test]
+    fn a_deleted_folder_joins_the_one_that_is_there() {
+        let o = Own::new("merge");
+        let to = o.0.join("cil");
+        o.file("cil/X/tam.txt");
+        o.file("X/nahled.txt");
+        let (inside, _, _) = o.deleted("X/smazany.txt");
+        let (bin, _, d) = o.deleted_dir("X");
+        assert_eq!(dropped(&mut offscreen(), &d, &to, MOVE), 0);
+        assert!(to.join("X/tam.txt").exists() && to.join("X/nahled.txt").exists() && !bin.exists() && inside.exists());
+        let mut app = offscreen();
+        crate::undo::undo(&mut app);
+        assert!(to.join("X/tam.txt").exists() && !to.join("X/nahled.txt").exists(), "{:?}", app.status_note.map(|n| n.text));
+    }
+
+    /// Gone from the bin before the drop came to it (it was emptied).
+    #[test]
+    fn a_deleted_file_that_is_gone_by_now_is_not_made_up() {
+        let o = Own::new("gone");
+        let (bin, _, d) = o.deleted("smlouva.txt");
+        crate::undo::empty_bin_of(&o.0);
+        assert!(!bin.exists());
+        dropped(&mut offscreen(), &d, &o.0.join("cil"), MOVE);
+        assert_eq!(std::fs::read_dir(o.0.join("cil")).unwrap().count(), 0);
+        assert_eq!(crate::undo::next(true).as_deref(), Some("přesun do koše „smlouva.txt“"));
+    }
+
+    /// The preview shows a deleted file, and it is dragged into a folder.
+    #[test]
+    fn a_preview_lets_go_of_a_file_that_is_dragged_out_of_the_bin() {
+        let o = Own::new("draghold");
+        let (bin, _, d) = o.deleted("nahled.txt");
+        let t = crate::preview::hold::tests::handler(&bin);
+        dropped(&mut offscreen(), &d, &o.0.join("cil"), MOVE);
+        t.join().unwrap();
+        assert!(!bin.exists() && o.0.join("cil/nahled.txt").exists());
     }
 
     /// Out of the bin by a drag (or by Ctrl+X and Ctrl+V, which go the same way).
@@ -1288,10 +1371,11 @@ mod tests {
             assert!(ST.with(|s| matches!(s.borrow().cur.as_ref().unwrap().want, Want::Pin(_))));
         }
         ST.with(|s| *s.borrow_mut() = State::default());
-        assert_eq!(by_windows(HWND::default(), &d, &w.files, &to, COPY), COPY);
+        let mut app = offscreen();
+        assert_eq!(dropped(&mut app, &d, &to, COPY), COPY);
         assert!(bin.exists() && to.join("smlouva.txt").exists());
         std::fs::remove_file(to.join("smlouva.txt")).unwrap();
-        assert_eq!(by_windows(HWND::default(), &d, &w.files, &to, MOVE), 0, "complete, the source has nothing to delete");
+        assert_eq!(dropped(&mut app, &d, &to, MOVE), 0, "complete, the source has nothing to delete");
         assert_eq!(std::fs::read_to_string(to.join("smlouva.txt")).unwrap(), "smlouva.txt");
         let record = bin.with_file_name(bin.file_name().unwrap().to_string_lossy().replacen("$R", "$I", 1));
         assert!(!bin.exists() && !record.exists());

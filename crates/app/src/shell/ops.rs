@@ -876,15 +876,17 @@ fn did_not(kind: Kind) -> &'static str {
 /// The heading and the list of a failure message. `torn`: what is missing in the target now.
 fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str, torn: &[PathBuf]) -> (String, String) {
     let lost = |f: &Failed| f.to.as_ref().is_some_and(|to| torn.iter().any(|t| same(t, to)));
+    // A deleted item is known by the name it had.
+    let name = |f: &Failed| name(f.to.as_ref().filter(|_| crate::undo::deleted(&f.src)).unwrap_or(&f.src));
     let why = |f: &Failed| if is_locked(f.hr) && !users.is_empty() { users.to_string() } else { reason(HRESULT(f.hr)) };
     if let [f] = failed {
         let w = why(f);
         let mut c = w.chars();
         let first = c.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-        return (format!("Položku „{}“ se nepodařilo {}.", name(&f.src), did_not(kind)), format!("{first}{}.{}", c.as_str(), if lost(f) { " Původní soubor v cíli chybí." } else { "" }));
+        return (format!("Položku „{}“ se nepodařilo {}.", name(f), did_not(kind)), format!("{first}{}.{}", c.as_str(), if lost(f) { " Původní soubor v cíli chybí." } else { "" }));
     }
     const SHOWN: usize = 8;
-    let mut list: Vec<String> = failed.iter().take(SHOWN).map(|f| format!("„{}“: {}{}", name(&f.src), why(f), if lost(f) { ", původní soubor v cíli chybí" } else { "" })).collect();
+    let mut list: Vec<String> = failed.iter().take(SHOWN).map(|f| format!("„{}“: {}{}", name(f), why(f), if lost(f) { ", původní soubor v cíli chybí" } else { "" })).collect();
     if failed.len() > SHOWN {
         list.push(format!("a další ({})", failed.len() - SHOWN));
     }

@@ -125,8 +125,11 @@ pub(super) fn paste_into(app: &mut App, place: Option<PathBuf>) {
         app.fail("Jednotka neodpovídá.");
         return;
     }
+    // fm knows the names of deleted files itself.
+    let deleted = || has(CF_HDROP.0 as u32) && clipboard_files(app.hwnd).is_some_and(|c| c.0.iter().all(|p| crate::undo::deleted(p)));
     match (what, dir) {
         (Content::Files, Some(dir)) => paste_files(app, dir),
+        (Content::Virtual, Some(dir)) if deleted() => paste_files(app, dir),
         (Content::Files | Content::Virtual, dir) => paste_by_shell(app, dir, shell),
         (what, Some(dir)) => paste_new(app, dir, what == Content::Image),
         (_, None) => app.fail("Sem nelze vkládat. Otevřete složku."),

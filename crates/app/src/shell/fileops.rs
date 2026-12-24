@@ -4,7 +4,11 @@ use super::ops::{Item, Kind, Report};
 use super::*;
 use crate::progress::Plan;
 use crate::undo::{After, run, run_plan, run_quick};
-use std::time::Instant;
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    time::Instant,
+};
 
 pub fn nothing_after() -> After {
     Box::new(|_, _| {})
@@ -21,13 +25,33 @@ fn what(verb: &str, paths: &[PathBuf]) -> String {
 /// Copies or moves files into a folder (paste, drop, the other pane, the shelf), as one step for
 /// undo. Copies next to the original get a new name, a move to where the item already is does
 /// nothing, and items of one name from several folders never replace each other (`distinct`).
+/// Deleted ones (`$R…` in the bin) get the names they had.
 pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, after: After) {
-    let label = what(if moving { "přesun" } else { "kopírování" }, &paths);
+    let verb = if moving { "přesun" } else { "kopírování" };
+    let deleted = paths.iter().any(|p| crate::undo::deleted(p));
+    let label = if deleted { format!("{verb} z koše") } else { what(verb, &paths) };
     let kind = if moving { Kind::Move } else { Kind::Copy };
     let plan = Plan { kind: Some(kind), sources: paths.clone(), target: Some(dir.clone()) };
-    run_plan(owner, label, plan, move |h| match distinct(&paths, &dir, moving) {
-        items if items.is_empty() => Report::default(),
-        items => ops::run(h, kind, items),
+    let after: After = if deleted {
+        Box::new(move |mut app, r| {
+            after(app.as_deref_mut(), r);
+            let Some(app) = app else { return };
+            crate::placebar::bin_changed(app);
+            let gone = r.failed.iter().filter(|f| f.to.is_none()).count();
+            if gone > 0 {
+                app.fail(&format!("{} už v koši není.", ops::items(gone)));
+            }
+        })
+    } else {
+        after
+    };
+    run_plan(owner, label, plan, move |h| {
+        let items = distinct(&paths, &dir, moving);
+        let gone = paths.iter().filter(|p| crate::undo::deleted(p) && !items.iter().any(|i| i.src == **p));
+        let gone: Vec<ops::Failed> = gone.map(|p| ops::Failed { src: p.clone(), ..Default::default() }).collect();
+        let mut r = if items.is_empty() { Report::default() } else { crate::undo::from_bin(&paths, || ops::run(h, kind, items)) };
+        r.failed.extend(gone);
+        r
     }, after);
 }
 
@@ -37,33 +61,41 @@ pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, af
 /// only one there is. Asks the disk (a worker).
 fn distinct(paths: &[PathBuf], dir: &Path, moving: bool) -> Vec<Item> {
     let here = |p: &Path| p.parent().is_some_and(|d| ops::same(d, dir));
+    // The names deleted ones had. One the bin knows nothing about is not there any more.
+    let own: HashMap<&Path, OsString> = paths.iter().filter_map(|p| Some((&**p, crate::undo::name_before(p)?))).collect();
+    let called = |p: &Path| own.get(p).cloned().unwrap_or_else(|| p.file_name().unwrap_or(p.as_os_str()).to_os_string());
     // Two that only read alike are two names (`ops::key`).
-    let low = |p: &Path| ops::key(Path::new(p.file_name().unwrap_or(p.as_os_str())));
+    let low = |p: &Path| ops::key(Path::new(&called(p)));
     // Those that are in the folder already keep their names there.
     let mut used: HashSet<String> = paths.iter().filter(|p| here(p)).map(|p| low(p)).collect();
     let mut goes = HashSet::new();
     let mut paths: Vec<&PathBuf> = paths.iter().filter(|p| !(moving && here(p)) && goes.insert(ops::key(p))).collect();
+    paths.retain(|p| own.contains_key(&***p) || !crate::undo::deleted(p));
     if moving {
         // Inside a folder that goes too: it goes with it.
         paths.retain(|p| !p.ancestors().skip(1).any(|a| goes.contains(&ops::key(a))));
     }
     let keeps: Vec<bool> = paths.iter().map(|p| used.insert(low(p))).collect();
+    let plain = |p: &PathBuf| Item { name: own.get(&**p).cloned(), ..Item::into(p, dir) };
     if keeps.iter().all(|k| *k) {
-        return paths.iter().map(|p| Item::into(p, dir)).collect();
+        return paths.into_iter().map(plain).collect();
     }
     let there = names(dir);
     used.extend(there.iter().cloned());
-    let named = |(p, keeps): (&&PathBuf, bool)| Item { name: (!keeps).then(|| new_name(p, if here(p) { " - kopie" } else { "" }, &mut used).into()), ..Item::into(*p, dir) };
-    let mut items: Vec<Item> = paths.iter().zip(keeps).map(named).collect();
+    let named = |(p, keeps): (&PathBuf, bool)| match keeps {
+        true => plain(p),
+        false => Item { name: Some(new_name(p, &called(p), if here(p) { " - kopie" } else { "" }, &mut used).into()), ..Item::into(p, dir) },
+    };
+    let mut items: Vec<Item> = paths.into_iter().zip(keeps).map(named).collect();
     // What Windows has to ask about goes last: "keep both" then picks a name none of the others needs.
-    items.sort_by_key(|i| i.name.is_none() && there.contains(&low(&i.src)));
+    items.sort_by_key(|i| there.contains(&i.name.as_ref().map_or_else(|| low(&i.src), |n| ops::key(Path::new(n)))));
     items
 }
 
-/// The name of `p` with `more` behind it, free among `taken`, which gets it: "a - kopie.txt",
-/// "a (2).txt".
-fn new_name(p: &Path, more: &str, taken: &mut HashSet<String>) -> String {
-    let name = ops::name(p);
+/// `name`, that of the item `p`, with `more` behind it, free among `taken`, which gets it:
+/// "a - kopie.txt", "a (2).txt".
+fn new_name(p: &Path, name: &OsStr, more: &str, taken: &mut HashSet<String>) -> String {
+    let name = name.to_string_lossy();
     let (stem, ext) = match name.rfind('.') {
         Some(i) if i > 0 && !p.is_dir() => (&name[..i], &name[i + 1..]),
         _ => (&name[..], ""),

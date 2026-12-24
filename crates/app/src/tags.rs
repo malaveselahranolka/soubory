@@ -299,7 +299,7 @@ fn follow(m: &mut Map, pairs: &[(PathBuf, PathBuf)]) -> bool {
     changed
 }
 
-fn binned(p: &Path) -> bool {
+pub fn binned(p: &Path) -> bool {
     p.components().nth(2).is_some_and(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
 }
 

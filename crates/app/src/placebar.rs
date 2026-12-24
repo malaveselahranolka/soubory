@@ -205,14 +205,19 @@ pub fn empty_bin(app: &mut App) {
             if !any {
                 app.note("Koš je prázdný.");
             } else {
-                crate::panes::each_shown(app, |app| {
-                    if matches!(&app.tab().loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)) {
-                        app.reload(None);
-                    }
-                });
+                bin_changed(app);
             }
         },
     );
+}
+
+/// Lists the bin again where it is on show; its watch does not tell of what fm does there.
+pub fn bin_changed(app: &mut App) {
+    crate::panes::each_shown(app, |app| {
+        if matches!(&app.tab().loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)) {
+            app.reload(None);
+        }
+    });
 }
 
 // ---- folders that did not open --------------------------------------------------------------------
