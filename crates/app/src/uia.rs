@@ -1600,6 +1600,8 @@ struct Seen {
     /// focus never goes to either, so they are announced.
     note: Option<crate::app::Note>,
     row: Option<String>,
+    /// „strana 3 z 12“ of the preview, while the keyboard scrolls it.
+    page: Option<String>,
     /// The panel of file operations is open, and how many tenths of each are done.
     progress: (bool, Vec<(u64, u32)>),
 }
@@ -1629,6 +1631,7 @@ fn seen(app: &mut App) -> Seen {
         note: app.status_note.clone(),
         row: crate::palette::rows(app).into_iter().chain(crate::suggest::labels(app)).find(|r| r.1).map(|r| r.0),
         tree: app.tree.stamp,
+        page: Some(app.pane.status()).filter(|s| !s.is_empty() && app.focus == Focus::Bar(Hit::Preview(Part::Doc))),
         progress: (app.progress_open, crate::progress::view::shown_rows(app).iter().filter_map(|r| Some((r.1.id, crate::progress::percent(r.1.part?) / 10))).collect()),
     }
 }
@@ -1706,6 +1709,9 @@ pub fn after_paint(app: &mut App) {
         }
         if let Some(r) = now.row.as_ref().filter(|_| prev.row != now.row) {
             say(r, NotificationKind_Other);
+        }
+        if let Some(p) = now.page.as_ref().filter(|p| prev.page.as_ref().is_some_and(|was| was != *p)) {
+            say(p, NotificationKind_Other);
         }
         // By identity: the same item at another row (a reload, a re-sort) did not change.
         let id = |f: &Option<(Kind, bool)>| f.as_ref().map(|(k, right)| runtime_id(k, *right));
