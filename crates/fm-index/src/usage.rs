@@ -124,6 +124,28 @@ impl Usage {
     }
 }
 
+/// A question about a folder that is answered piece by piece, so that whoever shares the index lets
+/// it change in between.
+pub(crate) struct Asking {
+    /// The index whose ids these are; compacting renumbers them.
+    index: u64,
+    dir: EntryId,
+    children: Vec<EntryId>,
+    /// How many of `children` are done.
+    done: usize,
+    /// What the next one holds so far, and its folders still to look into.
+    begun: Option<(Sum, Vec<EntryId>)>,
+    /// The answer so far.
+    pub(crate) out: Usage,
+}
+
+impl Asking {
+    /// It can go on: the folder was not replaced meanwhile, nor everything renumbered.
+    pub(crate) fn still(&self, index: &Index, dir: EntryId) -> bool {
+        self.index == index.instance_id && self.dir == dir
+    }
+}
+
 impl Index {
     /// What takes up space in the folder `dir`. `None` if cancelled or `dir` is no live folder.
     ///
@@ -132,9 +154,15 @@ impl Index {
     /// among the names, because NTFS keeps an old one in those the file was not written through.
     #[must_use]
     pub fn usage(&self, dir: EntryId, how: Counting<'_>, cancel: &CancelToken) -> Option<Usage> {
-        let mut out = Usage::default();
-        self.usage_of(dir, &self.usage_children(dir)?, usize::MAX, how, cancel, &mut out)?;
-        Some(out)
+        let mut a = self.asking(dir)?;
+        self.usage_of(&mut a, usize::MAX, how, cancel)?;
+        Some(a.out)
+    }
+
+    /// The question about the live folder `dir`, for [`Index::usage_of`].
+    pub(crate) fn asking(&self, dir: EntryId) -> Option<Asking> {
+        let children = self.usage_children(dir)?;
+        Some(Asking { index: self.instance_id, dir, children, done: 0, begun: None, out: Usage::default() })
     }
 
     /// The direct children of the live folder `dir`.
@@ -147,37 +175,33 @@ impl Index {
         Some(std::iter::successors(first, |&c| some(self.next_sibling[c as usize])).collect())
     }
 
-    /// Adds the first of `children` to `out`, until about `enough` entries are counted, and says
-    /// how many it took; `None` if cancelled. Whoever shares the index asks piece by piece and lets
-    /// it change in between: a child that is no longer in `dir` is left out.
-    pub(crate) fn usage_of(
-        &self,
-        dir: EntryId,
-        children: &[EntryId],
-        enough: usize,
-        how: Counting<'_>,
-        cancel: &CancelToken,
-        out: &mut Usage,
-    ) -> Option<usize> {
+    /// Counts about `enough` more entries (what lies directly in one folder is not divided) and says
+    /// whether they were the last; `None` if cancelled. What is no longer in the folder is left out.
+    pub(crate) fn usage_of(&self, a: &mut Asking, enough: usize, how: Counting<'_>, cancel: &CancelToken) -> Option<bool> {
         if cancel.is_cancelled() {
             return None;
         }
+        let Asking { dir, children, done, begun, out, .. } = a;
+        let dir = *dir;
         let mut row_of = HashMap::new();
         let mut big = Biggest { top: how.top, heap: BinaryHeap::with_capacity(how.top + 1) };
-        let mut stack = Vec::new();
-        let (mut seen, mut taken) = (0usize, 0);
-        for &child in children {
-            if seen >= enough {
-                break;
-            }
-            taken += 1;
+        let mut seen = 0usize;
+        'pieces: while seen < enough && let Some(&child) = children.get(*done) {
+            let k = out.rows.len();
+            let was = begun.take();
             if !self.is_alive(child) || self.parent[child as usize] != dir {
+                if was.is_some() {
+                    out.skipped.retain(|x| x.0 != k);
+                    out.big.retain(|b| self.lookup(&b.path).is_some());
+                }
+                *done += 1;
                 continue;
             }
-            let k = out.rows.len();
-            let mut sum = Sum::default();
             // The child alone, then folder after folder below it.
-            let (mut c, mut alone) = (child, true);
+            let mut alone = was.is_none();
+            let mut c = if alone { child } else { NONE };
+            let (mut sum, mut stack) = was.unwrap_or_default();
+            stack.retain(|&f| self.is_alive(f) && self.child_above(f, dir) == Some(child));
             loop {
                 while c != NONE {
                     let i = c as usize;
@@ -192,7 +216,7 @@ impl Index {
                             big.push(s.bytes, c);
                         }
                     } else if self.first_child[i] != NONE {
-                        stack.push(self.first_child[i]);
+                        stack.push(c);
                     } else if !how.all && self.never_entered(c) {
                         out.skipped.push((k, self.path(c)));
                     }
@@ -201,11 +225,16 @@ impl Index {
                     }
                     c = self.next_sibling[i];
                 }
+                if seen >= enough && !stack.is_empty() {
+                    *begun = Some((sum, stack));
+                    break 'pieces;
+                }
                 match stack.pop() {
-                    Some(first) => c = first,
+                    Some(f) => c = self.first_child[f as usize],
                     None => break,
                 }
             }
+            *done += 1;
             row_of.insert(child, k);
             out.rows.push(Row {
                 name: self.display_str_unchecked(child).to_owned(),
@@ -227,7 +256,7 @@ impl Index {
             attrs: self.attrs[id as usize],
         }));
         sort_big(&mut out.big, how.top);
-        Some(taken)
+        Some(*done == children.len())
     }
 
     /// What the file `id` counts for under this name.
@@ -304,6 +333,20 @@ pub fn sort_big(big: &mut Vec<Big>, top: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arena::Meta;
+
+    /// All pieces, with `between` after each but the last, and how many there were.
+    fn pieces(idx: &mut Index, enough: usize, how: Counting<'_>, mut between: impl FnMut(&mut Index, &Asking, usize)) -> (Usage, usize) {
+        let (mut a, mut n) = (idx.asking(0).unwrap(), 0);
+        while !idx.usage_of(&mut a, enough, how, &CancelToken::new()).unwrap() {
+            n += 1;
+            between(idx, &a, n);
+            if !a.still(idx, 0) {
+                a = idx.asking(0).unwrap();
+            }
+        }
+        (a.out, n + 1)
+    }
 
     #[test]
     fn piece_by_piece_is_the_same_and_leaves_out_what_went_away() {
@@ -311,18 +354,57 @@ mod tests {
         let how = Counting { top: 50, links: true, ..Default::default() };
         let cancel = CancelToken::new();
         let whole = idx.usage(0, how, &cancel).unwrap();
-        let children = idx.usage_children(0).unwrap();
-        let pieces = |idx: &Index, children: &[EntryId]| {
-            let (mut out, mut at, mut n) = (Usage::default(), 0, 0);
-            while at < children.len() {
-                at += idx.usage_of(0, &children[at..], 1, how, &cancel, &mut out).unwrap();
-                n += 1;
+        let dirs = idx.iter_ids().filter(|&i| idx.is_dir(i));
+        let widest = dirs.map(|d| idx.usage_children(d).unwrap().len()).max().unwrap();
+        for enough in [1, 100, 3000] {
+            let (out, n) = pieces(&mut idx, enough, how, |_, _, _| {});
+            assert_eq!(out, whole);
+            // A big child does not hold the index for longer than a small one.
+            assert!(n >= idx.len() / (enough + widest), "{n} pieces of {enough}, widest folder {widest}");
+        }
+        // The child being counted goes.
+        let mut gone = false;
+        let (out, _) = pieces(&mut idx, 100, how, |idx, a, _| {
+            if !gone && a.begun.as_ref().is_some_and(|b| b.0.files > 50) {
+                idx.remove(a.children[a.done]);
+                gone = true;
             }
-            (out, n)
-        };
-        assert!(children.len() > 1);
-        assert_eq!(pieces(&idx, &children), (whole, children.len()));
-        idx.remove(children[0]);
-        assert_eq!(pieces(&idx, &children).0, idx.usage(0, how, &cancel).unwrap());
+        });
+        assert!(gone && out.rows.len() == whole.rows.len() - 1);
+        assert_eq!(out, idx.usage(0, how, &cancel).unwrap());
+        // A compaction gives everything another number.
+        for at in [1, 2, 7] {
+            let (out, _) = pieces(&mut idx, 100, how, |idx, _, n| {
+                if n == at {
+                    let last = idx.usage_children(0).unwrap().pop().unwrap();
+                    idx.remove(last);
+                    idx.compact();
+                }
+            });
+            assert_eq!(out, idx.usage(0, how, &cancel).unwrap(), "compacted after piece {at}");
+        }
+    }
+
+    /// A folder waiting for its turn is gone or somewhere else when it comes.
+    #[test]
+    fn folders_that_leave_while_their_child_is_counted_are_left_out() {
+        let dir = Meta { attrs: DIRECTORY, size: 0, mtime: 1, file_id: 0 };
+        let file = |size| Meta { attrs: 0, size, mtime: 1, file_id: 0 };
+        let mut idx = Index::new();
+        let c = idx.add_root("C:\\");
+        let a = idx.insert(c, "a", dir);
+        let b = idx.insert(c, "b", dir);
+        idx.insert(b, "x", file(1));
+        let subs: Vec<_> = (0..10).map(|i| idx.insert(a, &format!("d{i}"), dir)).collect();
+        subs.iter().for_each(|&s| _ = idx.insert(s, "f", file(100)));
+        let how = Counting { top: 5, ..Default::default() };
+        let (out, _) = pieces(&mut idx, 1, how, |idx, _, n| {
+            // `b` is done, `a` was looked into and its ten folders wait.
+            if n == 4 {
+                idx.remove(subs[9]);
+                idx.move_to(subs[8], b, "d8");
+            }
+        });
+        assert_eq!((out.total().bytes, out.rows.len()), (801, 2));
     }
 }

@@ -904,7 +904,8 @@ impl Index {
             dead_arena_bytes: 0,
             arenas_sequential: true,
             volume_serial: self.volume_serial,
-            instance_id: self.instance_id,
+            // The ids mean other entries from here on.
+            instance_id: next_instance_id(),
             index_gen: self.index_gen.wrapping_add(1),
         };
 

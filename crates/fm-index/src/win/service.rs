@@ -20,7 +20,7 @@ use windows::core::PCWSTR;
 
 use crate::arena::Index;
 use crate::query::{CancelToken, Order, SearchOptions, SortEntry, parse_query, ranks};
-use crate::usage::{Counting, Usage};
+use crate::usage::{Asking, Counting, Usage};
 use crate::win::walker::{
     DirSource, WalkBatch, WalkFolderRef, WalkFoldersReport, WalkOptions, Win32DirSource,
     drop_skipped_contents, merge_index_with_report, walk_with_source_streaming,
@@ -635,8 +635,7 @@ impl Service {
         if vol.partial.load(Ordering::Acquire) {
             return Answer::Partial;
         }
-        let mut out = Usage::default();
-        let mut todo: Option<(u32, Vec<u32>)> = None;
+        let mut begun: Option<Asking> = None;
         loop {
             // The filter first and not kept: whoever fills it may hold the index.
             let filter = read_or_recover(&vol.denied).clone();
@@ -650,13 +649,8 @@ impl Service {
             let Some(dir) = known.filter(|_| !filter.matches_rel_dir(rel)) else {
                 return Answer::Unknown;
             };
-            let children = match todo.take() {
-                Some((d, c)) if d == dir => c,
-                // The first piece, or the folder was replaced meanwhile.
-                _ => {
-                    out = Usage::default();
-                    guard.usage_children(dir).unwrap_or_default()
-                }
+            let Some(mut asking) = begun.take().filter(|a| a.still(&guard, dir)).or_else(|| guard.asking(dir)) else {
+                return Answer::Unknown;
             };
             let denied: Vec<_> = filter
                 .rel_prefixes_folded
@@ -664,13 +658,11 @@ impl Service {
                 .filter_map(|rel| guard.lookup(&join_child_path(&vol.root, rel)))
                 .collect();
             let how = Counting { top, links: vol.use_file_id, denied: &denied, ..Default::default() };
-            let Some(n) = guard.usage_of(dir, &children, USAGE_PIECE, how, cancel, &mut out) else {
-                return Answer::Cancelled;
-            };
-            if n == children.len() {
-                return Answer::Ready(Usage { denied_known: filter.whole, ..out });
+            match guard.usage_of(&mut asking, USAGE_PIECE, how, cancel) {
+                None => return Answer::Cancelled,
+                Some(true) => return Answer::Ready(Usage { denied_known: filter.whole, ..asking.out }),
+                Some(false) => begun = Some(asking),
             }
-            todo = Some((dir, children[n..].to_vec()));
         }
     }
 
