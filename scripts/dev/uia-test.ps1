@@ -363,6 +363,32 @@ try {
       Check 'a link out of view is gone' $gone
     }
   }; $env:FM_FAKE_DOC = $env:FM_FAKE_OPEN = $null }
+  # 14. A Markdown file in Quick Look: only a web address is a link, „Prostý text“ switches to the source and back.
+  # A folder in it: its items are the text of the document.
+  $md = Get-ChildItem $d -Filter *.md | Where-Object { (Get-Content $_.FullName -Raw) -match '\]\(https://' } | Select-Object -First 1
+  if ($md) { Other @('--dev-keys', "size:1100:700,name:$($md.Name),ql,wait:500") {
+    param($r)
+    $Val = [System.Windows.Automation.ValuePattern]::Pattern; $Tog = [System.Windows.Automation.TogglePattern]::Pattern
+    $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook')); Start-Sleep -Milliseconds 800
+    $links = @(Kids $ql | Where-Object { $_.Current.ControlType -eq $CT::Hyperlink })
+    "  markdown links: " + (($links | ForEach-Object { "'$($_.Current.Name)' $($_.GetCurrentPattern($Val).Current.Value)" }) -join ', ')
+    Check 'markdown links lead to the web' ($links.Count -gt 0 -and @($links | Where-Object { $_.GetCurrentPattern($Val).Current.Value -notmatch '^(https?://|mailto:)' }).Count -eq 0)
+    $plain = Named $ql $CT::Button 'Prostý text'; $text = { (Named $ql $CT::Document 'Obsah souboru').GetCurrentPattern($Val).Current.Value }
+    $before = & $text; $off = "$($plain.GetCurrentPattern($Tog).Current.ToggleState)"
+    $plain.GetCurrentPattern($Tog).Toggle(); Start-Sleep -Milliseconds 800
+    $source = & $text; $on = "$($plain.GetCurrentPattern($Tog).Current.ToggleState)"
+    Check 'plain text shows the source' ($off -eq 'Off' -and $on -eq 'On' -and $before -notmatch '\]\(https://' -and $source -match '\]\(https://' -and -not (Named $ql $CT::Hyperlink '*'))
+    $plain.GetCurrentPattern($Tog).Toggle(); Start-Sleep -Milliseconds 800
+    Check 'and back' ((& $text) -eq $before)
+  } }
+  $sub = Get-ChildItem $d -Directory | Where-Object { @(Get-ChildItem $_.FullName).Count -gt 0 } | Select-Object -First 1
+  if ($sub) { Other @('--dev-keys', "size:1100:700,name:$($sub.Name),ql,wait:500") {
+    param($r)
+    $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook')); Start-Sleep -Milliseconds 800
+    $t = (Named $ql $CT::Document 'Obsah souboru').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+    "  folder in quick look: $(($t -split '\r?\n' | Select-Object -First 3) -join ' / ')"
+    Check 'a folder says its items' ($t -like "*$((Get-ChildItem $sub.FullName | Sort-Object PSIsContainer -Descending | Select-Object -First 1).Name)*")
+  } }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
