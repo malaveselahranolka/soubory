@@ -1659,7 +1659,7 @@ mod tests {
     }
 
     fn link(at: &Path, to: &Path) {
-        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to).output().unwrap();
+        let ok = crate::helper::quiet("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to).output().unwrap();
         assert!(ok.status.success());
     }
 

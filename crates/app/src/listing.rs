@@ -656,7 +656,7 @@ mod tests {
         assert_eq!(rows(inside(&gone, false, true)), Default::default());
         let locked = d.0.join("zamčená");
         fs::create_dir(&locked).unwrap();
-        let icacls = |args: &[&str]| assert!(std::process::Command::new("icacls").arg(&locked).args(args).output().unwrap().status.success());
+        let icacls = |args: &[&str]| assert!(crate::helper::quiet("icacls").arg(&locked).args(args).output().unwrap().status.success());
         icacls(&["/deny", "*S-1-1-0:(RD)"]);
         let said = rows(inside(&locked, false, false)).1;
         icacls(&["/remove:d", "*S-1-1-0"]);
@@ -667,7 +667,7 @@ mod tests {
     #[test]
     fn a_junction_is_listed_and_not_entered() {
         let d = dir("junction");
-        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.0.join("sem")).arg(&d.0).output().unwrap().status.success());
+        assert!(crate::helper::quiet("cmd").args(["/c", "mklink", "/J"]).arg(d.0.join("sem")).arg(&d.0).output().unwrap().status.success());
         let (v, _, note) = rows(inside(&d.0, false, false));
         assert_eq!((v, note.as_str()), (vec!["sem|".to_string()], "1 složka"));
         fs::remove_dir(d.0.join("sem")).unwrap();
@@ -818,7 +818,7 @@ mod tests {
         fs::write(d.0.join("in/b"), "").unwrap();
         for (name, how) in [("a.tar", "--format=pax"), ("a.tar.gz", "-z"), ("a.tbz2", "-j"), ("a.tar.xz", "-J"), ("a.tar.zst", "--zstd"), ("a.7z", "--format=7zip")] {
             let p = d.0.join(name);
-            let r = std::process::Command::new(r"C:\Windows\System32\tar.exe").args([how, "-cf"]).arg(&p).arg("-C").arg(d.0.join("in")).arg(".").output().unwrap();
+            let r = crate::helper::quiet(r"C:\Windows\System32\tar.exe").args([how, "-cf"]).arg(&p).arg("-C").arg(d.0.join("in")).arg(".").output().unwrap();
             assert!(r.status.success(), "{name}: {r:?}");
             // A packed tar is no single file.
             let b = read(&p, true, later()).unwrap_or_else(|e| panic!("{name}: {e:?}"));

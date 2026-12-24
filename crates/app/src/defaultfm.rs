@@ -946,7 +946,7 @@ mod tests {
             args.extend(["-Exe".into(), exe.into()]);
         }
         let ps = format!(r"{}\System32\WindowsPowerShell\v1.0\powershell.exe", std::env::var("SystemRoot").unwrap());
-        let out = std::process::Command::new(ps).args(&args).output().unwrap();
+        let out = crate::helper::quiet(&ps).args(&args).output().unwrap();
         assert!(out.status.success(), "{name}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 
