@@ -8,8 +8,8 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Op
 /// „Prostý text“ has something to switch.
 pub const BUILT: bool = true;
 
-/// A cell is laid out whole. One longer than this is no table to read.
-const CELL_MAX: usize = 8000;
+/// Laid out whole. A longer cell is no table to read, a longer paragraph is cut between words.
+const WHOLE: usize = 8000;
 /// Lists and quotes nested deeper stand below one another: there would be no room for the text.
 const DEEP: usize = 8;
 
@@ -170,7 +170,7 @@ impl Reader {
             TagEnd::TableCell => {
                 let mut p = std::mem::take(&mut self.para);
                 p.spans.sort_by_key(|s| s.0.start);
-                self.long |= p.text.len() > CELL_MAX;
+                self.long |= p.text.len() > WHOLE;
                 if let Some(w) = self.widths.get_mut(self.row.cells.len()) {
                     *w = (*w).max(p.text.chars().count());
                 }
@@ -243,7 +243,8 @@ impl Reader {
         }
         p.mark = std::mem::take(&mut self.mark);
         (p.level, p.quote) = self.depth();
-        self.doc.pieces.extend(cut(p));
+        p.spans.sort_by_key(|s| s.0.start);
+        self.doc.pieces.extend(if p.text.len() > WHOLE { cut(Para { text: at_words(p.text), ..p }) } else { vec![Piece::Text(p)] });
     }
 
     /// The text in HTML. In a `block` its elements are paragraphs, as in a browser.
@@ -281,6 +282,22 @@ impl Reader {
             }
         }
     }
+}
+
+/// Line ends for `cut` in place of some spaces.
+fn at_words(text: String) -> String {
+    let mut b = text.into_bytes();
+    let mut from = 0;
+    while b.len() - from > WHOLE / 2 {
+        match b[from..from + WHOLE / 2].iter().rposition(|&c| c == b' ') {
+            Some(n) => {
+                b[from + n] = b'\n';
+                from += n + 1;
+            }
+            None => from += WHOLE / 2,
+        }
+    }
+    String::from_utf8(b).unwrap_or_default()
 }
 
 /// Behind the `>` of a tag: one inside quotes is not it.
@@ -389,7 +406,7 @@ mod tests {
         let Piece::Row(r) = &d.pieces[2] else { panic!() };
         assert_eq!((r.right, r.table, &r.cells[0].spans[..]), (0b10, 0, &[(0..1, Bold)][..]));
         // Laid out whole, a giant cell would stop the window.
-        assert_eq!(read(&format!("|a|\n|-|\n|{}|\n", "x".repeat(CELL_MAX + 1))), None);
+        assert_eq!(read(&format!("|a|\n|-|\n|{}|\n", "x".repeat(WHOLE + 1))), None);
     }
 
     #[test]
@@ -426,9 +443,10 @@ mod tests {
     #[test]
     fn a_long_paragraph_is_cut_with_its_styles() {
         let d = read(&format!("**{}** [odkaz](https://x.cz)", "slovo ".repeat(2000).trim())).unwrap();
-        assert!(d.pieces.len() > 2);
+        assert!(d.pieces.len() > 2 && d.pieces.iter().all(|p| matches!(p, Piece::Text(p) if !p.text.starts_with(' ') && (p.text.ends_with("slovo") || p.text.ends_with("odkaz")))));
+        assert!(matches!(&read(&"a ".repeat(3900)).unwrap().pieces[..], [Piece::Text(_)]));
         let bold: usize = d.pieces.iter().map(|p| if let Piece::Text(p) = p { p.spans.iter().filter(|s| s.1 == Bold).map(|s| s.0.len()).sum() } else { 0 }).sum();
-        assert_eq!(bold, 11_999);
+        assert!((11_990..12_000).contains(&bold), "but for the spaces cut at: {bold}");
         assert!(matches!(d.pieces.last(), Some(Piece::Text(p)) if p.spans.iter().any(|s| s.1 == Link(0) && &p.text[s.0.clone()] == "odkaz")));
     }
 
