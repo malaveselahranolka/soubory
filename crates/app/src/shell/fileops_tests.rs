@@ -640,9 +640,8 @@ impl Bench {
         let t = self.app.tab_mut();
         t.loc = loc;
         crate::viewstore::enter(t, false);
-        let mut rows = fsys::entries_of(vec![self.p("one/a.txt"), self.p("two/b.jpg"), self.p("sub")]);
-        rows.push(fsys::Entry { name: "Data (Q:)".into(), full: Some(r"Q:\".into()), ..rows[2].clone() });
-        self.app.fill(rows);
+        // Not by fsys::entries_of: while another test has it ask the drive, it knows only names.
+        self.app.fill(vec![row("a.txt", self.p("one/a.txt"), 0x20), row("b.jpg", self.p("two/b.jpg"), 0x20), row("sub", self.p("sub"), 0x10), row("Data (Q:)", r"Q:\".into(), 0x10)]);
     }
     /// Exactly these rows are selected, and there are no notes.
     fn pick(&mut self, names: &[&str]) {
@@ -652,6 +651,10 @@ impl Bench {
         let rows: Vec<usize> = names.iter().map(|n| t.entries.iter().position(|e| e.name == *n).unwrap()).collect();
         t.sel.set_many(rows, &[]);
     }
+}
+
+fn row(name: &str, full: PathBuf, attrs: u32) -> fsys::Entry {
+    fsys::Entry { is_dir: attrs == 0x10, attrs, full: Some(full), ..crate::app::tests::test_entry(name) }
 }
 
 const FILES: [&str; 2] = ["a.txt", "b.jpg"];
@@ -715,6 +718,20 @@ fn door_pack() {
     refused("door-pack", crate::archive::pack);
 }
 
+/// What needs a folder of its own to work in has none in these places, nor on the shelf.
+#[test]
+fn door_duplicate_and_new_folder() {
+    let (mut b, places) = doors_bench("door-dup");
+    let before = b.tree();
+    for loc in places.into_iter().chain([Loc::Shelf]) {
+        b.shown_in(loc);
+        b.pick(&["a.txt"]);
+        duplicate(&mut b.app);
+        new_folder(&mut b.app);
+        assert_eq!((b.tree(), b.note()), (before.clone(), "Tady nelze vytvořit složku.".into()));
+    }
+}
+
 #[test]
 fn door_delete() {
     refused("door-delete", |app| {
@@ -773,6 +790,10 @@ fn door_drag_out() {
             b.pick(picked);
             assert_eq!(crate::shell::drag_effects(&b.app), if loc == Loc::Shelf { all } else { only }, "{loc:?} {picked:?}");
         }
+        // Its server says nothing: it may be a folder.
+        b.app.fill(vec![row("a.txt", r"\\server\a.txt".into(), 0)]);
+        b.pick(&["a.txt"]);
+        assert_eq!(crate::shell::drag_effects(&b.app), if loc == Loc::Shelf { all } else { DROPEFFECT_LINK });
     }
 }
 
@@ -793,6 +814,8 @@ fn door_selected_files() {
 /// The menu of files has no row that changes them, or makes something beside them; the rest is there.
 #[test]
 fn door_item_menu() {
+    // Windows' own rows come later and are taken out by their verbs: elsewhere these two stay.
+    assert!(menus::OWN_ITEM.ends_with(&["rotate90", "rotate270"]));
     let (mut b, places) = doors_bench("door-menu");
     let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
     let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];
@@ -801,8 +824,8 @@ fn door_item_menu() {
     crate::panes::open(&mut b.app, Loc::Folder(other));
     let menu = |b: &mut Bench, loc: Loc| {
         b.shown_in(loc);
-        let row = fsys::entries_of(vec![b.p("one/c.zip")]);
-        b.app.fill(row);
+        let zip = b.p("one/c.zip");
+        b.app.fill(vec![row("c.zip", zip, 0x20)]);
         b.pick(&["c.zip"]);
         crate::shell::menudev::log();
         item_menu(&mut b.app, POINT::default());

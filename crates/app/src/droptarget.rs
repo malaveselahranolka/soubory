@@ -1198,6 +1198,18 @@ mod tests {
         app.tab_mut().entries[0].full = Some(dir.join("in"));
         app.tab_mut().loc = crate::shellns::recycle_bin().unwrap();
         assert_eq!(on_row(&app), Want::Bin);
+        // The lists of files lying elsewhere take nothing themselves, their folders do. An archive
+        // is changed by what is dropped on it: not where files are only shown.
+        app.tab_mut().entries[0].shell = None;
+        for loc in [Loc::Duplicates(dir.clone()), Loc::Home, Loc::Shelf] {
+            app.tab_mut().loc = loc.clone();
+            for (name, is_dir) in [("in", true), ("a.zip", false), ("a.txt", false)] {
+                let p = dir.join(name);
+                (app.tab_mut().entries[0].is_dir, app.tab_mut().entries[0].full) = (is_dir, Some(p.clone()));
+                let want = if is_dir { Want::Path(p) } else if name == "a.zip" && loc == Loc::Shelf { Want::Item(p) } else { Want::None };
+                assert_eq!(on_row(&app), want, "{loc:?} {name}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

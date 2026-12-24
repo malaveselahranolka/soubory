@@ -601,11 +601,12 @@ pub fn drag_out(app: &mut App, i: usize) {
 
 /// What may become of the selection dragged out. A place that only shows its files loses none, and
 /// a folder or drive in it can only be linked to: a drop that copied would take all that is inside.
+/// A row without attributes is known by its name alone (a silent server) and may be a folder.
 fn drag_effects(app: &App) -> DROPEFFECT {
     let t = app.tab();
     if !t.loc.only_shows() {
         DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK
-    } else if t.sel.indices().iter().any(|&i| t.entries[i].is_dir) {
+    } else if t.sel.indices().iter().any(|&i| t.entries[i].is_dir || t.entries[i].attrs == 0) {
         DROPEFFECT_LINK
     } else {
         DROPEFFECT_COPY | DROPEFFECT_LINK
