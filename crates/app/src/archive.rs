@@ -205,7 +205,7 @@ pub(crate) fn hand_over(zip: Option<&Path>, put: impl FnOnce() -> bool) -> bool 
 /// turn, and a deletion of the files waits too. `done` runs then, on another thread. `before`,
 /// `old`: from ahead of the drop.
 pub(crate) fn dropped(owner: HWND, files: Vec<PathBuf>, zip: PathBuf, (before, old): Before, done: impl FnOnce() + Send + 'static) {
-    let plan = Plan { sources: files, ..Default::default() };
+    let plan = Plan { sources: files, target: zip.parent().map(Path::to_path_buf), kind: None };
     crate::undo::run_plan(owner, "přetažení".into(), plan, move |_| {
         let _turn = turn();
         settled(&zip, before, || stamp(&zip).is_some_and(|s| Some(s) != old));

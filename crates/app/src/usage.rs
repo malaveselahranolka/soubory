@@ -896,7 +896,7 @@ pub fn changed(r: &crate::shell::ops::Report) {
         Created(p) | NewDir(p) | DirGone(p) => [Some(p), None],
     });
     let (mut dirs, now) = (CHANGED.lock().unwrap(), Instant::now());
-    let new: Vec<&Path> = facts.flatten().chain(&r.nuked).chain(&r.made).filter_map(|p| p.parent()).collect();
+    let new: std::collections::HashSet<&Path> = facts.flatten().chain(&r.nuked).chain(&r.made).filter_map(|p| p.parent()).collect();
     TOTALS.lock().unwrap().retain(|p, _| !new.iter().any(|d| under(d, Path::new(p))));
     dirs.extend(new.into_iter().map(|d| (d.to_path_buf(), now)));
     // Which files inside a merged folder were replaced nobody says: measured anew.

@@ -262,7 +262,14 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
     let made = std::sync::Arc::new(std::sync::Mutex::new(None::<PathBuf>));
     let made2 = made.clone();
     let seq = unsafe { GetClipboardSequenceNumber() };
-    let plan = crate::progress::Plan { sources: clipboard_files(app.hwnd).map(|c| c.0).unwrap_or_default(), ..Default::default() };
+    // Only files are read here, on the UI thread; a phone or a remote desktop may take its time.
+    let files = if has(CF_HDROP.0 as u32) { clipboard_files(app.hwnd).map(|c| c.0) } else { Some(Vec::new()) };
+    let Some(sources) = files else {
+        app.fail("Schránku teď používá jiný program. Zkuste to znovu.");
+        return;
+    };
+    let target = dir.clone().or_else(|| Some(shell.as_ref().and_then(crate::shellns::archive_of)?.parent()?.to_path_buf()));
+    let plan = crate::progress::Plan { sources, target, kind: None };
     let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let used2 = used.clone();
     run_plan(app.hwnd, "vložení".into(), plan, move |h| {

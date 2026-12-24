@@ -319,7 +319,8 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
     }
     let tops: HashMap<String, usize> = items.iter().enumerate().map(|(i, it)| (key(&it.src), i)).collect();
     let mut fresh: HashSet<String> = HashSet::new();
-    let mut stands: HashMap<PathBuf, bool> = HashMap::new();
+    let mut known: HashMap<PathBuf, bool> = HashMap::new();
+    let mut stands = |p: &Path| *known.entry(p.to_path_buf()).or_insert_with(|| there(p));
     let mut gone: Vec<PathBuf> = Vec::new();
     for (i, e) in events.iter().enumerate() {
         let k = key(&e.src);
@@ -356,7 +357,8 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
             // Of a folder that is gone only the folder itself counts; one that is left (cancelled,
             // something in use) has lost these.
             Kind::Delete => {
-                if (top || e.src.parent().is_some_and(|p| *stands.entry(p.to_path_buf()).or_insert_with(|| there(p)))) && !there(&e.src) {
+                let mut left = || e.src.ancestors().skip(1).find(|a| tops.contains_key(&key(a))).is_some_and(&mut stands) && e.src.parent().is_some_and(&mut stands);
+                if (top || left()) && !there(&e.src) {
                     r.nuked.push(e.src.clone());
                 }
             }
