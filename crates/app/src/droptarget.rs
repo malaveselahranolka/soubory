@@ -1375,7 +1375,7 @@ mod tests {
         let zip = o.0.join("c.zip – zástupce.lnk");
         let d = crate::shell::data_object(HWND::default(), &[a.clone(), b.clone()]).unwrap();
         assert_eq!(dropped_on(&mut app, &d, &zip, MK_SHIFT.0), 0);
-        assert!(app.status_note.take().unwrap().text.contains("„a.txt“") && a.exists() && b.exists());
+        assert!(app.status_note.take().is_some_and(|n| n.bad) && a.exists() && b.exists());
         // It leads nowhere: the file stays where it is.
         std::fs::remove_dir_all(&to).unwrap();
         dropped_on(&mut app, &crate::shell::data_object(HWND::default(), &[a.clone()]).unwrap(), &lnk, MK_SHIFT.0);
