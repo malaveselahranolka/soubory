@@ -328,6 +328,8 @@ mod tests {
         let id_of = |dir: &Path| WATCHES.with(|v| v.borrow().iter().find(|(h, w)| *h == hwnd && w.dir == dir).unwrap().1.id);
         let told = |app: &App| [0, 1].map(|k| app.tabs[k].changed.is_some());
         watch_current(&mut app).wait();
+        // That was the open folder's; a change before the other one is up goes unheard.
+        armed_for(app.hwnd, &d.join("b")).wait();
         assert_eq!(dirs(), ["a", "b"]);
         let (a, b) = (id_of(&d.join("a")), id_of(&d.join("b")));
         watch_told(&mut app, b, false);
