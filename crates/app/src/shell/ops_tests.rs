@@ -33,6 +33,22 @@ impl Drop for Dir {
 const KEEP: u32 = FOF_RENAMEONCOLLISION.0 as u32;
 const REPLACE: u32 = FOF_NOCONFIRMATION.0 as u32;
 
+/// Items of a pass that ended early, without a word from the engine about them.
+#[test]
+fn a_target_that_is_there_after_a_cancel_is_ours_only_when_its_source_went() {
+    let d = Dir::new("silent");
+    let (kept, gone) = (d.w("src/kept.txt", "1"), d.p("src/gone.txt"));
+    d.w("dst/kept.txt", "?");
+    d.w("dst/gone.txt", "2");
+    let of = |kind, src: &Path, cancelled| reduce(kind, &[Item::into(src, &d.p("dst"))], &[None], Vec::new(), cancelled);
+    let r = of(Kind::Copy, &kept, true);
+    // Cancelled by nobody in fm: an administrator's process may have made it.
+    assert!(r.facts.is_empty() && r.made.is_empty() && r.failed.is_empty() && r.unsure, "{r:?}");
+    assert!(of(Kind::Move, &kept, true).facts.is_empty());
+    assert_eq!(of(Kind::Move, &gone, true).facts, [Fact::Moved(gone.clone(), d.p("dst/gone.txt"))]);
+    assert_eq!(of(Kind::Copy, &kept, false).facts, [Fact::Created(d.p("dst/kept.txt"))]);
+}
+
 fn go(kind: Kind, items: &[Item], flags: u32) -> Report {
     silent(kind, items, flags)
 }

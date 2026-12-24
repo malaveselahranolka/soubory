@@ -423,10 +423,10 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
         let to = it.target(kind);
         let arrived = before.is_none() && to.as_ref().is_some_and(|t| there(t));
         // The engine never got that far (a queue and a pause last for minutes): someone else put it
-        // there. Only an administrator's process, cancelled in Windows' window, may have; undo then
-        // says that it does not know.
-        if r.cancelled && arrived {
-            r.unsure |= events.is_empty() && !progress::cancelled();
+        // there, or it would be gone from where it was. Only an administrator's process, cancelled in
+        // Windows' window, may have copied it; undo then says that it does not know.
+        if r.cancelled && arrived && there(&it.src) {
+            r.unsure |= !progress::cancelled();
             continue;
         }
         match kind {
