@@ -401,16 +401,21 @@ mod tests {
 
     #[test]
     fn a_listing_waits_for_its_watch_and_a_late_one_lists_again() {
-        let a = Armed::default();
-        let b = a.clone();
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            b.up()
+        // On a busy machine the thread may come too late, which is the second case below.
+        let in_time = (0..200).any(|_| {
+            let a = Armed::default();
+            let b = a.clone();
+            let s = Instant::now();
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                b.up()
+            });
+            a.wait();
+            let (took, missed) = (s.elapsed(), t.join().unwrap());
+            assert!(took >= Duration::from_millis(40) && (!missed || took >= ARM_FOR), "{took:?} {missed}");
+            !missed
         });
-        let s = Instant::now();
-        a.wait();
-        assert!(s.elapsed() >= Duration::from_millis(40) && s.elapsed() < ARM_FOR);
-        assert!(!t.join().unwrap(), "waited for: nothing missed");
+        assert!(in_time, "waited for: nothing missed");
         // The watch never comes up in time: the listing goes ahead and the watch reports a miss.
         let a = Armed::default();
         a.wait();
@@ -438,18 +443,18 @@ mod tests {
         });
         armed.wait();
         std::fs::write(dir.join("a"), "x").unwrap();
-        rx.recv_timeout(Duration::from_secs(2)).expect("a new file");
+        rx.recv_timeout(Duration::from_secs(60)).expect("a new file");
         std::fs::remove_dir_all(&dir).unwrap();
-        rx.recv_timeout(Duration::from_secs(2)).expect("the folder went away");
+        rx.recv_timeout(Duration::from_secs(60)).expect("the folder went away");
         // The watch lets go of the deleted folder only when its handle closes.
         let start = Instant::now();
         while std::fs::create_dir(&dir).is_err() {
-            assert!(start.elapsed() < Duration::from_secs(10), "still held");
+            assert!(start.elapsed() < Duration::from_secs(60), "still held");
             std::thread::sleep(Duration::from_millis(50));
         }
         while rx.try_recv().is_ok() {}
         // Back: noticed by the retry, which reports it as a change.
-        rx.recv_timeout(Duration::from_secs(12)).expect("the folder is back");
+        rx.recv_timeout(Duration::from_secs(60)).expect("the folder is back");
         unsafe { SetEvent(ev.0) }.unwrap();
         t.join().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();

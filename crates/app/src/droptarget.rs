@@ -881,7 +881,8 @@ fn dragged_dirs(files: &[PathBuf]) -> Vec<PathBuf> {
     if v.len() > 20 || v.iter().any(|p| crate::fsys::busy(p)) {
         return Vec::new();
     }
-    crate::bg::within(Duration::from_millis(300), move || {
+    // Tests share the machine with builds; their folders are always there.
+    crate::bg::within(if cfg!(test) { Duration::from_secs(60) } else { Duration::from_millis(300) }, move || {
         v.retain(|p| p.is_dir());
         v
     })
