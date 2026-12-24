@@ -64,6 +64,14 @@ fn pack_dir(loc: &Loc, paths: &[PathBuf]) -> Option<PathBuf> {
     Some(if paths.iter().all(|p| p.parent() == Some(first)) { first } else { on_show }.to_path_buf())
 }
 
+/// Why these cannot go into an archive together: of two items of one name (from a search, a tag)
+/// Windows packs the first and leaves the other out without a word.
+pub(crate) fn twins(paths: &[PathBuf]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let name = paths.iter().map(|p| crate::shell::ops::name(p)).find(|n| !seen.insert(n.to_lowercase()))?;
+    Some(format!("Vybráno je víc položek se jménem „{name}“, v archivu by zůstala jen jedna. Zabalte je zvlášť."))
+}
+
 /// Packs the selection into a new ZIP (`pack_dir`); its rename starts when it is done.
 pub fn pack(app: &mut App) {
     if app.refuses() {
@@ -75,6 +83,9 @@ pub fn pack(app: &mut App) {
     };
     if paths.iter().any(|p| crate::fsys::hung(p)) {
         return app.fail(crate::shell::HUNG);
+    }
+    if let Some(why) = twins(&paths) {
+        return app.fail(&why);
     }
     let Some(dir) = pack_dir(&app.tab().loc, &paths) else { return };
     let name = match &paths[..] {
@@ -331,6 +342,14 @@ mod tests {
         assert_eq!(dir(find(Some(r"C:\a")), two), Path::new(r"C:\a"));
         assert_eq!(dir(find(None), two), Path::new(r"C:\a\in"));
         assert_eq!(dir(Loc::Tag(0), two), Path::new(r"C:\a\in"));
+    }
+
+    /// Windows would leave the second one out and call it done.
+    #[test]
+    fn two_items_of_one_name_are_not_packed_together() {
+        let v = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(twins(&v(&[r"C:\a\s.txt", r"C:\a\s", r"C:\b\s.md"])), None);
+        assert!(twins(&v(&[r"C:\a\x", r"C:\a\Čára.txt", r"C:\b\ČÁRA.TXT"])).unwrap().contains("„ČÁRA.TXT“"));
     }
 
     /// Packed, unpacked beside an existing folder of the same name; nothing gets out of the

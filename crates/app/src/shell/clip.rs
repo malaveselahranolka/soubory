@@ -269,7 +269,12 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
         app.fail("Schránku teď používá jiný program. Zkuste to znovu.");
         return;
     };
-    let target = dir.clone().or_else(|| Some(shell.as_ref().and_then(crate::shellns::archive_of)?.parent()?.to_path_buf()));
+    let zip = shell.as_ref().and_then(crate::shellns::archive_of);
+    if let Some(why) = zip.as_ref().and_then(|_| crate::archive::twins(&sources)) {
+        app.fail(&why);
+        return;
+    }
+    let target = dir.clone().or_else(|| Some(zip.as_ref()?.parent()?.to_path_buf()));
     let plan = crate::progress::Plan { sources, target, kind: None };
     let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let used2 = used.clone();
@@ -284,7 +289,6 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
                     (None, id) => crate::shellns::drop_target(h, id.as_ref()?)?,
                 };
                 let cut = effect_of(&d, CFSTR_PREFERREDDROPEFFECT).is_some_and(|e| e.0 & DROPEFFECT_MOVE.0 != 0);
-                let zip = shell.as_ref().and_then(crate::shellns::archive_of);
                 let _away = crate::preview::let_go(files.iter().filter(|_| cut).chain(&zip).map(|p| &**p));
                 let done = crate::undo::out_of_bin(&files, dir.as_deref(), || crate::archive::hand_over(zip.as_deref(), || crate::shellns::put(&target, &d, cut).is_ok()));
                 used2.store(done && cut && !files.is_empty() && !files.iter().any(|p| ops::there(p)), std::sync::atomic::Ordering::Relaxed);

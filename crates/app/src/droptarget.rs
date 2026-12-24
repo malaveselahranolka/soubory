@@ -419,10 +419,11 @@ fn drop_here(app: &mut App, cur: Cur, d: &IDataObject, what: &What, keys: u32, p
                 Want::Shell(id) => crate::shellns::archive_of(id),
                 _ => None,
             };
-            if zip.is_some() && crate::archive::packing() {
-                // Windows would drop the second one without a word.
+            // Windows would drop the second one without a word.
+            let busy = || crate::archive::packing().then(|| "Jiný archiv se ještě balí. Zkuste to za chvíli.".to_string());
+            if let Some(why) = zip.as_ref().and_then(|_| busy().or_else(|| crate::archive::twins(&files))) {
                 let _ = unsafe { t.DragLeave() };
-                app.fail("Jiný archiv se ještě balí. Zkuste to za chvíli.");
+                app.fail(&why);
                 return 0;
             }
             let zip = zip.map(|z| (crate::archive::before(&z), z));
