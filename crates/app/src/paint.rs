@@ -38,7 +38,7 @@ pub mod g {
     pub const VIEW_GALLERY: Ico = Ico::Slideshow;
 }
 
-fn with_alpha(c: Color, a: f32) -> Color {
+pub fn with_alpha(c: Color, a: f32) -> Color {
     Color { a: c.a * a, ..c }
 }
 
@@ -1491,7 +1491,6 @@ fn band(app: &App, c: &mut Canvas, t: &Theme) {
 pub struct BarSlots {
     /// The crumbs start 12 px into the bar and end here; left of their start: no room for them.
     pub path_end: f32,
-    #[allow(dead_code)] // until there is a strip
     pub strip: Rect,
     /// As wide as its text, at most 260; the text ends at its right edge.
     pub count: Rect,
@@ -1509,12 +1508,7 @@ const PATH_MIN: f32 = 160.0;
 pub fn bar_slots(app: &App) -> BarSlots {
     let s = app.lay.status;
     let text_w = app.gfx().map_or(0.0, |g| g.measure(&status_line(app), Font::Caption));
-    slots(s, app.tab().view == View::Icons, text_w, strip_w(app, s), close_w(app))
-}
-
-/// Width of the progress strip in the bar `s`: none yet.
-fn strip_w(_app: &App, _s: Rect) -> f32 {
-    0.0
+    slots(s, app.tab().view == View::Icons, text_w, crate::progress::view::strip_w(app, s), close_w(app))
 }
 
 /// Width of the button that closes this pane, with the space around it: none yet.
@@ -1648,6 +1642,7 @@ pub fn chevron_anchor(app: &App, k: usize) -> Option<(f32, f32)> {
 fn status(app: &App, c: &mut Canvas, t: &Theme) {
     let s = app.lay.status;
     c.hline(s.x, s.r(), s.y, t.edge);
+    crate::progress::view::paint_strip(app, c, t);
     if crate::address::paint(app, c, t) {
         return;
     }

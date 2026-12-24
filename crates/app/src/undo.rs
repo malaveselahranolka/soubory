@@ -158,7 +158,8 @@ pub fn done(d: Box<Done>) {
 fn finish(d: Done, asking: Option<&mut App>) {
     let here = asking.as_ref().map_or(HWND::default(), |a| a.hwnd);
     let mut app = if asking.is_some() { asking } else { window(d.owner) };
-    progress::end(&d.op);
+    // It may have been handed to another window meanwhile.
+    let home = progress::end(&d.op);
     if progress::running().is_none() {
         crate::win::windows().into_iter().for_each(|h| {
             let _ = unsafe { ShutdownBlockReasonDestroy(h) };
@@ -177,6 +178,13 @@ fn finish(d: Done, asking: Option<&mut App>) {
             let lost = lost(&d.report);
             if !d.report.facts.is_empty() || lost.is_some() {
                 push(Step { what: d.op.what.clone(), facts: d.report.facts.clone(), lost, tried: false });
+            }
+            if let Some(text) = progress::last_word(&d.op, &d.report) {
+                if let Some(a) = app.as_deref_mut().filter(|a| a.hwnd == home) {
+                    a.note(&text);
+                } else if let Some(a) = window(home.0 as isize) {
+                    a.note(&text);
+                }
             }
         }
         Goal::Back(back, step) => {

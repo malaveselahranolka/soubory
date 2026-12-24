@@ -4,8 +4,10 @@
 //! thread, and a pause, a wait or a cancel takes hold there. Every operation has an anchor: a
 //! hidden window that owns the questions about it, so that the fm window stays usable meanwhile
 //! and may close without them.
+//! The windows show what `tick` last took down (`SHOWN`): a strip in the bottom bar and the panel it
+//! opens (`view`).
 use crate::fsys;
-use crate::shell::ops::{Item, Kind};
+use crate::shell::ops::{Item, Kind, Report};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -14,10 +16,13 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{Foundation::*, System::Threading::*, UI::Input::KeyboardAndMouse::*, UI::WindowsAndMessaging::*};
-use windows::core::w;
+use windows::core::{BOOL, w};
 
 mod engine;
+pub mod view;
+mod words;
 pub use engine::watch;
+pub use words::{Do, Row, Strip};
 
 /// What an operation is about to do, known before its thread starts.
 #[derive(Clone, Default)]
@@ -90,6 +95,8 @@ struct State {
     items: (u64, u64),
     /// The last word from the engine.
     heard: Option<Instant>,
+    /// None: it is old enough to be seen.
+    born: Option<Instant>,
     clock: Clock,
 }
 
@@ -105,6 +112,11 @@ impl State {
             _ => Now::Preparing,
         }
     }
+
+    /// Nothing is said of what ends in a moment, nor of what Windows shows by itself.
+    fn shows(&self) -> bool {
+        (self.seen || self.waits.is_some()) && !self.over && self.born.is_none_or(|b| b.elapsed() >= Duration::from_millis(500))
+    }
 }
 
 pub struct Op {
@@ -114,7 +126,6 @@ pub struct Op {
     /// Ctrl+Z (true) or Ctrl+Y of it.
     back: Option<bool>,
     anchor: isize,
-    born: Instant,
     s: Mutex<State>,
     wake: Event,
     list: List,
@@ -178,6 +189,22 @@ impl Op {
     fn anchor(&self) -> HWND {
         HWND(self.anchor as *mut _)
     }
+
+    /// The question about it that is open, whoever asks it: a window the anchor owns.
+    fn question(&self) -> Option<HWND> {
+        unsafe extern "system" fn look(h: HWND, l: LPARAM) -> BOOL {
+            let found = unsafe { &mut *(l.0 as *mut (HWND, Option<HWND>)) };
+            if unsafe { GetWindow(h, GW_OWNER).is_ok_and(|o| o == found.0) && IsWindowVisible(h).as_bool() } {
+                found.1 = Some(h);
+            }
+            found.1.is_none().into()
+        }
+        let mut found = (self.anchor(), None);
+        if !found.0.is_invalid() {
+            let _ = unsafe { EnumWindows(Some(look), LPARAM(&raw mut found as isize)) };
+        }
+        found.1
+    }
 }
 
 // ---- a life of an operation ------------------------------------------------------------------------
@@ -198,8 +225,7 @@ pub fn begin(owner: HWND, what: String, back: Option<bool>, plan: Plan) -> Arc<O
             what,
             back,
             anchor: anchor(owner).0 as isize,
-            born: Instant::now(),
-            s: Mutex::new(State { plan, held: HELD.with(|h| h.get()), native: !crate::win::hub().is_invalid() && crate::win::windows().is_empty(), ..Default::default() }),
+            s: Mutex::new(State { plan, held: HELD.with(|h| h.get()), native: !crate::win::hub().is_invalid() && crate::win::windows().is_empty(), born: Some(Instant::now()), ..Default::default() }),
             wake: Event(unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default()),
             list: list.clone(),
             #[cfg(test)]
@@ -214,6 +240,71 @@ pub fn begin(owner: HWND, what: String, back: Option<bool>, plan: Plan) -> Arc<O
     op
 }
 
+// ---- what the windows show ---------------------------------------------------------------------------
+
+/// Of all operations, the same in every window.
+#[derive(Clone, Default, PartialEq)]
+struct Shown {
+    strip: Option<Strip>,
+    rows: Vec<Row>,
+}
+
+thread_local!(static SHOWN: RefCell<Shown> = RefCell::default());
+
+fn look() -> Shown {
+    let mut briefs = Vec::new();
+    let mut rows = Vec::new();
+    for op in all() {
+        let s = op.lock();
+        if s.shows() {
+            briefs.push(s.brief());
+            rows.push(words::row(&op, &s));
+        }
+    }
+    // What needs the user first, or it could be one of "a další 2".
+    rows.sort_by_key(|r| r.now != Now::Asking);
+    Shown { strip: words::strip_of(&briefs), rows }
+}
+
+/// `fm --render --progress`, and tests: an operation in the state `s` ("run:42", "prepare", "pause",
+/// "wait", "ask", "windows"), as of now.
+pub fn fake(s: &str) {
+    let (state, percent) = s.split_once(':').map_or((s, 42), |(a, b)| (a, b.parse().unwrap_or(42)));
+    const GB: u64 = 1 << 30;
+    let what = ["kopírování 312 položek", "přesun „film.mkv“", "kopírování „Dovolená 2026“", "kopírování 5 položek"][all().len() % 4];
+    let op = begin(HWND::default(), what.into(), None, Plan { kind: Some(if what.starts_with('p') { Kind::Move } else { Kind::Copy }), ..Default::default() });
+    let mut s = op.lock();
+    s.born = None;
+    s.seen = true;
+    s.place = Some("do složky Záloha".into());
+    s.phase = if state == "prepare" { Phase::Counting } else { Phase::Running };
+    let at = |of: u64| of * percent / 100;
+    s.bytes = if state == "prepare" { (0, 3 * GB + GB / 10) } else { (at(17 * GB), 17 * GB) };
+    s.items = if state == "prepare" { (0, 1240) } else { (at(312), 312) };
+    s.points = (at(10_000), 10_000);
+    s.clock.mark(Duration::ZERO, 0, 0);
+    s.clock.mark(Duration::from_secs(2 * percent), at(17 * GB), at(10_000));
+    match state {
+        "pause" => s.paused = true,
+        "wait" => s.waits = Some(("kopírování „film.mkv“".into(), 12 * GB + GB * 2 / 5)),
+        "ask" => s.asking = true,
+        "windows" => s.rights = true,
+        "cancel" => s.cancel = true,
+        _ => {}
+    }
+    drop(s);
+    SHOWN.with(|x| x.replace(look()));
+}
+
+/// The strip's words; None while there is nothing to show.
+pub fn strip() -> Option<Strip> {
+    SHOWN.with(|s| s.borrow().strip.clone())
+}
+
+pub fn any() -> bool {
+    SHOWN.with(|s| s.borrow().strip.is_some())
+}
+
 /// Hub timer: it runs only while an operation does.
 pub const TIMER: usize = 0xC7;
 
@@ -222,7 +313,21 @@ pub fn tick() {
     if ops.is_empty() {
         let _ = unsafe { KillTimer(Some(crate::win::hub()), TIMER) };
     }
+    let (new, old) = SHOWN.with(|s| {
+        let new = look();
+        (new.clone(), s.replace(new))
+    });
+    if new.strip != old.strip {
+        crate::win::for_each_app(|a| {
+            // An address being typed ends before the strip.
+            if new.strip.is_some() != old.strip.is_some() {
+                crate::win::position_edits(a);
+            }
+            a.invalidate();
+        });
+    }
     for op in &ops {
+        op.follow();
         let mut s = op.lock();
         if std::mem::take(&mut s.unseen) {
             let dir = s.plan.target.clone().or_else(|| s.plan.sources.first()?.parent().map(Path::to_path_buf));
@@ -230,6 +335,20 @@ pub fn tick() {
             let there = crate::win::windows().last().copied();
             let h = there.or_else(|| crate::win::open_window(dir.map_or(crate::app::Loc::Computer, crate::app::Loc::Folder), None, None));
             belong(op, h.unwrap_or_default());
+        }
+    }
+}
+
+impl Op {
+    /// Its questions open in the middle of the fm window, also once that has moved.
+    fn follow(&self) {
+        let (mut r, mut own) = (RECT::default(), RECT::default());
+        unsafe {
+            let w = window(self.anchor());
+            if w == self.anchor() || IsIconic(w).as_bool() || GetWindowRect(w, &mut r).is_err() || GetWindowRect(self.anchor(), &mut own).is_err() || r == own {
+                return;
+            }
+            let _ = SetWindowPos(self.anchor(), None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
 }
@@ -257,10 +376,21 @@ pub fn work<R>(op: &Arc<Op>, f: impl FnOnce(HWND) -> R) -> R {
     f(op.anchor())
 }
 
-/// It has ended (UI thread).
-pub fn end(op: &Op) {
+/// It has ended (UI thread). Returns the window it belonged to.
+pub fn end(op: &Op) -> HWND {
     op.list.lock().unwrap().retain(|o| o.id != op.id);
+    let home = window(op.anchor());
     let _ = unsafe { DestroyWindow(op.anchor()) };
+    home
+}
+
+/// What is said of it at the end, if anything: it was cancelled in fm, or it took long.
+pub fn last_word(op: &Op, r: &Report) -> Option<String> {
+    let s = op.lock();
+    if s.cancel {
+        return Some(words::cancelled_note(&op.what, s.plan.kind, !r.facts.is_empty(), !r.nuked.is_empty()));
+    }
+    (s.clock.worked() >= Duration::from_secs(10) && r.failed.is_empty() && !r.cancelled).then(|| format!("Hotovo: {}", op.what))
 }
 
 fn all() -> Vec<Arc<Op>> {

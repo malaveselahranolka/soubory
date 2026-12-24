@@ -1,7 +1,8 @@
 //! Offscreen rendering for visual checks: the real paint code into a PNG, no window and no screen
 //! capture. `fm --render out.png --path C:\x [--w 1100 --h 700 --scale 1.5 --text 1.5 --theme dark
 //! --view icons --select 0,2 --hover 3 --tabs 2 --kb --inactive --nosidebar --preview
-//! --tree Projekty,Web --pick [--ok Nahrát] --settings 1 --palette --up]`
+//! --tree Projekty,Web --pick [--ok Nahrát] --settings 1 --palette --up
+//! --progress run:42,prepare,pause,wait,ask,windows]`
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.
 //! `fm --render out.png --icons [--scale 1.25]` draws fm's own icons on light, dark and high contrast.
 //! `fm --render <dir> --brand` writes the app icon frames and the setup wizard's images (`brand.rs`).
@@ -163,6 +164,10 @@ pub fn cli(args: &[String]) -> i32 {
             b.a = "Foto".into();
             b.focus = crate::batch::TABS[at(f)];
         }
+    }
+    // File operations under way, in these states.
+    if let Some(v) = arg(args, "--progress") {
+        v.split(',').for_each(|s| crate::progress::fake(s));
     }
     crate::views::sync_columns(&mut app);
     if let Some(f) = arg(args, "--focus-row").and_then(|v| v.parse::<usize>().ok()) {

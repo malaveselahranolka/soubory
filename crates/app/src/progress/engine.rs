@@ -4,17 +4,15 @@
 //! that does not come. PDOPS_PAUSED must never be given: the data would flow on, and while the
 //! engine counts, it would give the whole operation up.
 use super::*;
+use std::cell::OnceCell;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Ole::{IOleWindow, IOleWindow_Impl};
 use windows::Win32::UI::Shell::{PropertiesSystem::*, *};
 use windows_core::{BOOL, Interface, Ref, Result, implement};
 
-/// The engine shows Windows' own progress until the user can see and stop an operation in fm.
-const ON: bool = cfg!(test);
-
 /// Makes `fo` report to the operation of this thread, unless Windows is to show it.
 pub fn watch(fo: &IFileOperation) {
-    let Some(op) = mine().filter(|o| ON && !o.lock().rights) else { return };
+    let Some(op) = mine().filter(|o| !o.lock().rights) else { return };
     {
         // No fm window is left: Windows' own window from the start.
         let mut s = op.lock();
@@ -23,7 +21,7 @@ pub fn watch(fo: &IFileOperation) {
             return;
         }
     }
-    let d: IOperationsProgressDialog = Dialog { op, native: Default::default(), above: Default::default(), said: Default::default() }.into();
+    let d: IOperationsProgressDialog = Dialog { op, native: Default::default(), above: Default::default(), said: Default::default(), taskbar: Default::default(), drawn: Default::default() }.into();
     if let Err(e) = unsafe { fo.SetProgressDialog(&d) } {
         // Windows' window shows it, as without us.
         crate::prefs::log(&format!("own progress: {e}"));
@@ -39,6 +37,8 @@ struct Dialog {
     above: Cell<bool>,
     /// What the engine has said that it must be told then: flags, action, mode, places.
     said: RefCell<(u32, SPACTION, u32, [Option<IShellItem>; 3])>,
+    taskbar: OnceCell<Option<ITaskbarList3>>,
+    drawn: Cell<Option<Instant>>,
 }
 
 impl Dialog {
@@ -91,11 +91,53 @@ impl Dialog {
         }
     }
 
+    /// The taskbar button of the fm window fills up with what was started in it: yellow while that
+    /// stands, red with a question. The calls reach another process, so they are made here and only
+    /// now and then. `ends`: without this one any more.
+    fn button(&self, now: bool, ends: bool) {
+        if !now && !ends && self.drawn.get().is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+            return;
+        }
+        let home = window(self.op.anchor());
+        let ops = self.op.list.lock().unwrap().clone();
+        let briefs: Vec<_> = ops
+            .iter()
+            .filter(|o| !(ends && o.id == self.op.id) && window(o.anchor()) == home)
+            .filter_map(|o| {
+                let s = o.lock();
+                (s.shows() && !s.rights && !s.native).then(|| s.brief())
+            })
+            .collect();
+        let strip = words::strip_of(&briefs);
+        if home.is_invalid() || strip.is_none() && self.drawn.get().is_none() {
+            return;
+        }
+        self.drawn.set(Some(Instant::now()));
+        let list = self.taskbar.get_or_init(|| unsafe { CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER) }.ok().filter(|b| unsafe { b.HrInit() }.is_ok()));
+        let Some(list) = list else { return };
+        let part = strip.as_ref().and_then(|s| s.part);
+        let state = match strip.map(|s| s.now) {
+            None => TBPF_NOPROGRESS,
+            Some(Now::Asking) => TBPF_ERROR,
+            Some(Now::Paused | Now::Waiting) => TBPF_PAUSED,
+            Some(_) if part.is_some() => TBPF_NORMAL,
+            Some(_) => TBPF_INDETERMINATE,
+        };
+        unsafe {
+            let _ = list.SetProgressState(home, state);
+            if state != TBPF_NOPROGRESS && state != TBPF_INDETERMINATE {
+                // A question while nothing is done yet is red all over.
+                let _ = list.SetProgressValue(home, (part.unwrap_or(1.0) * 400.0) as u64, 400);
+            }
+        }
+    }
+
     /// An answer to the engine, once there is one.
     fn gate(&self) -> PDOPSTATUS {
         let op = &self.op;
         let mut waited = false;
         loop {
+            self.button(false, false);
             let status = self.native().map(|d| unsafe { d.GetOperationStatus() }.unwrap_or(PDOPS_RUNNING));
             {
                 let mut s = op.lock();
@@ -148,9 +190,12 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
         if let Some(d) = self.native.borrow().as_ref() {
             let _ = unsafe { d.StopProgressDialog() };
         }
-        let mut s = self.op.lock();
-        s.clock.stop();
-        s.asking = false;
+        {
+            let mut s = self.op.lock();
+            s.clock.stop();
+            s.asking = false;
+        }
+        self.button(true, true);
         Ok(())
     }
     fn SetOperation(&self, action: SPACTION) -> Result<()> {
@@ -175,6 +220,11 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
             s.phase = Phase::Running;
         }
         if s.asking || s.phase != Phase::Running { s.clock.stop() } else { s.clock.go() }
+        // The engine asks for nothing more until it has its answer.
+        if s.asking {
+            drop(s);
+            self.button(true, false);
+        }
         Ok(())
     }
     fn UpdateProgress(&self, points: u64, points_all: u64, bytes: u64, bytes_all: u64, items: u64, items_all: u64) -> Result<()> {
