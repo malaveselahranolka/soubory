@@ -577,18 +577,13 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
     }
     let kind = if matches!(run[0], Fact::Created(_)) { Kind::Recycle } else { Kind::Move };
     let tagged = if from_bin { crate::tags::under(&asked.iter().map(|a| a.1.src.clone()).collect::<Vec<_>>()) } else { Vec::new() };
-    let r = if to_bin {
-        ops::back_to_bin(owner, asked.iter().map(|(f, item)| (item.src.clone(), if let Fact::Moved(a, _) = f { a.clone() } else { PathBuf::new() })).collect())
-    } else {
-        ops::run_back(owner, kind, asked.iter().map(|a| a.1.clone()).collect())
-    };
-    for (left, known) in [(&r.no_bin, true), (&r.bin_unknown, false)] {
-        let [first, ..] = &left[..] else { continue };
+    let items = asked.iter().map(|a| a.1.clone()).collect();
+    let r = if to_bin { ops::run_binned(owner, items) } else { ops::run_back(owner, kind, items) };
+    if let left @ [first, ..] = &r.no_bin[..] {
         let what = if left.len() == 1 { format!("„{}“", ops::name(first)) } else { ops::items(left.len()) };
-        let (goes, fits, stays) = if (2..5).contains(&left.len()) { ("nejdou", "vejdou", "zůstávají") } else { ("nejde", "vejde", "zůstává") };
-        let why_not = if known { format!("{what} odsud do koše {goes}") } else { format!("{what}: nejde zjistit, zda se do koše {fits}") };
+        let (goes, stays) = if (2..5).contains(&left.len()) { ("nejdou", "zůstávají") } else { ("nejde", "zůstává") };
         let dir = first.ancestors().skip(1).find(|d| left.iter().all(|p| p.starts_with(d))).unwrap_or(first);
-        why.push(format!("{why_not}, {stays} v „{}“", dir.display()));
+        why.push(format!("{what} odsud do koše {goes}, {stays} v „{}“", dir.display()));
     }
     for (i, (f, item)) in asked.iter().enumerate() {
         let done = r.facts.iter().find_map(|d| match d {

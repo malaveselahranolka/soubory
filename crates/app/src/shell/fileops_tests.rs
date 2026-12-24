@@ -741,14 +741,13 @@ fn undo_never_offers_to_delete_for_good_what_came_out_of_the_bin() {
     assert!(!log.lines().any(|l| l.contains("dialog: ") && (l.contains(&name) || l.contains(&ops::name(&big)))));
 }
 
-/// A folder that came out of the bin and does not fit there now stays as it is, with all that is in it,
-/// and nobody is asked. The others go.
+/// A folder that came out of the bin goes there again with all that is in it, also when the names in it
+/// are too long where it is now. One that does not fit stays as it is, and nobody is asked. The others go.
 #[test]
 fn a_folder_goes_back_into_the_bin_whole_or_not_at_all() {
     let mut b = Bench::new("wholedir");
     let far = b.p(&"x".repeat(100));
     std::fs::create_dir(&far).unwrap();
-    // The bin took it where it was, for all the long names in it.
     let tail = Path::new("Projekt").join("d".repeat(60)).join("e".repeat(60)).join("jediny.txt");
     let long = |p: PathBuf| PathBuf::from(format!(r"\\?\{}", p.display()));
     std::fs::create_dir_all(long(b.root.join(tail.parent().unwrap()))).unwrap();
@@ -759,10 +758,11 @@ fn a_folder_goes_back_into_the_bin_whole_or_not_at_all() {
     transfer(HWND::default(), bins.to_vec(), far.clone(), true, nothing_after());
     let there = |b: &Bench| [far.join(&tail), far.join(r"Projekt\a\maly.txt"), far.join("Druhy"), b.p("Velky/a/v.bin"), b.p("Velky/b.txt")].map(|p| ops::there(&p));
     assert_eq!(there(&b), [true, true, true, false, false]);
-    assert_eq!(b.undo(), format!("Vráceno jen zčásti: přesun z koše („Projekt“ odsud do koše nejde, zůstává v „{}“)", far.display()));
-    assert_eq!(there(&b), [true, true, false, false, false]);
-    b.redo();
+    assert_eq!(b.undo(), "Vráceno: přesun z koše");
+    assert_eq!(there(&b), [false; 5]);
+    assert_eq!(b.redo(), "Opakováno: přesun z koše");
     assert_eq!(there(&b), [true, true, true, false, false]);
+    assert_eq!(std::fs::read_to_string(long(far.join(&tail))).unwrap(), "jediný");
     // One with something too big in it.
     b.w("Velky/a/x.txt", "x");
     b.w("Velky/b.txt", "b");

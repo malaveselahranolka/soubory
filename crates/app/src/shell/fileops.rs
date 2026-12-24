@@ -363,7 +363,7 @@ pub fn notify_removed(p: &Path) {
     notify(p, SHCNE_RMDIR);
 }
 
-fn notify(p: &Path, event: SHCNE_ID) {
+pub(super) fn notify(p: &Path, event: SHCNE_ID) {
     let w = fsys::wide_os(p);
     unsafe { SHChangeNotify(event, SHCNF_PATHW, Some(w.as_ptr() as *const c_void), None) };
 }
