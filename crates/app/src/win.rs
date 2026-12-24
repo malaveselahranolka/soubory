@@ -1661,6 +1661,17 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 a.tab_mut().sel.select_only(n);
                 a.invalidate();
             });
+        } else if let Some(what) = step.strip_prefix("until:") {
+            // Until `ql:place`, or `pane?` without Quick Look, says WHAT: at most a minute.
+            let t = std::time::Instant::now();
+            let said = |app: &App| Some(crate::quicklook::dev("place")).filter(|s| s != "closed").unwrap_or_else(|| app.pane.dev()).contains(what);
+            while alive && !said(app) && t.elapsed().as_secs() < 60 {
+                alive = pump(5);
+            }
+            if !alive {
+                break;
+            }
+            log += &format!("until {what}: {} after {} ms\n", said(app), t.elapsed().as_millis());
         } else if step == "ql" {
             crate::quicklook::toggle(app);
         } else if let Some(what) = step.strip_prefix("ql:") {

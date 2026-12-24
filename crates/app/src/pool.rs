@@ -97,9 +97,14 @@ fn staff<J: Clone + Send + 'static, R: 'static>(sh: &Arc<Shared<J, R>>, s: &mut 
 /// Debug builds: `FM_FAKE_STUCK=<part of a file name>` makes shell work on such files hang for a
 /// minute, like a broken thumbnail provider or preview handler.
 pub fn maybe_fake_stuck(p: &Path) {
-    if cfg!(debug_assertions) && std::env::var("FM_FAKE_STUCK").is_ok_and(|v| !v.is_empty() && p.to_string_lossy().contains(&v)) {
+    if fakes_stuck(p) {
         std::thread::sleep(Duration::from_secs(60));
     }
+}
+
+/// The same for whoever hands the work on.
+pub fn fakes_stuck(p: &Path) -> bool {
+    cfg!(debug_assertions) && std::env::var("FM_FAKE_STUCK").is_ok_and(|v| !v.is_empty() && p.to_string_lossy().contains(&v))
 }
 
 fn serve<J: Clone + Send + 'static, R: 'static>(sh: &Arc<Shared<J, R>>) {

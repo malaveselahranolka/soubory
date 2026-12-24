@@ -16,9 +16,21 @@ pub struct Answer;
 
 impl Pages {
     /// Starts reading; the pages' sizes come as [`Step::Sizes`].
-    pub fn open(job: Job) -> Pages {
+    pub fn open(job: Job, _offscreen: bool) -> (Pages, Option<Step>) {
         post(job.id, job.generation, What::Page(Answer));
-        Pages
+        (Pages, None)
+    }
+
+    pub fn at_work(&self) -> bool {
+        false
+    }
+
+    pub fn stuck(&self) -> bool {
+        false
+    }
+
+    pub fn state(&self) -> &'static str {
+        ""
     }
 
     pub fn accept(&mut self, _: Answer) -> Step {

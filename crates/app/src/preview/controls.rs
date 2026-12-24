@@ -130,11 +130,11 @@ impl Preview {
         }
     }
 
-    /// `--dev-keys`: how far it is scrolled, and the parts.
+    /// `--dev-keys`: how far it is scrolled, the parts, and how far the drawing of pages is.
     pub fn dev(&self) -> String {
         let (pos, len, view) = self.flow.place();
         let parts: Vec<String> = self.parts().iter().map(|(p, r)| format!("{p:?} {:.0},{:.0} {:.0}x{:.0}", r.x, r.y, r.w, r.h)).collect();
-        format!("at {pos:.0}+{view:.0} of {len:.0}, across {:.0}, {} | {}", self.flow.across().0, self.percent().unwrap_or_default(), parts.join("; "))
+        format!("at {pos:.0}+{view:.0} of {len:.0}, across {:.0}, {} | {} | {}", self.flow.across().0, self.percent().unwrap_or_default(), parts.join("; "), self.pages.as_ref().map_or("", Pages::state))
     }
 
     /// The enlargement in percent, where it can be changed.

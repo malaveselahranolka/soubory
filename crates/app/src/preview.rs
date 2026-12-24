@@ -119,13 +119,28 @@ pub enum What {
 }
 
 /// What the owner of such an answer has the preview do.
-#[allow(dead_code)] // The stubs only ever fail.
 pub enum Step {
     Repaint,
     /// The sizes of the pages, in DIPs: they are laid out below one another.
     Sizes(Vec<(f32, f32)>),
     /// Why it cannot be shown, "" without a reason of its own. The type's next way comes.
     Failed(String),
+    /// Only online by now: no other way is tried, it would download the file.
+    Cloud,
+}
+
+impl Step {
+    /// What it makes of the content; None: nothing changes.
+    fn made(self) -> Option<Made> {
+        Some(match self {
+            Step::Repaint => return None,
+            Step::Sizes(v) => Content::Flow(Doc { pieces: v.into_iter().map(|(w, h)| Piece::Page(w, h)).collect(), ..Default::default() }),
+            Step::Failed(why) if why.is_empty() => Content::Icon,
+            Step::Failed(why) => Content::Cannot(why),
+            Step::Cloud => Content::Cloud,
+        })
+        .map(Made::from)
+    }
 }
 
 /// What can be pressed, set or scrolled in a preview, in Quick Look and in the pane.
@@ -161,13 +176,13 @@ pub enum Value {
 }
 
 const INTERNET: &str = "Soubor je z internetu, náhled se proto neotevírá. Odblokujete ho ve Vlastnostech.";
-const STUCK: &str = "Náhled neodpovídá. Soubor můžete otevřít v jeho programu.";
+pub const STUCK: &str = "Náhled neodpovídá. Soubor můžete otevřít v jeho programu.";
 /// The reason when [`hold`] refuses. It ends the attempts: they begin anew after the operation.
 pub const BUSY: &str = "Se souborem se právě pracuje.";
 /// It was renamed, moved or deleted, and nothing else is selected now.
 const GONE: &str = "Soubor tu už není.";
-const EMPTY: &str = "Soubor je prázdný.";
-const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
+pub const EMPTY: &str = "Soubor je prázdný.";
+pub const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
 
 /// A way to show what is in a file.
@@ -492,8 +507,9 @@ impl Preview {
                 Content::Media.into()
             }
             Way::Pdf => {
-                self.pages = Some(Pages::open(job));
-                Content::Loading.into()
+                let (pages, first) = Pages::open(job, offscreen);
+                self.pages = Some(pages);
+                first.and_then(Step::made).unwrap_or(Content::Loading.into())
             }
             Way::Handler => self.ask_handler(&job, offscreen).into(),
             // Offscreen renders show the final state.
@@ -538,10 +554,8 @@ impl Preview {
             What::Player(e) => self.player.as_mut().map(|p| p.accept(e)),
             What::Gone(_) | What::Back(_) | What::Plain => None,
         };
-        match step {
-            Some(Step::Sizes(v)) => self.made(Content::Flow(Doc { pieces: v.into_iter().map(|(w, h)| Piece::Page(w, h)).collect(), ..Default::default() }).into()),
-            Some(Step::Failed(why)) => self.made(if why.is_empty() { Content::Icon } else { Content::Cannot(why) }.into()),
-            Some(Step::Repaint) | None => {}
+        if let Some(m) = step.and_then(Step::made) {
+            self.made(m);
         }
     }
 
@@ -1129,6 +1143,11 @@ impl Job {
         self.newest.load(SeqCst) == self.generation
     }
 
+    /// The preview itself is gone.
+    pub fn over(&self) -> bool {
+        self.newest.load(SeqCst) == u64::MAX
+    }
+
     /// For the small preview pane, not for Quick Look.
     pub fn in_pane(&self) -> bool {
         self.max_px == 0
@@ -1257,9 +1276,14 @@ pub fn watch() -> bool {
         if let Some(j) = late.iter().find(|j| j.id == p.id && j.generation == p.generation) {
             p.made(if fsys::hung(&j.path) { cannot(NO_DRIVE) } else { Content::Stuck.into() });
         }
+        if p.pages.as_ref().is_some_and(Pages::stuck) {
+            p.made(if fsys::hung(&p.path) { cannot(NO_DRIVE) } else { Content::Stuck.into() });
+        }
+        let drawing = p.pages.as_ref().is_some_and(Pages::at_work);
+        busy |= drawing;
         busy |= p.tick();
         busy |= p.player.as_mut().is_some_and(Player::tick);
-        was != std::mem::discriminant(&p.content)
+        drawing || was != std::mem::discriminant(&p.content)
     });
     // Handlers left behind by a closed preview while they were at work.
     LEFT.with(|l| {
@@ -1429,12 +1453,19 @@ pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn job(path: PathBuf) -> Job {
+    pub fn job(path: PathBuf) -> Job {
         let entry = crate::app::tests::test_entry(&path.file_name().unwrap().to_string_lossy());
         Job { id: 1, generation: 1, path, entry, max_px: 2560, hidden: false, newest: Arc::new(AtomicU64::new(1)), way: Way::Text }
+    }
+
+    /// What the same preview shows after `j`; None: it is closed.
+    pub fn next_job(j: &Job, path: Option<PathBuf>) -> Job {
+        let generation = if path.is_some() { j.generation + 1 } else { u64::MAX };
+        j.newest.store(generation, SeqCst);
+        Job { generation, path: path.unwrap_or_default(), ..j.clone() }
     }
 
     fn pieces(m: Made) -> Vec<(Look, String)> {
