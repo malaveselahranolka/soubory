@@ -16,6 +16,8 @@ windows-core = { workspace = true }
 windows-collections = { workspace = true }
 windows-numerics = "0.3"
 rayon = { workspace = true }
+miniz_oxide = { workspace = true }
+pulldown-cmark = { workspace = true }
 fm-fs = { workspace = true }
 fm-index = { workspace = true }
 fm-dialog-shim = { path = "../dialog-shim" }

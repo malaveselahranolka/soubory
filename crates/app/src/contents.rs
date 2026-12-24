@@ -110,6 +110,12 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The text of an old Office file for the preview. A stub until the documents branch.
+#[allow(dead_code)]
+pub fn old_text(_: &crate::preview::Job) -> crate::preview::Made {
+    crate::preview::Content::Icon.into()
+}
+
 /// White space, line ends included, as single spaces: a phrase may be broken anywhere.
 fn one_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

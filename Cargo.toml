@@ -24,12 +24,16 @@ windows = { version = "0.62.2", features = [
   "Win32_UI_WindowsAndMessaging",
   "ApplicationModel_DataTransfer", "Storage", "Storage_Streams", "Foundation_Collections",
   "Foundation_Numerics", "System", "UI", "UI_Composition", "UI_Composition_Desktop", "Win32_System_WinRT", "Win32_System_WinRT_Composition",
+  # Previews: helper processes, PDF pages, video and sound.
+  "Win32_System_JobObjects", "Foundation", "Data_Pdf", "Win32_System_WinRT_Pdf", "Win32_Media", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_System_Power",
 ] }
 windows-core = "0.62.2"
 windows-collections = "0.3"
 rayon = "1.12"
 memchr = "2.8"
 unicode-normalization = "0.1.26"
+miniz_oxide = "0.9.1"
+pulldown-cmark = { version = "0.13", default-features = false }
 fm-fs = { path = "crates/fm-fs" }
 fm-index = { path = "crates/fm-index" }
 

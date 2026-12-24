@@ -12,11 +12,13 @@ const NAMES = [
   'clock-counter-clockwise', 'house', 'monitor', 'file-text', 'download-simple', 'image', 'music-notes', 'film-strip', 'cloud',
   'hard-drive', 'hard-drives', 'usb', 'network', 'desktop-tower', 'folder', 'eject', 'trash', 'file-magnifying-glass',
   // toolbar, headers, tabs, states
-  'sidebar-simple', 'arrow-left', 'arrow-right', 'dots-three', 'magnifying-glass', 'squares-four', 'list-bullets', 'columns',
+  'sidebar-simple', 'arrow-left', 'arrow-right', 'arrow-up', 'dots-three', 'magnifying-glass', 'squares-four', 'list-bullets', 'columns',
   'slideshow', 'caret-up', 'caret-down', 'caret-right', 'plus', 'x', 'push-pin', 'warning', 'folder-open', 'check',
   // file types: 16 px glyphs and the glyph inside the large page
   'file', 'file-zip', 'file-image', 'file-audio', 'file-video', 'file-code', 'disc', 'text-align-left', 'hash', 'article',
   'archive', 'table', 'presentation-chart', 'text-aa', 'brackets-curly', 'code',
+  // previews: player, zoom, turning and cropping a picture
+  'play', 'pause', 'speaker-high', 'speaker-x', 'minus', 'arrow-counter-clockwise', 'arrow-clockwise', 'crop',
 ]
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const pascal = n => n.split('-').map(p => p[0].toUpperCase() + p.slice(1)).join('')
