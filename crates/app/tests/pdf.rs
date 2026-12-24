@@ -24,6 +24,7 @@ const LONG: Duration = Duration::from_secs(300);
 const OK: u8 = 0;
 const PASSWORD: u8 = 1;
 const DAMAGED: u8 = 2;
+const ENCRYPTED: u8 = 4;
 
 struct Dir(PathBuf);
 
@@ -139,7 +140,7 @@ fn documents_that_cannot_be_opened_say_why() {
     let mut c = child();
     for (name, bytes, status) in [
         ("heslo.pdf", pdf(&[(200, 200, QUARTER)], &old), PASSWORD),
-        ("nové heslo.pdf", pdf(&[(200, 200, QUARTER)], &new), PASSWORD),
+        ("nové heslo.pdf", pdf(&[(200, 200, QUARTER)], &new), ENCRYPTED),
         ("useknutý.pdf", good[..good.len() / 2].to_vec(), DAMAGED),
         ("prázdný.pdf", Vec::new(), DAMAGED),
         ("text.pdf", b"Tohle neni PDF. ".repeat(100), DAMAGED),

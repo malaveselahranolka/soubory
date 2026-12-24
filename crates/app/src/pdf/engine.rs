@@ -27,12 +27,15 @@ use windows::{
 };
 
 pub const OK: u8 = 0;
-/// It cannot be opened without a password, or is encrypted in a way the engine does not know.
+/// It cannot be opened without a password.
 pub const PASSWORD: u8 = 1;
 /// The engine makes nothing of it.
 pub const DAMAGED: u8 = 2;
 /// The file could not be read.
 pub const UNREAD: u8 = 3;
+/// It is encrypted in a way this engine does not know: AES-256 of PDF 2.0, which Acrobat writes, or
+/// the keys of a program's own. It may even open without a password.
+pub const ENCRYPTED: u8 = 4;
 
 pub fn serve() -> i32 {
     let mut engine = None;
@@ -89,7 +92,15 @@ impl Engine {
         match (made, self.file.failed()) {
             (Ok(b), _) => (OK, b),
             (Err(_), Some(why)) => (UNREAD, why.to_le_bytes().to_vec()),
-            (Err(e), None) => (if locked(e.code()) { PASSWORD } else { DAMAGED }, e.code().0.to_le_bytes().to_vec()),
+            (Err(e), None) => {
+                let status = match e.code() {
+                    c if c == HRESULT::from_win32(ERROR_WRONG_PASSWORD.0) => PASSWORD,
+                    // The engine's own.
+                    HRESULT(c) if matches!(c as u32, 0x8004_8040 | 0x8004_8042) => ENCRYPTED,
+                    _ => DAMAGED,
+                };
+                (status, e.code().0.to_le_bytes().to_vec())
+            }
         }
     }
 
@@ -152,12 +163,6 @@ impl Engine {
             Ok(out)
         }
     }
-}
-
-/// The two of the engine's own: AES-256 of PDF 2.0, which Acrobat writes, and keys of a program's
-/// own. Such a file is whole, only not for this engine.
-fn locked(e: HRESULT) -> bool {
-    e == HRESULT::from_win32(ERROR_WRONG_PASSWORD.0) || matches!(e.0 as u32, 0x8004_8040 | 0x8004_8042)
 }
 
 /// Fetched by hand: a direct call would have every start of fm load the engine.

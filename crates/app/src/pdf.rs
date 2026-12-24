@@ -68,6 +68,13 @@ const INK: Color = rgb(0x5C5C5C);
 /// What the reading side sends back ([`What::Page`]).
 pub struct Answer(Got);
 
+#[cfg(test)]
+impl Answer {
+    pub fn locked() -> Answer {
+        Answer(Got::Locked)
+    }
+}
+
 enum Got {
     Sizes(Vec<(f32, f32)>),
     Page(Wish, Vec<u8>),
@@ -78,6 +85,8 @@ enum Got {
     /// Only in the cloud by now.
     Online,
     Failed(String),
+    /// Only its password would open it.
+    Locked,
 }
 
 /// Page `n` enlarged to `w` by `h` pixels, of which `part` (left, top, right, bottom) is drawn.
@@ -204,6 +213,7 @@ impl Pages {
             Got::Passed => self.busy = None,
             Got::Online => return Step::Cloud,
             Got::Failed(why) => return Step::Failed(why),
+            Got::Locked => return Step::Last(PASSWORD.into()),
         }
         Step::Repaint
     }
@@ -531,7 +541,7 @@ impl Reader {
                     }
                     None => nonsense(),
                 },
-                (Ok((status, b)), None) => return Some(Got::Failed(reason(status, &b))),
+                (Ok((status, b)), None) => return Some(refused(status, &b)),
                 (Err(f), _) => f,
             };
             match fault {
@@ -701,12 +711,14 @@ fn said(m: preview::Made) -> String {
 }
 
 /// Why it was not opened.
-fn reason(status: u8, payload: &[u8]) -> String {
-    match (status, payload.try_into().map(i32::from_le_bytes)) {
-        (engine::PASSWORD, _) => PASSWORD.into(),
+fn refused(status: u8, payload: &[u8]) -> Got {
+    Got::Failed(match (status, payload.try_into().map(i32::from_le_bytes)) {
+        (engine::PASSWORD, _) => return Got::Locked,
+        // The type's handler may know it.
+        (engine::ENCRYPTED, _) => PASSWORD.into(),
         (engine::UNREAD, Ok(code)) => said(preview::unread(&std::io::Error::from_raw_os_error(code))),
         _ => DAMAGED.into(),
-    }
+    })
 }
 
 // The answers of a process that reads other people's files are not trusted.
@@ -1034,9 +1046,9 @@ mod tests {
             let (_p, rx) = start(&job(d.file(name, &b)));
             assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Failed(why)) if why == want), "{name}");
         }
-        let code = |c: i32| c.to_le_bytes();
-        assert_eq!(reason(engine::PASSWORD, &code(0)), PASSWORD);
-        assert!(reason(engine::UNREAD, &code(21)).starts_with("Soubor nelze přečíst: "));
+        let why = |status, code: i32| if let Got::Failed(why) = refused(status, &code.to_le_bytes()) { why } else { String::new() };
+        assert!(matches!(refused(engine::PASSWORD, &[]), Got::Locked) && why(engine::ENCRYPTED, 0) == PASSWORD);
+        assert!(why(engine::UNREAD, 21).starts_with("Soubor nelze přečíst: "));
     }
 
     /// A drive that does not answer costs one thread, not the previews after it.

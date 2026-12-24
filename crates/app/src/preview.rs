@@ -125,6 +125,8 @@ pub enum Step {
     Sizes(Vec<(f32, f32)>),
     /// Why it cannot be shown, "" without a reason of its own. The type's next way comes.
     Failed(String),
+    /// The same, and no other way can show more: somebody else's handler would hide the reason.
+    Last(String),
     /// Only online by now: no other way is tried, it would download the file.
     Cloud,
 }
@@ -136,7 +138,7 @@ impl Step {
             Step::Repaint => return None,
             Step::Sizes(v) => Content::Flow(Doc { pieces: v.into_iter().map(|(w, h)| Piece::Page(w, h)).collect(), ..Default::default() }),
             Step::Failed(why) if why.is_empty() => Content::Icon,
-            Step::Failed(why) => Content::Cannot(why),
+            Step::Failed(why) | Step::Last(why) => Content::Cannot(why),
             Step::Cloud => Content::Cloud,
         })
         .map(Made::from)
@@ -554,6 +556,9 @@ impl Preview {
             What::Player(e) => self.player.as_mut().map(|p| p.accept(e)),
             What::Gone(_) | What::Back(_) | What::Plain => None,
         };
+        if matches!(step, Some(Step::Last(_))) {
+            self.left.clear();
+        }
         if let Some(m) = step.and_then(Step::made) {
             self.made(m);
         }
@@ -1583,6 +1588,10 @@ pub(crate) mod tests {
         let mut p = quick("není tu.pdf", 9);
         p.start();
         assert!(p.pages.is_none() && p.why().is_some_and(|w| w.starts_with("Soubor nelze přečíst: ")));
+        // Only the password would help: the handler does not get its turn.
+        (p.left, p.pages) = (vec![Way::Handler], Some(Pages::open(job("není tu.pdf".into()), true).0));
+        p.accept(Arrived { id: p.id, generation: p.generation, what: What::Page(crate::pdf::Answer::locked()) });
+        assert!(p.left.is_empty() && p.why().is_some_and(|w| w.contains("heslem")));
     }
 
     #[test]
