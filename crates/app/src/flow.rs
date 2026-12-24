@@ -498,6 +498,8 @@ impl Flow {
                 let (set, h) = dress(c, t, if p.text.is_empty() { " " } else { &p.text }, &p.spans, Font::Mono, Align::Start, false, self.view.w, (0.0, 0.0));
                 (set.into_iter().collect(), h)
             }
+            // Only parts what would be one: two blocks of code in a row.
+            Piece::Text(p) if p.look == Look::Note && p.text.is_empty() => (Vec::new(), 0.0),
             Piece::Text(p) => {
                 let inset = p.quote as f32 * 16.0 + p.level as f32 * STEP_IN;
                 let narrow = col.w < 400.0;
