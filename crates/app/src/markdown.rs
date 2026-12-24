@@ -374,6 +374,7 @@ mod tests {
         let d = read("- text\n\n  ```Rust,ignore\n  let a;\n  ```\n\n```\nlet\n```\n```js\nlet\n").unwrap();
         let Piece::Text(p) = &d.pieces[1] else { panic!() };
         assert_eq!((p.look, p.level, p.text.as_str(), &p.spans[..]), (Look::Code, 1, "let a;", &[(0..3, Ink(Class::Keyword))][..]));
+        is("```rs\r\nlet a;\r\nb\r\n```\r\nc\r\nd\r\n", &["Code |let a;\nb {let Ink(Keyword)}", "Body |c d"]);
         // Without a language, two in a row stay two, and one that is not closed goes to the end.
         is("```\nlet\n```\n```js\nlet\n", &["Code |let", "Note |", "Code |let {let Ink(Keyword)}"]);
         is("---\na: 1\n---\nb", &["Code |a: 1 {a Ink(Key)} {1 Ink(Number)}", "Body |b"]);
