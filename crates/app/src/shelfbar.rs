@@ -28,7 +28,15 @@ pub fn wanted(app: &App) -> bool {
     app.pick.is_none() && shelf::count() > 0
 }
 
-/// „Polička: 7 položek“ and „faktura.pdf, smlouva.docx a další 5“.
+/// „Polička: 7 položek“; the bar and what a screen reader says when their number changes.
+pub fn count_text() -> String {
+    match shelf::count() {
+        0 => "Polička je prázdná".into(),
+        n => format!("Polička: {}", items_text(n)),
+    }
+}
+
+/// That and „faktura.pdf, smlouva.docx a další 5“.
 fn texts() -> (String, String) {
     let paths = shelf::paths();
     let n = paths.len();
@@ -36,7 +44,7 @@ fn texts() -> (String, String) {
     let k = if n <= 3 { n } else { 2 };
     let names: Vec<String> = paths[..k].iter().map(|p| crate::fsys::display_name(p)).collect();
     let rest = if n > k { format!(" a další {}", n - k) } else { String::new() };
-    (format!("Polička: {}", items_text(n)), names.join(", ") + &rest)
+    (count_text(), names.join(", ") + &rest)
 }
 
 /// Both together, for screen readers.

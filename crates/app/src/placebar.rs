@@ -123,10 +123,12 @@ pub fn draw_button(app: &App, c: &mut Canvas, t: &Theme, h: Hit, r: Rect, label:
     if t.glass.is_none() {
         c.round_stroke(r, 6.0, t.edge, 0.0);
     }
-    let ink = match (on, t.mode == Mode::HighContrast && app.hover == h) {
-        (true, true) => t.on_accent,
-        (true, false) => t.ink,
-        (false, _) => t.ink3,
+    // High contrast has one colour for text and the system's own for what is off.
+    let ink = match (on, t.mode == Mode::HighContrast) {
+        (true, true) if app.hover == h => t.on_accent,
+        (true, _) => t.ink,
+        (false, true) => t.ink4,
+        (false, false) => t.ink3,
     };
     c.text(label, r, Font::Small, ink, Align::Center);
 }

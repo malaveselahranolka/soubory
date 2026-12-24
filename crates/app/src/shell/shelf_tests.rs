@@ -113,7 +113,7 @@ fn what_the_shelf_takes_and_says() {
         b.w(&format!("a/{i}.txt"), "x");
     }
     std::fs::create_dir_all(b.p("a/S")).unwrap();
-    let mut add = |app: &mut App, v: &[PathBuf]| {
+    let add = |app: &mut App, v: &[PathBuf]| {
         shelf::add(app, v.to_vec(), v.len());
         app.status_note.take().map(|n| (n.text, n.bad)).unwrap()
     };
