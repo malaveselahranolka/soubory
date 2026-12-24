@@ -19,7 +19,6 @@ mod columns;
 mod defaultfm;
 mod devices;
 mod devlist;
-#[allow(dead_code)] // A stub, not all of it used yet.
 mod docread;
 mod droptarget;
 mod focus;
@@ -100,6 +99,8 @@ mod viewstore;
 mod views;
 mod walk;
 mod win;
+mod xml;
+mod zip;
 
 fn main() {
     win::trace("main");

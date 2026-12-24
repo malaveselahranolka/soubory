@@ -227,7 +227,7 @@ fn strip_xml(xml: &str, out: &mut String) {
     unescape(rest, out);
 }
 
-fn unescape(s: &str, out: &mut String) {
+pub fn unescape(s: &str, out: &mut String) {
     let mut rest = s;
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
