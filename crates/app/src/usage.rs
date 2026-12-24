@@ -624,6 +624,7 @@ fn indexed(ask: &Ask, s: &Shared, mut base: Usage) {
         let mut all = TOTALS.lock().unwrap();
         all.retain(|_, t| t.fresh());
         all.insert(next.to_lowercase(), total.clone());
+        forget_in_time();
         drop(all);
         got.add(next.to_lowercase(), total);
     }
@@ -648,6 +649,25 @@ impl Total {
 
 /// Measured skipped folders, by path in lower case.
 static TOTALS: Mutex<std::collections::BTreeMap<String, Arc<Total>>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// Frees them when they are too old to be used; the ids of millions of files take much memory.
+/// Called with the list locked.
+fn forget_in_time() {
+    static WAITS: AtomicBool = AtomicBool::new(false);
+    if WAITS.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            std::thread::sleep(REMEMBER / 10);
+            let mut all = TOTALS.lock().unwrap();
+            all.retain(|_, t| t.fresh());
+            if all.is_empty() {
+                return WAITS.store(false, Ordering::Relaxed);
+            }
+        }
+    });
+}
 
 /// Those on the drive of `dir` that are still there.
 fn remembered(dir: &Path) -> Vec<(String, Arc<Total>)> {
