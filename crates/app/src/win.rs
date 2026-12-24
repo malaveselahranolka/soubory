@@ -803,6 +803,13 @@ pub fn alert(app: &App, text: &str) {
     }
 }
 
+/// A longer answer to a question, to be read in peace.
+pub fn tell(app: &App, text: &str) {
+    unsafe {
+        MessageBoxW(Some(app.hwnd), &HSTRING::from(text), w!("Soubory"), MB_ICONINFORMATION);
+    }
+}
+
 /// Yes or no; No is the default.
 pub fn confirm(app: &App, text: &str) -> bool {
     unsafe { MessageBoxW(Some(app.hwnd), &HSTRING::from(text), w!("Soubory"), MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES }
@@ -1063,7 +1070,7 @@ pub fn leave_drive(root: &str) {
 
 /// Sidebars, "Tento počítač" and tabs on drives that went away, in every window.
 fn follow_drives(left: impl Fn(&Path) -> bool) {
-    let gone = |loc: &Loc| loc.folder().is_some_and(&left);
+    let gone = |loc: &Loc| loc.dir_shown().is_some_and(&left);
     for_each_app(|a| {
         crate::sidebar::rebuild(a);
         crate::placebar::drives_changed(a);
@@ -1330,7 +1337,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 // The drives' fill bars follow what the operation wrote or freed.
                 for_each_app(|a| {
                     crate::sidebar::refresh_usage(&mut a.side_rows);
-                    let here = a.tab().loc.folder().map(Path::to_path_buf);
+                    let here = a.tab().loc.dir_shown().map(Path::to_path_buf);
                     crate::facts::ask(a, here.into_iter().collect());
                     crate::tree::refresh(a);
                     a.invalidate();
@@ -1351,7 +1358,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 }
 
 /// Test hooks for scripts/dev (no synthesized input): --dev-select N, --dev-rename,
-/// --dev-search TEXT, --dev-goto, --dev-view icons|list|columns|gallery.
+/// --dev-search TEXT, --dev-goto, --dev-usage, --dev-view icons|list|columns|gallery.
 fn dev_flags(app: &mut App) {
     let args: Vec<String> = std::env::args().collect();
     let val = |k: &str| {
@@ -1387,6 +1394,9 @@ fn dev_flags(app: &mut App) {
     if let Some(y) = val("--dev-scroll").and_then(|v| v.parse::<f32>().ok()) {
         app.tab_mut().scroll = y;
         app.clamp_scroll();
+    }
+    if args.iter().any(|a| a == "--dev-usage") {
+        crate::usage::toggle(app);
     }
     if let Some(p) = val("--dev-settings").and_then(|v| v.parse::<usize>().ok()) {
         crate::settings::open(app);

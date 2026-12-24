@@ -75,12 +75,15 @@ fn gone(p: &Path) -> bool {
 pub enum Above {
     Search,
     Place,
+    Usage,
 }
 
 /// What fills it now. Layout, painting, clicks and screen readers all ask here (Tab goes by what
 /// they laid out and drew); for one more bar the compiler names every place to fill in.
 pub fn above(app: &App) -> Option<Above> {
-    if crate::search::on(app.tab()) {
+    if matches!(app.tab().loc, Loc::Usage { .. }) {
+        Some(Above::Usage)
+    } else if crate::search::on(app.tab()) {
         Some(Above::Search)
     } else {
         (!acts(app).is_empty()).then_some(Above::Place)
@@ -102,26 +105,30 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     for (k, (a, label)) in acts(app).into_iter().enumerate() {
         let r = Rect::new(x, bar.cy() - 12.0, c.measure(label, Font::Small) + 24.0, 24.0);
         x = r.r() + 8.0;
-        let on = enabled(app, a);
-        let hot = on && app.hover == Hit::Scope(k);
-        if t.glass.is_some() {
-            crate::paint::glass_button(c, t, r, hot, app.pressed == Hit::Scope(k));
-        } else if hot {
-            c.round(r, 6.0, if t.mode == Mode::HighContrast { t.accent } else { t.hover });
-        }
-        if t.glass.is_none() {
-            c.round_stroke(r, 6.0, t.edge, 0.0);
-        }
-        let ink = match (on, t.mode == Mode::HighContrast && app.hover == Hit::Scope(k)) {
-            (true, true) => t.on_accent,
-            (true, false) => t.ink,
-            (false, _) => t.ink3,
-        };
-        c.text(label, r, Font::Small, ink, Align::Center);
+        draw_button(app, c, t, k, r, label, enabled(app, a));
         rects.push(r);
     }
     *app.scope_rects.borrow_mut() = rects;
     c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
+}
+
+/// Button `k` of the bar above the list.
+pub fn draw_button(app: &App, c: &mut Canvas, t: &Theme, k: usize, r: Rect, label: &str, on: bool) {
+    let hot = on && app.hover == Hit::Scope(k);
+    if t.glass.is_some() {
+        crate::paint::glass_button(c, t, r, hot, app.pressed == Hit::Scope(k));
+    } else if hot {
+        c.round(r, 6.0, if t.mode == Mode::HighContrast { t.accent } else { t.hover });
+    }
+    if t.glass.is_none() {
+        c.round_stroke(r, 6.0, t.edge, 0.0);
+    }
+    let ink = match (on, t.mode == Mode::HighContrast && app.hover == Hit::Scope(k)) {
+        (true, true) => t.on_accent,
+        (true, false) => t.ink,
+        (false, _) => t.ink3,
+    };
+    c.text(label, r, Font::Small, ink, Align::Center);
 }
 
 pub fn click(app: &mut App, k: usize) {

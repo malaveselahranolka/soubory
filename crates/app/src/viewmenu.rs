@@ -15,8 +15,8 @@ const VIEWS: [(&str, View); 5] = [
 ];
 
 /// C_SORT0 + the place here.
-const SORTS: [SortKey; 10] =
-    [SortKey::Name, SortKey::Modified, SortKey::Created, SortKey::Size, SortKey::Kind, SortKey::Ext, SortKey::Tags, SortKey::Location, SortKey::Opened, SortKey::Free];
+const SORTS: [SortKey; 11] =
+    [SortKey::Name, SortKey::Modified, SortKey::Created, SortKey::Size, SortKey::Kind, SortKey::Ext, SortKey::Tags, SortKey::Location, SortKey::Opened, SortKey::Free, SortKey::Share];
 
 pub const C_VIEW_ALL: u32 = OWN + 85;
 pub const C_VIEW_RESET: u32 = OWN + 86;

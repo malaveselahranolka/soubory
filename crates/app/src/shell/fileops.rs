@@ -72,12 +72,16 @@ pub fn delete(app: &mut App, permanent: bool) {
     if paths.is_empty()
         || !matches!(
             app.tab().loc,
-            Loc::Folder(_) | Loc::Search { .. } | Loc::Recents | Loc::Tag(_)
+            Loc::Folder(_) | Loc::Search { .. } | Loc::Recents | Loc::Tag(_) | Loc::Usage { .. }
         )
     {
         return;
     }
-    if !permanent && app.prefs.ask_delete {
+    if let Some(q) = crate::usage::hidden_question(app).filter(|_| !permanent) {
+        if !crate::win::confirm(app, &q) {
+            return;
+        }
+    } else if !permanent && app.prefs.ask_delete {
         if !sure(app, &paths) {
             return;
         }
@@ -87,7 +91,8 @@ pub fn delete(app: &mut App, permanent: bool) {
     let next_name = next
         .and_then(|i| app.tab().entries.get(i))
         .map(|e| e.name.clone());
-    discard(app.hwnd, paths, permanent, nothing_after());
+    let after = if matches!(app.tab().loc, Loc::Usage { .. }) && !permanent { crate::usage::after_recycling() } else { nothing_after() };
+    discard(app.hwnd, paths, permanent, after);
     if let Some(n) = next_name {
         app.tab_mut().sel.clear();
         if let Some(i) = app.tab().entries.iter().position(|e| e.name == n) {

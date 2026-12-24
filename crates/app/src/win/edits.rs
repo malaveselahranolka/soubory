@@ -582,6 +582,9 @@ pub fn begin_rename(app: &mut App) {
     else {
         return;
     };
+    if t.bin_row(i) {
+        return;
+    }
     let e = &t.entries[i];
     let name = match crate::shellns::edit_name(app, i) {
         Some(n) => n,
@@ -719,6 +722,9 @@ fn renamed(app: &mut App, old: &Path, name: &str, r: std::result::Result<(), Str
     }
     if matches!(app.tab().loc, Loc::Search { .. }) {
         crate::search::after_rename(app, old, name);
+    }
+    if matches!(app.tab().loc, Loc::Usage { .. }) {
+        crate::usage::after_rename(app, old, name);
     }
     app.invalidate();
 }

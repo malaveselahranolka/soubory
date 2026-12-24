@@ -33,6 +33,8 @@ pub enum Loc {
         id: crate::shellns::ShellId,
         name: String,
     },
+    /// What takes up space in `dir` (usage.rs); `files`: the biggest files instead of its children.
+    Usage { dir: PathBuf, files: bool },
 }
 
 impl Loc {
@@ -50,6 +52,7 @@ impl Loc {
             Loc::Tag(i) => crate::theme::TAGS[*i].1.into(),
             Loc::Search { text, .. } => format!("Hledání „{text}“"),
             Loc::Shell { name, .. } => name.clone(),
+            Loc::Usage { dir, .. } => crate::usage::title(dir),
         }
     }
 }
@@ -134,7 +137,6 @@ impl Step {
 pub struct Tab {
     /// Its own number in this run of fm, also in another window: work that comes back later finds
     /// its tab by it, because a place can be open twice.
-    #[allow(dead_code)] // until two panes or the space overview ask for it
     pub id: u64,
     pub loc: Loc,
     pub entries: Vec<Entry>,
@@ -208,6 +210,8 @@ pub struct Tab {
     pub pending_order: Option<(crate::listsort::Order, Vec<groups::Group>)>,
     /// Number of the last sort off the UI thread whose result this list shows.
     pub sorted_no: u64,
+    /// What takes up space here (Loc::Usage).
+    pub usage: crate::usage::State,
 }
 
 /// A folder listing on its way. `id` 0: made before the window existed, never answered.
@@ -224,6 +228,7 @@ fn list_key(loc: &Loc) -> Option<PathBuf> {
         Loc::Folder(p) => Some(p.clone()),
         Loc::Recents => Some("::recents".into()),
         Loc::Tag(i) => Some(format!("::tag{i}").into()),
+        Loc::Usage { dir, files } => Some(crate::usage::key(dir, *files)),
         _ => None,
     }
 }
@@ -276,6 +281,7 @@ impl Tab {
             find: Default::default(),
             pending_order: None,
             sorted_no: 0,
+            usage: Default::default(),
         }
     }
     pub fn dir(&self) -> PathBuf {
@@ -288,6 +294,7 @@ impl Tab {
         self.sel
             .indices()
             .into_iter()
+            .filter(|&i| !self.bin_row(i))
             .map(|i| self.path_of(i))
             .collect()
     }
@@ -789,6 +796,7 @@ impl App {
         if let Some(p) = self.tab().loc.folder() {
             fsys::retry(p);
         }
+        crate::usage::ask_again(self);
         fsys::recheck_names();
         crate::views::refresh_columns(self);
     }
@@ -827,6 +835,10 @@ impl App {
             t.pending_select = select.map(str::to_string);
             t.pending_list = None;
             crate::shellns::start_list(self);
+            return;
+        }
+        // Its rows come from a worker as a whole; the rest is as with any list.
+        if matches!(self.tab().loc, Loc::Usage { .. }) && self.tab().pending_list.is_none() && !crate::usage::list(self, select) {
             return;
         }
         let show_hidden = self.prefs.show_hidden;
@@ -924,7 +936,7 @@ impl App {
         t.since = None;
         t.resort_pending = false;
         let res: std::io::Result<Vec<Entry>> = match &t.loc {
-            Loc::Folder(_) | Loc::Recents | Loc::Tag(_) => listed.unwrap(),
+            Loc::Folder(_) | Loc::Recents | Loc::Tag(_) | Loc::Usage { .. } => listed.unwrap(),
             Loc::Computer => Ok(fsys::volumes()
                 .into_iter()
                 .inspect(|v| {
@@ -958,7 +970,7 @@ impl App {
                     v.retain(|e| crate::pick::shows(f, e));
                 }
                 // Drives carry their capacity, not an indexed size.
-                if !matches!(t.loc, Loc::Computer) {
+                if !matches!(t.loc, Loc::Computer | Loc::Usage { .. }) {
                     crate::search::known_sizes(&mut v, &t.dir());
                 }
                 if ready.is_none() {
@@ -1155,7 +1167,7 @@ impl App {
 
     /// Whether there is something above this place (what [`Self::up`] would do).
     pub fn can_up(&self) -> bool {
-        matches!(self.tab().loc, Loc::Folder(_) | Loc::Shell { .. } | Loc::Search { scope: Some(_), .. })
+        matches!(self.tab().loc, Loc::Folder(_) | Loc::Shell { .. } | Loc::Search { scope: Some(_), .. } | Loc::Usage { .. })
     }
 
     pub fn up(&mut self) {
@@ -1168,6 +1180,16 @@ impl App {
                 }
                 None => {
                     let label = fsys::display_name(p);
+                    self.go_select(Loc::Computer, Some(label));
+                }
+            },
+            Loc::Usage { dir, .. } => match fsys::parent(dir) {
+                Some(parent) => {
+                    let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+                    self.go_select(Loc::Usage { dir: parent, files: false }, name);
+                }
+                None => {
+                    let label = fsys::display_name(dir);
                     self.go_select(Loc::Computer, Some(label));
                 }
             },
@@ -1265,7 +1287,7 @@ impl App {
         if crate::search::keeps(t) && !t.stale {
             crate::search::show_walk(self);
             self.flush_deferred();
-        } else if t.stale || matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Tag(_)) || self.groups_by_tags() {
+        } else if t.stale || matches!(t.loc, Loc::Folder(_) | Loc::Search { .. } | Loc::Tag(_) | Loc::Usage { .. }) || self.groups_by_tags() {
             // A tab that was closed or left while it was listed knows its item by name.
             let sel = self.tab_mut().pending_select.take();
             self.reload(sel.as_deref());
@@ -1801,7 +1823,7 @@ pub fn roots_answered(app: &mut App) {
     let cur = app.cur;
     for k in 0..app.tabs.len() {
         let t = &mut app.tabs[k];
-        let Some(p) = t.loc.folder() else { continue };
+        let Some(p) = t.loc.dir_shown() else { continue };
         let (dead, hung) = (fsys::dead(p), fsys::hung(p));
         let silent = describe_io(&std::io::Error::from_raw_os_error(1460));
         if t.waiting && dead {
@@ -1823,7 +1845,7 @@ const SLOW: &str = "Síťová místa a zařízení mohou chvíli trvat.";
 /// What an empty view says while its listing runs: a disk that spins up or a server that does not
 /// answer is named once it takes long. (title, hint)
 pub fn waiting_text(t: &Tab) -> (&'static str, &'static str) {
-    let Some(p) = t.loc.folder() else {
+    let Some(p) = t.loc.dir_shown() else {
         let far = matches!(&t.loc, Loc::Shell { id, .. } if !crate::shellns::is_recycle_bin(id) && crate::shellns::archive_of(id).is_none());
         return ("Načítání…", if far { SLOW } else { "" });
     };

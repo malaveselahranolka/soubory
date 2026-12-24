@@ -247,6 +247,7 @@ fn pill(app: &App, k: usize) -> Option<(String, Option<bool>, bool)> {
             _ => (format!("Hledat: {name}"), Some(on), true),
         }),
         Above::Place => crate::placebar::labels(app).get(k).map(|b| (b.0.to_string(), None, b.1)),
+        Above::Usage => crate::usage::labels(app).get(k).filter(|_| k < app.scope_rects.borrow().len()).map(|p| (p.0.to_string(), p.1, true)),
     }
 }
 
@@ -531,7 +532,7 @@ fn twig(app: &App, k: usize) -> Option<crate::tree::Twig> {
 
 fn place_selected(app: &App, k: usize) -> bool {
     match app.side_rows.get(k) {
-        Some(Row::Item { loc, .. }) => &app.tab().loc == loc,
+        Some(Row::Item { loc, .. }) => app.tab().loc.shows(loc),
         Some(Row::Tag(i)) => app.tab().loc == crate::app::Loc::Tag(*i),
         _ => false,
     }
@@ -808,6 +809,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Scope, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Scope, UIA_NamePropertyId) => VARIANT::from(match crate::placebar::above(app) {
                 Some(Above::Search) => "Kde hledat",
+                Some(Above::Usage) => "Co zabírá místo",
                 Some(Above::Place) | None => "Místo",
             }),
             (Kind::Headers, UIA_ControlTypePropertyId) => control(UIA_HeaderControlTypeId),
@@ -886,6 +888,9 @@ fn scroll_bar(app: &App, k: &Kind, vertical: bool) -> Option<crate::scroll::Bar>
 /// "Dokument PDF, 48,0 kB, změněno Dnes 4:35" (what a reader adds after the name).
 fn describe(app: &App, e: &crate::fsys::Entry) -> String {
     let mut parts = vec![crate::fsys::kind_name(e)];
+    if matches!(app.tab().loc, crate::app::Loc::Usage { .. }) {
+        return format!("{}, {}", parts[0], crate::usage::describe(app.tab(), e));
+    }
     if e.size_known() {
         parts.push(crate::fsys::format_size(e.size));
     }

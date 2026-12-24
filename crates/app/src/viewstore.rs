@@ -164,6 +164,7 @@ impl Store {
         match kind {
             // Relevance order; how one search was shown says nothing about folders.
             Kind::Search => Look { view: View::List, group: GroupKey::None, sort: SortKey::Name, asc: true, cols: Vec::new(), ..base },
+            Kind::Usage => Look { view: View::List, group: GroupKey::None, group_asc: None, sort: SortKey::Size, asc: false, cols: Vec::new(), ..base },
             Kind::Computer => Look { view: View::Tiles, group: GroupKey::None, sort: SortKey::Name, asc: true, cols: Vec::new(), ..base },
             Kind::Recents => Look { sort: SortKey::Opened, asc: false, cols: Vec::new(), ..base },
             _ if self.all.is_some() => base,
@@ -189,6 +190,7 @@ enum Kind {
     Search,
     Computer,
     Recents,
+    Usage,
     Other,
 }
 
@@ -293,6 +295,7 @@ fn key(loc: &Loc) -> (String, Kind) {
         Loc::Recents => (":recents".into(), Kind::Recents),
         Loc::Tag(i) => (format!(":tag{i}"), Kind::Other),
         Loc::Search { .. } => (":search".into(), Kind::Search),
+        Loc::Usage { .. } => (":usage".into(), Kind::Usage),
         // The ID list itself may be long; a phone's folder is told apart by its hash.
         Loc::Shell { id, .. } => (format!(":shell{:016x}", id.0.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))), if crate::shellns::is_recycle_bin(id) { Kind::Bin } else { Kind::Other }),
     }
@@ -327,6 +330,10 @@ pub fn own_order(dir: &Path) -> Option<(SortKey, bool)> {
 /// The newest item is on top here, even above folders (which are otherwise first): an old folder
 /// is not what people come for. Stažené has folders first inside each group of dates.
 pub fn newest_first(loc: &Loc, by: (SortKey, bool), grouped: bool) -> bool {
+    // Folders and files together, by what they take.
+    if matches!(loc, Loc::Usage { .. }) && matches!(by.0, SortKey::Size | SortKey::Share) {
+        return true;
+    }
     by == (SortKey::Modified, false)
         && match key(loc).1 {
             Kind::Shots | Kind::Bin => true,
@@ -337,7 +344,8 @@ pub fn newest_first(loc: &Loc, by: (SortKey, bool), grouped: bool) -> bool {
 
 /// The user changed how the current place is shown.
 pub fn record(app: &App) {
-    if app.pick.is_some() {
+    // An overview always opens the same way.
+    if app.pick.is_some() || matches!(app.tab().loc, Loc::Usage { .. }) {
         return;
     }
     let t = app.tab();

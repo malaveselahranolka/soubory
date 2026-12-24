@@ -2,6 +2,7 @@
 //! capture. `fm --render out.png --path C:\x [--w 1100 --h 700 --scale 1.5 --text 1.5 --theme dark
 //! --view icons --select 0,2 --hover 3 --tabs 2 --kb --inactive --nosidebar --preview
 //! --tree Projekty,Web --pick [--ok Nahrát] --settings 1 --palette --up]`
+//! `--usage C:\x [--usage-files]` or `--usage-demo folders|files|measuring`: what takes up space.
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.
 //! `fm --render out.png --icons [--scale 1.25]` draws fm's own icons on light, dark and high contrast.
 //! `fm --render <dir> --brand` writes the app icon frames and the setup wizard's images (`brand.rs`).
@@ -63,6 +64,14 @@ pub fn cli(args: &[String]) -> i32 {
     app.offscreen = true;
     if app.tab().loading || matches!(app.tab().loc, Loc::Shell { .. }) {
         app.reload(None);
+    }
+    // What takes up space in a folder of the disk, or fixed numbers (`--usage-demo
+    // folders|files|measuring`).
+    if let Some(p) = arg(args, "--usage") {
+        app.go(Loc::Usage { dir: PathBuf::from(p), files: args.iter().any(|a| a == "--usage-files") });
+    }
+    if let Some(stage) = arg(args, "--usage-demo") {
+        crate::usage::demo(&mut app, stage);
     }
     app.w = w;
     app.h = h;

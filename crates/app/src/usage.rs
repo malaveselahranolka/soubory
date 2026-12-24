@@ -1,0 +1,1743 @@
+//! "Co zabírá místo": the direct children of a drive or folder with everything below them, the
+//! biggest first, or the biggest files anywhere below. The numbers come from the index; folders it
+//! leaves out (node_modules, WinSxS) and places it does not cover (USB sticks, network folders) are
+//! walked here. A worker measures and hands over whole states of the overview ([`News`]); the tab
+//! shows the newest one as an ordinary list through `App::reload`.
+use crate::app::{App, Loc, Tab};
+use crate::fsys::{self, Entry};
+use crate::geom::Rect;
+use crate::gfx::{Align, Canvas, Font};
+use crate::overlay::LINK;
+use crate::search::thousands;
+use crate::theme::{Color, Mode, Theme};
+use fm_index::usage::{Big, Counting, Sum, Usage, sort_big};
+use fm_index::win::service::{Answer, Service};
+use fm_index::win::walker::{DirEntryRef, DirSource, RootInfo, WalkBatch, WalkOptions, Win32DirSource, walk_with_source_streaming};
+use fm_index::{CancelToken, Index};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, HANDLE};
+use windows::Win32::Storage::FileSystem::*;
+use windows::core::PCWSTR;
+
+/// The biggest files shown.
+const TOP: usize = 200;
+/// The index is asked again at most this often: something on the disk changes all the time.
+const REFRESH: Duration = Duration::from_secs(5);
+/// A walk repaints the list at most this often.
+const SEND_EVERY: Duration = Duration::from_secs(1);
+/// A walk that got no further for this long: the bar says that the disk does not answer.
+const SILENT: Duration = Duration::from_secs(5);
+/// What a skipped folder held is believed for this long (nothing reports changes in it).
+const REMEMBER: Duration = Duration::from_secs(600);
+
+// ---- what a tab knows -----------------------------------------------------------------------------
+
+/// A tab's overview. Empty in every other place.
+#[derive(Default)]
+pub struct State {
+    job: Option<Job>,
+    news: Option<News>,
+    /// What the rows are about, by path.
+    marks: HashMap<PathBuf, (Is, Sum)>,
+    /// The user ended the measuring: only F5 starts it again.
+    stopped: bool,
+    /// When the last question to the index began or ended.
+    asked: Option<Instant>,
+    /// fm changed something itself: the next look at the index does not wait for [`REFRESH`].
+    due: bool,
+    /// When a place without live updates was measured, "14:05".
+    at: Option<String>,
+    /// [`demo`]: taken on the drive, whatever the real one says.
+    taken: Option<u64>,
+}
+
+/// The worker under way. Dropped (left, closed, stopped, measured again), it ends.
+struct Job {
+    s: Arc<Shared>,
+    /// The window its news goes to; the tab may have moved to another one.
+    hwnd: isize,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.s.stop.store(true, Ordering::Relaxed);
+        self.s.token.cancel();
+    }
+}
+
+struct Shared {
+    slot: Mutex<Slot>,
+    stop: AtomicBool,
+    token: CancelToken,
+    /// Something changed: the index is asked again between two folders.
+    again: AtomicBool,
+}
+
+/// The newest state not shown yet, and the way to the window, which is there once the last one was
+/// shown: a slow window skips states instead of falling behind.
+#[derive(Default)]
+struct Slot {
+    news: Option<News>,
+    way: Option<crate::bg::Reply<()>>,
+}
+
+impl Shared {
+    fn slot(&self) -> MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn send(&self, n: News) {
+        let mut s = self.slot();
+        s.news = Some(n);
+        if let Some(w) = s.way.take() {
+            w.send(());
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+/// A whole state of the overview.
+#[derive(Clone, Default)]
+struct News {
+    lines: Vec<Line>,
+    big: Vec<Big>,
+    phase: Phase,
+    /// The disk has not answered for a while.
+    silent: bool,
+    /// Folders that refused access, and whether the one with the restore points is among them.
+    denied: usize,
+    restore: bool,
+    /// Skipped folders not measured.
+    left: usize,
+    /// From the index, which follows changes.
+    live: bool,
+    /// The folder did not open (a Windows error).
+    error: Option<i32>,
+    /// The worker has nothing more to say.
+    done: bool,
+}
+
+#[derive(Clone, Default, PartialEq)]
+enum Phase {
+    #[default]
+    Idle,
+    /// The first walk of the index is not over.
+    Indexing,
+    Skipped { done: usize, of: usize },
+    Walk { at: String, seen: usize },
+}
+
+#[derive(Clone)]
+struct Line {
+    e: Entry,
+    sum: Sum,
+    is: Is,
+}
+
+/// How much is known about a row.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Is {
+    Known,
+    Measuring,
+    /// Something below it was not measured or refused access.
+    AtLeast,
+    Denied,
+    Link,
+    /// Empty, or a folder that refused access: the index cannot tell yet.
+    Unsure,
+}
+
+impl Loc {
+    /// The folder on show: opened, or measured here.
+    pub fn dir_shown(&self) -> Option<&Path> {
+        match self {
+            Loc::Usage { dir, .. } => Some(dir),
+            l => l.folder(),
+        }
+    }
+
+    /// The sidebar's `place` is what is on show: the place itself, or an overview of it.
+    pub fn shows(&self, place: &Loc) -> bool {
+        self == place || matches!((self, place), (Loc::Usage { dir, .. }, Loc::Folder(p)) if dir == p)
+    }
+}
+
+impl Loc {
+    /// The folder `p` the way this place shows folders: opened, or measured.
+    pub fn alike(&self, p: PathBuf) -> Loc {
+        if matches!(self, Loc::Usage { .. }) { Loc::Usage { dir: p, files: false } } else { Loc::Folder(p) }
+    }
+}
+
+impl Tab {
+    /// Row `i` stands for the Bin, not for the folder its files are in: nothing may touch that.
+    pub fn bin_row(&self, i: usize) -> bool {
+        matches!(self.loc, Loc::Usage { .. }) && self.entries.get(i).is_some_and(|e| e.shell.is_some())
+    }
+
+    /// Where a row of an overview leads: folders to their own overviews; links and folders that
+    /// refused access to the ordinary view, which says what is wrong.
+    pub fn usage_of(&self, i: usize) -> Option<Loc> {
+        let (Loc::Usage { .. }, Some(e)) = (&self.loc, self.entries.get(i).filter(|e| e.is_dir)) else { return None };
+        if let Some(id) = &e.shell {
+            return Some(Loc::Shell { id: id.clone(), name: "Koš".into() });
+        }
+        let plain = e.attrs & LINK != 0 || mark(self, e).0 == Is::Denied;
+        Some(if plain { Loc::Folder(self.path_of(i)) } else { self.loc.alike(self.path_of(i)) })
+    }
+}
+
+/// `Tab::loaded_dir` of an overview; no real path.
+pub fn key(dir: &Path, files: bool) -> PathBuf {
+    format!("::usage{}|{}", files as u8, dir.display()).into()
+}
+
+pub fn title(dir: &Path) -> String {
+    format!("{} – co zabírá místo", fsys::display_name(dir))
+}
+
+fn place(t: &Tab) -> Option<(PathBuf, bool)> {
+    match &t.loc {
+        Loc::Usage { dir, files } => Some((dir.clone(), *files)),
+        _ => None,
+    }
+}
+
+/// `App::reload` of an overview. True: its rows are in `Tab::pending_list`. False: they are on
+/// their way, or shown already.
+pub fn list(app: &mut App, select: Option<&str>) -> bool {
+    let Some((dir, files)) = place(app.tab()) else { return true };
+    let key = key(&dir, files);
+    rehook(app);
+    let u = &app.tab().usage;
+    if let Some(n) = &u.news {
+        let rows = match n.error {
+            Some(c) => Err(std::io::Error::from_raw_os_error(c)),
+            None => Ok(entries(n, files)),
+        };
+        let old = n.live && u.job.is_none() && u.asked.is_some_and(|a| a.elapsed() > REFRESH);
+        app.tab_mut().pending_list = Some((key, rows));
+        if old && !app.offscreen && !app.hwnd.is_invalid() {
+            start(app);
+        }
+        return true;
+    }
+    app.mark_dir_loading(&key, select);
+    // Without a window yet: listed again once there is one.
+    let early = app.hwnd.is_invalid() && !app.offscreen && !crate::win::hub().is_invalid();
+    if u_idle(app) && !early {
+        start(app);
+    }
+    false
+}
+
+fn u_idle(app: &App) -> bool {
+    app.tab().usage.job.is_none()
+}
+
+/// F5: everything known about the folder is measured anew.
+pub fn ask_again(app: &mut App) {
+    let Some((dir, _)) = place(app.tab()) else { return };
+    fsys::retry(&dir);
+    TREES.lock().unwrap().retain(|t| !under(&dir, &t.0) && !under(&t.0, &dir));
+    TOTALS.lock().unwrap().retain(|p, _| !under(Path::new(p), &dir));
+    let u = &mut app.tab_mut().usage;
+    // The rows stay until the new ones come.
+    (u.job, u.news, u.stopped) = (None, None, false);
+}
+
+fn entries(n: &News, files: bool) -> Vec<Entry> {
+    if !files {
+        return n.lines.iter().map(|l| l.e.clone()).collect();
+    }
+    let big = |b: &Big| Entry { size: b.bytes, sized: true, ..entry(Path::new(&b.path), false, b.attrs, b.mtime) };
+    n.big.iter().map(big).collect()
+}
+
+fn entry(p: &Path, is_dir: bool, attrs: u32, mtime: i64) -> Entry {
+    Entry {
+        name: p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        is_dir,
+        size: 0,
+        modified: mtime.max(0) as u64,
+        created: 0,
+        attrs,
+        full: Some(p.to_path_buf()),
+        shell: None,
+        origin: None,
+        sized: false,
+        label: None,
+    }
+}
+
+/// `p` is `dir` or lies in it.
+fn under(p: &Path, dir: &Path) -> bool {
+    let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    low(p).starts_with(low(dir))
+}
+
+fn start(app: &mut App) {
+    let Some((dir, _)) = place(app.tab()) else { return };
+    let ask = Ask {
+        svc: crate::search::service().map(|s| Arc::downgrade(&s)),
+        covered: crate::search::covered(&dir) || crate::search::starting(),
+        indexed: crate::search::indexed(&dir),
+        skipped: !app.tab().usage.stopped,
+        dir,
+    };
+    let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false) });
+    let id = app.tab().id;
+    // Tests and offscreen renders have no message loop: bg::run measures at once.
+    if !app.offscreen && !crate::win::hub().is_invalid() {
+        s.slot().way = Some(way(app, id, &s));
+    }
+    let hwnd = app.hwnd.0 as isize;
+    let u = &mut app.tab_mut().usage;
+    (u.job, u.asked, u.due) = (Some(Job { s: s.clone(), hwnd }), Some(Instant::now()), false);
+    let worker = s.clone();
+    crate::bg::run(app, move || measure(&ask, &worker), move |app, ()| arrived(app, id, &s));
+}
+
+fn way(app: &App, id: u64, s: &Arc<Shared>) -> crate::bg::Reply<()> {
+    let s = s.clone();
+    crate::bg::reply(app, move |app, ()| arrived(app, id, &s))
+}
+
+/// The tab came from another window: its news comes here from now on.
+fn rehook(app: &mut App) {
+    let (here, id) = (app.hwnd.0 as isize, app.tab().id);
+    let Some(s) = app.tab_mut().usage.job.as_mut().filter(|j| j.hwnd != here).map(|j| {
+        j.hwnd = here;
+        j.s.clone()
+    }) else {
+        return;
+    };
+    let w = way(app, id, &s);
+    let mut slot = s.slot();
+    if slot.news.is_some() { w.send(()) } else { slot.way = Some(w) }
+}
+
+/// The worker has said something.
+fn arrived(app: &mut App, id: u64, s: &Arc<Shared>) {
+    let mine = |t: &Tab| t.id == id && t.usage.job.as_ref().is_some_and(|j| Arc::ptr_eq(&j.s, s));
+    if !app.tabs.iter().any(mine) {
+        return;
+    }
+    let next = way(app, id, s);
+    let mut slot = s.slot();
+    let mut news = slot.news.take();
+    if news.as_ref().is_none_or(|n| !n.done) {
+        slot.way = Some(next);
+    }
+    drop(slot);
+    crate::panes::each_shown(app, |app| {
+        if mine(app.tab())
+            && let Some(n) = news.take()
+        {
+            take(app.tab_mut(), n);
+            show(app);
+            // The index came up while its answer "not yet" was on the way.
+            let u = &app.tab().usage;
+            if u.due && u.job.is_none() && u.news.as_ref().is_some_and(|n| n.phase == Phase::Indexing) {
+                start(app);
+            }
+        }
+    });
+    if let Some(n) = news
+        && let Some(t) = app.tabs.iter_mut().find(|t| mine(t))
+    {
+        take(t, n);
+        t.stale = true;
+    }
+}
+
+fn take(t: &mut Tab, n: News) {
+    let u = &mut t.usage;
+    if n.done {
+        u.job = None;
+        // Counted from here too: a question that takes longer than the pause would be asked for ever.
+        u.asked = Some(Instant::now());
+        u.at = (!n.live && n.error.is_none()).then(fsys::clock);
+    }
+    u.marks = n.lines.iter().filter_map(|l| Some((l.e.full.clone()?, (l.is, l.sum)))).collect();
+    u.news = Some(n);
+}
+
+fn show(app: &mut App) {
+    app.reload(None);
+    app.picked_sum.take();
+    app.invalidate();
+}
+
+/// "Zastavit": what is measured stays.
+pub fn stop(app: &mut App) {
+    halt(app.tab_mut());
+    show(app);
+}
+
+fn halt(t: &mut Tab) {
+    if t.usage.job.take().is_none() {
+        return;
+    }
+    t.usage.stopped = true;
+    let mut n = t.usage.news.take().unwrap_or_default();
+    (n.done, n.phase, n.silent) = (true, Phase::Idle, false);
+    for l in n.lines.iter_mut().filter(|l| l.is == Is::Measuring) {
+        l.is = if l.sum.is_empty() { Is::Unsure } else { Is::AtLeast };
+        n.left += usize::from(!n.live);
+    }
+    take(t, n);
+}
+
+/// The drive is about to be removed: nothing here holds it or knows it any more.
+pub fn leave_drive(t: &mut Tab, root: &str) {
+    if place(t).is_some_and(|(d, _)| fsys::root_key(&d).as_deref() == Some(root)) {
+        halt(t);
+    }
+}
+
+/// Forgets what was walked on a drive that goes away.
+pub fn forget_drive(root: &str) {
+    let on = |p: &Path| fsys::root_key(p).as_deref() == Some(root);
+    TREES.lock().unwrap().retain(|t| !on(&t.0));
+    TOTALS.lock().unwrap().retain(|p, _| !on(Path::new(p)));
+}
+
+/// The index changed or came up: shown now, or after the returned time.
+pub fn tick(app: &mut App) -> Option<Duration> {
+    let u = &mut app.tab_mut().usage;
+    if !u.news.as_ref().is_some_and(|n| n.live) {
+        return None;
+    }
+    if let Some(j) = &u.job {
+        j.s.again.store(true, Ordering::Relaxed);
+        return None;
+    }
+    let left = u.asked.filter(|_| !u.due).and_then(|a| REFRESH.checked_sub(a.elapsed())).filter(|l| !l.is_zero());
+    if left.is_none() {
+        start(app);
+    }
+    left
+}
+
+/// The index finished its first walk: asked at once.
+pub fn index_ready(app: &mut App) {
+    app.tab_mut().usage.due = true;
+    tick(app);
+}
+
+/// A file operation of fm's ended. What is gone leaves the list now; the numbers follow from the
+/// index in a moment, or from the walked tree, which is told what changed in this folder.
+/// True: the index is to be asked soon.
+pub fn after_operation(app: &mut App) -> bool {
+    let Some((dir, _)) = place(app.tab()) else { return false };
+    let Some(n) = &app.tab().usage.news else { return false };
+    let (id, live) = (app.tab().id, n.live);
+    let paths: Vec<PathBuf> = entries(n, false).into_iter().chain(entries(n, true)).filter_map(|e| e.full).collect();
+    let work = move || {
+        let lost = |p: &PathBuf| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let gone: HashSet<PathBuf> = if fsys::hung(&dir) { HashSet::new() } else { paths.into_iter().filter(lost).collect() };
+        if !live {
+            follow(&dir, &gone);
+        }
+        gone
+    };
+    crate::bg::run(app, work, move |app, gone| {
+        let mut done = false;
+        crate::panes::each_shown(app, |app| {
+            let t = app.tab_mut();
+            if t.id != id || done {
+                return;
+            }
+            done = true;
+            if let Some(n) = t.usage.news.as_mut().filter(|_| !gone.is_empty()) {
+                n.lines.retain(|l| l.e.full.as_ref().is_none_or(|p| !gone.contains(p)));
+                n.big.retain(|b| !gone.iter().any(|g| under(Path::new(&b.path), g)));
+                show(app);
+            }
+            // The tree has it: an answer without waiting.
+            if !live && app.tab().usage.job.is_none() {
+                start(app);
+            }
+        });
+    });
+    app.tab_mut().usage.due = live;
+    live
+}
+
+/// `from` was renamed in place; the index sees it a moment later.
+pub fn after_rename(app: &mut App, from: &Path, name: &str) {
+    let to = from.with_file_name(name);
+    let u = &mut app.tab_mut().usage;
+    if let Some(m) = u.marks.remove(from) {
+        u.marks.insert(to.clone(), m);
+    }
+    let Some(n) = &mut u.news else { return };
+    for l in n.lines.iter_mut().filter(|l| l.e.full.as_deref() == Some(from)) {
+        (l.e.name, l.e.label, l.e.full) = (name.to_string(), None, Some(to.clone()));
+    }
+    for b in &mut n.big {
+        if let Ok(rest) = Path::new(&b.path).strip_prefix(from) {
+            b.path = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) }.to_string_lossy().into_owned();
+        }
+    }
+    u.due = n.live;
+    let (from, name) = (from.to_path_buf(), name.to_string());
+    // A tree may be being added up just now; the window does not wait for that.
+    std::thread::spawn(move || {
+        for t in trees_with(&from) {
+            let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = t.index.lookup(&from.to_string_lossy()) {
+                t.index.rename(id, &name);
+            }
+            t.touched.extend(from.parent().map(Path::to_path_buf));
+        }
+    });
+}
+
+// ---- measuring (on the worker) ----------------------------------------------------------------------
+
+struct Ask {
+    dir: PathBuf,
+    /// Held only while it answers: closing fm waits for the service to be let go of.
+    svc: Option<Weak<Service>>,
+    /// The index has what is in `dir`, going by its name.
+    covered: bool,
+    /// `dir` is on an indexed drive.
+    indexed: bool,
+    /// Measure the folders the index leaves out as well.
+    skipped: bool,
+}
+
+impl Ask {
+    fn index(&self, s: &Shared) -> Answer {
+        match &self.svc {
+            Some(v) => v.upgrade().map_or(Answer::Cancelled, |v| v.usage(&self.dir.to_string_lossy(), TOP, &s.token)),
+            // Its snapshot is still being read.
+            None => Answer::Partial,
+        }
+    }
+}
+
+fn measure(ask: &Ask, s: &Shared) {
+    if let Some(u) = from_tree(&ask.dir, s) {
+        return s.send(News { done: true, ..news_of(ask, &u, &HashMap::new(), 0, false) });
+    }
+    if ask.covered {
+        match ask.index(s) {
+            Answer::Cancelled => return,
+            Answer::Ready(u) => return indexed(ask, s, u),
+            Answer::Partial => {
+                return s.send(match fsys::list_guarded(&ask.dir, true) {
+                    Ok(v) => News { lines: listed(v, &ask.dir), phase: Phase::Indexing, live: true, done: true, ..Default::default() },
+                    Err(e) => failed(&e),
+                });
+            }
+            Answer::Unknown => {}
+        }
+    }
+    walk(ask, s);
+}
+
+fn failed(e: &std::io::Error) -> News {
+    News { error: Some(e.raw_os_error().unwrap_or(1117)), done: true, ..Default::default() }
+}
+
+/// The index's answer, then the folders it leaves out, one after another.
+fn indexed(ask: &Ask, s: &Shared, mut base: Usage) {
+    let mut got: HashMap<String, Arc<Total>> = HashMap::new();
+    let mut sent: Option<Instant> = None;
+    loop {
+        if s.again.swap(false, Ordering::Relaxed)
+            && let Answer::Ready(u) = ask.index(s)
+        {
+            base = u;
+        }
+        let missing = |base: &Usage, got: &mut HashMap<String, Arc<Total>>| -> Vec<String> {
+            let mut known = |p: &String| got.contains_key(p) || remembered(p).is_some_and(|t| got.insert(p.clone(), t).is_none());
+            base.skipped.iter().map(|x| &x.1).filter(|p| !known(p)).cloned().collect()
+        };
+        let left = missing(&base, &mut got);
+        let Some(next) = left.first().filter(|_| ask.skipped).cloned() else {
+            return s.send(News { done: true, live: true, ..news_of(ask, &base, &got, left.len(), false) });
+        };
+        let tell = |base: &Usage, got: &HashMap<String, Arc<Total>>, left: usize, silent: bool| {
+            s.send(News { live: true, silent, ..news_of(ask, base, got, left, true) });
+        };
+        if sent.is_none_or(|t| t.elapsed() >= SEND_EVERY) {
+            tell(&base, &got, left.len(), false);
+            sent = Some(Instant::now());
+        }
+        let mut quiet = false;
+        let total = Tree::walk(&Win32DirSource, Path::new(&next), ask, s, true, None, &mut |_, silent| {
+            // A big one takes minutes; changes elsewhere show meanwhile.
+            let again = s.again.swap(false, Ordering::Relaxed);
+            if again && let Answer::Ready(u) = ask.index(s) {
+                base = u;
+            }
+            if again || quiet != silent {
+                quiet = silent;
+                let left = missing(&base, &mut got).len();
+                tell(&base, &got, left, silent);
+            }
+        });
+        let Some(t) = total else { return };
+        let Some(u) = t.usage(Path::new(&next), s) else { return };
+        let total = Arc::new(Total { sum: u.total(), big: u.big, denied: t.denied.len(), at: Instant::now() });
+        let mut all = TOTALS.lock().unwrap();
+        all.retain(|_, t| t.at.elapsed() < REMEMBER);
+        all.insert(next.to_lowercase(), total.clone());
+        got.insert(next, total);
+    }
+}
+
+/// What a skipped folder holds.
+struct Total {
+    sum: Sum,
+    big: Vec<Big>,
+    denied: usize,
+    at: Instant,
+}
+
+/// Measured skipped folders, by path in lower case.
+static TOTALS: Mutex<std::collections::BTreeMap<String, Arc<Total>>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn remembered(p: &str) -> Option<Arc<Total>> {
+    TOTALS.lock().unwrap().get(&p.to_lowercase()).filter(|t| t.at.elapsed() < REMEMBER).cloned()
+}
+
+fn news_of(ask: &Ask, u: &Usage, got: &HashMap<String, Arc<Total>>, left: usize, going_on: bool) -> News {
+    let mut lines: Vec<(Entry, Sum, Is)> = Vec::with_capacity(u.rows.len());
+    for r in &u.rows {
+        let mut e = entry(&ask.dir.join(&r.name), r.is_dir, r.attrs, r.mtime);
+        let mut is = if r.is_dir && r.sum.is_empty() && !u.denied_known { Is::Unsure } else { Is::Known };
+        if r.is_dir && r.sum.is_empty() && crate::walk::is_link(&ask.dir, &e) {
+            (e.attrs, is) = (e.attrs | LINK, Is::Link);
+        }
+        lines.push((e, r.sum, is));
+    }
+    let mut big = u.big.clone();
+    let mut denied = u.denied.len();
+    for (k, p) in &u.denied {
+        lines[*k].2 = if lines[*k].0.full.as_deref() == Some(Path::new(p)) { Is::Denied } else { Is::AtLeast };
+    }
+    for (k, p) in &u.skipped {
+        let l = &mut lines[*k];
+        match got.get(p) {
+            Some(t) => {
+                l.1.add(&t.sum);
+                big.extend(t.big.iter().cloned());
+                denied += t.denied;
+                if t.denied > 0 {
+                    l.2 = Is::AtLeast;
+                } else if l.2 == Is::Unsure {
+                    l.2 = Is::Known;
+                }
+            }
+            None if going_on => l.2 = Is::Measuring,
+            None => l.2 = if l.1.is_empty() { Is::Unsure } else { Is::AtLeast },
+        }
+    }
+    // A folder skipped later in the list must not turn one still being measured into a known one.
+    if going_on {
+        u.skipped.iter().filter(|(_, p)| !got.contains_key(p)).for_each(|(k, _)| lines[*k].2 = Is::Measuring);
+    }
+    sort_big(&mut big, TOP);
+    let of = u.skipped.len();
+    News {
+        lines: finish(lines, &ask.dir),
+        big,
+        phase: if going_on { Phase::Skipped { done: of - left, of } } else { Phase::Idle },
+        denied,
+        restore: u.denied.iter().any(|(_, p)| p.ends_with("System Volume Information")),
+        left,
+        ..Default::default()
+    }
+}
+
+/// The rows' entries: with the names Windows gives some folders, and their sums as sizes.
+fn finish(v: Vec<(Entry, Sum, Is)>, dir: &Path) -> Vec<Line> {
+    let (mut es, rest): (Vec<Entry>, Vec<(Sum, Is)>) = v.into_iter().map(|(e, s, i)| (e, (s, i))).unzip();
+    fsys::localize(&mut es, dir);
+    es.into_iter()
+        .zip(rest)
+        .map(|(e, (sum, is))| Line { e: Entry { size: sum.bytes, sized: matches!(is, Is::Known), ..as_bin(e, dir) }, sum, is })
+        .collect()
+}
+
+/// "$Recycle.Bin" of a drive is shown as the Bin.
+fn as_bin(e: Entry, dir: &Path) -> Entry {
+    if !e.is_dir || dir.parent().is_some() || !e.name.eq_ignore_ascii_case("$Recycle.Bin") {
+        return e;
+    }
+    let id = crate::shellns::ShellId::known(&windows::Win32::UI::Shell::FOLDERID_RecycleBinFolder);
+    Entry { label: Some("Koš".into()), shell: id, ..e }
+}
+
+/// The children of a folder nothing is measured below yet.
+fn listed(v: Vec<Entry>, dir: &Path) -> Vec<Line> {
+    let row = |e: Entry| {
+        let sum = if e.is_dir { Sum::default() } else { Sum::of(e.attrs, e.size) };
+        let is = if !e.is_dir { Is::Known } else if e.attrs & LINK != 0 { Is::Link } else { Is::Measuring };
+        let full = Some(e.path_in(dir));
+        Line { e: as_bin(Entry { size: sum.bytes, full, ..e }, dir), sum, is }
+    };
+    v.into_iter().map(row).collect()
+}
+
+/// A place the index does not have: its children at once, their sums growing while it is walked.
+fn walk(ask: &Ask, s: &Shared) {
+    let mut lines = match fsys::list_guarded(&ask.dir, true) {
+        Ok(v) => listed(v, &ask.dir),
+        Err(e) => return s.send(failed(&e)),
+    };
+    let name = fsys::display_name(&ask.dir);
+    s.send(News { lines: lines.clone(), phase: Phase::Walk { at: name.clone(), seen: 0 }, ..Default::default() });
+    // By the direct child they are in, with the one read last.
+    let sums: Mutex<(HashMap<String, Sum>, String)> = Mutex::new((HashMap::new(), name));
+    let sink = |b: WalkBatch| {
+        let Some(child) = b.rel_path.split('\\').next().filter(|c| !c.is_empty()) else { return };
+        let mut m = sums.lock().unwrap_or_else(|e| e.into_inner());
+        let sum = m.0.entry(child.to_string()).or_default();
+        b.children.iter().filter(|c| c.1.attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0).for_each(|c| sum.add(&Sum::of(c.1.attrs, c.1.size)));
+        m.1 = child.to_string();
+    };
+    let (mut sent, mut quiet) = (Instant::now(), false);
+    let mut on = |seen: usize, silent: bool| {
+        if sent.elapsed() < SEND_EVERY && silent == quiet {
+            return;
+        }
+        (sent, quiet) = (Instant::now(), silent);
+        let at = {
+            let m = sums.lock().unwrap_or_else(|e| e.into_inner());
+            for l in lines.iter_mut().filter(|l| l.is == Is::Measuring) {
+                l.sum = m.0.get(&l.e.name).copied().unwrap_or_default();
+                l.e.size = l.sum.bytes;
+            }
+            m.1.clone()
+        };
+        s.send(News { lines: lines.clone(), phase: Phase::Walk { at, seen }, silent, ..Default::default() });
+    };
+    let tree = if ask.indexed { Tree::walk(&Win32DirSource, &ask.dir, ask, s, false, Some(&sink), &mut on) } else { Tree::walk(&FindSource, &ask.dir, ask, s, false, Some(&sink), &mut on) };
+    let Some(tree) = tree else { return };
+    let Some(u) = tree.usage(&ask.dir, s) else { return };
+    let mut trees = TREES.lock().unwrap();
+    trees.retain(|t| !under(&t.0, &ask.dir));
+    trees.insert(0, (ask.dir.clone(), Arc::new(Mutex::new(tree))));
+    // Each holds every name below its folder; more than two places are rarely looked at in turn.
+    trees.truncate(2);
+    drop(trees);
+    s.send(News { done: true, ..news_of(ask, &u, &HashMap::new(), 0, false) });
+}
+
+/// A folder walked here, for walking around in it afterwards.
+struct Tree {
+    root: PathBuf,
+    index: Index,
+    /// Folders that could not be read.
+    denied: Vec<String>,
+    /// File ids are unique there.
+    links: bool,
+    /// Its files the index knows under another name; they count there.
+    elsewhere: HashSet<u64>,
+    /// Folders fm changed something in: an undo changes them again.
+    touched: HashSet<PathBuf>,
+}
+
+type Held = Arc<Mutex<Tree>>;
+
+/// By their roots. This lock is only ever held for a moment, so the window may take it.
+static TREES: Mutex<Vec<(PathBuf, Held)>> = Mutex::new(Vec::new());
+
+fn trees_with(p: &Path) -> Vec<Held> {
+    TREES.lock().unwrap().iter().filter(|t| under(p, &t.0)).map(|t| t.1.clone()).collect()
+}
+
+/// The walked tree that has `dir`, asked about it.
+fn from_tree(dir: &Path, s: &Shared) -> Option<Usage> {
+    trees_with(dir).iter().find_map(|t| t.lock().unwrap_or_else(|e| e.into_inner()).usage(dir, s))
+}
+
+impl Tree {
+    /// None when it was stopped. `on` hears a few times a second how many items were seen, and
+    /// whether the disk has been silent for long.
+    #[allow(clippy::too_many_arguments)]
+    fn walk<S: DirSource>(src: &S, root: &Path, ask: &Ask, s: &Shared, low: bool, sink: Option<&(dyn Fn(WalkBatch) + Sync)>, on: &mut dyn FnMut(usize, bool)) -> Option<Tree>
+    where
+        S::Handle: Send,
+    {
+        // Few threads: a stick answers one at a time, and the rest of the computer has work too.
+        let opts = WalkOptions { threads: 2, progress_interval: Duration::from_millis(250), low_priority: low, all: true, ..Default::default() };
+        let mut last = (0, Instant::now());
+        let path = root.to_string_lossy();
+        let (index, _, report) = walk_with_source_streaming(
+            src,
+            &path,
+            opts,
+            &s.stop,
+            |n| {
+                if n != last.0 {
+                    last = (n, Instant::now());
+                }
+                on(n, last.1.elapsed() >= SILENT);
+            },
+            sink,
+        )?;
+        let ids: Vec<u64> = index.iter_ids().filter(|&i| !index.is_dir(i)).map(|i| index.file_id(i)).filter(|&f| f != 0).collect();
+        let (mut links, mut elsewhere) = (!ids.is_empty(), HashSet::new());
+        for part in ids.chunks(4096) {
+            if s.stopped() {
+                return None;
+            }
+            match ask.svc.as_ref().and_then(Weak::upgrade).and_then(|v| v.known(&path, part)) {
+                Some(k) => elsewhere.extend(part.iter().zip(k).filter(|x| x.1).map(|x| *x.0)),
+                None => {
+                    links = false;
+                    break;
+                }
+            }
+        }
+        let denied = report.denied.into_iter().chain(report.failed).map(|f| f.rel_path).collect();
+        Some(Tree { root: root.to_path_buf(), index, denied, links, elsewhere, touched: HashSet::new() })
+    }
+
+    /// None when the walk did not get into `dir`, or stopped.
+    fn usage(&self, dir: &Path, s: &Shared) -> Option<Usage> {
+        let id = self.index.lookup(&dir.to_string_lossy())?;
+        let at = |rel: &String| if rel.is_empty() { None } else { self.index.lookup(&self.root.join(rel).to_string_lossy()) };
+        let denied: Vec<_> = self.denied.iter().filter_map(at).collect();
+        // Inside its own tree a refused folder looks empty; asked for itself it says why.
+        if dir != self.root && (denied.contains(&id) || self.index.meta(id).attrs & LINKED != 0 && self.index.subtree_size(id).1 == 0) {
+            return None;
+        }
+        let elsewhere = (!self.elsewhere.is_empty()).then_some(&self.elsewhere);
+        let u = self.index.usage(id, Counting { top: TOP, all: true, links: self.links, elsewhere, denied: &denied }, &s.token)?;
+        Some(Usage { denied_known: true, ..u })
+    }
+}
+
+const LINKED: u32 = fm_fs::attrs::REPARSE_POINT;
+
+/// fm changed something, in `dir` or where `gone` was or where it did before: the walked trees that
+/// have it follow.
+fn follow(dir: &Path, gone: &HashSet<PathBuf>) {
+    if fsys::hung(dir) {
+        return;
+    }
+    for t in trees_with(dir) {
+        let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
+        for g in gone {
+            if let Some(id) = t.index.lookup(&g.to_string_lossy()) {
+                t.index.remove(id);
+            }
+        }
+        t.touched.extend(gone.iter().filter_map(|g| g.parent()).map(Path::to_path_buf));
+        for d in t.touched.iter().cloned().chain([dir.to_path_buf()]).collect::<HashSet<_>>() {
+            let Some(at) = t.index.lookup(&d.to_string_lossy()) else { continue };
+            for e in &fsys::list_dir(&d, true).unwrap_or_default() {
+                let p = d.join(&e.name);
+                if t.index.lookup(&p.to_string_lossy()).is_none() {
+                    graft(&mut t.index, at, &p, e);
+                }
+            }
+        }
+    }
+}
+
+/// A new item with everything below it.
+fn graft(to: &mut Index, at: u32, p: &Path, e: &Entry) {
+    let id = to.insert(at, &e.name, fm_index::Meta { attrs: e.attrs & !LINK, size: if e.is_dir { 0 } else { e.size }, mtime: e.modified as i64, file_id: 0 });
+    if e.is_dir && e.attrs & LINK == 0 {
+        for c in fsys::list_dir(p, true).unwrap_or_default() {
+            graft(to, id, &p.join(&c.name), &c);
+        }
+    }
+}
+
+/// Folders by FindFirstFileExW: works on every file system and server, without file ids.
+struct FindSource;
+
+struct Found {
+    h: Cell<Option<isize>>,
+    first: RefCell<Option<Box<WIN32_FIND_DATAW>>>,
+}
+
+impl Drop for Found {
+    fn drop(&mut self) {
+        if let Some(h) = self.h.get() {
+            unsafe {
+                let _ = FindClose(HANDLE(h as *mut _));
+            }
+        }
+    }
+}
+
+fn io(e: windows::core::Error) -> std::io::Error {
+    let c = e.code().0;
+    std::io::Error::from_raw_os_error(if c as u32 >> 16 == 0x8007 { c & 0xFFFF } else { c })
+}
+
+impl DirSource for FindSource {
+    type Handle = Found;
+    type Scratch = ();
+
+    fn open_dir(&self, path: &str) -> std::io::Result<Found> {
+        let dir = Path::new(path);
+        #[cfg(debug_assertions)]
+        fsys::maybe_fake_hang(dir);
+        let pattern = fsys::wide_path(&dir.join("*"));
+        let mut fd = Box::<WIN32_FIND_DATAW>::default();
+        let h = unsafe { FindFirstFileExW(PCWSTR(pattern.as_ptr()), FindExInfoBasic, (&mut *fd as *mut WIN32_FIND_DATAW).cast(), FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) };
+        match h {
+            Ok(h) => Ok(Found { h: Cell::new(Some(h.0 as isize)), first: RefCell::new(Some(fd)) }),
+            // An empty root of a stick has not even the two dots.
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(Found { h: Cell::new(None), first: RefCell::new(None) }),
+            Err(e) => Err(io(e)),
+        }
+    }
+
+    fn root_info(&self, _: &Found) -> std::io::Result<RootInfo> {
+        Ok(RootInfo::default())
+    }
+
+    fn read_batch(&self, d: &Found, _: bool, _: &mut (), emit: &mut dyn FnMut(DirEntryRef<'_>)) -> std::io::Result<bool> {
+        let Some(h) = d.h.get() else { return Ok(false) };
+        let mut fd = match d.first.borrow_mut().take() {
+            Some(f) => f,
+            None => {
+                let mut f = Box::<WIN32_FIND_DATAW>::default();
+                match unsafe { FindNextFileW(HANDLE(h as *mut _), &mut *f) } {
+                    Ok(()) => f,
+                    Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(false),
+                    Err(e) => return Err(io(e)),
+                }
+            }
+        };
+        // A piece at a time: between two the walk looks whether it was stopped.
+        for k in 0..1000 {
+            let name = fsys::from_wide(&fd.cFileName);
+            if name != "." && name != ".." {
+                let dir = fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+                emit(DirEntryRef {
+                    name: &name,
+                    attrs: fd.dwFileAttributes,
+                    size: if dir { 0 } else { ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64 },
+                    mtime: (((fd.ftLastWriteTime.dwHighDateTime as u64) << 32) | fd.ftLastWriteTime.dwLowDateTime as u64) as i64,
+                    file_id: 0,
+                    reparse_tag: if fd.dwFileAttributes & LINKED != 0 { fd.dwReserved0 } else { 0 },
+                });
+            }
+            if k == 999 {
+                break;
+            }
+            match unsafe { FindNextFileW(HANDLE(h as *mut _), &mut *fd) } {
+                Ok(()) => {}
+                // The next call says that there is no more.
+                Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
+                Err(e) => return Err(io(e)),
+            }
+        }
+        Ok(true)
+    }
+}
+
+// ---- words and numbers -------------------------------------------------------------------------------
+
+/// Everything the overview adds up to.
+fn total(t: &Tab) -> Sum {
+    let mut s = Sum::default();
+    t.usage.news.iter().flat_map(|n| &n.lines).for_each(|l| s.add(&l.sum));
+    s
+}
+
+/// What is taken on the drive on show, when it is one.
+fn occupied(t: &Tab) -> Option<u64> {
+    t.usage.taken.or_else(|| crate::facts::drive(t.loc.dir_shown()?).map(|(total, free)| total.saturating_sub(free)))
+}
+
+/// What 100 % is: the folder's total, or what is taken on the drive.
+fn whole(t: &Tab) -> u64 {
+    let sum = total(t).bytes;
+    occupied(t).map_or(sum, |o| o.max(sum))
+}
+
+/// With the comma or point the sizes beside it have, which Windows writes.
+fn decimal(v: f64) -> String {
+    static POINT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let point = *POINT.get_or_init(|| fsys::format_size(1536).contains('.'));
+    let s = format!("{v:.1}");
+    if point { s } else { s.replace('.', ",") }
+}
+
+/// "34 %", "0,4 %"; under a tenth of a percent it says so.
+fn percent(part: u64, whole: u64) -> String {
+    let p = if whole == 0 { 0.0 } else { part as f64 * 100.0 / whole as f64 };
+    if part == 0 {
+        "0 %".into()
+    } else if p < 0.1 {
+        format!("méně než {} %", decimal(0.1))
+    } else if p < 9.95 {
+        format!("{} %", decimal(p))
+    } else {
+        format!("{p:.0} %")
+    }
+}
+
+fn mark(t: &Tab, e: &Entry) -> (Is, Sum) {
+    e.full.as_ref().and_then(|p| t.usage.marks.get(p)).copied().unwrap_or((Is::Known, Sum::of(e.attrs, e.size)))
+}
+
+/// The Podíl cell, for the eye and for screen readers: its text, and how long the bar is (0 to 1)
+/// where a share is known.
+pub fn share(t: &Tab, e: &Entry) -> (String, Option<f32>) {
+    let (is, sum) = mark(t, e);
+    let word = match is {
+        Is::Measuring => "měří se…",
+        Is::Denied => "není přístup",
+        Is::Link => "odkaz jinam",
+        Is::Unsure => "—",
+        _ if sum.bytes > 0 => "",
+        _ if sum.online > 0 => "jen online",
+        _ if sum.linked > 0 => "započítáno jinde",
+        Is::AtLeast => "—",
+        Is::Known => "",
+    };
+    if !word.is_empty() {
+        return (word.into(), None);
+    }
+    let all = whole(t);
+    let p = percent(sum.bytes, all);
+    (if is == Is::AtLeast { format!("aspoň {p}") } else { p }, (sum.bytes > 0 && all > 0).then(|| (sum.bytes as f64 / all as f64) as f32))
+}
+
+/// The Velikost cell: what is not known is never 0.
+pub fn size_text(t: &Tab, e: &Entry) -> String {
+    let (is, sum) = mark(t, e);
+    match is {
+        Is::Known => fsys::format_size(sum.bytes),
+        Is::Denied | Is::Link | Is::Unsure => "—".into(),
+        _ if sum.bytes == 0 => "—".into(),
+        Is::Measuring => fsys::format_size(sum.bytes),
+        Is::AtLeast => format!("aspoň {}", fsys::format_size(sum.bytes)),
+    }
+}
+
+/// For screen readers: "124 GB, podíl 34 %", "není přístup".
+pub fn describe(t: &Tab, e: &Entry) -> String {
+    let (share, bar) = share(t, e);
+    let size = size_text(t, e);
+    match (bar.is_some() || share.ends_with('%'), size.as_str()) {
+        (_, "—") => if share == "—" { "velikost není známa".into() } else { share },
+        (true, _) => format!("{size}, podíl {share}"),
+        (false, _) => format!("{size}, {share}"),
+    }
+}
+
+fn files_word(n: u64) -> String {
+    format!("{} {}", thousands(n as usize), match n { 1 => "soubor", 2..=4 => "soubory", _ => "souborů" })
+}
+
+/// What the measuring is doing, while there is something to say.
+fn progress(t: &Tab) -> Option<String> {
+    let u = &t.usage;
+    let silent = match &u.news {
+        Some(n) => n.silent,
+        None => u.job.is_some() && t.since.is_some_and(|s| s.elapsed() >= SILENT),
+    };
+    if silent {
+        return Some("Disk teď neodpovídá, čeká se na něj…".into());
+    }
+    match &u.news.as_ref()?.phase {
+        Phase::Idle => None,
+        Phase::Indexing => Some(crate::search::indexing().unwrap_or_else(|| "Indexuje se disk…".into())),
+        Phase::Skipped { done, of } => Some(format!("Měří se složky mimo index… {} z {}", thousands(*done), thousands(*of))),
+        Phase::Walk { at, seen } => {
+            let items = match seen { 1 => "položka", 2..=4 => "položky", _ => "položek" };
+            Some(format!("Měří se „{at}“… {} {items}", thousands(*seen)))
+        }
+    }
+}
+
+/// The facts at the right end of the bar and in the status bar.
+pub fn status(t: &Tab) -> String {
+    if let Some(p) = progress(t) {
+        return p;
+    }
+    let Some(n) = t.usage.news.as_ref().filter(|n| n.error.is_none()) else { return String::new() };
+    let sum = total(t);
+    let size = fsys::format_size;
+    if let Some(o) = occupied(t) {
+        let rest = o.checked_sub(sum.bytes).filter(|r| *r > 0).map_or(String::new(), |r| format!(", nezařazeno {}", size(r)));
+        return format!("Obsazeno {}, v přehledu {}{rest}", size(o), size(sum.bytes));
+    }
+    let least = if n.lines.iter().any(|l| !matches!(l.is, Is::Known | Is::Link)) { "aspoň " } else { "" };
+    let at = t.usage.at.as_ref().filter(|_| !t.usage.stopped).map_or(String::new(), |a| format!(", změřeno {} {a}", at_word(a)));
+    format!("{least}{}, {}{at}", size(sum.bytes), files_word(sum.files))
+}
+
+/// "v 9:05", "ve 14:05".
+fn at_word(clock: &str) -> &'static str {
+    match clock.split([':', '.']).next().and_then(|h| h.trim().parse().ok()) {
+        Some(2..=4 | 12..=14 | 20..=23) => "ve",
+        _ => "v",
+    }
+}
+
+/// The status bar without a selection.
+pub fn status_line(t: &Tab) -> String {
+    match place(t) {
+        Some((_, true)) if progress(t).is_none() && !t.entries.is_empty() => {
+            let sum = t.entries.iter().map(|e| e.size).sum();
+            format!("{}, dohromady {}", biggest(t.entries.len()), fsys::format_size(sum))
+        }
+        _ => status(t),
+    }
+}
+
+fn biggest(n: usize) -> String {
+    match n {
+        1 => "Největší soubor".into(),
+        2..=4 => format!("{n} největší soubory"),
+        _ => format!("{n} největších souborů"),
+    }
+}
+
+/// What the empty list says: (title, hint).
+pub fn empty(t: &Tab) -> (&'static str, &'static str) {
+    if t.usage.stopped && t.usage.news.as_ref().is_none_or(|n| n.lines.is_empty()) {
+        ("Měření je zastavené", "Znovu ho spustíte klávesou F5.")
+    } else if place(t).is_some_and(|p| p.1) && t.usage.news.as_ref().is_some_and(|n| !n.lines.is_empty()) {
+        ("Žádné soubory", if t.usage.job.is_some() { "Ukážou se, až se složka změří." } else { "Co na disku nezabírá místo, tu není." })
+    } else {
+        ("Složka je prázdná", "")
+    }
+}
+
+/// "Co v přehledu není": only the lines that apply.
+fn missing(t: &Tab) -> String {
+    let (Some((dir, _)), Some(n)) = (place(t), &t.usage.news) else { return String::new() };
+    let (sum, size) = (total(t), fsys::format_size);
+    let mut parts = Vec::new();
+    let mut lost = Vec::new();
+    if n.denied > 0 {
+        let restore = if n.restore { ", například System Volume Information s body obnovení" } else { "" };
+        lost.push(format!("• složky, do kterých Soubory nemají přístup ({}){restore}", thousands(n.denied)));
+    }
+    let taken = occupied(t);
+    if taken.is_some_and(|o| o > sum.bytes) {
+        lost.push("• zaokrouhlení souborů na celé bloky disku a data samotného systému souborů".into());
+    }
+    if n.left > 0 {
+        lost.push(format!("• složky, které se zatím nezměřily ({})", thousands(n.left)));
+    }
+    match taken {
+        Some(o) if o >= sum.bytes => {
+            parts.push(format!("Na disku {} je obsazeno {}, přehled z toho vysvětluje {}.", fsys::display_name(&dir), size(o), size(sum.bytes)));
+            if o > sum.bytes {
+                parts.push(format!("Zbývajících {} tvoří hlavně:\n{}", size(o - sum.bytes), lost.join("\n")));
+            }
+        }
+        Some(o) => {
+            parts.push(format!("Přehled dává dohromady o {} víc, než je obsazeno. Komprimované soubory jsou v něm v plné velikosti.", size(sum.bytes - o)));
+            if !lost.is_empty() {
+                parts.push(format!("V přehledu chybí:\n{}", lost.join("\n")));
+            }
+        }
+        None if !lost.is_empty() => parts.push(format!("V přehledu chybí:\n{}", lost.join("\n"))),
+        None => {}
+    }
+    let mut out = Vec::new();
+    if sum.online > 0 {
+        out.push(format!("• soubory, které jsou jen online: {}", size(sum.online)));
+    }
+    if sum.linked > 0 {
+        out.push(format!("• další názvy téhož souboru: {}", size(sum.linked)));
+    }
+    if !out.is_empty() {
+        parts.push(format!("V přehledu se nepočítá:\n{}", out.join("\n")));
+    }
+    if sum.packed > 0 {
+        parts.push(format!("Komprimované a řídké soubory ({}) jsou tu v plné velikosti, na disku zabírají méně.", size(sum.packed)));
+    }
+    if parts.is_empty() {
+        return "V této složce je započítané všechno.".into();
+    }
+    parts.join("\n\n")
+}
+
+// ---- the bar above the list -----------------------------------------------------------------------------
+
+const PILLS: [&str; 2] = ["Složky a soubory", "Největší soubory"];
+
+/// The button after the pills.
+pub fn button(t: &Tab) -> &'static str {
+    if t.usage.job.is_some() { "Zastavit" } else { "Co v přehledu není" }
+}
+
+/// The bar has no room for the button: the ⋯ menu offers it.
+pub fn folded(app: &App) -> Option<&'static str> {
+    (crate::placebar::above(app) == Some(crate::placebar::Above::Usage) && app.scope_rects.borrow().len() < 3).then(|| button(app.tab()))
+}
+
+/// The pills and, where it fits, the button; what is not here is neither drawn nor reached by keys.
+fn rects(app: &App, c: &Canvas, bar: Rect) -> Vec<Rect> {
+    let w = PILLS.map(|p| c.measure(p, Font::Small));
+    let (y, h) = (bar.cy() - 12.0, 24.0);
+    let roomy = 32.0 + w[0] + w[1] + 46.0 <= bar.w;
+    let (edge, gap, pad) = if roomy { (16.0, 6.0, 20.0) } else { (6.0, 4.0, 8.0) };
+    let most = (bar.w - 2.0 * edge - gap) / 2.0;
+    let a = Rect::new(bar.x + edge, y, if roomy { w[0] + pad } else { (w[0] + pad).min(most) }, h);
+    let b = Rect::new(a.r() + gap, y, if roomy { w[1] + pad } else { (w[1] + pad).min(most) }, h);
+    let mut v = vec![a, b];
+    let btn = Rect::new(b.r() + 12.0, y, c.measure(button(app.tab()), Font::Small) + 24.0, h);
+    if btn.r() + 16.0 <= bar.r() {
+        v.push(btn);
+    }
+    v
+}
+
+pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
+    let v = rects(app, c, bar);
+    let files = place(app.tab()).is_some_and(|p| p.1);
+    for (k, (r, label)) in v.iter().zip(PILLS).enumerate() {
+        let ink = crate::paint::pill(app, c, t, k, *r, files == (k == 1));
+        c.text(label, r.inset(4.0, 0.0), Font::Small, ink, Align::Center);
+    }
+    if let Some(r) = v.get(2) {
+        crate::placebar::draw_button(app, c, t, 2, *r, button(app.tab()), true);
+        let text = status(app.tab());
+        let room = Rect::new(r.r() + 16.0, bar.y, bar.r() - 16.0 - r.r() - 16.0, bar.h);
+        // Whole or not at all; the status bar says it too.
+        if c.measure(&text, Font::Caption) + 1.0 <= room.w {
+            c.text(&text, room, Font::Caption, t.ink3, Align::End);
+        }
+    }
+    *app.scope_rects.borrow_mut() = v;
+    c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
+}
+
+/// The Podíl cell: a thin bar and the number; only the number in a narrow column. `ink`: of a
+/// selected row, which has no other colours.
+pub fn cell(app: &App, c: &mut Canvas, t: &Theme, e: &Entry, r: Rect, ink: Color, picked: bool) {
+    let (text, part) = share(app.tab(), e);
+    let r = r.inset(8.0, 0.0);
+    let bar = part.filter(|_| r.w >= 90.0 - 16.0);
+    let Some(p) = bar else { return c.text(&text, r, Font::Small, ink, Align::Start) };
+    // "méně než 0,1 %" needs the room itself; the bar would be empty anyway.
+    if text.len() > 12 {
+        return c.text(&text, r, Font::Small, ink, Align::Start);
+    }
+    // The same length of track in every row, so that the bars can be compared.
+    let words = c.measure("aspoň 99 %", Font::Small) + 2.0;
+    let track = Rect::new(r.x, r.cy() - 2.0, r.w - words - 8.0, 4.0);
+    if track.w >= 30.0 {
+        let hc = t.mode == Mode::HighContrast;
+        let faint = Color { a: if hc { 0.35 } else if picked { 0.25 } else { 0.10 }, ..if picked { ink } else { t.ink } };
+        c.round(track, 2.0, faint);
+        c.round(Rect::new(track.x, track.y, (track.w * p.min(1.0)).max(4.0), 4.0), 2.0, if picked { ink } else if hc { t.accent } else { t.accent_glyph });
+    }
+    c.text(&text, r, Font::Small, ink, Align::End);
+}
+
+/// Pill or button `k` of the bar.
+pub fn click(app: &mut App, k: usize) {
+    match k {
+        0 | 1 => set_files(app, k == 1),
+        _ => press_button(app),
+    }
+}
+
+/// The other pill: another view of the same place, so Back does not go through it.
+pub fn set_files(app: &mut App, on: bool) {
+    let Some((dir, files)) = place(app.tab()) else { return };
+    if on == files {
+        return;
+    }
+    crate::win::end_rename(app);
+    let t = app.tab_mut();
+    t.loc = Loc::Usage { dir, files: on };
+    crate::viewstore::enter(t, false);
+    (t.scroll, t.scroll_x, t.back) = (0.0, 0.0, None);
+    crate::views::reset_columns(app);
+    app.reload(None);
+    app.invalidate();
+}
+
+pub fn press_button(app: &mut App) {
+    if app.tab().usage.job.is_some() {
+        stop(app);
+    } else if app.tab().usage.news.is_some() {
+        let text = missing(app.tab());
+        crate::win::tell(app, &text);
+    }
+}
+
+/// The pills and the button for screen readers: name, and whether it is the chosen one (None: a
+/// button).
+pub fn labels(app: &App) -> Vec<(&'static str, Option<bool>)> {
+    let files = place(app.tab()).is_some_and(|p| p.1);
+    vec![(PILLS[0], Some(!files)), (PILLS[1], Some(files)), (button(app.tab()), None)]
+}
+
+// ---- getting there -----------------------------------------------------------------------------------------
+
+/// Whether `p` can be measured: a folder or drive that is there, by path.
+pub fn offered(app: &App, p: &Path) -> bool {
+    app.pick.is_none() && p.is_absolute() && crate::devices::gone(p.ancestors().last().unwrap_or(p)).is_none() && !fsys::missing(p)
+}
+
+pub fn open(app: &mut App, dir: PathBuf) {
+    app.go(Loc::Usage { dir, files: false });
+}
+
+/// The ⋯ menu's entry: from the overview back to the same folder.
+pub fn toggle(app: &mut App) {
+    match place(app.tab()) {
+        Some((dir, _)) => app.go(Loc::Folder(dir)),
+        None => {
+            if let Some(d) = app.tab().loc.folder().map(Path::to_path_buf) {
+                open(app, d);
+            }
+        }
+    }
+}
+
+/// The command palette: the picked folder or drive, else the open one, else the Windows drive.
+pub fn from_palette(app: &mut App) {
+    let t = app.tab();
+    let one = match t.sel.indices()[..] {
+        [i] if !t.bin_row(i) => t.entries.get(i).filter(|e| e.is_dir && e.attrs & LINK == 0 && e.path_in(&t.dir()).is_absolute()).map(|_| t.path_of(i)),
+        _ => None,
+    };
+    let windows = || PathBuf::from(format!("{}\\", std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into())));
+    let dir = one.or_else(|| t.loc.dir_shown().map(Path::to_path_buf)).filter(|p| offered(app, p)).unwrap_or_else(windows);
+    open(app, dir);
+}
+
+/// Hidden items are always listed here, so before they are deleted there is one question more.
+pub fn hidden_question(app: &App) -> Option<String> {
+    let t = app.tab();
+    if !matches!(t.loc, Loc::Usage { .. }) {
+        return None;
+    }
+    let picked: Vec<usize> = t.sel.indices().into_iter().filter(|&i| !t.bin_row(i)).collect();
+    let hidden = |&i: &usize| fsys::left_out(t.entries[i].attrs, false);
+    if !picked.iter().any(hidden) {
+        return None;
+    }
+    Some(match picked[..] {
+        [i] => format!("„{}“ je skrytá položka Windows nebo programů. Přesunout ji do koše?", t.entries[i].name),
+        _ => "Ve výběru jsou skryté položky Windows nebo programů. Přesunout je do koše?".into(),
+    })
+}
+
+/// Said once in a run of fm, when something went to the Bin from here.
+pub fn after_recycling() -> crate::undo::After {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    Box::new(|app, r| {
+        if let Some(app) = app
+            && r.failed.is_empty()
+            && !r.facts.is_empty()
+            && !SAID.swap(true, Ordering::Relaxed)
+        {
+            app.note("Položky v koši dál zabírají místo. Uvolní se až po vysypání koše.");
+        }
+    })
+}
+
+/// For scripted test windows: what the overview shows.
+pub fn dump(app: &App) -> String {
+    let t = app.tab();
+    let mut s = format!("usage {:?} | {} | measuring {} | button {} folded {}\n", t.loc.title(), status_line(t), t.usage.job.is_some(), button(t), folded(app).is_some());
+    for (i, e) in t.entries.iter().enumerate().take(40) {
+        let mark = if t.sel.focus == Some(i) { ">" } else if t.sel.is(i) { "*" } else { " " };
+        s += &format!(" {mark}{} | {} | {}\n", e.shown(true), share(t, e).0, size_text(t, e));
+    }
+    s
+}
+
+/// `--usage-demo`: fixed numbers, so that pictures of it do not change with the disk.
+pub fn demo(app: &mut App, stage: &str) {
+    const GB: u64 = 1 << 30;
+    let dir = PathBuf::from(r"C:\");
+    let row = |name: &str, is_dir: bool, sum: Sum, is: Is| {
+        let e = entry(&dir.join(name), is_dir, if is == Is::Link { 0x410 | LINK } else if is_dir { 0x10 } else { 0x20 }, 134_000_000_000_000_000);
+        Line { e: Entry { size: sum.bytes, sized: is == Is::Known, ..as_bin(e, &dir) }, sum, is }
+    };
+    let s = |gb: f64, files: u64| Sum { bytes: (gb * GB as f64) as u64, files, ..Default::default() };
+    let measuring = stage == "measuring";
+    let lines = vec![
+        row("Users", true, s(173.4, 812_000), if measuring { Is::Measuring } else { Is::Known }),
+        row("Program Files", true, s(96.2, 214_000), Is::Known),
+        row("Windows", true, s(48.1, 166_000), if measuring { Is::Measuring } else { Is::AtLeast }),
+        row("Hry", true, s(33.0, 9_120), Is::Known),
+        row("pagefile.sys", false, s(15.6, 1), Is::Known),
+        row("ProgramData", true, s(3.1, 40_100), Is::AtLeast),
+        row("Práce", true, s(1.5, 5_204), Is::Known),
+        row("Temp", true, s(0.05, 12), Is::Known),
+        row("System Volume Information", true, Sum::default(), Is::Denied),
+        row("Documents and Settings", true, Sum::default(), Is::Link),
+        row("Archiv online", true, Sum { online: 120 * GB, files: 3_300, ..Default::default() }, Is::Known),
+        row("Odkazy", true, Sum { linked: 6 * GB, ..Default::default() }, Is::Known),
+        row("Prázdná", true, Sum::default(), Is::Known),
+        row("Recovery", true, Sum::default(), Is::Unsure),
+        row("$Recycle.Bin", true, s(2.2, 310), Is::Known),
+    ];
+    let big = |p: &str, gb: f64| Big { path: p.into(), bytes: (gb * GB as f64) as u64, mtime: 134_000_000_000_000_000, attrs: 0x20 };
+    let big = vec![big(r"C:\pagefile.sys", 15.6), big(r"C:\Hry\Data\svet.pak", 12.1), big(r"C:\Users\Eva\Videos\Dovolená 2026.mp4", 9.4), big(r"C:\Users\Eva\Downloads\obraz.iso", 5.8), big(r"C:\Práce\Archiv.zip", 1.1)];
+    let phase = if measuring { Phase::Skipped { done: 12, of: 340 } } else { Phase::Idle };
+    let n = News { lines, big, phase, denied: 121, restore: true, left: if measuring { 328 } else { 0 }, live: true, done: true, ..Default::default() };
+    let t = app.tab_mut();
+    t.loc = Loc::Usage { dir, files: stage == "files" };
+    crate::viewstore::enter(t, false);
+    take(t, n);
+    (t.usage.asked, t.usage.taken) = (None, Some(412 * GB));
+    if measuring {
+        let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false) };
+        t.usage.job = Some(Job { s: Arc::new(s), hwnd: 0 });
+    }
+    app.reload(None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::View;
+    use crate::fsys::SortKey;
+    use crate::app::Step;
+
+    /// A folder of its own, gone at the end.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!("fm-usage-app-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+
+        fn file(&self, rel: &str, size: usize) -> &Self {
+            let p = self.0.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, vec![b'x'; size]).unwrap();
+            self
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn window(loc: Loc) -> App {
+        let mut app = App::new(loc);
+        app.offscreen = true;
+        app.reload(None);
+        app
+    }
+
+    fn over(dir: &Path) -> Loc {
+        Loc::Usage { dir: dir.to_path_buf(), files: false }
+    }
+
+    /// Windows writes numbers as the user's region does.
+    fn cs(s: impl AsRef<str>) -> String {
+        s.as_ref().replace('.', ",").replace('\u{a0}', " ").replace(" KB", " kB")
+    }
+
+    fn rows(app: &App) -> Vec<(String, String)> {
+        app.tab().entries.iter().map(|e| (e.name.clone(), size_text(app.tab(), e))).collect()
+    }
+
+    fn focus(app: &mut App, name: &str) -> usize {
+        let i = app.tab().entries.iter().position(|e| e.name == name).unwrap_or_else(|| panic!("no {name}"));
+        app.tab_mut().sel.select_only(i);
+        i
+    }
+
+    /// The folder's files by std::fs, links not followed.
+    fn recount(d: &Path) -> (u64, u64) {
+        std::fs::read_dir(d).unwrap().flatten().fold((0, 0), |(b, n), e| {
+            let t = e.file_type().unwrap();
+            let more = if t.is_dir() { recount(&e.path()) } else if t.is_file() { (e.metadata().unwrap().len(), 1) } else { (0, 0) };
+            (b + more.0, n + more.1)
+        })
+    }
+
+    fn link(at: &Path, to: &Path) {
+        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at).arg(to).output().unwrap();
+        assert!(ok.status.success());
+    }
+
+    #[test]
+    fn a_walked_folder_is_what_std_counts_and_no_junction_is_followed() {
+        let (d, other) = (Dir::new("walk"), Dir::new("walk-other"));
+        other.file("daleko.bin", 900_000);
+        d.file(r"a\x.bin", 5000).file(r"a\deep\er\y.bin", 7000).file(r"node_modules\m\z.js", 20_000).file("b.txt", 3000).file("empty.txt", 0);
+        std::fs::create_dir(d.0.join("nic")).unwrap();
+        link(&d.0.join("odkaz"), &other.0);
+        let app = window(over(&d.0));
+        let t = app.tab();
+        let of = |n: &str| t.entries.iter().find(|e| e.name == n).unwrap();
+        assert_eq!((total(t).bytes, total(t).files), recount(&d.0));
+        // The biggest first, folders and files together; the rest has nothing.
+        assert_eq!(t.entries.iter().take(3).map(|e| e.name.as_str()).collect::<Vec<_>>(), ["node_modules", "a", "b.txt"]);
+        assert_eq!((share(t, of("odkaz")).0.as_str(), size_text(t, of("odkaz")).as_str()), ("odkaz jinam", "—"));
+        assert_eq!(share(t, of("nic")).0, "0 %");
+        assert_eq!(share(t, of("a")).0, "34 %");
+        assert!(cs(status(t)).starts_with("34,2 kB, 5 souborů, změřeno v"), "{}", status(t));
+        assert_eq!(missing(t), "V této složce je započítané všechno.");
+        assert_eq!(describe(t, of("a")), format!("{}, podíl 34 %", fsys::format_size(12_000)));
+    }
+
+    #[test]
+    fn walking_in_up_and_back_keeps_the_place() {
+        let d = Dir::new("steps");
+        d.file(r"a\x.bin", 5000).file(r"a\in\y.bin", 7000).file("b.txt", 3000);
+        let mut app = window(over(&d.0));
+        let i = focus(&mut app, "a");
+        app.open(i, false);
+        assert_eq!(app.tab().loc, over(&d.0.join("a")));
+        assert_eq!(rows(&app).len(), 2);
+        // From the tree walked before: a row and the inside of it say the same.
+        assert_eq!(total(app.tab()).bytes, 12_000);
+        app.up();
+        assert_eq!((&app.tab().loc, app.tab().focused_name().as_deref()), (&over(&d.0), Some("a")));
+        focus(&mut app, "b.txt");
+        app.go(Loc::Folder(d.0.clone()));
+        app.back();
+        assert_eq!((&app.tab().loc, app.tab().focused_name().as_deref()), (&over(&d.0), Some("b.txt")));
+        assert_eq!((app.tab().view, app.tab().sort, app.tab().asc), (View::List, SortKey::Size, false));
+        // ⋯: the same folder, and the overview again.
+        toggle(&mut app);
+        assert_eq!(app.tab().loc, Loc::Folder(d.0.clone()));
+        toggle(&mut app);
+        assert_eq!(app.tab().loc, over(&d.0));
+        // Off a drive.
+        app.tab_mut().loc = over(Path::new(r"Q:\"));
+        app.up();
+        assert_eq!(app.tab().loc, Loc::Computer);
+    }
+
+    #[test]
+    fn the_other_pill_is_no_step_of_the_history() {
+        let d = Dir::new("pills");
+        d.file(r"a\x.bin", 5000).file(r"a\in\y.bin", 7000).file("b.txt", 3000);
+        let mut app = window(over(&d.0));
+        let steps = |a: &App| (a.tab().hist.can_back(), a.tab().hist.can_forward());
+        let before = steps(&app);
+        click(&mut app, 1);
+        assert_eq!(app.tab().loc, Loc::Usage { dir: d.0.clone(), files: true });
+        assert_eq!(rows(&app).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["y.bin", "x.bin", "b.txt"]);
+        assert_eq!(app.tab().path_of(0), d.0.join(r"a\in\y.bin"));
+        assert_eq!(status_line(app.tab()), format!("3 největší soubory, dohromady {}", fsys::format_size(15_000)));
+        assert_eq!(steps(&app), before);
+        let cols: Vec<SortKey> = crate::columns::choices(&app);
+        assert!(!cols.contains(&SortKey::Share) && cols.contains(&SortKey::Location));
+        click(&mut app, 0);
+        assert_eq!(rows(&app).len(), 2);
+        assert!(crate::columns::choices(&app).contains(&SortKey::Share));
+        app.go(Loc::Folder(d.0.clone()));
+        assert!(!crate::columns::choices(&app).contains(&SortKey::Share), "only offered here");
+    }
+
+    #[test]
+    fn links_and_refused_folders_open_normally_and_the_bin_is_the_real_one() {
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        demo(&mut app, "folders");
+        let row = |app: &App, n: &str| app.tab().entries.iter().position(|e| e.name == n).unwrap();
+        let at = |app: &App, n: &str| crate::shellns::loc_of(app, row(app, n));
+        assert_eq!(at(&app, "Users"), Some(over(Path::new(r"C:\Users"))));
+        assert_eq!(at(&app, "Documents and Settings"), Some(Loc::Folder(r"C:\Documents and Settings".into())));
+        assert_eq!(at(&app, "System Volume Information"), Some(Loc::Folder(r"C:\System Volume Information".into())));
+        assert_eq!(at(&app, "pagefile.sys"), None);
+        // The bin: nothing touches the folder its files are in.
+        let bin = row(&app, "$Recycle.Bin");
+        assert_eq!(app.tab().entries[bin].shown(true), "Koš");
+        assert!(matches!(crate::shellns::loc_of(&app, bin), Some(Loc::Shell { id, .. }) if crate::shellns::is_recycle_bin(&id)));
+        app.tab_mut().sel.select_only(bin);
+        assert!(app.tab().selected_paths().is_empty() && crate::shellns::selection(&app).is_none() && crate::shellns::selected_files(&app).is_none());
+        app.tab_mut().sel.select_all();
+        assert_eq!(app.tab().selected_paths().len(), app.tab().entries.len() - 1);
+        crate::win::begin_rename(&mut app);
+        assert!(app.batch.as_ref().is_none_or(|b| !b.items.contains(&PathBuf::from(r"C:\$Recycle.Bin"))));
+    }
+
+    #[test]
+    fn rows_say_what_is_not_known() {
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        demo(&mut app, "folders");
+        let t = app.tab();
+        let say = |n: &str| {
+            let e = t.entries.iter().find(|e| e.name == n).unwrap();
+            (cs(share(t, e).0), cs(size_text(t, e)))
+        };
+        let is = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(say("Users"), is("42 %", "173 GB"));
+        assert_eq!(say("Windows"), is("aspoň 12 %", "aspoň 48,1 GB"));
+        assert_eq!(say("Práce").0, "0,4 %");
+        assert_eq!(say("Temp").0, "méně než 0,1 %");
+        assert_eq!(say("System Volume Information"), is("není přístup", "—"));
+        assert_eq!(say("Documents and Settings"), is("odkaz jinam", "—"));
+        assert_eq!(say("Archiv online").0, "jen online");
+        assert_eq!(say("Odkazy").0, "započítáno jinde");
+        assert_eq!(say("Recovery"), is("—", "—"));
+        assert!(cs(status(t)).starts_with("Obsazeno 412 GB, v přehledu 37"), "{}", status(t));
+        assert!(status(t).contains(", nezařazeno 3"), "{}", status(t));
+        let m = cs(missing(t));
+        for part in [
+            "Na disku ",
+            "je obsazeno 412 GB, přehled z toho vysvětluje 37",
+            "tvoří hlavně:\n• složky, do kterých Soubory nemají přístup (121), například System Volume Information s body obnovení\n• zaokrouhlení souborů",
+            "V přehledu se nepočítá:\n• soubory, které jsou jen online: 120 GB\n• další názvy téhož souboru: 6,00 GB",
+        ] {
+            assert!(m.contains(part), "{part} in {m}");
+        }
+        assert!(!m.contains("nezměřily"));
+        // More than is taken.
+        app.tab_mut().usage.taken = Some(300 << 30);
+        let t = app.tab();
+        assert!(missing(t).starts_with("Přehled dává dohromady o 7"), "{}", missing(t));
+        assert!(cs(status(t)).starts_with("Obsazeno 300 GB") && !status(t).contains("nezařazeno"));
+        demo(&mut app, "measuring");
+        assert_eq!(status(app.tab()), "Měří se složky mimo index… 12 z 340");
+        assert_eq!(button(app.tab()), "Zastavit");
+        press_button(&mut app);
+        assert_eq!((button(app.tab()), app.tab().usage.job.is_some()), ("Co v přehledu není", false));
+        assert!(missing(app.tab()).contains("• složky, které se zatím nezměřily (328)"));
+        let users = &app.tab().entries[0];
+        assert_eq!((users.name.as_str(), cs(size_text(app.tab(), users)).as_str()), ("Users", "aspoň 173 GB"));
+    }
+
+    #[test]
+    fn a_stopped_or_left_measurement_says_nothing_more() {
+        let d = Dir::new("late");
+        d.file("b.txt", 3000);
+        let mut app = window(over(&d.0));
+        let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false) });
+        app.tab_mut().usage.job = Some(Job { s: s.clone(), hwnd: 0 });
+        let id = app.tab().id;
+        app.go(Loc::Folder(d.0.clone()));
+        assert!(s.stopped() && s.token.is_cancelled(), "leaving ends the work");
+        s.slot().news = Some(News { lines: Vec::new(), done: true, ..Default::default() });
+        arrived(&mut app, id, &s);
+        assert!(app.tab().usage.news.is_none());
+        assert_eq!(app.tab().entries.len(), 1);
+    }
+
+    #[test]
+    fn the_focus_stays_on_its_item_when_rows_change_places() {
+        let d = Dir::new("busy");
+        d.file("b.txt", 3000).file("c.txt", 1000);
+        let mut app = window(over(&d.0));
+        focus(&mut app, "c.txt");
+        let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false) });
+        app.tab_mut().usage.job = Some(Job { s: s.clone(), hwnd: 0 });
+        let line = |n: &str, bytes: u64| Line { e: Entry { size: bytes, sized: true, ..entry(&d.0.join(n), false, 0x20, 0) }, sum: Sum { bytes, files: 1, ..Default::default() }, is: Is::Known };
+        s.slot().news = Some(News { lines: vec![line("b.txt", 3000), line("c.txt", 9000)], done: true, ..Default::default() });
+        let id = app.tab().id;
+        arrived(&mut app, id, &s);
+        assert_eq!((rows(&app)[0].0.as_str(), app.tab().focused_name().as_deref()), ("c.txt", Some("c.txt")));
+    }
+
+    #[test]
+    fn deleted_and_renamed_items_leave_the_numbers_right() {
+        let d = Dir::new("ops");
+        d.file(r"a\x.bin", 5000).file("b.txt", 3000).file("c.txt", 1000);
+        let mut app = window(over(&d.0));
+        std::fs::remove_file(d.0.join("b.txt")).unwrap();
+        d.file(r"novy\n.bin", 9000);
+        after_operation(&mut app);
+        assert_eq!(rows(&app).iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["novy", "a", "c.txt"]);
+        assert_eq!(total(app.tab()).bytes, 15_000);
+        std::fs::rename(d.0.join("c.txt"), d.0.join("d.txt")).unwrap();
+        after_rename(&mut app, &d.0.join("c.txt"), "d.txt");
+        show(&mut app);
+        assert_eq!(rows(&app)[2].0, "d.txt");
+        // Deeper than shown, as among the biggest files: gone, and back again (an undo).
+        let deep = d.0.join(r"novy\n.bin");
+        std::fs::rename(&deep, d.0.join("n.stranou")).unwrap();
+        set_files(&mut app, true);
+        after_operation(&mut app);
+        assert!(app.tab().entries.iter().all(|e| e.name != "n.bin"));
+        std::fs::rename(d.0.join("n.stranou"), &deep).unwrap();
+        after_operation(&mut app);
+        assert_eq!((rows(&app)[0].0.as_str(), rows(&app).len()), ("n.bin", 3));
+        set_files(&mut app, false);
+        // Measured anew on F5.
+        d.file("e.txt", 50_000);
+        app.ask_again();
+        app.reload(None);
+        assert_eq!(rows(&app)[0].0, "e.txt");
+    }
+
+    #[test]
+    fn a_removed_drive_takes_the_walk_with_it() {
+        let d = Dir::new("eject");
+        d.file("b.txt", 3000);
+        let mut app = window(over(&d.0));
+        let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false) });
+        app.tab_mut().usage.job = Some(Job { s: s.clone(), hwnd: 0 });
+        let root = fsys::root_key(&d.0).unwrap();
+        leave_drive(app.tab_mut(), &root);
+        forget_drive(&root);
+        assert!(trees_with(&d.0).is_empty());
+        assert!(s.stopped() && app.tab().usage.job.is_none());
+    }
+
+    #[test]
+    fn sizes_of_an_ordinary_folder_never_land_in_an_overview() {
+        let d = Dir::new("sizes");
+        d.file(r"a\x.bin", 5000);
+        let app = window(over(&d.0));
+        crate::search::request_sizes(&app);
+        assert_eq!(rows(&app), [("a".to_string(), fsys::format_size(5000))]);
+    }
+
+    #[test]
+    fn a_saved_window_opens_the_plain_folder() {
+        assert_eq!(crate::session::place_text(&over(Path::new(r"C:\x"))), "folder\tC:\\x");
+        let app = window(over(Path::new(r"X:\neni")));
+        assert_eq!(Step::of(app.tab()).loc, over(Path::new(r"X:\neni")), "the closed tab's history keeps it");
+        assert_eq!(crate::address::text_of(&app), r"X:\neni");
+        assert!(app.tab().error.is_some());
+    }
+
+    #[test]
+    fn hidden_items_ask_once_more() {
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        demo(&mut app, "folders");
+        let hide = |app: &mut App, n: &str| {
+            let i = focus(app, n);
+            app.tab_mut().entries[i].attrs |= 2;
+        };
+        focus(&mut app, "Users");
+        assert_eq!(hidden_question(&app), None);
+        hide(&mut app, "ProgramData");
+        assert_eq!(hidden_question(&app).unwrap(), "„ProgramData“ je skrytá položka Windows nebo programů. Přesunout ji do koše?");
+        app.tab_mut().sel.select_all();
+        assert_eq!(hidden_question(&app).unwrap(), "Ve výběru jsou skryté položky Windows nebo programů. Přesunout je do koše?");
+    }
+
+    #[test]
+    fn words_for_numbers() {
+        let gb = 1u64 << 30;
+        assert_eq!([percent(0, gb), percent(1, gb), percent(gb / 250, gb), percent(gb / 3, gb), percent(gb, gb)].map(cs), ["0 %", "méně než 0,1 %", "0,4 %", "33 %", "100 %"]);
+        assert_eq!([at_word("9:05"), at_word("14:05"), at_word("2:00"), at_word("20:15"), at_word("15:00")], ["v", "ve", "ve", "ve", "v"]);
+        assert_eq!([files_word(1), files_word(3), files_word(48_312)].map(cs), ["1 soubor", "3 soubory", "48 312 souborů"]);
+        assert_eq!(biggest(200), "200 největších souborů");
+    }
+}

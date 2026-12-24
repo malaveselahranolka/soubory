@@ -491,23 +491,29 @@ pub fn scope_hit(app: &App, x: f32, y: f32) -> Hit {
         .unwrap_or(Hit::Empty)
 }
 
+/// The ground of pill `k` of the bar above the list; the ink for its label.
+pub fn pill(app: &App, c: &mut Canvas, t: &Theme, k: usize, r: Rect, on: bool) -> Color {
+    if on && t.glass.is_some() {
+        raised(c, t, r);
+    } else if on {
+        c.round(r, 6.0, if t.mode == Mode::HighContrast { t.accent } else { t.pill });
+    } else if app.hover == Hit::Scope(k) {
+        c.round(r, t.round(6.0, r.h), t.hover);
+    }
+    if on && t.mode == Mode::HighContrast { t.on_accent } else if on { t.ink } else { t.ink2 }
+}
+
 fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     match crate::placebar::above(app) {
         Some(Above::Search) => {}
+        Some(Above::Usage) => return crate::usage::draw(app, c, t, bar),
         Some(Above::Place) | None => return crate::placebar::draw(app, c, t, bar),
     }
     c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
     let pills = scope_pills(app, c);
     *app.scope_rects.borrow_mut() = pills.iter().map(|p| p.0).collect();
     for (k, (r, label, on)) in pills.iter().enumerate() {
-        if *on && t.glass.is_some() {
-            raised(c, t, *r);
-        } else if *on {
-            c.round(*r, 6.0, if t.mode == Mode::HighContrast { t.accent } else { t.pill });
-        } else if app.hover == Hit::Scope(k) {
-            c.round(*r, t.round(6.0, r.h), t.hover);
-        }
-        let ink = if *on && t.mode == Mode::HighContrast { t.on_accent } else if *on { t.ink } else { t.ink2 };
+        let ink = pill(app, c, t, k, *r, *on);
         if k + 1 == pills.len() {
             c.text(label, Rect::new(r.x + 10.0, r.y, r.w - 24.0, r.h), Font::Small, ink, Align::Start);
             c.icon(crate::phosphor::Ico::CaretDown, crate::phosphor::Weight::Bold, Rect::new(r.r() - 20.0, r.y, 12.0, r.h), 9.0, ink);
@@ -581,7 +587,7 @@ pub fn side_row_at(app: &App, x: f32, y: f32) -> Option<usize> {
 
 fn side_selected(app: &App, row: &Row) -> bool {
     match row {
-        Row::Item { loc, .. } => &app.tab().loc == loc,
+        Row::Item { loc, .. } => app.tab().loc.shows(loc),
         Row::Tag(i) => app.tab().loc == Loc::Tag(*i),
         Row::Divider | Row::Spacer | Row::Note { .. } => false,
     }
@@ -902,6 +908,10 @@ fn header_cell(c: &mut Canvas, t: &Theme, r: Rect, title: &str, col: Col, sorted
 /// fm's own icon for `e` in the current tab, or None where the shell's icon stays: programs,
 /// custom folders, drives, and virtual places other than the Recycle Bin.
 pub fn own_icon(app: &mut App, e: &fsys::Entry) -> Option<crate::fileicons::Own> {
+    // The Bin's row among what takes up space has the Bin's icon.
+    if e.shell.is_some() && matches!(app.tab().loc, Loc::Usage { .. }) {
+        return None;
+    }
     let virt = virtual_place(app);
     let dir = app.tab().dir();
     crate::fileicons::own_in(&mut app.icons, e, &dir, virt)
@@ -931,7 +941,7 @@ pub fn ensure_icon(app: &mut App, i: usize) -> i32 {
     let dir = tab.dir();
     let e = tab.entries[i].clone();
     let icon = match &e.full {
-        _ if matches!(tab.loc, Loc::Shell { .. } | Loc::Computer) && e.shell.is_some() => app.icons.index_for_shell(e.shell.as_ref().unwrap(), &e),
+        _ if matches!(tab.loc, Loc::Shell { .. } | Loc::Computer | Loc::Usage { .. }) && e.shell.is_some() => app.icons.index_for_shell(e.shell.as_ref().unwrap(), &e),
         Some(p) if matches!(tab.loc, Loc::Computer) => crate::devices::icon(p).map_or_else(|| app.icons.index_for_path(p), crate::icons::settled),
         Some(p) => {
             let parent = p.parent().map(|q| q.to_path_buf()).unwrap_or_default();
@@ -976,6 +986,9 @@ fn sel_colors(app: &App, t: &Theme) -> (Color, Color) {
 }
 
 fn cell_text(app: &App, path: &std::path::Path, e: &fsys::Entry, col: Col) -> String {
+    if col == Col::Size && matches!(app.tab().loc, Loc::Usage { .. }) {
+        return crate::usage::size_text(app.tab(), e);
+    }
     if let Col::Media(p) = col { crate::media::text(app, path, e, p) } else { columns::text(e, col) }
 }
 
@@ -1081,6 +1094,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                     let loc = c.fit_path(&columns::location(&e), Font::Body, cell.w - 16.0);
                     c.text(&loc, cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start);
                 }
+                Col::Share => crate::usage::cell(app, c, t, &e, cell, ink2, selected),
                 _ if columns::right_aligned(*col) => c.text(&cell_text(app, &path, &e, *col), Rect::new(cell.x, r.y, (cell.w - 22.0).max(0.0), r.h), Font::Body, ink2, Align::End),
                 _ => c.text(&cell_text(app, &path, &e, *col), cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start),
             }
@@ -1206,6 +1220,10 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Nic nenalezeno".into(),
             "Zkuste kratší nebo jiný výraz.".into(),
         ),
+        (None, Loc::Usage { .. }) => {
+            let (title, hint) = crate::usage::empty(tab);
+            (g::EMPTY, title.into(), hint.into())
+        }
         (None, Loc::Shell { id, .. }) if crate::shellns::is_recycle_bin(id) => (
             g::EMPTY,
             "Koš je prázdný".into(),
@@ -1564,6 +1582,10 @@ pub fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
             );
             v
         }
+        Loc::Usage { dir, .. } => {
+            let up = fsys::crumbs(dir).into_iter().map(|(dir, n)| (Loc::Usage { dir, files: false }, n));
+            std::iter::once((Loc::Computer, "Tento počítač".to_string())).chain(up).collect()
+        }
         Loc::Shell { id, name } => crate::shellns::crumbs(id, name),
         other => vec![(other.clone(), other.title())],
     };
@@ -1760,7 +1782,10 @@ pub fn status_text(app: &App) -> String {
             format!("Vybráno {sel} z {n}")
         }
     } else {
-        crate::search::cut(tab).map_or_else(|| items(n), |s| format!("{s} položek"))
+        match tab.loc {
+            Loc::Usage { .. } if tab.find.filter.is_empty() => crate::usage::status_line(tab),
+            _ => crate::search::cut(tab).map_or_else(|| items(n), |s| format!("{s} položek")),
+        }
     };
     match tab.loc.folder().and_then(crate::facts::free_in) {
         Some(free) if sel == 0 => format!("{base}, {} volných", fsys::format_size(free)),

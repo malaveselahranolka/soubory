@@ -97,7 +97,7 @@ fn go_round(app: &mut App, back: bool, parts: Vec<Vec<Hit>>) {
             .copied()
             .find(|h| {
                 matches!(h, Hit::SideRow(k) if match &app.side_rows[*k] {
-                    Row::Item { loc, .. } => *loc == tab.loc,
+                    Row::Item { loc, .. } => tab.loc.shows(loc),
                     Row::Tag(i) => tab.loc == crate::app::Loc::Tag(*i),
                     _ => false,
                 })

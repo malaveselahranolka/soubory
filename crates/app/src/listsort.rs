@@ -130,7 +130,7 @@ pub fn sort_in(entries: &mut [Entry], dir: &Path, key: SortKey, ascending: bool,
         SortKey::Modified => entries.iter().map(|e| e.modified).collect(),
         SortKey::Created => entries.iter().map(|e| e.created).collect(),
         // Folders carry their size once the index has reported it (0 until then).
-        SortKey::Size => entries.iter().map(|e| e.size).collect(),
+        SortKey::Size | SortKey::Share => entries.iter().map(|e| e.size).collect(),
         SortKey::Kind => ranks(&entries.iter().map(fsys::kind_name).collect::<Vec<_>>()),
         SortKey::Ext => ranks(&entries.iter().map(|e| e.ext().to_lowercase()).collect::<Vec<_>>()),
         // By the first tag; what has none comes after.

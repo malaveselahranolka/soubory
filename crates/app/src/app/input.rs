@@ -448,6 +448,7 @@ impl App {
             Hit::Scope(k) => match crate::placebar::above(self) {
                 Some(Above::Search) => crate::search::pick_pill(self, k),
                 Some(Above::Place) => crate::placebar::click(self, k),
+                Some(Above::Usage) => crate::usage::click(self, k),
                 None => {}
             },
             Hit::Crumb(k) => {

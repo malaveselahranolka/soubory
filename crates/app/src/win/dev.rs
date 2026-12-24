@@ -95,6 +95,10 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
             let _ = unsafe { windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None) };
             *log += &format!("free shown {:?} free {}\n", crate::facts::free_in(d).map(crate::fsys::format_size), crate::fsys::format_size(free));
         }
+    } else if step == "overview" {
+        crate::usage::toggle(app);
+    } else if step == "usage" {
+        *log += &crate::usage::dump(app);
     } else if step == "objects" {
         use windows::Win32::System::Threading::*;
         *log += &format!("user objects {}\n", unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) });

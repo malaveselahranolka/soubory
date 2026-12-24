@@ -253,7 +253,7 @@ fn take_back(root: &str) {
     let old: Vec<Reg> = REGS.with(|r| r.borrow_mut().extract_if(.., |r| r.root == root).collect());
     std::thread::spawn(move || drop(old));
     crate::win::for_each_app(|a| {
-        if a.tab().loc.folder().and_then(fsys::root_key).as_deref() == Some(root) {
+        if a.tab().loc.dir_shown().and_then(fsys::root_key).as_deref() == Some(root) {
             if a.busy() {
                 a.tab_mut().stale = true;
                 crate::win::watch_current(a);

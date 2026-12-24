@@ -72,6 +72,7 @@ mod trace;
 mod tree;
 mod uia;
 mod undo;
+mod usage;
 mod theme;
 mod thumbs;
 mod viewmenu;

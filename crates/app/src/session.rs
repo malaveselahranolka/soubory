@@ -48,9 +48,10 @@ struct Kept {
     by_rank: bool,
 }
 
-fn place_text(loc: &Loc) -> String {
+pub(crate) fn place_text(loc: &Loc) -> String {
     match loc {
-        Loc::Folder(p) => format!("folder\t{}", p.display()),
+        // Measuring a drive is not for signing in: the plain folder opens.
+        Loc::Folder(p) | Loc::Usage { dir: p, .. } => format!("folder\t{}", p.display()),
         Loc::Computer => "computer".into(),
         Loc::Recents => "recents".into(),
         Loc::Tag(i) => format!("tag\t{i}"),
