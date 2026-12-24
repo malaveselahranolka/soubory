@@ -180,6 +180,11 @@ fn content(app: &mut App) {
     app.invalidate();
 }
 
+/// What acts on the list's selection must not do so from another part.
+fn for_the_list(vk: VIRTUAL_KEY) -> bool {
+    matches!(vk, VK_DELETE | VK_F2 | VK_PRIOR | VK_NEXT | VK_RETURN | VK_SPACE | VK_DOWN)
+}
+
 /// A key while no sheet is open. True: taken here.
 pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
     if matches!(vk, VK_TAB | VK_F6) && !ctrl && !alt {
@@ -187,9 +192,14 @@ pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
         return true;
     }
     let Focus::Bar(h) = app.focus else { return false };
+    let steps = !ctrl && !alt && matches!(vk, VK_UP | VK_LEFT | VK_RIGHT | VK_HOME | VK_END);
     let Some(r) = rect(app, h) else {
-        app.focus = Focus::Content;
-        return false;
+        // What the key was for has gone (an operation ended, the pane shows another file); the
+        // list does not get it. A file that is only read again gives its parts back.
+        if vk == VK_ESCAPE || !matches!(h, Hit::Preview(_)) || !app.pane.returns() {
+            content(app);
+        }
+        return steps || vk == VK_ESCAPE || for_the_list(vk);
     };
     if !ctrl && !alt && crate::tree::keys(app, h, vk) {
         return true;
@@ -247,8 +257,7 @@ pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
             content(app);
             true
         }
-        // What acts on the list's selection must not do so from here.
-        VK_DELETE | VK_F2 | VK_PRIOR | VK_NEXT | VK_RETURN | VK_SPACE | VK_DOWN => true,
+        vk if for_the_list(vk) => true,
         // Shortcuts work everywhere; letters look for a name in the list again.
         _ => {
             if (VK_0.0..=VK_Z.0).contains(&vk.0) && !ctrl && !alt {
@@ -345,6 +354,26 @@ mod tests {
         app.relayout();
         next(&mut app, true);
         assert!(matches!(app.focus, Focus::Bar(Hit::Header(_))));
+    }
+
+    /// The part in focus may go with what the pane shows: the key meant for it does nothing in the list.
+    #[test]
+    fn a_key_for_a_part_that_has_gone_does_not_reach_the_list() {
+        let mut app = app();
+        app.preview_on = true;
+        app.relayout();
+        let play = Focus::Bar(Hit::Preview(crate::preview::Part::Play));
+        for vk in [VK_DELETE, VK_F2, VK_RETURN, VK_SPACE, VK_DOWN, VK_PRIOR] {
+            // The file is read again: the part is back in a moment.
+            (app.pane.content, app.focus) = (crate::preview::Content::Loading, play);
+            assert!(key(&mut app, vk, false, false, false) && app.focus == play, "{vk:?}");
+            app.pane.content = crate::preview::Content::Icon;
+            assert!(key(&mut app, vk, false, false, false) && app.focus == Focus::Content, "{vk:?}");
+            assert!(!key(&mut app, vk, false, false, false), "{vk:?}: the next one is the list's");
+        }
+        (app.pane.content, app.focus) = (crate::preview::Content::Loading, play);
+        assert!(!key(&mut app, VK_F5, false, false, false) && app.focus == play, "shortcuts work everywhere");
+        assert!(key(&mut app, VK_ESCAPE, false, false, false) && app.focus == Focus::Content);
     }
 
     #[test]

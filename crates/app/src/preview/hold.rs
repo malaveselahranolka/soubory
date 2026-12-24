@@ -181,7 +181,7 @@ pub fn released(root: &str, limit: Duration) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::shell::ops::{Item, Kind};
     use std::{
@@ -218,7 +218,7 @@ mod tests {
 
     /// A handler: a thread with the file open so that nobody can rename or delete it, until it is
     /// told to end. Like prevhost it lets go only after a while.
-    fn handler(p: &Path) -> std::thread::JoinHandle<()> {
+    pub(crate) fn handler(p: &Path) -> std::thread::JoinHandle<()> {
         let (tx, rx) = channel::<()>();
         let h = hold(p, Some(Box::new(move || drop(tx)))).unwrap();
         let f = std::fs::OpenOptions::new().read(true).share_mode(1).open(p).unwrap();

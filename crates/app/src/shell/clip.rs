@@ -285,6 +285,7 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
                 };
                 let cut = effect_of(&d, CFSTR_PREFERREDDROPEFFECT).is_some_and(|e| e.0 & DROPEFFECT_MOVE.0 != 0);
                 let zip = shell.as_ref().and_then(crate::shellns::archive_of);
+                let _away = crate::preview::let_go(files.iter().filter(|_| cut).chain(&zip).map(|p| &**p));
                 let done = crate::undo::out_of_bin(&files, dir.as_deref(), || crate::archive::hand_over(zip.as_deref(), || crate::shellns::put(&target, &d, cut).is_ok()));
                 used2.store(done && cut && !files.is_empty() && !files.iter().any(|p| ops::there(p)), std::sync::atomic::Ordering::Relaxed);
                 *made2.lock().unwrap() = dir.as_ref().and_then(|d| created_since(d, &before).map(|n| d.join(n)));

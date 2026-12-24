@@ -1313,6 +1313,22 @@ mod tests {
         crate::tags::clear(&[f]);
     }
 
+    /// The preview of a deleted file has it open when "Obnovit" is pressed.
+    #[test]
+    fn a_preview_lets_go_of_a_file_that_leaves_the_bin() {
+        let o = Own::new("held");
+        let (bin, id, _) = o.deleted("nahled.txt");
+        let t = crate::preview::hold::tests::handler(&bin);
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        crate::shellns::invoke(&app, vec![id], "undelete");
+        t.join().unwrap();
+        while !o.0.join("nahled.txt").exists() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!bin.exists());
+    }
+
     /// The effect a finished move returns is "nothing"; what really happened is in the data.
     #[test]
     fn a_move_by_another_program_is_noticed() {

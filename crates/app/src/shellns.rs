@@ -510,8 +510,11 @@ pub fn invoke(app: &App, ids: Vec<ShellId>, verb: &'static str) {
     let (owner, done) = (app.hwnd.0 as isize, matches!(verb, "delete" | "undelete").then(|| relist(app)));
     crate::shell::on_menu_thread(move |_| {
         let owner = HWND(owner as *mut c_void);
+        // Files of the Bin or of a library: the preview has the selected one open.
+        let files: Vec<PathBuf> = if let "delete" | "undelete" = verb { ids.iter().filter_map(fs_path).collect() } else { Vec::new() };
+        let _away = crate::preview::let_go(files.iter().map(|p| &**p));
         if let Some(cm) = ui_object::<IContextMenu>(owner, &ids) {
-            let deleted: Vec<PathBuf> = if verb == "undelete" { ids.iter().filter_map(fs_path).collect() } else { Vec::new() };
+            let deleted = if verb == "undelete" { files.clone() } else { Vec::new() };
             crate::undo::out_of_bin(&deleted, None, || crate::shell::invoke_named(&cm, owner, verb));
         }
         if let Some(d) = done {
@@ -592,6 +595,7 @@ pub fn rename(app: &mut App, i: usize, name: &str) -> bool {
         app,
         move || unsafe {
             let w = crate::fsys::wide(&name);
+            let _away = crate::preview::let_go(fs_path(&id).as_deref());
             let f = id.parent().and_then(|p| folder(&p)).ok_or_else(|| Error::from(E_FAIL))?;
             f.SetNameOf(Some(HWND(owner as *mut c_void)), id.last(), PCWSTR(w.as_ptr()), SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FOREDITING.0), None).map(|_| name)
         },

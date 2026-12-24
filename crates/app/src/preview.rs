@@ -43,7 +43,7 @@ use windows::{
 };
 
 mod controls;
-mod hold;
+pub(crate) mod hold;
 
 /// A preview's content is ready (hub): lparam = boxed `Arrived`.
 pub const WM_APP_PREVIEW: u32 = WM_APP + 66;
@@ -166,6 +166,7 @@ const STUCK: &str = "Náhled neodpovídá. Soubor můžete otevřít v jeho prog
 pub const BUSY: &str = "Se souborem se právě pracuje.";
 /// It was renamed, moved or deleted, and nothing else is selected now.
 const GONE: &str = "Soubor tu už není.";
+const EMPTY: &str = "Soubor je prázdný.";
 const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
 
@@ -406,8 +407,9 @@ impl Preview {
         self.left.reverse();
         if e.is_placeholder() {
             self.content = Content::Cloud;
-        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() {
-            self.content = Content::Cannot("Soubor je prázdný.".into());
+        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() && !(e.attrs == 0 && e.shell.is_none()) {
+            // (Not a row of which only the path is known, fsys::entries_of: `read` finds out.)
+            self.content = Content::Cannot(EMPTY.into());
         } else if hold::away(&self.path) {
             self.content = Content::Cannot(BUSY.into());
         } else {
@@ -562,6 +564,11 @@ impl Preview {
     /// Something else is about to be shown: worth a moment, instead of blinking.
     pub fn waits(&self) -> bool {
         matches!(self.content, Content::Loading) || matches!(self.why(), Some(BUSY | GONE))
+    }
+
+    /// The file is only being read again, or an operation has it: its parts come back.
+    pub fn returns(&self) -> bool {
+        matches!(self.content, Content::Loading) || self.why() == Some(BUSY)
     }
 
     /// Why nothing of the file is shown; None when it is, or when there is just no preview for it.
@@ -1159,6 +1166,9 @@ fn read(j: &Job) -> Made {
     };
     let Some(_held) = hold(&j.path, Some(Box::new(stop))) else { return cannot(BUSY) };
     crate::pool::maybe_fake_stuck(&j.path);
+    if j.entry.size == 0 && std::fs::metadata(&j.path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        return cannot(EMPTY);
+    }
     match j.way {
         Way::Folder => crate::listing::folder(j),
         Way::Archive => crate::listing::archive(j),
@@ -1560,11 +1570,19 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let why = |name: &str, size: u64| {
             let mut p = Preview::new(HWND::default(), false, 2560);
-            p.show(&d.join(name), &entry(name, size));
+            p.show(&d.join(name), &Entry { attrs: 0x20, ..entry(name, size) });
             (p.why().map(str::to_string), p.state().to_string())
         };
         assert_eq!(why("nic.txt", 0).0.unwrap(), "Soubor je prázdný.");
         assert_eq!(why("neni.txt", 5).0.unwrap(), "Soubor nelze přečíst: položka tu už není.");
+        // A row that is only a path (its drive does not answer the list yet) says nothing of a size.
+        let bare = |name: &str, text: &str| {
+            std::fs::write(d.join(name), text).unwrap();
+            let mut p = Preview::new(HWND::default(), false, 2560);
+            p.show(&d.join(name), &Entry { full: Some(d.join(name)), ..entry(name, 0) });
+            p.state().to_string()
+        };
+        assert_eq!((bare("cesta.txt", "text"), bare("cesta2.txt", "")), ("text".into(), "Soubor je prázdný.".into()));
         assert_eq!(why("neni.png", 5).0.unwrap(), "Soubor nelze přečíst: položka tu už není.");
         std::fs::write(d.join("zlom.png"), "toto není obrázek").unwrap();
         assert_eq!(why("zlom.png", 5).0.unwrap(), BAD_PICTURE);
