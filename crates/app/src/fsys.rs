@@ -838,6 +838,12 @@ pub fn format_size(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
+/// `s` with the decimal comma or point that [`format_size`] writes beside it.
+pub fn decimal(s: String) -> String {
+    static POINT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *POINT.get_or_init(|| format_size(1536).contains('.')) { s } else { s.replace('.', ",") }
+}
+
 pub fn local_time(t: u64) -> Option<SYSTEMTIME> {
     unsafe {
         let ft = FILETIME {

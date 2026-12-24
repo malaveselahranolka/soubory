@@ -30,7 +30,7 @@ pub(super) fn size(n: u64) -> String {
     };
     let v = n as f64 / (1u64 << by) as f64;
     let digits = (by >= 30 || v < 10.0) as usize;
-    format!("{v:.digits$}{NB}{unit}").replace('.', ",")
+    fsys::decimal(format!("{v:.digits$}{NB}{unit}"))
 }
 
 /// As a person would round it; None for a few seconds.

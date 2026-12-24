@@ -265,7 +265,10 @@ fn only_the_try_with_an_administrators_rights_is_windows_own() {
 // ---- words ------------------------------------------------------------------------------------------
 
 fn plain(s: &str) -> String {
-    s.replace(['\u{a0}', '\u{202f}'], " ")
+    let c: Vec<char> = s.replace(['\u{a0}', '\u{202f}'], " ").chars().collect();
+    let digit = |k: Option<usize>| k.and_then(|k| c.get(k)).is_some_and(char::is_ascii_digit);
+    // Windows writes numbers as the user's region does.
+    c.iter().enumerate().map(|(i, &x)| if x == '.' && digit(i.checked_sub(1)) && digit(Some(i + 1)) { ',' } else { x }).collect()
 }
 
 fn at(kind: Kind, phase: Phase) -> State {
@@ -280,6 +283,8 @@ fn numbers_and_times_in_words() {
     assert_eq!([(0, 1), (1, 2), (240, 5000)].map(|(a, b)| plain(&words::part_of(a, b))), ["0 z 1 položky", "1 z 2 položek", "240 z 5 000 položek"]);
     let sizes = [900, 5 << 10, 85 << 20, 2 << 20, 13314398618, 2 << 40].map(|n| plain(&words::size(n)));
     assert_eq!(sizes[1..], ["5,0 kB", "85 MB", "2,0 MB", "12,4 GB", "2,0 TB"]);
+    // The same comma or point as in the list beside it.
+    assert_eq!(words::size(13314398618).contains('.'), crate::fsys::format_size(13314398618).contains('.'));
     let left = |s: f64| plain(&words::left(Duration::from_secs_f64(s)));
     for (s, text) in [(0.0, "zbývá několik sekund"), (9.9, "zbývá několik sekund"), (10.0, "zbývá asi 10 s"), (38.0, "zbývá asi 40 s"), (54.9, "zbývá asi 50 s"), (55.0, "zbývá asi 1 min"), (130.0, "zbývá asi 2 min"), (3569.0, "zbývá asi 59 min"), (3570.0, "zbývá asi 1 h"), (4800.0, "zbývá asi 1 h 20 min"), (7300.0, "zbývá asi 2 h")] {
         assert_eq!(left(s), text, "{s}");
