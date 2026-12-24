@@ -190,6 +190,8 @@ pub fn blocks(s: &str) -> Vec<Range<usize>> {
 pub struct Flow {
     doc: Doc,
     laid: Vec<Laid>,
+    /// Of each table whose cells wrap: what the longest word of every column needs.
+    least: Vec<Vec<f32>>,
     /// What the heights are for: the width of the view.
     width: f32,
     /// Pages: the enlargement the user chose; None fits the width.
@@ -269,6 +271,28 @@ fn one_code(a: &Piece, b: &Piece) -> bool {
     matches!((a, b), (Piece::Text(a), Piece::Text(b)) if a.look == Look::Code && b.look == Look::Code && (a.level, a.quote) == (b.level, b.quote))
 }
 
+/// `w` divided by shares, but so that no column breaks its words while others have room to spare.
+fn shared(shares: &[f32], least: &[f32], w: f32) -> Vec<f32> {
+    let need: f32 = least.iter().sum();
+    if need >= w {
+        return least.iter().map(|l| l / need * w).collect();
+    }
+    let mut out = vec![None; shares.len()];
+    loop {
+        let rest = w - out.iter().flatten().sum::<f32>();
+        let sum = shares.iter().zip(&out).filter(|s| s.1.is_none()).map(|s| s.0).sum::<f32>().max(0.01);
+        let mut more = false;
+        for (o, (share, least)) in out.iter_mut().zip(shares.iter().zip(least)) {
+            if o.is_none() && share / sum * rest < *least {
+                (*o, more) = (Some(*least), true);
+            }
+        }
+        if !more {
+            return out.iter().zip(shares).map(|(o, share)| o.unwrap_or(share / sum * rest)).collect();
+        }
+    }
+}
+
 fn one_table(a: Option<&Piece>, b: &Row) -> bool {
     matches!(a, Some(Piece::Row(a)) if a.table == b.table)
 }
@@ -277,6 +301,15 @@ impl Flow {
     /// Shows `doc`. The place stays: it may be the same file, changed on the disk.
     pub fn set(&mut self, doc: Doc) {
         self.laid = doc.pieces.iter().map(|_| Laid::default()).collect();
+        self.least = doc.tables.iter().map(|t| vec![0.0; if t.fit { t.widths.len() } else { 0 }]).collect();
+        for p in &doc.pieces {
+            let Piece::Row(r) = p else { continue };
+            for (c, least) in r.cells.iter().zip(self.least.get_mut(r.table as usize).into_iter().flatten()) {
+                // Wide letters of 13 px. A very long word may break: it would leave nothing to the others.
+                let word = c.text.split_whitespace().map(|w| w.chars().count()).max().unwrap_or(0).min(20);
+                *least = least.max(word as f32 * 7.2 + 2.0 * CELL.0);
+            }
+        }
         self.doc = doc;
         self.width = 0.0;
         self.seen.clear();
@@ -444,8 +477,9 @@ impl Flow {
         let (x, w) = if t.fit { (col.x, col.w) } else if sum <= self.view.w { (col.x, sum) } else { (self.view.x - self.x, sum) };
         let mut at = x;
         let mut v = vec![x];
-        for share in &t.widths {
-            at += share / sum * w;
+        let wide = if t.fit { shared(&t.widths, &self.least[k as usize], w) } else { t.widths.iter().map(|share| share / sum * w).collect() };
+        for w in wide {
+            at += w;
             v.push(at);
         }
         v
@@ -936,6 +970,16 @@ mod tests {
         f.to_start();
         s.draw(&mut f, 500.0, 400.0);
         assert_eq!((f.shown().start, f.place().0), (0, 0.0));
+    }
+
+    #[test]
+    fn a_column_is_as_wide_as_its_longest_word() {
+        assert_eq!(shared(&[1.0, 3.0], &[10.0, 10.0], 100.0), [25.0, 75.0]);
+        assert_eq!(shared(&[1.0, 8.0, 1.0], &[30.0, 40.0, 10.0], 100.0), [30.0, 60.0, 10.0]);
+        // Too narrow for all of them.
+        assert_eq!(shared(&[1.0, 1.0], &[150.0, 50.0], 100.0), [75.0, 25.0]);
+        assert_eq!(shared(&[], &[], 100.0), [0.0; 0]);
+        assert_eq!(shared(&[0.0, 0.0], &[16.0, 16.0], 100.0), [16.0, 16.0]);
     }
 
     #[test]
