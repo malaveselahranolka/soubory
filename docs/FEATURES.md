@@ -72,7 +72,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Unified toolbar, sidebar on Mica, path bar, status bar | 🔶 |
 | Column and gallery views | 🔶 |
 | Quick Look (Space): images, text (the first 8 MB of a long one, and it says so), PDF/Office via preview handlers; a scroll bar; its buttons and content by keyboard; what cannot be shown says why; a stuck file or handler never stops fm; files from the internet are not given to a handler; arrows go in the folder's order | ✅ (harness; Office not) |
-| A previewed file can be renamed, moved, deleted and undone: the preview lets go of it and comes back | ✅ (tests with a handler that holds it; the installed ones did not) |
+| A previewed file can be renamed, moved, deleted, undone and restored from the Bin: the preview lets go of it and comes back | ✅ (tests with a handler that holds it; the installed ones did not) |
 | Get Info (Ctrl+I) | 🔶 (Windows Properties) |
 | Colour tags, tag dots, tag sidebar, tag by dropping on a tag | ✅ |
 | fm's own icons (Phosphor, MIT): type-coloured glyphs and tinted pages for every ordinary file type, amber folders with emblems on known folders; the shell keeps programs, shortcuts, custom folders, drives and thumbnails. Sidebar with drive fill bars, tag dots, Koš at the bottom | ✅ (unit tests, offscreen renders at 100/125/150 % in light, dark, high contrast; UIA test; sidebar click and tag drop through the dev hooks) |
