@@ -155,7 +155,7 @@ fn arrive(app: &mut App, found: Found, text: &str, cwd: Option<&Path>, how: How)
 
 /// "Hledám…" in the status bar while a slow lookup runs.
 pub fn waiting(app: &App) -> Option<String> {
-    let (text, since) = app.address.waiting.as_ref()?;
+    let (text, since) = app.address.waiting.as_ref().filter(|_| !app.guest)?;
     (since.elapsed() >= SLOW).then(|| {
         let server = text.starts_with(r"\\").then(|| text.trim_start_matches('\\').split('\\').next().unwrap_or_default());
         match server {

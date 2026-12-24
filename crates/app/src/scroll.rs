@@ -147,6 +147,9 @@ pub fn bars(app: &App) -> Vec<Bar> {
             add(Area::Across, false, b.bottom(STRIP), across, b.w, t.scroll_x);
         }
     }
+    if app.guest {
+        return v;
+    }
     if app.sidebar_on {
         let s = app.lay.sidebar;
         // Beside the resize edge, clear of the glass panel's round corner.
@@ -498,7 +501,7 @@ pub fn paint(app: &mut App, c: &mut Canvas, t: &Theme) {
     let animate = !app.offscreen && crate::theme::animations_enabled();
     let (mut fading, mut waiting) = (false, false);
     for b in &list {
-        let held = matches!(app.drag, Drag::Scroll { area, .. } | Drag::Page { area, .. } if area == b.area);
+        let held = !app.guest && matches!(app.drag, Drag::Scroll { area, .. } | Drag::Page { area, .. } if area == b.area);
         let on_bar = held || (app.hover == Hit::Scroll(b.area) && matches!(app.drag, Drag::None));
         let stay = always || on_bar || app.bars.forced || (app.bars.near == Some(b.area) && matches!(app.drag, Drag::None));
         let left = app.bars.moved.iter().find(|m| m.0 == b.area).map(|m| SHOWN.saturating_sub(m.1.elapsed()));
@@ -551,7 +554,8 @@ fn draw(c: &mut Canvas, t: &Theme, b: &Bar, wide: bool, held: bool, alpha: f32) 
 
 /// A glide or a fade is under way: the window paints again right after this frame.
 pub fn wants_frame(app: &mut App) -> bool {
-    std::mem::take(&mut app.bars.fading) || app.bars.glide.is_some()
+    let one = |s: &mut State| std::mem::take(&mut s.fading) || s.glide.is_some();
+    one(&mut app.bars) | one(&mut app.side.bars)
 }
 
 /// The list's rows answer the pointer up to here from their right end; past it lies the folder:

@@ -186,7 +186,7 @@ impl App {
     /// Rubber band in window coordinates.
     pub fn band_rect(&self) -> Option<Rect> {
         match &self.drag {
-            Drag::Band { origin, now, .. } => {
+            Drag::Band { origin, now, .. } if !self.guest => {
                 let (sx, sy) = self.band_offset();
                 Some(Rect::from_points((origin.0 - sx, origin.1 - sy), *now))
             }

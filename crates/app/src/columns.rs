@@ -259,7 +259,7 @@ fn landing(app: &App, x: f32) -> (usize, f32) {
 /// The dragged header and where it would go, for the painter.
 pub fn moving(app: &App) -> Option<(Col, f32, f32)> {
     match app.drag {
-        Drag::ColMove { col, start_x, x, moved: true } => {
+        Drag::ColMove { col, start_x, x, moved: true } if !app.guest => {
             let from = rects(app).iter().find(|c| c.0 == col)?.1;
             Some((col, from + x - start_x, landing(app, x).1))
         }

@@ -92,6 +92,7 @@ fn parse(app: &mut App, text: &str) {
             "rows" => app.prefs.rows = v.parse().ok().filter(|k| *k < 3).unwrap_or(1),
             "open_in_tab" => app.prefs.open_in_tab = v == "1",
             "up_btn" => app.prefs.up_btn = v == "1",
+            "split" => app.prefs.split = v.parse().ok().filter(|s: &f32| (0.0..=1.0).contains(s)).unwrap_or(0.5),
             "search_here" => app.prefs.search_here = v == "1",
             "start" => app.prefs.start = v.to_string(),
             "side_hidden" => app.prefs.side_hidden = v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
@@ -295,6 +296,9 @@ fn text(app: &App) -> String {
     if !p.start.is_empty() {
         s.push_str(&format!("start={}\n", p.start));
     }
+    if p.split != 0.5 {
+        s.push_str(&format!("split={}\n", p.split));
+    }
     if !p.side_hidden.is_empty() {
         s.push_str(&format!("side_hidden={}\n", p.side_hidden.join(",")));
     }
@@ -332,6 +336,7 @@ mod tests {
             open_in_tab: true,
             search_here: true,
             up_btn: true,
+            split: 0.375,
             start: "recents".into(),
             side_hidden: vec!["tags".into(), "bin".into()],
             side_tree: true,

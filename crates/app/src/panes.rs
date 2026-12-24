@@ -4,10 +4,17 @@
 //! and the strip, the session and every tab command count cards, not tabs. All of them put tabs in
 //! and take them out through the functions here, so no half is ever left without the other.
 //!
-//! `f` in `each_shown` and `showing` gets the window with the pane as `app.tab()`. It only changes
-//! data and geometry: no menu, dialog, file operation or COM call, because messages handled inside
-//! would act on the wrong pane.
-use crate::app::{App, Loc, Tab};
+//! `App::cur` is the pane in use, so `app.tab()` and the fields of `App` are its own. For the other
+//! one `with_pane` swaps them for a moment (`Side`) and sets `App::guest`; what belongs to the
+//! window alone, the title, the text fields, the rubber band, leaves it out then. What runs inside
+//! only changes data, geometry and pixels: no menu, dialog, file operation or COM call, because
+//! messages handled there would act on the wrong pane.
+use crate::app::{App, Focus, Hit, Loc, Tab};
+use crate::geom::Rect;
+use crate::gfx::Canvas;
+use crate::layout::{self, Layout};
+use crate::theme::{Mode, Theme};
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
 // ---- cards ------------------------------------------------------------------------------------
@@ -136,6 +143,45 @@ fn turn(app: &mut App) {
     app.tabs[a].right_on = k > a;
 }
 
+/// `loc` in the other pane, which opens for it. The work stays in this one.
+pub fn open(app: &mut App, loc: Loc) {
+    if other(app).is_none() {
+        let mut t = Tab::new(loc, crate::app::View::List);
+        crate::viewstore::enter(&mut t, false);
+        t.stale = true;
+        join(app, t);
+        app.relayout();
+        catch_up(app);
+    } else {
+        beside(app, |a| a.go(loc));
+    }
+    app.invalidate();
+}
+
+/// The other pane is the one in use now, and the window's own parts follow it.
+pub fn activate(app: &mut App) {
+    if !both(app) {
+        turn(app);
+        return app.after_tab_switch();
+    }
+    swap(app);
+    let a = start(&app.tabs, app.cur);
+    app.tabs[a].right_on = app.cur > a;
+    app.focus = Focus::Content;
+    app.tsel = Default::default();
+    crate::win::set_title(app);
+    crate::win::sync_search_field(app);
+    app.flush_deferred();
+    app.invalidate();
+}
+
+/// Lists the pane beside the one in use when something in it is out of date.
+pub fn catch_up(app: &mut App) {
+    if !app.guest && !app.busy() {
+        beside(app, |a| a.flush_deferred());
+    }
+}
+
 /// Tab `i` itself opens, whichever half of its card it is.
 pub fn show(app: &mut App, i: usize) {
     let a = start(&app.tabs, i);
@@ -143,17 +189,110 @@ pub fn show(app: &mut App, i: usize) {
         app.tabs[a].right_on = i > a;
         app.switch_tab(a);
     } else if i != app.cur {
-        turn(app);
-        app.after_tab_switch();
+        activate(app);
     }
 }
 
 // ---- panes on screen --------------------------------------------------------------------------
 
+/// The pane beside the one in use: what `App` holds for that one.
+#[derive(Default)]
+pub struct Side {
+    /// Its tab's number; 0: there is none on screen.
+    id: u64,
+    lay: Layout,
+    hover: Hit,
+    drop_hl: Option<(Rect, bool)>,
+    pub bars: crate::scroll::State,
+    scope_rects: RefCell<Vec<Rect>>,
+    picked_sum: Cell<(u64, u64)>,
+}
+
+/// Two panes are on screen, not only in the card.
+pub fn both(app: &App) -> bool {
+    app.side.id != 0
+}
+
+fn swap(app: &mut App) {
+    let Some(k) = other(app) else { return };
+    let was = std::mem::replace(&mut app.cur, k);
+    app.side.id = app.tabs[was].id;
+    let s = &mut app.side;
+    std::mem::swap(&mut app.lay, &mut s.lay);
+    std::mem::swap(&mut app.hover, &mut s.hover);
+    std::mem::swap(&mut app.drop_hl, &mut s.drop_hl);
+    std::mem::swap(&mut app.bars, &mut s.bars);
+    std::mem::swap(&mut app.scope_rects, &mut s.scope_rects);
+    std::mem::swap(&mut app.picked_sum, &mut s.picked_sum);
+}
+
+fn enter(app: &mut App) -> (Focus, bool) {
+    debug_assert!(both(app) && !app.guest);
+    swap(app);
+    app.guest = true;
+    (app.focus, std::mem::take(&mut app.kb))
+}
+
+fn leave(app: &mut App, was: (Focus, bool)) {
+    app.guest = false;
+    (app.focus, app.kb) = was;
+    swap(app);
+}
+
+/// Runs `f` with tab `k`, a pane on screen, as `app.tab()`; everything is back in its place after
+/// it, also after a panic.
+pub fn with_pane<R>(app: &mut App, k: usize, f: impl FnOnce(&mut App) -> R) -> R {
+    if k == app.cur {
+        return f(app);
+    }
+    let was = enter(app);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(app)));
+    leave(app, was);
+    r.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// Runs `f` for the pane beside the one in use, when one is on screen.
+pub fn beside<R>(app: &mut App, f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    let k = other(app).filter(|_| both(app))?;
+    Some(with_pane(app, k, f))
+}
+
 /// Runs `f` for every pane on screen: something changed that any of them may show.
 #[allow(dead_code)] // until something calls it
 pub fn each_shown(app: &mut App, mut f: impl FnMut(&mut App)) {
     f(app);
+    beside(app, f);
+}
+
+/// The window was laid out with both panes of its card.
+pub fn lay_out(app: &mut App, [left, right]: [Layout; 2]) {
+    let Some(k) = other(app) else { return };
+    if app.side.id != app.tabs[k].id {
+        app.side = Side { id: app.tabs[k].id, ..Default::default() };
+    }
+    (app.lay, app.side.lay) = if k > app.cur { (left, right) } else { (right, left) };
+}
+
+/// ... with one.
+pub fn alone(app: &mut App) {
+    if both(app) {
+        app.side = Default::default();
+    }
+}
+
+/// The lists of both panes together.
+pub fn bodies(app: &App) -> Rect {
+    if both(app) { app.lay.body.union(&app.side.lay.body) } else { app.lay.body }
+}
+
+/// What two panes have more than one: the line between them, and one along the top of the pane in
+/// use, from the end of one round corner to the start of the other.
+pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
+    let Some(d) = app.lay.divider else { return };
+    c.vline(d.cx(), d.y, d.b(), t.edge);
+    let p = app.lay.pane.inset(if t.glass.is_some() { layout::PANE_RADIUS } else { layout::CARD_RADIUS }, 0.0);
+    let ink = if !app.active { t.ink4 } else if t.mode == Mode::HighContrast { t.accent } else { t.accent_glyph };
+    c.round(Rect::new(p.x, p.y, p.w, 2.0).snap(c.scale), 1.0, ink);
 }
 
 /// Runs `f` for the panes that show `loc`. False: none does.

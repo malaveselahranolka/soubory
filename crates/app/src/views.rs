@@ -6,7 +6,7 @@ use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
 use crate::layout::{COL_W, INSET, row_h};
 use crate::sel::Selection;
-use crate::theme::{Color, Mode, Theme};
+use crate::theme::{Color, Theme};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -497,10 +497,6 @@ pub fn column_click(app: &mut App, k: usize, row: Option<usize>) {
 
 // ---- column painting --------------------------------------------------------------------------------------
 
-fn sel_colors(app: &App, t: &Theme) -> (Color, Color) {
-    if (app.active && app.focus == Focus::Content) || t.mode == Mode::HighContrast { (t.accent, t.on_accent) } else { (t.sel_inactive, t.ink) }
-}
-
 pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
     let b = app.lay.body;
     let active = active_index(app);
@@ -524,14 +520,14 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             let path = e.path_in(&dir);
             let mask = crate::tags::mask(&path);
             let dim = crate::shell::dim(&e, || path.clone());
-            column_row(app, c, t, r, &e, idx, mask, dim, if selected { Some((t.sel_inactive, t.ink)) } else { None });
+            column_row(app, c, t, r, &e, idx, mask, dim, selected.then(|| crate::paint::quiet(app, t)));
             crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
         }
         c.vline(x + COL_W, b.y, b.b(), t.edge);
     }
     // Active column.
     let x = col_x(app, active);
-    let (sel_fill, sel_ink) = sel_colors(app, t);
+    let look = crate::paint::picked(app, t);
     let n = app.tab().entries.len();
     let renaming = crate::win::renaming_index(app);
     if n == 0 {
@@ -556,7 +552,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
         let path = e.path_in(&dir);
         let mask = crate::tags::mask(&path);
         let dim = crate::shell::dim(&e2, || path.clone());
-        column_row(app, c, t, r, &e2, idx, mask, dim, selected.then_some((sel_fill, sel_ink)));
+        column_row(app, c, t, r, &e2, idx, mask, dim, selected.then_some(look));
         crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
     }
     c.vline(x + COL_W, b.y, b.b(), t.edge);
@@ -642,19 +638,18 @@ fn row_icon(r: Rect) -> Rect {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon: Result<crate::fileicons::Own, i32>, tags: u8, (dim, faint): (f32, f32), sel: Option<(Color, Color)>) {
+fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon: Result<crate::fileicons::Own, i32>, tags: u8, (dim, faint): (f32, f32), sel: Option<crate::paint::Picked>) {
     let cap = r.inset(INSET / 2.0, 1.0);
     let (ink, bg) = match sel {
-        Some((fill, ink)) => {
-            c.round(cap, 6.0, fill);
-            (ink, fill)
+        Some(s) => {
+            s.draw(c, cap, 6.0);
+            (s.ink, s.ground(t))
         }
         None => (t.ink, t.card),
     };
     let ir = row_icon(r);
     match icon {
-        // Glyphs take the text colour on the accent fill, keep their own on the inactive one.
-        Ok(o) => crate::fileicons::draw(c, t, o, e, ir, sel.filter(|s| s.0 == t.accent).map(|s| s.1), dim),
+        Ok(o) => crate::fileicons::draw(c, t, o, e, ir, sel.and_then(|s| s.glyph), dim),
         Err(idx) => app.icons.draw(c, idx, ir, dim),
     }
     let mut name_r = Rect::new(cap.x + 28.0, r.y, cap.w - 28.0 - if e.is_dir { 20.0 } else { 6.0 }, r.h);
@@ -737,7 +732,8 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
         }
         crate::overlay::draw(app, c, &path, &e, r.center(48.0, 48.0), 1.0);
         if selected {
-            let (fill, _) = sel_colors(app, t);
+            let look = crate::paint::picked(app, t);
+            let fill = look.ring.unwrap_or(look.fill);
             // The fill of a row is too dark for a line on dark glass.
             let ring = if t.glass.is_some() && fill == t.accent { t.focus } else { fill };
             c.round_stroke(r.inset(-4.0, -4.0), 8.0, ring, 2.5);

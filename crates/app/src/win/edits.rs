@@ -361,6 +361,9 @@ pub fn search_active(app: &App) -> bool {
 }
 
 pub fn renaming_index(app: &App) -> Option<usize> {
+    if app.guest {
+        return None;
+    }
     rename_edit(app).and_then(|e| e.1)
 }
 
@@ -398,7 +401,7 @@ pub fn rename_rect(app: &App) -> Option<crate::geom::Rect> {
 }
 
 pub fn path_editing(app: &App) -> bool {
-    edit_of(app.hwnd, EditKind::Path).is_some()
+    !app.guest && edit_of(app.hwnd, EditKind::Path).is_some()
 }
 
 pub fn focus_search(app: &mut App) {
@@ -458,6 +461,9 @@ pub(super) fn search_changed(app: &mut App, text: String) {
 /// The search field shows the current tab's query: after Back/Forward, a tab switch or a saved
 /// search it would otherwise keep a stale one, and the next keystroke would search for that.
 pub fn sync_search_field(app: &mut App) {
+    if app.guest {
+        return;
+    }
     let want = crate::search::text_of(app.tab()).to_string();
     if app.search_text == want {
         return;

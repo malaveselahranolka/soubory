@@ -1952,6 +1952,10 @@ pub fn set_title(app: &App) {
     if app.offscreen || app.hwnd.is_invalid() {
         return;
     }
+    if app.guest {
+        // The title is the other pane's; what comes back after a restart is of both.
+        return crate::session::touch();
+    }
     // A picker carries its dialog's title and stays out of the shell's window list ("Show in
     // folder" must not navigate it).
     if let Some(p) = &app.pick {

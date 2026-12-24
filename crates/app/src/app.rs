@@ -409,6 +409,10 @@ pub enum Hit {
     Pick(u8),
     /// A scroll bar, thumb or track.
     Scroll(crate::scroll::Area),
+    /// The line between two panes.
+    PaneResize,
+    /// The button that closes the left (0) or the right pane.
+    PaneClose(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -517,6 +521,8 @@ pub struct Prefs {
     pub style: crate::theme::Style,
     /// An Up arrow in the toolbar beside Back and Forward.
     pub up_btn: bool,
+    /// The left one's part of the width of two panes.
+    pub split: f32,
     /// Normal (restored) window rect in workspace pixels, and whether it was maximized.
     pub window: Option<([i32; 4], bool)>,
 }
@@ -540,6 +546,7 @@ impl Default for Prefs {
             saved: Vec::new(),
             style: Default::default(),
             up_btn: false,
+            split: 0.5,
             window: None,
         }
     }
@@ -625,6 +632,10 @@ pub struct App {
     pub address: crate::address::State,
     pub suggest: Option<crate::suggest::List>,
     pub children: crate::suggest::Children,
+    /// What of all this belongs to the other pane on screen (panes.rs).
+    pub side: panes::Side,
+    /// The other pane is being served: it is `tab()`, and the fields above are its own.
+    pub guest: bool,
 }
 
 pub const DEFAULT_SIDEBAR: f32 = 208.0;
@@ -691,6 +702,8 @@ impl App {
             address: Default::default(),
             suggest: None,
             children: None,
+            side: Default::default(),
+            guest: false,
         };
         crate::viewstore::enter(app.tab_mut(), false);
         app.reload(None);
@@ -711,8 +724,18 @@ impl App {
         let narrow = self.w < layout::SIDE_FITS;
         self.side_peek &= narrow;
         self.sidebar_on = if narrow { self.side_peek } else { self.side_pref };
-        let t = self.tab();
-        self.lay = layout::compute(&LayoutIn {
+        let bars = |a: &App| {
+            let t = a.tab();
+            (crate::placebar::above(a).is_some(), matches!(t.view, View::List) || matches!(t.loc, Loc::Search { .. } | Loc::Recents))
+        };
+        let (cur, mine) = (self.cur, bars(self));
+        let other = panes::other(self).map(|k| {
+            self.cur = k;
+            let its = bars(self);
+            self.cur = cur;
+            (k, its)
+        });
+        let i = LayoutIn {
             w: self.w,
             h: self.h,
             sidebar: self.sidebar_on.then(|| self.side_w()),
@@ -720,18 +743,32 @@ impl App {
             caption_w: self.caption_w,
             top: self.top_inset,
             tabs: panes::count(&self.tabs) > 1,
-            scope: crate::placebar::above(self).is_some(),
-            header: matches!(t.view, View::List)
-                || matches!(t.loc, Loc::Search { .. } | Loc::Recents),
+            scope: mine.0,
+            header: mine.1,
             preview: (self.preview_on && self.w > 900.0).then_some(280.0),
             pick: self.pick.is_some(),
             up: self.prefs.up_btn,
             glass: self.theme.glass.is_some(),
+        };
+        let two = other.and_then(|(k, its)| {
+            let (l, r) = if k > cur { (mine, its) } else { (its, mine) };
+            layout::compute_two(&LayoutIn { scope: l.0, header: l.1, ..i }, r, self.prefs.split)
         });
+        match two {
+            Some(halves) => panes::lay_out(self, halves),
+            None => {
+                // Of two panes without room for both only one shows: the strip says that there are more.
+                self.lay = layout::compute(&LayoutIn { tabs: i.tabs || other.is_some(), ..i });
+                panes::alone(self);
+            }
+        }
         if self.lay.preview.is_none() {
             self.pane.clear();
         }
         self.clamp_scroll();
+        if !self.guest {
+            panes::beside(self, |a| a.clamp_scroll());
+        }
         // A taller window may fit the whole sidebar again; Koš then goes back to the bottom.
         self.side_scroll = self.side_scroll.clamp(0.0, (crate::paint::sidebar_height(self) - self.lay.sidebar.h).max(0.0));
     }
