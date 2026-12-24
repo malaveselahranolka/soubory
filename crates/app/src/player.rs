@@ -80,7 +80,8 @@ pub fn set_loudness(volume: f32, muted: bool) {
 pub fn save_loudness() {
     let mut saved = false;
     crate::win::for_each_app(|a| {
-        if !std::mem::replace(&mut saved, true) {
+        // (What a file dialog changes is its own.)
+        if a.pick.is_none() && !std::mem::replace(&mut saved, true) {
             crate::prefs::change(a, |p| (p.volume, p.muted) = (volume().round(), muted()));
         }
     });
