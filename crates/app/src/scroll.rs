@@ -248,7 +248,8 @@ impl App {
         let lines = crate::win::wheel_lines() as f32;
         if area == Area::Preview && self.lay.preview.is_some_and(|p| y < p.y + self.preview_top) {
             // The text of the file; a document's own window has the wheel itself.
-            if !across && self.pane.wheel(-delta / 120.0 * lines * row_h()) {
+            let (notches, by) = (delta / 120.0, delta / 120.0 * lines * row_h());
+            if self.pane.wheel(x, y, notches, if across { (by, 0.0) } else { (0.0, -by) }) {
                 self.invalidate();
             }
             return;
@@ -566,7 +567,12 @@ pub fn draw(c: &mut Canvas, t: &Theme, b: &Bar, wide: bool, held: bool, alpha: f
     let off = if wide { (STRIP - w) / 2.0 } else { 3.0 };
     let r = if b.vertical { Rect::new(th.r() - off - w, th.y + 2.0, w, th.h - 4.0) } else { Rect::new(th.x + 2.0, th.b() - off - w, th.w - 4.0, w) };
     let ink = if hc { t.ink } else if held { t.ink2 } else { t.ink3 };
-    c.round(r, if hc { 0.0 } else { w / 2.0 }, a(ink, 1.0));
+    let round = |by: f32| if hc { 0.0 } else { w / 2.0 + by };
+    if matches!(b.area, Area::Doc | Area::DocAcross) && !wide {
+        // Pages are white in every theme: a rim keeps the thumb apart from them.
+        c.round(r.inset(-1.5, -1.5), round(1.5), a(t.card, 1.0));
+    }
+    c.round(r, round(0.0), a(ink, 1.0));
 }
 
 /// A glide or a fade is under way: the window paints again right after this frame.

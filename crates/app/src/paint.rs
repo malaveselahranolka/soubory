@@ -503,11 +503,16 @@ pub fn scope_hit(app: &App, x: f32, y: f32) -> Hit {
 
 /// The ground of pill `k` of the bar above the list; the ink for its label.
 pub fn pill(app: &App, c: &mut Canvas, t: &Theme, k: usize, r: Rect, on: bool) -> Color {
+    toggle(c, t, r, on, app.hover == Hit::Scope(k))
+}
+
+/// The ground of a button that is on or off, and the ink for its label.
+pub fn toggle(c: &mut Canvas, t: &Theme, r: Rect, on: bool, hot: bool) -> Color {
     if on && t.glass.is_some() {
         raised(c, t, r);
     } else if on {
         c.round(r, 6.0, if t.mode == Mode::HighContrast { t.accent } else { t.pill });
-    } else if app.hover == Hit::Scope(k) {
+    } else if hot {
         c.round(r, t.round(6.0, r.h), t.hover);
     }
     if on && t.mode == Mode::HighContrast { t.on_accent } else if on { t.ink } else { t.ink2 }

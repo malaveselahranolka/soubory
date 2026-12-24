@@ -16,10 +16,14 @@ fn key_named(k: &str) -> Option<VIRTUAL_KEY> {
         "right" => VK_RIGHT,
         "home" => VK_HOME,
         "end" => VK_END,
+        "pgup" => VK_PRIOR,
+        "pgdn" => VK_NEXT,
         "space" => VK_SPACE,
         "comma" => VK_OEM_COMMA,
+        "plus" => VK_ADD,
+        "minus" => VK_SUBTRACT,
         k if k.len() > 1 && k.starts_with('f') => VIRTUAL_KEY(0x6F + k[1..].parse::<u16>().ok()?),
-        k if k.len() == 1 => VIRTUAL_KEY(k.to_ascii_uppercase().as_bytes()[0] as u16),
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => VIRTUAL_KEY(k.to_ascii_uppercase().as_bytes()[0] as u16),
         _ => return None,
     })
 }
@@ -31,6 +35,31 @@ fn focused(app: &App) -> HWND {
     if f.is_invalid() { open().unwrap_or(app.hwnd) } else { f }
 }
 
+/// The key and whether Ctrl, Shift and Alt go with it.
+pub fn combo(keys: &str) -> Option<(VIRTUAL_KEY, bool, bool, bool)> {
+    let (m, k) = keys.rsplit_once('+').unwrap_or(("", keys));
+    Some((key_named(k)?, m.contains("ctrl"), m.contains("shift"), m.contains("alt")))
+}
+
+/// A key with its modifiers ("ctrl+end") to a window of fm's. False: no such key.
+pub fn press(to: HWND, keys: &str) -> bool {
+    let Some((vk, ctrl, shift, alt)) = combo(keys) else { return false };
+    unsafe {
+        // This thread's own key state, read by mods(); nothing is synthesized globally.
+        let mut old = [0u8; 256];
+        let _ = GetKeyboardState(&mut old);
+        let mut now = old;
+        for (on, v) in [(ctrl, VK_CONTROL), (shift, VK_SHIFT), (alt, VK_MENU)] {
+            now[v.0 as usize] = if on { 0x80 } else { 0 };
+        }
+        let _ = SetKeyboardState(&now);
+        let msg = if alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
+        SendMessageW(to, msg, Some(WPARAM(vk.0 as usize)), Some(LPARAM(1)));
+        let _ = SetKeyboardState(&old);
+    }
+    true
+}
+
 /// True when the step was one of these.
 pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     // Negative: from the right or the bottom edge.
@@ -38,21 +67,7 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     let from = |v: f32, all: f32| if v < 0.0 { all + v } else { v };
     let point = |s: &str| s.split_once(':').and_then(|(x, y)| Some((from(x.parse().ok()?, w), from(y.parse().ok()?, h))));
     if let Some(combo) = step.strip_prefix("edit:") {
-        let (m, k) = combo.rsplit_once('+').unwrap_or(("", combo));
-        let Some(vk) = key_named(k) else { return true };
-        unsafe {
-            // This thread's own key state, read by mods(); nothing is synthesized globally.
-            let mut old = [0u8; 256];
-            let _ = GetKeyboardState(&mut old);
-            let mut now = old;
-            for (name, v) in [("ctrl", VK_CONTROL), ("shift", VK_SHIFT), ("alt", VK_MENU)] {
-                now[v.0 as usize] = if m.contains(name) { 0x80 } else { 0 };
-            }
-            let _ = SetKeyboardState(&now);
-            let msg = if m.contains("alt") { WM_SYSKEYDOWN } else { WM_KEYDOWN };
-            SendMessageW(focused(app), msg, Some(WPARAM(vk.0 as usize)), Some(LPARAM(1)));
-            let _ = SetKeyboardState(&old);
-        }
+        press(focused(app), combo);
     } else if let Some(t) = step.strip_prefix("text:") {
         let w = wide(t);
         unsafe {

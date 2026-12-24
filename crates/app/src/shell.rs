@@ -313,6 +313,10 @@ pub(crate) fn on_menu_thread(f: impl FnOnce(HWND) + Send + 'static) {
 /// program's start may take long. Windows itself says what went wrong. A second call for a file
 /// that is still being opened does nothing.
 pub fn open_path(hwnd: HWND, path: &Path) {
+    // Debug builds: with `FM_FAKE_OPEN` set a test run starts no program on the user's desktop.
+    if cfg!(debug_assertions) && std::env::var_os("FM_FAKE_OPEN").is_some() {
+        return crate::prefs::log(&format!("open: {}", path.display()));
+    }
     static OPENING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     {
         let mut v = OPENING.lock().unwrap_or_else(|e| e.into_inner());

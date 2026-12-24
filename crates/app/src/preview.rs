@@ -42,6 +42,7 @@ use windows::{
     core::*,
 };
 
+mod controls;
 mod hold;
 
 /// A preview's content is ready (hub): lparam = boxed `Arrived`.
@@ -113,6 +114,8 @@ pub enum What {
     Gone(HashSet<String>),
     /// It is done; whether they are still there.
     Back(HashMap<String, bool>),
+    /// „Prostý text“ was switched.
+    Plain,
 }
 
 /// What the owner of such an answer has the preview do.
@@ -126,7 +129,7 @@ pub enum Step {
 }
 
 /// What can be pressed, set or scrolled in a preview, in Quick Look and in the pane.
-#[allow(dead_code)] // Used from step 5 on.
+#[allow(dead_code)] // The sliders and the sound are the player's.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Part {
     /// The content itself, when it scrolls.
@@ -148,7 +151,7 @@ pub enum Part {
 }
 
 /// The state of a [`Part`], for painting and for screen readers.
-#[allow(dead_code)] // Used from step 5 on.
+#[allow(dead_code)] // The sliders and the sound are the player's.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Value {
     Button,
@@ -280,6 +283,11 @@ pub struct Preview {
     pub flow: Flow,
     pages: Option<Pages>,
     player: Option<Player>,
+    /// Where the content was painted last, without the player's strip.
+    picture: Rect,
+    /// The button that starts a player in the pane, where views.rs draws it.
+    pub play: Option<Rect>,
+    grab: Option<controls::Grab>,
     host: Option<Host>,
     /// Where the handler's preview goes, in the window's pixels.
     place: RECT,
@@ -319,6 +327,9 @@ impl Preview {
             flow: Flow::default(),
             pages: None,
             player: None,
+            picture: Rect::default(),
+            play: None,
+            grab: None,
             host: None,
             place: RECT::default(),
             ground: Color::default(),
@@ -379,7 +390,7 @@ impl Preview {
         self.renew();
         self.bmp = None;
         self.content = Content::Nothing;
-        (self.pages, self.player) = (None, None);
+        (self.pages, self.player, self.grab) = (None, None, None);
         (self.way, self.why) = (None, Content::Icon);
         self.left.clear();
         self.note.clear();
@@ -459,8 +470,7 @@ impl Preview {
             Way::Player => {
                 // The pane never plays by itself.
                 if !job.in_pane() {
-                    let after = Duration::from_millis(if self.moved { 250 } else { 0 });
-                    self.player = Some(Player::new(job, self.window, after));
+                    self.play(Duration::from_millis(if self.moved { 250 } else { 0 }));
                 }
                 Content::Media.into()
             }
@@ -509,7 +519,7 @@ impl Preview {
             What::Made(m) => return self.made(m),
             What::Page(a) => self.pages.as_mut().map(|p| p.accept(a)),
             What::Player(e) => self.player.as_mut().map(|p| p.accept(e)),
-            What::Gone(_) | What::Back(_) => None,
+            What::Gone(_) | What::Back(_) | What::Plain => None,
         };
         match step {
             Some(Step::Sizes(v)) => self.made(Content::Flow(Doc { pieces: v.into_iter().map(|(w, h)| Piece::Page(w, h)).collect(), ..Default::default() }).into()),
@@ -572,6 +582,9 @@ impl Preview {
     pub fn cover(&mut self, on: bool) {
         if self.covered != on {
             self.covered = on;
+            if let Some(p) = &mut self.player {
+                p.cover(on);
+            }
             self.seat();
         }
     }
@@ -590,6 +603,9 @@ impl Preview {
             return;
         }
         self.place = r;
+        if let Some(p) = &mut self.player {
+            p.put(r);
+        }
         self.seat();
     }
 
@@ -626,6 +642,7 @@ impl Preview {
 
     /// Draws text or a picture into `area`. False when there is nothing of that kind to draw.
     pub fn draw(&mut self, c: &mut Canvas, t: &Theme, area: Rect, pad: (f32, f32)) -> bool {
+        self.picture = area;
         match &self.content {
             Content::Image { w, h, data } => {
                 if self.bmp.is_none() {
@@ -645,6 +662,10 @@ impl Preview {
                 self.flow.draw(c, t, area, pad, &mut |c, n, r| {
                     if let Some(p) = pages {
                         p.page(c, t, n, r, area);
+                    } else {
+                        // Only the pages of `FM_FAKE_DOC` have nobody to draw them.
+                        c.fill(r, crate::theme::rgb(0xFFFFFF));
+                        c.round_stroke(r, 0.0, t.edge, 0.0);
                     }
                 });
                 c.pop_clip();
@@ -657,12 +678,6 @@ impl Preview {
         }
     }
 
-    /// Scrolls text by `dy`. False when there is none.
-    pub fn wheel(&mut self, dy: f32) -> bool {
-        self.flow.by(0.0, dy);
-        matches!(self.content, Content::Flow(_))
-    }
-
     /// The scroll bars of what is inside the file.
     pub fn bars(&self) -> Vec<Bar> {
         match self.content {
@@ -673,6 +688,18 @@ impl Preview {
 
     pub fn scroll_to(&mut self, area: Area, to: f32) {
         if area == Area::DocAcross { self.flow.to_x(to) } else { self.flow.to(to) }
+    }
+
+    /// The player's controls. `on`: under the pointer, and with the keyboard.
+    pub fn draw_strip(&mut self, c: &mut Canvas, t: &Theme, strip: Rect, on: (Option<Part>, Option<Part>)) {
+        if let Some(p) = &mut self.player {
+            p.draw(c, t, self.picture, strip, on.0, on.1);
+        }
+    }
+
+    /// The second line of the card: title and artist, or what does not work.
+    pub fn says(&self) -> Option<String> {
+        self.player.as_ref()?.says()
     }
 
     /// The target the bitmap was made for is gone.
@@ -1162,6 +1189,7 @@ pub fn arrived(l: LPARAM) {
     match &a.what {
         What::Gone(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some() && p.gone()),
         What::Back(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some_and(|&there| p.back(there))),
+        What::Plain => return each(Preview::reread),
         _ => {}
     }
     let id = a.id;
@@ -1214,6 +1242,13 @@ pub fn watch() -> bool {
 /// A text file, coloured or set by what it is.
 fn read_text(j: &Job) -> Made {
     match text_of(j) {
+        // Debug builds: `FM_FAKE_DOC` puts one of each kind of piece in place of any text,
+        // `FM_FAKE_DOC=pages` some pages.
+        #[cfg(debug_assertions)]
+        Ok(Some(_)) if std::env::var_os("FM_FAKE_DOC").is_some() => match std::env::var("FM_FAKE_DOC").as_deref() {
+            Ok("pages") => Content::Flow(Doc { pieces: vec![Piece::Page(794.0, 1123.0); 12], ..Default::default() }).into(),
+            _ => Content::Flow(crate::flow::sample()).into(),
+        },
         Ok(Some((text, whole))) => {
             let mut doc = set_text(&j.entry.ext().to_ascii_lowercase(), &text);
             if let Some(size) = whole {
@@ -1279,7 +1314,8 @@ fn whole_letters(b: &mut Vec<u8>) {
 
 /// The pieces of a text file with the extension `ext`.
 fn set_text(ext: &str, text: &str) -> Doc {
-    if matches!(ext, "md" | "markdown")
+    if !controls::plain_text()
+        && controls::is_markdown(ext)
         && text.len() <= MARKDOWN
         && let Some(doc) = crate::markdown::read(text)
     {

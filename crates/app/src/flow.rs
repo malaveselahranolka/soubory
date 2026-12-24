@@ -20,6 +20,7 @@ pub struct Doc {
     pub links: Vec<String>,
 }
 
+#[allow(dead_code)] // Rows, items and rules come with the documents and the listing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Piece {
     Text(Para),
@@ -51,6 +52,7 @@ impl Para {
     }
 }
 
+#[allow(dead_code)] // Headings come with Markdown and the documents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Look {
     /// A plain text file: over the whole width.
@@ -66,6 +68,7 @@ pub enum Look {
     Note,
 }
 
+#[allow(dead_code)] // They come with Markdown, the documents and the colours of code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Style {
     Bold,
@@ -101,6 +104,47 @@ pub struct Line {
     pub name: String,
     pub size: String,
     pub level: u8,
+}
+
+/// One of each kind, for tests and for a look at them (`FM_FAKE_DOC`).
+#[cfg(debug_assertions)]
+pub fn sample() -> Doc {
+    use crate::fileicons::Cat;
+    let set = |look, text: &str, spans: &[(&str, Style)]| {
+        let mut p = Para::new(look, text);
+        p.spans = spans.iter().map(|(w, s)| (p.text.find(w).map_or(0..0, |i| i..i + w.len()), *s)).collect();
+        p
+    };
+    let item = |mark: &str, level, text| Piece::Text(Para { mark: mark.into(), level, ..set(Look::Body, text, &[]) });
+    let row = |table, right, cells: &[&str], head| Piece::Row(Row { table, cells: cells.iter().map(|c| set(Look::Body, c, &[])).collect(), head, right });
+    let file = |level, icon, name: &str, size: &str| Piece::File(Line { icon, name: name.into(), size: size.into(), level });
+    let mut pieces = vec![
+        Piece::Text(set(Look::H1, "Zpráva o měření", &[])),
+        Piece::Text(set(
+            Look::Body,
+            "Odstavec s tučným slovem, kurzívou, kódem let x = 1 a odkazem na návod, dost dlouhý na to, aby se zalomil na další řádek a bylo vidět, jak drží šířku pro čtení.",
+            &[("tučným slovem", Style::Bold), ("kurzívou", Style::Italic), ("let x = 1", Style::Code), ("odkazem na návod", Style::Link(0))],
+        )),
+        Piece::Text(set(Look::H2, "Postup", &[])),
+        item("1.", 1, "První krok."),
+        item("2.", 1, "Druhý krok, který má delší popis, aby bylo vidět, že další řádky začínají pod prvním písmenem a ne pod číslem."),
+        item("•", 2, "Vnořený bod."),
+        Piece::Text(Para { quote: 1, ..set(Look::Body, "Citovaný odstavec.", &[]) }),
+        Piece::Text(set(Look::Code, "fn main() {\n    println!(\"ahoj\"); // výpis", &[("fn", Style::Ink(Class::Keyword)), ("\"ahoj\"", Style::Ink(Class::Text)), ("// výpis", Style::Ink(Class::Comment))])),
+        Piece::Text(set(Look::Code, "}", &[])),
+        Piece::Text(set(Look::H3, "Tabulka", &[])),
+        row(0, 0b100, &["Položka", "Poznámka", "Cena"], true),
+        row(0, 0b100, &["Kabel", "Delší poznámka, která se v buňce zalomí na více řádků.", "120"], false),
+        row(0, 0b100, &["Zdroj", "", "1 450"], false),
+        Piece::Rule,
+        file(0, Own::Folder(None), "Fotky", ""),
+        file(1, Own::File(Cat::Image), "obrázek.png", "1,2 MB"),
+        file(0, Own::File(Cat::Archive), "záloha.zip", "48 MB"),
+    ];
+    pieces.extend((1..30).map(|i| row(1, 0b10, &[&format!("A{i}"), &(i * 37).to_string(), "text", "další sloupec", "poslední"], i == 1)));
+    pieces.push(Piece::Text(set(Look::Note, "Zobrazeno prvních 30 řádků.", &[])));
+    let tables = vec![Table { widths: vec![1.0, 2.0, 0.6], fit: true }, Table { widths: vec![90.0, 90.0, 260.0, 260.0, 260.0], fit: false }];
+    Doc { pieces, links: vec!["https://example.test/navod".into()], tables, ..Default::default() }
 }
 
 /// Reading width: longer lines are hard to follow.
@@ -653,7 +697,9 @@ impl Flow {
         match &self.doc.pieces[i] {
             Piece::Text(p) => {
                 for q in 0..p.quote {
-                    c.fill(Rect::new(col.x + q as f32 * 16.0, y, 3.0, h), t.ink4);
+                    // Through the space below only to what is quoted too.
+                    let on = matches!(self.doc.pieces.get(i + 1), Some(Piece::Text(n)) if n.quote > q);
+                    c.fill(Rect::new(col.x + q as f32 * 16.0, y, 3.0, h - if on { 0.0 } else { 8.0 }), t.ink4);
                 }
                 let ink = match p.look {
                     Look::Note => t.ink2,
@@ -721,6 +767,17 @@ impl Flow {
 
     pub fn link_at(&self, x: f32, y: f32) -> Option<u16> {
         self.links_shown().into_iter().find(|l| l.1.iter().any(|r| r.contains(x, y))).map(|l| l.0)
+    }
+
+    /// The words that are a link.
+    pub fn link_text(&self, n: u16) -> String {
+        let of = |p: &Para| Some(p.text.get(p.spans.iter().find(|s| s.1 == Style::Link(n))?.0.clone())?.to_string());
+        let mut all = self.doc.pieces.iter().filter_map(|p| match p {
+            Piece::Text(p) => of(p),
+            Piece::Row(r) => r.cells.iter().find_map(of),
+            _ => None,
+        });
+        all.next().unwrap_or_default()
     }
 
     /// The address of a link.

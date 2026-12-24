@@ -430,6 +430,8 @@ pub enum Hit {
     PaneResize,
     /// The button that closes the left (0) or the right pane.
     PaneClose(usize),
+    /// The inside of the file in the preview pane, or a control in it.
+    Preview(crate::preview::Part),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -463,6 +465,8 @@ pub enum Drag {
     /// back into this window.
     Out,
     Slider,
+    /// Pressed in the preview pane, which knows on what.
+    Preview,
     /// Pressed on tab `i`, `grab` from its left edge; `to`: the pointer, once it is a drag (then
     /// it is the current tab, which moves in the strip as it goes).
     Tab {

@@ -21,7 +21,7 @@ use windows::{
     core::*,
 };
 
-mod dev;
+pub mod dev;
 mod edits;
 mod full;
 mod watch;
@@ -1640,7 +1640,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             app.invalidate();
         } else if step == "pane?" {
             let focus = unsafe { GetFocus() };
-            log += &format!("pane {} focus {}\n", app.pane.state(), if focus == app.hwnd { "fm" } else if focus.is_invalid() { "none here" } else { "other" });
+            log += &format!("pane {} focus {} {:?} hover {:?} {}\n", app.pane.state(), if focus == app.hwnd { "fm" } else if focus.is_invalid() { "none here" } else { "other" }, app.focus, app.hover, app.pane.dev());
         } else if let (true, Some(v)) = (cfg!(debug_assertions), step.strip_prefix("textsize:")) {
             // Another Windows text size, as the broadcast brings it.
             unsafe {
@@ -2667,6 +2667,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     && (matches!(crate::panes::pointed(app).1, Hit::SideResize | Hit::PaneResize | Hit::HeaderEdge(_)) || matches!(app.drag, Drag::Sidebar { .. } | Drag::Panes { .. } | Drag::ColWidth { .. }))
                 {
                     SetCursor(LoadCursorW(None, IDC_SIZEWE).ok());
+                    return LRESULT(1);
+                }
+                if (lparam.0 & 0xFFFF) as u32 == HTCLIENT && matches!(app.hover, Hit::Preview(crate::preview::Part::Link(_))) {
+                    SetCursor(LoadCursorW(None, IDC_HAND).ok());
                     return LRESULT(1);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)

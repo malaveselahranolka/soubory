@@ -1,5 +1,6 @@
 //! The keyboard outside the list: Tab goes round the window's parts (list, path bar, progress of
-//! file operations and its open panel, sidebar, toolbar, search, tabs, the place's bar, column headers), F6 only between the four big ones
+//! file operations and its open panel, sidebar, toolbar, search, tabs, the place's bar, column headers,
+//! the divider and what the preview pane shows of a file), F6 only between the four big ones
 //! (list, address, sidebar, search). Arrows move inside a part, Enter or Space does what a click
 //! would. The part in focus is `Focus::Bar`, a click target. With two panes both lists are on the
 //! way: for Tab the one in use first, for F6 the left one.
@@ -36,6 +37,10 @@ fn parts(app: &App) -> Vec<Vec<Hit>> {
     v.push(if l.header.is_some() { crate::columns::shown(app).into_iter().map(|c| Hit::Header(c.0)).collect() } else { Vec::new() });
     v.push(if l.pick.is_some() { crate::pick::buttons(app).into_iter().filter(|&k| crate::pick::button_enabled(app, k)).map(Hit::Pick).collect() } else { Vec::new() });
     v.push(l.divider.map(|_| Hit::PaneResize).into_iter().collect());
+    // Last, so that Shift+Tab from the list comes to them at once. Each is a stop of its own.
+    if l.preview.is_some() {
+        v.extend(app.pane.parts().into_iter().map(|p| vec![Hit::Preview(p.0)]));
+    }
     v.retain(|p| !p.is_empty());
     v
 }
@@ -61,6 +66,7 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
         Hit::Progress => crate::progress::view::strip_rect(app),
         Hit::ProgressBtn(id, what) => crate::progress::view::button_rect(app, id, what),
         Hit::PaneResize => l.divider,
+        Hit::Preview(p) if l.preview.is_some() => app.pane.rect(p),
         _ => None,
     }
 }
@@ -188,6 +194,13 @@ pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
     if !ctrl && !alt && crate::tree::keys(app, h, vk) {
         return true;
     }
+    if let Hit::Preview(p) = h
+        && !alt
+        && (!ctrl && !shift && app.pane.key_on(p, vk) || p == crate::preview::Part::Doc && app.pane.key(vk, ctrl, shift))
+    {
+        app.invalidate();
+        return true;
+    }
     if h == Hit::PaneResize && !ctrl && !alt {
         match vk {
             VK_LEFT => panes::move_share(app, Some(-0.05)),
@@ -252,6 +265,9 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme) {
     if !app.kb || !app.active {
         return;
     }
+    if let Hit::Preview(p) = h {
+        return app.pane.ring(c, t, p);
+    }
     let Some(r) = rect(app, h) else { return };
     let side = matches!(h, Hit::SideRow(_));
     if side {
@@ -303,6 +319,30 @@ mod tests {
         assert_eq!(app.focus, Focus::Content);
         assert!(seen.iter().any(|h| matches!(h, Hit::SideRow(k) if matches!(&app.side_rows[*k], Row::Item { loc: Loc::Computer, .. }))), "{seen:?}");
         assert!(seen.contains(&Hit::SidebarBtn) && seen.iter().any(|h| matches!(h, Hit::Header(_))), "{seen:?}");
+        next(&mut app, true);
+        assert!(matches!(app.focus, Focus::Bar(Hit::Header(_))));
+    }
+
+    #[test]
+    fn the_preview_pane_comes_last_in_the_round() {
+        let mut app = app();
+        app.preview_on = true;
+        app.relayout();
+        let p = app.lay.preview.unwrap();
+        // The button that plays a video, which is there without reading a file.
+        app.pane.content = crate::preview::Content::Media;
+        app.pane.play = Some(p.center(44.0, 44.0));
+        let play = Hit::Preview(crate::preview::Part::Play);
+        next(&mut app, true);
+        assert_eq!((app.focus, app.hit(p.cx(), p.cy())), (Focus::Bar(play), play));
+        // Its arrows do nothing, and the list's keys do not act from here.
+        for vk in [VK_DOWN, VK_DELETE, VK_F2, VK_PRIOR] {
+            assert!(key(&mut app, vk, false, false, false) && app.focus == Focus::Bar(play), "{vk:?}");
+        }
+        assert!(!key(&mut app, VK_ADD, true, false, false), "Ctrl+plus is the list's");
+        assert!(key(&mut app, VK_ESCAPE, false, false, false) && app.focus == Focus::Content);
+        app.preview_on = false;
+        app.relayout();
         next(&mut app, true);
         assert!(matches!(app.focus, Focus::Bar(Hit::Header(_))));
     }
