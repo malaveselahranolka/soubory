@@ -2446,6 +2446,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     (lparam.0 & 0xFFFF) as u32,
                     ((lparam.0 >> 16) & 0xFFFF) as u32,
                 );
+                if wparam.0 == SIZE_MINIMIZED as usize {
+                    app.pane.pause();
+                    crate::quicklook::pause(hwnd);
+                }
                 if w > 0 && h > 0 {
                     app.maximized = wparam.0 == SIZE_MAXIMIZED as usize || app.full.is_some();
                     fit(app, w, h);

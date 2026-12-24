@@ -193,6 +193,8 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         crate::undo::run_plan(app.hwnd, format!("převedení {n} obrázků"), plan, work, crate::shell::nothing_after());
     } else if step == "max" {
         caption(app, Cap::Max);
+    } else if step == "min" {
+        caption(app, Cap::Min);
     } else if step == "active" {
         // Windows gives a test window no focus while someone works elsewhere.
         app.active = true;

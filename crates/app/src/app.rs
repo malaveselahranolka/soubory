@@ -1384,6 +1384,7 @@ impl App {
             self.invalidate();
             return;
         }
+        crate::player::stop();
         let at = panes::card(&self.tabs, self.cur).end;
         self.cur = panes::insert(self, at, vec![new]);
         self.reload(None);
@@ -1415,6 +1416,7 @@ impl App {
     }
 
     pub fn after_tab_switch(&mut self) {
+        crate::player::stop();
         self.bring_up();
         crate::win::sync_search_field(self);
         self.relayout();

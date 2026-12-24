@@ -749,6 +749,11 @@ impl Drop for Player {
     }
 }
 
+/// Another tab comes: what this one played ends. Its controls can start it again.
+pub fn stop() {
+    NOW.with_borrow(|now| now.iter().for_each(|(run, _)| run.leave()));
+}
+
 /// A new run in place of the one that plays now, if any does.
 fn start(job: &Job, after: Duration) -> (Arc<Run>, Sender<Do>) {
     static NEXT: AtomicUsize = AtomicUsize::new(1);

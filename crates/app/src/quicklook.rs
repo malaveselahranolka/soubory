@@ -313,6 +313,13 @@ pub fn dev(what: &str) -> String {
     String::new()
 }
 
+/// `window` was minimised, and the preview it opened with it.
+pub fn pause(window: HWND) {
+    if OWNER.get() == window {
+        with_ql(|ql| ql.view.pause());
+    }
+}
+
 /// `window` is closing: a preview it opened goes with it.
 pub fn owner_closed(window: HWND) {
     if OWNER.get() == window {
@@ -735,6 +742,9 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_ERASEBKGND => LRESULT(1),
             WM_SIZE => {
+                if w.0 == SIZE_MINIMIZED as usize {
+                    with_ql(|ql| ql.view.pause());
+                }
                 with_ql(Ql::place_host);
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
