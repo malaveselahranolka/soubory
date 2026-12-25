@@ -623,6 +623,16 @@ impl Preview {
         self.seat();
     }
 
+    /// What an operation says of its files, to every preview. True: it was about this one's.
+    fn hears(&mut self, what: &What) -> bool {
+        match what {
+            What::Gone(paths) => hold::part_of(&self.path, |k| paths.get(k)).is_some() && self.gone(),
+            What::Back(paths) => hold::part_of(&self.path, |k| paths.get(k)).is_some_and(|&there| self.back(there)),
+            What::Changed(paths) => paths.contains(&self.path) && self.anew(),
+            _ => false,
+        }
+    }
+
     /// An operation needs its file, open for this preview or about to be. False: it is not.
     fn gone(&mut self) -> bool {
         let open = matches!(self.content, Content::Loading | Content::Handler) || self.pages.is_some() || self.player.is_some();
@@ -1354,9 +1364,7 @@ pub fn silent(path: &Path, why: &'static str) -> &'static str {
 pub fn arrived(l: LPARAM) {
     let a = *unsafe { Box::from_raw(l.0 as *mut Arrived) };
     match &a.what {
-        What::Gone(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some() && p.gone()),
-        What::Back(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some_and(|&there| p.back(there))),
-        What::Changed(paths) => return each(|p| paths.contains(&p.path) && p.anew()),
+        What::Gone(_) | What::Back(_) | What::Changed(_) => return each(|p| p.hears(&a.what)),
         What::Plain => return each(Preview::reread),
         What::Loudness => return crate::player::save_loudness(),
         _ => {}
@@ -1767,20 +1775,25 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// Gives `p` what operations have to say (there is no hub: it waits in this thread's queue).
+    /// Gives `p` what operations have to say once they are done (there is no hub: it waits in this
+    /// thread's queue).
     pub fn told(p: &mut Preview) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
         let (mut m, mut any) = (MSG::default(), false);
         while unsafe { PeekMessageW(&mut m, None, WM_APP_PREVIEW, WM_APP_PREVIEW, PM_REMOVE) }.as_bool() {
             let a = *unsafe { Box::from_raw(m.lParam.0 as *mut Arrived) };
-            if let What::Back(paths) = &a.what {
-                any |= hold::part_of(&p.path, |k| paths.get(k)).is_some_and(|&there| p.back(there));
-            }
-            if let What::Changed(paths) = &a.what {
-                any |= paths.contains(&p.path) && p.anew();
-            }
+            any |= !matches!(a.what, What::Gone(_)) && p.hears(&a.what);
         }
         any
+    }
+
+    /// The same through the door the hub uses, to every preview there is.
+    pub fn deliver() {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
+        let mut m = MSG::default();
+        while unsafe { PeekMessageW(&mut m, None, WM_APP_PREVIEW, WM_APP_PREVIEW, PM_REMOVE) }.as_bool() {
+            arrived(m.lParam);
+        }
     }
 
     #[test]
