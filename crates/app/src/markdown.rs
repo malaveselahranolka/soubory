@@ -241,6 +241,8 @@ impl Reader {
             s.0.end = s.0.end.min(from);
             !s.0.is_empty()
         });
+        // An emphasis or a link that began in it and has not ended goes on here.
+        self.open.iter_mut().for_each(|o| *o = (*o).min(from));
     }
 
     fn style(&mut self, from: usize, s: Style) {
@@ -445,6 +447,8 @@ mod tests {
         is("Značka <style> **je** slovo.\n\nkonec", &["Body |Značka <style> je slovo. {je Bold}", "Body |konec"]);
         is("a *b <script>c* d</script> e", &["Body |a b  e {b  Italic}"]);
         is("<div><script>\nlet a;\n</div>\n\nkonec", &["Body |konec"]);
+        // What began in it goes on behind it.
+        is("a <script>dlouhý *b</script> žluťoučký kůň* c", &["Body |a  žluťoučký kůň c { žluťoučký kůň Italic}"]);
     }
 
     /// Each emphasis inside another of its kind says the same again; tens of thousands of them, cut
