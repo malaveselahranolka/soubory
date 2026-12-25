@@ -446,7 +446,7 @@ try {
     }
   } finally { Remove-Item -Recurse -Force $d; $d = $all }
   # 16. „Domů“: a list with its groups, and a drive says its free space. (Names and paths are not written out.)
-  Other @('--dev-keys', 'size:1100:700,alt+home,wait:800') {
+  Other @('--dev-keys', 'size:1100:700,edit:alt+home,wait:800') {
     param($r)
     $l = Named $r $CT::List 'Domů'; $all = @(Kids $l)
     $g = @($all | Where-Object { $_.Current.ControlType -eq $CT::Group } | ForEach-Object { $_.Current.Name })

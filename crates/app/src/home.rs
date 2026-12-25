@@ -381,6 +381,10 @@ pub(crate) mod tests {
             app.key(vk, false, false, alt);
             assert_eq!(app.tab().loc, Loc::Home);
         }
+        // Without a second pane too: opening one would not help.
+        app.tab_mut().sel.select_only(0);
+        app.key(VK_M, true, true, false);
+        assert_eq!(app.status_note.take().map(|n| n.text).as_deref(), Loc::Home.refusal());
         app.key(VK_HOME, false, false, false);
         assert_eq!((app.tab().loc.clone(), app.tab().sel.focus), (Loc::Home, Some(0)));
         app.key(VK_UP, false, false, true);
@@ -418,7 +422,6 @@ pub(crate) mod tests {
         let (root, dirs, files) = made("mixed", &["a", "b"], &["1.zip", "2.txt"]);
         let mut app = page(&dirs, &files);
         crate::panes::open(&mut app, Loc::Folder(root.clone()));
-        crate::panes::activate(&mut app);
         for picked in [&["1.zip"][..], &["1.zip", "2.txt"], &["a", "2.txt"], &["a", "b"], &["a", "Data (Q:)", "2.txt"]] {
             select(&mut app, picked[0]);
             for n in &picked[1..] {
@@ -432,8 +435,8 @@ pub(crate) mod tests {
             let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše", "Duplikovat"];
             assert_eq!(changes.iter().filter(|s| has(s)).count(), 0, "{picked:?}\n{log}");
             assert!(["Otevřít", "Kopírovat cestu", "Vlastnosti"].iter().all(|s| has(s)), "{picked:?}\n{log}");
-            // A drive is neither copied nor put aside, as in "Tento počítač".
-            assert_eq!([has(&"Kopírovat"), has(&"Odložit na poličku")], [!picked.contains(&"Data (Q:)"); 2], "{picked:?}\n{log}");
+            // A drive among them is not copied, as in "Tento počítač"; what is with it can be put aside.
+            assert_eq!([has(&"Kopírovat"), has(&"Odložit na poličku")], [!picked.contains(&"Data (Q:)"), true], "{picked:?}\n{log}");
             assert_eq!(has(&"Otevřít umístění souboru"), picked.len() == 1, "{picked:?}\n{log}");
         }
         std::fs::remove_dir_all(&root).unwrap();
@@ -443,18 +446,18 @@ pub(crate) mod tests {
     /// is nothing to be refused.
     #[test]
     fn a_slow_second_click_is_only_a_click() {
-        let (root, dirs, _) = made("slow", &["a"], &[]);
+        let (root, dirs, _) = made("slow", &["Zakázky z jara"], &[]);
         let mut app = page(&dirs, &[]);
         for (loc, armed) in [(Loc::Home, false), (Loc::Recents, true)] {
             app.tab_mut().loc = loc;
-            select(&mut app, "a");
+            select(&mut app, "Zakázky z jara");
             app.focus = crate::app::Focus::Content;
             app.tab_mut().view = View::List;
             app.relayout();
             let r = app.item_rect(0);
             app.mouse_down(r.x + 60.0, r.cy(), false, false);
             app.mouse_up(r.x + 60.0, r.cy(), false, false);
-            assert_eq!((selected(&app), crate::win::slow_armed()), (vec!["a"], armed));
+            assert_eq!((selected(&app), crate::win::slow_armed()), (vec!["Zakázky z jara"], armed));
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
