@@ -13,7 +13,7 @@ type Page<'a> = (GUID, u32, u32, &'a [u8]);
 type More<'a> = &'a dyn Fn(&IWICImagingFactory, &IWICBitmapFrameEncode);
 
 /// A file as Windows writes it. `more` adds what it says about itself.
-pub fn file(kind: &GUID, pages: &[Page], more: More) -> Vec<u8> {
+fn file(kind: &GUID, pages: &[Page], more: More) -> Vec<u8> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
         let out = CreateStreamOnHGlobal(Default::default(), true).unwrap();
@@ -54,10 +54,10 @@ fn palette(colours: &'static [[u8; 4]]) -> impl Fn(&IWICImagingFactory, &IWICBit
 }
 
 /// Red, green, blue and light grey, as they lie in memory: the blue part first.
-pub const QUARTERS: [[u8; 3]; 4] = [[0, 0, 220], [0, 200, 0], [220, 0, 0], [200, 200, 200]];
+const QUARTERS: [[u8; 3]; 4] = [[0, 0, 220], [0, 200, 0], [220, 0, 0], [200, 200, 200]];
 
 /// Pixels of which each quarter is one of these.
-pub fn quarters<const N: usize>(w: u32, h: u32, of: [[u8; N]; 4]) -> Vec<u8> {
+fn quarters<const N: usize>(w: u32, h: u32, of: [[u8; N]; 4]) -> Vec<u8> {
     (0..h).flat_map(|y| (0..w).flat_map(move |x| of[usize::from(y >= h / 2) * 2 + usize::from(x >= w / 2)])).collect()
 }
 
