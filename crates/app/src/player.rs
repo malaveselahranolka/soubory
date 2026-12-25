@@ -11,7 +11,7 @@ use crate::gfx::{Align, Canvas, Font};
 use crate::helper::{Child, Frame, Refused};
 use crate::phosphor::{Ico, Weight};
 use crate::playhost::{self as host, Problem};
-use crate::preview::{self, BUSY, Content, Hold, Job, NO_DRIVE, Part, Step, Value, What, hold, post};
+use crate::preview::{self, BUSY, Hold, Job, NO_DRIVE, Part, Step, Value, What, hold, post, reason};
 use crate::theme::{Color, Mode, Theme};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -213,12 +213,12 @@ fn open(run: &Arc<Run>, j: &Job) -> Result<Option<Child>, String> {
             // It is still being written: the list is behind.
             Err(Refused::Changed) if tries < 3 => {
                 use std::os::windows::fs::MetadataExt;
-                let m = std::fs::metadata(&j.path).map_err(|e| unread(&e))?;
+                let m = std::fs::metadata(&j.path).map_err(|e| reason(&j.path, &e))?;
                 (size, modified, tries) = (m.file_size(), m.last_write_time(), tries + 1);
             }
             Err(Refused::Changed) => return Err("Soubor se právě zapisuje.".into()),
             Err(Refused::Online) => return Err("Soubor je jen online, náhled ho nestahuje.".into()),
-            Err(Refused::Unread(e)) => return Err(unread(&e)),
+            Err(Refused::Unread(e)) => return Err(reason(&j.path, &e)),
             Err(Refused::Ended) => return Err(GONE.into()),
         }
     };
@@ -239,13 +239,6 @@ fn open(run: &Arc<Run>, j: &Job) -> Result<Option<Child>, String> {
         let _ = child.say("hang");
     }
     Ok(Some(child))
-}
-
-fn unread(e: &std::io::Error) -> String {
-    match preview::unread(e).content {
-        Content::Cannot(why) => why,
-        _ => String::new(),
-    }
 }
 
 thread_local! {
@@ -455,7 +448,7 @@ impl Player {
                 }
             },
             Said::Failed(why) => return Step::Failed(why),
-            Said::Silent => return Step::Failed(GONE.into()),
+            Said::Silent => return Step::Failed(preview::silent(&self.job.path, GONE).into()),
             // Another file plays now; or it crashed.
             Said::End if self.run.left() => {
                 (self.playing, self.owes, self.view) = (false, false, None);

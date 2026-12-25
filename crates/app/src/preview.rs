@@ -1250,6 +1250,22 @@ pub fn unread(e: &std::io::Error) -> Made {
     cannot(format!("Soubor nelze přečíst: {}.", crate::app::io_reason(e).replace("používá ji", "používá ho")))
 }
 
+/// The same as a sentence, for those who read in another process (pdf.rs, player.rs). Whose fault it
+/// is gets decided here: the file is not damaged when its drive or another program is in the way.
+pub fn reason(path: &Path, e: &std::io::Error) -> String {
+    match unread(e).content {
+        _ if fsys::hung(path) => NO_DRIVE.into(),
+        _ if e.kind() == std::io::ErrorKind::NotFound => GONE.into(),
+        Content::Cannot(why) => why,
+        _ => String::new(),
+    }
+}
+
+/// Nothing came for too long: `why`, unless the drive does not answer.
+pub fn silent(path: &Path, why: &'static str) -> &'static str {
+    if fsys::hung(path) { NO_DRIVE } else { why }
+}
+
 /// WM_APP_PREVIEW in the hub: to the preview it is for.
 pub fn arrived(l: LPARAM) {
     let a = *unsafe { Box::from_raw(l.0 as *mut Arrived) };
