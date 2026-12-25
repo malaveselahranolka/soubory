@@ -1630,8 +1630,8 @@ mod tests {
         std::fs::create_dir(&to).unwrap();
         assert_eq!(opened(), to);
         std::fs::remove_dir(&to).unwrap();
-        o.deleted_dir("x");
-        assert_eq!(opened(), to, "it says that it is not there");
+        o.deleted_dir("x/cil");
+        assert_eq!((crate::shell::link_moved(&lnk), opened()), (None, to), "it says that it is not there");
         assert_eq!(std::fs::read(&lnk).unwrap(), was);
     }
 

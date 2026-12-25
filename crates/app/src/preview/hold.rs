@@ -171,7 +171,7 @@ pub struct Watched(u64);
 
 /// Before a folder is watched: Windows renames and moves no folder while one inside it is. None: an
 /// operation of fm's works with it, or with one above it. `end` has the watch end soon.
-pub fn watch(dir: &Path, end: impl Fn() + Send + 'static) -> Option<Watched> {
+pub fn watch_folder(dir: &Path, end: impl Fn() + Send + 'static) -> Option<Watched> {
     let key = key(dir);
     let mut b = book();
     if b.taken(&key) {

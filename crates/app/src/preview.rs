@@ -17,7 +17,7 @@ use crate::pool::Pool;
 use crate::scroll::{self, Area, Bar};
 use crate::theme::{Color, Theme};
 pub use hold::{Hold, hold, let_go, released};
-pub use hold::watch;
+pub use hold::watch_folder;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},

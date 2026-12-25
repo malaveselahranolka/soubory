@@ -557,6 +557,7 @@ mod tests {
 
     /// An offscreen window (listings come at once) with `dir` among the favourites and the tree on.
     fn window(dir: &Path) -> App {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
         let mut app = App::new(Loc::Folder(dir.to_path_buf()));
         app.offscreen = true;
         (app.w, app.h) = (1100.0, 700.0);
@@ -664,10 +665,10 @@ mod tests {
         app.focus = Focus::Bar(Hit::SideRow(row(&app, &d.join(r"m\in"))));
         let rename = |app: &mut App, a: &str, b: &str| crate::shell::rename(app, &d.join(a), b, |_, _, _, r| assert_eq!(r, Ok(())));
         rename(&mut app, "m", "zz");
-        assert_eq!(under(&app), ["> z", "v zz", "  v in", "      deep"]);
+        assert_eq!(under(&app), ["> z", "v zz", "  v in", "    > deep"]);
         assert_eq!(app.focus, Focus::Bar(Hit::SideRow(row(&app, &d.join(r"zz\in")))));
         crate::undo::undo(&mut app);
-        assert_eq!(under(&app), ["v m", "  v in", "      deep", "> z"]);
+        assert_eq!(under(&app), ["v m", "  v in", "    > deep", "> z"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

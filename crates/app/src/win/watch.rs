@@ -188,7 +188,7 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
     let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else { return };
     let taken = Arc::new(StopEvent(ev));
     loop {
-        let held = crate::preview::watch(dir, {
+        let held = crate::preview::watch_folder(dir, {
             let taken = taken.clone();
             move || {
                 let _ = unsafe { SetEvent(taken.0) };
@@ -216,16 +216,15 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
             changed();
         }
         let armed_at = Instant::now();
-        let mut lent = false;
-        let over = loop {
+        let (over, lent) = loop {
             let r = unsafe { WaitForMultipleObjects(&[stop.0, ch, taken.0], false, INFINITE) };
-            lent = r == WAIT_EVENT(WAIT_OBJECT_0.0 + 2);
             if r != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
-                break !lent;
+                let lent = r == WAIT_EVENT(WAIT_OBJECT_0.0 + 2);
+                break (!lent, lent);
             }
             changed();
             if unsafe { FindNextChangeNotification(ch) }.is_err() {
-                break false;
+                break (false, false);
             }
         };
         unsafe {

@@ -153,13 +153,14 @@ pub(super) fn stays(asked: bool) -> Option<Duration> {
     left.or_else(|| (ops > 0 && shows_window()).then_some(LOOK))
 }
 
-/// A thread that is not the UI thread shows a window: a question, a progress, Vlastnosti.
+/// A thread that is not the UI thread shows a window: a question, a progress, Vlastnosti. (Not one that
+/// cannot be used: Windows' indicator of the keyboard makes such in every process.)
 fn shows_window() -> bool {
     unsafe extern "system" fn one(h: HWND, found: LPARAM) -> BOOL {
         unsafe {
             let mut pid = 0;
             let tid = GetWindowThreadProcessId(h, Some(&mut pid));
-            let its = pid == GetCurrentProcessId() && tid != GetCurrentThreadId() && IsWindowVisible(h).as_bool();
+            let its = pid == GetCurrentProcessId() && tid != GetCurrentThreadId() && IsWindowVisible(h).as_bool() && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 == 0;
             if its {
                 *(found.0 as *mut bool) = true;
             }
