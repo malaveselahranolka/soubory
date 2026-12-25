@@ -55,7 +55,8 @@ struct Shelf {
     away: Vec<Left>,
     /// What an undo brought back leaves again with the redo. The next new operation ends that.
     again: HashSet<String>,
-    /// Items (by number) whose file another one has replaced, and where that lies.
+    /// Items (by number) at whose place another file is since, the old one replaced or gone, and which
+    /// place that is.
     over: HashMap<u64, String>,
 }
 
@@ -122,11 +123,15 @@ impl Shelf {
         self.away.retain(|l| stays(l.at.as_ref().unwrap_or(&l.home)));
     }
 
-    /// An operation replaced these files, and has not been followed yet.
-    fn lost(&mut self, replaced: &[PathBuf]) {
-        let lost = keys(replaced);
+    /// An operation replaced these files, or moved others to where they were (`facts`), and has not been
+    /// followed yet.
+    fn lost(&mut self, facts: &[Fact], replaced: &[PathBuf]) {
+        let (lost, hops) = (keys(replaced), Hops::of(facts, &[]));
+        let came: HashMap<String, usize> = hops.list.iter().enumerate().rev().map(|(i, (_, b))| (key(b), i)).collect();
+        // Something came there, or a folder around it, and did not take the item away from there before.
+        let covered = |p: &Path| p.ancestors().any(|d| came.get(&key(d)).is_some_and(|&i| hops.next(p, 0).is_none_or(|(j, _)| j > i)));
         let items = self.items.iter().map(|(n, p)| (*n, p)).chain(self.away.iter().filter_map(|l| Some((l.n, l.at.as_ref()?))));
-        self.over.extend(items.map(|(n, p)| (n, key(p))).filter(|x| lost.contains(&x.1)));
+        self.over.extend(items.filter(|(_, p)| lost.contains(&key(p)) || covered(p)).map(|(n, p)| (n, key(p))));
     }
 
     /// `facts` came from moving `sent` off the shelf: what of them really went leaves it.
@@ -206,10 +211,12 @@ impl Shelf {
         }
         all.sort_by_key(|x| x.1.n);
         let mut has = HashSet::new();
-        let theirs = keys(all.iter().filter(|(on, l)| *on && !self.over.contains_key(&l.n)).filter_map(|x| x.1.at.as_ref()));
+        // (One that was replaced elsewhere, and has gone on since, is not covered here.)
+        let covered = |l: &Left| l.at.as_ref().is_some_and(|p| self.over.get(&l.n) == Some(&key(p)));
+        let theirs = keys(all.iter().filter(|(on, l)| *on && !covered(l)).filter_map(|x| x.1.at.as_ref()));
         for (on, l) in all {
             // Replaced by another item: the row is that one's as long as its file is there.
-            let under = self.over.contains_key(&l.n) && l.at.as_ref().is_some_and(|p| theirs.contains(&key(p)));
+            let under = covered(&l) && l.at.as_ref().is_some_and(|p| theirs.contains(&key(p)));
             if !on || under {
                 self.away.push(l);
             } else if let Some(p) = l.at && has.insert(key(&p)) {
@@ -672,9 +679,9 @@ pub fn empty(app: &mut App) {
     }
 }
 
-/// An operation ended that replaced files. Before anybody follows it.
+/// An operation ended that may have put files where others were. Before anybody follows it.
 pub fn lost(done: &Report) {
-    SHELF.with_borrow_mut(|s| s.lost(&done.replaced));
+    SHELF.with_borrow_mut(|s| s.lost(&done.facts, &done.replaced));
 }
 
 /// An operation ended. `back` as in `Shelf::follow`.
@@ -742,6 +749,25 @@ mod tests {
         assert_eq!(on(&s), [r"D:\b", r"C:\ab", r"D:\b\sub\n.txt", r"C:\x\1"]);
         s.gone(&v(&[r"D:\b"]));
         assert_eq!(on(&s), [r"C:\ab", r"C:\x\1"]);
+    }
+
+    /// Items that make room for each other are not covered by what comes to their old places.
+    #[test]
+    fn a_swap_covers_nobody() {
+        let mut s = shelf(&[r"C:\x\0", r"C:\x\2", r"C:\y\a.txt"]);
+        let does = |s: &mut Shelf, facts: &[Fact], back| {
+            s.lost(facts, &[]);
+            s.follow(facts, &[], back);
+        };
+        does(&mut s, &[moved(r"C:\x\0", r"C:\x\1")], NEW);
+        does(&mut s, &[moved(r"C:\x\1", r"C:\x\t"), moved(r"C:\x\2", r"C:\x\1"), moved(r"C:\x\t", r"C:\x\2")], NEW);
+        does(&mut s, &[moved(r"C:\y\a.txt", r"C:\y\A.TXT")], NEW);
+        assert!(s.over.is_empty(), "{:?}", s.over);
+        assert_eq!(on(&s), [r"C:\x\2", r"C:\x\1", r"C:\y\A.TXT"]);
+        does(&mut s, &[moved(r"C:\y\A.TXT", r"C:\y\a.txt")], UNDO);
+        does(&mut s, &[moved(r"C:\x\2", r"C:\x\t"), moved(r"C:\x\1", r"C:\x\2"), moved(r"C:\x\t", r"C:\x\1")], UNDO);
+        does(&mut s, &[moved(r"C:\x\1", r"C:\x\0")], UNDO);
+        assert_eq!(on(&s), [r"C:\x\0", r"C:\x\2", r"C:\y\a.txt"]);
     }
 
     #[test]

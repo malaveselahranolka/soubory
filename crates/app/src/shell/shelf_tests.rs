@@ -301,6 +301,26 @@ fn another_file_in_its_place_does_not_take_the_row_along() {
     assert_eq!(shelf::paths(), [b.p("x/1.txt")]);
 }
 
+/// The same when its file was gone before: nothing is replaced then. Also inside a folder.
+#[test]
+fn another_file_where_none_was_any_more_does_not_take_the_row_along() {
+    let mut b = Bench::new("shelf-empty");
+    let mine = vec![b.w("a/1.txt", "moje"), b.w("a/S/in.txt", "moje")];
+    b.w("x/1.txt", "cizí");
+    b.w("x/S/in.txt", "cizí");
+    shelve(&mut b, &["a/1.txt", "a/S/in.txt"]);
+    std::fs::remove_file(&mine[0]).unwrap();
+    std::fs::remove_dir_all(b.p("a/S")).unwrap();
+    let before = b.tree();
+    transfer(HWND::default(), vec![b.p("x/1.txt"), b.p("x/S")], b.p("a"), true, nothing_after());
+    for _ in 0..2 {
+        assert_eq!((shelf::paths(), mine.iter().all(|p| p.exists())), (mine.clone(), true));
+        b.undo();
+        assert_eq!((shelf::paths(), b.tree()), (mine.clone(), before.clone()));
+        b.redo();
+    }
+}
+
 /// Both are on the shelf, and one goes over the other.
 #[test]
 fn one_of_the_shelf_replaces_another_one() {
@@ -317,6 +337,27 @@ fn one_of_the_shelf_replaces_another_one() {
         assert_eq!((shelf::paths(), b.p("t/1.txt").exists()), (vec![b.p("t/1.txt"), b.p("a/1.txt")], false));
         b.redo();
         assert_eq!((shelf::paths(), b.tree()), after);
+    }
+}
+
+/// The one that goes over the other was replaced itself before, where it lay then.
+#[test]
+fn one_of_the_shelf_that_was_replaced_replaces_another_one() {
+    for rows in [["t/1.txt", "x/1.txt"], ["x/1.txt", "t/1.txt"]] {
+        let mut b = Bench::new("shelf-over-twice");
+        for (f, text) in [("t/1.txt", "t"), ("x/1.txt", "x"), ("n/1.txt", "newer")] {
+            b.w(f, text);
+        }
+        shelve(&mut b, &rows);
+        transfer(HWND::default(), vec![b.p("n/1.txt")], b.p("x"), false, nothing_after());
+        transfer(HWND::default(), vec![b.p("x/1.txt")], b.p("t"), true, nothing_after());
+        for _ in 0..2 {
+            assert_eq!((shelf::paths(), b.p("x/1.txt").exists()), (vec![b.p("t/1.txt")], false), "{rows:?}");
+            b.undo();
+            assert_eq!((shelf::paths(), b.p("x/1.txt").exists()), (rows.map(|r| b.p(r)).to_vec(), true), "{rows:?}");
+            b.redo();
+        }
+        shelf::empty(&mut b.app);
     }
 }
 
