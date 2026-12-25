@@ -633,9 +633,12 @@ fn decimal(v: f64, bits: &[Bit]) -> String {
         let (sign, e) = e.strip_prefix('-').map_or(('+', e), |e| ('-', e));
         return format!("{out}{}E{sign}{e:0>2}", m.replace('.', ",")).trim().into();
     }
+    // Fifteen digits of a number are known. What would follow is noise, and Excel has zeros there.
+    let sure = (14.0 - v.abs().log10().floor().max(-20.0)).clamp(0.0, 30.0) as usize;
     // Halves go up, as on paper; the number itself may lie a hair below one.
-    let s = format!("{:.*}", places.len(), v.abs() * (1.0 + 1e-15));
+    let s = if places.len() < sure { format!("{:.*}", places.len(), v.abs() * (1.0 + 1e-15)) } else { format!("{:.sure$}", v.abs()) };
     let (int, frac) = s.split_once('.').unwrap_or((&s, ""));
+    let frac = format!("{frac:0<wide$}", wide = places.len());
     let minus = v < 0.0 && s.bytes().any(|b| (b'1'..=b'9').contains(&b));
     // From the right: each place takes a digit, the first one all that are left.
     let mut digits: Vec<char> = if int == "0" { Vec::new() } else { int.chars().collect() };
