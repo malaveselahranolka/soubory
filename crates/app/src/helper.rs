@@ -122,11 +122,17 @@ impl Child {
 
     fn answer(&mut self, line: &str, limit: Duration, wanted: impl Fn() -> bool) -> Option<Frame> {
         self.say(line).ok()?;
-        let start = Instant::now();
+        let mut start = Instant::now();
+        // `wanted` may wait inside while the user has the work paused: that is not the child's time.
+        let mut go_on = || {
+            let (asked, go) = (Instant::now(), wanted());
+            start += asked.elapsed();
+            go && start.elapsed() < limit
+        };
         let frame = loop {
             match self.frames.recv_timeout(Duration::from_millis(50)) {
                 Ok(f) => break f,
-                Err(mpsc::RecvTimeoutError::Timeout) if wanted() && start.elapsed() < limit => {}
+                Err(mpsc::RecvTimeoutError::Timeout) if go_on() => {}
                 Err(_) => return None,
             }
         };

@@ -145,6 +145,21 @@ fn a_child_that_hangs_is_ended() {
     assert!(p.ends());
 }
 
+/// `wanted` may wait inside, while the user has the work paused: that is not the child's time.
+#[test]
+fn a_pause_is_not_waited_for_the_child() {
+    let (limit, asked) = (Duration::from_secs(10), std::cell::Cell::new(0));
+    let paused = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            std::thread::sleep(limit + Duration::from_secs(1));
+        }
+        asked.get() < 3
+    };
+    assert!(child().ask("hang", limit, paused).is_err());
+    assert_eq!(asked.get(), 3, "it was given up although it had its time still before it");
+}
+
 #[test]
 fn broken_frames_end_the_child() {
     // Longer than any frame may be, and cut off.

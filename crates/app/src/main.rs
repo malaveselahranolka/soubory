@@ -47,6 +47,8 @@ mod markdown;
 mod paint;
 mod panes;
 mod pdf;
+#[allow(dead_code)] // The sheet and the menu row that call it come next.
+mod pdfmerge;
 #[allow(dead_code)] // The icons for turning a picture come before their use.
 mod phosphor;
 mod placebar;
