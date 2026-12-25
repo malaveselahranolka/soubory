@@ -81,7 +81,8 @@ pub enum Refused {
     Online,
     /// A link or a junction, which stands for something elsewhere.
     Link,
-    Failed(Error),
+    /// (The search for duplicates only counts them.)
+    Failed(#[allow(dead_code)] Error),
 }
 
 impl From<Error> for Refused {

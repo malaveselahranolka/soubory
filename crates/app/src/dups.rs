@@ -2109,7 +2109,7 @@ mod tests {
         let id = app.tabs[0].id;
         arrived(&mut app, id, &s);
         assert_eq!(note(&mut app), format!("Duplicity ve složce „{}“: 2 skupiny, lze uvolnit {}.", fsys::display_name(&d.0), fsys::format_size(5_200)));
-        assert!(app.tabs[0].stale && app.tabs[0].dups.job.is_none() && !s.stopped());
+        assert!(app.tabs[0].stale && app.tabs[0].dups.job.is_none() && app.tabs[0].dups.found.as_ref().unwrap().halt().is_none());
         // Closed or gone elsewhere; its news is nobody's then.
         let s = Arc::<Shared>::default();
         app.tabs[0].dups.job = Some(Job { s: s.clone(), hwnd: 0 });
