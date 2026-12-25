@@ -651,3 +651,47 @@ fn on_a_server_old_versions_go_for_good_only_after_a_yes() {
     assert_eq!((o.copied, o.kept, r.nuked.len(), r.facts.len()), (3, 0, 3, 0), "{r:?}");
     assert!(t.plan(LEFT).is_empty() && t.all(RIGHT).keys().all(|k| !k.contains("~fm-")));
 }
+
+/// The target is there no longer: a drive pulled out while the copy runs, before the old versions go into
+/// the bin, and before the new ones take their names. (A junction stands for the drive, then a file: the
+/// engine would make a folder again.)
+#[test]
+fn a_target_that_vanishes_on_the_way_loses_no_version() {
+    for when in 0..3 {
+        let t = mixed(&format!("vanish{when}"));
+        let (was, plan, disk) = ([t.all(LEFT), t.all(RIGHT)], t.plan(LEFT), t.0.0.join("disk"));
+        let made = crate::helper::quiet("cmd").args(["/c", "mklink", "/J"]).arg(&disk).arg(t.0.root(RIGHT)).output().unwrap();
+        assert!(made.status.success());
+        let roots = [t.0.root(LEFT), disk.clone()];
+        let it = disk.clone();
+        let pull = move || std::fs::remove_dir(&it).and_then(|_| std::fs::write(&it, "")).unwrap();
+        let mid = pull.clone();
+        let cancel = move |done, _| {
+            if when == 0 && done > 0 && disk.is_dir() {
+                mid();
+            }
+            false
+        };
+        let (_, r) = progress::tests::as_operation(cancel, move |h| {
+            match when {
+                1 => BEFORE.set(Some(Box::new(pull))),
+                2 => BETWEEN.set(Some(Box::new(pull))),
+                _ => {}
+            }
+            run(h, &roots, LEFT, &plan).0
+        });
+        eprintln!("{when}: failed {} facts {}", r.failed.len(), r.facts.len());
+        assert!(t.0.0.join("disk").is_file() && r.replaced.is_empty() && r.nuked.is_empty(), "{when} {r:?}");
+        let is = t.all(RIGHT);
+        let bins: Vec<(String, String)> = r.facts.iter().filter_map(|f| if let Fact::Recycled(p, b) = f { Some((ops::name(p), std::fs::read_to_string(b).unwrap())) } else { None }).collect();
+        assert_eq!(bins.len(), if when == 2 { 3 } else { 0 }, "{r:?}");
+        for (name, old) in &was[1] {
+            if is.get(name) != Some(old) {
+                let (dir, own) = name.rsplit_once('\\').map_or((String::new(), name.as_str()), |(d, n)| (format!("{d}\\"), n));
+                assert!(bins.contains(&(own.to_string(), old.0.clone())), "{when} {name} {r:?}");
+                assert_eq!(is[&format!("{dir}~fm-{own}")].0, "nová verze", "{when} {name}");
+            }
+        }
+        assert_eq!(t.all(LEFT), was[0]);
+    }
+}
