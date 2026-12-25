@@ -28,8 +28,8 @@ const WAIT: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 8 });
 /// So long a process may take to start. On a machine that is busy it can be more than one file waits,
 /// and then it is there for the next.
 const START: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 60 });
-/// So much longer a file may take that nobody waits for any more: most are done by then, and a new
-/// process takes longer to start.
+/// So much longer a file may take that nobody waits for any more, or as long as the process took to
+/// start: a new one would cost the next file the same.
 const GRACE: Duration = Duration::from_millis(250);
 /// The process ends when it had no work for so long.
 const IDLE: Duration = Duration::from_secs(60);
@@ -82,6 +82,8 @@ struct Kept {
     child: Option<Child>,
     /// Since when it has had no work.
     since: Option<Instant>,
+    /// How long it took to start.
+    start: Duration,
 }
 
 impl Desk {
@@ -95,15 +97,17 @@ impl Desk {
             _ => Content::Cloud.into(),
         })?;
         let mut k = self.ready(j, until)?;
+        let grace = k.start.max(GRACE);
         let child = k.child.as_mut().ok_or(Content::Stuck)?;
         let lent = child.lend_open(file).ok_or(Content::Stuck)?;
-        let line = format!("doc {} {} {}", lent.handle(), TIME.as_millis(), j.entry.ext());
+        let ext = j.path.extension().unwrap_or_default().to_string_lossy();
+        let line = format!("doc {} {} {ext}", lent.handle(), TIME.as_millis());
         // Stopped at once when an operation needs the file, or the preview is gone.
         let left = Cell::new(None);
         let waits = || {
             j.wanted() || !j.over() && {
                 left.set(left.get().or_else(|| Some(Instant::now())));
-                left.get().is_some_and(|t| t.elapsed() < GRACE)
+                left.get().is_some_and(|t| t.elapsed() < grace)
             }
         };
         let r = child.ask(&line, until.saturating_duration_since(Instant::now()), waits);
@@ -139,6 +143,7 @@ impl Desk {
         if !k.child.as_mut().is_some_and(works) {
             // Before the new one: never two at a time.
             k.child = None;
+            let start = Instant::now();
             let mut child = child().map_err(|e| {
                 log(&format!("does not start: {e}"));
                 cannot(FAILED)
@@ -150,7 +155,7 @@ impl Desk {
                 log(&format!("cannot work (exit code {:#x})", child.exit_code().unwrap_or(0)));
                 return Err(cannot(FAILED));
             }
-            k.child = Some(child);
+            (k.child, k.start) = (Some(child), start.elapsed());
         }
         k.since = Some(Instant::now());
         if j.wanted() && Instant::now() < until { Ok(k) } else { Err(Content::Stuck.into()) }
