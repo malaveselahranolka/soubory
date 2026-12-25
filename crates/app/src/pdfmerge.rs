@@ -418,12 +418,10 @@ impl<'s> Pdf<'s> {
         while let Some(raw) = next.pop() {
             let o = self.real(&raw)?;
             let kids = self.find(&o, "Kids")?;
-            if kids.is_empty() {
-                all.push((raw, o));
-                continue;
-            }
-            must(seen.insert(raw), Unfit(BAD, "a tree goes round"))?;
+            self.burn(raw.len() + kids.len())?;
+            must(kids.is_empty() || seen.insert(raw.clone()), Unfit(BAD, "a tree goes round"))?;
             next.extend(array(&kids).into_iter().rev().map(<[u8]>::to_vec));
+            all.extend(kids.is_empty().then_some((raw, o)));
             must(next.len() + all.len() <= PAGES_MAX, Unfit(LARGE, "pages"))?;
         }
         Ok(all)
@@ -467,8 +465,8 @@ struct Doc<W: Write> {
     /// By name, for viewers look for those of all fields in one place. Of two the first counts.
     fonts: BTreeMap<Vec<u8>, Vec<u8>>,
     fill: bool,
-    /// All, and those not to be seen.
-    layers: [Vec<u8>; 2],
+    /// All, those not to be seen, and rules by which some are seen only on paper.
+    layers: [Vec<u8>; 3],
     signed: bool,
     /// Of the file being copied: its pages and named places.
     own: HashSet<u32>,
@@ -539,7 +537,7 @@ impl<W: Write> Doc<W> {
                     let a = pdf.real(v)?;
                     // Another file has places of its own.
                     let to = if get(&a, "S") == b"/GoTo" { [b"/D", &self.dest(pdf, get(&a, "D"))?[..]].concat() } else { Vec::new() };
-                    self.entries(pdf, &a, &[b"/Next null/JS null", &to[..]].concat(), false)?
+                    self.entries(pdf, &a, &[b"/Next null/JS null/SD null", &to[..]].concat(), false)?
                 }
                 b"Dest" if linked => self.dest(pdf, v)?,
                 // A signature holds for one file as it was.
@@ -615,11 +613,13 @@ impl<W: Write> Doc<W> {
         let (all, view) = (pdf.find(&layers, "OCGs")?, pdf.find(&layers, "D")?);
         // All may be off but those that are on.
         let but = get(&view, "BaseState") == b"/OFF";
-        let (off, on) = (if but { all.clone() } else { pdf.find(&view, "OFF")? }, pdf.find(&view, if but { "ON" } else { "" })?);
-        let on: HashSet<_> = array(&on).into_iter().map(reference).collect();
-        for (i, v) in array(&all).into_iter().map(|v| (0, v)).chain(array(&off).into_iter().filter(|v| !on.contains(&reference(v))).map(|v| (1, v))) {
-            let v = self.value(v, false);
-            self.layers[i].extend(v);
+        let on: HashSet<_> = array(&pdf.find(&view, if but { "ON" } else { "" })?).into_iter().map(reference).collect();
+        let lists = [all.clone(), if but { all } else { pdf.find(&view, "OFF")? }, pdf.find(&view, "AS")?];
+        for (i, list) in lists.iter().enumerate() {
+            for v in array(list).into_iter().filter(|v| i != 1 || !on.contains(&reference(v))) {
+                let v = self.value(v, false);
+                self.layers[i].extend(v);
+            }
         }
         while let Some(old) = self.queue.pop_front() {
             must(self.new.len() <= OBJECTS_MAX, Unfit(LARGE, "objects"))?;
@@ -639,7 +639,7 @@ impl<W: Write> Doc<W> {
         let (tree, marks) = (format!("<</Type/Pages/Count {pages}/Kids[{trees}]>>"), format!("<</Type/Outlines/Count {files}/First 4 0 R/Last {} 0 R>>", 3 + files));
         let form = format!("<</Type/Catalog/Pages 2 0 R/Outlines 3 0 R/AcroForm<</NeedAppearances {fill}/Fields[{forms}]/DR<</Font<<");
         let fonts: Vec<u8> = fonts.iter().flat_map(|(k, v)| [&k[..], v].concat()).collect();
-        let layers = [&fonts, &b">>>>>>/OCProperties<</OCGs["[..], &layers[0], b"]/D<</Order[", &layers[0], b"]/OFF[", &layers[1], b"]>>>>>>"].concat();
+        let layers = [&fonts, &b">>>>>>/OCProperties<</OCGs["[..], &layers[0], b"]/D<</Order[", &layers[0], b"]/OFF[", &layers[1], b"]/AS[", &layers[2], b"]>>>>>>"].concat();
         self.put(1, &[form.as_bytes(), &layers])?;
         self.put(2, &[tree.as_bytes()])?;
         self.put(3, &[marks.as_bytes()])?;

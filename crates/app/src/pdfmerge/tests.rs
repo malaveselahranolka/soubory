@@ -329,6 +329,12 @@ fn work_that_repeats_is_paid_each_time() {
     b.extend(object(91, &stream(&format!("/Type/XRef/W[1 3 0]/Size {}{root}/Filter/FlateDecode", rows.len()), &compress_to_vec_zlib(&data, 6))));
     b.extend(format!("startxref\n{at}\n%%EOF").bytes());
     assert_eq!(pages(b), Err(large("too much work")));
+    // A tree inside of one long object.
+    for (long, found) in [(9, Ok(vec![5])), (200_000, Err(large("too much work")))] {
+        let mut b = book();
+        b[1] = text(&(0..48).fold("5 0 R".into(), |t: String, _| format!("<</Kids[{t}]/X({})>>", "x".repeat(long))));
+        assert_eq!(pages(document(Kind::Table, &b, root)), found);
+    }
     // Links by one name, whose place is written beside a long text.
     let mut b = rich();
     b[12] = text(&format!("<</Names[(cil)<</X({})/D[4 0 R/Fit]>>]>>", "x".repeat(4 << 20)));
@@ -680,9 +686,63 @@ fn layers_that_are_off_by_rule_stay_off() {
     let b = document(Kind::Table, &b, "/Root 1 0 R");
     let plain = document(Kind::Table, &book(), "/Root 1 0 R");
     let (new, _) = merged(&[("a", &plain), ("b", &b)]);
-    same_pages(&d, &[plain, b], &new);
+    same_pages(&d, &[plain.clone(), b], &new);
     let mut s = Shown::open(&d.file("a.pdf", &new)).unwrap();
     assert_eq!((s.at(5, 50.0, 50.0), s.at(5, 250.0, 250.0)), (WHITE, [255, 0, 0]));
+    // One that is seen only on paper, and called on.
+    let mut b = rich();
+    b[15] = text("<</Type/OCG/Name(skryta)/Usage<</View<</ViewState/OFF>>/Print<</PrintState/ON>>>>>>");
+    b[17] = text("<</OCGs[16 0 R 17 0 R]/D<</ON[16 0 R 17 0 R]/AS[<</Event/View/Category[/View]/OCGs[16 0 R]>><</Event/Print/Category[/Print]/OCGs[16 0 R]>>]>>>>");
+    let b = document(Kind::Table, &b, "/Root 1 0 R");
+    let (new, _) = merged(&[("a", &plain), ("b", &b)]);
+    same_pages(&d, &[plain, b], &new);
+    let (mut p, _) = inside(&new);
+    assert_eq!(p.root("OCProperties.D.AS.0.OCGs.0"), p.root("OCProperties.OCGs.0"));
+    assert_eq!(p.root("OCProperties.D.AS.1.Event"), "/Print");
+}
+
+/// One form asks for its fields to be drawn anew, as the whole new document then does. What stands
+/// drawn in a field of another file stays, whatever its value would look like.
+#[test]
+fn fields_look_as_they_did_beside_a_form_that_wants_them_drawn() {
+    let d = Dir::new("fields");
+    let form = |more: &str| {
+        let mut all = vec![
+            text(&format!("<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[4 0 R 5 0 R]/DA(/F 12 Tf 0 g)/DR<</Font<</F 6 0 R>>>>{more}>>>>")),
+            text("<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 300 300]>>"),
+            text("<</Type/Page/Parent 2 0 R/Annots[4 0 R 5 0 R]>>"),
+            text("<</Type/Annot/Subtype/Widget/FT/Tx/T(a)/V(Jan)/Rect[100 100 200 200]/F 4/AP<</N 7 0 R>>/P 3 0 R>>"),
+            text("<</Type/Annot/Subtype/Widget/FT/Tx/T(b)/V(Petr)/Rect[100 220 200 260]/F 4/P 3 0 R>>"),
+            text("<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"),
+        ];
+        all.push(stream("/Type/XObject/Subtype/Form/BBox[0 0 100 100]", b"1 0 0 rg 0 0 100 100 re f"));
+        document(Kind::Table, &all, "/Root 1 0 R")
+    };
+    let (plain, anew) = (form(""), form("/NeedAppearances true"));
+    let (new, _) = merged(&[("a", &anew), ("b", &plain), ("c", &anew)]);
+    same_pages(&d, &[anew.clone(), plain, anew], &new);
+    let mut s = Shown::open(&d.file("a.pdf", &new)).unwrap();
+    assert_eq!([0, 1, 2].map(|n| s.at(n, 150.0, 150.0)), [RED; 3]);
+}
+
+/// The gate believes [`built`] where the engine is restless, so it has to see every kind of change.
+#[test]
+fn a_change_of_a_piece_is_seen() {
+    let old = document(Kind::Stream(9), &rich(), "/Root 1 0 R");
+    let compare = |new: Vec<u8>| -> Vec<Result<(), &'static str>> {
+        let (mut p, mut q, mut known) = (Pdf::open(old.clone(), GO).unwrap(), Pdf::open(new, GO).unwrap(), HashMap::new());
+        let (a, b) = (p.pages().unwrap(), q.pages().unwrap());
+        let map = a.iter().copied().zip(b.iter().copied()).collect();
+        (0..2).map(|i| built(&mut p, a[i], &mut q, b[i], &map, &mut known)).collect()
+    };
+    let (new, _) = merged(&[("a", &old)]);
+    assert_eq!(compare(new.clone()), [Ok(()), Ok(())]);
+    for (from, to, seen) in [("1 0 0 rg", "0 1 0 rg", "other data"), ("/Helvetica", "/Helvetic4", "another word"), ("[ 0 0 300 300 ]", "[ 0 0 300 301 ]", "another word"), ("[ 100 100 200 120 ]", "[ 100 100 200 121 ]", "another word"), ("(skryta)", "(skrytA)", "another word")] {
+        let i = new.windows(from.len()).position(|w| w == from.as_bytes()).unwrap_or_else(|| panic!("{from}"));
+        let mut other = new.clone();
+        other[i..i + to.len()].copy_from_slice(to.as_bytes());
+        assert!(compare(other).contains(&Err(seen)), "{to}");
+    }
 }
 
 fn no_step(_: usize, _: usize, _: &str) {}
