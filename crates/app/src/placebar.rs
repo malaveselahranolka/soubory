@@ -76,6 +76,7 @@ pub enum Above {
     Search,
     Place,
     Usage,
+    Compare,
 }
 
 /// What fills it now. Layout, painting, clicks and screen readers all ask here (Tab goes by what
@@ -85,6 +86,8 @@ pub fn above(app: &App) -> Option<Above> {
         Some(Above::Usage)
     } else if crate::search::on(app.tab()) {
         Some(Above::Search)
+    } else if app.tab().compare.is_some() {
+        Some(Above::Compare)
     } else {
         (!acts(app).is_empty()).then_some(Above::Place)
     }

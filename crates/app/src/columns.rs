@@ -33,7 +33,7 @@ const fn def(col: Col, id: &'static str, title: &'static str, menu: &'static str
 }
 
 /// Menu order.
-const DEFS: [Def; 17] = [
+const DEFS: [Def; 18] = [
     def(Col::Name, "name", "Název", "Název", 0.0),
     def(Col::Modified, "modified", "Změněno", "Datum změny", 150.0),
     def(Col::Created, "created", "Vytvořeno", "Datum vytvoření", 150.0),
@@ -51,6 +51,7 @@ const DEFS: [Def; 17] = [
     def(Col::Media(Prop::Artist), "artist", "Interpret", "Interpret", 160.0),
     def(Col::Media(Prop::Album), "album", "Album", "Album", 160.0),
     def(Col::Media(Prop::Song), "song", "Skladba", "Název skladby", 180.0),
+    def(Col::Compare, "compare", "Porovnání", "Porovnání", 160.0),
 ];
 
 fn def_of(col: Col) -> &'static Def {
@@ -113,6 +114,8 @@ pub fn choices(app: &App) -> Vec<Col> {
                 Col::Share => matches!(t.loc, Loc::Usage { files: false, .. }),
                 // The index does not have it.
                 Col::Created => !matches!(t.loc, Loc::Usage { .. }),
+                // Comes and goes with the comparison.
+                Col::Compare => false,
                 // Items of a phone or the Recycle Bin are not files that could be read.
                 Col::Media(_) => !matches!(t.loc, Loc::Shell { .. }),
                 _ => true,
@@ -138,7 +141,12 @@ fn defaults(app: &App) -> Set {
         _ if has_origin(app) => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
         _ => crate::media::columns_of(&app.tab().loc).unwrap_or(&[Col::Name, Col::Modified, Col::Size, Col::Kind]),
     };
-    cols.iter().map(|&c| (c, width(app, c))).collect()
+    let mut v: Set = cols.iter().map(|&c| (c, width(app, c))).collect();
+    if app.tab().compare.is_some() {
+        // The marks stay in the narrowest window, where the name needs its room as well.
+        v.insert(1, (Col::Compare, width(app, Col::Compare).min((app.lay.body.w * 0.42).max(MIN_W))));
+    }
+    v
 }
 
 fn width(app: &App, col: Col) -> f32 {
@@ -185,7 +193,7 @@ pub fn shown(app: &App) -> Set {
             return true;
         }
         budget -= w;
-        budget >= 0.0
+        budget >= 0.0 || *c == Col::Compare
     });
     v
 }
@@ -220,7 +228,7 @@ pub fn location(e: &Entry) -> String {
 /// A cell's text; the name, the tags and what comes from inside the file are the list's own.
 pub fn text(e: &Entry, col: Col) -> String {
     match col {
-        Col::Name | Col::Tags | Col::Media(_) | Col::Share => String::new(),
+        Col::Name | Col::Tags | Col::Media(_) | Col::Share | Col::Compare => String::new(),
         Col::Modified => fsys::format_date(e.modified),
         Col::Created => fsys::format_date(e.created),
         // Folders: their size from the index once it has reported it.
@@ -353,6 +361,7 @@ fn fitting(app: &App, col: Col) -> f32 {
             }
             Col::Tags => 24.0 + 6.0 * crate::tags::mask(&e.path_in(&dir)).count_ones() as f32,
             Col::Media(p) => g.measure(&crate::media::label(&e.path_in(&dir), e, p), Font::Body) + if right_aligned(col) { 30.0 } else { 20.0 },
+            Col::Compare => g.measure(&crate::compare::mark(t, e).text(), Font::Body) + 20.0,
             _ => g.measure(&text(e, col), Font::Body) + if right_aligned(col) { 30.0 } else { 20.0 },
         });
     }

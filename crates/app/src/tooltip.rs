@@ -231,6 +231,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
         Hit::NewTab => "Nová karta (Ctrl+T)".into(),
         Hit::Progress => crate::progress::view::tip()?,
         Hit::Shelf(p) => crate::shelfbar::tip(app, p)?,
+        Hit::Scope(k) if app.tab().compare.is_some() => crate::compare::tip(app, k)?,
         Hit::Preview(p) => app.pane.tip(p)?,
         Hit::TabClose(_) => "Zavřít kartu (Ctrl+W)".into(),
         Hit::PaneClose(_) => "Zavřít panel".into(),

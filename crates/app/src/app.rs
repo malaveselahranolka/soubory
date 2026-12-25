@@ -258,6 +258,8 @@ pub struct Tab {
     /// The folder changed on disk and was not listed since: when first, and when it will be
     /// (win/watch.rs).
     pub changed: Option<(Instant, Instant)>,
+    /// One of two panes that are compared (compare/pair.rs).
+    pub compare: Option<Box<crate::compare::Part>>,
 }
 
 /// A folder listing on its way. `id` 0: made before the window existed, never answered.
@@ -335,6 +337,7 @@ impl Tab {
             sorted_no: 0,
             usage: Default::default(),
             changed: None,
+            compare: None,
         }
     }
     pub fn dir(&self) -> PathBuf {
@@ -724,6 +727,8 @@ pub struct App {
     pub side: panes::Side,
     /// The other pane is being served: it is `tab()`, and the fields above are its own.
     pub guest: bool,
+    /// The two panes that are compared.
+    pub compare: Option<Box<crate::compare::Pair>>,
 }
 
 pub const DEFAULT_SIDEBAR: f32 = 208.0;
@@ -793,6 +798,7 @@ impl App {
             children: None,
             side: Default::default(),
             guest: false,
+            compare: None,
         };
         crate::viewstore::enter(app.tab_mut(), false);
         app.reload(None);
@@ -929,6 +935,7 @@ impl App {
             self.tab().entries.iter().filter_map(|e| e.full.as_ref()).for_each(|p| fsys::retry(p));
         }
         crate::usage::ask_again(self);
+        crate::compare::again(self);
         fsys::recheck_names();
         crate::views::refresh_columns(self);
     }
@@ -1461,6 +1468,9 @@ impl App {
     pub fn set_view(&mut self, v: View) {
         if v != View::List && matches!(self.tab().loc, Loc::Duplicates(_)) {
             return self.note(ONLY_LIST);
+        }
+        if v != View::List && self.tab().compare.is_some() {
+            return self.note(crate::compare::ONLY_LIST);
         }
         crate::win::end_rename(self);
         let (first, own) = (self.prefs.folders_first, self.pick.is_none());

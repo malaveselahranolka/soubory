@@ -3,6 +3,7 @@
 //! its rows and what may be copied from it.
 use crate::fsys::{self, Entry};
 use fm_index::CancelToken;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -159,7 +160,7 @@ fn hash(h: impl Hash) -> u64 {
 /// hidden items, which a pane may not have.
 pub fn print(list: &[Entry]) -> u64 {
     let one = |e: &Entry| hash((low(&e.name), e.is_dir, (!e.is_dir).then_some((e.size, e.modified))));
-    list.iter().filter(|e| !e.is_hidden()).fold(0, |sum, e| sum.wrapping_add(one(e)))
+    list.par_iter().filter(|e| !e.is_hidden()).map(one).reduce(|| 0, u64::wrapping_add)
 }
 
 /// What the differences are, for the bar of one side.
@@ -585,6 +586,9 @@ impl Walk {
         }
     }
 }
+
+mod pair;
+pub use pair::*;
 
 #[cfg(test)]
 mod tests;

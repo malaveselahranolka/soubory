@@ -24,15 +24,20 @@ pub struct Order {
     folders_first: bool,
     /// Its key and direction, when the view shows groups.
     group: Option<(crate::groups::GroupKey, Option<bool>)>,
+    marks: crate::compare::By,
 }
 
 impl Order {
     pub fn of(t: &Tab, folders_first: bool) -> Order {
         let grouped = groups::wanted(t);
-        Order { sort: t.sort, asc: t.asc, folders_first: folders_first && !crate::viewstore::newest_first(&t.loc, (t.sort, t.asc), grouped), group: grouped.then_some((t.group, t.group_asc)) }
+        Order { sort: t.sort, asc: t.asc, folders_first: folders_first && !crate::viewstore::newest_first(&t.loc, (t.sort, t.asc), grouped), group: grouped.then_some((t.group, t.group_asc)), marks: crate::compare::By::of(t) }
     }
 
     pub fn sort(&self, v: &mut [Entry], dir: &Path) {
+        if self.sort == SortKey::Compare {
+            sort_in(v, dir, SortKey::Name, true, false);
+            return self.marks.sort(v, self.asc);
+        }
         sort_in(v, dir, self.sort, self.asc, self.folders_first);
     }
 }

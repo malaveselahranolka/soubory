@@ -49,12 +49,19 @@ pub fn view_from(s: &str) -> View {
 
 impl Look {
     pub fn of(t: &Tab) -> Look {
+        // What a comparison makes of a list is not the place's look.
+        if let Some(c) = &t.compare {
+            return c.plain.clone();
+        }
         // The groups of a place that makes its own are not a look others could take.
         let group = if t.group == GroupKey::Given { GroupKey::None } else { t.group };
         Look { view: t.view, icon: t.icon, sort: t.sort, asc: t.asc, group, group_asc: t.group_asc, cols: t.cols.clone() }
     }
 
     pub fn put(self, t: &mut Tab) {
+        if t.compare.is_some() {
+            return crate::compare::placed(t, self);
+        }
         let group = if t.loc.gives_groups() { GroupKey::Given } else { self.group };
         (t.view, t.icon, t.sort, t.asc, t.group, t.group_asc, t.cols) = (self.view, self.icon, self.sort, self.asc, group, self.group_asc, self.cols);
     }
@@ -342,6 +349,10 @@ pub fn newest_first(loc: &Loc, by: (SortKey, bool), grouped: bool) -> bool {
     if matches!(loc, Loc::Usage { .. }) && matches!(by.0, SortKey::Size | SortKey::Share) {
         return true;
     }
+    // Every difference before everything that is the same.
+    if by.0 == SortKey::Compare {
+        return true;
+    }
     by == (SortKey::Modified, false)
         && match key(loc).1 {
             Kind::Shots | Kind::Bin => true,
@@ -353,7 +364,7 @@ pub fn newest_first(loc: &Loc, by: (SortKey, bool), grouped: bool) -> bool {
 /// The user changed how the current place is shown.
 pub fn record(app: &App) {
     // An overview always opens the same way, and so do duplicates.
-    if app.pick.is_some() || matches!(app.tab().loc, Loc::Usage { .. } | Loc::Duplicates(_)) {
+    if app.pick.is_some() || app.tab().compare.is_some() || matches!(app.tab().loc, Loc::Usage { .. } | Loc::Duplicates(_)) {
         return;
     }
     let t = app.tab();

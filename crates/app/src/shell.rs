@@ -116,6 +116,10 @@ const C_OPEN_BESIDE: u32 = OWN + 168;
 const C_HIDDEN0: u32 = OWN + 108; // +0..15: parents with no room on the path bar
 const HIDDEN_MAX: usize = 16;
 pub(crate) const C_PROGRESS: u32 = OWN + 171;
+/// Comparing two panes: 195 to 199.
+pub(crate) const C_COMPARE: u32 = OWN + 195;
+const C_COMPARE_FOLDERS: u32 = OWN + 196;
+pub(crate) const C_COMPARE_PICK: u32 = OWN + 197;
 const C_SHELVE: u32 = OWN + 200;
 const C_UNSHELVE: u32 = OWN + 201;
 const C_SHELF_COPY: u32 = OWN + 202;
@@ -123,7 +127,7 @@ const C_SHELF_MOVE: u32 = OWN + 203;
 const C_SHELF_SHOW: u32 = OWN + 204;
 const C_SHELF_EMPTY: u32 = OWN + 205;
 // The highest one in use is C_SHELF_EMPTY; the shelf has 200 to 207. Given out to what is being built
-// next: 175 to 189 quick actions, 190 to 194 duplicates, 195 to 199 comparing, 208 and 209 „Domů“.
+// next: 175 to 189 quick actions, 190 to 194 duplicates, 208 and 209 „Domů“.
 
 /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
 /// hundreds of .lnk files is what made Recents slow; Windows rewrites one when it changes.

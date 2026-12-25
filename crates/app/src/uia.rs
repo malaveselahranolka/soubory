@@ -312,6 +312,7 @@ fn pill(app: &App, k: usize) -> Option<(String, Option<bool>, bool)> {
             _ => (format!("Hledat: {name}"), Some(on), true),
         }),
         Above::Place => crate::placebar::labels(app).get(k).map(|b| (b.0.to_string(), None, b.1)),
+        Above::Compare => crate::compare::labels(app).into_iter().nth(k).map(|b| (b.0, None, b.1)),
         Above::Usage => crate::usage::labels(app).get(k).filter(|_| k < app.scope_rects.borrow().len()).map(|p| (p.0.to_string(), p.1, true)),
     }
 }
@@ -971,10 +972,11 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Tabs, UIA_ControlTypePropertyId) => control(UIA_TabControlTypeId),
             (Kind::Tabs, UIA_NamePropertyId) => VARIANT::from("Karty"),
             (Kind::Scope, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
+            (Kind::Scope, UIA_NamePropertyId) if app.tab().compare.is_some() => VARIANT::from(format!("Porovnání: {}", crate::compare::text(app)).as_str()),
             (Kind::Scope, UIA_NamePropertyId) => VARIANT::from(match crate::placebar::above(app) {
                 Some(Above::Search) => "Kde hledat",
                 Some(Above::Usage) => "Co zabírá místo",
-                Some(Above::Place) | None => "Místo",
+                Some(Above::Place | Above::Compare) | None => "Místo",
             }),
             (Kind::Headers, UIA_ControlTypePropertyId) => control(UIA_HeaderControlTypeId),
             (Kind::Headers, UIA_NamePropertyId) => VARIANT::from("Záhlaví sloupců"),
@@ -1076,6 +1078,9 @@ fn describe(app: &App, e: &crate::fsys::Entry) -> String {
     let date = crate::fsys::format_date(e.modified);
     if !date.is_empty() {
         parts.push(format!("{} {date}", crate::columns::title(&app.tab().loc, fsys::SortKey::Modified).to_lowercase()));
+    }
+    if let Some(c) = &app.tab().compare {
+        parts.push(crate::compare::mark(app.tab(), e).spoken(c.side));
     }
     parts.join(", ")
 }

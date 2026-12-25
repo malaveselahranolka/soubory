@@ -499,6 +499,7 @@ impl App {
                 Some(Above::Search) => crate::search::pick_pill(self, k),
                 Some(Above::Place) => crate::placebar::click(self, k),
                 Some(Above::Usage) => crate::usage::click(self, k),
+                Some(Above::Compare) => crate::compare::click(self, k),
                 None => {}
             },
             Hit::Crumb(k) => {
@@ -772,6 +773,7 @@ impl App {
             (VK_D, true, true, false) => panes::toggle(self),
             (VK_DELETE, false, s, false) => crate::shell::delete(self, s),
             (VK_F2, false, false, false) => crate::win::begin_rename(self),
+            (VK_F2, false, true, false) => crate::compare::toggle(self),
             (VK_K, true, false, false) => crate::palette::open(self),
             (VK_K, true, true, false) => panes::send(self, false),
             (VK_M, true, true, false) => panes::send(self, true),

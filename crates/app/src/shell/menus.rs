@@ -337,6 +337,9 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             append(m, C_PANE_COPY, "Kopírovat do druhého panelu\tCtrl+Shift+K", false, can);
             append(m, C_PANE_MOVE, "Přesunout do druhého panelu\tCtrl+Shift+M", false, can);
         }
+        if own && dirs && n == 2 && paths.len() == 2 {
+            append(m, C_COMPARE_FOLDERS, "Porovnat složky", false, true);
+        }
         if !shelf && crate::shelf::takes_selection(app) {
             append(m, C_SHELVE, "Odložit na poličku\tCtrl+Shift+O", false, true);
         }
@@ -444,6 +447,11 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_COPY_PATH => copy_path(app),
             C_DUPLICATE => duplicate(app),
             C_PANE_COPY | C_PANE_MOVE => crate::panes::send(app, cmd == C_PANE_MOVE),
+            C_COMPARE_FOLDERS => {
+                if let Ok(two) = <[PathBuf; 2]>::try_from(paths) {
+                    crate::compare::two(app, two);
+                }
+            }
             C_WHO_USES => lockers::ask(app, paths),
             C_NEW_FOLDER_WITH => new_folder_with_selection(app),
             C_FAVORITE => toggle_favorite(app, &paths[0]),
@@ -793,6 +801,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         );
         if app.pick.is_none() {
             append(m, C_SPLIT, "Dva panely\tCtrl+Shift+D", crate::panes::other(app).is_some(), true);
+            append(m, C_COMPARE, "Porovnat panely\tShift+F2", app.compare.is_some(), true);
         }
         append(m, C_FULL, "Celá obrazovka\tF11", app.full.is_some(), app.pick.is_none());
         if crate::progress::any() {
@@ -841,7 +850,7 @@ pub(crate) mod cmd {
         C_NEW_WINDOW as NEW_WINDOW, C_PREVIEW as PREVIEW, C_PROPS as PROPS, C_REFRESH as REFRESH, C_SAVE_SEARCH as SAVE_SEARCH,
         C_SELECT_ALL as SELECT_ALL, C_SIDEBAR as SIDEBAR, C_SORT0 as SORT0, C_TERMINAL as TERMINAL, C_UNMAP_DRIVE as UNMAP_DRIVE,
         C_VIEW0 as VIEW0, C_GROUP0 as GROUP0, C_EMPTY_BIN as EMPTY_BIN, C_REVEAL as REVEAL, C_PACK as PACK, C_SPLIT as SPLIT,
-        C_PANE_COPY as PANE_COPY, C_PANE_MOVE as PANE_MOVE,
+        C_PANE_COPY as PANE_COPY, C_PANE_MOVE as PANE_MOVE, C_COMPARE as COMPARE, C_COMPARE_PICK as COMPARE_PICK,
     };
 }
 
@@ -881,6 +890,8 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_SIDEBAR => app.toggle_sidebar(),
         C_SPLIT => crate::panes::toggle(app),
         C_PANE_COPY | C_PANE_MOVE => crate::panes::send(app, cmd == C_PANE_MOVE),
+        C_COMPARE => crate::compare::toggle(app),
+        C_COMPARE_PICK => crate::compare::pick(app),
         C_FULL => crate::win::toggle_full(app),
         C_UNDO => crate::undo::undo(app),
         C_REDO => crate::undo::redo(app),
@@ -895,6 +906,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
             let _ = windows::Win32::NetworkManagement::WNet::WNetDisconnectDialog(Some(app.hwnd), windows::Win32::NetworkManagement::WNet::RESOURCETYPE_DISK.0);
         },
         C_REFRESH => {
+            crate::compare::again(app);
             app.reload(None);
             app.invalidate();
         }

@@ -146,6 +146,7 @@ fn turn(app: &mut App) {
 }
 
 const NARROW: &str = "Okno je na dva panely příliš úzké.";
+pub const NO_OTHER: &str = "Druhý panel není otevřený. Otevřete ho klávesami Ctrl+Shift+D.";
 
 /// `new` opens as the other pane of the card, which has one. False: two do not fit in the window.
 fn divide(app: &mut App, new: Tab) -> bool {
@@ -193,7 +194,7 @@ pub fn open(app: &mut App, loc: Loc) {
 
 /// The files the keyboard is on and the folder of the other pane, or why they cannot go there.
 pub fn across(app: &App, moving: bool) -> Result<(Vec<PathBuf>, PathBuf), &'static str> {
-    let Some(k) = other(app) else { return Err("Druhý panel není otevřený. Otevřete ho klávesami Ctrl+Shift+D.") };
+    let Some(k) = other(app) else { return Err(NO_OTHER) };
     if app.tab().sel.count() == 0 {
         return Err(if moving { "Nejdřív vyberte, co chcete přesunout." } else { "Nejdřív vyberte, co chcete kopírovat." });
     }
@@ -279,6 +280,7 @@ pub fn activate(app: &mut App) {
 /// drag or a rename is over. Whoever learns that it is not only says so (`Tab::stale`) and
 /// repaints the window.
 pub fn catch_up(app: &mut App) {
+    crate::compare::follow(app);
     if app.guest || app.busy() || !both(app) {
         return;
     }

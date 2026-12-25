@@ -607,6 +607,8 @@ pub enum SortKey {
     Free,
     /// What a picture, a song or a video says about itself.
     Media(crate::media::Prop),
+    /// Two panes compared: how the item differs from the one in the other pane.
+    Compare,
 }
 
 /// Explorer's name order for the user's locale: case-insensitive, digits as numbers.

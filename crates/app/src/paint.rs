@@ -523,6 +523,7 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     match crate::placebar::above(app) {
         Some(Above::Search) => {}
         Some(Above::Usage) => return crate::usage::draw(app, c, t, bar),
+        Some(Above::Compare) => return crate::compare::draw(app, c, t, bar),
         Some(Above::Place) | None => return crate::placebar::draw(app, c, t, bar),
     }
     c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
@@ -1142,6 +1143,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                     c.text(&loc, cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start);
                 }
                 Col::Share => crate::usage::cell(app, c, t, &e, cell, ink2, selected),
+                Col::Compare => crate::compare::cell(app, c, &e, cell, ink, ink2),
                 _ if columns::right_aligned(*col) => c.text(&cell_text(app, &path, &e, *col), Rect::new(cell.x, r.y, (cell.w - 22.0).max(0.0), r.h), Font::Body, ink2, Align::End),
                 _ => c.text(&cell_text(app, &path, &e, *col), cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start),
             }

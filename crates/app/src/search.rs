@@ -538,6 +538,7 @@ fn rerun(app: &mut App) {
 
 /// A file operation of fm's ended: walks have no index to tell them what is gone.
 pub fn after_operation(a: &mut App) {
+    crate::compare::again(a);
     crate::panes::each_shown(a, clean_up);
 }
 
@@ -882,6 +883,7 @@ pub fn stop_walks_on(root: &str) {
             crate::usage::leave_drive(t, root);
         });
         crate::usage::forget_drive(root);
+        crate::compare::leave_drive(a, root);
         a.invalidate();
     });
 }
