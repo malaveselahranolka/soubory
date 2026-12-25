@@ -829,6 +829,41 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), odd);
     }
 
+    /// 128 by 64 (AVIF: 64 by 32) pixels, red and green above blue and white, and a word that they are
+    /// mirrored and lie on their side (HEIC) or lie on it (AVIF), as phones and cameras store them.
+    const HELD: [(&str, [usize; 4], &str); 2] = [
+        ("heic", [0, 2, 1, 3], "000000206674797068656963000000006d696631686569636d6961664d6948420000018d6d657461000000000000002168646c72000000000000000070696374000000000000000000000000000000000e7069746d0000000000010000003869696e6600000000000200000015696e66650200000000010000687663310000000015696e6665020000010002000045786966000000002c696c6f630000000044000002000100000001000001e1000000490002000000010000022a00000046000000d469707270000000b46970636f00000014697370650000000000000080000000400000007668766343010140000000b0000000000003f000fcfdf8f801000b03a00001001840010c01ffff014000000300b000000300000300032a0240a100010029420101014000000300b00000030000030003a010204172a4edcb937010d02040000019000003001902a2000100074401c071809b20000000107069786900000000030808080000000969726f740100000009696d6972000000001869706d61000000000000000100010501820384850000001a69726566000000000000000e636473630002000100010000002c66726565000000000000000000000000000000000000000000000000000000000000000000000000000000976d646174000000452801af0bc01aa63ff48efffe47f65eac873b0eb078b5dbd1de3ff063e47cd8b17f725951715b5f4a60f58f23b27f57eaff4d6670000adaffd4ff151ebc15265a97416004fc0000000049492a000800000003001a01050001000000320000001b010500010000003a0000002801030001000000020000000000000060000000010000006000000001000000"),
+        ("avif", [2, 0, 3, 1], "00000020667479706176696600000000617669666d6966316d6961664d413142000000f56d657461000000000000002168646c72000000000000000070696374000000000000000000000000000000000e7069746d0000000000010000001e696c6f6300000000440000010001000000010000011d000000710000002869696e660000000000010000001a696e6665020000000001000061763031436f6c6f72000000007469707270000000546970636f0000001469737065000000000000004000000020000000107069786900000000030808080000000c6176314381000c0000000013636f6c726e636c780001000d0006800000000969726f74030000001869706d6100000000000000010001050102830485000000796d64617412000a0918153ffb4404341a10326213c78786650186187e10000008f1653de89eaee555bcbdcc1e9d71bb65d72ad0932eb4875f9f9a2bc845f9c46922f416a76194cf6e3636492e1ae4c6c7476947dc654f4455e0fbd98c36682dd0cc6c13e884dc546d8358c1ed52cee97811a223b4c0"),
+    ];
+
+    /// Windows turns these itself and says nothing of it, so fm must not turn them once more.
+    #[test]
+    fn a_picture_from_a_phone_is_turned_from_how_it_stands() {
+        com();
+        let d = Dir::new("phone");
+        for (kind, stands, hex) in HELD {
+            let was: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..][..2], 16).unwrap()).collect();
+            if first_frame(&factory().unwrap(), &was).is_err() {
+                eprintln!("Windows here does not read {kind}: not tested");
+                continue;
+            }
+            let p = d.file(&format!("a.{kind}"), &was);
+            let quarters = |p: &Path| {
+                let (w, h, px) = seen(p);
+                let colours = [[0, 0, 220], [0, 200, 0], [220, 0, 0], [240, 240, 240]];
+                let of = |x, y| (0..4).min_by_key(|&k: &usize| (0..3).map(|c| (px[((y * w + x) * 4) as usize + c] as i32 - colours[k][c]).pow(2)).sum::<i32>()).unwrap();
+                (w < h, [of(w / 4, h / 4), of(w * 3 / 4, h / 4), of(w / 4, h * 3 / 4), of(w * 3 / 4, h * 3 / 4)])
+            };
+            assert_eq!(quarters(&p), (true, stands), "{kind}");
+            let [a, b, c, e] = stands;
+            let Ok(Turned::Beside(new)) = turn(&p, 1, None) else { panic!("{kind}") };
+            assert_eq!((new.format, quarters(&d.file("b.jpg", &new.bytes))), (Format::Jpg, (false, [c, a, e, b])), "{kind}");
+            let new = made_of(&p, &Job { format: Some(Format::Png), ..Default::default() }).unwrap();
+            assert_eq!(quarters(&d.file("b.png", &new.bytes)), (true, stands), "{kind}");
+            assert_eq!(std::fs::read(&p).unwrap(), was);
+        }
+    }
+
     #[test]
     fn several_pictures_in_a_file_cannot_be_turned_but_the_first_one_converts() {
         com();
