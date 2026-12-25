@@ -566,10 +566,14 @@ try {
       $right = Wait $ql 'Otočit doprava'; $c = @(Kids $ql)
       "  picture: " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)' $($_.Current.AcceleratorKey)" }) -join ', ')
       Check 'buttons of a picture' ((($c | ForEach-Object { "$($_.Current.Name) $($_.Current.AcceleratorKey)" }) -join ',') -eq 'Otočit doleva Shift+R,Otočit doprava R,Oříznout C,Otevřít Enter')
+      [Ev]::Said.Clear()
+      [System.Windows.Automation.Automation]::AddAutomationEventHandler([System.Windows.Automation.AutomationElement]::NotificationEvent, $ql, [System.Windows.Automation.TreeScope]::Subtree, [Delegate]::CreateDelegate([System.Windows.Automation.AutomationEventHandler], [Ev].GetMethod('OnSaid')))
       $right.GetCurrentPattern($Inv).Invoke()
       for ($i = 0; $i -lt 300 -and (Get-FileHash "$d\a.png").Hash -eq $first; $i++) { Start-Sleep -Milliseconds 100 }
       Start-Sleep -Milliseconds 500; $script:turned = (Get-FileHash "$d\a.png").Hash
       Check 'turned in the file' ($turned -ne $first)
+      "  said: $([Ev]::Said -join ' | ')"
+      Check 'a turn is announced once' (@([Ev]::Said | Where-Object { $_ -like 'Otočeno*' }).Count -eq 1 -and [Ev]::Said -contains 'Otočeno doprava')
       (Wait $ql 'Oříznout').GetCurrentPattern($Inv).Invoke()
       $frame = Wait $ql 'Výřez'; $save = Wait $ql 'Uložit výřez'; $c = @(Kids $ql)
       "  crop: " + (($c | ForEach-Object { "$($_.Current.LocalizedControlType) '$($_.Current.Name)' $($_.Current.IsEnabled)" }) -join ', ')
