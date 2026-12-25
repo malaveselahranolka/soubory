@@ -127,6 +127,11 @@ pub fn choices(app: &App) -> Vec<Col> {
         .collect()
 }
 
+/// An ordinary folder has no such column: sorted by it, all its files would be the same.
+pub fn only_in_places(col: Col) -> bool {
+    matches!(col, Col::Location | Col::Opened | Col::Ticked | Col::Advice | Col::Free | Col::Share | Col::Compare)
+}
+
 /// The Recycle Bin: its items say where they were deleted from.
 fn has_origin(app: &App) -> bool {
     app.tab().entries.first().is_some_and(|e| e.origin.is_some())
@@ -573,6 +578,7 @@ mod tests {
         assert!(!shown(&app).iter().any(|c| c.0 == Col::Modified));
         let all = choices(&app);
         assert!(all.contains(&Col::Ext) && !all.contains(&Col::Location) && !all.contains(&Col::Free));
+        assert!(DEFS.iter().all(|d| all.contains(&d.col) != only_in_places(d.col)));
         for c in all.into_iter().filter(|c| *c != Col::Name) {
             assert_eq!(from_id(id(c)), Some(c));
         }

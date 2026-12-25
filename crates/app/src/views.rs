@@ -1,9 +1,10 @@
 //! Column view (Miller columns with a preview column), gallery view, and the preview card shared
 //! by the preview column, the gallery and the inspector pane.
 use crate::app::{App, Focus, Hit, Loc, View};
-use crate::fsys::{self, Entry};
+use crate::fsys::{self, Entry, SortKey};
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
+use crate::groups::GroupKey;
 use crate::layout::{COL_W, INSET, row_h};
 use crate::sel::Selection;
 use crate::theme::{Color, Theme};
@@ -15,6 +16,8 @@ pub struct Pane {
     /// Set for the column of a place that is no folder (Domů, a tag): its rows lie anywhere and
     /// `dir` is empty. Nothing here can list it, so while `due` it waits to be the active one.
     pub place: Option<Loc>,
+    /// What the place is sorted by, where no folder can be: it has that again on the way back.
+    order: Option<(SortKey, bool)>,
     pub entries: Vec<Entry>,
     pub sel: Selection,
     pub scroll: f32,
@@ -38,7 +41,7 @@ pub struct Pane {
 
 impl Pane {
     pub fn new(dir: PathBuf) -> Pane {
-        Pane { dir, place: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, link: false, took: Duration::ZERO, want: None }
+        Pane { dir, place: None, order: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, link: false, took: Duration::ZERO, want: None }
     }
 
     pub fn loc(&self) -> Loc {
@@ -57,7 +60,7 @@ impl Pane {
                 }
                 crate::search::known_sizes(&mut v, &self.dir);
                 let t = app.tab();
-                let by = crate::viewstore::own_order(&self.dir).or(t.shared).unwrap_or((t.sort, t.asc));
+                let by = crate::viewstore::own_order(&self.dir).unwrap_or_else(|| for_folders(t.shared.unwrap_or((t.sort, t.asc))));
                 let first = app.prefs.folders_first && !crate::viewstore::newest_first(&Loc::Folder(self.dir.clone()), by, false);
                 crate::listsort::sort_in(&mut v, &self.dir, by.0, by.1, first);
                 v
@@ -80,6 +83,14 @@ impl Pane {
         self.icon_idx = vec![i32::MIN; n];
         self.scroll = self.scroll.clamp(0.0, (column_height(n) - app.lay.body.h).max(0.0));
     }
+}
+
+/// By name instead of what only a place is sorted by.
+const PLAIN: (SortKey, bool) = (SortKey::Name, true);
+
+/// The order the columns share, for those of folders.
+fn for_folders(by: (SortKey, bool)) -> (SortKey, bool) {
+    if crate::columns::only_in_places(by.0) { PLAIN } else { by }
 }
 
 /// Lists the columns that are due (new, or changed on disk).
@@ -338,6 +349,7 @@ fn take_active(app: &mut App) -> Pane {
     let asked = place.is_some() && (t.req.take().is_some_and(|r| r.id != 0) | std::mem::take(&mut t.stale));
     Pane {
         dir: t.dir(),
+        order: Some((t.sort, t.asc)).filter(|by| place.is_some() && crate::columns::only_in_places(by.0)),
         place,
         entries: std::mem::take(&mut t.entries),
         sel: std::mem::take(&mut t.sel),
@@ -370,10 +382,20 @@ fn set_active(app: &mut App, p: Pane) {
     t.pending_select = None;
     t.back = None;
     (t.pending_list, t.pending_order) = (None, None);
-    let others = t.shared.take().unwrap_or((t.sort, t.asc));
+    let others = match (t.shared.take().unwrap_or((t.sort, t.asc)), p.order) {
+        (PLAIN, Some(by)) => by,
+        (by, _) if p.place.is_none() => for_folders(by),
+        (by, _) => by,
+    };
     let own = crate::viewstore::own_order(&p.dir);
     t.shared = own.map(|_| others);
     (t.sort, t.asc) = own.unwrap_or(others);
+    if loc.gives_groups() {
+        (t.group, t.group_asc) = (GroupKey::Given, None);
+    } else if t.group == GroupKey::Given {
+        let kept = crate::viewstore::look(&loc);
+        (t.group, t.group_asc) = (kept.group, kept.group_asc);
+    }
     t.loc = loc;
     t.entries = p.entries;
     t.groups.clear();

@@ -177,6 +177,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::app::View;
     use crate::fsys::SortKey;
+    use crate::groups::GroupKey;
     use crate::phosphor::Ico;
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -666,6 +667,59 @@ pub(crate) mod tests {
         places(&mut app);
         assert!(crate::views::column_left(&mut app));
         assert_eq!((app.tab().loc.clone(), names(&app)), (Loc::Home, vec!["a", "b", "Data (Q:)"]));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A page with the folder "a" in it, and in Columns gone into that folder, which has three files.
+    fn into_a(tag: &str, first: impl FnOnce(&mut App)) -> (PathBuf, Loc, App) {
+        let (root, dirs, _) = made(tag, &["a"], &[]);
+        ["1.txt", "2.txt", "3.txt"].iter().for_each(|n| std::fs::write(dirs[0].join(n), n).unwrap());
+        let mut app = page(&dirs, &[]);
+        first(&mut app);
+        app.set_view(View::Columns);
+        select(&mut app, "a");
+        crate::views::sync_columns(&mut app);
+        assert!(crate::views::column_right(&mut app, true));
+        let folder = Loc::Folder(dirs[0].clone());
+        assert_eq!(app.tab().loc, folder);
+        (root, folder, app)
+    }
+
+    /// A picker does not ask how the folder was kept.
+    #[test]
+    fn a_folder_opened_in_columns_has_no_groups_of_the_page() {
+        let (root, _, mut app) = into_a("col-given", |app| app.pick = Some(crate::pick::Picker::offline(Default::default())));
+        app.set_view(View::List);
+        assert_eq!((app.tab().group, groups(&app)), (GroupKey::None, vec![]));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn groups_chosen_in_a_folder_beside_it_do_not_come_to_the_page() {
+        let mut own = Vec::new();
+        let (root, _, mut app) = into_a("col-group", |app| own = groups(app).iter().map(|g| g.0.to_string()).collect());
+        app.set_group(GroupKey::Kind);
+        assert!(crate::views::column_left(&mut app));
+        app.set_view(View::List);
+        assert_eq!((app.tab().group, groups(&app).iter().map(|g| g.0.to_string()).collect::<Vec<_>>()), (GroupKey::Given, own));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// By free space, which no folder has a column for: every file has the same.
+    #[test]
+    fn an_order_only_the_page_has_stays_with_it_in_columns() {
+        let (root, folder, mut app) = into_a("col-sort", |app| app.sort_by(SortKey::Free, false));
+        assert_eq!((names(&app), app.tab().sort, app.tab().asc), (vec!["1.txt", "2.txt", "3.txt"], SortKey::Name, true));
+        crate::viewstore::record(&app);
+        assert_eq!(crate::viewstore::look(&folder).sort, SortKey::Name);
+        assert!(crate::views::column_left(&mut app));
+        assert_eq!((app.tab().sort, app.tab().asc), (SortKey::Free, false));
+        assert_eq!(app.tab().col_right.as_ref().unwrap().entries[0].name, "1.txt");
+        // One chosen in the folder is that of all columns, as ever.
+        assert!(crate::views::column_right(&mut app, true));
+        app.sort_by(SortKey::Size, false);
+        assert!(crate::views::column_left(&mut app));
+        assert_eq!((app.tab().sort, app.tab().asc), (SortKey::Size, false));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
