@@ -463,6 +463,15 @@ impl Dir {
     }
 }
 
+/// A document that is gone with this handle, also when the process is ended. It can be read meanwhile.
+fn passing(path: &Path, b: &[u8]) -> File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut f = File::options().write(true).create_new(true).custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE.0).open(path).unwrap();
+    f.write_all(b).unwrap();
+    f.sync_all().unwrap();
+    f
+}
+
 impl Drop for Dir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -861,8 +870,11 @@ fn real_documents_stay_as_they_were() {
             }
         }
     }
-    let d = Dir::new("real");
-    eprintln!("{} files, work in {}", files.len(), d.0.file_name().unwrap().display());
+    // Always of one name: what is left of a run that went with the power goes now.
+    let d = Dir(std::env::temp_dir().join("fm-merge-real"));
+    let _ = std::fs::remove_dir_all(&d.0);
+    std::fs::create_dir(&d.0).unwrap();
+    eprintln!("{} files", files.len());
     let before = document(Kind::Stream(9), &rich(), "/Root 1 0 R");
     let number = |key| std::env::var(key).ok().and_then(|n| n.parse::<usize>().ok());
     let (begin, first, mut done) = (std::time::Instant::now(), number("FM_PDF_FROM").unwrap_or(0), 0);
@@ -875,7 +887,6 @@ fn real_documents_stay_as_they_were() {
         let stamp = || std::fs::symlink_metadata(path).map(|m| (m.file_size(), m.last_write_time())).ok();
         let (old, new) = (stamp(), d.0.join("new.pdf"));
         let found = std::panic::catch_unwind(|| real_document(path, &before, &new, draw)).unwrap_or(vec![("a panic".into(), 1)]);
-        let _ = std::fs::remove_file(&new);
         for (what, n) in found.into_iter().chain((new.exists()).then_some(("the result was not deleted".into(), 1))).chain((stamp() != old).then_some(("the source changed".into(), 1))) {
             *counts.entry(what).or_default() += n;
         }
@@ -892,6 +903,18 @@ fn real_documents_stay_as_they_were() {
     // Where the engine is restless, only the pieces of a page can say that it is the same.
     assert!(!counts.keys().any(|k| k.starts_with("a page is built otherwise")));
     assert!(of("readable") * 100 >= done * 95);
+}
+
+#[test]
+fn the_gate_leaves_nothing_of_a_document() {
+    let d = Dir::new("passing");
+    let (path, b) = (d.0.join("new.pdf"), document(Kind::Table, &book(), "/Root 1 0 R"));
+    let f = passing(&path, &b);
+    let mut s = Shown::open(&path).unwrap();
+    assert!(s.pages() == 5 && s.page(4).is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), b);
+    drop((s, f));
+    assert_eq!(d.names(), [""; 0]);
 }
 
 /// What there is to count about one document. The pages of `before` stand in front of its own.
@@ -921,7 +944,7 @@ fn real_document(path: &Path, before: &[u8], new: &Path, draw: usize) -> Vec<(St
     for n in 0..pages {
         all.push(one(&built(&mut p, olds_numbers[n], &mut q, news[n], &map, &mut known).map_or_else(|e| format!("a page is built otherwise: {e}"), |_| "pages built of the same pieces".into())));
     }
-    std::fs::write(new, b).unwrap();
+    let _passing = passing(new, &b);
     let Ok(old) = &mut old else { return [all, vec![one("only we can read it")]].concat() };
     let Ok(mut new) = Shown::open(new) else { return [all, vec![one("other pages"), one("Windows does not open the result")]].concat() };
     if old.pages() != pages || new.pages() != pages + 2 || new.sizes[4..] != old.sizes {
