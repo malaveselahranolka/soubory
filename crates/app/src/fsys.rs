@@ -114,7 +114,7 @@ fn fake_dead(p: &Path) -> bool {
 /// fails every read only after a long retry, so for a while nothing reads it on its own; a drive
 /// event, F5 and going to a folder there ([`retry`]) ask it again.
 static DEAD: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
-const DEAD_FOR: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 30 });
+const DEAD_FOR: Duration = Duration::from_secs(30);
 
 fn is_dead(key: &str) -> bool {
     DEAD.lock().unwrap().iter().any(|(k, at)| k == key && at.elapsed() < DEAD_FOR)
@@ -166,12 +166,11 @@ fn no_way(code: u32, server: bool) -> Option<u32> {
     }
 }
 
-/// A drive letter nothing has here, each test its own. (Looked for once: a drive that comes while the tests
-/// run would give two of them the same one.)
+/// A drive letter nothing has here. The first is only away: a test for which one falls silent takes one of
+/// its own (K:, P: and U: have theirs by name).
 #[cfg(test)]
 pub(crate) fn free_drive(n: usize) -> PathBuf {
-    static FREE: LazyLock<Vec<PathBuf>> = LazyLock::new(|| ["J:\\", "K:\\", "L:\\", "M:\\", "N:\\", "P:\\", "T:\\", "U:\\", "W:\\"].iter().map(PathBuf::from).filter(|p| gone(p)).collect());
-    FREE[n].clone()
+    ["J:\\", "L:\\", "M:\\", "N:\\", "T:\\", "W:\\", "I:\\", "G:\\", "Z:\\"].iter().map(PathBuf::from).filter(|p| gone(p)).nth(n).unwrap()
 }
 
 /// The drive of `p` has kept a reader waiting for a minute, or answers.
@@ -2377,7 +2376,7 @@ mod tests {
         assert!(!dead(p), "it expires");
         // A folder that is not there, a drive that is out, a server that is off.
         let code = |p: &Path| list_dir(p, false).err().and_then(|e| e.raw_os_error());
-        assert_eq!((code(&std::env::temp_dir().join("fm-neni")), code(&free_drive(3).join("a"))), (Some(3), Some(15)));
+        assert_eq!((code(&std::env::temp_dir().join("fm-neni")), code(&free_drive(0).join("a"))), (Some(3), Some(15)));
         assert_eq!([(2, true), (3, false), (5, true), (21, false), (67, true)].map(|(c, s)| no_way(c, s)), [Some(53), Some(15), None, Some(21), Some(67)]);
     }
 

@@ -1677,7 +1677,7 @@ mod tests {
     fn a_shortcut_to_a_drive_that_cannot_be_reached_says_so() {
         let o = Own::new("lnkout");
         let (a, lnk) = (o.file("a.txt"), o.0.join("x.lnk"));
-        let drive = crate::fsys::free_drive(0);
+        let drive = crate::fsys::free_drive(1);
         lnk_to(&lnk, &drive.join("zakazky"));
         let d = crate::shell::data_object(HWND::default(), &[a.clone()]).unwrap();
         let mut app = offscreen();

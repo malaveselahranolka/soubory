@@ -110,7 +110,7 @@ fn report(b: &mut Bench, r: Report) {
 fn what_cannot_be_reached_is_not_called_missing() {
     let mut b = Bench::new("away");
     let a = b.w("a.txt", "a");
-    let (away, dead) = (crate::fsys::free_drive(1), crate::fsys::free_drive(2));
+    let (away, dead) = (crate::fsys::free_drive(0), crate::fsys::free_drive(2));
     crate::fsys::mark_dead(&dead);
     let why = |r: &Report| r.failed.iter().map(|f| ops::reason(HRESULT(f.hr))).collect::<Vec<_>>();
     let none = HWND::default();

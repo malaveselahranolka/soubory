@@ -901,7 +901,7 @@ mod tests {
     /// only from one folder, and to make them of paths may wait for a disk or a server.
     #[test]
     fn a_phone_goes_along_with_drives_only() {
-        let far = crate::fsys::free_drive(6);
+        let far = crate::fsys::free_drive(7);
         crate::fsys::hangs(&far, true);
         let c = PathBuf::from(format!("{}\\", std::env::var("SystemDrive").unwrap()));
         let (folder, file, share) = (PathBuf::from(r"C:\Windows"), PathBuf::from(r"C:\Windows\System32\notepad.exe"), PathBuf::from(r"\\localhost\filmy"));

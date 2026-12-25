@@ -260,7 +260,7 @@ pub(crate) mod tests {
     /// last, and a favourite on a drive that hangs is not asked about.
     #[test]
     fn no_disk_is_asked() {
-        let far = crate::fsys::free_drive(5);
+        let far = crate::fsys::free_drive(3);
         crate::fsys::hangs(&far, true);
         let t = std::time::Instant::now();
         let app = page(&[far.join("Fotky")], &[]);
