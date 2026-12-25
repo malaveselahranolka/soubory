@@ -564,11 +564,12 @@ pub fn turns(c: char) -> bool {
 /// macOS and Linux write UTF-8 into a ZIP and do not say so: read by the old page, each letter with
 /// an accent is two signs. Back in that page the bytes tell. A few letters with an accent may be
 /// valid UTF-8 by chance („ěž“ of the Czech page is one letter of Arabic): they stay, for UTF-8 gives
-/// signs that are no letters, or in other scripts long rows of them.
+/// signs that are no letters, or in other scripts long rows of them. (A row of Greek or Cyrillic
+/// letters is a word of such a page.)
 fn utf8_in(page: u32, w: &[u16]) -> Option<String> {
     let name = String::from_utf16_lossy(w);
     let mut words = name.split(|c: char| c.is_ascii());
-    if words.all(|w| w.chars().count() < 4 && w.chars().all(char::is_alphabetic)) {
+    if words.all(|w| (w.chars().count() < 4 || w.chars().any(|c| c >= '\u{370}')) && w.chars().all(char::is_alphabetic)) {
         return None;
     }
     unsafe {
@@ -783,6 +784,22 @@ mod tests {
         };
         for name in ["Žluťoučký kůň", "é", "Soutěž", "Souteˇz\u{30C}", "Привет", "你好", "Ελλάδα"] {
             assert_eq!(read(&page(name)).as_deref(), Some(name), "{}", page(name));
+        }
+    }
+
+    /// Where the page is Cyrillic each word is a long row of letters, some of them valid UTF-8 by
+    /// chance. What UTF-8 of any other script but Chinese looks like there has signs of a frame.
+    #[test]
+    fn words_of_a_cyrillic_page_are_not_taken_for_utf_8() {
+        let read = |name: &str| utf8_in(866, &name.encode_utf16().collect::<Vec<_>>());
+        for kept in ["фонтан.jpg", "самсон", "сапсан", "шалфей", "Привет, мир"] {
+            assert_eq!(read(kept), None, "{kept}");
+        }
+        for name in ["Привет", "Žluťoučký kůň", "é"] {
+            let b: Vec<u8> = name.bytes().collect();
+            let mut w = vec![0; b.len()];
+            let n = unsafe { MultiByteToWideChar(866, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), &b, Some(&mut w)) };
+            assert_eq!(read(&String::from_utf16_lossy(&w[..n as usize])).as_deref(), Some(name));
         }
     }
 
