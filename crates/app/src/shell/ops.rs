@@ -887,7 +887,10 @@ fn into_bin(items: &[Item]) -> Report {
                     binless.extend(disks);
                     return Err(Error::from_hresult(BIN_NOT_FOUND));
                 }
-                let made = unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) };
+                let put = || unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) };
+                #[cfg(test)]
+                let put = || tests::PUT.with_borrow(|f| f.as_ref().map_or_else(put, |f| Items::default().get(&f(&it.src, n))));
+                let made = put();
                 // (Through a link to another disk nobody knows which of the two it is.)
                 if let (Err(e), [only]) = (&made, &disks[..]) && e.code() == BIN_NOT_FOUND {
                     binless.insert(only.clone());
