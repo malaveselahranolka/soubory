@@ -55,7 +55,7 @@ fn stem(p: &Path) -> String {
 /// Where the archive of `paths` goes: next to them. When they come from several folders (a
 /// search, a tag), into the folder on show or the searched one, else next to the first one; the
 /// note at the end says where it is.
-fn pack_dir(loc: &Loc, paths: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn pack_dir(loc: &Loc, paths: &[PathBuf]) -> Option<PathBuf> {
     let first = paths.first()?.parent()?;
     let on_show = match loc {
         Loc::Folder(p) | Loc::Search { scope: Some(p), .. } => p,

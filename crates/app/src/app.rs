@@ -475,6 +475,8 @@ pub enum Hit {
     Batch(u8),
     /// The resize sheet's controls (see resize.rs codes).
     Resize(u8),
+    /// The merge sheet's (see actions/merge.rs codes).
+    Merge(usize),
     /// Command palette: visible row k, or elsewhere on its card.
     Palette(usize),
     /// A group header (Group by): a click selects the group, as in Explorer.
@@ -695,6 +697,7 @@ pub struct App {
     /// Open "Rename N items" sheet.
     pub batch: Option<crate::batch::Batch>,
     pub resize: Option<crate::resize::Resize>,
+    pub merge: Option<crate::actions::merge::Merge>,
     pub palette: Option<crate::palette::Palette>,
     pub settings: Option<crate::settings::Settings>,
     /// The click that just ran a palette row or sheet button: its double-click half is dropped.
@@ -777,6 +780,7 @@ impl App {
             drop_hl: None,
             batch: None,
             resize: None,
+            merge: None,
             palette: None,
             settings: None,
             eat_dblclk: false,

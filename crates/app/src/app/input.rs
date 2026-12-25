@@ -17,9 +17,9 @@ impl App {
             let h = crate::settings::hit(self, x, y);
             return if h == Hit::None && l.toolbar.contains(x, y) { Hit::Drag } else { h };
         }
-        if self.batch.is_some() || self.resize.is_some() {
+        if self.batch.is_some() || self.resize.is_some() || self.merge.is_some() {
             // The sheet is modal for the window, as in Finder; the title bar still moves it.
-            let h = if self.batch.is_some() { crate::batch::hit(self, x, y) } else { crate::resize::hit(self, x, y) };
+            let h = if self.batch.is_some() { crate::batch::hit(self, x, y) } else if self.merge.is_some() { crate::actions::merge::hit(self, x, y) } else { crate::resize::hit(self, x, y) };
             if h != Hit::None {
                 return h;
             }
@@ -419,7 +419,7 @@ impl App {
 
     /// A sheet over the window (palette, batch rename, resizing, settings) has the mouse and the keyboard.
     pub fn sheet_open(&self) -> bool {
-        self.palette.is_some() || self.batch.is_some() || self.resize.is_some() || self.settings.is_some()
+        self.palette.is_some() || self.batch.is_some() || self.resize.is_some() || self.merge.is_some() || self.settings.is_some()
     }
 
     /// A press, drag or rename holds the rows in place: nothing may move the item under the
@@ -494,6 +494,10 @@ impl App {
             Hit::Resize(code) => {
                 self.eat_dblclk = true;
                 crate::resize::click(self, code)
+            }
+            Hit::Merge(code) => {
+                self.eat_dblclk = true;
+                crate::actions::merge::click(self, code)
             }
             Hit::Settings(code) => crate::settings::click(self, code),
             Hit::Palette(k) => {
@@ -627,6 +631,9 @@ impl App {
             crate::settings::wheel(self, delta);
             return;
         }
+        if self.merge.is_some() {
+            return crate::actions::merge::wheel(self, delta);
+        }
         if self.batch.is_some() || self.resize.is_some() || matches!(self.hit(x, y), Hit::ProgressBtn(..) | Hit::ProgressCard) {
             return;
         }
@@ -674,6 +681,10 @@ impl App {
         }
         if self.resize.is_some() {
             crate::resize::key(self, vk, shift);
+            return true;
+        }
+        if self.merge.is_some() {
+            crate::actions::merge::key(self, vk, ctrl, shift);
             return true;
         }
         self.kb = true;

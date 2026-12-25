@@ -12,7 +12,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::{fs::File, hash::Hasher, ops::Range, os::windows::fs::MetadataExt, path::Path, path::PathBuf, time::Duration};
 
 mod forms;
-mod notes;
+pub mod notes;
 mod parts;
 mod pictures;
 #[cfg(test)]
