@@ -389,4 +389,10 @@ fn the_menu_begins_with_the_frame_and_some_places_have_no_buttons() {
     l.app.tab_mut().entries[a].full = Some(l.dir.0.join("a.bmp"));
     l.app.tab_mut().loc = Loc::Home;
     assert!(!has(&l, a), "only shown");
+    // A search lists what is in the Bin as ordinary files. (On a drive that is not there.)
+    l.app.tab_mut().loc = Loc::Search { text: "a".into(), scope: None };
+    for (name, may) in [("a.bmp", true), (r"$Recycle.Bin\S-1-5-21-1\$RAB12CD.bmp", false)] {
+        l.app.tab_mut().entries[a].full = Some(crate::fsys::free_drive(0).join(name));
+        assert_eq!(has(&l, a), may, "{name}");
+    }
 }

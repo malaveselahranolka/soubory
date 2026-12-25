@@ -56,11 +56,13 @@ fn pictures(app: &App) -> Option<Files> {
     t.sel.indices().into_iter().map(one).collect()
 }
 
-/// Whether Quick Look may turn and crop this row: a picture on a disk, where fm changes files.
+/// Whether Quick Look may turn and crop this row: a picture on a disk, where fm changes files, and not
+/// in the Bin, which a search lists too.
 pub fn in_look(app: &App, i: usize) -> bool {
     let (t, e) = (app.tab(), &app.tab().entries[i]);
     let file = !e.is_dir && e.shell.is_none() && !matches!(t.loc, Loc::Shell { .. });
-    app.pick.is_none() && !t.loc.only_shows() && file && !e.is_placeholder() && is_picture(&t.path_of(i))
+    let path = t.path_of(i);
+    app.pick.is_none() && !t.loc.only_shows() && file && !e.is_placeholder() && is_picture(&path) && !crate::tags::binned(&path)
 }
 
 /// The rows of the menu „Rychlé akce“ for the selection, None for a line. Empty: it has none.
