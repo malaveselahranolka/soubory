@@ -9,7 +9,7 @@ pub(super) const COLS: usize = 30;
 /// Longer texts of a cell do not fit into its one line anyway.
 const LETTERS: usize = 300;
 /// Strings are shared by all sheets, in one part.
-const STRINGS: usize = 32 << 20;
+pub(super) const STRINGS: usize = if cfg!(test) { 1 << 20 } else { 32 << 20 };
 
 /// A sheet on its way into the preview.
 #[derive(Default)]
@@ -258,14 +258,19 @@ pub(super) fn read<F: Read + Seek>(pack: &mut Pack<F>, main: &str, x: &mut Xml) 
         }
     }
     let all = || sheets.iter().flat_map(|s| &s.rows).flat_map(|r| &r.cells);
-    if let (Some(last), Some(name)) = (all().filter_map(|c| c.shared).max(), part("sharedStrings")) {
+    if let Some(last) = all().filter_map(|c| c.shared).max() {
         let needed: std::collections::HashSet<usize> = all().filter_map(|c| c.shared).collect();
-        let (text, _) = pack.long_part(name, STRINGS)?.unwrap_or_default();
+        let (text, cut) = match part("sharedStrings").map(|name| pack.long_part(name, STRINGS)) {
+            Some(Err(e @ Bad::Unread(_))) => return Err(e.into()),
+            // Damaged or not there: the numbers can still be shown.
+            p => p.and_then(|p| p.ok()?).unwrap_or_default(),
+        };
         let found = strings(&text, last, &needed, stop);
+        stop.more.set(stop.more.get() || cut && found.len() < needed.len());
         for c in sheets.iter_mut().flat_map(|s| &mut s.rows).flat_map(|r| &mut r.cells) {
             if let Some(n) = c.shared {
-                // The time was up before its turn: the cell is not empty.
-                c.text = found.get(&n).cloned().unwrap_or_else(|| if stop.cut.get() { "…" } else { "" }.into());
+                // Out of reach: the cell is not empty.
+                c.text = found.get(&n).cloned().unwrap_or_else(|| "…".into());
             }
         }
     }
