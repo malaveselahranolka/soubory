@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 #[cfg(not(test))]
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::*;
@@ -72,7 +72,7 @@ pub enum Fact {
     Recycled(PathBuf, PathBuf),
     /// A picture turned in its file, to the right by so many quarters: its size and time since then,
     /// and the time before.
-    Turned { path: PathBuf, quarters: u8, stamp: (u64, SystemTime), before: SystemTime },
+    Turned { path: PathBuf, quarters: u8, stamp: (u64, std::time::SystemTime), before: std::time::SystemTime },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
