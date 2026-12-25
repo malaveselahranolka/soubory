@@ -302,7 +302,7 @@ impl Pages {
             self.failed(of, String::new(), true);
         }
         // What was asked for in vain, of that which would show more.
-        let why = seen.wants(&self.shots).into_iter().flatten().filter(|w| !drawn || w.as_large_as(seen.w, seen.h)).find_map(|w| seen.failures(&self.bad, w).next().map(|b| b.why.clone()));
+        let why = seen.wants(&self.shots).into_iter().flatten().filter(|w| !drawn || w.as_large_as(seen.w, seen.h)).find_map(|w| seen.why(&self.bad, w));
         let [x0, y0, x1, y1] = view.map(|v| v as f32 / c.scale);
         let sheet = Rect::new(r.x + x0, r.y + y0, x1 - x0, y1 - y0);
         if drawn {
@@ -344,7 +344,7 @@ impl Pages {
             return;
         }
         let (shots, bad) = (&self.shots, &self.bad);
-        self.again = seen.iter().flat_map(|s| s.wants(shots).into_iter().flatten().flat_map(move |w| s.failures(bad, w))).filter_map(|b| b.again).min();
+        self.again = seen.iter().flat_map(|s| s.wants(shots).into_iter().flatten().filter_map(move |w| s.again(bad, w))).min();
         if self.again.is_some() {
             crate::win::watch_pools();
         }
@@ -470,6 +470,17 @@ impl Seen {
     fn failures<'a>(&self, bad: &'a [Bad], w: Wish) -> impl Iterator<Item = &'a Bad> + use<'a> {
         let me = *self;
         bad.iter().filter(move |b| b.of.n == w.n && if w.whole() { b.of.whole() && b.of.as_large_as(w.w, w.h) } else { me.covered(&b.of) })
+    }
+
+    /// Why `w` did not come: what was said last.
+    fn why(&self, bad: &[Bad], w: Wish) -> Option<String> {
+        self.failures(bad, w).last().map(|b| b.why.clone())
+    }
+
+    /// When `w` is asked for again: once all of them are due, as in [`Seen::lacks`]. None: nothing
+    /// failed, or it would fail again.
+    fn again(&self, bad: &[Bad], w: Wish) -> Option<Instant> {
+        self.failures(bad, w).map(|b| b.again).reduce(|a, b| a.zip(b).map(|(a, b)| a.max(b)))?
     }
 
     /// What is to be drawn next for it.
@@ -1330,6 +1341,22 @@ mod tests {
             p.accept(Answer(Got::Bad(of, String::new(), true)));
             assert_eq!((p.bad.len(), p.bad[0].tries), (1, n + 1));
             assert!(!p.bad[0].due() && p.bad[0].again.unwrap() <= Instant::now() + Duration::from_secs(32));
+        }
+    }
+
+    /// As it scrolls a page is asked for a pixel larger or smaller. What the older failure says of the
+    /// same drawing does not count any more: the page would be painted anew for ever.
+    #[test]
+    fn the_last_failure_says_whether_and_when() {
+        for (passes, waits) in [(false, false), (true, true)] {
+            let mut p = Pages::new(job(PathBuf::from("a.pdf")), Default::default(), None);
+            p.sizes = vec![(100.0, 100.0)];
+            p.accept(Answer(Got::Bad(whole(0, 100, 100), "old".into(), true)));
+            p.bad[0].again = Some(Instant::now());
+            p.accept(Answer(Got::Bad(whole(0, 101, 101), "new".into(), passes)));
+            p.frame(0);
+            assert_eq!((p.waits(), p.at_work(), p.busy), (waits, false, None));
+            assert_eq!(seen(0).why(&p.bad, whole(0, 100, 100)), Some("new".into()));
         }
     }
 

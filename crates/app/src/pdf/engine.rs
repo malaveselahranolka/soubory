@@ -21,7 +21,7 @@ use windows::{
             Direct3D::*,
             Direct3D11::*,
             DirectWrite::*,
-            Dxgi::{Common::*, DXGI_ERROR_DEVICE_REMOVED, IDXGIDevice},
+            Dxgi::{Common::*, IDXGIDevice},
         },
         Security::*,
         System::{Com::*, LibraryLoader::*, SystemServices::SE_GROUP_INTEGRITY, Threading::*, WinRT::{BSOS_DEFAULT, CreateRandomAccessStreamOverStream, Pdf::*}},
@@ -168,7 +168,7 @@ impl Engine {
         let page = self.doc.as_ref().ok_or(E_FAIL)?.GetPage(n)?;
         #[cfg(debug_assertions)]
         if self.spoilt {
-            return Err(DXGI_ERROR_DEVICE_REMOVED.into());
+            return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into());
         }
         let (paper, size) = (page.Size()?, D2D_SIZE_U { width: r.saturating_sub(l), height: b.saturating_sub(t) });
         let (kx, ky) = (paper.Width / w as f32, paper.Height / h as f32);
