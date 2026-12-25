@@ -528,7 +528,7 @@ impl App {
                 self.invalidate();
             }
             // Quick clicks tick and untick.
-            Hit::Row(i) if crate::dups::box_at(self, i, x) => {}
+            Hit::Row(i) if crate::dups::press(self, i, x) => {}
             // With Ctrl in a new tab, as Explorer.
             Hit::Row(i) => self.open(i, !self.offscreen && crate::win::mods().0),
             Hit::HeaderEdge(c) => crate::columns::fit(self, c),

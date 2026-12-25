@@ -728,7 +728,11 @@ pub fn advice(t: &Tab, i: usize) -> &'static str {
 
 /// `x` is on that text of row `i`.
 pub fn on_advice(app: &App, i: usize, x: f32) -> bool {
-    !advice(app.tab(), i).is_empty() && crate::columns::rects(app).iter().any(|(c, cx, w)| *c == SortKey::Advice && x >= *cx && x < cx + w)
+    !advice(app.tab(), i).is_empty() && in_column(app, SortKey::Advice, x)
+}
+
+fn in_column(app: &App, col: SortKey, x: f32) -> bool {
+    crate::columns::rects(app).iter().any(|(c, left, w)| *c == col && x >= *left && x < left + w)
 }
 
 /// Whether row `i` is ticked; None in every other place.
@@ -1018,14 +1022,10 @@ fn settle(app: &mut App, id: u64, now: &HashMap<PathBuf, bool>) {
 
 const LAST_ONE: &str = "Aspoň jedna kopie musí zůstat.";
 
-/// Whether `x` is in the column with the boxes: a press there ticks and leaves the selection alone.
-pub fn box_at(app: &App, i: usize, x: f32) -> bool {
-    ticked(app.tab(), i).is_some() && crate::columns::rects(app).iter().any(|(c, cx, w)| *c == SortKey::Ticked && x >= *cx && x < cx + w)
-}
-
-/// A press on row `i`. True: it was on the box and is dealt with.
+/// A press on row `i`. True: it was in the column with the boxes and is dealt with; the selection
+/// stays as it is.
 pub fn press(app: &mut App, i: usize, x: f32) -> bool {
-    let on = box_at(app, i, x);
+    let on = ticked(app.tab(), i).is_some() && in_column(app, SortKey::Ticked, x);
     if on {
         app.focus = crate::app::Focus::Content;
         turn(app, &[i]);
@@ -1975,6 +1975,12 @@ mod tests {
         assert_eq!((ticks(&app).as_str(), note(&mut app).as_str()), ("-x---", LAST_ONE));
         press(&mut app, 1, SortKey::Ticked);
         assert_eq!((ticks(&app).as_str(), note(&mut app).as_str()), ("-----", ""));
+        // The second click of a quick pair is one too.
+        let (_, x, _) = crate::columns::rects(&app).into_iter().find(|c| c.0 == SortKey::Ticked).unwrap();
+        let y = app.item_rect(3).cy();
+        app.double_click(x + 9.0, y);
+        assert_eq!(ticks(&app), "---x-");
+        app.double_click(x + 9.0, y);
         // Insert on one row, then on all: as many as can be, the first one stays.
         let insert = |app: &mut App| assert!(app.key(windows::Win32::UI::Input::KeyboardAndMouse::VK_INSERT, false, false, false));
         insert(&mut app);
@@ -2066,6 +2072,43 @@ mod tests {
         std::fs::write(d.0.join(r"text\3.txt"), "x").unwrap();
         after_operation(&mut app);
         assert_eq!((app.tab().entries.len(), app.tab().dups.found.as_ref().unwrap().ticked), (0, (0, 0)));
+    }
+
+    /// A search in a tab behind another one ends with a note, and one nobody waits for any more ends.
+    #[test]
+    fn a_hidden_tab_goes_on_and_one_left_does_not() {
+        let d = copies("hidden");
+        let _ = opened(&d);
+        let mut app = App::new(Loc::Duplicates(d.0.clone()));
+        app.offscreen = true;
+        app.tabs.push(Tab::new(Loc::Folder(d.0.clone()), crate::app::View::List));
+        app.cur = 1;
+        let s = Arc::<Shared>::default();
+        app.tabs[0].dups.job = Some(Job { s: s.clone(), hwnd: 0 });
+        run(d.0.clone(), false, Vec::new(), &s);
+        let id = app.tabs[0].id;
+        arrived(&mut app, id, &s);
+        assert_eq!(note(&mut app), format!("Duplicity ve složce „{}“: 2 skupiny, lze uvolnit {}.", fsys::display_name(&d.0), fsys::format_size(5_200)));
+        assert!(app.tabs[0].stale && app.tabs[0].dups.job.is_none() && !s.stopped());
+        // Closed or gone elsewhere; its news is nobody's then.
+        let s = Arc::<Shared>::default();
+        app.tabs[0].dups.job = Some(Job { s: s.clone(), hwnd: 0 });
+        app.tabs[0].dups = State::default();
+        assert!(s.stopped());
+        run(d.0.clone(), false, Vec::new(), &s);
+        arrived(&mut app, id, &s);
+        assert_eq!((note(&mut app).as_str(), app.tabs[0].dups.found.is_none()), ("", true));
+        // Its drive goes: what was found by then is shown, and not remembered.
+        LAST.with(|l| l.take());
+        let s = Arc::<Shared>::default();
+        app.tabs[0].dups.job = Some(Job { s: s.clone(), hwnd: 0 });
+        leave_drive(&mut app.tabs[0], &fsys::root_key(&d.0).unwrap());
+        assert!(s.stopped());
+        run(d.0.clone(), false, Vec::new(), &s);
+        arrived(&mut app, id, &s);
+        assert_eq!(app.tabs[0].dups.found.as_ref().unwrap().halt().unwrap(), "Zastaveno.");
+        app.tabs[0].dups = State::default();
+        assert!(LAST.with(|l| l.borrow().is_none()));
     }
 
     /// Groups past the limit wait for their turn, and nothing is done to what is not on show.
