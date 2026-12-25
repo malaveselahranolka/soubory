@@ -444,6 +444,122 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A double click opens a row and folds a group; beside them it does nothing.
+    #[test]
+    fn a_double_click_opens() {
+        let (root, dirs, files) = made("dclick", &["a", "b"], &["1.txt"]);
+        let mut app = page(&dirs, &files);
+        let below = app.item_rect(3).b() + 40.0;
+        for view in [View::Tiles, View::List, View::Icons] {
+            app.set_view(view);
+            let r = app.group_header_rect(1);
+            app.double_click(r.x + 30.0, r.cy());
+            assert_eq!(groups(&app)[1], ("Jednotky", 1, true), "{view:?}");
+            app.double_click(r.x + 30.0, r.cy());
+            app.double_click(r.x + 30.0, below + 200.0);
+            assert_eq!((app.tab().loc.clone(), groups(&app)[1]), (Loc::Home, ("Jednotky", 1, false)));
+            let r = app.item_rect(1);
+            app.double_click(r.x + 40.0, r.cy());
+            assert_eq!((app.tab().loc.clone(), app.tabs.len()), (Loc::Folder(dirs[1].clone()), 1), "{view:?}");
+            app.back();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Nothing to show is no error and no wait, and what comes later is there.
+    #[test]
+    fn an_empty_page_says_so() {
+        let (root, dirs, _) = made("empty", &["a"], &[]);
+        let mut app = page(&[], &[]);
+        app.side_rows.retain(|r| !matches!(r, Row::Item { ico: Ico::HardDrive, .. }));
+        follow(&mut app);
+        let t = app.tab();
+        assert_eq!((t.entries.len(), t.loading, t.waiting, t.error.as_deref(), app.shown_groups().len()), (0, false, false, None, 0));
+        app.key(VK_DOWN, false, false, false);
+        app.key(VK_RETURN, false, false, false);
+        assert_eq!(app.tab().loc, Loc::Home);
+        app.prefs.favorites = dirs;
+        places(&mut app);
+        assert_eq!(names(&app), ["a", "Data (Q:)"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Its groups are its own: every row of „Seskupit podle“ is grey but for folding.
+    #[test]
+    fn it_cannot_be_grouped_otherwise() {
+        let mut app = page(&[], &[]);
+        for (loc, grey) in [(Loc::Home, true), (Loc::Computer, false)] {
+            app.go(loc.clone());
+            crate::shell::menudev::log();
+            crate::viewmenu::view_menu(&mut app);
+            let log = crate::shell::menudev::log();
+            let rows: Vec<&str> = log.lines().skip_while(|l| !l.starts_with("Seskupit podle")).skip(1).take_while(|l| l.starts_with("  ")).filter(|l| !l.contains("všechny skupiny") && !l.contains("---")).collect();
+            assert!(rows.len() > 5, "{log}");
+            assert_eq!(rows[..5].iter().all(|l| l.contains("šedá")), grey, "{loc:?}\n{log}");
+        }
+    }
+
+    /// fm's own operations and F5 read the recent files again, also for a window that shows another
+    /// tab meanwhile.
+    #[test]
+    fn operations_and_f5_read_the_files_again() {
+        let (root, dirs, files) = made("again", &["a"], &["1.txt", "2.txt", "3.txt"]);
+        let mut app = page(&dirs, &files[..1]);
+        select(&mut app, "a");
+        FILES.with(|f| *f.borrow_mut() = files[..2].to_vec());
+        crate::undo::refresh(&mut app);
+        assert_eq!((names(&app), selected(&app)), (vec!["a", "Data (Q:)", "1.txt", "2.txt"], vec!["a"]));
+        FILES.with(|f| *f.borrow_mut() = files.clone());
+        app.key(VK_F5, false, false, false);
+        // (F5 asks for the drives of this computer too.)
+        let recent = |app: &App| names(app).into_iter().filter(|n| n.ends_with(".txt")).collect::<Vec<_>>().join(" ");
+        assert_eq!((recent(&app).as_str(), selected(&app)), ("1.txt 2.txt 3.txt", vec!["a"]));
+        // Deleted or moved: gone from the page, whichever tab is in front.
+        app.new_tab(Loc::Computer);
+        std::fs::remove_file(&files[1]).unwrap();
+        FILES.with(|f| *f.borrow_mut() = vec![files[0].clone(), files[2].clone()]);
+        crate::undo::refresh(&mut app);
+        app.switch_tab(0);
+        assert_eq!(recent(&app), "1.txt 3.txt");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The row of the page on top of the sidebar moves the places for favourites down with them and
+    /// changes nothing else about them.
+    #[test]
+    fn favourites_are_placed_under_its_row_too() {
+        let (root, dirs, _) = made("pin", &["a", "b", "c"], &[]);
+        let slots = |app: &App| {
+            (0..=3).map(|n| {
+                let r = crate::sidebar::pin_edge(app, n);
+                let (at, line) = crate::sidebar::pin_slot(app, r.cx(), r.cy()).unwrap();
+                assert_eq!(line, r);
+                (at, r.y)
+            }).collect::<Vec<_>>()
+        };
+        let mut without = page(&dirs, &[]);
+        (without.w, without.h) = (1100.0, 700.0);
+        without.relayout();
+        let mut app = page(&dirs, &[]);
+        (app.w, app.h) = (1100.0, 700.0);
+        app.prefs.start = "overview".into();
+        places(&mut app);
+        app.relayout();
+        assert!(matches!(&app.side_rows[0], Row::Item { loc: Loc::Home, .. }));
+        let (a, b) = (slots(&without), slots(&app));
+        let row = b[0].1 - a[0].1;
+        assert!(row > 20.0);
+        assert_eq!(b, a.iter().map(|(at, y)| (*at, y + row)).collect::<Vec<_>>());
+        // Its own row takes no favourite: neither its middle nor its upper edge.
+        let top = crate::paint::side_row_rect(&app, 0);
+        assert!([top.y, top.cy()].iter().all(|y| crate::sidebar::pin_slot(&app, top.cx(), *y).is_none()));
+        // The last one goes first.
+        crate::sidebar::pin(&mut app, 0, &dirs[2..]);
+        assert_eq!((app.prefs.favorites.clone(), app.shown_groups()[0].len), (vec![dirs[2].clone(), dirs[0].clone(), dirs[1].clone()], 3));
+        assert_eq!(names(&app)[..3], ["c", "a", "b"]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Files, and whatever is selected together, have the items' menu without what changes them.
     #[test]
     fn files_and_mixed_selections_have_the_items_menu() {

@@ -280,7 +280,7 @@ fn window<'a>(owner: isize) -> Option<&'a mut App> {
     unsafe { crate::win::app_of(h).as_mut() }
 }
 
-fn refresh(a: &mut App) {
+pub(crate) fn refresh(a: &mut App) {
     let cur = a.cur;
     let busy = a.busy();
     let mut now = false;

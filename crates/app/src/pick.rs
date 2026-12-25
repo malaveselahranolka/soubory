@@ -745,6 +745,22 @@ mod tests {
         app.tab_mut().entries[3].shell = crate::shellns::ShellId::known(&windows::Win32::UI::Shell::FOLDERID_RecycleBinFolder);
         assert_eq!(open(&mut app, 3), Some(()));
         assert!(app.pick.is_some(), "nothing was answered");
+        // „Domů“ in a dialog: its drives and folders are opened, a recent file is the answer.
+        let mut home = crate::home::tests::page(&[dir.join("složka")], &[dir.join("b.txt"), dir.join("c.jpg")]);
+        let req = Request { filters: vec![("Obrázky".into(), "*.png;*.jpg".into())], index: 1, ..Default::default() };
+        home.pick = Some(Picker::offline(req));
+        home.reload(None);
+        assert_eq!(names(&home), ["složka", "Data (Q:)", "c.jpg"]);
+        home.tab_mut().sel.set_many(0..3, &[]);
+        accept_selection(&mut home);
+        assert_eq!(home.status_note.take().map(|n| n.text).as_deref(), Some("Vyberte jen soubory."));
+        *LAST.lock().unwrap() = None;
+        home.tab_mut().sel.select_only(2);
+        accept_selection(&mut home);
+        assert_eq!((home.status_note.is_none(), LAST.lock().unwrap().take()), (true, Some(dir.clone())), "picked");
+        home.tab_mut().sel.select_only(0);
+        accept_selection(&mut home);
+        assert_eq!(home.tab().loc, Loc::Folder(dir.join("složka")));
         // A file gone meanwhile keeps the picker open and says so.
         app.tab_mut().sel.select_only(1);
         std::fs::remove_file(dir.join("a.png")).unwrap();
