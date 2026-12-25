@@ -108,6 +108,11 @@ fn a_cancel_names_the_file_that_is_written_over_in_part() {
     assert_eq!(last_word(&op, &r).as_deref(), Some("Zrušeno. „b.bin“ v cíli je přepsaný jen zčásti."));
 }
 
+/// The user cancels the operation of this thread now.
+pub fn cancel_mine() {
+    mine().unwrap().lock().cancel = true;
+}
+
 /// The user cancels the next operation started on this thread at the first report (done and total
 /// items) for which `cancel` says so.
 pub fn cancel_next(cancel: impl Fn(u64, u64) -> bool + Send + 'static) {

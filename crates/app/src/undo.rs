@@ -93,6 +93,13 @@ pub fn run_plan(owner: HWND, what: String, plan: Plan, work: impl FnOnce(HWND) -
     }
 }
 
+/// `run_plan` for the window that asks. (Without a message loop, in tests, the result comes right away.)
+pub fn run_here(app: &mut App, what: String, plan: Plan, work: impl FnOnce(HWND) -> Report + Send + 'static, after: After) {
+    if let Some(d) = spawn(progress::begin(app.hwnd, what, None, plan), app.hwnd, Goal::New, move |h| (work(h), Vec::new(), Vec::new()), after, Duration::ZERO) {
+        finish(*d, Some(app));
+    }
+}
+
 /// `run` for what is mostly instant (a rename, a new folder): the result is used right away when
 /// it comes within a moment, and only a slow disk or a question takes the longer way.
 pub fn run_quick(app: &mut App, what: String, work: impl FnOnce(HWND) -> Report + Send + 'static, after: After) {
@@ -192,6 +199,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     }
     let (id, back) = if let Goal::Back(back, step) = &d.goal { (step.id, Some(*back)) } else { (number(), None) };
     crate::usage::changed(&d.report);
+    crate::thumbs::forget(&d.report.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(&**path) } else { None }).collect());
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
     }
@@ -385,7 +393,7 @@ fn step(app: &mut App, back: bool) {
 /// too. Not when it took long: the user is at something else, and Delete would go to these files.
 pub fn select_back(app: Option<&mut App>, r: &Report, since: Instant) {
     let Some(app) = app.filter(|a| !a.busy()) else { return };
-    let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) = f { Some(b.clone()) } else { None }).collect();
+    let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) | Fact::Turned { path: b, .. } = f { Some(b.clone()) } else { None }).collect();
     let pane = crate::panes::with_folder(app, back.first().and_then(|p| p.parent())).filter(|_| since.elapsed() < crate::shell::SOON);
     if pane.is_some() {
         crate::shell::show(app, back, false);
@@ -489,6 +497,21 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
             Fact::DirGone(p) => {
                 if !goes_to_bin(p) {
                     make_dirs(p, &mut out.facts);
+                }
+                i += 1;
+            }
+            Fact::Turned { path, quarters, stamp, before } => {
+                progress::step(i, rev.len(), &ops::name(path));
+                if progress::stopped() {
+                    out.cancelled = true;
+                    continue;
+                }
+                match crate::actions::turn_back(path, *quarters, *stamp, *before) {
+                    Ok(f) => out.facts.push(f),
+                    Err((again, text)) => {
+                        kept.extend(again.then(|| rev[i].clone()));
+                        why.push(text);
+                    }
                 }
                 i += 1;
             }

@@ -1099,6 +1099,13 @@ fn door_rename() {
 }
 
 #[test]
+fn door_pictures() {
+    for c in C_TURN_RIGHT..=C_TO_PNG {
+        refused(&format!("door-picture-{c}"), |app| run_command(app, c));
+    }
+}
+
+#[test]
 fn door_batch() {
     refused("door-batch", crate::batch::open);
     // The shelf lists files as Nedávné does: there the sheet opens.
@@ -1314,12 +1321,15 @@ fn door_item_menu() {
     let out = |v: &[&str]| changes.iter().filter(|c| v.contains(c)).count();
     // Files, files with a drive, a phone with a drive. "Kopírovat" of a drive is refused there.
     for (files, paths) in [(true, true), (false, true), (false, false)] {
-        let v = menus::own_verbs(files, true, paths);
+        let v = menus::own_verbs(files, true, paths, false);
         assert_eq!((out(v), v.contains(&"copy")), (changes.len(), true));
         // fm's own rows need a path.
         assert_eq!(["properties", "copyaspath"].map(|s| v.contains(&s)), [paths; 2]);
     }
-    assert_eq!([(true, true), (false, true)].map(|(files, paths)| out(menus::own_verbs(files, false, paths))), [4, 0]);
+    assert_eq!([(true, true), (false, true)].map(|(files, paths)| out(menus::own_verbs(files, false, paths, false))), [4, 0]);
+    // Pictures: turning is fm's own (actions.rs), Windows' shortcut stays.
+    let v = menus::own_verbs(true, false, true, true);
+    assert_eq!((out(v), v.contains(&"rotate90"), v.contains(&"rotate270"), v.contains(&"link")), (6, true, true, false));
     let (mut b, places) = doors_bench("door-menu");
     let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
     let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];

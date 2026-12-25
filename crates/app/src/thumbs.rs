@@ -275,6 +275,23 @@ pub fn refresh() {
     });
 }
 
+/// These files have other pictures now, and their times may not say so: asked for again in every size.
+/// All in one pass, for there may be thousands of both.
+pub fn forget(paths: &HashSet<&std::path::Path>) {
+    S.with(|s| {
+        let State { slots, bitmaps, bytes, stuck, .. } = &mut *s.borrow_mut();
+        slots.retain(|k, v| {
+            let gone = paths.contains(&*k.path);
+            if let (true, Slot::Ready(img, _)) = (gone, v) {
+                *bytes -= img.data.len();
+            }
+            !gone
+        });
+        bitmaps.retain(|k, _| !paths.contains(&*k.1.path));
+        stuck.retain(|k| !paths.contains(&*k.0));
+    });
+}
+
 /// A window closed or lost its device: its bitmaps, by its device context.
 pub fn forget_dc(dc: usize) {
     S.with(|s| s.borrow_mut().bitmaps.retain(|k, _| k.0 != dc));
@@ -410,6 +427,17 @@ mod tests {
             assert!(!s.slots.contains_key(&key("offline", 64)), "an unavailable drive is asked again");
             assert!(s.slots.contains_key(&key("none", 64)));
         });
+    }
+
+    #[test]
+    fn a_turned_picture_is_asked_for_again() {
+        arrive(key("turned", 64), 100);
+        arrive(key("turned", 256), 100);
+        arrive(key("other", 64), 100);
+        S.with(|s| s.borrow_mut().stuck.extend([("turned".into(), 1), ("other".into(), 1)]));
+        forget(&HashSet::from([std::path::Path::new("turned"), std::path::Path::new("nowhere")]));
+        assert_eq!(held(), (100, 100, 1));
+        S.with(|s| assert_eq!(s.borrow().stuck, HashSet::from([("other".into(), 1)])));
     }
 
     #[test]
