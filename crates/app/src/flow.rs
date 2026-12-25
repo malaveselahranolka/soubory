@@ -159,7 +159,8 @@ const CELL: (f32, f32) = (8.0, 5.0);
 /// Above and below a block of code, inside its ground.
 const CODE_PAD: f32 = 10.0;
 
-/// Bytes of a text laid out in one, at most: DirectWrite takes seconds for half a megabyte.
+/// Bytes of a text laid out in one, at most: a megabyte takes DirectWrite half a second, at every new
+/// width again.
 pub const WHOLE: usize = 8000;
 /// Of a name, a size and a mark, which have one line and are laid out in every frame.
 const LINE: usize = 1000;
@@ -191,7 +192,15 @@ fn bounded(doc: Doc) -> Doc {
                     r.cells.truncate(COLUMNS);
                     wide = Some(r.table);
                 }
-                r.cells.iter_mut().for_each(|c| shorten(&mut c.text, WHOLE, " … (zobrazen jen začátek)"));
+                for c in r.cells.iter_mut().filter(|c| c.text.len() > WHOLE) {
+                    shorten(&mut c.text, WHOLE, "");
+                    let end = c.text.len();
+                    c.spans.retain_mut(|s| {
+                        s.0.end = s.0.end.min(end);
+                        !s.0.is_empty()
+                    });
+                    c.text.push_str(" … (zobrazen jen začátek)");
+                }
             }
             Piece::File(l) => {
                 line(&mut l.name);
@@ -1167,6 +1176,22 @@ mod tests {
         // On two lines it has two places.
         s.draw(&mut f, 300.0, 500.0);
         assert!(f.links_shown()[0].1.len() <= 2);
+    }
+
+    /// The styles of a cell go where its text went, and what is said about the rest is no part of a link.
+    #[test]
+    fn a_cut_cell_keeps_the_styles_of_what_is_left() {
+        let s = Stage::new("cut");
+        let text = "ž".repeat(1 << 20);
+        let mut spans: Vec<_> = (0..1 << 18).map(|n| (n * 8..n * 8 + 4, Style::Bold)).collect();
+        spans.push((8..text.len(), Style::Link(0)));
+        let cell = Para { spans, ..Para::new(Look::Body, text) };
+        let mut f = Flow::default();
+        f.set(Doc { pieces: vec![Piece::Row(Row { cells: vec![cell], ..Default::default() })], tables: vec![Table { widths: vec![1.0], fit: true }], links: vec!["https://example.test/".into()], ..Default::default() });
+        s.draw(&mut f, 700.0, 500.0);
+        assert_eq!(f.link_text(0), "ž".repeat(WHOLE / 2 - 4));
+        let Piece::Row(r) = &f.doc.pieces[0] else { panic!() };
+        assert!(r.cells[0].spans.iter().all(|s| s.0.start < s.0.end && s.0.end <= WHOLE) && r.cells[0].spans.len() == WHOLE / 8 + 1);
     }
 
     /// Whatever a reader or a helper process gives: the window's thread takes it in and paints it at
