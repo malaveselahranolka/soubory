@@ -463,12 +463,23 @@ impl Host {
         // What cannot be done now shows by what is told, or by the silence.
         let _ = unsafe {
             match (what, &n[..]) {
+                // While the position is dragged it stands still, and does this when it is let go.
+                ("play" | "pause", _) if self.dragged.is_some() => {
+                    self.play = what == "play";
+                    self.dragged = Some(self.play);
+                    say(STATE, &[self.play as u8]);
+                    Ok(())
+                }
                 ("play", _) => {
                     self.play = true;
                     e.Play()
                 }
                 ("pause", _) => {
                     self.play = false;
+                    // One that never played has no event for it.
+                    if e.IsPaused().as_bool() {
+                        say(STATE, &[0]);
+                    }
                     e.Pause()
                 }
                 ("volume", &[v]) => {

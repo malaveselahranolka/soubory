@@ -319,6 +319,8 @@ pub struct Player {
     from: f64,
     playing: bool,
     ended: bool,
+    /// The position is being dragged: the time stands still, and nothing is said of it.
+    dragged: bool,
     /// A seek is under way, and the one that comes after it.
     seeking: bool,
     next: Option<(f64, bool)>,
@@ -359,6 +361,7 @@ impl Player {
             from: 0.0,
             playing: true,
             ended: false,
+            dragged: false,
             seeking: false,
             next: None,
             owes: false,
@@ -658,7 +661,7 @@ impl Player {
     pub fn set(&mut self, p: Part, v: f64, last: bool) {
         match p {
             Part::Seek => {
-                (self.at, self.ended) = (v, false);
+                (self.at, self.ended, self.dragged) = (v, false, !last);
                 self.seek(v, last);
             }
             Part::Volume => {
@@ -735,7 +738,7 @@ impl Player {
         if std::mem::take(&mut self.unsaved) {
             keep();
         }
-        if self.run.left() || !(self.meta.is_none() || self.owes || self.playing) {
+        if self.run.left() || !(self.meta.is_none() || self.owes || self.playing && !self.dragged) {
             return false;
         }
         self.silent += 1;
