@@ -902,7 +902,7 @@ pub fn changed(r: &crate::shell::ops::Report) {
     use crate::shell::ops::Fact::*;
     let facts = r.facts.iter().flat_map(|f| match f {
         Moved(a, b) | Recycled(a, b) => [Some(a), Some(b)],
-        Created(p) | NewDir(p) | DirGone(p) => [Some(p), None],
+        Created(p) | NewDir(p) | DirGone(p) | Turned { path: p, .. } => [Some(p), None],
     });
     let (mut dirs, now) = (CHANGED.lock().unwrap(), Instant::now());
     let new: std::collections::HashSet<&Path> = facts.flatten().chain(&r.nuked).chain(&r.made).filter_map(|p| p.parent()).collect();

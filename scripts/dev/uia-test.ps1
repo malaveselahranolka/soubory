@@ -529,6 +529,33 @@ try {
       Check 'copied, nothing more to copy' ((Test-Path "$base\vpravo\a.txt") -and (Test-Path "$base\vpravo\spolu\navic.txt") -and -not $copy.Current.IsEnabled -and (& $help 'Levý' 'a.txt') -like '*stejné*')
     }
   } finally { $env:FM_DEV_DIALOGS = $null; Remove-Item -Recurse -Force $base; $d = $all }
+  # 19. The resize sheet over pictures of its own.
+  Add-Type -AssemblyName System.Drawing
+  $all = $d; $d = Join-Path $env:TEMP "fm-uia-pic-$PID"; New-Item -ItemType Directory $d | Out-Null
+  try {
+    foreach ($n in 'a.png', 'b.png') { $b = New-Object System.Drawing.Bitmap 400, 300; $b.Save("$d\$n"); $b.Dispose() }
+    Other @('--dev-keys', 'selall,resize:,wait:800') {
+      param($r)
+      $sheet = Named $r $CT::Group 'Změnit velikost: 2 obrázky'; $c = @(Kids $sheet)
+      "  resize: " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)'" }) -join ', ')
+      $on = { @(Kids $sheet | Where-Object { $_.Current.ControlType -eq $CT::RadioButton -and $_.GetCurrentPattern($Sel).Current.IsSelected } | ForEach-Object { $_.Current.Name }) -join ',' }
+      Check 'resize sheet' ((& $on) -eq 'Střední 1920' -and $c.Count -eq 6 -and $sheet.Current.HelpText -match '^a\.png: 400\s×\s300, zůstane beze změny$')
+      $edits = @(Kids $r | Where-Object { $_.Current.ClassName -eq 'Edit' } | ForEach-Object { [Acc]::Name($_.Current.NativeWindowHandle) })
+      Check 'resize field' ($edits -contains 'Delší strana nejvýš v pixelech')
+      $c[0].GetCurrentPattern($Sel).Select(); Start-Sleep -Milliseconds 400
+      Check 'another size picked' ((& $on) -eq 'Malé 1280')
+    }
+    Other @('--dev-keys', 'selall,resize:200,wait:800') {
+      param($r)
+      $sheet = Named $r $CT::Group 'Změnit velikost*'
+      "  resized: $($sheet.Current.HelpText)"
+      Check 'what becomes of the picture' ($sheet.Current.HelpText -match '^a\.png: 400\s×\s300 → 200\s×\s150$')
+      (Named $sheet $CT::Button 'Změnit velikost').GetCurrentPattern($Inv).Invoke()
+      $made = { (Test-Path -LiteralPath "$d\a – 200 px.png") -and (Test-Path -LiteralPath "$d\b – 200 px.png") }
+      for ($i = 0; $i -lt 300 -and -not (& $made); $i++) { Start-Sleep -Milliseconds 100 }
+      Check 'smaller pictures made' (& $made)
+    }
+  } finally { Remove-Item -Recurse -Force $d; $d = $all }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }

@@ -100,6 +100,51 @@ fn what_cannot_be_compared_is_refused() {
     assert_eq!(note(&mut app).as_deref(), Some("Druhý panel není otevřený. Otevřete ho klávesami Ctrl+Shift+D."));
 }
 
+/// The quick actions work in a compared pane, and the marks follow what they did.
+#[test]
+fn pictures_are_turned_and_converted_in_a_compared_pane() {
+    use crate::shell::{C_TO_PNG, C_TURN_RIGHT, run_command};
+    let t = Trees::new("pictures");
+    let jpg = crate::picture::tests::jpeg(Some(1), 40, 24);
+    for side in [LEFT, RIGHT] {
+        t.file(side, "a.jpg", "", 0.0);
+        std::fs::write(t.root(side).join("a.jpg"), &jpg).unwrap();
+        t.touch(side, "a.jpg", 0.0);
+    }
+    let mut app = window(&t);
+    toggle(&mut app);
+    let marks = |app: &mut App| {
+        crate::undo::refresh(app);
+        paint(app);
+        [0, 1].map(|k| rows(app, k))
+    };
+    let same = [vec![row("a.jpg", "stejné")], vec![row("a.jpg", "stejné")]];
+    assert_eq!(marks(&mut app), same);
+    app.tab_mut().sel.select_only(0);
+    run_command(&mut app, C_TURN_RIGHT);
+    assert_eq!(marks(&mut app), [vec![row("a.jpg", "↑ novější")], vec![row("a.jpg", "↓ starší")]]);
+    crate::undo::undo(&mut app);
+    assert_eq!(marks(&mut app), same);
+    // Also when the camera's clock is ahead, so that a turn cannot have the time of now.
+    let ahead = std::time::SystemTime::now() + Duration::from_secs(86_400);
+    [LEFT, RIGHT].iter().for_each(|s| std::fs::File::options().write(true).open(t.root(*s).join("a.jpg")).unwrap().set_modified(ahead).unwrap());
+    assert_eq!(marks(&mut app), same);
+    app.tab_mut().sel.select_only(0);
+    run_command(&mut app, C_TURN_RIGHT);
+    assert_eq!(marks(&mut app)[0], [row("a.jpg", "↑ novější")]);
+    crate::undo::undo(&mut app);
+    assert_eq!(marks(&mut app), same);
+    app.tab_mut().sel.select_only(0);
+    note(&mut app);
+    run_command(&mut app, C_TO_PNG);
+    // It is seen right there, so nobody has to be told where it is.
+    assert_eq!(note(&mut app), None);
+    assert_eq!(marks(&mut app), [vec![row("a.jpg", "stejné"), row("a.png", "+ jen tady")], vec![row("a.jpg", "stejné")]]);
+    assert!(app.compare.is_some() && !t.root(RIGHT).join("a.png").exists());
+    crate::undo::undo(&mut app);
+    assert_eq!(marks(&mut app), same);
+}
+
 fn places(t: &Trees, app: &App) -> [String; 2] {
     [LEFT, RIGHT].map(|s| app.tabs[s].loc.folder().map_or("?".into(), |p| p.strip_prefix(t.root(s)).map_or("jinde".into(), |p| p.to_string_lossy().into_owned())))
 }

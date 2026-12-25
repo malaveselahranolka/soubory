@@ -664,6 +664,30 @@ pub fn helper<R>(f: impl FnOnce() -> R) -> impl FnOnce() -> R {
     }
 }
 
+/// The work of fm's own that began before this thread's operation, with its files, an undo of such too.
+pub fn own_before() -> Vec<Arc<Op>> {
+    let Some(op) = mine() else { return Vec::new() };
+    op.list.lock().unwrap().iter().filter(|o| o.id < op.id && o.has_files()).cloned().collect()
+}
+
+impl Op {
+    /// The files that fm itself is going to read in it, before its thread starts.
+    pub fn reads(&self, files: Vec<PathBuf>) {
+        self.lock().plan.sources = files;
+    }
+
+    /// (What the engine does with files has a kind once it is there.)
+    fn has_files(&self) -> bool {
+        let plan = &self.lock().plan;
+        plan.kind.is_none() && !plan.sources.is_empty()
+    }
+
+    /// Its step has not come to the undo stack yet (that is done with `end`, in one go).
+    pub fn pending(&self) -> bool {
+        self.list.lock().unwrap().iter().any(|o| o.id == self.id && o.has_files())
+    }
+}
+
 /// While it lives, a question of this thread's operation is open.
 pub fn asking() -> impl Drop {
     struct Asking(Option<Arc<Op>>);
@@ -705,8 +729,11 @@ pub fn ready(kind: Kind, items: &[Item]) {
     let mut before = op.earlier();
     before.retain(|o| takes_from(&plan, &o.lock().plan));
     op.change(|s| {
-        // Of fm's own work this is a part: it goes on reading its files.
-        if s.own.is_none() {
+        // Of fm's own work this is a part: it goes on reading its files. So does an undo that has
+        // pictures to turn back, too.
+        if op.back.is_some() && s.plan.kind.is_none() && !s.plan.sources.is_empty() {
+            s.plan.sources.extend(plan.sources);
+        } else if s.own.is_none() {
             s.plan = plan;
             s.place = place;
         }

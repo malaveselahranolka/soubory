@@ -6,7 +6,7 @@ use crate::app::{App, Loc};
 use crate::fileicons::Cat;
 use crate::fsys::{self, Entry, SortKey};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -144,6 +144,15 @@ pub fn soon(app: &mut App, p: &Path, e: &Entry) {
     if has(e) && known(p, e).is_none() {
         WANTED.with(|w| w.borrow_mut().push((p.to_path_buf(), e.modified)));
         ask(app);
+    }
+}
+
+/// fm has turned these pictures, and their rows may keep the old time (`preview::changed`).
+pub fn forget(paths: &HashSet<&Path>) {
+    if !paths.is_empty() {
+        KNOWN.lock().unwrap().retain(|p, _| !paths.contains(&**p));
+        // A list sorted by their size has not all it needs any more.
+        WHOLE.with(|w| w.iter().for_each(|c| c.set((0, 0, None))));
     }
 }
 
@@ -328,5 +337,33 @@ mod tests {
         }
         // A file changed since then is read again.
         assert!(known(&d.join("a.wav"), &Entry { modified: 8, ..e("a.wav") }).is_none());
+    }
+
+    /// The rows of a search outside the index keep the old time, and the size of a turned picture is
+    /// another one: also in a list that is sorted by it.
+    #[test]
+    fn a_turned_picture_is_read_again_whatever_its_row_says() {
+        let d = crate::swap::tests::Dir::new("media-turn");
+        let s = crate::png::Size { w: 40, h: 24, bits: 24 };
+        let p = d.file("a.png", &crate::png::tests::file(s, 8, 2, &crate::png::tests::pixels(s), &[], &[]));
+        let mut app = App::new(Loc::Folder(d.0.clone()));
+        app.offscreen = true;
+        app.reload(None);
+        app.tab_mut().sel.select_only(0);
+        let row = app.tab().entries[0].clone();
+        let size = || {
+            if known(&p, &row).is_none() {
+                read_all(vec![(p.clone(), row.modified)]);
+            }
+            label(&p, &row, Prop::Dimensions)
+        };
+        assert_eq!(size(), "40 × 24");
+        WHOLE.with(|w| w[0].set((1, 1, Some(Prop::Dimensions))));
+        crate::shell::run_command(&mut app, crate::shell::C_TURN_RIGHT);
+        assert_eq!((size().as_str(), WHOLE.with(|w| w[0].get())), ("24 × 40", (0, 0, None)));
+        crate::undo::undo(&mut app);
+        assert_eq!(size(), "40 × 24");
+        crate::undo::redo(&mut app);
+        assert_eq!(size(), "24 × 40");
     }
 }

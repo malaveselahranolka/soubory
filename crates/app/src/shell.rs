@@ -131,8 +131,14 @@ const C_SHELF_COPY: u32 = OWN + 202;
 const C_SHELF_MOVE: u32 = OWN + 203;
 const C_SHELF_SHOW: u32 = OWN + 204;
 const C_SHELF_EMPTY: u32 = OWN + 205;
+/// „Rychlé akce“ (actions.rs): 175 to 189, the rest for cropping and PDFs.
+pub(crate) const C_TURN_RIGHT: u32 = OWN + 175;
+pub(crate) const C_TURN_LEFT: u32 = OWN + 176;
+pub(crate) const C_RESIZE: u32 = OWN + 177;
+pub(crate) const C_TO_JPG: u32 = OWN + 178;
+pub(crate) const C_TO_PNG: u32 = OWN + 179;
 // The highest one in use is C_SHELF_EMPTY; the shelf has 200 to 207. Given out to what is being built
-// next: 175 to 189 quick actions, 190 to 194 duplicates, 208 and 209 „Domů“.
+// next: 190 to 194 duplicates, 208 and 209 „Domů“.
 
 /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading
 /// hundreds of .lnk files is what made Recents slow; Windows rewrites one when it changes.
