@@ -384,10 +384,10 @@ fn step(app: &mut App, back: bool) {
         return;
     }
     let (facts, of) = (step.facts.clone(), step.of.clone());
-    // The engine says itself what it reads.
-    let sources = facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(path.clone()) } else { None }).collect();
-    let op = progress::begin(app.hwnd, step.what.clone(), Some(back), Plan { sources, ..Default::default() });
+    let op = progress::begin(app.hwnd, step.what.clone(), Some(back), Plan::default());
     let since = Instant::now();
+    // The engine says itself what it reads.
+    op.reads(step.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(path.clone()) } else { None }).collect());
     let after: After = Box::new(move |app, r| select_back(app, r, since));
     if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse(h, &facts, &of), after, MOMENT) {
         finish(*d, Some(app));

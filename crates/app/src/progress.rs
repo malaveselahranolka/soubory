@@ -671,6 +671,11 @@ pub fn own_before() -> Vec<Arc<Op>> {
 }
 
 impl Op {
+    /// The files that fm itself is going to read in it, before its thread starts.
+    pub fn reads(&self, files: Vec<PathBuf>) {
+        self.lock().plan.sources = files;
+    }
+
     /// (What the engine does with files has a kind once it is there.)
     fn has_files(&self) -> bool {
         let plan = &self.lock().plan;

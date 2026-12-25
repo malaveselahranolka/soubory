@@ -991,40 +991,6 @@ mod tests {
         px
     }
 
-    /// The news that a file is another one comes to Quick Look and to the pane of every window.
-    #[test]
-    fn a_changed_file_is_read_again_wherever_it_is_shown() {
-        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
-        let f = std::env::temp_dir().join(format!("fm-ql-news-{}.txt", std::process::id()));
-        std::fs::write(&f, "old").unwrap();
-        let e = Entry { size: 3, ..crate::app::tests::test_entry("a.txt") };
-        let mut apps = [(); 2].map(|_| Box::new(App::new(crate::app::Loc::Computer)));
-        for a in &mut apps {
-            a.offscreen = true;
-            crate::win::stand_in(a);
-            a.pane.show(&f, &e);
-        }
-        let mut ql = Box::new(Ql::new(apps[0].hwnd, Gfx::new().unwrap(), e.clone(), apps[0].theme.clone()));
-        ql.view.show(&f, &e);
-        QL.with(|q| *q.borrow_mut() = Some(ql));
-        let shown = || {
-            let mut all = vec![with_ql(|ql| ql.view.flow.words(9)).unwrap()];
-            crate::win::for_each_app(|a| all.push(a.pane.flow.words(9)));
-            all
-        };
-        let says = |word: &str| assert!(shown().len() == 3 && shown().iter().all(|t| t.contains(word)), "{word}: {:?}", shown());
-        says("old");
-        std::fs::write(&f, "new").unwrap();
-        crate::preview::changed(&[&*f.with_extension("jpg")].into());
-        crate::preview::tests::deliver();
-        says("old");
-        crate::preview::changed(&[&*f].into());
-        crate::preview::tests::deliver();
-        says("new");
-        QL.with(|q| q.borrow_mut().take());
-        std::fs::remove_file(&f).unwrap();
-    }
-
     /// The content had the focus, and another file without anything to focus came: no ring stays.
     #[test]
     fn nothing_is_ringed_without_the_focus() {
@@ -1163,6 +1129,40 @@ mod tests {
         ql.view.flow.set(crate::flow::sample());
         frame(&mut ql, &g);
         assert_eq!((middle_text(&ql).as_str(), tip(&ql)), ("https://example.test/navod", None));
+    }
+
+    /// The news that a file is another one comes to Quick Look and to the pane of every window.
+    #[test]
+    fn a_changed_file_is_read_again_wherever_it_is_shown() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let f = std::env::temp_dir().join(format!("fm-ql-news-{}.txt", std::process::id()));
+        std::fs::write(&f, "old").unwrap();
+        let e = Entry { size: 3, ..crate::app::tests::test_entry("a.txt") };
+        let mut apps = [(); 2].map(|_| Box::new(App::new(crate::app::Loc::Computer)));
+        for a in &mut apps {
+            a.offscreen = true;
+            crate::win::stand_in(a);
+            a.pane.show(&f, &e);
+        }
+        let mut ql = Box::new(Ql::new(apps[0].hwnd, Gfx::new().unwrap(), e.clone(), apps[0].theme.clone()));
+        ql.view.show(&f, &e);
+        QL.with(|q| *q.borrow_mut() = Some(ql));
+        let shown = || {
+            let mut all = vec![with_ql(|ql| ql.view.flow.words(9)).unwrap()];
+            crate::win::for_each_app(|a| all.push(a.pane.flow.words(9)));
+            all
+        };
+        let says = |word: &str| assert!(shown().len() == 3 && shown().iter().all(|t| t.contains(word)), "{word}: {:?}", shown());
+        says("old");
+        std::fs::write(&f, "new").unwrap();
+        crate::preview::changed(&[&*f.with_extension("jpg")].into());
+        crate::preview::tests::deliver();
+        says("old");
+        crate::preview::changed(&[&*f].into());
+        crate::preview::tests::deliver();
+        says("new");
+        QL.with(|q| q.borrow_mut().take());
+        std::fs::remove_file(&f).unwrap();
     }
 
     #[test]
