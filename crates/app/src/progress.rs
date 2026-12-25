@@ -705,8 +705,11 @@ pub fn ready(kind: Kind, items: &[Item]) {
     let mut before = op.earlier();
     before.retain(|o| takes_from(&plan, &o.lock().plan));
     op.change(|s| {
-        // Of fm's own work this is a part: it goes on reading its files.
-        if s.own.is_none() {
+        // Of fm's own work this is a part: it goes on reading its files. So does an undo that has
+        // pictures to turn back, too.
+        if op.back.is_some() && s.plan.kind.is_none() && !s.plan.sources.is_empty() {
+            s.plan.sources.extend(plan.sources);
+        } else if s.own.is_none() {
             s.plan = plan;
             s.place = place;
         }

@@ -516,6 +516,23 @@ fn others_know_which_pictures_are_worked_with() {
     }
 }
 
+/// The way back and the way forth read them too, also after the engine has had its part of the step.
+#[test]
+fn others_know_which_pictures_are_turned_back() {
+    let mut b = Bench::new("pic-plan-back");
+    let p = b.put("a.jpg", &jpeg(Some(1), 40, 24));
+    b.put("b.bmp", &a_bmp());
+    run(&mut b, &["a.jpg", "b.bmp"], C_TURN_RIGHT);
+    for back in [true, false] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::progress::hook_next(move |o| tx.send(o.sources()).unwrap());
+        let note = if back { b.undo() } else { b.redo() };
+        assert!(note.ends_with(": otočení 2 obrázků"), "{note}");
+        let told: Vec<_> = rx.try_iter().collect();
+        assert!(!told.is_empty() && told.iter().all(|s| s.contains(&p)), "{back}: {told:?}");
+    }
+}
+
 /// So what takes them away (the Bin, duplicates, a move) waits until they are done, and a copy that runs
 /// beside does not.
 #[test]
