@@ -31,10 +31,11 @@ pub type Stamp = (u64, SystemTime);
 
 /// The time for a file that fm has changed: later than the one it had, and an even second, which every
 /// file system keeps as it is. (FAT counts in two seconds and rounds up, so there too the time is
-/// another one when somebody else writes to the file right after.)
+/// another one when somebody else writes to the file right after.) Where the old time is not past yet,
+/// it is so much later that a comparison of folders, which allows for FAT, sees a newer file too.
 pub fn time_after(was: SystemTime) -> SystemTime {
     let even = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 2 * 2);
-    UNIX_EPOCH + Duration::from_secs(even(SystemTime::now()).max(even(was) + 2))
+    UNIX_EPOCH + Duration::from_secs(even(SystemTime::now()).max(even(was) + 6))
 }
 
 /// Where a link leads; any other path stays as it is.
@@ -697,7 +698,7 @@ pub(crate) mod tests {
         // Turned twice within a moment, and one whose clock was wrong.
         let later = time_after(t);
         assert!(even(later) && later > t);
-        assert_eq!([time_after(of(9e9)), time_after(of(9e9 + 1.5))], [of(9e9 + 2.0); 2]);
+        assert_eq!([time_after(of(9e9)), time_after(of(9e9 + 1.5))], [of(9e9 + 6.0); 2]);
     }
 
     #[test]

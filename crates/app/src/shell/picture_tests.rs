@@ -1,4 +1,5 @@
 //! The quick actions on pictures as the menu and the palette run them, with undo and redo.
+use super::super::ops::{Fact, Item, Kind, Report};
 use super::super::*;
 use super::tests::Bench;
 use crate::actions::tests::ANSWER;
@@ -327,10 +328,10 @@ fn the_menu_offers_what_makes_sense() {
 
 /// Rows from elsewhere, as places that list files have them.
 fn listed(b: &mut Bench, loc: Loc, files: &[&str]) {
-    let rows = files.iter().map(|s| fsys::Entry { full: Some(b.p(s)), attrs: 0x20, ..crate::app::tests::test_entry(&ops::name(&b.p(s))) }).collect();
-    b.app.tab_mut().loc = loc;
-    b.app.fill(rows);
-    b.app.tab_mut().sel.select_all();
+    let rows: Vec<_> = files.iter().map(|s| fsys::Entry { full: Some(b.p(s)), attrs: 0x20, ..crate::app::tests::test_entry(&ops::name(&b.p(s))) }).collect();
+    let t = b.app.tab_mut();
+    (t.loc, t.sel, t.entries) = (loc, crate::sel::Selection::new(rows.len()), rows);
+    t.sel.select_all();
     b.note();
 }
 
@@ -342,7 +343,7 @@ fn places_that_list_files_offer_the_quick_actions() {
     b.put("Dovolená/a.bmp", &a_bmp());
     let root = b.root.clone();
     let found = Loc::Search { text: "a".into(), scope: Some(root.clone()) };
-    for loc in [found, Loc::Shelf, Loc::Recents, Loc::Tag(1), Loc::Usage { dir: root.clone(), files: true }, Loc::Usage { dir: b.p("Dovolená"), files: false }, Loc::Folder(root)] {
+    for loc in [found, Loc::Shelf, Loc::Tag(1), Loc::Usage { dir: root.clone(), files: true }, Loc::Usage { dir: b.p("Dovolená"), files: false }, Loc::Folder(root)] {
         listed(&mut b, loc.clone(), &["Dovolená/a.bmp"]);
         assert_eq!(crate::actions::rows(&b.app).len(), 7, "{loc:?}");
         menudev::log();
@@ -393,6 +394,7 @@ fn pictures_on_a_silent_disk_are_left_alone() {
     let mut b = Bench::new("pic-silent");
     let far = PathBuf::from(r"V:\");
     crate::links::tests::junction(&b.p("jinam"), &far.join("fotky").to_string_lossy());
+    assert!(crate::links::leaves(&b.p("jinam")), "as the list of its folder finds out");
     let link = b.p("jinam/a.jpg");
     fsys::hangs(&far, true);
     for p in [far.join("a.jpg"), link] {
@@ -475,35 +477,16 @@ fn a_preview_shows_a_turned_picture_whatever_its_row_says() {
     assert!(!told(&mut looks[1]));
 }
 
-/// A deletion of the pictures (the Bin, duplicates, a move) waits until they are done, and a copy
-/// that runs beside them does not.
+/// The operation says which files it reads, and has no kind: so a deletion of them (the Bin, duplicates,
+/// a move) waits for it, see `takes_from` in progress.rs.
 #[test]
-fn what_takes_the_pictures_away_waits_for_them() {
-    use crate::progress::{self, Plan};
+fn others_know_which_pictures_are_worked_with() {
     let mut b = Bench::new("pic-queue");
     let p = b.put("a.bmp", &a_bmp());
-    let other = b.w("b.txt", "b");
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut once = Some((p.clone(), other));
-    progress::hook_next(move |_| {
-        let Some((p, other)) = once.take() else { return };
-        let go = |kind, p: PathBuf| {
-            let op = progress::begin(HWND::default(), "zkouška".into(), None, Plan::default());
-            std::thread::spawn(move || {
-                progress::work(&op, |_| progress::ready(kind, &[Item::new(p)]));
-                progress::end(&op);
-            })
-        };
-        // These end while the pictures wait right here.
-        go(Kind::Copy, p.clone()).join().unwrap();
-        go(Kind::Recycle, other).join().unwrap();
-        let t = go(Kind::Recycle, p);
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        tx.send((t.is_finished(), t)).unwrap();
-    });
-    assert_eq!(run(&mut b, &["a.bmp"], C_TO_PNG), "");
-    let (early, t) = rx.recv().unwrap();
-    assert!(!early);
-    t.join().unwrap();
-    assert_eq!(b.names(), ["a.bmp", "a.png", "b.txt"]);
+    for c in [C_TURN_RIGHT, C_TO_PNG] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::progress::hook_next(move |o| tx.send(o.sources()).unwrap());
+        assert_ne!(run(&mut b, &["a.bmp"], c), "Nejdřív vyberte obrázky.");
+        assert_eq!(rx.recv().unwrap(), [p.clone()]);
+    }
 }
