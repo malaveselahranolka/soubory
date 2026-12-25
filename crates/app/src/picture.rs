@@ -243,7 +243,7 @@ pub fn made_of(path: &Path, job: &Job) -> Result<New, No> {
         };
         let one_pixel = if clear { 4 } else { 3 } * one;
         let _alone = alone(w as usize * h as usize * one_pixel);
-        let (mut src, colours) = coloured(&wic, &frame, &kind)?;
+        let (mut src, colours) = coloured(&wic, &frame, &straight, one)?;
         if let Some((w, h)) = to {
             let scaler = wic.CreateBitmapScaler()?;
             scaler.Initialize(&converted(&wic, &src, if clear { &multiplied } else { &opaque })?, w, h, WICBitmapInterpolationModeHighQualityCubic)?;
@@ -332,8 +332,9 @@ fn converted(wic: &IWICImagingFactory, src: &IWICBitmapSource, to: &GUID) -> win
 }
 
 /// The picture with the colour profile a new file can have. One for ink or for greys does not fit
-/// the pixels written there: their colours are worked out for a screen (sRGB).
-fn coloured(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, kind: &IWICPixelFormatInfo2) -> windows::core::Result<(IWICBitmapSource, Option<IWICColorContext>)> {
+/// the pixels written there: their colours are worked out for a screen (sRGB), as `straight` pixels
+/// with `one` byte in a channel or two.
+fn coloured(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, straight: &GUID, one: usize) -> Result<(IWICBitmapSource, Option<IWICColorContext>), No> {
     unsafe {
         let src: IWICBitmapSource = frame.cast()?;
         let mut n = 0;
@@ -348,25 +349,35 @@ fn coloured(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, kind: &IWIC
             let _ = c.GetProfileBytes(&mut [], &mut n);
             let mut b = png::zeroes(n as usize)?;
             c.GetProfileBytes(&mut b, &mut n).ok()?;
-            Some(b.get(16..20)? == b"RGB ")
+            <[u8; 4]>::try_from(b.get(16..20)?).ok()
         };
         for c in all.into_iter().flatten() {
-            let foreign = if c.GetType()? == WICColorContextProfile {
-                match space(&c) {
-                    Some(true) if kind.GetChannelCount()? != 1 => return Ok((src, Some(c))),
-                    Some(_) => true,
-                    None => false,
-                }
-            } else {
+            let kind = c.GetType()?;
+            let said = if kind == WICColorContextProfile { space(&c) } else { None };
+            let from = match said.as_ref() {
+                Some(b"RGB ") => return Ok((src, Some(c))),
+                Some(b"GRAY") => converted(wic, &src, if one == 2 { &GUID_WICPixelFormat16bppGray } else { &GUID_WICPixelFormat8bppGray })?,
+                Some(_) => src.clone(),
                 // Adobe RGB is told by a number.
-                c.GetType()? == WICColorContextExifColorSpace && c.GetExifColorSpace()? == 2
+                None if kind == WICColorContextExifColorSpace && c.GetExifColorSpace()? == 2 => converted(wic, &src, straight)?,
+                None => continue,
             };
-            if foreign {
-                let (srgb, t) = (wic.CreateColorContext()?, wic.CreateColorTransformer()?);
-                srgb.InitializeFromExifColorSpace(1)?;
-                if t.Initialize(&src, &c, &srgb, &GUID_WICPixelFormat24bppBGR).is_ok() {
-                    return Ok((t.cast()?, None));
-                }
+            let (srgb, t) = (wic.CreateColorContext()?, wic.CreateColorTransformer()?);
+            srgb.InitializeFromExifColorSpace(1)?;
+            if t.Initialize(&from, &c, &srgb, straight).is_err() {
+                continue;
+            }
+            if said.as_ref() != Some(b"GRAY") {
+                return Ok((t.cast()?, None));
+            }
+            // Windows reads greys that can be seen through as colours, and as greys they have lost that.
+            // (And some colours only say that they are greys.)
+            let (was, mut px) = (pixels(&converted(wic, &src, straight)?, 4 * one)?, pixels(&t.cast()?, 4 * one)?);
+            if was.chunks_exact(4 * one).all(|p| p[..2 * one] == p[one..3 * one]) {
+                px.chunks_exact_mut(4 * one).zip(was.chunks_exact(4 * one)).for_each(|(p, was)| p[3 * one..].copy_from_slice(&was[3 * one..]));
+                let (mut w, mut h) = (0, 0);
+                src.GetSize(&mut w, &mut h)?;
+                return Ok((wic.CreateBitmapFromMemory(w, h, straight, w * 4 * one as u32, &px)?.cast()?, None));
             }
         }
         Ok((src, None))
@@ -1102,61 +1113,41 @@ pub(crate) mod tests {
         [&head[..], &table, &data].concat()
     }
 
+    /// Greys and pictures with a palette have one number in a pixel, and Windows reads greys that can be
+    /// seen through as colours. None of them loses the tones, the bits or what can be seen through.
     #[test]
-    fn experiment_colours() {
+    fn greys_and_palettes_keep_what_they_are() {
         com();
-        let grey = grey_profile();
-        let zipped = |icc: &[u8]| png::tests::block(b"iCCP", &[b"p\0\0", &miniz_oxide::deflate::compress_to_vec_zlib(icc, 6)[..]].concat());
-        let rgb = std::fs::read(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\spool\drivers\color\sRGB Color Space Profile.icm")).unwrap();
-        let s = |bits| png::Size { w: 16, h: 8, bits };
-        let same = |b: &[u8]| (0..128).flat_map(|_| b.to_vec()).collect::<Vec<u8>>();
-        let palette = [zipped(&rgb), png::tests::block(b"PLTE", &[0, 0, 0, 10, 128, 200]), png::tests::block(b"tRNS", &[0, 128])].concat();
-        let files = [
-            ("grey8", png::tests::file(s(8), 8, 0, &same(&[128]), &zipped(&grey), &[])),
-            ("grey16", png::tests::file(s(16), 16, 0, &same(&[128, 77]), &zipped(&grey), &[])),
-            ("grey8a", png::tests::file(s(16), 8, 4, &same(&[128, 100]), &zipped(&grey), &[])),
-            ("grey16a", png::tests::file(s(32), 16, 4, &same(&[128, 77, 100, 33]), &zipped(&grey), &[])),
-            ("palette", png::tests::file(s(8), 8, 3, &same(&[1]), &palette, &[])),
-            ("rgb8a", png::tests::file(s(32), 8, 6, &same(&[10, 128, 200, 100]), &zipped(&rgb), &[])),
-        ];
-        let layouts = [("8Gray", GUID_WICPixelFormat8bppGray), ("16Gray", GUID_WICPixelFormat16bppGray), ("24BGR", GUID_WICPixelFormat24bppBGR), ("32BGR", GUID_WICPixelFormat32bppBGR), ("32BGRA", GUID_WICPixelFormat32bppBGRA), ("32PBGRA", GUID_WICPixelFormat32bppPBGRA), ("48RGB", GUID_WICPixelFormat48bppRGB), ("64RGBA", GUID_WICPixelFormat64bppRGBA), ("8Indexed", GUID_WICPixelFormat8bppIndexed)];
-        let name = |g: GUID| layouts.iter().find(|l| l.1 == g).map_or(format!("{g:?}"), |l| l.0.into());
-        unsafe {
-            let wic = factory().unwrap();
-            for (what, f) in &files {
-                let (_, frame) = first_frame(&wic, f).unwrap();
-                let mut n = 0;
-                let _ = frame.GetColorContexts(&mut [], &mut n);
-                let mut all: Vec<_> = (0..n).map(|_| Some(wic.CreateColorContext().unwrap())).collect();
-                let got = frame.GetColorContexts(&mut all, &mut n);
-                println!("== {what}: {} contexts {n} {got:?}", name(frame.GetPixelFormat().unwrap()));
-                let out = made_of_px(f);
-                println!("   now: {out}");
-                let Some(Some(c)) = all.first() else { continue };
-                let srgb = wic.CreateColorContext().unwrap();
-                srgb.InitializeFromExifColorSpace(1).unwrap();
-                for (from, src) in std::iter::once(("as is", Ok(frame.cast::<IWICBitmapSource>().unwrap()))).chain(layouts.iter().take(8).map(|l| (l.0, converted(&wic, &frame.cast().unwrap(), &l.1)))) {
-                    let Ok(src) = src else { println!("   {from}: no conversion"); continue };
-                    let mut line = String::new();
-                    for (to, layout) in &layouts[2..8] {
-                        let t = wic.CreateColorTransformer().unwrap();
-                        let r = t.Initialize(&src, c, &srgb, layout);
-                        let mut px = [0u8; 16 * 8];
-                        let r = r.and_then(|_| t.CopyPixels(&WICRect { X: 0, Y: 0, Width: 1, Height: 1 }, 16, &mut px));
-                        line += &format!(" {to}={}", r.map_or_else(|e| format!("{:x}", e.code().0), |_| format!("{:?}", &px[..8])));
-                    }
-                    println!("   {from}:{line}");
-                }
+        let d = Dir::new("greys");
+        let icc = |icc: &[u8]| png::tests::block(b"iCCP", &[b"p\0\0", &miniz_oxide::deflate::compress_to_vec_zlib(icc, 6)[..]].concat());
+        let grey = icc(&grey_profile());
+        let rgb = icc(&std::fs::read(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\spool\drivers\color\sRGB Color Space Profile.icm")).unwrap());
+        let palette = [&rgb[..], &png::tests::block(b"PLTE", &[0, 0, 0, 10, 128, 200]), &png::tests::block(b"tRNS", &[0, 128])].concat();
+        let has_profile = |b: &[u8]| b.windows(4).any(|w| w == b"iCCP");
+        // Half the light is 188 on a screen.
+        let near = |px: &[u8], want: [u8; 4]| px.chunks_exact(4).all(|p| p.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 2));
+        for (what, bits, depth, colour, one, extra, want, profile) in [
+            ("grey", 8, 8, 0, &[128][..], &grey, [188, 188, 188, 255], false),
+            ("four greys", 2, 2, 0, &[0b01010101], &grey, [156, 156, 156, 255], false),
+            ("clear grey", 16, 8, 4, &[128, 100], &grey, [188, 188, 188, 100], false),
+            ("deep clear grey", 32, 16, 4, &[128, 128, 100, 100], &grey, [188, 188, 188, 100], false),
+            ("palette", 8, 8, 3, &[1], &palette, [200, 128, 10, 128], true),
+            ("colours that say they are greys", 24, 8, 2, &[10, 128, 200], &grey, [200, 128, 10, 255], false),
+        ] {
+            let s = png::Size { w: 16, h: 8, bits };
+            let p = d.file("a.png", &png::tests::file(s, depth, colour, &one.repeat(s.bytes() / one.len()), extra, &[]));
+            for side in [None, Some(8)] {
+                let new = made_of(&p, &Job { side, format: Some(Format::Png), ..Default::default() }).unwrap();
+                let got = raw(&new.bytes, GUID_WICPixelFormat32bppBGRA, 4);
+                assert!(near(&got, want) && has_profile(&new.bytes) == profile, "{what} {side:?}: {:?}, profile {}", &got[..4], has_profile(&new.bytes));
             }
         }
-    }
-
-    fn made_of_px(f: &[u8]) -> String {
-        let d = Dir::new("exp");
-        match made_of(&d.file("a", f), &Job { format: Some(Format::Png), ..Default::default() }) {
-            Ok(n) => format!("depth {} colour {} px {:?} iccp {}", n.bytes[24], n.bytes[25], &raw(&n.bytes, GUID_WICPixelFormat64bppRGBA, 8)[..8], n.bytes.windows(4).any(|w| w == b"iCCP")),
-            Err(e) => format!("{e:?}"),
-        }
+        // 1024 greys that differ in what the first eight bits do not say.
+        let s = png::Size { w: 64, h: 16, bits: 16 };
+        let px: Vec<u8> = (0..1024u16).flat_map(|v| (30_000 + 8 * v).to_be_bytes()).collect();
+        let new = made_of(&d.file("a.png", &png::tests::file(s, 16, 0, &px, &grey, &[])), &Job { format: Some(Format::Png), ..Default::default() }).unwrap();
+        let greens: std::collections::BTreeSet<[u8; 2]> = raw(&new.bytes, GUID_WICPixelFormat48bppRGB, 6).chunks_exact(6).map(|p| [p[2], p[3]]).collect();
+        assert!(greens.len() > 1000, "{} greys are left", greens.len());
     }
 
     #[test]

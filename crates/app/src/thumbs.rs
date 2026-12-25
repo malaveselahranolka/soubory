@@ -289,16 +289,6 @@ pub fn forget(paths: &HashSet<&std::path::Path>) {
     });
 }
 
-#[cfg(test)]
-fn forget_one(path: &std::path::Path) {
-    S.with(|s| {
-        let mut s = s.borrow_mut();
-        let old: Vec<Key> = s.slots.keys().filter(|k| k.path == path).cloned().collect();
-        old.iter().for_each(|k| s.take(k));
-        s.stuck.retain(|k| k.0 != path);
-    });
-}
-
 /// A window closed or lost its device: its bitmaps, by its device context.
 pub fn forget_dc(dc: usize) {
     S.with(|s| s.borrow_mut().bitmaps.retain(|k, _| k.0 != dc));
@@ -445,19 +435,6 @@ mod tests {
         forget(&HashSet::from([std::path::Path::new("turned"), std::path::Path::new("nowhere")]));
         assert_eq!(held(), (100, 100, 1));
         S.with(|s| assert_eq!(s.borrow().stuck, HashSet::from([("other".into(), 1)])));
-    }
-
-    #[test]
-    fn experiment_forget() {
-        let name = |i: usize| format!(r"C:\Users\nekdo\Pictures\Dovolena\IMG_{i:05}.jpg");
-        S.with(|s| (0..4096).for_each(|i| s.borrow_mut().put(key(&name(i), 64), Slot::Failed)));
-        let paths: Vec<PathBuf> = (0..5000).map(|i| name(i + 4096).into()).collect();
-        let t = std::time::Instant::now();
-        paths.iter().take(500).for_each(|p| forget_one(p));
-        println!("one by one, 500 of 5000: {:?}", t.elapsed());
-        let t = std::time::Instant::now();
-        forget(&paths.iter().map(|p| &**p).collect());
-        println!("all at once: {:?}", t.elapsed());
     }
 
     #[test]

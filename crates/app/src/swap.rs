@@ -273,7 +273,6 @@ fn take_name(from: &Path, to: &Path) -> io::Result<()> {
     const REPLACE_IF_EXISTS: u32 = 1;
     const POSIX_SEMANTICS: u32 = 2;
     const HEAD: usize = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-    step("at once")?;
     let f = OpenOptions::new().access_mode(DELETE.0 | SYNCHRONIZE.0).open(from)?;
     let mut name = wide_path(to);
     name.pop();
