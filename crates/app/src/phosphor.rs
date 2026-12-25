@@ -65,6 +65,7 @@ pub enum Ico {
     ArrowCounterClockwise,
     ArrowClockwise,
     Crop,
+    Compass,
 }
 
 /// Bold reads at 16 px on a 100 % screen; Fill marks the selected place.
@@ -75,7 +76,7 @@ pub enum Weight {
 }
 
 impl Ico {
-    pub const ALL: [Ico; 61] = [Ico::ClockCounterClockwise, Ico::House, Ico::Monitor, Ico::FileText, Ico::DownloadSimple, Ico::Image, Ico::MusicNotes, Ico::FilmStrip, Ico::Cloud, Ico::HardDrive, Ico::HardDrives, Ico::Usb, Ico::Network, Ico::DesktopTower, Ico::Folder, Ico::Eject, Ico::Trash, Ico::FileMagnifyingGlass, Ico::SidebarSimple, Ico::ArrowLeft, Ico::ArrowRight, Ico::ArrowUp, Ico::DotsThree, Ico::MagnifyingGlass, Ico::SquaresFour, Ico::ListBullets, Ico::Columns, Ico::Slideshow, Ico::CaretUp, Ico::CaretDown, Ico::CaretRight, Ico::Plus, Ico::X, Ico::PushPin, Ico::Warning, Ico::FolderOpen, Ico::Check, Ico::File, Ico::FileZip, Ico::FileImage, Ico::FileAudio, Ico::FileVideo, Ico::FileCode, Ico::Disc, Ico::TextAlignLeft, Ico::Hash, Ico::Article, Ico::Archive, Ico::Table, Ico::PresentationChart, Ico::TextAa, Ico::BracketsCurly, Ico::Code, Ico::Play, Ico::Pause, Ico::SpeakerHigh, Ico::SpeakerX, Ico::Minus, Ico::ArrowCounterClockwise, Ico::ArrowClockwise, Ico::Crop];
+    pub const ALL: [Ico; 62] = [Ico::ClockCounterClockwise, Ico::House, Ico::Monitor, Ico::FileText, Ico::DownloadSimple, Ico::Image, Ico::MusicNotes, Ico::FilmStrip, Ico::Cloud, Ico::HardDrive, Ico::HardDrives, Ico::Usb, Ico::Network, Ico::DesktopTower, Ico::Folder, Ico::Eject, Ico::Trash, Ico::FileMagnifyingGlass, Ico::SidebarSimple, Ico::ArrowLeft, Ico::ArrowRight, Ico::ArrowUp, Ico::DotsThree, Ico::MagnifyingGlass, Ico::SquaresFour, Ico::ListBullets, Ico::Columns, Ico::Slideshow, Ico::CaretUp, Ico::CaretDown, Ico::CaretRight, Ico::Plus, Ico::X, Ico::PushPin, Ico::Warning, Ico::FolderOpen, Ico::Check, Ico::File, Ico::FileZip, Ico::FileImage, Ico::FileAudio, Ico::FileVideo, Ico::FileCode, Ico::Disc, Ico::TextAlignLeft, Ico::Hash, Ico::Article, Ico::Archive, Ico::Table, Ico::PresentationChart, Ico::TextAa, Ico::BracketsCurly, Ico::Code, Ico::Play, Ico::Pause, Ico::SpeakerHigh, Ico::SpeakerX, Ico::Minus, Ico::ArrowCounterClockwise, Ico::ArrowClockwise, Ico::Crop, Ico::Compass];
 
     pub fn path(self, w: Weight) -> &'static str {
         match (self, w) {
@@ -201,6 +202,8 @@ impl Ico {
             (Ico::ArrowClockwise, Weight::Fill) => "M240,56v48a8,8,0,0,1-8,8H184a8,8,0,0,1-5.66-13.66l17-17-10.55-9.65-.25-.24a80,80,0,1,0-1.67,114.78,8,8,0,1,1,11,11.63A95.44,95.44,0,0,1,128,224h-1.32A96,96,0,1,1,195.75,60l10.93,10L226.34,50.3A8,8,0,0,1,240,56Z",
             (Ico::Crop, Weight::Bold) => "M244,192a12,12,0,0,1-12,12H204v28a12,12,0,0,1-24,0V204H64a12,12,0,0,1-12-12V76H24a12,12,0,0,1,0-24H52V24a12,12,0,0,1,24,0V180H232A12,12,0,0,1,244,192ZM104,76h76v76a12,12,0,0,0,24,0V64a12,12,0,0,0-12-12H104a12,12,0,0,0,0,24Z",
             (Ico::Crop, Weight::Fill) => "M208,32H48A16,16,0,0,0,32,48V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V48A16,16,0,0,0,208,32ZM120,80h48a8,8,0,0,1,8,8v48a8,8,0,0,1-16,0V96H120a8,8,0,0,1,0-16Zm72,96H176v16a8,8,0,0,1-16,0V176H88a8,8,0,0,1-8-8V96H64a8,8,0,0,1,0-16H80V64a8,8,0,0,1,16,0v96h96a8,8,0,0,1,0,16Z",
+            (Ico::Compass, Weight::Bold) => "M128,20A108,108,0,1,0,236,128,108.12,108.12,0,0,0,128,20Zm0,192a84,84,0,1,1,84-84A84.09,84.09,0,0,1,128,212ZM163.27,77l-56,24a12,12,0,0,0-6.3,6.3l-24,56A12,12,0,0,0,92.73,179l56-24a12,12,0,0,0,6.3-6.3l24-56A12,12,0,0,0,163.27,77Zm-28.41,57.89-24,10.29,10.29-24,24-10.29Z",
+            (Ico::Compass, Weight::Fill) => "M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm51.58,57.79-32,64a4.08,4.08,0,0,1-1.79,1.79l-64,32a4,4,0,0,1-5.37-5.37l32-64a4.08,4.08,0,0,1,1.79-1.79l64-32A4,4,0,0,1,179.58,81.79Z",
         }
     }
 }

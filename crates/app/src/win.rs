@@ -890,7 +890,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             app.pick = Some(p);
         }
         // App::new built the sidebar and the theme from default prefs.
-        if !app.prefs.favorites.is_empty() || !app.prefs.saved.is_empty() || !app.prefs.side_hidden.is_empty() || app.prefs.side_tree {
+        if !app.prefs.favorites.is_empty() || !app.prefs.saved.is_empty() || !app.prefs.side_hidden.is_empty() || app.prefs.side_tree || app.prefs.start == "overview" {
             crate::sidebar::rebuild(&mut app);
         }
         if app.prefs.style != Default::default() {

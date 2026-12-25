@@ -125,8 +125,10 @@ fn default_loc() -> Loc {
 }
 
 /// The start places offered by name; any other `start` is a folder's path.
-pub const STARTS: [(&str, &str); 7] = [
+/// "home" (and nothing) means the user's own folder, from before there was „Domů“: that is "overview".
+pub const STARTS: [(&str, &str); 8] = [
     ("home", "Domovská složka"),
+    ("overview", "Domů (složky, jednotky a nedávné)"),
     ("computer", "Tento počítač"),
     ("recents", "Nedávné"),
     ("desktop", "Plocha"),
@@ -140,6 +142,7 @@ pub fn start_loc(start: &str) -> Loc {
     let known = |id| crate::fsys::known_place(id).map(Loc::Folder);
     let home = || known(&FOLDERID_Profile).unwrap_or(Loc::Computer);
     match start {
+        "overview" => Loc::Home,
         "computer" => Loc::Computer,
         "recents" => Loc::Recents,
         "desktop" => known(&FOLDERID_Desktop).unwrap_or_else(home),

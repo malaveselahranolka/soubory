@@ -2123,7 +2123,8 @@ pub(crate) mod tests {
                 assert!(!all.contains(&loc) && !matches!(loc, Loc::Duplicates(_)), "{name}");
             }
         }
-        assert!(crate::target::STARTS.iter().all(|s| !all.contains(&crate::target::start_loc(s.0))));
+        // Only „Domů“ can be where fm starts, and only for who asks for it.
+        assert_eq!(crate::target::STARTS.iter().filter(|s| all.contains(&crate::target::start_loc(s.0))).map(|s| s.0).collect::<Vec<_>>(), ["overview"]);
         assert!(!crate::sidebar::build(&Default::default()).iter().any(|r| matches!(r, crate::sidebar::Row::Item { loc, .. } if all.contains(loc))));
     }
 

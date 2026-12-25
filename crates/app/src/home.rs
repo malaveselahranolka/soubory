@@ -412,6 +412,33 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Files, and whatever is selected together, have the items' menu without what changes them.
+    #[test]
+    fn files_and_mixed_selections_have_the_items_menu() {
+        let (root, dirs, files) = made("mixed", &["a", "b"], &["1.zip", "2.txt"]);
+        let mut app = page(&dirs, &files);
+        crate::panes::open(&mut app, Loc::Folder(root.clone()));
+        crate::panes::activate(&mut app);
+        for picked in [&["1.zip"][..], &["1.zip", "2.txt"], &["a", "2.txt"], &["a", "b"], &["a", "Data (Q:)", "2.txt"]] {
+            select(&mut app, picked[0]);
+            for n in &picked[1..] {
+                let i = names(&app).iter().position(|m| m == n).unwrap();
+                app.tab_mut().sel.toggle(i);
+            }
+            crate::shell::menudev::log();
+            crate::shell::item_menu(&mut app, Default::default());
+            let log = crate::shell::menudev::log();
+            let has = |s: &&str| log.lines().any(|l| l.strip_prefix(*s).is_some_and(|r| r.starts_with(" | ") || r.starts_with(" [")));
+            let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše", "Duplikovat"];
+            assert_eq!(changes.iter().filter(|s| has(s)).count(), 0, "{picked:?}\n{log}");
+            assert!(["Otevřít", "Kopírovat cestu", "Vlastnosti"].iter().all(|s| has(s)), "{picked:?}\n{log}");
+            // A drive is neither copied nor put aside, as in "Tento počítač".
+            assert_eq!([has(&"Kopírovat"), has(&"Odložit na poličku")], [!picked.contains(&"Data (Q:)"); 2], "{picked:?}\n{log}");
+            assert_eq!(has(&"Otevřít umístění souboru"), picked.len() == 1, "{picked:?}\n{log}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A second click on what is selected would rename elsewhere. Nobody asked for it here, so there
     /// is nothing to be refused.
     #[test]
@@ -455,6 +482,23 @@ pub(crate) mod tests {
         app.tab_mut().sel.select_all();
         assert_eq!(side_row(&app), None);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Its row stands on top of the sidebar for who starts there, at once in every window; "home" and
+    /// nothing stay the user's own folder.
+    #[test]
+    fn where_fm_starts() {
+        use crate::target::start_loc;
+        let own = start_loc("");
+        assert!(matches!(own, Loc::Folder(_)) && start_loc("home") == own && start_loc("overview") == Loc::Home);
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        let on_top = |app: &App| matches!(app.side_rows.first(), Some(Row::Item { label, loc: Loc::Home, ico: Ico::Compass, .. }) if label == "Domů");
+        assert!(!on_top(&app));
+        for (start, there) in [("overview", true), ("home", false), ("overview", true), ("computer", false)] {
+            crate::prefs::change(&mut app, |p| p.start = start.into());
+            assert_eq!((on_top(&app), app.side_rows.iter().filter(|r| matches!(r, Row::Item { loc: Loc::Home, .. })).count()), (there, there as usize), "{start}");
+        }
     }
 
     /// Two panes, the page on the right: a row opened from it in Columns, and what changed meanwhile

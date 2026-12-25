@@ -5,7 +5,7 @@
 //! --split D:\y --split-active left --split-view list --split-select 1
 //! --progress run:42,own:30,prepare,pause,wait,ask,windows,cancel,open]`
 //! `--usage C:\x [--usage-files]` or `--usage-demo folders|files|measuring`: what takes up space.
-//! `--path C:\x --place dup` (debug builds): a place not built yet, with the folder's rows. `--place home`: „Domů“.
+//! `--path C:\x --place dup` (debug builds): a place not built yet, with the folder's rows. `--place home [--favorite C:\x;D:\y]`: „Domů“.
 //! `--shelf 3;X:\a.txt [--place shelf]`: the first rows and this path are on the shelf; the place itself.
 //! `--quicklook file [--keys tab,ctrl+end] [--at 420,22]`: the inside of the Quick Look window instead.
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.
@@ -83,6 +83,12 @@ pub fn cli(args: &[String]) -> i32 {
         app.status_note = None;
     }
     if let Some(p) = arg(args, "--place").filter(|_| cfg!(debug_assertions)) {
+        if p == "home" {
+            // As who starts there has it.
+            app.prefs.start = "overview".into();
+            app.prefs.favorites = arg(args, "--favorite").unwrap_or_default().split(';').filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+            crate::sidebar::rebuild(&mut app);
+        }
         crate::win::dev::place(&mut app, p);
     }
     app.w = w;
