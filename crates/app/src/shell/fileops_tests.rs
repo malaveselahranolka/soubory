@@ -67,6 +67,12 @@ impl Bench {
         v.sort();
         v
     }
+    /// What is right in a folder.
+    pub(super) fn tree_names(&self, dir: &str) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.p(dir)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
     pub(super) fn note(&mut self) -> String {
         self.app.status_note.take().map(|n| n.text).unwrap_or_default()
     }
@@ -1180,6 +1186,46 @@ fn door_drag_out() {
         b.pick(&["a.txt"]);
         assert_eq!(crate::shell::drag_effects(&b.app), if loc == Loc::Shelf { all } else { DROPEFFECT_LINK });
     }
+}
+
+/// What a folder window of Windows makes of a drag from „Domů“, and of what Ctrl+C there gives it:
+/// a folder dragged out leaves only a shortcut, a file its copy, and nothing leaves its place.
+#[test]
+fn what_leaves_the_home_page_for_a_folder_of_windows() {
+    use windows::Win32::{Foundation::POINTL, System::SystemServices::MK_LBUTTON};
+    let (mut b, _) = doors_bench("out");
+    b.app = crate::home::tests::page(&[b.p("sub")], &[b.p("one/a.txt"), b.p("two/b.jpg")]);
+    let before = b.tree();
+    let there = |b: &Bench, dst: &str| b.tree_names(dst);
+    for (n, (picked, expected)) in [(&["sub"][..], &["sub"][..]), (&FILES, &FILES), (&["sub", "a.txt"], &["a.txt", "sub"])].into_iter().enumerate() {
+        b.pick(picked);
+        let (dragged, copied) = (b.p(&format!("dragged{n}")), b.p(&format!("copied{n}")));
+        [&dragged, &copied].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+        let effects = crate::shell::drag_effects(&b.app);
+        let data = || ids(&b.app.tab().selected_paths()).data_object(HWND::default()).unwrap();
+        unsafe {
+            let (to, mut e) = (folder_target(HWND::default(), &dragged).unwrap(), effects);
+            to.DragEnter(&data(), MK_LBUTTON, POINTL::default(), &mut e).unwrap();
+            assert!(effects.contains(e) && e.0 != 0, "{picked:?} {e:?}");
+            let mut e = effects;
+            to.Drop(&data(), MK_LBUTTON, POINTL::default(), &mut e).unwrap();
+            crate::shellns::put(&folder_target(HWND::default(), &copied).unwrap(), &data(), false).unwrap();
+        }
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        while there(&b, &format!("copied{n}")).len() < expected.len() || there(&b, &format!("dragged{n}")).len() < expected.len() {
+            assert!(Instant::now() < until, "{picked:?}: {:?}", b.tree());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(there(&b, &format!("copied{n}")), expected, "{picked:?}");
+        let linked = there(&b, &format!("dragged{n}"));
+        if effects == DROPEFFECT_LINK {
+            assert!(linked.len() == expected.len() && linked.iter().all(|f| f.ends_with(".lnk")), "{picked:?}: {linked:?}");
+        } else {
+            assert_eq!(linked, expected);
+        }
+        [&dragged, &copied].iter().for_each(|d| std::fs::remove_dir_all(d).unwrap());
+    }
+    assert_eq!(b.tree(), before);
 }
 
 /// Back in the left column after a look into a folder, the place is still itself.
