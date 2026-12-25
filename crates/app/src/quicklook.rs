@@ -29,6 +29,8 @@ const BAR_H: f32 = 44.0;
 const STRIP_H: f32 = 44.0;
 /// The next frame when the content is still being read (`load`).
 const TIMER_LOADING: usize = 1;
+/// The next try after a frame that did not reach the window.
+const TIMER_LOST: usize = 2;
 
 struct Ql {
     hwnd: HWND,
@@ -36,6 +38,8 @@ struct Ql {
     owner: HWND,
     gfx: Gfx,
     rt: Option<ID2D1HwndRenderTarget>,
+    /// A frame was on the window since it is open.
+    painted: bool,
     view: Preview,
     /// TIMER_LOADING is on: what is painted meanwhile may be over in a moment.
     quiet: bool,
@@ -128,7 +132,12 @@ fn open(app: &mut App) {
         OWNER.set(app.hwnd);
         QL.with(|q| *q.borrow_mut() = Some(ql));
         load(app, path, entry, index);
+        // Shown before its first frame the window is black and then white, until the message loop
+        // comes to it. The first frame takes long, for it makes a graphics device, and one drawn
+        // before the window is shown is lost: once to have the device, then at once for the eye.
+        with_ql(paint);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
     }
 }
 
@@ -145,7 +154,7 @@ impl Ql {
     fn new(hwnd: HWND, gfx: Gfx, entry: Entry, theme: Theme) -> Ql {
         let view = Preview::new(hwnd, false, 2560);
         let (path, index, size, scale) = (PathBuf::new(), (1, 1), (0.0, 0.0), 1.0);
-        Ql { hwnd, owner: HWND::default(), gfx, rt: None, view, quiet: false, path, entry, index, size, scale, hover: None, pressed: None, focus: None, theme, own: None }
+        Ql { hwnd, owner: HWND::default(), gfx, rt: None, painted: false, view, quiet: false, path, entry, index, size, scale, hover: None, pressed: None, focus: None, theme, own: None }
     }
 
     /// The frame in the theme's colours. The glass look brings its opaque tokens, not real glass:
@@ -539,7 +548,8 @@ fn press(p: Part) {
 
 // ---- window ------------------------------------------------------------------------------------------
 
-fn paint(ql: &mut Ql, theme: &Theme) {
+/// Whether the frame reached the window.
+fn paint(ql: &mut Ql) -> bool {
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(ql.hwnd, &mut rc);
@@ -548,16 +558,18 @@ fn paint(ql: &mut Ql, theme: &Theme) {
     if ql.rt.is_none() {
         ql.rt = ql.gfx.hwnd_target(ql.hwnd, pw, ph, ql.scale).ok();
     }
-    let Some(rt) = ql.rt.clone() else { return };
+    let Some(rt) = ql.rt.clone() else { return false };
     unsafe {
         let _ = rt.Resize(&windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: pw, height: ph });
     }
     ql.size = (pw as f32 / ql.scale, ph as f32 / ql.scale);
-    let gfx_ptr: *const Gfx = &ql.gfx;
-    let ok = unsafe { &*gfx_ptr }.frame_hwnd(&rt, ql.scale, |c| draw(ql, c, theme));
+    let (gfx_ptr, theme): (*const Gfx, _) = (&ql.gfx, ql.theme.clone());
+    let ok = unsafe { &*gfx_ptr }.frame_hwnd(&rt, ql.scale, |c| draw(ql, c, &theme));
     if !ok {
         ql.drop_target();
     }
+    // Direct2D drops a frame without an error while nothing can be seen (a locked computer).
+    ok && unsafe { rt.CheckWindowState() } & D2D1_WINDOW_STATE_OCCLUDED == D2D1_WINDOW_STATE_NONE
 }
 
 fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
@@ -739,20 +751,39 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(hwnd, &mut ps);
                 with_ql(|ql| {
-                    let theme = ql.theme.clone();
-                    paint(ql, &theme)
+                    if paint(ql) {
+                        ql.painted = true;
+                    } else {
+                        SetTimer(Some(hwnd), TIMER_LOST, 500, None);
+                    }
                 });
                 let _ = EndPaint(hwnd, &ps);
                 uia::after_paint(hwnd);
                 LRESULT(0)
             }
-            WM_ERASEBKGND => LRESULT(1),
+            // The content's ground until the first frame. After that never: a capture
+            // (PrintWindow) asks for it too, and would find nothing else.
+            WM_ERASEBKGND => {
+                with_ql(|ql| {
+                    if !ql.painted {
+                        let mut rc = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let b = CreateSolidBrush(crate::win::colorref(ql.theme.card));
+                        FillRect(HDC(w.0 as *mut _), &rc, b);
+                        let _ = DeleteObject(b.into());
+                    }
+                });
+                LRESULT(1)
+            }
             WM_SIZE => {
                 if w.0 == SIZE_MINIMIZED as usize {
                     with_ql(|ql| ql.view.pause());
                 }
                 with_ql(Ql::place_host);
                 let _ = InvalidateRect(Some(hwnd), None, false);
+                // At once: what a larger window uncovers is black until then, and while the mouse
+                // pulls at its edge a paint waits.
+                let _ = UpdateWindow(hwnd);
                 LRESULT(0)
             }
             WM_DPICHANGED => {
@@ -763,6 +794,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 });
                 let r = &*(l.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == TIMER_LOST => {
+                let _ = KillTimer(Some(hwnd), TIMER_LOST);
+                let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
             WM_TIMER if w.0 == TIMER_LOADING => {
@@ -954,6 +990,71 @@ mod tests {
         let _ = std::fs::remove_file(&out);
         assert_eq!((iw as f32, ih as f32), (w, h));
         px
+    }
+
+    /// A real window over the sample document, not shown.
+    fn window() -> HWND {
+        let class = w!("FmQuickLookTest");
+        let h = unsafe {
+            RegisterClassExW(&WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(wndproc), lpszClassName: class, ..Default::default() });
+            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, w!(""), WS_POPUP, 50, 50, 600, 400, None, None, None, None).unwrap()
+        };
+        let mut ql = Box::new(painted().0);
+        ql.hwnd = h;
+        QL.with(|q| *q.borrow_mut() = Some(ql));
+        h
+    }
+
+    /// The first frame comes with the message loop, which may take a while.
+    #[test]
+    fn before_its_first_frame_the_window_has_its_ground() {
+        let h = window();
+        let ground = with_ql(|ql| {
+            ql.theme = Theme::dark(&crate::theme::AccentPalette::default());
+            crate::win::colorref(ql.theme.card).0.swap_bytes() >> 8
+        });
+        let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+        let mut seen = 0;
+        for _ in 0..200 {
+            let (w, px) = crate::win::dev::picture(h);
+            seen = px[px.len() / 2 + w / 2] & 0xFF_FFFF;
+            if Some(seen) == ground {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        close();
+        assert_eq!(Some(seen), ground, "{seen:06x}");
+    }
+
+    /// Its target's window is gone, as after a lost device: nothing else would ask for a frame.
+    #[test]
+    fn a_frame_that_failed_is_drawn_again() {
+        let h = window();
+        let asked = with_ql(|ql| unsafe {
+            let other = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 50, 50, None, None, None, None).unwrap();
+            ql.rt = ql.gfx.hwnd_target(other, 50, 50, 1.0).ok();
+            let _ = DestroyWindow(other);
+        });
+        let wanted = || unsafe { GetUpdateRect(h, None, false).as_bool() };
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let _ = UpdateWindow(h);
+        }
+        assert!(asked.is_some() && !wanted());
+        let t = std::time::Instant::now();
+        let mut m = MSG::default();
+        while !wanted() && t.elapsed().as_secs() < 60 {
+            unsafe {
+                while !wanted() && PeekMessageW(&mut m, Some(h), 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let again = wanted();
+        close();
+        assert!(again);
     }
 
     /// The content had the focus, and another file without anything to focus came: no ring stays.
