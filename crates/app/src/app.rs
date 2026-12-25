@@ -1529,7 +1529,8 @@ impl App {
         } else {
             let t = self.tab_mut();
             t.by_rank &= !t.loc.has_rank();
-            self.sort_again();
+            // By these two the place sorts itself.
+            if matches!(key, SortKey::Ticked | SortKey::Advice) { self.reload(None) } else { self.sort_again() }
             crate::views::refresh_columns(self);
         }
         self.invalidate();
@@ -2116,8 +2117,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// Duplicates, the shelf and „Domů“ are not built yet; their answers are there, and nothing the
-    /// user does or an older file says leads to them.
+    /// The shelf and „Domů“ are not built yet; their answers are there, and nothing the user does or
+    /// an older file says leads to them. Nor does a name to duplicates.
     #[test]
     fn places_to_come_have_their_answers() {
         let root = PathBuf::from(r"X:\Fotky");
@@ -2137,7 +2138,7 @@ pub(crate) mod tests {
         assert_eq!(of(&|a| crate::session::place_text(&a.tab().loc)), ["folder\tX:\\Fotky", "shelf", "home"]);
         assert_eq!(of(&|a| crate::target::explorer_args(&a.tab().loc, Some(Path::new(r"X:\a.txt")))), [r#""X:\Fotky""#, r#"/select,"X:\a.txt""#, r#"/select,"X:\a.txt""#]);
         assert_eq!(of(&|a| format!("{:?} {:?} {}", a.tab().view, a.tab().group, a.tab().ranked())), ["List Given true", "List None true", "Tiles Given true"]);
-        assert_eq!(of(&|a| format!("{:?}", crate::columns::shown(a).iter().map(|c| c.0).take(2).collect::<Vec<_>>())), ["[Name, Location]"; 3]);
+        assert_eq!(of(&|a| format!("{:?}", crate::columns::shown(a).iter().map(|c| c.0).take(2).collect::<Vec<_>>())), ["[Name, Ticked]", "[Name, Location]", "[Name, Location]"]);
         for name in ["Polička", "Domů", "shelf", "home", "Duplicity", "Duplicity: Fotky"] {
             if let crate::address::Found::Place(crate::target::Target::Open { loc, .. }) = crate::address::resolve(name, None) {
                 assert!(!all.contains(&loc) && !matches!(loc, Loc::Duplicates(_)), "{name}");

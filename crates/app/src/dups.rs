@@ -154,7 +154,9 @@ fn set_ticks(class: &Class, ticks: &mut HashSet<PathBuf>, wanted: &dyn Fn(&Twin)
 
 /// After something of the class has disappeared: a copy may be the last one by now.
 fn keep_one(class: &Class, ticks: &mut HashSet<PathBuf>) {
-    class.files.iter().filter(|f| f.gone).for_each(|f| drop(ticks.remove(f.path())));
+    for f in class.files.iter().filter(|f| f.gone) {
+        ticks.remove(f.path());
+    }
     if class.there().all(|f| ticks.contains(f.path()))
         && let Some(f) = class.there().next()
     {
@@ -323,9 +325,12 @@ struct Shared {
     now: Mutex<Sofar>,
     /// `over`, or the token was cancelled.
     news: Condvar,
-    /// Called with each step of the worker, on its thread.
+    /// Called with each step of the worker, on its thread. When it says so, the worker stands still
+    /// until `go`, as on a disk that does not answer.
     #[cfg(test)]
-    hook: Mutex<Option<Box<dyn FnMut(&Sofar, &CancelToken) + Send>>>,
+    hook: Mutex<Option<Box<dyn FnMut(&Sofar, &CancelToken) -> bool + Send>>>,
+    #[cfg(test)]
+    go: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -356,8 +361,10 @@ impl Shared {
         change(&mut n);
         drop(n);
         #[cfg(test)]
-        if let Some(h) = &mut *self.hook.lock().unwrap() {
-            h(&self.now(), &self.token);
+        if self.hook.lock().unwrap().as_mut().is_some_and(|h| h(&self.now(), &self.token)) {
+            while !self.go.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -804,7 +811,8 @@ fn start(app: &mut App) {
     if !app.offscreen && !crate::win::hub().is_invalid() {
         s.now().way = Some(way(app, id, &s));
     }
-    app.tab_mut().dups.job = Some(Job { s: s.clone(), hwnd });
+    let d = &mut app.tab_mut().dups;
+    (d.job, d.leaves) = (Some(Job { s: s.clone(), hwnd }), false);
     let worker = s.clone();
     crate::bg::run(app, move || run(root, hidden, downloads, &worker), move |app, ()| arrived(app, id, &s));
 }
@@ -1099,13 +1107,17 @@ fn mark_folder(app: &mut App, dir: &Path) {
 /// way out of here for a file.
 pub fn discard(app: &mut App) {
     let parts = app.tab().dups.found.as_ref().map_or_else(Vec::new, |f| parts(f.shown(), &f.ticks));
-    let paths: Vec<PathBuf> = parts.iter().flat_map(|p| &p.go).map(|f| f.path().to_path_buf()).collect();
-    if paths.is_empty() {
+    if parts.is_empty() {
         return app.fail("Nejdřív označte, co se má přesunout do koše (Insert).");
     }
-    if !crate::win::confirm(app, &question(&parts)) {
-        return;
+    if crate::win::confirm(app, &question(&parts)) {
+        throw(app, parts);
     }
+}
+
+/// (After the question.)
+fn throw(app: &mut App, parts: Vec<Part>) {
+    let paths: Vec<PathBuf> = parts.iter().flat_map(|p| &p.go).map(|f| f.path().to_path_buf()).collect();
     let asked = paths.len();
     let what = match &paths[..] {
         [p] => format!("přesun do koše „{}“", ops::name(p)),
@@ -1564,13 +1576,23 @@ mod tests {
         }
         // In the middle of the second group: its first two files are proven, the third is not.
         let s = Shared::default();
-        *s.hook.lock().unwrap() = Some(Box::new(|n, t| if n.found.len() == 2 { t.cancel() }));
+        *s.hook.lock().unwrap() = Some(Box::new(|n, t| {
+            if n.found.len() == 2 {
+                t.cancel();
+            }
+            false
+        }));
         search(&d.0, false, &s);
         assert_eq!(found(&d, &s).0, [vec!["a1", "a2", "a3"], vec!["b1", "b2"]]);
         assert_eq!(s.now().at, At::Bytes { done: 14_000, of: 24_000 });
         // Before anything is compared.
         let s = Shared::default();
-        *s.hook.lock().unwrap() = Some(Box::new(|n, t| if n.at != At::Names { t.cancel() }));
+        *s.hook.lock().unwrap() = Some(Box::new(|n, t| {
+            if n.at != At::Names {
+                t.cancel();
+            }
+            false
+        }));
         search(&d.0, false, &s);
         assert_eq!((found(&d, &s).0.len(), s.now().over), (0, true));
     }
@@ -1587,6 +1609,7 @@ mod tests {
             if n.found.first().is_some_and(|f| f.len() == 3) && n.unread == 0 {
                 std::fs::write(&first, [2; 5_000]).unwrap();
             }
+            false
         }));
         search(&d.0, false, &s);
         assert_eq!(found(&d, &s), (vec![vec!["2".to_string(), "3".into(), "4".into()]], (0, 1)));
@@ -1837,5 +1860,297 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- the place ----
+
+    /// A window without a screen that searches `d`; everything runs through at once.
+    fn opened(d: &Dir) -> App {
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        std::thread::sleep(Duration::from_millis(50));
+        let mut app = App::new(Loc::Folder(d.0.clone()));
+        app.offscreen = true;
+        (app.w, app.h) = (1200.0, 800.0);
+        app.reload(None);
+        open(&mut app, d.0.clone());
+        app.relayout();
+        app
+    }
+
+    /// The groups with their rows; "x" marks the ticked ones.
+    fn rows_of(app: &App) -> Vec<String> {
+        let t = app.tab();
+        let mut v = Vec::new();
+        for (i, e) in t.entries.iter().enumerate() {
+            v.extend(t.groups.iter().filter(|g| g.start == i).map(|g| format!("{} ({})", g.label, g.len)));
+            v.push(format!("{} {}\\{}", if ticked(t, i).unwrap() { "x" } else { "-" }, fsys::display_name(e.full.as_ref().unwrap().parent().unwrap()), e.name));
+        }
+        v
+    }
+
+    fn row(app: &App, name: &str) -> usize {
+        app.tab().entries.iter().position(|e| e.name == name).unwrap()
+    }
+
+    fn note(app: &mut App) -> String {
+        app.status_note.take().map(|n| n.text).unwrap_or_default()
+    }
+
+    /// Two copies of one photo, three of a text.
+    fn copies(name: &str) -> Dir {
+        let d = Dir::new(name);
+        d.file(r"foto\IMG.jpg", &[7; 5_000]);
+        d.file(r"zal\IMG - kopie.jpg", &[7; 5_000]);
+        (1..=3).for_each(|i| drop(d.file(&format!(r"text\{i}.txt"), &[8; 100])));
+        d.file("jiný.txt", &[9; 100]);
+        d
+    }
+
+    #[test]
+    fn the_place_shows_the_groups_and_remembers_them() {
+        let d = copies("place");
+        let mut app = opened(&d);
+        let all = ["IMG.jpg, 4,9 kB (2)", r"- foto\IMG.jpg", r"- zal\IMG - kopie.jpg", "1.txt, 100 B (3)", r"- text\1.txt", r"- text\2.txt", r"- text\3.txt"];
+        assert_eq!(rows_of(&app), all);
+        assert_eq!((app.tab().loc.title().starts_with("Duplicity: "), app.tab().view), (true, crate::app::View::List));
+        assert_eq!((advice(app.tab(), 0), advice(app.tab(), 1), advice(app.tab(), 2)), ("Ponechat: původní název", "", "Ponechat"));
+        assert_eq!(crate::paint::status_text(&app, app.cur), "2 skupiny, lze uvolnit 5,1 kB");
+        assert_eq!(labels(&app).iter().map(|l| l.1).collect::<Vec<_>>(), [] as [bool; 0], "nothing is drawn yet");
+        // The way back shows it again, with its ticks and without a new search.
+        turn(&mut app, &[1]);
+        d.file(r"text\4.txt", &[8; 100]);
+        app.go(Loc::Folder(d.0.join("zal")));
+        assert_eq!(app.tab().entries.len(), 1);
+        app.back();
+        let mut one = all.map(String::from);
+        one[2] = r"x zal\IMG - kopie.jpg".into();
+        assert_eq!(rows_of(&app), one);
+        // So does another tab with the same place.
+        app.new_tab(Loc::Duplicates(d.0.clone()));
+        assert_eq!((rows_of(&app), app.tabs.len()), (one.to_vec(), 2));
+        // F5 searches again, and nothing is ticked.
+        app.ask_again();
+        app.reload(None);
+        assert_eq!(rows_of(&app)[3..], ["1.txt, 100 B (4)", r"- text\1.txt", r"- text\2.txt", r"- text\3.txt", r"- text\4.txt"]);
+        assert_eq!(app.tab().dups.found.as_ref().unwrap().ticked, (0, 0));
+        app.up();
+        assert_eq!(app.tab().loc, Loc::Folder(d.0.clone()));
+        // A drive that goes takes what was found on it along.
+        forget_drive(&fsys::root_key(&d.0).unwrap());
+        assert!(LAST.with(|l| l.borrow().is_none()));
+    }
+
+    #[test]
+    fn a_folder_with_nothing_or_that_is_not_there_says_so() {
+        let d = Dir::new("empty");
+        d.file("a", b"one");
+        let mut app = opened(&d);
+        assert_eq!((app.tab().entries.len(), empty(app.tab()).0, bar(app.tab())), (0, "Žádné duplicity", false));
+        assert_eq!(crate::paint::status_text(&app, app.cur), "Žádné duplicity");
+        open(&mut app, d.0.join("není"));
+        assert!(app.tab().error.is_some() && app.tab().entries.is_empty() && !bar(app.tab()));
+        assert_eq!(crate::paint::status_text(&app, app.cur), "");
+    }
+
+    #[test]
+    fn a_tick_is_made_by_the_box_the_keys_and_the_menu_and_never_by_the_selection() {
+        let d = copies("tick");
+        let mut app = opened(&d);
+        let ticks = |app: &App| (0..5).map(|i| if ticked(app.tab(), i).unwrap() { 'x' } else { '-' }).collect::<String>();
+        let press = |app: &mut App, i: usize, col: SortKey| {
+            let (_, x, w) = crate::columns::rects(app).into_iter().find(|c| c.0 == col).unwrap();
+            let y = app.geo().item_rect(i).cy();
+            app.mouse_down(x + w / 2.0, y, false, false);
+            app.mouse_up(x + w / 2.0, y, false, false);
+        };
+        press(&mut app, 3, SortKey::Location);
+        assert_eq!((ticks(&app).as_str(), app.tab().sel.indices()), ("-----", vec![3]));
+        // The box leaves the selection where it is.
+        press(&mut app, 1, SortKey::Ticked);
+        assert_eq!((ticks(&app).as_str(), app.tab().sel.indices()), ("-x---", vec![3]));
+        // The last copy stays, and says so.
+        press(&mut app, 0, SortKey::Ticked);
+        assert_eq!((ticks(&app).as_str(), note(&mut app).as_str()), ("-x---", LAST_ONE));
+        press(&mut app, 1, SortKey::Ticked);
+        assert_eq!((ticks(&app).as_str(), note(&mut app).as_str()), ("-----", ""));
+        // Insert on one row, then on all: as many as can be, the first one stays.
+        let insert = |app: &mut App| assert!(app.key(windows::Win32::UI::Input::KeyboardAndMouse::VK_INSERT, false, false, false));
+        insert(&mut app);
+        assert_eq!((ticks(&app).as_str(), app.tab().sel.indices()), ("---x-", vec![4]));
+        app.tab_mut().sel.select_all();
+        insert(&mut app);
+        assert_eq!((ticks(&app).as_str(), note(&mut app).as_str()), ("-x-xx", LAST_ONE));
+        app.tab_mut().sel.select_all();
+        insert(&mut app);
+        assert_eq!(ticks(&app), "-----");
+        // The button: all but the suggested ones, then none.
+        mark(&mut app);
+        assert_eq!((ticks(&app).as_str(), acts(app.tab())[0].1.as_str(), acts(app.tab())[1].1.as_str()), ("-x-xx", "Zrušit označení", "Přesunout do koše (3, 5,1 kB)"));
+        mark(&mut app);
+        assert_eq!((ticks(&app).as_str(), acts(app.tab())[0].1.as_str()), ("-----", "Označit navržené"));
+        assert!(!acts(app.tab())[1].2);
+        // All copies from a folder; the whole of a group is not possible.
+        mark_folder(&mut app, &d.0.join("text"));
+        assert_eq!((ticks(&app).as_str(), note(&mut app).as_str()), ("---xx", "Označeny 2 soubory."));
+        mark_folder(&mut app, &d.0.join("text"));
+        assert_eq!(note(&mut app), LAST_ONE);
+        // Ticked first, group by group; then the suggested ones.
+        app.set_sort(SortKey::Ticked);
+        assert_eq!(rows_of(&app)[3..], ["1.txt, 100 B (3)", r"x text\2.txt", r"x text\3.txt", r"- text\1.txt"]);
+        app.set_sort(SortKey::Advice);
+        app.set_sort(SortKey::Advice);
+        assert_eq!(rows_of(&app)[..3], ["IMG.jpg, 4,9 kB (2)", r"- zal\IMG - kopie.jpg", r"- foto\IMG.jpg"]);
+        // The menu has these rows and no others.
+        app.tab_mut().sel.select_only(0);
+        crate::shell::menudev::log();
+        item_menu(&mut app, POINT::default());
+        let log = crate::shell::menudev::log();
+        for name in ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Označit do koše", "Označit kopie ze složky „zal“", "Kopírovat", "Kopírovat cestu", "Vlastnosti"] {
+            assert!(log.contains(name), "{name}\n{log}");
+        }
+        for name in ["Vyjmout", "Přejmenovat", "Přesunout", "Odstranit", "Zabalit", "Vytvořit"] {
+            assert!(!log.contains(name), "{name}\n{log}");
+        }
+    }
+
+    #[test]
+    fn what_went_comes_back_with_undo() {
+        let d = copies("undo");
+        let _bin = Bin(&d);
+        let mut app = opened(&d);
+        let before = rows_of(&app);
+        // Nothing ticked, nothing asked; and only the Bin.
+        crate::shell::delete(&mut app, false);
+        assert_eq!(note(&mut app), "Nejdřív označte, co se má přesunout do koše (Insert).");
+        crate::shell::delete(&mut app, true);
+        assert_eq!(note(&mut app), "Odsud jdou soubory jen do koše.");
+        mark(&mut app);
+        let parts = parts(app.tab().dups.found.as_ref().unwrap().shown(), &app.tab().dups.found.as_ref().unwrap().ticks);
+        assert_eq!(question(&parts), "Přesunout do koše 3 soubory (5,1 kB)? Od každého zůstane aspoň jedna kopie.");
+        throw(&mut app, parts);
+        after_operation(&mut app);
+        assert_eq!((app.tab().entries.len(), empty(app.tab()).0), (0, "Žádné duplicity"));
+        assert!(d.0.join(r"foto\IMG.jpg").exists() && !d.0.join(r"zal\IMG - kopie.jpg").exists());
+        assert_eq!(crate::undo::next(true).unwrap(), "přesun do koše 3 souborů");
+        crate::undo::undo(&mut app);
+        assert!(note(&mut app).starts_with("Vráceno: "));
+        // (The undo may have gone to the folder.)
+        after_operation(&mut app);
+        if app.tab().loc != Loc::Duplicates(d.0.clone()) {
+            app.back();
+        }
+        assert_eq!(rows_of(&app), before);
+        // Once more, although the times of what is back are not those of the search: read again.
+        mark(&mut app);
+        let f = app.tab().dups.found.as_ref().unwrap();
+        assert!(!f.classes[0].files[1].facts.sure());
+        let again = super::parts(f.shown(), &f.ticks);
+        throw(&mut app, again);
+        after_operation(&mut app);
+        assert_eq!(app.tab().entries.len(), 0);
+    }
+
+    /// Of a group only what is there counts; the last one that is there is never ticked.
+    #[test]
+    fn what_disappears_leaves_the_list() {
+        let d = copies("gone");
+        let mut app = opened(&d);
+        mark(&mut app);
+        std::fs::remove_file(d.0.join(r"foto\IMG.jpg")).unwrap();
+        std::fs::remove_file(d.0.join(r"text\1.txt")).unwrap();
+        after_operation(&mut app);
+        assert_eq!(rows_of(&app), ["2.txt, 100 B (2)", r"- text\2.txt", r"x text\3.txt"]);
+        // Written to since.
+        std::fs::write(d.0.join(r"text\3.txt"), "x").unwrap();
+        after_operation(&mut app);
+        assert_eq!((app.tab().entries.len(), app.tab().dups.found.as_ref().unwrap().ticked), (0, (0, 0)));
+    }
+
+    /// Groups past the limit wait for their turn, and nothing is done to what is not on show.
+    #[test]
+    fn a_thousand_groups_at_most() {
+        let twin = |p: String, size: u64| Twin { e: crate::usage::entry(Path::new(&p), false, 0x20, 1), facts: Facts { volume: 1, id: None, size, written: 1, changed: None, links: 1 }, gone: false };
+        let found = (0..1_200).map(|i| (0..2).map(|k| twin(format!(r"X:\{k}\{i}.txt"), 5_000 - i)).collect()).collect();
+        let mut f = Found { classes: classes(found, &[]), root: r"X:\".into(), ..Default::default() };
+        f.count();
+        assert_eq!(f.summary(), "Zobrazeno 1\u{a0}000 z 1\u{a0}200 skupin, lze uvolnit 5,0 MB");
+        f.set(&|_, _| true, true);
+        assert_eq!((f.ticked.0, parts(f.shown(), &f.ticks).len()), (1_000, 1_000));
+        let mut app = App::new(Loc::Duplicates(r"X:\".into()));
+        app.offscreen = true;
+        crate::viewstore::enter(app.tab_mut(), false);
+        app.tab_mut().dups.found = Some(f);
+        app.reload(None);
+        assert_eq!((app.tab().entries.len(), app.tab().groups.len()), (2_000, 1_000));
+        settle(&mut app, app.tab().id, &HashMap::from([(PathBuf::from(r"X:\0\3.txt"), false)]));
+        assert_eq!((app.tab().entries.len(), app.tab().dups.found.as_ref().unwrap().ticked.0), (2_000, 999));
+        assert_eq!(app.tab().groups.last().unwrap().label, "1000.txt, 3,9 kB");
+    }
+
+    /// Two groups with files of one name and size have two headers.
+    #[test]
+    fn headers_are_told_apart() {
+        let d = Dir::new("heads");
+        for (n, b) in [("a", 1), ("b", 1), ("c", 2), ("d", 2)] {
+            d.file(&format!(r"{n}\foto.jpg"), &[b; 2_048]);
+        }
+        let app = opened(&d);
+        assert_eq!(app.tab().groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(), ["foto.jpg, 2,0 kB", "foto.jpg, 2,0 kB (2)"]);
+    }
+
+    #[test]
+    fn a_narrow_list_keeps_the_boxes() {
+        let d = copies("narrow");
+        let mut app = opened(&d);
+        let mut at = |w: f32| {
+            (app.w, app.sidebar_on, app.preview_on) = (w, false, false);
+            app.relayout();
+            let v = crate::columns::shown(&app);
+            let used: f32 = crate::columns::rects(&app).iter().map(|c| c.2).sum();
+            assert!(used <= app.lay.body.w, "{w}: {v:?}");
+            v.iter().map(|c| c.0).collect::<Vec<_>>()
+        };
+        use SortKey::*;
+        assert_eq!(at(1200.0), [Name, Ticked, Location, Advice, Modified, Size]);
+        assert_eq!(at(420.0), [Name, Ticked, Location]);
+        assert_eq!(at(260.0), [Name, Ticked]);
+    }
+
+    /// A disk that does not answer keeps the worker, not the user: "Zastavit" ends it at once, with
+    /// what was proven by then.
+    #[test]
+    fn it_stops_also_while_the_disk_does_not_answer() {
+        let d = copies("stuck");
+        let s = Arc::<Shared>::default();
+        // The second group is reached, and there it stands.
+        *s.hook.lock().unwrap() = Some(Box::new(|n, _| n.found.len() == 1 && matches!(n.at, At::Bytes { done: 5_000, .. })));
+        let (root, worker) = (d.0.clone(), s.clone());
+        let run = std::thread::spawn(move || run(root, false, Vec::new(), &worker));
+        while s.now().found.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.stop();
+        run.join().unwrap();
+        let f = s.now().end.take().unwrap();
+        assert_eq!((f.groups, f.halt().unwrap()), (1, "Zastaveno. Porovnáno 4,9 z 5,1\u{a0}kB.".into()));
+        s.go.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn it_says_how_far_it_is() {
+        const GB: u64 = 1 << 30;
+        let says = |at| going_on(&Sofar { at, ..Default::default() });
+        assert_eq!(says(At::Names), "Hledají se soubory stejné velikosti…");
+        assert_eq!(says(At::Starts { done: 3_120, of: 12_400 }), "Porovnávají se začátky: 3\u{a0}120 z 12\u{a0}400");
+        assert_eq!(says(At::Bytes { done: 142 * GB / 10, of: 86 * GB }), "Porovnává se obsah: 14,2 z 86\u{a0}GB");
+        for (done, of, text) in [(0, 500, "0 z 500\u{a0}B"), (0, 86 * GB, "0 z 86\u{a0}GB"), (GB, 3 * GB / 2, "1,0 z 1,5\u{a0}GB"), (2 * GB, 2 * GB, "2 z 2\u{a0}GB")] {
+            assert_eq!(amount(done, of), text);
+        }
+        let f = |stopped: Option<&str>| Tab { dups: State { found: Some(Found { stopped: stopped.map(str::to_string), online: 214, unread: 3, ..Default::default() }), ..Default::default() }, ..Tab::new(Loc::Duplicates(r"C:\".into()), crate::app::View::List) };
+        assert_eq!(status(&f(None)), "Žádné duplicity, jen online: 214, nepřečteno: 3");
+        assert_eq!(status(&f(Some("14,2 z 86 GB"))), "Zastaveno. Porovnáno 14,2 z 86 GB. Žádné duplicity, jen online: 214, nepřečteno: 3");
+        assert_eq!(empty(&f(None)), ("Žádné duplicity", "Soubory od 1 MB, bez složek Windows a programů.".into()));
+        assert_eq!(empty(&f(Some(""))).0, "Hledání je zastavené");
+        LAST.with(|l| l.take());
     }
 }

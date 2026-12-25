@@ -1120,7 +1120,7 @@ fn door_duplicate_and_new_folder() {
 #[test]
 fn door_delete() {
     refused("door-delete", |app| {
-        // Duplicates have a door of their own, for what is ticked; it is not here yet.
+        // Duplicates have a door of their own, for what is ticked (dups::discard).
         for (permanent, says) in [(false, "Nejdřív označte, co se má přesunout do koše (Insert)."), (true, "Odsud jdou soubory jen do koše.")] {
             delete(app, permanent);
             if matches!(app.tab().loc, Loc::Duplicates(_)) {
@@ -1273,10 +1273,9 @@ fn door_item_menu() {
     };
     let (n, m, log) = menu(&mut b, Loc::Shelf);
     assert_eq!((n, m), (changes.len(), stays.len()), "{log}");
-    for loc in places {
-        let (n, m, log) = menu(&mut b, loc.clone());
-        assert_eq!((n, m), (0, stays.len()), "{loc:?}\n{log}");
-    }
+    // (Duplicates have a menu of their own, with a test beside it.)
+    let (n, m, log) = menu(&mut b, places[1].clone());
+    assert_eq!((n, m), (0, stays.len()), "{log}");
 }
 
 /// A new file comes whole and under a free name, and what is there stays.
