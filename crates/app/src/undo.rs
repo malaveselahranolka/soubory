@@ -456,7 +456,7 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[Strin
 /// Where what a fact is about lies now.
 fn at(f: &Fact) -> &Path {
     match f {
-        Fact::Moved(_, p) | Fact::Recycled(_, p) | Fact::Created(p) | Fact::NewDir(p) | Fact::DirGone(p) => p,
+        Fact::Moved(_, p) | Fact::Recycled(_, p) | Fact::Created(p) | Fact::NewDir(p) | Fact::DirGone(p) | Fact::Turned { path: p, .. } => p,
     }
 }
 
