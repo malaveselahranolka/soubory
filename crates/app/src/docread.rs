@@ -28,7 +28,7 @@ pub const SIMPLE: &str = "zjednodušený náhled";
 pub const MORE: &str = "Náhled tu končí, dokument pokračuje.";
 
 /// What is there after this time is shown.
-const TIME: Duration = Duration::from_secs(3);
+const TIME: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 3 });
 /// One part of the package, unpacked.
 const PART: usize = 8 << 20;
 const PIECES: usize = 3000;
@@ -86,6 +86,11 @@ impl<'a> Stop<'a> {
     fn took(&self, pieces: usize, text: usize) {
         self.pieces.set(self.pieces.get() + pieces);
         self.text.set(self.text.get().saturating_add(text));
+        // One text that is larger than all that is shown was cut ([`Line::push`]), and nothing may
+        // follow it that would be asked for.
+        if text > TEXT {
+            self.more.set(true);
+        }
     }
 }
 

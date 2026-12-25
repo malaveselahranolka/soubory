@@ -463,9 +463,14 @@ impl Odf<'_> {
             if let over @ 1.. = times(x, "number-columns-spanned") - 1 {
                 s.joined.insert((row, col), over);
             }
-            // One column more than is shown tells that there are more.
-            if covered || col > sheet::COLS {
+            if covered {
                 x.skip();
+            } else if col >= sheet::COLS {
+                // Only whether there are more columns than are shown.
+                let (d, seen) = (x.depth(), !s.hides(col));
+                while let Some(e) = x.within(d) {
+                    s.more_cols |= seen && matches!(e, Event::Open("p"));
+                }
             } else {
                 let (mut cell, mut tables) = (Vec::new(), Vec::new());
                 self.blocks(x, &mut Out { pieces: &mut cell, tables: &mut tables }, DEEP - 1, None);

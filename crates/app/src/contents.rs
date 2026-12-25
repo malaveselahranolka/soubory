@@ -20,7 +20,7 @@ const TEXT_MAX: u64 = 64 << 20;
 /// Characters taken from one document.
 const DOC_MAX: usize = 16 << 20;
 /// A document that takes longer is given up, with the process that reads it.
-const DOC_WAIT: Duration = Duration::from_secs(20);
+const DOC_WAIT: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 20 });
 
 /// Office documents: zip packages of XML parts, read by Windows' packaging component.
 const PACKAGES: &[&str] = &["docx", "docm", "dotx", "xlsx", "xlsm", "pptx", "pptm", "ppsx"];

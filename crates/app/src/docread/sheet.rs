@@ -90,7 +90,7 @@ impl Sheet {
         true
     }
 
-    fn hides(&self, col: usize) -> bool {
+    pub fn hides(&self, col: usize) -> bool {
         self.hidden.iter().any(|h| h.contains(&col))
     }
 
