@@ -482,6 +482,8 @@ fn an_old_version_whose_new_one_cannot_take_its_name_comes_back() {
     let t = mixed("comesback");
     let was = t.all(RIGHT);
     let tagged = long_form(&t.p(RIGHT, "novy.txt"));
+    icacls(&t.p(RIGHT, ""), &["/grant", "*S-1-5-32-546:(OI)(CI)(RX)"]);
+    let had = all_of(&tagged);
     crate::tags::add(&[tagged.clone()], 3);
     let tmp = t.p(RIGHT, "~fm-novy.txt");
     let scan = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -491,6 +493,7 @@ fn an_old_version_whose_new_one_cannot_take_its_name_comes_back() {
     drop(scan.take());
     t.safe(&was, &r, &["~fm-novy.txt"]);
     assert_eq!(t.all(RIGHT).get("novy.txt"), Some(&was["novy.txt"]), "{r:?}");
+    assert_eq!(all_of(&tagged), had);
     assert_eq!((o.copied, o.kept, o.stuck.len(), o.litter.len(), crate::tags::mask(&tagged)), (6, 1, 0, 1, 0b1000), "{r:?}");
     assert!(!r.facts.iter().any(|f| matches!(f, Fact::Recycled(p, _) if ops::same(p, &tagged))));
     crate::tags::clear(&[tagged]);
@@ -845,6 +848,137 @@ fn an_old_version_goes_back_into_the_bin_when_the_new_one_stays() {
     crate::undo::undo(&mut app);
     assert_eq!((t.all(RIGHT)["a.txt"].0.as_str(), crate::tags::mask(&p)), ("stará", 0b1000), "{}", said(&app));
     crate::tags::clear(&[p]);
+}
+
+/// In the next operation somebody opens the version from the bin as soon as it waits beside the other one. That one
+/// goes into the bin (here a folder), or cannot, as `goes` says for each try. `again`: „Zkusit znovu“, once
+/// the file is closed.
+fn scanned(t: &Own, goes: &'static [bool], again: bool) -> Arc<Mutex<Option<std::fs::File>>> {
+    let scan = Arc::new(Mutex::new(None));
+    let (its, waits, bin) = (scan.clone(), t.p(RIGHT, "~fm-a.txt"), t.0.0.join("koš"));
+    progress::hook_next(move |_| {
+        if ops::tests::PUT.with_borrow(Option::is_some) {
+            return;
+        }
+        let (scan, waits, bin, n) = (its.clone(), waits.clone(), bin.clone(), std::cell::Cell::new(0));
+        if again {
+            let scan = its.clone();
+            ops::next_answer(move || drop(scan.lock().unwrap().take()));
+        }
+        ops::tests::PUT.set(Some(Box::new(move |p, _| {
+            if n.get() == 0 {
+                *scan.lock().unwrap() = Some(held(&waits));
+            }
+            if goes[n.replace(n.get() + 1)] {
+                std::fs::rename(p, &bin).unwrap();
+            }
+            bin.clone()
+        })));
+    });
+    scan
+}
+
+fn texts(t: &Own) -> Vec<(String, String)> {
+    t.all(RIGHT).into_iter().map(|(n, v)| (n, v.0)).collect()
+}
+
+/// The new version cannot go, nor can the old one get back into the bin: both are in the folder, that is said, and
+/// the next try goes on from there.
+#[test]
+fn two_versions_left_beside_each_other_stay_on_ctrl_z() {
+    for back in [false, true] {
+        let (t, mut app, [go, again]) = one(&format!("beside{back}"), back);
+        let (is, comes) = if back { ("stará", "nová verze") } else { ("nová verze", "stará") };
+        let scan = scanned(&t, &[false], false);
+        go(&mut app);
+        drop(scan.lock().unwrap().take());
+        assert_eq!(texts(&t), [("a.txt".into(), is.into()), ("~fm-a.txt".into(), comes.into())], "{}", said(&app));
+        let head = if back { "Opakováno jen zčásti" } else { "Vráceno jen zčásti" };
+        assert_eq!(said(&app), format!("{head}: kopírování „a.txt“ („a.txt“: položka tu už není, „a.txt“ je teď „~fm-a.txt“, to jméno už tu bylo)"));
+        go(&mut app);
+        assert_eq!(texts(&t), [("a.txt".into(), comes.into())], "{}", said(&app));
+        // The way back has two parts now, too.
+        again(&mut app);
+        again(&mut app);
+        assert_eq!(texts(&t), [("a.txt".into(), is.into())], "{}", said(&app));
+    }
+}
+
+/// The same with „Zkusit znovu“: the old version is not taken for one that is gone from the bin, and it can still go
+/// back there.
+#[test]
+fn another_try_knows_the_version_that_waits_in_the_folder() {
+    let (t, mut app, _) = one("beside-again", false);
+    let p = long_form(&t.p(RIGHT, "a.txt"));
+    let bin = crate::undo::BINNED.lock().unwrap().iter().find(|b| crate::undo::info_record(b).is_some_and(|r| long_form(&r.0) == p)).cloned().unwrap();
+    scanned(&t, &[false, false], true);
+    crate::undo::undo(&mut app);
+    assert_eq!(texts(&t), [("a.txt".into(), "nová verze".into())], "{}", said(&app));
+    assert_eq!(said(&app), "Vrátit se nepodařilo: kopírování „a.txt“ („a.txt“: položka tu už není)");
+    assert!(ops::there(&bin) && crate::undo::info_record(&bin).is_some());
+    scanned(&t, &[false, true], true);
+    crate::undo::undo(&mut app);
+    assert_eq!(texts(&t), [("a.txt".into(), "stará".into())], "{}", said(&app));
+    assert_eq!(said(&app), "Vráceno: kopírování „a.txt“");
+    assert!(!ops::there(&bin) && crate::undo::info_record(&bin).is_none());
+}
+
+/// The new version is gone and only the renaming fails: nothing has the name, and the next try finishes it.
+#[test]
+fn an_old_version_that_could_not_be_renamed_does_not_say_that_its_name_is_taken() {
+    for back in [false, true] {
+        let (t, mut app, [go, _]) = one(&format!("noname{back}"), back);
+        let comes = if back { "nová verze" } else { "stará" };
+        let scan = scanned(&t, &[true], false);
+        go(&mut app);
+        drop(scan.lock().unwrap().take());
+        assert_eq!(texts(&t), [("~fm-a.txt".into(), comes.into())], "{}", said(&app));
+        let head = if back { "Opakováno jen zčásti" } else { "Vráceno jen zčásti" };
+        assert_eq!(said(&app), format!("{head}: kopírování „a.txt“ („a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: používá ji jiný program)"));
+        go(&mut app);
+        assert_eq!(texts(&t), [("a.txt".into(), comes.into())], "{}", said(&app));
+    }
+}
+
+/// Rights (with the owner), attributes, times and named streams of a file.
+fn all_of(p: &Path) -> [String; 4] {
+    use std::os::windows::fs::MetadataExt;
+    let out = crate::helper::quiet("powershell").args(["-NoProfile", "-Command", "(Get-Acl -LiteralPath $env:FM_P).Sddl"]).env("FM_P", p).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let m = std::fs::metadata(p).unwrap();
+    let stream = std::fs::read_to_string(format!("{}:poznamka", p.display())).unwrap_or_else(|e| e.to_string());
+    [String::from_utf8_lossy(&out.stdout).trim().into(), format!("{:x}", m.file_attributes()), format!("{} {}", m.creation_time(), m.last_write_time()), stream]
+}
+
+fn icacls(p: &Path, args: &[&str]) {
+    assert!(crate::helper::quiet("icacls").arg(p).args(args).output().unwrap().status.success());
+}
+
+/// In a folder others have rights in: a file gets them back when it comes out of the bin, which has its own. Beside
+/// what it inherits it may have rights of its own, or inherit nothing.
+#[test]
+fn an_exchanged_file_comes_back_with_all_it_had() {
+    let t = Own::new("whole");
+    icacls(&t.p(RIGHT, ""), &["/grant", "*S-1-5-32-546:(OI)(CI)(RX)"]);
+    let names = ["a.txt", "b.txt", "c.txt"];
+    for n in names {
+        t.0.file(LEFT, n, "nová verze", 0.0);
+        t.0.file(RIGHT, n, "stará", 50.0);
+        std::fs::write(format!("{}:poznamka", t.p(RIGHT, n).display()), "stará poznámka").unwrap();
+        t.0.touch(RIGHT, n, 50.0);
+    }
+    icacls(&t.p(RIGHT, "b.txt"), &["/grant", "*S-1-1-0:(R)"]);
+    icacls(&t.p(RIGHT, "c.txt"), &["/inheritance:d"]);
+    assert!(crate::helper::quiet("attrib").args(["+H", "+R"]).arg(t.p(RIGHT, "b.txt")).status().unwrap().success());
+    let is = || names.map(|n| all_of(&t.p(RIGHT, n)));
+    let old = is();
+    let mut app = app();
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    let new = is();
+    crate::undo::undo(&mut app);
+    assert_eq!(is(), old, "{}", said(&app));
+    crate::undo::redo(&mut app);
+    assert_eq!(is(), new, "{}", said(&app));
 }
 
 /// What came out of the bin has given its room back, for Windows too, which counts the notes.

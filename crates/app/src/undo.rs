@@ -17,7 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{HLOCAL, HWND, LPARAM, LocalFree, WPARAM},
+    Security::{ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION},
     System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
     UI::WindowsAndMessaging::{IsWindow, PostMessageW},
 };
@@ -466,8 +467,15 @@ fn follow(other: &mut HashMap<String, PathBuf>, facts: &[Fact]) {
     }
 }
 
-/// Old versions that came back at once (their place in the bin), to where, and the place of the new one there.
-type Came = Rc<RefCell<HashMap<String, (PathBuf, PathBuf)>>>;
+/// Old versions that came back at once, by their place in the bin.
+type Came = Rc<RefCell<HashMap<String, Back>>>;
+struct Back {
+    to: PathBuf,
+    /// Where the new one went. None: it stayed, and the old one could not go back into the bin.
+    its: Option<PathBuf>,
+    /// It still waits beside its place, for this reason.
+    stuck: Option<HRESULT>,
+}
 /// Versions whose other one turned out to be gone.
 type Late = Rc<RefCell<HashSet<String>>>;
 
@@ -545,10 +553,10 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf], other: HashMap<String, P
                 };
                 let run = &rev[i..i + n];
                 if to_bin {
-                    let (other, gone) = (out.other.clone(), late.clone());
+                    let (other, gone, came_back) = (out.other.clone(), late.clone(), came.clone());
                     let has_other = move |p: &Path| {
                         let k = ops::key(p);
-                        let there = other.get(&k).is_none_or(|o| is_there(o, p));
+                        let there = other.get(&k).is_none_or(|o| is_there(came_back.borrow().get(&ops::key(o)).map_or(o, |b| &b.to), p));
                         gone.borrow_mut().extend((!there).then_some(k));
                         there
                     };
@@ -659,7 +667,7 @@ fn is_ours(bin: &Path, was: &Path) -> bool {
 
 /// For `ops::run_exchange`: brings the other version of a file out of the bin, one of `rest`. It waits beside the
 /// file until that has gone; when that stays, it goes back.
-fn bring_back(rest: &[&Fact], other: &HashMap<String, PathBuf>, came: &Came, late: &Late) -> impl Fn(&Path) -> windows::core::Result<ops::End> + 'static {
+fn bring_back(rest: &[&Fact], other: &HashMap<String, PathBuf>, came: &Came, late: &Late) -> impl Fn(&Path) -> Result<ops::End, (PathBuf, HRESULT)> + 'static {
     let of = |f: &&Fact| if let Fact::Recycled(was, bin) = f { Some((ops::key(other.get(&ops::key(bin))?), (bin.clone(), was.clone()))) } else { None };
     let old: HashMap<String, (PathBuf, PathBuf)> = rest.iter().filter_map(of).collect();
     let (came, late) = (came.clone(), late.clone());
@@ -667,35 +675,45 @@ fn bring_back(rest: &[&Fact], other: &HashMap<String, PathBuf>, came: &Came, lat
     let tags = |a: &Path, b: &Path| if crate::tags::mask(a) != 0 { crate::tags::moved(&[(a.to_path_buf(), b.to_path_buf())]) };
     move |p| {
         let Some((bin, was)) = old.get(&ops::key(p)).cloned() else { return Ok(Box::new(|_| 0)) };
-        if !is_ours(&bin, &was) {
+        // (Another try: it may wait there from the one before.)
+        let had = came.borrow().get(&ops::key(&bin)).map(|b| b.to.clone());
+        if !had.as_ref().map_or_else(|| is_ours(&bin, &was), |to| ops::there(to)) {
             late.borrow_mut().insert(ops::key(p));
-            return Err(HRESULT(ops::IGNORED).into());
+            return Err((bin, HRESULT(ops::IGNORED)));
         }
         let size = std::fs::symlink_metadata(&bin).map_or(0, |m| m.len());
         let (dir, name) = (was.parent().unwrap_or(&was).to_path_buf(), ops::name(&was));
-        let waits = crate::shell::aside(&dir, &name);
-        crate::shell::rename_raw(&bin, &waits)?;
-        tags(&bin, &waits);
+        let waits = had.clone().unwrap_or_else(|| crate::shell::aside(&dir, &name));
+        if had.is_none() {
+            rename_bin(&bin, &waits).map_err(|hr| (bin.clone(), hr))?;
+            tags(&bin, &waits);
+        }
         let (p, came) = (p.to_path_buf(), came.clone());
         Ok(Box::new(move |its| {
             // (Gone, and nobody knows where: then the old one is all there is.)
             let its = its.or_else(|| (!ops::there(&p) && ops::there(&dir)).then_some(&*p));
-            if its.is_none() && crate::compare::patiently(|| crate::shell::rename_raw(&waits, &bin).is_ok()) {
-                tags(&waits, &bin);
+            let mut stuck = None;
+            let Some(its) = its else {
+                if crate::compare::patiently(|| rename_bin(&waits, &bin).map_err(|hr| stuck = Some(hr)).is_ok()) {
+                    tags(&waits, &bin);
+                    came.borrow_mut().remove(&ops::key(&bin));
+                } else {
+                    // (Its note stays, another try may bring it back there.)
+                    came.borrow_mut().insert(ops::key(&bin), Back { to: waits, its: None, stuck });
+                }
                 return 0;
-            }
+            };
+            tags(&p, its);
             let mut to = waits.clone();
-            if let Some(its) = its {
-                tags(&p, its);
-                // Its name, or the next free one. (In the worst case it keeps the one it has.)
-                crate::compare::patiently(|| {
-                    let new = crate::shell::rename_raw(&waits, &was).map(|_| was.clone()).ok().or_else(|| crate::shell::settle(&waits, &dir, &name).ok());
-                    new.map(|new| to = new).is_some()
-                });
-                tags(&waits, &to);
-            }
+            // Its name, or the next free one. (In the worst case it keeps the one it has.)
+            crate::compare::patiently(|| {
+                let new = crate::shell::rename_raw(&waits, &was).map(|_| was.clone()).or_else(|_| crate::shell::settle(&waits, &dir, &name));
+                stuck = new.map(|new| to = new).err().map(|e| HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32));
+                stuck.is_none()
+            });
+            tags(&waits, &to);
             drop_record(&bin);
-            came.borrow_mut().insert(ops::key(&bin), (to, its.unwrap_or(&p).to_path_buf()));
+            came.borrow_mut().insert(ops::key(&bin), Back { to, its: Some(its.to_path_buf()), stuck });
             size
         }))
     }
@@ -712,10 +730,6 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<(&[&Fact], &Late)>, came:
     // What could not be taken away again keeps its place: what it had replaced waits with it.
     let stay: HashSet<String> = kept.iter().filter(|f| !matches!(f, Fact::Recycled(..))).map(|f| ops::key(at(f))).collect();
     for f in run {
-        if matches!(f, Fact::Recycled(_, bin) if out.other.get(&ops::key(bin)).is_some_and(|o| stay.contains(&ops::key(o)))) {
-            kept.push((*f).clone());
-            continue;
-        }
         let item = match f {
             Fact::Moved(_, p) if to_bin.is_some() => Item::new(p),
             Fact::Moved(a, b) => Item::onto(b, a),
@@ -723,11 +737,21 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<(&[&Fact], &Late)>, came:
             Fact::Recycled(a, bin) => Item::onto(bin, a),
             _ => continue,
         };
-        if let Some((to, its)) = came.borrow().get(&ops::key(&item.src)) {
+        if let Some(b) = came.borrow().get(&ops::key(&item.src)) {
             // (The new one may be gone from the bin by now.)
-            out.other.insert(ops::key(&item.src), its.clone());
-            back.push(Fact::Moved(item.src.clone(), to.clone()));
+            if let Some(its) = &b.its {
+                out.other.insert(ops::key(&item.src), its.clone());
+            }
+            back.push(Fact::Moved(item.src.clone(), b.to.clone()));
+            // What is left of its way back is one renaming.
+            if let (Fact::Recycled(was, _), true) = (f, b.stuck.is_some()) {
+                kept.push(Fact::Moved(was.clone(), b.to.clone()));
+            }
             asked.push((f, item));
+            continue;
+        }
+        if matches!(f, Fact::Recycled(_, bin) if out.other.get(&ops::key(bin)).is_some_and(|o| stay.contains(&ops::key(o)))) {
+            kept.push((*f).clone());
             continue;
         }
         let ours = match f {
@@ -778,18 +802,25 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<(&[&Fact], &Late)>, came:
         why.push(format!("{what} nejde bezpečně dát do koše, {stays} v „{}“", dir.display()));
     }
     // Where the other version is in its place by now (its tags too).
-    let changed = |p: &Path| out.other.get(&ops::key(p)).is_some_and(|o| came.borrow().contains_key(&ops::key(o)));
+    let changed = |p: &Path| out.other.get(&ops::key(p)).is_some_and(|o| came.borrow().get(&ops::key(o)).is_some_and(|b| b.its.is_some()));
     // Now, before an older version comes back to the same path with tags of its own.
     crate::tags::moved(&r.facts.iter().filter(|f| matches!(f, Fact::Recycled(p, _) if !changed(p))).filter_map(tagged_move).collect::<Vec<_>>());
     crate::tags::gone(&r.nuked.iter().filter(|p| !changed(p)).cloned().collect::<Vec<_>>());
     let mut ways = Ways::default();
+    // By their paths: there may be thousands.
+    let (mut went, mut failed) = (HashMap::new(), HashMap::new());
+    for d in &r.facts {
+        match d {
+            Fact::Moved(from, to) => went.entry(ops::key(from)).or_insert(Some(to)),
+            Fact::Recycled(from, _) => went.entry(ops::key(from)).or_insert(None),
+            _ => continue,
+        };
+    }
+    for x in &r.failed {
+        failed.entry(ops::key(&x.src)).or_insert(x.hr);
+    }
     for (i, (f, item)) in asked.iter().enumerate() {
-        let done = r.facts.iter().find_map(|d| match d {
-            Fact::Moved(from, to) if ops::same(from, &item.src) => Some(Some(to)),
-            Fact::Recycled(from, _) if ops::same(from, &item.src) => Some(None),
-            _ => None,
-        });
-        match done {
+        match went.get(&ops::key(&item.src)) {
             Some(Some(to)) => {
                 if from_bin {
                     drop_record(&item.src);
@@ -798,7 +829,9 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<(&[&Fact], &Late)>, came:
                 }
                 if let (Some(d), Some(n)) = (&item.dir, &item.name) {
                     if !ops::same(to, &d.join(n)) {
-                        why.push(format!("„{}“ je teď „{}“, to jméno už tu bylo", ops::name(Path::new(n)), ops::name(to)));
+                        let stuck = came.borrow().get(&ops::key(&item.src)).and_then(|b| b.stuck).filter(|_| !ops::there(&d.join(n)));
+                        let because = stuck.map_or("to jméno už tu bylo".into(), |hr| format!("přejmenovat ji nešlo: {}", ops::reason(hr)));
+                        why.push(format!("„{}“ je teď „{}“, {because}", ops::name(Path::new(n)), ops::name(to)));
                     }
                 }
             }
@@ -806,8 +839,8 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<(&[&Fact], &Late)>, came:
             None if changed(&item.src) => {}
             None if ways.blocked(&item.src).is_some() || ops::there(&item.src) => {
                 kept.push((*f).clone());
-                if let Some(x) = r.failed.iter().find(|x| ops::same(&x.src, &item.src)) {
-                    why.push(format!("„{}“: {}", ops::name(item.name.as_ref().map(Path::new).unwrap_or(&item.src)), ops::reason(HRESULT(x.hr))));
+                if let Some(&hr) = failed.get(&ops::key(&item.src)) {
+                    why.push(format!("„{}“: {}", ops::name(item.name.as_ref().map(Path::new).unwrap_or(&item.src)), ops::reason(HRESULT(hr))));
                 }
             }
             None => {}
@@ -867,9 +900,44 @@ fn drop_record(bin: &Path) {
     }
 }
 
+/// Takes a deleted item out of the bin, or back into it, by renaming. What Windows puts into the bin loses the
+/// rights its folder gave it and gets those of the bin, and a mere renaming leaves it with them: nobody else
+/// could open a file of a shared folder any more. So it gets those of the folder it comes to, as from the
+/// shell's engine. Its own stay.
+fn rename_bin(from: &Path, to: &Path) -> Result<(), HRESULT> {
+    crate::shell::rename_raw(from, to)?;
+    // (Of a link Windows would change the file it leads to.)
+    let e = if to.is_symlink() { 0 } else { unsafe { inherit(to) } };
+    if e != 0 {
+        crate::prefs::log(&format!("rights of a file from the bin: error {e}"));
+    }
+    Ok(())
+}
+
+windows_core::link!("advapi32.dll" "system" fn GetNamedSecurityInfoW(name: windows::core::PCWSTR, kind: i32, what: u32, owner: *mut PSID, group: *mut PSID, dacl: *mut *mut ACL, sacl: *mut *mut ACL, sd: *mut PSECURITY_DESCRIPTOR) -> u32);
+windows_core::link!("advapi32.dll" "system" fn SetNamedSecurityInfoW(name: windows::core::PCWSTR, kind: i32, what: u32, owner: PSID, group: PSID, dacl: *const ACL, sacl: *const ACL) -> u32);
+
+/// Windows works out anew what `p` inherits. Not for one that inherits nothing.
+unsafe fn inherit(p: &Path) -> u32 {
+    use std::ptr::null_mut;
+    const FILE_OBJECT: i32 = 1;
+    let (w, mut acl, mut sd) = (crate::fsys::wide_path(p), null_mut(), PSECURITY_DESCRIPTOR::default());
+    let w = windows::core::PCWSTR(w.as_ptr());
+    let (mut control, mut revision) = (0, 0);
+    unsafe {
+        let mut e = GetNamedSecurityInfoW(w, FILE_OBJECT, DACL_SECURITY_INFORMATION.0, null_mut(), null_mut(), &mut acl, null_mut(), &mut sd);
+        // (No list at all: a disk without rights.)
+        if e == 0 && !acl.is_null() && GetSecurityDescriptorControl(sd, &mut control, &mut revision).is_ok() && control & SE_DACL_PROTECTED.0 == 0 {
+            e = SetNamedSecurityInfoW(w, FILE_OBJECT, (DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION).0, PSID::default(), PSID::default(), acl, std::ptr::null());
+        }
+        LocalFree(Some(HLOCAL(sd.0)));
+        e
+    }
+}
+
 /// A deleted item is back where it was at once, never over another one. Its tags have not left yet.
 pub fn put_back(bin: &Path, was: &Path) -> bool {
-    let back = crate::shell::rename_raw(bin, was).is_ok();
+    let back = rename_bin(bin, was).is_ok();
     drop_record(bin);
     back
 }
