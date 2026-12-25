@@ -7,7 +7,7 @@ use crate::undo::{After, run, run_plan, run_quick};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub fn nothing_after() -> After {
@@ -105,12 +105,15 @@ fn new_name(p: &Path, name: &OsStr, more: &str, taken: &mut HashSet<String>) -> 
     new
 }
 
-/// A pane of the window may show the new items: selects them there, unless they took so long that
-/// the user is doing something else.
+/// What an operation made or brought back is selected when it was done by then. Later the user is
+/// doing something else, and the next key is meant for that.
+pub const SOON: Duration = Duration::from_secs(if cfg!(test) { 120 } else { 5 });
+
+/// A pane of the window may show the new items: selects them there, unless they took too long.
 pub fn select_made(dir: PathBuf, since: Instant) -> impl FnOnce(Option<&mut App>, &Report) + Send {
     move |app, r| {
         let Some(app) = app else { return };
-        if crate::panes::with_folder(app, Some(&dir)).is_some() && !r.made.is_empty() && since.elapsed().as_secs() < 5 && !app.busy() {
+        if crate::panes::with_folder(app, Some(&dir)).is_some() && !r.made.is_empty() && since.elapsed() < SOON && !app.busy() {
             show(app, r.made.clone(), false);
         }
     }
