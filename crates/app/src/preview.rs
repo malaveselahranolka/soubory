@@ -301,6 +301,8 @@ pub struct Preview {
     pub hidden: bool,
     /// What a folder was read with ([`Preview::with`]).
     listed: (bool, bool),
+    /// The reading whose links the window knows ([`Preview::fresh`]).
+    seen: u64,
     /// Largest side of a decoded picture; 0: pictures are left to thumbnails.
     max_px: u32,
     bmp: Option<ID2D1Bitmap>,
@@ -349,6 +351,7 @@ impl Preview {
             moved: false,
             hidden: false,
             listed: (false, false),
+            seen: 0,
             max_px,
             bmp: None,
             flow: Flow::default(),

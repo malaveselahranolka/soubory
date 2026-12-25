@@ -879,6 +879,9 @@ fn pane_content(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, 
     app.pane.hidden = app.prefs.show_hidden;
     app.pane.put(windows::Win32::Foundation::RECT { left: px(page.x), top: px(page.y), right: px(page.r()), bottom: px(page.b()) });
     app.pane.show(path, e);
+    if app.pane.fresh() && matches!(app.focus, Focus::Bar(Hit::Preview(crate::preview::Part::Link(_)))) {
+        app.focus = Focus::Bar(Hit::Preview(crate::preview::Part::Doc));
+    }
     let area = if media(app) { pic } else { area };
     let shown = app.pane.draw(c, t, area, (12.0, 12.0)) || matches!(app.pane.content, Content::Handler);
     if shown {

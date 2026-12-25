@@ -176,6 +176,13 @@ impl Ql {
         }
     }
 
+    /// Another file, or the same one read again: a link of that number is another one now.
+    fn settle(&mut self) {
+        if self.view.fresh() {
+            [&mut self.hover, &mut self.pressed, &mut self.focus].into_iter().for_each(|p| _ = p.take_if(|p| matches!(p, Part::Link(_))));
+        }
+    }
+
     /// The content changed. Most files are read and most operations done in a moment: what was
     /// shown stays that long instead of blinking. A renamed file is gone until the list has it.
     fn changed(&mut self) {
@@ -714,7 +721,10 @@ impl Drop for Away {
 /// window call sends meanwhile find nothing instead of a borrowed cell.
 fn with_ql<R>(f: impl FnOnce(&mut Ql) -> R) -> Option<R> {
     let mut ql = Away(QL.with(|q| q.borrow_mut().take()));
-    ql.0.as_mut().map(|ql| f(ql))
+    ql.0.as_mut().map(|ql| {
+        ql.settle();
+        f(ql)
+    })
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1008,6 +1018,29 @@ mod tests {
         assert_eq!((ql.key(VK_ESCAPE, false, false), ql.focus), (After::Nothing, None));
         assert_eq!(ql.key(VK_ESCAPE, false, false), After::Close);
         assert_eq!((ql.key(VK_DOWN, false, false), ql.key(VK_RETURN, false, false)), (After::Step, After::Press(Part::Open)));
+    }
+
+    /// The keyboard was on a link and another file came, or the same one again: Enter opens the
+    /// file, not whatever has that number now.
+    #[test]
+    fn a_link_loses_the_focus_with_its_text() {
+        let (mut ql, g) = painted();
+        ql.settle();
+        ql.focus = Some(Part::Link(0));
+        ql.settle();
+        assert_eq!(ql.key(VK_RETURN, false, false), After::Press(Part::Link(0)));
+        (ql.hover, ql.pressed) = (ql.focus, ql.focus);
+        ql.view.forget_file();
+        frame(&mut ql, &g);
+        QL.with(|q| *q.borrow_mut() = Some(Box::new(ql)));
+        assert_eq!(with_ql(|ql| (ql.key(VK_RETURN, false, false), ql.hover, ql.pressed)), Some((After::Press(Part::Open), None, None)));
+        // The content and the bar are the same parts in every file.
+        with_ql(|ql| {
+            ql.focus = Some(Part::Doc);
+            ql.view.forget_file();
+        });
+        assert_eq!(with_ql(|ql| ql.focus), Some(Some(Part::Doc)));
+        QL.with(|q| q.borrow_mut().take());
     }
 
     #[test]

@@ -50,6 +50,11 @@ impl Preview {
         self.generation
     }
 
+    /// True once for every reading: whoever holds the number of a link lets go of it.
+    pub fn fresh(&mut self) -> bool {
+        std::mem::replace(&mut self.seen, self.generation) != self.generation
+    }
+
     /// The next file, as far as the numbers of links go.
     #[cfg(test)]
     pub fn forget_file(&mut self) {
