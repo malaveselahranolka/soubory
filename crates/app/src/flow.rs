@@ -562,7 +562,9 @@ impl Flow {
         let Some(t) = self.doc.tables.get(k as usize) else { return Vec::new() };
         let sum: f32 = t.widths.iter().sum::<f32>().max(0.01);
         let col = self.column();
-        let (x, w) = if t.fit { (col.x, col.w) } else if sum <= self.view.w { (if self.doc.from_right { col.x + col.w - sum } else { col.x }, sum) } else { (self.view.x - self.x, sum) };
+        // From the right all begin where the widest one does.
+        let more = if self.doc.from_right { self.wide() - sum } else { 0.0 };
+        let (x, w) = if t.fit { (col.x, col.w) } else if sum <= self.view.w { (if self.doc.from_right { col.x + col.w - sum } else { col.x }, sum) } else { (self.view.x - self.x + more, sum) };
         let mut at = x;
         let mut v = vec![x];
         let wide = if t.fit { shared(&t.widths, &self.least[k as usize], w) } else { t.widths.iter().map(|share| share / sum * w).collect() };
@@ -893,8 +895,13 @@ impl Flow {
             for s in &self.laid[i].made {
                 for (n, r) in &s.links {
                     let r = s.rects(r).into_iter().map(|r| r.offset(x + s.at.0, y + s.at.1)).filter(|r| r.intersects(&self.area)).collect::<Vec<_>>();
-                    if !r.is_empty() {
-                        v.push((*n, r));
+                    if r.is_empty() {
+                        continue;
+                    }
+                    match v.last_mut() {
+                        // A paragraph was cut within it (highlight.rs): it is one link all the same.
+                        Some(l) if l.0 == *n => l.1.extend(r),
+                        _ => v.push((*n, r)),
                     }
                 }
             }
@@ -909,12 +916,16 @@ impl Flow {
     /// The words that are a link, of one in view.
     pub fn link_text(&self, n: u16) -> String {
         let of = |p: &Para| Some(p.text.get(p.spans.iter().find(|s| s.1 == Style::Link(n))?.0.clone())?.to_string());
-        let mut all = self.seen.iter().filter_map(|s| match &self.doc.pieces[s.0] {
+        let r = self.shown();
+        // One that was cut with its paragraph may go on in the piece before or behind those in view.
+        let near = self.doc.pieces.iter().take(r.end + 1).skip(r.start.saturating_sub(1));
+        let all = near.filter_map(|p| match p {
             Piece::Text(p) => of(p),
             Piece::Row(r) => r.cells.iter().find_map(of),
             _ => None,
         });
-        all.next().unwrap_or_default()
+        // (The space between them was cut away.)
+        all.collect::<Vec<_>>().join(" ")
     }
 
     /// The address of a link.
@@ -1002,11 +1013,16 @@ fn dress(c: &Canvas, t: &Theme, text: &str, spans: &[(Range<usize>, Style)], fon
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::theme::AccentPalette;
 
     /// Paints frames of a view `w` by `h`; `f` sees the flow after each.
+    /// Markdown that is cut (highlight.rs) at the space before „programu“, with another link behind.
+    pub fn link_over_a_cut() -> String {
+        format!("{}[Dokumentace k instalaci programu](https://a.cz) {}[další](https://b.cz)", "slovo ".repeat(662), "slovo ".repeat(800))
+    }
+
     struct Stage {
         g: crate::gfx::Gfx,
         t: Theme,
@@ -1189,9 +1205,39 @@ mod tests {
         assert!(ends(&f.laid[0].made[0]).0 < 1.0);
         // A sheet that begins at the right is shown from there.
         let mut f = Flow::default();
-        f.set(Doc { pieces: vec![Piece::Row(Row { cells: vec![p("a", None); 9], ..Default::default() })], tables: vec![Table { widths: vec![200.0; 9], fit: false }], from_right: true, ..Default::default() });
+        let sheet = |table, n| Piece::Row(Row { table, cells: vec![p("a", None); n], ..Default::default() });
+        let table = |n| Table { widths: vec![200.0; n], fit: false };
+        f.set(Doc { pieces: vec![sheet(0, 9), sheet(1, 5), sheet(2, 2)], tables: vec![table(9), table(5), table(2)], from_right: true, ..Default::default() });
         s.draw(&mut f, 900.0, 300.0);
         assert_eq!(f.across(), (1800.0 - 876.0, 1800.0, 876.0));
+        // Each of its sheets, however wide the others are.
+        let ends = |f: &Flow| [0, 1, 2].map(|k| (f.edges(k)[0], *f.edges(k).last().unwrap()));
+        assert_eq!(ends(&f), [(888.0 - 1800.0, 888.0), (888.0 - 1000.0, 888.0), (888.0 - 400.0, 888.0)]);
+        // The end at the left is that of the widest; a narrower one has gone out at the right by then.
+        f.by(-9999.0, 0.0);
+        s.draw(&mut f, 900.0, 300.0);
+        assert_eq!((f.across().0, ends(&f)[0], ends(&f)[1]), (0.0, (12.0, 1812.0), (812.0, 1812.0)));
+    }
+
+    /// A long paragraph, and it was cut within the words of a link: that is one link all the same.
+    #[test]
+    fn a_link_over_two_pieces_is_one() {
+        let s = Stage::new("link");
+        let mut f = Flow::default();
+        f.set(crate::markdown::read(&link_over_a_cut()).unwrap());
+        assert!(f.doc.pieces.len() > 2);
+        s.draw(&mut f, 900.0, 3000.0);
+        let v = f.links_shown();
+        assert_eq!(v.iter().map(|l| l.0).collect::<Vec<_>>(), [0, 1]);
+        // The end of a line, the next one, and the first of the next piece.
+        assert!(v[0].1.len() > 1 && v[0].1.is_sorted_by(|a, b| a.y < b.y), "{v:?}");
+        assert_eq!((f.link_text(0).as_str(), f.link_text(1).as_str()), ("Dokumentace k instalaci programu", "další"));
+        assert!(v[0].1.iter().all(|r| f.link_at(r.cx(), r.cy()) == Some(0)));
+        // Its whole name also when only the end of it is in view.
+        s.draw(&mut f, 900.0, 60.0);
+        f.to(v[0].1.last().unwrap().y - 12.0);
+        s.draw(&mut f, 900.0, 60.0);
+        assert_eq!((f.shown(), f.links_shown()[0].0, f.link_text(0).as_str()), (1..2, 0, "Dokumentace k instalaci programu"));
     }
 
     /// Every kind of piece, a view at a time: each comes into view, only what is seen is laid out,

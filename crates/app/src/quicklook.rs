@@ -1049,6 +1049,23 @@ mod tests {
         assert_eq!((ql.key(VK_DOWN, false, false), ql.key(VK_RETURN, false, false)), (After::Step, After::Press(Part::Open)));
     }
 
+    /// A paragraph was cut within a link: Tab goes on from it.
+    #[test]
+    fn tab_goes_past_a_link_over_two_pieces() {
+        let (mut ql, g) = painted();
+        ql.size.1 = 3000.0;
+        let doc = || crate::markdown::read(&crate::flow::tests::link_over_a_cut()).unwrap();
+        ql.view.content = Content::Flow(doc());
+        ql.view.flow.set(doc());
+        frame(&mut ql, &g);
+        let mut round = Vec::new();
+        for _ in 0..4 {
+            ql.key(VK_TAB, false, false);
+            round.push(ql.focus);
+        }
+        assert_eq!(round, [Some(Part::Link(0)), Some(Part::Link(1)), Some(Part::Open), None]);
+    }
+
     #[test]
     fn what_is_only_in_the_cloud_is_called_what_it_is() {
         let (mut ql, _) = painted();
