@@ -7,7 +7,7 @@ use crate::app::App;
 use crate::fsys::{self, Entry};
 use crate::progress;
 use crate::shell::ops::{self, Fact, Item, Report};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,10 +22,13 @@ pub struct Outcome {
     pub kept: usize,
     /// No longer missing or older when their turn came.
     pub changed: usize,
-    /// New versions whose old one is in the bin and whose name somebody took: they wait under „~fm-“.
-    pub stuck: Vec<PathBuf>,
+    /// New versions whose old one is gone and that could not take its name: they wait under „~fm-“.
+    /// With it, whether the old one is in the bin.
+    pub stuck: Vec<(PathBuf, bool)>,
     /// Copies nobody needs and that could not be removed.
     pub litter: Vec<PathBuf>,
+    /// The drive is out: nobody knows what is left on it.
+    pub away: bool,
     /// The tags of the old versions, for the new ones.
     pub tags: Vec<(PathBuf, u8)>,
     /// Why one of the folders cannot be reached.
@@ -120,6 +123,7 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
     if !ready.is_empty() {
         exchange(owner, ready, &mut r, &mut out);
     }
+    out.away = !used.is_empty() && fsys::Ways::default().blocked(to).is_some();
     (r, out)
 }
 
@@ -137,12 +141,18 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
     let tags: Vec<u8> = ready.iter().map(|s| crate::tags::mask(&s.old)).collect();
     let (there, gone): (Vec<_>, Vec<_>) = ready.iter().partition(|s| ops::there(&s.old));
     let missing: HashSet<String> = gone.iter().map(|s| ops::key(&s.old)).collect();
+    // Somebody may go on with an old version while a question stands, or before another try.
+    let as_seen = |p: &Path| fsys::entry_of(p).map(|e| (e.size, e.modified));
+    let seen: HashMap<String, _> = there.iter().map(|s| (ops::key(&s.old), as_seen(&s.old))).collect();
+    #[cfg(test)]
+    BEFORE.with(|f| f.take().into_iter().for_each(|f| f()));
     // Where there is no bin it asks before anything goes for good; after a no the old one stays.
     let items = there.iter().map(|s| Item::new(&s.old));
     #[cfg(test)]
     let items = items.filter(|i| !NO.with_borrow(|no| no.contains(&i.src)));
     let items: Vec<Item> = items.collect();
-    let b = if items.is_empty() { Report::default() } else { ops::run(owner, ops::Kind::Recycle, items) };
+    let same = move |p: &Path| seen.get(&ops::key(p)).is_none_or(|was| *was == as_seen(p));
+    let b = if items.is_empty() { Report::default() } else { ops::only_if(same, || ops::run(owner, ops::Kind::Recycle, items)) };
     let binned: HashSet<String> = b.facts.iter().filter_map(|f| if let Fact::Recycled(p, _) = f { Some(ops::key(p)) } else { None }).collect();
     let nuked: HashSet<String> = b.nuked.iter().map(|p| ops::key(p)).collect();
     // Undo goes backwards: the new versions leave before the old ones come back.
@@ -152,6 +162,10 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
     r.cancelled |= b.cancelled;
     #[cfg(test)]
     BETWEEN.with(|f| f.take().into_iter().for_each(|f| f()));
+    // The names are free now. What needs an administrator for that, or is just being scanned, is left
+    // to the engine, all of it at once; it replaces nothing either.
+    let (mut put, mut rest) = (HashMap::new(), Vec::new());
+    let mut free = Vec::new();
     for (s, mask) in ready.into_iter().zip(tags) {
         let k = ops::key(&s.old);
         // (An administrator's process says nothing: then only the disk knows.)
@@ -160,21 +174,37 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
             out.litter.extend((!remove(&s.tmp)).then_some(s.tmp));
             continue;
         }
-        // Where only an administrator may rename, or a virus scan has the new file open, the engine does
-        // it, as with every rename. It does not replace either: it asks for another name.
-        let put = crate::shell::rename_now(owner, &s.tmp, s.old.file_name().unwrap_or_default());
-        let end = put.facts.iter().find_map(|f| if let Fact::Moved(_, to) = f { Some(to.clone()) } else { None });
-        r.failed.extend(put.failed);
-        let place = match end {
+        match crate::shell::rename_raw(&s.tmp, &s.old) {
+            Ok(()) => drop(put.insert(k, s.old.clone())),
+            Err(hr) if matches!(hr.0 as u32 & 0xFFFF, 5 | 32 | 33) && !ops::there(&s.old) => rest.push(Item::onto(&s.tmp, &s.old)),
+            Err(hr) => r.failed.extend(ops::failed(s.tmp.clone(), Some(s.old.clone()), hr).failed),
+        }
+        free.push((s, mask));
+    }
+    if !rest.is_empty() {
+        let its = ops::run(owner, ops::Kind::Rename, rest);
+        for f in &its.facts {
+            if let Fact::Moved(from, to) = f
+                && let Some((s, _)) = free.iter().find(|x| ops::same(&x.0.tmp, from))
+            {
+                put.insert(ops::key(&s.old), to.clone());
+            }
+        }
+        r.failed.extend(its.failed);
+    }
+    for (s, mask) in free {
+        let k = ops::key(&s.old);
+        let place = match put.remove(&k) {
             Some(p) if ops::same(&p, &s.old) => {
                 out.copied += 1;
-                out.tags.extend((mask != 0).then(|| (s.old.clone(), mask)));
-                r.made.push(s.old.clone());
-                s.old
+                out.tags.extend((mask != 0).then(|| (p.clone(), mask)));
+                r.made.push(p.clone());
+                p
             }
+            // (Asked by the engine, the user may have given it another name.)
             p => {
                 let p = p.unwrap_or(s.tmp);
-                out.stuck.push(p.clone());
+                out.stuck.push((p.clone(), binned.contains(&k)));
                 p
             }
         };
@@ -189,6 +219,8 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
 
 #[cfg(test)]
 thread_local! {
+    /// What another program does to an old version just before that goes.
+    static BEFORE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// What another program does between the bin and the new version's taking its place.
     static BETWEEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// Old versions with no bin about which the user said no: the engine leaves them alone then.
@@ -218,6 +250,7 @@ pub fn start(app: &App, roots: [PathBuf; 2], side: usize, plan: Vec<Diff>) {
     let known = progress::Plan { kind: Some(ops::Kind::Copy), sources, target: Some(roots[1 - side].clone()) };
     let out = Arc::new(Mutex::new(Outcome::default()));
     let its = out.clone();
+    let to = crate::shell::long_form(&roots[1 - side]);
     let work = move |h| {
         let (r, o) = run(h, &roots, side, &plan);
         *its.lock().unwrap() = o;
@@ -232,10 +265,21 @@ pub fn start(app: &App, roots: [PathBuf; 2], side: usize, plan: Vec<Diff>) {
                 crate::tags::add(&v, i);
             }
         }
-        // What the engine has left half done is said already.
-        let Some(app) = app.filter(|_| r.torn.is_empty() && r.half.is_empty()) else { return };
-        let (text, bad) = o.note(r.cancelled);
-        if bad { app.fail(&text) } else { app.note(&text) }
+        for p in o.stuck.iter().map(|s| &s.0).chain(&o.litter) {
+            crate::prefs::log(&format!("comparing: left {}", p.display()));
+        }
+        let (text, bad) = o.note(&to, r.cancelled);
+        match app {
+            Some(app) if bad => app.fail(&text),
+            // What the engine has left half done is said already.
+            Some(app) if r.torn.is_empty() && r.half.is_empty() => app.note(&text),
+            Some(_) => {}
+            // Its window is closed: what is left lying about is said in another one.
+            None => {
+                let mut once = Some(text).filter(|_| bad);
+                crate::win::for_each_other_app(HWND::default(), |a| once.take().into_iter().for_each(|t| a.fail(&t)));
+            }
+        }
     };
     crate::undo::run_plan(app.hwnd, what, known, work, Box::new(after));
 }
@@ -250,15 +294,20 @@ fn new_items(n: usize) -> String {
     }
 }
 
-/// „~fm-a.txt“ a další (2)
-fn named(v: &[PathBuf]) -> String {
-    let more = if v.len() > 1 { format!(" a další ({})", v.len() - 1) } else { String::new() };
-    format!("„{}“{more}", ops::name(&v[0]))
+/// „podsložka\~fm-a.txt“ a další (2)
+fn named(root: &Path, mut v: impl Iterator<Item = impl AsRef<Path>>) -> Option<String> {
+    let first = v.next()?;
+    let first = first.as_ref();
+    let more = match v.count() {
+        0 => String::new(),
+        n => format!(" a další ({n})"),
+    };
+    Some(format!("„{}“{more}", first.strip_prefix(root).unwrap_or(first).display()))
 }
 
 impl Outcome {
-    /// The note at the end, and whether it is bad news.
-    pub fn note(&self, cancelled: bool) -> (String, bool) {
+    /// The note at the end, and whether it is bad news. `root`: the folder it all went to.
+    pub fn note(&self, root: &Path, cancelled: bool) -> (String, bool) {
         if let Some(why) = &self.blocked {
             return (format!("Zkopírovat se nepodařilo: {why}."), true);
         }
@@ -281,13 +330,17 @@ impl Outcome {
             n @ 2..=4 => v.push(format!("{n} položky se mezitím změnily a zůstaly, jak jsou.")),
             n => v.push(format!("{} položek se mezitím změnilo a zůstalo, jak jsou.", crate::search::thousands(n))),
         }
-        if !self.stuck.is_empty() {
-            v.push(format!("Nová verze zůstala jako {}, přejmenovat ji nešlo, původní je v koši.", named(&self.stuck)));
+        if let Some(names) = named(root, self.stuck.iter().map(|s| &s.0)) {
+            let bin = if self.stuck.iter().all(|s| s.1) { ", původní je v koši" } else { "" };
+            v.push(format!("Nová verze zůstala jako {names}, přejmenovat ji nešlo{bin}."));
         }
-        if !self.litter.is_empty() {
-            v.push(format!("Nepotřebnou kopii {} se nepodařilo smazat.", named(&self.litter)));
+        if let Some(names) = named(root, self.litter.iter()) {
+            v.push(format!("Nepotřebnou kopii {names} se nepodařilo smazat."));
         }
-        (v.join(" "), !self.stuck.is_empty() || !self.litter.is_empty())
+        if self.away {
+            v.push("Cílová složka přestala odpovídat, mohly v ní zůstat soubory „~fm-…“.".into());
+        }
+        (v.join(" "), self.away || !self.stuck.is_empty() || !self.litter.is_empty())
     }
 }
 

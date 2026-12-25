@@ -150,6 +150,7 @@ fn missing_and_newer_items_go_there_and_one_undo_brings_all_back() {
 #[test]
 fn the_report_and_the_words_say_what_was_done() {
     let t = mixed("words");
+    let root = PathBuf::new();
     let was = t.all(RIGHT);
     let (r, o) = go(&t, t.plan(LEFT), never);
     t.safe(&was, &r, &[]);
@@ -157,11 +158,11 @@ fn the_report_and_the_words_say_what_was_done() {
     let kinds: Vec<bool> = r.facts.iter().map(|f| matches!(f, Fact::Recycled(..))).collect();
     assert_eq!(kinds, [true, true, true, false, false, false, false, false, false, false]);
     assert_eq!((o.copied, o.kept, o.changed), (7, 0, 0));
-    assert_eq!(o.note(false), ("Zkopírováno 7 položek.".into(), false));
+    assert_eq!(o.note(&root, false), ("Zkopírováno 7 položek.".into(), false));
     let o = Outcome { copied: 13, kept: 2, ..Default::default() };
-    assert_eq!(o.note(false).0, "Zkopírováno 13 položek. 2 starší verze zůstaly beze změny.");
+    assert_eq!(o.note(&root, false).0, "Zkopírováno 13 položek. 2 starší verze zůstaly beze změny.");
     let o = Outcome { copied: 1, kept: 5, changed: 1, ..Default::default() };
-    assert_eq!(o.note(true).0, "Zrušeno. Zkopírována 1 položka. Vrátíte je Ctrl+Z. 5 starších verzí zůstalo beze změny. 1 položka se mezitím změnila a zůstala, jak je.");
+    assert_eq!(o.note(&root, true).0, "Zrušeno. Zkopírována 1 položka. Vrátíte je Ctrl+Z. 5 starších verzí zůstalo beze změny. 1 položka se mezitím změnila a zůstala, jak je.");
 }
 
 #[test]
@@ -199,6 +200,7 @@ fn held(p: &Path) -> std::fs::File {
 #[test]
 fn an_old_version_in_use_stays_and_the_others_are_exchanged() {
     let t = mixed("locked");
+    let root = t.p(RIGHT, "");
     // Its copy is read-only, like the source.
     let mut readonly = std::fs::metadata(t.p(LEFT, "novy.txt")).unwrap().permissions();
     readonly.set_readonly(true);
@@ -213,7 +215,7 @@ fn an_old_version_in_use_stays_and_the_others_are_exchanged() {
     t.safe(&was, &r, &[]);
     let is = t.all(RIGHT);
     assert_eq!((is["novy.txt"].0.as_str(), is[r"spolu\novy.txt"].0.as_str()), ("stará", "nová verze"));
-    assert_eq!((o.copied, o.kept, o.note(false).0.as_str()), (6, 1, "Zkopírováno 6 položek. 1 starší verze zůstala beze změny."));
+    assert_eq!((o.copied, o.kept, o.note(&root, false).0.as_str()), (6, 1, "Zkopírováno 6 položek. 1 starší verze zůstala beze změny."));
 }
 
 /// The disk fails near the end of a big file.
@@ -244,19 +246,55 @@ fn a_file_that_cannot_be_read_to_its_end_leaves_the_old_version() {
 #[test]
 fn a_name_taken_in_between_keeps_all_three_files() {
     let t = Own::new("taken");
-    t.0.file(LEFT, "a.txt", "nová verze", 0.0);
-    t.0.file(RIGHT, "a.txt", "stará", 50.0);
+    t.0.file(LEFT, r"b\a.txt", "nová verze", 0.0);
+    t.0.file(RIGHT, r"b\a.txt", "stará", 50.0);
     let was = t.all(RIGHT);
-    let (name, roots) = (t.p(RIGHT, "a.txt"), t.roots());
+    let (name, roots, root) = (t.p(RIGHT, r"b\a.txt"), t.roots(), t.p(RIGHT, ""));
     let theirs = name.clone();
     BETWEEN.set(Some(Box::new(move || std::fs::write(theirs, "cizí").unwrap())));
     let (r, o) = run(HWND::default(), &roots, LEFT, &t.plan(LEFT));
     assert_eq!(std::fs::read_to_string(&name).unwrap(), "cizí");
     std::fs::remove_file(&name).unwrap();
     t.safe(&was, &r, &["~fm-a.txt"]);
-    assert_eq!(std::fs::read_to_string(t.p(RIGHT, "~fm-a.txt")).unwrap(), "nová verze");
-    assert_eq!((o.copied, o.kept, &o.stuck), (0, 0, &vec![long_form(&t.p(RIGHT, "~fm-a.txt"))]));
-    assert_eq!(o.note(false), ("Zkopírováno 0 položek. Nová verze zůstala jako „~fm-a.txt“, přejmenovat ji nešlo, původní je v koši.".into(), true));
+    let waits = long_form(&t.p(RIGHT, r"b\~fm-a.txt"));
+    assert_eq!(std::fs::read_to_string(&waits).unwrap(), "nová verze");
+    assert_eq!((o.copied, o.kept, &o.stuck), (0, 0, &vec![(waits, true)]));
+    assert_eq!(o.note(&root, false), ("Zkopírováno 0 položek. Nová verze zůstala jako „b\\~fm-a.txt“, přejmenovat ji nešlo, původní je v koši.".into(), true));
+}
+
+/// Somebody saves an old version at the last moment, as while a question stands.
+#[test]
+fn an_old_version_somebody_works_on_meanwhile_stays() {
+    let t = mixed("worked");
+    let was = t.all(RIGHT);
+    let p = t.p(RIGHT, "novy.txt");
+    let theirs = p.clone();
+    BEFORE.set(Some(Box::new(move || std::fs::write(theirs, "právě uložená").unwrap())));
+    let (r, o) = run(HWND::default(), &t.roots(), LEFT, &t.plan(LEFT));
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "právě uložená");
+    assert_eq!((o.copied, o.kept, r.failed.len(), &o.litter), (6, 1, 0, &vec![]));
+    std::fs::write(&p, "stará").unwrap();
+    t.0.touch(RIGHT, "novy.txt", 50.0);
+    t.safe(&was, &r, &[]);
+}
+
+/// Ctrl+Z while a program has one of the new versions open: both versions of it wait for the next one.
+#[test]
+fn an_undo_that_cannot_take_a_new_version_away_leaves_the_old_one_in_the_bin() {
+    let t = mixed("undo");
+    let was = t.all(RIGHT);
+    let mut app = App::new(Loc::Computer);
+    app.offscreen = true;
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    let copied = t.all(RIGHT);
+    let used = held(&t.p(RIGHT, "novy.txt"));
+    crate::undo::undo(&mut app);
+    drop(used);
+    let mut half = was.clone();
+    half.insert("novy.txt".into(), copied["novy.txt"].clone());
+    assert_eq!(t.all(RIGHT), half);
+    crate::undo::undo(&mut app);
+    assert_eq!(t.all(RIGHT), was);
 }
 
 #[test]
@@ -338,8 +376,9 @@ fn a_folder_known_by_its_short_name_is_copied_too() {
 fn a_folder_that_cannot_be_reached_is_said() {
     let out = crate::fsys::free_drive(0).join("x");
     let t = Own::new("away");
+    let root = PathBuf::new();
     t.0.file(LEFT, "a.txt", "x", 0.0);
     let (r, o) = run(HWND::default(), &[t.0.root(LEFT), out], LEFT, &t.plan(LEFT));
     assert!(r.facts.is_empty() && r.failed.len() == 1);
-    assert_eq!(o.note(false), ("Zkopírovat se nepodařilo: jednotka není připojená.".into(), true));
+    assert_eq!(o.note(&root, false), ("Zkopírovat se nepodařilo: jednotka není připojená.".into(), true));
 }

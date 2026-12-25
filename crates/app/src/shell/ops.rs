@@ -165,6 +165,24 @@ const IGNORED: i32 = 0x0027_0005; // the user skipped it
 /// Written down for an item the engine would have deleted for good. A code of our own (the
 /// customer bit), which nothing else in an operation says.
 const NO_BIN: i32 = 0xA027_0001_u32 as i32;
+thread_local! {
+    /// See [`only_if`].
+    static ONLY_IF: RefCell<Option<Box<dyn Fn(&Path) -> bool>>> = const { RefCell::new(None) };
+}
+
+/// `f` deletes only what `ok` agrees to at the very moment, after every question and with every new
+/// try. The rest is skipped. (An administrator's process does not ask.)
+pub fn only_if<R>(ok: impl Fn(&Path) -> bool + 'static, f: impl FnOnce() -> R) -> R {
+    ONLY_IF.set(Some(Box::new(ok)));
+    let r = f();
+    ONLY_IF.take();
+    r
+}
+
+fn may_go(p: &Path) -> bool {
+    ONLY_IF.with_borrow(|ok| ok.as_ref().is_none_or(|ok| ok(p)))
+}
+
 /// What the engine is told then: it leaves the item alone and goes on (at an unknown code it
 /// would give up the whole operation).
 const LEAVE_IT: HRESULT = HRESULT(0x8027_0002_u32 as i32);
@@ -281,7 +299,11 @@ impl Sink {
             }
         }
         let to = fs_path(made).map(|p| long_form(&p));
-        let hr = if self.refused.borrow_mut().remove(&key(&src)) { NO_BIN } else { hr.0 };
+        let hr = match () {
+            _ if self.refused.borrow_mut().remove(&key(&src)) => NO_BIN,
+            _ if hr == LEAVE_IT && !may_go(&src) => IGNORED,
+            _ => hr.0,
+        };
         self.events.borrow_mut().push(Event { src, want, before, to, dir, hr });
     }
 }
@@ -321,10 +343,13 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
     fn PreDeleteItem(&self, f: u32, i: Ref<IShellItem>) -> Result<()> {
         self.pre(&i, None, &PCWSTR::null());
+        let src = fs_path(&i).map(|p| long_form(&p)).unwrap_or_default();
+        if !may_go(&src) {
+            return Err(Error::from_hresult(LEAVE_IT));
+        }
         if self.kind != Kind::Recycle {
             return Ok(());
         }
-        let src = fs_path(&i).map(|p| long_form(&p)).unwrap_or_default();
         if f & TO_BIN != 0 {
             self.to_bin.borrow_mut().insert(key(&src));
             return Ok(());

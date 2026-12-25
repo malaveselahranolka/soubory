@@ -177,7 +177,9 @@ fn finish(d: Done, asking: Option<&mut App>) {
     let new = matches!(d.goal, Goal::New);
     let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter(|f| new || matches!(f, Fact::Moved(..))).filter_map(tagged_move).collect();
     crate::tags::moved(&moved);
-    crate::tags::gone(&d.report.nuked);
+    if new {
+        crate::tags::gone(&d.report.nuked);
+    }
     let back = if let Goal::Back(back, _) = &d.goal { Some(*back) } else { None };
     crate::usage::changed(&d.report);
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
@@ -477,7 +479,8 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
                 // When the bin was emptied since, a copy is all that is left.
                 let to_bin = match first {
                     Fact::Moved(a, _) => goes_to_bin(a),
-                    Fact::Created(_) => of.iter().any(|p| !ops::there(p)),
+                    // Nor may a full bin throw out for it what the same step put there.
+                    Fact::Created(_) => of.iter().any(|p| !ops::there(p)) || facts.iter().any(|f| matches!(f, Fact::Recycled(..))),
                     _ => false,
                 };
                 run_back(owner, &rev[i..i + n], to_bin, &mut out, &mut kept, &mut why);
@@ -567,7 +570,13 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
     let mut gone: Vec<&Path> = Vec::new();
     let mut ways = Ways::default();
     let mut blocked = None;
+    // What could not be taken away again keeps its place: what it had replaced waits with it.
+    let stay: HashSet<String> = kept.iter().filter_map(|f| if let Fact::Created(p) = f { Some(ops::key(p)) } else { None }).collect();
     for f in run {
+        if matches!(f, Fact::Recycled(a, _) if stay.contains(&ops::key(a))) {
+            kept.push((*f).clone());
+            continue;
+        }
         let item = match f {
             Fact::Moved(_, p) if to_bin => Item::new(p),
             Fact::Moved(a, b) => Item::onto(b, a),
@@ -620,6 +629,7 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
     }
     // Now, before an older version comes back to the same path with tags of its own.
     crate::tags::moved(&r.facts.iter().filter(|f| matches!(f, Fact::Recycled(..))).filter_map(tagged_move).collect::<Vec<_>>());
+    crate::tags::gone(&r.nuked);
     let mut ways = Ways::default();
     for (i, (f, item)) in asked.iter().enumerate() {
         let done = r.facts.iter().find_map(|d| match d {
