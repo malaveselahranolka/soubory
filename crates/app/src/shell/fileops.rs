@@ -391,8 +391,16 @@ pub fn notify_removed(p: &Path) {
 }
 
 pub(super) fn notify(p: &Path, event: SHCNE_ID) {
+    #[cfg(test)]
+    TOLD.with_borrow_mut(|t| t.push((p.to_path_buf(), event.0)));
     let w = fsys::wide_os(p);
     unsafe { SHChangeNotify(event, SHCNF_PATHW, Some(w.as_ptr() as *const c_void), None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the shell and its windows were told by `notify`.
+    pub(super) static TOLD: std::cell::RefCell<Vec<(PathBuf, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub fn make_dir(p: &Path) -> std::io::Result<()> {

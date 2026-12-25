@@ -527,7 +527,7 @@ thread_local! {
     /// What the user presses in a dialog, and does meanwhile.
     pub(crate) static ANSWER: RefCell<Option<Box<dyn FnMut() -> i32>>> = const { RefCell::new(None) };
     /// What goes into the bin (and its bytes) goes there instead: it says where.
-    pub(super) static PUT: RefCell<Option<Box<dyn Fn(&Path, u64) -> PathBuf>>> = const { RefCell::new(None) };
+    pub(crate) static PUT: RefCell<Option<Box<dyn Fn(&Path, u64) -> PathBuf>>> = const { RefCell::new(None) };
     static FRESH: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     pub(crate) static PATIENCE: Cell<Duration> = const { Cell::new(Duration::from_secs(600)) };
     /// The next question is "Zkusit znovu" and hears yes, once this is done; what it said.
@@ -1131,4 +1131,51 @@ fn two_operations_at_once_fill_the_bin_and_no_more() {
     let sum = |n: fn(&Report) -> usize| r.iter().map(|r| n(&r.0)).sum::<usize>();
     assert_eq!((sum(|r| r.facts.len()), sum(|r| r.no_bin.len()), sum(|r| r.failed.len() + r.nuked.len())), (9, 15, 0), "{r:?}");
     assert!(r.iter().all(|r| !r.0.cancelled && r.1.is_empty()) && files.iter().flatten().filter(|p| there(p)).count() == 15);
+}
+
+/// An exchange of two files in `d`: the old one lies in "bin" and waits as "aside".
+fn exchange(d: &Dir) -> Report {
+    let (old, aside) = (d.p("bin/a.txt"), d.p("aside.txt"));
+    run_exchange(HWND::default(), vec![Item::new(d.p("a.txt"))], move |p| {
+        crate::shell::rename_raw(&old, &aside).map_err(|hr| (old.clone(), hr))?;
+        let (p, aside) = (p.to_path_buf(), aside.clone());
+        Ok(Box::new(move |_| {
+            // Told of it now, the shell takes the old one for the one that is gone.
+            fileops::TOLD.with_borrow(|t| assert!(t.contains(&(p.clone(), SHCNE_DELETE.0)), "{t:?}"));
+            crate::shell::rename_raw(&aside, &p).unwrap();
+            0
+        }))
+    })
+}
+
+/// The shell hears that the new version is gone before the old one takes its name, and not once more after that.
+#[test]
+fn the_shell_hears_of_an_exchange_in_the_order_it_was_made() {
+    let d = Dir::new("told");
+    d.w("bin/a.txt", "stará");
+    let p = d.w("a.txt", "nová");
+    let r = exchange(&d);
+    assert!(d.r("a.txt") == "stará" && matches!(&r.facts[..], [Fact::Recycled(..)]), "{r:?}");
+    assert_eq!(fileops::TOLD.take(), [(p, SHCNE_DELETE.0)]);
+}
+
+/// The one in the bin is what a program has open: that program is looked for, and the file is known by its name.
+#[test]
+fn who_has_the_old_version_open_is_asked_and_not_who_has_the_new_one() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = Dir::new("whose");
+    let old = d.w("bin/a.txt", "stará");
+    let p = d.w("a.txt", "nová");
+    let held = |p: &Path| std::fs::File::options().read(true).share_mode(1).open(p).unwrap();
+    for (used, by) in [(held(&old), &old), (held(&p), &p)] {
+        let r = run_exchange(HWND::default(), vec![Item::new(&p)], { let old = old.clone(); let aside = d.p("aside.txt"); move |_| {
+            crate::shell::rename_raw(&old, &aside).map_err(|hr| (old.clone(), hr))?;
+            let (old, aside) = (old.clone(), aside.clone());
+            Ok(Box::new(move |_| { crate::shell::rename_raw(&aside, &old).unwrap(); 0 }))
+        }});
+        drop(used);
+        assert_eq!((r.failed.len(), &r.failed[0].src, in_use(Kind::Recycle, &r.failed)), (1, &p, vec![by.clone()]), "{r:?}");
+        assert!(SAID.take().starts_with("Položku „a.txt“ se nepodařilo přesunout do koše."));
+        assert_eq!((d.r("a.txt"), d.r("bin/a.txt")), ("nová".into(), "stará".into()));
+    }
 }

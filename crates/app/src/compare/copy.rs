@@ -273,7 +273,7 @@ thread_local! {
 }
 
 /// A virus scan has a new file open for a moment: tries `f` again until it is done.
-fn patiently(mut f: impl FnMut() -> bool) -> bool {
+pub fn patiently(mut f: impl FnMut() -> bool) -> bool {
     [0, 0, 200, 1000].into_iter().any(|ms| {
         std::thread::sleep(Duration::from_millis(ms));
         #[cfg(test)]

@@ -823,6 +823,7 @@ fn same_content(paths: &[PathBuf; 2], token: &CancelToken, more: impl FnMut(u64)
 
 mod copy;
 mod pair;
+pub use copy::patiently;
 pub use pair::*;
 
 #[cfg(test)]

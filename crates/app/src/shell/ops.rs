@@ -82,7 +82,8 @@ pub enum Fact {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Failed {
     pub src: PathBuf,
-    /// Where it was going (its folder and name there), so that a retry does just this item.
+    /// Where it was going (its folder and name there), so that a retry does just this item. In an exchange
+    /// ([`run_exchange`]) the other version, when that is the one that could not be moved.
     pub to: Option<PathBuf>,
     pub hr: i32,
 }
@@ -200,7 +201,7 @@ fn is_dir(p: &Path) -> bool {
 // ---- what the engine reports ---------------------------------------------------------------------
 
 const PENDING: i32 = 0x0027_000B; // asked about later, reported again then
-const IGNORED: i32 = 0x0027_0005; // the user skipped it
+pub const IGNORED: i32 = 0x0027_0005; // the user skipped it
 /// Written down for an item the engine would have deleted for good. A code of our own (the
 /// customer bit), which nothing else in an operation says.
 const NO_BIN: i32 = 0xA027_0001_u32 as i32;
@@ -208,7 +209,7 @@ thread_local! {
     /// See [`only_if`].
     static ONLY_IF: RefCell<Option<Box<dyn Fn(&Path) -> bool>>> = const { RefCell::new(None) };
     /// See [`run_exchange`].
-    static BACK: RefCell<Option<Box<dyn Fn(&Path, &Path) -> bool>>> = const { RefCell::new(None) };
+    static BACK: RefCell<Option<Box<Back>>> = const { RefCell::new(None) };
 }
 
 /// `f` deletes only what `ok` agrees to at the very moment, after every question and with every new
@@ -800,9 +801,15 @@ pub fn run_binned(owner: HWND, items: Vec<Item>) -> Report {
     r
 }
 
-/// [`run_binned`] for files that have another version in the bin: right after each is in (from, to), `back` brings
-/// that one, so that the bin may be emptied at any time. When it says no, the file is put back too.
-pub fn run_exchange(owner: HWND, items: Vec<Item>, back: impl Fn(&Path, &Path) -> bool + 'static) -> Report {
+/// Told where in the bin the file is now, or that it is not there. Returns how many bytes have left the bin.
+pub type End = Box<dyn FnOnce(Option<&Path>) -> u64>;
+
+/// See [`run_exchange`]. An error comes with the path of the other version.
+type Back = dyn Fn(&Path) -> std::result::Result<End, (PathBuf, HRESULT)>;
+
+/// [`run_binned`] for files that have another version in the bin: right before each goes, `back` brings that one
+/// beside it, and its `End` gives it the place. So the folder always has one of them. After an error the file stays.
+pub fn run_exchange(owner: HWND, items: Vec<Item>, back: impl Fn(&Path) -> std::result::Result<End, (PathBuf, HRESULT)> + 'static) -> Report {
     BACK.set(Some(Box::new(back)));
     let r = run_binned(owner, items);
     BACK.take();
@@ -858,6 +865,8 @@ fn into_bin(items: &[Item]) -> Report {
             disk = (on, patience());
         }
         let mut dir = false;
+        // Its other version, when that is what could not be moved.
+        let mut old = None;
         // `may_go` may take long, so it is asked while no bin is in hand. (Again at the end it costs nothing.)
         let mut looked = ONLY_IF.with_borrow(Option::is_none);
         // None: it is left where it is. Again, when it had to wait: others go on meanwhile, and what was
@@ -915,30 +924,38 @@ fn into_bin(items: &[Item]) -> Report {
                     binless.extend(disks);
                     return Err(Error::from_hresult(BIN_NOT_FOUND));
                 }
+                let end = BACK.with_borrow(|back| back.as_ref().map(|back| back(&it.src)).transpose()).map_err(|(p, hr)| {
+                    old = Some(p);
+                    Error::from_hresult(hr)
+                })?;
                 let put = || unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) };
                 #[cfg(test)]
                 let put = || tests::PUT.with_borrow(|f| f.as_ref().map_or_else(put, |f| Items::default().get(&f(&it.src, n))));
                 let made = put();
+                let bin = made.as_ref().ok().and_then(path_of).map(|p| long_form(&p));
+                // Before the other version takes the name, or the shell takes that one for gone.
+                if made.is_ok() {
+                    fileops::notify(&it.src, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
+                }
+                let left = end.map_or(0, |end| end(bin.as_deref()));
                 // (Through a link to another disk nobody knows which of the two it is.)
                 if let (Err(e), [only]) = (&made, &disks[..]) && e.code() == BIN_NOT_FOUND {
                     binless.insert(only.clone());
                 }
-                let made = made?;
+                made?;
                 theirs.iter_mut().for_each(|b| b.has(n));
-                let made = path_of(&made).map(|p| long_form(&p));
+                // (Here too: not known which of two.)
+                if let [b] = &mut theirs[..] {
+                    b.gave(left);
+                }
                 #[cfg(test)]
-                crate::undo::BINNED.lock().unwrap().extend(made.clone());
-                return made.map(Some).ok_or(E_FAIL.into());
+                crate::undo::BINNED.lock().unwrap().extend(bin.clone());
+                return bin.map(Some).ok_or(E_FAIL.into());
             }
         };
         match one() {
             Ok(Some(bin)) => {
-                fileops::notify(&it.src, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
                 disk.1 = patience();
-                if !BACK.with_borrow(|back| back.as_ref().is_none_or(|back| back(&it.src, &bin))) && crate::undo::put_back(&bin, &it.src) {
-                    r.skipped += 1;
-                    continue;
-                }
                 r.facts.push(Fact::Recycled(it.src.clone(), bin));
             }
             // (It was still being read.)
@@ -954,7 +971,7 @@ fn into_bin(items: &[Item]) -> Report {
             Ok(None) => r.no_bin.push(it.src.clone()),
             // (A refusal that cost the item was never seen. Undo would have to say so.)
             Err(e) if not_for_bin(e.code().0) => if !there(&it.src) && it.src.parent().is_some_and(there) { &mut r.nuked } else { &mut r.no_bin }.push(it.src.clone()),
-            Err(e) => r.failed.push(Failed { src: it.src.clone(), to: None, hr: if e.code().is_ok() { E_FAIL.0 } else { e.code().0 } }),
+            Err(e) => r.failed.push(Failed { src: it.src.clone(), to: old, hr: if e.code().is_ok() { E_FAIL.0 } else { e.code().0 } }),
         }
     }
     r
@@ -1049,6 +1066,12 @@ impl Bin {
     fn has(&mut self, n: u64) {
         if let Some(b) = &mut self.room {
             b.0 = b.0.saturating_add(n);
+        }
+    }
+
+    fn gave(&mut self, n: u64) {
+        if let Some(b) = &mut self.room {
+            b.0 = b.0.saturating_sub(n);
         }
     }
 }
@@ -1206,11 +1229,11 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
         }
         all.cancelled |= progress::cancelled();
         all.refilled();
+        find_out(&mut failed);
         if failed.is_empty() || all.cancelled {
             all.failed = failed;
             break;
         }
-        find_out(&mut failed);
         if tell(owner, kind, &failed, total, &all) {
             todo = again(kind, &failed);
             how = ask;
@@ -1521,9 +1544,14 @@ fn failure_text(kind: Kind, failed: &[Failed], total: usize, users: &str, so_far
     (of, list.join("\n"))
 }
 
+/// The files among `failed` that another program has open.
+fn in_use(kind: Kind, failed: &[Failed]) -> Vec<PathBuf> {
+    failed.iter().filter(|f| is_locked(f.hr)).map(|f| f.to.as_ref().filter(|_| kind == Kind::Recycle).unwrap_or(&f.src).clone()).collect()
+}
+
 /// Tells what failed; true = try those items again.
 fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize, so_far: &Report) -> bool {
-    let locked: Vec<PathBuf> = failed.iter().filter(|f| is_locked(f.hr)).map(|f| f.src.clone()).collect();
+    let locked = in_use(kind, failed);
     let users = if locked.is_empty() { Vec::new() } else { lockers::who(&locked) };
     let (head, text) = failure_text(kind, failed, total, &lockers::using_it(&users), so_far);
     let gone = failed.iter().all(|f| !there(&f.src) && fsys::Ways::default().blocked(&f.src).is_none()) && kind != Kind::NewDir;
