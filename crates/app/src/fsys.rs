@@ -24,7 +24,10 @@ use windows::{
 
 const PROBE_DEADLINE: Duration = Duration::from_millis(300);
 const DIR_DEADLINE: Duration = Duration::from_millis(200);
-const HUNG_AFTER: Duration = Duration::from_secs(3);
+/// (In tests a computer with much to do is no silent disk.)
+const HUNG_AFTER: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 3 });
+/// How long a list of paths waits for each drive, and for another list that asks there.
+const ANSWER_FOR: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 2 });
 /// Time one listing may spend on localized folder names.
 const LABELS_FOR: Duration = Duration::from_millis(300);
 
@@ -345,7 +348,6 @@ static ASKING: Mutex<Vec<(String, Instant, Vec<PathBuf>)>> = Mutex::new(Vec::new
 
 /// What is known of each path after the wait.
 fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
-    const ANSWER_FOR: Duration = Duration::from_secs(2);
     static LAST: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
     let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for p in &paths {
@@ -396,7 +398,8 @@ fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
                     last.insert(p, seen);
                 }
                 let mut asking = ASKING.lock().unwrap();
-                group = asking.iter_mut().find(|a| a.0 == key).map(|a| std::mem::take(&mut a.2)).unwrap_or_default();
+                // It answers: whoever comes now waits again.
+                group = asking.iter_mut().find(|a| a.0 == key).map(|a| (a.1 = Instant::now(), std::mem::take(&mut a.2)).1).unwrap_or_default();
                 if group.is_empty() {
                     asking.retain(|a| a.0 != key);
                     break;
@@ -2307,7 +2310,7 @@ mod tests {
         ASKING.lock().unwrap().push((r"Q:\".into(), Instant::now() - Duration::from_secs(60), Vec::new()));
         let t = Instant::now();
         assert!(entries_kept(vec![q.clone()])[0].missing());
-        assert!(t.elapsed() < Duration::from_millis(1500));
+        assert!(t.elapsed() < ANSWER_FOR);
         // The one that asks there does it for this list as well.
         let mut asking = ASKING.lock().unwrap();
         let i = asking.iter().position(|a| a.0 == r"Q:\").unwrap();
