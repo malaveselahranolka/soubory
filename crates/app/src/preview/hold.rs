@@ -102,7 +102,10 @@ impl Hold {
             drop(b);
             free();
         } else {
-            b.held[i].free = Some(Box::new(free));
+            let old = b.held[i].free.replace(Box::new(free));
+            drop(b);
+            // What it owned may close the file, and that can wait for a server.
+            drop(old);
         }
     }
 }
@@ -112,7 +115,7 @@ impl Drop for Hold {
         let mut b = book();
         let gone = b.held.iter().position(|h| h.id == self.0).map(|i| b.held.swap_remove(i));
         drop(b);
-        // What it owned may take the lock itself.
+        // What it owned may take the lock itself, or wait for a server.
         drop(gone);
         FREED.notify_all();
     }
@@ -215,6 +218,9 @@ pub(crate) mod tests {
         time::Instant,
     };
 
+    /// Seconds for what must come: this machine may be busy with other work for minutes.
+    const LONG: u64 = 300;
+
     struct Dir(PathBuf);
 
     impl Dir {
@@ -295,6 +301,71 @@ pub(crate) mod tests {
         drop(h);
         drop(let_go([p]));
         assert_eq!((n.load(SeqCst), Arc::strong_count(&n)), (0, 1));
+    }
+
+    /// Closing a file can wait for its server. The UI thread asks here about every file it shows and
+    /// must not wait with it.
+    #[test]
+    fn what_closes_slowly_holds_nobody_up() {
+        struct Slow(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl Drop for Slow {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv();
+            }
+        }
+        let slow = || {
+            let ((closing, begun), (end, wait)) = (channel(), channel());
+            (Slow(closing, wait), begun, end)
+        };
+        let p = Path::new(r"Q:\slow\a.pdf");
+        let meanwhile = |begun: std::sync::mpsc::Receiver<()>, end: std::sync::mpsc::Sender<()>| {
+            begun.recv().unwrap();
+            let (tx, rx) = channel();
+            let t = std::thread::spawn(move || tx.send(away(Path::new(r"Q:\other.txt"))));
+            let answer = rx.recv_timeout(Duration::from_secs(LONG));
+            drop(end);
+            let _ = t.join();
+            answer
+        };
+        // Another way to free it takes the place of the first one.
+        let (held, begun, end) = slow();
+        let t = std::thread::spawn(move || {
+            let h = hold(p, None).unwrap();
+            h.freed_by(move || drop(held));
+            h.freed_by(|| ());
+        });
+        assert_eq!(meanwhile(begun, end), Ok(false));
+        t.join().unwrap();
+        // The preview ends.
+        let (held, begun, end) = slow();
+        let t = std::thread::spawn(move || drop(hold(p, Some(Box::new(move || drop(held)))).unwrap()));
+        assert_eq!(meanwhile(begun, end), Ok(false));
+        t.join().unwrap();
+        // Refused, before it was open and after.
+        for early in [true, false] {
+            let (held, begun, end) = slow();
+            let t = std::thread::spawn(move || {
+                let h = (!early).then(|| hold(p, None).unwrap());
+                let taken = Away(taken(p));
+                match h {
+                    Some(h) => h.freed_by(move || drop(held)),
+                    None => assert!(hold(p, Some(Box::new(move || drop(held)))).is_none()),
+                }
+                drop(taken);
+            });
+            assert_eq!(meanwhile(begun, end), Ok(false), "early: {early}");
+            t.join().unwrap();
+        }
+    }
+
+    /// An operation has the file, without waiting for its previews.
+    fn taken(p: &Path) -> u64 {
+        let mut b = book();
+        b.next += 1;
+        let id = b.next;
+        b.away.push(Set { id, paths: [(key(p), p.to_path_buf())].into(), asked: HashSet::new() });
+        id
     }
 
     /// Another thread asks for the file all the time: it never has it while an operation does.
