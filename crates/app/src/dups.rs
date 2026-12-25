@@ -988,7 +988,7 @@ pub fn ask_again(app: &mut App) {
 
 /// The drive is about to be removed: the search on it ends with what it has found.
 pub fn leave_drive(t: &mut Tab, root: &str) {
-    if root_of(t).and_then(fsys::root_key).as_deref() == Some(root) {
+    if root_of(t).is_some_and(|r| crate::links::on(r, root)) {
         t.dups.leaves = true;
         t.dups.job.iter().for_each(|j| j.s.stop());
     }
@@ -996,7 +996,7 @@ pub fn leave_drive(t: &mut Tab, root: &str) {
 
 /// Forgets what was found on a drive that goes away.
 pub fn forget_drive(root: &str) {
-    LAST.with(|l| l.borrow_mut().take_if(|f| fsys::root_key(&f.root).as_deref() == Some(root)));
+    LAST.with(|l| l.borrow_mut().take_if(|f| crate::links::on(&f.root, root)));
 }
 
 // ---- what became of the files ------------------------------------------------------------------------------
@@ -2446,6 +2446,21 @@ mod tests {
         assert_eq!(app.tabs[0].dups.found.as_ref().unwrap().halt().unwrap(), "Zastaveno.");
         app.tabs[0].dups = State::default();
         assert!(LAST.with(|l| l.borrow().is_none()));
+    }
+
+    /// The folder may be a link to the drive.
+    #[test]
+    fn a_drive_behind_a_link_takes_the_search_and_its_result_along() {
+        let (_d, link) = crate::links::tests::elsewhere("dups");
+        let mut app = App::new(Loc::Duplicates(link.join("a")));
+        let s = Arc::<Shared>::default();
+        app.tabs[0].dups.job = Some(Job { s: s.clone(), hwnd: 0 });
+        LAST.with(|l| l.replace(Some(Found { root: link.join("a"), ..Default::default() })));
+        for (root, over) in [(r"M:\", false), (r"N:\", true)] {
+            leave_drive(&mut app.tabs[0], root);
+            forget_drive(root);
+            assert_eq!((s.stopped(), app.tabs[0].dups.leaves, LAST.with(|l| l.borrow().is_none())), (over, over, over), "{root}");
+        }
     }
 
     /// Groups past the limit wait for their turn, and nothing is done to what is not on show.

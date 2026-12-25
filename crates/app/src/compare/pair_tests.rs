@@ -223,6 +223,20 @@ fn an_ejected_drive_stops_the_walk() {
     assert_eq!(text(&app), "Zastaveno, F5 porovná znovu");
 }
 
+/// The folder may be a link to the drive.
+#[test]
+fn a_walk_behind_a_link_stops_with_its_drive() {
+    let t = two("eject-link");
+    let mut app = window(&t);
+    toggle(&mut app);
+    let (_d, link) = crate::links::tests::elsewhere("compare");
+    app.compare.as_mut().unwrap().roots[LEFT] = link.join("a");
+    for (root, over) in [(r"M:\", false), (r"N:\", true)] {
+        leave_drive(&mut app, root);
+        assert_eq!((app.compare.as_ref().unwrap().walk.token.is_cancelled(), text(&app) == "Zastaveno, F5 porovná znovu"), (over, over), "{root}");
+    }
+}
+
 #[test]
 fn differences_are_selected() {
     let t = two("pick");
