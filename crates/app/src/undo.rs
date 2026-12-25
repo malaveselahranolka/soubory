@@ -641,7 +641,7 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
                 }
             }
             Some(None) => {}
-            None if ops::there(&item.src) || ways.blocked(&item.src).is_some() => {
+            None if ways.blocked(&item.src).is_some() || ops::there(&item.src) => {
                 kept.push((*f).clone());
                 if let Some(x) = r.failed.iter().find(|x| ops::same(&x.src, &item.src)) {
                     why.push(format!("„{}“: {}", ops::name(item.name.as_ref().map(Path::new).unwrap_or(&item.src)), ops::reason(HRESULT(x.hr))));

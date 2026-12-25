@@ -7,6 +7,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+#[cfg(not(test))]
+use std::sync::LazyLock;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak, atomic::AtomicUsize, atomic::Ordering::SeqCst};
 use std::time::{Duration, Instant};
 #[cfg(not(test))]
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
@@ -98,8 +101,9 @@ pub struct Report {
     /// Items that did not go into the bin and stay where they are: there is none, it has no room for them,
     /// or nobody can tell.
     pub no_bin: Vec<PathBuf>,
-    /// Source folders of a move that are still there with what stayed behind.
-    pub left: Vec<PathBuf>,
+    /// Source folders of a move that are still there with what stayed behind, and the new folder with the
+    /// rest, when this operation has made it.
+    pub left: Vec<(PathBuf, Option<PathBuf>)>,
     /// Files in the target that were to be replaced and are gone: the engine deletes the old one
     /// first, and what it has written of the new one when it is cancelled or cannot go on.
     pub torn: Vec<PathBuf>,
@@ -131,6 +135,23 @@ impl Report {
         self.no_bin.extend(r.no_bin);
         self.torn.extend(r.torn);
         self.half.extend(r.half);
+    }
+
+    /// The folder `d` is gone, and `to`, which this operation has made, has all that was in it and nothing else
+    /// of ours: that is one move, if not at once, for undo and whoever else follows it.
+    fn whole(&mut self, d: PathBuf, to: PathBuf) {
+        let (from, new) = (key(&d), key(&to));
+        let tail = |p: &Path, d: &str| key(p).strip_prefix(d).filter(|t| t.is_empty() || t.starts_with('\\')).map(str::to_string);
+        let gone = self.facts.iter().any(|f| matches!(f, Fact::DirGone(p) if same(p, &d)));
+        if !gone || self.facts.iter().any(|f| matches!(f, Fact::Moved(a, b) if tail(a, &from) != tail(b, &new))) {
+            return;
+        }
+        self.facts.retain(|f| match f {
+            Fact::Moved(p, _) | Fact::DirGone(p) => tail(p, &from).is_none(),
+            Fact::NewDir(p) => tail(p, &new).is_none(),
+            _ => true,
+        });
+        self.facts.push(Fact::Moved(d, to));
     }
 
     /// After a new try: a torn file that is there now was replaced after all. The engine saw nothing
@@ -284,6 +305,9 @@ impl Sink {
         let to = fs_path(made).map(|p| long_form(&p));
         #[cfg(test)]
         crate::undo::BINNED.lock().unwrap().extend(to.clone().filter(|p| crate::undo::deleted(p)));
+        if self.kind == Kind::Recycle && to.is_some() {
+            DELETED.fetch_add(1, SeqCst);
+        }
         let hr = if self.refused.borrow_mut().remove(&key(&src)) { NO_BIN } else { hr.0 };
         self.events.borrow_mut().push(Event { src, want, before, to, dir, hr });
     }
@@ -424,7 +448,7 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
         if e.hr < 0 {
             r.failed.push(Failed { src: e.src.clone(), to: e.want.clone(), hr: e.hr });
             if e.dir && kind == Kind::Move {
-                r.left.push(e.src.clone());
+                r.left.push((e.src.clone(), e.want.clone().filter(|w| e.before.is_none() && there(w))));
             }
             continue;
         }
@@ -463,7 +487,7 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
                     Some(_) if e.dir => {
                         // Merged: its items come one by one.
                         if kind == Kind::Move {
-                            if there(&e.src) { r.left.push(e.src.clone()) } else { gone.push(e.src.clone()) }
+                            if there(&e.src) { r.left.push((e.src.clone(), None)) } else { gone.push(e.src.clone()) }
                         }
                     }
                     Some(_) => {
@@ -482,7 +506,7 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
                     }
                     None if e.dir && there(&e.src) && !same(&e.src, &to) => {
                         // Another disk, and some of it could not be taken along.
-                        r.left.push(e.src.clone());
+                        r.left.push((e.src.clone(), Some(to.clone())));
                         r.facts.push(Fact::NewDir(to));
                     }
                     None => {
@@ -711,7 +735,8 @@ pub fn run_back(owner: HWND, kind: Kind, items: Vec<Item>) -> Report {
 }
 
 /// Into the bin or not at all, for what must not be lost: undo of what came out of the bin (each is
-/// the only one there is). What the bin does not take stays where it is and comes back in `no_bin`.
+/// the only one there is). What the bin does not take stays where it is and comes back in `no_bin`, what
+/// is on a disk that does not answer in `failed`, like all that another try may help.
 pub fn run_binned(owner: HWND, items: Vec<Item>) -> Report {
     let mut r = settle(owner, Kind::Recycle, items, Ask::IntoBin);
     fell_out(&mut r);
@@ -736,50 +761,78 @@ fn fell_out(r: &mut Report) {
 /// been put there. So nothing goes in that is not known to have room beside what is in it.
 fn into_bin(items: &[Item]) -> Report {
     let mut r = Report::default();
-    let mut bins = Bins::default();
+    // (Kept to the end: see `bin_of`.)
+    let mut bins: HashMap<String, Arc<Mutex<Bin>>> = HashMap::new();
     let mut srcs = Items::default();
     // The folder they are in now, and what takes them out of it.
     let mut from: Option<(&Path, ITransferSource)> = None;
+    // One disk after another, or two slow bins would be asked again for every single thing.
+    let mut items: Vec<&Item> = items.iter().collect();
+    items.sort_by_key(|i| fsys::root_key(&i.src));
+    let mut disk = (None, patience());
     for (n, it) in items.iter().enumerate() {
         if progress::stopped() {
             r.cancelled = true;
             break;
         }
         progress::step(n, items.len(), &name(&it.src));
-        let silent = fsys::hung(&it.src);
-        let dir = !silent && is_dir(&it.src);
-        // None: it is left where it is.
+        let on = fsys::root_key(&it.src);
+        if disk.0 != on {
+            disk = (on, patience());
+        }
+        let mut dir = false;
+        // None: it is left where it is. Again, when it had to wait: others go on meanwhile, and what was
+        // counted may have grown.
         let mut one = || -> Result<Option<PathBuf>> {
-            if silent {
-                return Ok(None);
+            loop {
+                if !answers(&it.src, &mut disk.1) {
+                    return if progress::cancelled() { Ok(None) } else { Err(ERROR_TIMEOUT.into()) };
+                }
+                let pauses = progress::pauses();
+                dir = is_dir(&it.src);
+                // The bin looks at the size first: no file may grow after that. (A folder with an open file
+                // in it does not move at all.)
+                let _held = if dir { None } else { Some(hold(&it.src)?) };
+                let Some(disks) = disks_of(&it.src) else { return Ok(None) };
+                let n = match size(&it.src, &mut { Duration::MAX }, true) {
+                    Ok(n) => n,
+                    // (Not for ever, should Windows itself say so each time.)
+                    Err(e) if is_silent(&e) && !disk.1.is_zero() => {
+                        disk.1 = disk.1.saturating_sub(Duration::from_millis(100));
+                        continue;
+                    }
+                    Err(e) if is_silent(&e) => return Err(ERROR_TIMEOUT.into()),
+                    Err(_) => return Ok(None),
+                };
+                // (Counting takes long, and a pause as long as the user likes: only then the bin is asked.)
+                let theirs: Vec<_> = disks.iter().map(|d| bins.entry(d.clone()).or_insert_with(|| bin_of(d)).clone()).collect();
+                let Some(mut theirs) = together(&theirs) else { return Ok(None) };
+                if progress::pauses() != pauses {
+                    continue;
+                }
+                if !disks.iter().zip(&mut theirs).all(|(d, b)| b.takes(d, n)) || progress::cancelled() {
+                    return Ok(None);
+                }
+                let item = srcs.get(&it.src)?;
+                let parent = it.src.parent().unwrap_or(&it.src);
+                let take = match &from {
+                    Some((d, t)) if *d == parent => t.clone(),
+                    _ => unsafe { item.GetParent()?.BindToHandler::<_, ITransferSource>(None, &BHID_Transfer)? },
+                };
+                from = Some((parent, take.clone()));
+                let made = unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32)? };
+                theirs.iter_mut().for_each(|b| b.has(n));
+                let made = path_of(&made).map(|p| long_form(&p));
+                #[cfg(test)]
+                crate::undo::BINNED.lock().unwrap().extend(made.clone());
+                return made.map(Some).ok_or(E_FAIL.into());
             }
-            // The bin looks at the size first: no file may grow after that. (A folder with an open file
-            // in it does not move at all.)
-            let _held = if dir { None } else { Some(hold(&it.src)?) };
-            let Some(disks) = disks_of(&it.src) else { return Ok(None) };
-            let Some(n) = size(&it.src, &mut { Duration::MAX }, true) else { return Ok(None) };
-            // (Counting takes long, and a pause as long as the user likes: only then the bin is asked.)
-            if progress::stopped() || !disks.iter().all(|d| bins.takes(d, n)) || progress::cancelled() {
-                return Ok(None);
-            }
-            let item = srcs.get(&it.src)?;
-            let parent = it.src.parent().unwrap_or(&it.src);
-            let take = match &from {
-                Some((d, t)) if *d == parent => t.clone(),
-                _ => unsafe { item.GetParent()?.BindToHandler::<_, ITransferSource>(None, &BHID_Transfer)? },
-            };
-            from = Some((parent, take.clone()));
-            let made = unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32)? };
-            disks.iter().for_each(|d| bins.has(d, n));
-            let made = path_of(&made).map(|p| long_form(&p));
-            #[cfg(test)]
-            crate::undo::BINNED.lock().unwrap().extend(made.clone());
-            made.map(Some).ok_or(E_FAIL.into())
         };
         match one() {
             Ok(Some(bin)) => {
                 fileops::notify(&it.src, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
                 r.facts.push(Fact::Recycled(it.src.clone(), bin));
+                disk.1 = patience();
             }
             Ok(None) if progress::cancelled() => {
                 r.cancelled = true;
@@ -794,18 +847,48 @@ fn into_bin(items: &[Item]) -> Report {
     r
 }
 
+/// How long a disk that does not answer is waited for.
+#[cfg(not(test))]
+fn patience() -> Duration {
+    Duration::from_secs(30)
+}
+#[cfg(test)]
+use tests::patience;
+
+/// Whether the disk of `p` answers. A healthy one is only busy for a while (a long listing in another tab),
+/// so it is waited for while there is patience `left`. False also after a cancel.
+fn answers(p: &Path, left: &mut Duration) -> bool {
+    while fsys::hung(p) {
+        if left.is_zero() || fsys::dead(p) || progress::stopped() {
+            return false;
+        }
+        let start = Instant::now();
+        progress::wait(&[], 100);
+        *left = left.saturating_sub(start.elapsed());
+    }
+    true
+}
+
+/// A listing that was not made, the disk did not answer.
+fn is_silent(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(ERROR_TIMEOUT.0 as i32)
+}
+
 /// The disks (Windows' own names of them, the same however a path gets there) whose bin may take `p`:
 /// the one it is on, and through a link to another disk also the one with the link, nobody says which.
 /// None: not known. A server has no such name, not even one with a folder of the user's that has a bin of
 /// its own, nor has a drive that is only a folder (subst; Windows has no bin for that).
 fn disks_of(p: &Path) -> Option<Vec<String>> {
     let dir = plain(p.parent()?);
-    let mut disks = Vec::new();
-    for root in [&*disk_root(&dir)?, dir.ancestors().last()?] {
+    let name = |root: &Path| {
         let mut id = [0u16; 64];
         unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(fsys::wide_os(plain(root)).as_ptr()), &mut id).ok()? };
-        disks.push(fsys::from_wide(&id));
-    }
+        Some(fsys::from_wide(&id))
+    };
+    // (By its real path: that Windows follows junctions here is written and tried, of symbolic links it is
+    // said nowhere.)
+    let mut disks = vec![name(dir.ancestors().last()?)?, name(&disk_root(&dir.canonicalize().ok()?)?)?];
+    disks.sort();
     disks.dedup();
     Some(disks)
 }
@@ -818,30 +901,82 @@ fn drive_of(disk: &str) -> Option<PathBuf> {
     all.split(|&c| c == 0).find(|r| r.len() == 3).map(|r| fsys::from_wide(r).into())
 }
 
-/// How long it holds what Windows says is in a bin: others delete things too.
-const FRESH: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+/// How long it holds what Windows says is in a bin: other programs delete things too.
+#[cfg(not(test))]
+fn fresh() -> Duration {
+    Duration::from_secs(5)
+}
+#[cfg(test)]
+use tests::fresh;
 
-/// How many bytes the bins of the disks have in them and may have, and when that was. None: not known.
+/// How many things ordinary deletions have put into the bins.
+static DELETED: AtomicUsize = AtomicUsize::new(0);
+
+/// What a bin has in it and may have, in bytes (None: not known), and when Windows was asked: the time, and
+/// how many had been `DELETED`.
 #[derive(Default)]
-struct Bins(HashMap<String, (Option<(u64, u64)>, Instant)>);
+struct Bin {
+    room: Option<(u64, u64)>,
+    asked: Option<(Instant, usize)>,
+}
 
-impl Bins {
-    /// Whether `n` more bytes have room beside all that is in the bin of `disk`.
+impl Bin {
+    /// Whether `n` more bytes have room beside all that is in it, the bin of `disk`.
     fn takes(&mut self, disk: &str, n: u64) -> bool {
-        let last = self.0.get(disk).copied();
-        let now = last.filter(|l| l.1.elapsed() < FRESH).unwrap_or_else(|| {
+        let deleted = DELETED.load(SeqCst);
+        if !self.asked.is_some_and(|(at, d)| d == deleted && at.elapsed() < fresh()) {
             // (Not less than what was seen to go there.)
-            let had = last.and_then(|l| l.0).map_or(0, |b| b.0);
-            (bin_room(disk).map(|(used, max)| (used.max(had), max)), Instant::now())
-        });
-        self.0.insert(disk.into(), now);
-        now.0.is_some_and(|(used, max)| used.saturating_add(n) <= max)
+            let had = self.room.map_or(0, |b| b.0);
+            self.room = bin_room(disk).map(|(used, max)| (used.max(had), max));
+            self.asked = Some((Instant::now(), deleted));
+        }
+        self.room.is_some_and(|(used, max)| used.saturating_add(n) <= max)
     }
 
-    fn has(&mut self, disk: &str, n: u64) {
-        if let Some((Some(b), _)) = self.0.get_mut(disk) {
+    fn has(&mut self, n: u64) {
+        if let Some(b) = &mut self.room {
             b.0 = b.0.saturating_add(n);
         }
+    }
+}
+
+type Bins = Mutex<HashMap<String, Weak<Mutex<Bin>>>>;
+
+#[cfg(not(test))]
+fn bins() -> &'static Bins {
+    static BINS: LazyLock<Bins> = LazyLock::new(Default::default);
+    &BINS
+}
+#[cfg(test)]
+use tests::bins;
+
+/// The bin of `disk`, one for all operations that run at the same time, or each would take its room for its
+/// own. It goes with the last of them: later only Windows knows, the user may have emptied it.
+fn bin_of(disk: &str) -> Arc<Mutex<Bin>> {
+    let mut all = bins().lock().unwrap_or_else(|e| e.into_inner());
+    all.get(disk).and_then(Weak::upgrade).unwrap_or_else(|| {
+        let new = Arc::default();
+        all.insert(disk.into(), Arc::downgrade(&new));
+        new
+    })
+}
+
+/// All of them for this operation alone, from the question whether there is room until the thing is in. None:
+/// cancelled. (Nobody waits here, or is paused, with one of them in hand.)
+fn together(bins: &[Arc<Mutex<Bin>>]) -> Option<Vec<MutexGuard<'_, Bin>>> {
+    loop {
+        if progress::stopped() {
+            return None;
+        }
+        let all: Option<Vec<_>> = bins.iter().map(|b| match b.try_lock() {
+            Ok(b) => Some(b),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }).collect();
+        if all.is_some() {
+            return all;
+        }
+        progress::wait(&[], 20);
     }
 }
 
@@ -958,11 +1093,15 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
     // What a move had to leave behind may have followed on a later try.
     if !all.cancelled && kind == Kind::Move {
         let mut left = std::mem::take(&mut all.left);
-        left.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-        left.dedup();
-        for d in left {
-            if remove_empty(&d).is_ok() {
-                all.facts.push(Fact::DirGone(d));
+        left.sort_by_key(|l| l.0.components().count());
+        for (d, _) in left.iter().rev() {
+            if remove_empty(d).is_ok() {
+                all.facts.push(Fact::DirGone(d.clone()));
+            }
+        }
+        for (d, to) in left {
+            if let Some(to) = to {
+                all.whole(d, to);
             }
         }
     }
@@ -993,7 +1132,7 @@ fn batches(items: &[Item], mut time: Duration) -> Vec<Vec<Item>> {
             out.push(its.into_iter().cloned().collect());
             continue;
         }
-        let (counted, not): (Vec<_>, Vec<_>) = its.into_iter().map(|it| (size(&it.src, &mut time, false), it)).partition(|i| i.0.is_some());
+        let (counted, not): (Vec<_>, Vec<_>) = its.into_iter().map(|it| (size(&it.src, &mut time, false).ok(), it)).partition(|i| i.0.is_some());
         let mut counted = counted;
         counted.sort_by_key(|i| std::cmp::Reverse(i.0));
         out.push(counted.into_iter().map(|i| i.1.clone()).collect());
@@ -1013,26 +1152,27 @@ fn not_there(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// The bytes of a file or of everything in a folder; None when they could not be counted: not in the time
-/// that is `left`, because something in it cannot be read, or it was cancelled. What is only online is not
-/// listed, and with `all` it cannot be counted either.
-fn size(p: &Path, left: &mut Duration, all: bool) -> Option<u64> {
-    let Some(d) = find_data(p) else { return not_there(p).then_some(0) };
+/// The bytes of a file or of everything in a folder; an error when they could not be counted: not in the
+/// time that is `left`, because something in it cannot be read, or it was cancelled. What is only online is
+/// not listed, and with `all` it cannot be counted either.
+fn size(p: &Path, left: &mut Duration, all: bool) -> std::io::Result<u64> {
+    let not = || std::io::Error::from(std::io::ErrorKind::Other);
+    let Some(d) = find_data(p) else { return if not_there(p) { Ok(0) } else { Err(not()) } };
     if d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
-        return Some((d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64);
+        return Ok((d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64);
     }
     let start = Instant::now();
     let count = || {
         let (mut sum, mut todo) = (0, vec![(p.to_path_buf(), d.dwFileAttributes)]);
         while let Some((d, a)) = todo.pop() {
             // Of a link only the link itself is deleted.
-            if a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && std::fs::symlink_metadata(&d).ok()?.file_type().is_symlink() {
+            if a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && std::fs::symlink_metadata(&d)?.file_type().is_symlink() {
                 continue;
             }
             if all && fm_fs::attrs::is_cloud_placeholder(a) || start.elapsed() >= *left || progress::stopped() {
-                return None;
+                return Err(not());
             }
-            for e in fsys::list_all(&d).ok()? {
+            for e in fsys::list_all(&d)? {
                 if !e.is_dir {
                     sum += e.size;
                 } else if all || !e.is_placeholder() {
@@ -1040,7 +1180,7 @@ fn size(p: &Path, left: &mut Duration, all: bool) -> Option<u64> {
                 }
             }
         }
-        Some(sum)
+        Ok(sum)
     };
     let sum = count();
     *left = left.saturating_sub(start.elapsed());
@@ -1279,6 +1419,9 @@ fn confirm_nuke(owner: HWND, paths: &[PathBuf], too_big: bool) -> bool {
 pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)], icon: PCWSTR) -> i32 {
     if (crate::win::dev_run() && std::env::var_os("FM_DEV_DIALOGS").is_none()) || cfg!(test) {
         crate::prefs::log(&format!("dialog: {head} | {}", text.replace('\n', " | ")));
+        #[cfg(test)]
+        return tests::answer(head, text);
+        #[cfg(not(test))]
         return 0;
     }
     let _asking = progress::asking();
