@@ -367,12 +367,13 @@ fn start(app: &mut App, job: Job) {
     // What went wrong, or what else is to be said.
     let told = Arc::new(Mutex::new(Ok(Vec::new())));
     let plan = Plan { sources: job.items.clone(), target: Some(job.dir.clone()), kind: None };
-    let (theirs, since) = (told.clone(), Instant::now());
+    // Only a merge has no name yet that says what it is.
+    let (theirs, since, rename) = (told.clone(), Instant::now(), job.items.len() > 1);
     crate::undo::run_here(app, job.what.clone(), plan, move |owner| {
         let (r, said) = work(owner, &job);
         *theirs.lock().unwrap() = said;
         r
-    }, Box::new(move |app, r| over(app, r, &told.lock().unwrap(), since)));
+    }, Box::new(move |app, r| over(app, r, &told.lock().unwrap(), since, rename)));
 }
 
 type Told = Result<Vec<String>, String>;
@@ -443,6 +444,7 @@ fn reason(job: &Job, i: usize, e: Failed) -> String {
     let why = match (e, job.items.get(i)) {
         (Failed::Target(e), _) => ops::reason(HRESULT::from_win32(e as u32)),
         (Failed::Unfit(_, "all files"), _) => "soubory jsou dohromady příliš velké".into(),
+        (Failed::Unfit("příliš velké", _), None) => "bylo by příliš velké".into(),
         (Failed::Unfit(why, _), Some(p)) => format!("„{}“ – {why}", ops::name(p)),
         _ => return "PDF se nepodařilo vytvořit.".into(),
     };
@@ -450,7 +452,7 @@ fn reason(job: &Job, i: usize, e: Failed) -> String {
 }
 
 /// In the window that asked, once it is done.
-fn over(app: Option<&mut App>, r: &Report, told: &Told, since: Instant) {
+fn over(app: Option<&mut App>, r: &Report, told: &Told, since: Instant, rename: bool) {
     let Some(app) = app else { return };
     let mut said = match told {
         Ok(v) => v.clone(),
@@ -467,7 +469,7 @@ fn over(app: Option<&mut App>, r: &Report, told: &Told, since: Instant) {
     if !shown {
         said.push(format!("Uloženo do složky „{}“.", dir.map(crate::fsys::display_name).unwrap_or_default()));
     } else if !app.busy() && !app.sheet_open() && since.elapsed() < shell::SOON {
-        shell::show(app, vec![made.clone()], true);
+        shell::show(app, vec![made.clone()], rename);
     } else {
         said.insert(0, format!("Vytvořeno „{}“.", ops::name(made)));
     }
@@ -638,6 +640,7 @@ mod tests {
             (1, Failed::Target(112), "PDF se nepodařilo vytvořit: na disku není dost místa."),
             (2, Failed::Target(39), "PDF se nepodařilo vytvořit: na disku není dost místa."),
             (2, Failed::Target(5), "PDF se nepodařilo vytvořit: chybí oprávnění."),
+            (2, Failed::Unfit("příliš velké", "the new file"), "PDF se nepodařilo vytvořit: bylo by příliš velké."),
             (2, Failed::Unfit(bad, "the new file"), "PDF se nepodařilo vytvořit."),
         ] {
             assert_eq!(reason(&job(), i, e), text);
@@ -664,11 +667,11 @@ mod tests {
             (some(40), Instant::now(), "1. 2. A ještě 38 upozornění.", Some("nový.pdf")),
         ] {
             app.tab_mut().sel.clear();
-            over(Some(&mut app), &r, &told, since);
+            over(Some(&mut app), &r, &told, since, true);
             assert_eq!((app.status_note.take().unwrap().text.as_str(), app.tab().focused_name().as_deref()), (note, picked));
         }
         // The window is gone: there is nobody to tell.
-        over(None, &r, &some(1), late);
+        over(None, &r, &some(1), late, true);
     }
 
     /// Two at once in one folder: each gets a file of its own.
