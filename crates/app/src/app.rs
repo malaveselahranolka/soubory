@@ -1389,7 +1389,7 @@ impl App {
             self.invalidate();
             return;
         }
-        crate::player::stop();
+        crate::player::stop(self.hwnd);
         let at = panes::card(&self.tabs, self.cur).end;
         self.cur = panes::insert(self, at, vec![new]);
         self.reload(None);
@@ -1403,8 +1403,22 @@ impl App {
             return;
         }
         crate::tabs::closing(self, i);
-        panes::remove(self, i);
-        self.after_tab_switch();
+        self.take_tab(i);
+    }
+
+    /// Takes the card of tab `i` out of a window that keeps others. When it is not the open one,
+    /// that goes on as it is, with what plays in it.
+    pub fn take_tab(&mut self, i: usize) -> Vec<Tab> {
+        let open = panes::start(&self.tabs, i) == panes::start(&self.tabs, self.cur);
+        let gone = panes::remove(self, i);
+        if open {
+            self.after_tab_switch();
+        } else {
+            crate::session::touch();
+            self.relayout();
+            self.invalidate();
+        }
+        gone
     }
 
     /// The card of tab `i` opens, in the half that was used last.
@@ -1421,7 +1435,7 @@ impl App {
     }
 
     pub fn after_tab_switch(&mut self) {
-        crate::player::stop();
+        crate::player::stop(self.hwnd);
         self.bring_up();
         crate::win::sync_search_field(self);
         self.relayout();

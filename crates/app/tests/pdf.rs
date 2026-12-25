@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::*;
+use windows::Win32::Storage::FileSystem::LockFile;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
 use windows::Win32::System::Threading::*;
@@ -24,6 +25,7 @@ const LONG: Duration = Duration::from_secs(300);
 const OK: u8 = 0;
 const PASSWORD: u8 = 1;
 const DAMAGED: u8 = 2;
+const UNREAD: u8 = 3;
 const ENCRYPTED: u8 = 4;
 
 struct Dir(PathBuf);
@@ -82,8 +84,8 @@ fn pixels(c: &mut Child, p: &Path, n: u32, size: [u32; 2], part: [u32; 4]) -> Ve
     let (status, b) = page(c, p, n, size, part);
     let (w, h) = (part[2] - part[0], part[3] - part[1]);
     assert_eq!((status, &b[..4], &b[4..8]), (OK, &w.to_le_bytes()[..], &h.to_le_bytes()[..]));
-    assert_eq!(b.len(), 8 + (w * h * 4) as usize);
-    b[8..].chunks_exact(4).map(|p| p.try_into().unwrap()).collect()
+    assert_eq!(b.len(), 16 + (w * h * 4) as usize);
+    b[8..b.len() - 8].chunks_exact(4).map(|p| p.try_into().unwrap()).collect()
 }
 
 const WHITE: [u8; 4] = [255; 4];
@@ -108,6 +110,47 @@ fn pages_have_their_sizes_and_their_pictures() {
     assert_eq!(page(&mut c, &p, 3, [50, 50], [0, 0, 50, 50]).0, DAMAGED);
     assert_eq!(page(&mut c, &p, 0, [0, 0], [0, 0, 0, 0]).0, DAMAGED);
     assert_eq!(pixels(&mut c, &p, 0, [10, 10], [0, 0, 10, 10]).len(), 100);
+}
+
+/// On a slow drive a long document opens before every page was asked for its size. The page itself
+/// tells it when it is drawn.
+#[test]
+fn a_long_document_opens_before_all_its_pages_are_read() {
+    let d = Dir::new("long");
+    let mut pages = vec![(200, 200, ""); 2000];
+    pages[1999] = (300, 150, "");
+    let p = d.file("a.pdf", &pdf(&pages, ""));
+    let mut c = child();
+    c.ask("slow 20", LONG, || true).unwrap();
+    let s = sizes(&mut c, &p);
+    assert_eq!((s.len(), s[1999]), (2000, s[0]));
+    let paper = |(status, b): Frame| (status, b[b.len() - 8..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()).round()).collect::<Vec<_>>());
+    assert_eq!(paper(page(&mut c, &p, 1999, [60, 30], [0, 0, 60, 30])), (OK, vec![400.0, 200.0]));
+    // Opened again nobody asks for them.
+    let mut c = child();
+    let l = lend(&c, &p);
+    assert_eq!(c.ask(&format!("again {}", l.handle()), LONG, || true), Ok((OK, Vec::new())));
+    drop(l);
+    assert_eq!(paper(page(&mut c, &p, 0, [10, 10], [0, 0, 10, 10])), (OK, vec![267.0, 267.0]));
+}
+
+/// Another program has a part of the file to itself. The engine draws a page without what it could
+/// not read.
+#[test]
+fn a_page_that_was_not_read_whole_is_not_shown_as_if_it_were() {
+    let d = Dir::new("unread");
+    let long = format!("{QUARTER}\n{}\n100 100 100 100 re f", "0 0 m 1 1 l n ".repeat(60_000));
+    let b = pdf(&[(200, 200, QUARTER), (200, 200, &long)], "");
+    let p = d.file("a.pdf", &b);
+    let mut c = child();
+    assert_eq!(sizes(&mut c, &p).len(), 2);
+    let held = File::options().read(true).write(true).open(&p).unwrap();
+    unsafe { LockFile(HANDLE(held.as_raw_handle()), b.len() as u32 / 2, 0, 50, 0).unwrap() };
+    assert_eq!(page(&mut c, &p, 1, [100, 100], [0, 0, 100, 100]), (UNREAD, 33i32.to_le_bytes().to_vec()));
+    assert_eq!(page(&mut c, &p, 0, [100, 100], [0, 0, 100, 100]).0, OK);
+    drop(held);
+    assert_eq!(sizes(&mut c, &p).len(), 2);
+    assert_eq!(pixels(&mut c, &p, 1, [100, 100], [0, 0, 100, 100])[10 * 100 + 90], BLACK);
 }
 
 /// Zoomed in only a part is drawn; it must lie exactly over the same part of the whole.

@@ -113,6 +113,12 @@ fn is_dead(key: &str) -> bool {
     DEAD.lock().unwrap().iter().any(|(k, at)| k == key && at.elapsed() < DEAD_FOR)
 }
 
+/// For the tests of those who ask whether it does.
+#[cfg(test)]
+pub fn pretend_dead(root: &str) {
+    DEAD.lock().unwrap().push((root.into(), Instant::now()));
+}
+
 /// Its drive stalled and then failed a moment ago.
 pub fn dead(p: &Path) -> bool {
     links::key(p).is_some_and(|k| is_dead(&k))

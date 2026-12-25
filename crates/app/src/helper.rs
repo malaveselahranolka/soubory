@@ -78,7 +78,14 @@ impl Child {
     /// `start` with the program named: unit tests are no fm either and take the one built for the
     /// tests in tests/ ([`fm_beside_tests`]).
     pub fn start_exe(exe: &Path, switch: &str, memory: Option<usize>) -> io::Result<Child> {
-        let mut child = Command::new(exe).arg(switch).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn()?;
+        let mut c = Command::new(exe);
+        c.arg(switch).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0);
+        // Not in the folder fm was started in: while a process runs in one, it cannot be renamed and
+        // its drive cannot be removed.
+        if let Some(sys) = std::env::var_os("SystemRoot") {
+            c.current_dir(Path::new(&sys).join("System32"));
+        }
+        let mut child = c.spawn()?;
         let (input, mut out) = (child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?, child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?);
         let process = OwnedHandle::from(child);
         let proc = Arc::new(Proc { _job: job(&process, memory), process, state: Default::default() });
@@ -422,7 +429,7 @@ impl Borrowed {
     /// `handle` from the request ([`Lent::handle`]).
     pub fn lend(&self, handle: usize) -> io::Result<InUse> {
         let f = ManuallyDrop::new(unsafe { File::from_raw_handle(handle as *mut _) });
-        let size = f.metadata()?.file_size();
+        let size = f.metadata().inspect_err(|e| self.0.lock().unwrap().failed = e.raw_os_error())?.file_size();
         *self.0.lock().unwrap() = Cache { file: Some(f), size, ..Default::default() };
         Ok(InUse(self.clone()))
     }
@@ -628,6 +635,7 @@ pub fn dev_child() -> i32 {
                 let _ = OUT.get().unwrap().lock().unwrap().write_all(&[9, 0, 0, 0, 1, 7]);
                 std::process::exit(0);
             }
+            "folder" => format!("{}", std::env::current_dir().unwrap().display()),
             "print" => {
                 println!("a library that prints");
                 "printed".into()

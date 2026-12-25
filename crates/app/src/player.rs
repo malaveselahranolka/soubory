@@ -11,7 +11,7 @@ use crate::gfx::{Align, Canvas, Font};
 use crate::helper::{Child, Frame, Refused};
 use crate::phosphor::{Ico, Weight};
 use crate::playhost::{self as host, Problem};
-use crate::preview::{self, BUSY, Content, Hold, Job, NO_DRIVE, Part, Step, Value, What, hold, post};
+use crate::preview::{self, BUSY, Hold, Job, NO_DRIVE, Part, Step, Value, What, hold, post, reason};
 use crate::theme::{Color, Mode, Theme};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -52,6 +52,9 @@ fn sentence(p: Problem, codec: &str) -> String {
         Problem::Damaged => "Soubor nelze přehrát. Může být poškozený.".into(),
         Problem::Protected => "Soubor je chráněný proti kopírování a v náhledu ho nelze přehrát.".into(),
         Problem::NoDevice => NO_DEVICE.into(),
+        Problem::Silent => "Zvukové zařízení teď nelze použít.".into(),
+        // (Its number says more: see `reason`.)
+        Problem::Unread => String::new(),
     }
 }
 
@@ -60,6 +63,8 @@ fn sentence(p: Problem, codec: &str) -> String {
 thread_local! {
     /// For all players: in percent, and whether they are silent. Kept in the settings.
     static LOUD: Cell<(f32, bool)> = const { Cell::new((100.0, false)) };
+    /// How loud it was before it was turned down to nothing.
+    static HEARD: Cell<f32> = const { Cell::new(50.0) };
 }
 
 fn volume() -> f32 {
@@ -68,6 +73,18 @@ fn volume() -> f32 {
 
 fn muted() -> bool {
     LOUD.get().1
+}
+
+/// Nothing is heard, whichever of the two it is.
+fn silent() -> bool {
+    muted() || volume() == 0.0
+}
+
+/// A volume the user has come to, not one on the way down to nothing.
+fn heard() {
+    if volume() > 0.0 {
+        HEARD.set(volume());
+    }
 }
 
 /// As it was saved, or as the user sets it.
@@ -204,12 +221,12 @@ fn open(run: &Arc<Run>, j: &Job) -> Result<Option<Child>, String> {
             // It is still being written: the list is behind.
             Err(Refused::Changed) if tries < 3 => {
                 use std::os::windows::fs::MetadataExt;
-                let m = std::fs::metadata(&j.path).map_err(|e| unread(&e))?;
+                let m = std::fs::metadata(&j.path).map_err(|e| reason(&j.path, &e))?;
                 (size, modified, tries) = (m.file_size(), m.last_write_time(), tries + 1);
             }
             Err(Refused::Changed) => return Err("Soubor se právě zapisuje.".into()),
             Err(Refused::Online) => return Err("Soubor je jen online, náhled ho nestahuje.".into()),
-            Err(Refused::Unread(e)) => return Err(unread(&e)),
+            Err(Refused::Unread(e)) => return Err(reason(&j.path, &e)),
             Err(Refused::Ended) => return Err(GONE.into()),
         }
     };
@@ -232,16 +249,9 @@ fn open(run: &Arc<Run>, j: &Job) -> Result<Option<Child>, String> {
     Ok(Some(child))
 }
 
-fn unread(e: &std::io::Error) -> String {
-    match preview::unread(e).content {
-        Content::Cannot(why) => why,
-        _ => String::new(),
-    }
-}
-
 thread_local! {
-    /// The one that plays, or is about to.
-    static NOW: RefCell<Option<(Arc<Run>, Sender<Do>)>> = const { RefCell::new(None) };
+    /// The one that plays, or is about to, and the window it is in.
+    static NOW: RefCell<Option<(Arc<Run>, Sender<Do>, HWND)>> = const { RefCell::new(None) };
 }
 
 // ---- the picture ---------------------------------------------------------------------------------
@@ -317,6 +327,8 @@ pub struct Player {
     from: f64,
     playing: bool,
     ended: bool,
+    /// The position is being dragged: the time stands still, and nothing is said of it.
+    dragged: bool,
     /// A seek is under way, and the one that comes after it.
     seeking: bool,
     next: Option<(f64, bool)>,
@@ -341,7 +353,9 @@ struct Meta {
 impl Player {
     /// Plays the job's file in `window`, not before `after`: a held arrow key must not start fifty.
     pub fn new(job: Job, window: HWND, after: Duration) -> Player {
-        let (run, todo) = start(&job, after);
+        // Also the one that was saved.
+        heard();
+        let (run, todo) = start(&job, window, after);
         let mut p = Player {
             job,
             window,
@@ -357,6 +371,7 @@ impl Player {
             from: 0.0,
             playing: true,
             ended: false,
+            dragged: false,
             seeking: false,
             next: None,
             owes: false,
@@ -389,7 +404,7 @@ impl Player {
 
     /// Once more, after another file has played: from where it stood.
     fn again(&mut self) {
-        (self.run, self.todo) = start(&self.job, Duration::ZERO);
+        (self.run, self.todo) = start(&self.job, self.window, Duration::ZERO);
         self.from = if self.ended { 0.0 } else { self.at };
         (self.at, self.meta, self.playing, self.ended) = (self.from, None, true, false);
         (self.first, self.size) = (false, (0, 0));
@@ -443,7 +458,7 @@ impl Player {
                 }
             },
             Said::Failed(why) => return Step::Failed(why),
-            Said::Silent => return Step::Failed(GONE.into()),
+            Said::Silent => return Step::Failed(preview::silent(&self.job.path, GONE).into()),
             // Another file plays now; or it crashed.
             Said::End if self.run.left() => {
                 (self.playing, self.owes, self.view) = (false, false, None);
@@ -459,7 +474,10 @@ impl Player {
                 self.meta = Some(Meta { long: number(0), w: whole(8), h: whole(12), sound: b.get(16).is_some_and(|t| t & 2 != 0) });
                 if first && self.from > 0.0 {
                     self.seek(self.from, true);
-                    self.ask("play");
+                    // Not when it was paused meanwhile.
+                    if self.playing {
+                        self.ask("play");
+                    }
                 }
                 self.seat();
             }
@@ -485,8 +503,12 @@ impl Player {
             host::PROBLEM => {
                 let (p, codec) = (b.first().and_then(|n| Problem::of(*n)), String::from_utf8_lossy(b.get(1..).unwrap_or_default()));
                 let p = p.unwrap_or(Problem::Damaged);
+                if p == Problem::Unread {
+                    let e = std::io::Error::from_raw_os_error(codec.parse().unwrap_or(0));
+                    return Step::Failed(reason(&self.job.path, &e));
+                }
                 // It plays on, as far as it can.
-                let on = matches!(p, Problem::CodecPicture | Problem::CodecSound) || p == Problem::NoDevice && self.meta.is_some_and(|m| m.w > 0);
+                let on = matches!(p, Problem::CodecPicture | Problem::CodecSound) || matches!(p, Problem::NoDevice | Problem::Silent) && self.meta.is_some_and(|m| m.w > 0);
                 if !on {
                     return Step::Failed(sentence(p, &codec));
                 }
@@ -584,7 +606,7 @@ impl Player {
             let ico = match p {
                 Part::Play if self.on() => Ico::Pause,
                 Part::Play => Ico::Play,
-                Part::Mute if muted() || volume() == 0.0 => Ico::SpeakerX,
+                Part::Mute if silent() => Ico::SpeakerX,
                 Part::Mute => Ico::SpeakerHigh,
                 Part::Seek => {
                     slider(c, t, r, self.at / self.long(), hot || focus == Some(p), ink);
@@ -617,7 +639,7 @@ impl Player {
         match p {
             Part::Seek => Value::Range { at: self.at, max: self.long(), step: SKIP, text: format!("{} z {}", clock(self.at), clock(self.long())) },
             Part::Volume => Value::Range { at: volume() as f64, max: 100.0, step: LOUDER as f64, text: format!("{:.0} %", volume()) },
-            Part::Mute => Value::Toggle(muted()),
+            Part::Mute => Value::Toggle(silent()),
             _ => Value::Button,
         }
     }
@@ -626,7 +648,7 @@ impl Player {
     pub fn label(&self, p: Part) -> (String, &'static str) {
         let (name, key) = match p {
             Part::Play => (if self.on() { "Pozastavit" } else { "Přehrát" }, "K"),
-            Part::Mute => (if muted() { "Zapnout zvuk" } else { "Ztlumit" }, "M"),
+            Part::Mute => (if silent() { "Zapnout zvuk" } else { "Ztlumit" }, "M"),
             Part::Seek => ("Pozice", ""),
             _ => ("Hlasitost", ""),
         };
@@ -645,7 +667,7 @@ impl Player {
                 self.ask("play");
             }
             Part::Mute => {
-                set_loudness(volume(), !muted());
+                set_loudness(if volume() == 0.0 { HEARD.get() } else { volume() }, !silent());
                 self.loud(true);
             }
             _ => {}
@@ -656,7 +678,7 @@ impl Player {
     pub fn set(&mut self, p: Part, v: f64, last: bool) {
         match p {
             Part::Seek => {
-                (self.at, self.ended) = (v, false);
+                (self.at, self.ended, self.dragged) = (v, false, !last);
                 self.seek(v, last);
             }
             Part::Volume => {
@@ -671,7 +693,7 @@ impl Player {
     /// The process hears of it at once, the settings when the user is done.
     fn loud(&mut self, done: bool) {
         NOW.with_borrow(|now| {
-            if let Some((_, todo)) = now {
+            if let Some((_, todo, _)) = now {
                 loudness().into_iter().for_each(|l| _ = todo.send(Do::Say(l)));
             }
         });
@@ -733,7 +755,7 @@ impl Player {
         if std::mem::take(&mut self.unsaved) {
             keep();
         }
-        if self.run.left() || !(self.meta.is_none() || self.owes || self.playing) {
+        if self.run.left() || !(self.meta.is_none() || self.owes || self.playing && !self.dragged) {
             return false;
         }
         self.silent += 1;
@@ -762,24 +784,31 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.run.leave();
         // Its thread goes with the last who could send it something.
-        let _ = NOW.try_with(|now| now.borrow_mut().take_if(|(run, _)| run.n == self.run.n));
+        let _ = NOW.try_with(|now| now.borrow_mut().take_if(|(run, ..)| run.n == self.run.n));
         if self.unsaved {
             keep();
         }
     }
 }
 
-/// Another tab comes: what this one played ends. Its controls can start it again.
-pub fn stop() {
-    NOW.with_borrow(|now| now.iter().for_each(|(run, _)| run.leave()));
+/// Another tab comes in `window`: what this one played ends, in its pane or in the Quick Look it
+/// opened. The controls can start it again. What another window plays goes on.
+pub fn stop(window: HWND) {
+    NOW.with_borrow(|now| {
+        if let Some((run, _, at)) = now
+            && (*at == window || unsafe { GetWindow(*at, GW_OWNER) }.is_ok_and(|o| o == window))
+        {
+            run.leave();
+        }
+    });
 }
 
 /// A new run in place of the one that plays now, if any does.
-fn start(job: &Job, after: Duration) -> (Arc<Run>, Sender<Do>) {
+fn start(job: &Job, window: HWND, after: Duration) -> (Arc<Run>, Sender<Do>) {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let run = Arc::new(Run { n: NEXT.fetch_add(1, SeqCst), state: Mutex::new((false, None)), over: Condvar::new() });
     let (tx, rx) = channel();
-    if let Some((old, _)) = NOW.replace(Some((run.clone(), tx.clone()))) {
+    if let Some((old, ..)) = NOW.replace(Some((run.clone(), tx.clone(), window))) {
         old.leave();
     }
     // Nothing plays in an offscreen render or in a test.
@@ -802,6 +831,7 @@ pub fn faked() -> Option<String> {
 
 /// Has the hub save how loud it plays.
 fn keep() {
+    heard();
     #[cfg(test)]
     tests::KEPT.with(|k| k.set(k.get() + 1));
     post(0, 0, What::Loudness);
@@ -1012,10 +1042,14 @@ mod tests {
             (Problem::CodecSound, "AC-3", 9, "Chybí kodek pro zvuk (AC-3), hraje jen obraz.".into(), true),
             (Problem::NoDevice, "", 9, "Není připojené žádné zvukové zařízení.".into(), true),
             (Problem::NoDevice, "", 0, "Není připojené žádné zvukové zařízení.".into(), false),
+            (Problem::Silent, "", 9, "Zvukové zařízení teď nelze použít.".into(), true),
+            (Problem::Silent, "", 0, "Zvukové zařízení teď nelze použít.".into(), false),
             (Problem::Unknown, "", 0, "Windows tento soubor přehrát neumí. Můžete ho otevřít v jiném programu.".into(), false),
             (Problem::Damaged, "", 0, "Soubor nelze přehrát. Může být poškozený.".into(), false),
             (Problem::Protected, "", 0, "Soubor je chráněný proti kopírování a v náhledu ho nelze přehrát.".into(), false),
             (Problem::NoPlayer, "", 0, "Ve Windows chybí součást pro přehrávání médií (Media Feature Pack).".into(), false),
+            (Problem::Unread, "33", 9, "Soubor nelze přečíst: používá ho jiný program.".into(), false),
+            (Problem::Unread, "433", 9, "Soubor nelze přečíst: zařízení už není připojené.".into(), false),
         ] {
             assert_eq!(why("a.mp4", problem, name, size), (text, on), "{problem:?}");
         }
@@ -1044,6 +1078,125 @@ mod tests {
         assert!(p.tick());
         frame(&mut p, host::STATE, &[&[0]]);
         assert!((0..100).all(|_| !p.tick()) && !p.run.left());
+    }
+
+    /// The process stops the time while the position is dragged and says nothing of it: held still
+    /// for a minute, the slider is no reason to give up a player that is well.
+    #[test]
+    fn a_slider_held_still_is_not_a_player_that_hangs() {
+        let mut p = player("a.mp4", false);
+        meta(&mut p, 60.0, 9);
+        frame(&mut p, host::STATE, &[&[1]]);
+        p.set(Part::Seek, 10.0, false);
+        // The answer is waited for.
+        assert!(p.tick());
+        at(&mut p, host::SOUGHT, 10.0);
+        assert!((0..60).all(|_| !p.tick()) && !p.run.left());
+        // Let go it plays on, and is watched again.
+        p.set(Part::Seek, 11.0, true);
+        at(&mut p, host::SOUGHT, 11.0);
+        frame(&mut p, host::STATE, &[&[1]]);
+        assert!((0..=ANSWER).all(|_| p.tick()) && p.run.left());
+    }
+
+    /// Paused (also by a minimised window) while the process still opens the file again.
+    #[test]
+    fn a_pause_during_the_start_counts() {
+        let mut a = player("a.mp3", true);
+        meta(&mut a, 60.0, 0);
+        at(&mut a, host::TIME, 12.0);
+        let _b = player("b.mp3", false);
+        a.press(Part::Play);
+        a.pause();
+        lines();
+        meta(&mut a, 60.0, 0);
+        // The place is found, but nothing plays, and nobody waits for a word about it.
+        assert_eq!((lines(), name(&a, Part::Play).as_str()), (vec!["seek 12.000 1".to_string()], "Přehrát"));
+        at(&mut a, host::SOUGHT, 12.0);
+        assert!((0..60).all(|_| !a.tick()) && !a.run.left());
+        a.press(Part::Play);
+        assert_eq!(lines(), ["play"]);
+    }
+
+    #[test]
+    fn a_drive_that_hangs_is_not_the_players_fault() {
+        crate::fsys::pretend_dead("U:\\");
+        for (path, why) in [(r"U:\a.mp4", NO_DRIVE), (r"Q:\a.mp4", GONE)] {
+            let mut p = Player::new(preview::tests::to_play(path, false), HWND::default(), Duration::ZERO);
+            assert!((0..=START).all(|_| p.tick()) && p.run.left());
+            assert!(matches!(p.accept(Event(p.run.n, Said::Silent)), Step::Failed(w) if w == why), "{path}");
+        }
+        // Not even when it answers after all.
+        let mut p = Player::new(preview::tests::to_play(r"U:\a.mp4", false), HWND::default(), Duration::ZERO);
+        assert!(matches!(frame(&mut p, host::PROBLEM, &[&[Problem::Unread as u8], b"1117"]), Step::Failed(w) if w == NO_DRIVE));
+    }
+
+    /// Turned down to nothing is silent too, and the button brings the sound back.
+    #[test]
+    fn no_volume_is_silent_and_the_button_ends_it() {
+        let mut p = player("a.mp3", true);
+        // As it was saved by an earlier run.
+        set_loudness(0.0, false);
+        assert_eq!((name(&p, Part::Mute).as_str(), p.state(Part::Mute)), ("Zapnout zvuk", Value::Toggle(true)));
+        p.press(Part::Mute);
+        assert!(volume() > 0.0 && !muted() && p.state(Part::Mute) == Value::Toggle(false));
+        // As loud as before it was turned down, notch by notch.
+        set_loudness(70.0, false);
+        p.press(Part::Mute);
+        p.press(Part::Mute);
+        while volume() > 0.0 {
+            p.wheel(Part::Mute, -1.0);
+        }
+        assert_eq!(name(&p, Part::Mute), "Zapnout zvuk");
+        p.press(Part::Mute);
+        assert_eq!((volume(), name(&p, Part::Mute).as_str()), (70.0, "Ztlumit"));
+    }
+
+    /// Also the volume that was saved by an earlier run is one to go back to.
+    #[test]
+    fn the_saved_volume_is_brought_back() {
+        set_loudness(80.0, false);
+        let mut p = player("a.mp3", true);
+        p.set(Part::Volume, 0.0, true);
+        p.press(Part::Mute);
+        assert_eq!((volume(), muted()), (80.0, false));
+    }
+
+    /// It ends with its own tab and window, not with what happens in others.
+    #[test]
+    fn another_tab_or_window_does_not_end_it() {
+        use crate::app::{App, Loc};
+        let window = |n: isize| {
+            let mut a = App::new(Loc::Computer);
+            (a.offscreen, a.hwnd) = (true, HWND(n as _));
+            (a.w, a.h, a.preview_on) = (1200.0, 700.0, true);
+            a.new_tab(Loc::Computer);
+            a.pane.in_window(a.hwnd);
+            a
+        };
+        let (mut a, mut b) = (window(1), window(2));
+        a.pane.show(std::path::Path::new(r"Q:\a.mp3"), &crate::app::tests::test_entry("a.mp3"));
+        a.pane.press(Part::Play);
+        let run = NOW.with_borrow(|now| now.as_ref().unwrap().0.clone());
+        b.switch_tab(0);
+        b.new_tab(Loc::Computer);
+        b.close_tab(0);
+        assert!(!run.left(), "another window");
+        assert_eq!(a.cur, 1);
+        a.close_tab(0);
+        assert!(!run.left(), "a tab behind it");
+        a.new_tab(Loc::Computer);
+        assert!(run.left());
+        for close in [false, true] {
+            a.pane.press(Part::Play);
+            let run = NOW.with_borrow(|now| now.as_ref().unwrap().0.clone());
+            assert!(!run.left());
+            if close { a.close_tab(a.cur) } else { a.switch_tab(0) }
+            assert!(run.left(), "{close}");
+            if !close {
+                a.new_tab(Loc::Computer);
+            }
+        }
     }
 
     #[test]

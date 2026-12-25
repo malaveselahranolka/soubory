@@ -1295,6 +1295,22 @@ pub fn unread(e: &std::io::Error) -> Made {
     cannot(format!("Soubor nelze přečíst: {}.", crate::app::io_reason(e).replace("používá ji", "používá ho")))
 }
 
+/// The same as a sentence, for those who read in another process (pdf.rs, player.rs). Whose fault it
+/// is gets decided here: the file is not damaged when its drive or another program is in the way.
+pub fn reason(path: &Path, e: &std::io::Error) -> String {
+    match unread(e).content {
+        _ if fsys::hung(path) => NO_DRIVE.into(),
+        _ if e.kind() == std::io::ErrorKind::NotFound => GONE.into(),
+        Content::Cannot(why) => why,
+        _ => String::new(),
+    }
+}
+
+/// Nothing came for too long: `why`, unless the drive does not answer.
+pub fn silent(path: &Path, why: &'static str) -> &'static str {
+    if fsys::hung(path) { NO_DRIVE } else { why }
+}
+
 /// WM_APP_PREVIEW in the hub: to the preview it is for.
 pub fn arrived(l: LPARAM) {
     let a = *unsafe { Box::from_raw(l.0 as *mut Arrived) };
@@ -1338,7 +1354,7 @@ pub fn watch() -> bool {
             p.made(if fsys::hung(&p.path) { cannot(NO_DRIVE) } else { Content::Stuck.into() });
         }
         let drawing = p.pages.as_ref().is_some_and(Pages::at_work);
-        busy |= drawing;
+        busy |= drawing || p.pages.as_ref().is_some_and(Pages::waits);
         busy |= p.tick();
         busy |= p.player.as_mut().is_some_and(Player::tick);
         busy |= p.docs.rest();
@@ -1647,6 +1663,13 @@ pub(crate) mod tests {
         let mut p = quick("není tu.pdf", 9);
         p.start();
         assert!(p.pages.is_none() && p.why() == Some(GONE) && p.missing.is_some());
+        // An empty file is known from the list, a link to one is not.
+        for (attrs, why) in [(0x20, EMPTY), (0x420, GONE)] {
+            let mut p = quick("není tu.pdf", 0);
+            p.entry.as_mut().unwrap().attrs = attrs;
+            p.start();
+            assert_eq!(p.why(), Some(why));
+        }
         // Only the password would help: the handler does not get its turn.
         (p.left, p.pages) = (vec![Way::Handler], Some(Pages::open(job("není tu.pdf".into()), true).0));
         p.accept(Arrived { id: p.id, generation: p.generation, what: What::Page(crate::pdf::Answer::locked()) });
