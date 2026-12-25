@@ -548,8 +548,12 @@ fn press(p: Part) {
 
 // ---- window ------------------------------------------------------------------------------------------
 
-/// Whether the frame reached the window.
+/// Whether the frame reached the window. Where it did not, TIMER_LOST sees to the next one.
 fn paint(ql: &mut Ql) -> bool {
+    // Each try makes a graphics device, and the main window waits for it.
+    if ql.rt.is_none() && ql.gfx.trouble.waiting() {
+        return false;
+    }
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(ql.hwnd, &mut rc);
@@ -558,7 +562,7 @@ fn paint(ql: &mut Ql) -> bool {
     if ql.rt.is_none() {
         ql.rt = ql.gfx.hwnd_target(ql.hwnd, pw, ph, ql.scale).ok();
     }
-    let Some(rt) = ql.rt.clone() else { return false };
+    let Some(rt) = ql.rt.clone() else { return failed(ql) };
     unsafe {
         let _ = rt.Resize(&windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: pw, height: ph });
     }
@@ -567,9 +571,29 @@ fn paint(ql: &mut Ql) -> bool {
     let ok = unsafe { &*gfx_ptr }.frame_hwnd(&rt, ql.scale, |c| draw(ql, c, &theme));
     if !ok {
         ql.drop_target();
+        return failed(ql);
     }
-    // Direct2D drops a frame without an error while nothing can be seen (a locked computer).
-    ok && unsafe { rt.CheckWindowState() } & D2D1_WINDOW_STATE_OCCLUDED == D2D1_WINDOW_STATE_NONE
+    ql.gfx.trouble.over();
+    let lost = covered(&rt);
+    if lost {
+        unsafe { SetTimer(Some(ql.hwnd), TIMER_LOST, 500, None) };
+    }
+    !lost
+}
+
+/// Direct2D drops a frame without an error while nothing can be seen (a locked computer).
+fn covered(rt: &ID2D1HwndRenderTarget) -> bool {
+    let state = unsafe { rt.CheckWindowState() };
+    state & D2D1_WINDOW_STATE_OCCLUDED != D2D1_WINDOW_STATE_NONE
+}
+
+fn failed(ql: &mut Ql) -> bool {
+    let wait = ql.gfx.trouble.failed();
+    if ql.gfx.trouble.first() {
+        crate::prefs::log("drawing failed in Quick Look");
+    }
+    unsafe { SetTimer(Some(ql.hwnd), TIMER_LOST, wait.as_millis() as u32, None) };
+    false
 }
 
 fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
@@ -750,13 +774,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(hwnd, &mut ps);
-                with_ql(|ql| {
-                    if paint(ql) {
-                        ql.painted = true;
-                    } else {
-                        SetTimer(Some(hwnd), TIMER_LOST, 500, None);
-                    }
-                });
+                with_ql(|ql| ql.painted |= paint(ql));
                 let _ = EndPaint(hwnd, &ps);
                 uia::after_paint(hwnd);
                 LRESULT(0)
@@ -797,8 +815,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 LRESULT(0)
             }
             WM_TIMER if w.0 == TIMER_LOST => {
-                let _ = KillTimer(Some(hwnd), TIMER_LOST);
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                with_ql(|ql| {
+                    // Nothing is painted for nobody: the timer goes on.
+                    if ql.rt.as_ref().is_some_and(covered) {
+                        return;
+                    }
+                    let _ = KillTimer(Some(hwnd), TIMER_LOST);
+                    ql.gfx.trouble.try_now();
+                    ql.invalidate();
+                });
                 LRESULT(0)
             }
             WM_TIMER if w.0 == TIMER_LOADING => {
@@ -1027,21 +1052,17 @@ mod tests {
         assert_eq!(Some(seen), ground, "{seen:06x}");
     }
 
-    /// Its target's window is gone, as after a lost device: nothing else would ask for a frame.
+    /// The device was lost: nothing else would ask for a frame.
     #[test]
     fn a_frame_that_failed_is_drawn_again() {
         let h = window();
-        let asked = with_ql(|ql| unsafe {
-            let other = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 50, 50, None, None, None, None).unwrap();
-            ql.rt = ql.gfx.hwnd_target(other, 50, 50, 1.0).ok();
-            let _ = DestroyWindow(other);
-        });
+        crate::gfx::tests::FAKE.set(Some("lost"));
         let wanted = || unsafe { GetUpdateRect(h, None, false).as_bool() };
         unsafe {
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
             let _ = UpdateWindow(h);
         }
-        assert!(asked.is_some() && !wanted());
+        assert!(with_ql(|ql| ql.rt.is_none()) == Some(true) && !wanted());
         let t = std::time::Instant::now();
         let mut m = MSG::default();
         while !wanted() && t.elapsed().as_secs() < 60 {
@@ -1055,6 +1076,54 @@ mod tests {
         let again = wanted();
         close();
         assert!(again);
+    }
+
+    /// The computer is locked: looked at whether anything can be seen again, not painted for nobody.
+    #[test]
+    fn nothing_is_painted_while_nothing_can_be_seen() {
+        let h = window();
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let _ = UpdateWindow(h);
+        }
+        // So it is on a desktop that is not shown, where the tests run.
+        let hidden = || with_ql(|ql| unsafe { ql.rt.as_ref().unwrap().CheckWindowState() } & D2D1_WINDOW_STATE_OCCLUDED != D2D1_WINDOW_STATE_NONE) == Some(true);
+        let (mut asks, before) = (false, hidden());
+        for _ in 0..3 {
+            unsafe {
+                let _ = ValidateRect(Some(h), None);
+                SendMessageW(h, WM_TIMER, Some(WPARAM(TIMER_LOST)), None);
+                asks |= GetUpdateRect(h, None, false).as_bool();
+            }
+        }
+        let looks = unsafe { KillTimer(Some(h), TIMER_LOST) }.is_ok();
+        let all = before && hidden();
+        close();
+        // Somewhere else than there somebody may see it.
+        assert!(!all || !asks && looks, "asks for a frame {asks}, looks again {looks}");
+    }
+
+    /// Each try makes a graphics device, and the main window waits for it.
+    #[test]
+    fn a_failure_that_lasts_is_tried_less_and_less_often() {
+        let h = window();
+        let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+        for _ in 0..3 {
+            crate::gfx::tests::FAKE.set(Some("lost"));
+            unsafe {
+                // The pause is over.
+                SendMessageW(h, WM_TIMER, Some(WPARAM(TIMER_LOST)), None);
+                let _ = UpdateWindow(h);
+            }
+        }
+        // Another reason to paint, long before the next try.
+        unsafe {
+            let _ = InvalidateRect(Some(h), None, false);
+            let _ = UpdateWindow(h);
+        }
+        let (early, next) = with_ql(|ql| (ql.rt.is_some(), ql.gfx.trouble.failed())).unwrap();
+        close();
+        assert_eq!((early, next.as_millis()), (false, 5000));
     }
 
     /// The content had the focus, and another file without anything to focus came: no ring stays.
