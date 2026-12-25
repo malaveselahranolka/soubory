@@ -610,9 +610,31 @@ fn note(ql: &Ql) -> String {
 fn middle_text(ql: &Ql) -> String {
     let link = |p: Option<Part>| p.filter(|p| matches!(p, Part::Link(_))).and_then(|p| ql.view.tip(p));
     if let Some(address) = link(ql.hover).or_else(|| link(ql.focused())) {
-        return address;
+        let w = bar(ql).middle.w;
+        return with_host(address, &|s| ql.gfx.measure(s, Font::Small) <= w);
     }
     facts(ql)
+}
+
+/// An address for a line that cuts what does not fit at its end: the server is never what is cut.
+/// Of a name too long itself the end stays, for that says whose it is.
+fn with_host(address: String, fits: &dyn Fn(&str) -> bool) -> String {
+    let from = address.find("://").map_or(0, |i| i + 3);
+    let end = address[from..].find(['/', '?', '#']).map_or(address.len(), |i| from + i);
+    let rest = address[end..].chars().next().map_or(String::new(), |c| format!("{c}…"));
+    if fits(&address) || fits(&format!("{}{rest}", &address[..end])) {
+        return address;
+    }
+    let starts: Vec<usize> = address[from..end].char_indices().map(|c| from + c.0).collect();
+    let tail = |i: usize| format!("…{}{rest}", &address[i..end]);
+    let k = starts.partition_point(|&i| !fits(&tail(i)));
+    starts.get(k).map_or(address.clone(), |&i| tail(i))
+}
+
+/// What the tooltip says: of a link its whole address, where the middle of the bar has no room for it.
+fn tip(ql: &Ql) -> Option<String> {
+    let p = ql.hover.filter(|_| ql.pressed.is_none())?;
+    ql.view.tip(p).filter(|t| !matches!(p, Part::Link(_)) || ql.gfx.measure(t, Font::Small) > bar(ql).middle.w)
 }
 
 fn facts(ql: &Ql) -> String {
@@ -823,8 +845,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = KillTimer(Some(hwnd), crate::tooltip::TIMER_TIP);
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                // The middle of the bar shows a link's address already.
-                let tip = with_ql(|ql| Some((ql.view.tip(ql.hover.filter(|p| ql.pressed.is_none() && !matches!(p, Part::Link(_)))?)?, ql.scale, ql.theme.is_dark()))).flatten();
+                let tip = with_ql(|ql| Some((tip(ql)?, ql.scale, ql.theme.is_dark()))).flatten();
                 if let Some((text, scale, dark)) = tip.filter(|_| WindowFromPoint(pt) == hwnd) {
                     crate::tooltip::show_in(hwnd, scale, dark, &text, pt);
                 }
@@ -1041,6 +1062,39 @@ mod tests {
         });
         assert_eq!(with_ql(|ql| ql.focus), Some(Some(Part::Doc)));
         QL.with(|q| q.borrow_mut().take());
+    }
+
+    /// Whose the address is can always be read, and the tooltip has all that the bar has no room for.
+    #[test]
+    fn a_long_address_shows_its_server() {
+        let short = |a: &str, n: usize| with_host(a.into(), &|s| s.chars().count() <= n);
+        for (a, n, want) in [
+            ("https://a.cz/b", 14, "https://a.cz/b"),
+            // Cut at the end by the drawing.
+            ("https://a.cz/dlouhá/cesta", 14, "https://a.cz/dlouhá/cesta"),
+            ("https://banka.cz.dlouhé.utocnik.example/b", 20, "…é.utocnik.example/…"),
+            ("https://banka.cz@utocnik.example/", 19, "…@utocnik.example/…"),
+            ("https://banka.cz.utocnik.example", 16, "…utocnik.example"),
+            ("mailto:nekdo@dlouhe-jmeno.example?subject=a", 16, "…jmeno.example?…"),
+            ("https://a.cz", 1, "https://a.cz"),
+        ] {
+            assert_eq!(short(a, n), want, "{a} in {n}");
+        }
+        let (mut ql, g) = painted();
+        let long = format!("https://ucet.banka.cz.prihlaseni.{}.utocnik.example/vstup", "x".repeat(150));
+        let mut doc = crate::flow::sample();
+        doc.links[0] = long.clone();
+        ql.view.flow.set(doc);
+        ql.size.0 = 560.0;
+        frame(&mut ql, &g);
+        ql.hover = Some(Part::Link(0));
+        let said = middle_text(&ql);
+        assert!(said.starts_with('…') && said.ends_with(".utocnik.example/…") && ql.gfx.measure(&said, Font::Small) <= bar(&ql).middle.w, "{said}");
+        assert_eq!(tip(&ql), Some(long));
+        // One that fits stands in the bar already.
+        ql.view.flow.set(crate::flow::sample());
+        frame(&mut ql, &g);
+        assert_eq!((middle_text(&ql).as_str(), tip(&ql)), ("https://example.test/navod", None));
     }
 
     #[test]
