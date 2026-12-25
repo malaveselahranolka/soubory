@@ -188,7 +188,7 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
     let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else { return };
     let taken = Arc::new(StopEvent(ev));
     loop {
-        let held = crate::preview::watch_folder(dir, {
+        let held = crate::preview::hold::watch_folder(dir, {
             let taken = taken.clone();
             move || {
                 let _ = unsafe { SetEvent(taken.0) };
