@@ -136,7 +136,7 @@ pub fn open(app: &mut App) {
         return;
     }
     let of = first.clone();
-    crate::bg::run(app, move || crate::picture::size(&first), move |app, size| {
+    crate::bg::run(app, move || if actions::only_online(&first) { None } else { crate::picture::size(&first) }, move |app, size| {
         if let Some(r) = app.resize.as_mut().filter(|r| r.first() == of) {
             r.size = size;
             app.invalidate();

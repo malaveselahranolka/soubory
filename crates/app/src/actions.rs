@@ -6,14 +6,13 @@ use crate::picture::{self, Format, Job, New, No, Turned};
 use crate::progress::{self, Plan};
 use crate::shell::ops::{self, Fact, Item, Kind, Report};
 use crate::shell::{self, C_RESIZE, C_TO_JPG, C_TO_PNG, C_TURN_LEFT, C_TURN_RIGHT};
-use std::fs::OpenOptions;
-use std::os::windows::fs::OpenOptionsExt;
+use crate::swap::{self, Stamp};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::HRESULT;
 
@@ -154,6 +153,8 @@ struct Told {
 
 enum Made {
     Turned(Fact),
+    /// The same file as another one of the selected, and turned with it.
+    Same,
     New(PathBuf),
     /// There are no rights for its folder: where it was written instead, and where the engine is to
     /// move it.
@@ -168,6 +169,33 @@ enum Why {
     Linked,
 }
 
+/// The files that are being turned now, in all windows, by [`swap::key`].
+static TURNING: (Mutex<BTreeSet<String>>, Condvar) = (Mutex::new(BTreeSet::new()), Condvar::new());
+
+/// Nobody else turns the file while this lives.
+struct Mine(String);
+
+/// Waits for whoever turns the file now: a second turn has to begin with what the first one made.
+/// None: the operation was stopped meanwhile.
+fn mine(p: &Path) -> Option<Mine> {
+    let key = swap::key(p);
+    while !progress::stopped() {
+        let mut now = TURNING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if now.insert(key.clone()) {
+            return Some(Mine(key));
+        }
+        drop(TURNING.1.wait_timeout(now, Duration::from_millis(100)));
+    }
+    None
+}
+
+impl Drop for Mine {
+    fn drop(&mut self) {
+        TURNING.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        TURNING.1.notify_all();
+    }
+}
+
 fn work(owner: HWND, act: Act, paths: &[PathBuf], fetch: bool, told: &mut Told) -> Report {
     progress::own(&act.title(paths));
     // The previews let go of what changes, until it has.
@@ -175,13 +203,24 @@ fn work(owner: HWND, act: Act, paths: &[PathBuf], fetch: bool, told: &mut Told) 
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let apart = std::env::temp_dir().join(format!("fm-obrazky-{}-{}", std::process::id(), RUNS.fetch_add(1, Relaxed)));
     let (next, done, all) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(Vec::new()));
+    // By their keys, for those that come once more under another name.
+    let turned = Mutex::new(BTreeSet::new());
     let some = || {
         while !progress::stopped() {
             let i = next.fetch_add(1, Relaxed);
             let Some(p) = paths.get(i) else { return };
             progress::step(done.load(Relaxed), paths.len(), &ops::name(p));
+            let mine = if let Act::Turn(_) = act { mine(p).map(Some) } else { Some(None) };
+            let Some(mine) = mine else { return };
+            let again = mine.as_ref().is_some_and(|m| turned.lock().unwrap().contains(&m.0));
             // One file must not take the record of the others with it.
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(act, p, fetch, &apart))).unwrap_or(Err(No::Unread));
+            let one = || if again { Ok((Made::Same, Why::Asked, false, false)) } else { one(act, p, fetch, &apart) };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(one)).unwrap_or(Err(No::Unread));
+            match (&r, &mine) {
+                (Ok((Made::Turned(_), ..)), Some(m)) => drop(turned.lock().unwrap().insert(m.0.clone())),
+                (Ok((Made::Same, ..)), _) => shell::notify_changed(p),
+                _ => {}
+            }
             all.lock().unwrap().push((i, r));
             progress::step(done.fetch_add(1, Relaxed) + 1, paths.len(), &ops::name(p));
         }
@@ -214,6 +253,7 @@ fn work(owner: HWND, act: Act, paths: &[PathBuf], fetch: bool, told: &mut Told) 
                 }
                 match made {
                     Made::Turned(f) => r.facts.push(f),
+                    Made::Same => {}
                     Made::New(p) => r.facts.push(Fact::Created(p)),
                     Made::Apart(from, to) => {
                         let to = shell::free(to.parent().unwrap_or(&to), &ops::name(&to), &taken);
@@ -240,21 +280,23 @@ fn work(owner: HWND, act: Act, paths: &[PathBuf], fetch: bool, told: &mut Told) 
     r
 }
 
+/// Now, whatever it was when it was listed.
+pub fn only_online(p: &Path) -> bool {
+    ops::attrs(p).is_some_and(fm_fs::attrs::is_cloud_placeholder)
+}
+
 fn one(act: Act, p: &Path, fetch: bool, apart: &Path) -> Result<(Made, Why, bool, bool), No> {
-    if !fetch && ops::attrs(p).is_some_and(fm_fs::attrs::is_cloud_placeholder) {
+    if !fetch && only_online(p) {
         // It has gone online since it was listed: nobody was asked.
         return Err(No::Disk(windows::Win32::Foundation::ERROR_CLOUD_FILE_NOT_IN_SYNC.to_hresult()));
     }
     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
     let (new, name, why) = match act {
-        Act::Turn(quarters) => {
-            let before = stamp(p)?.1;
-            match picture::turn(p, quarters)? {
-                Turned::Here => return Ok((Made::Turned(turned(p, quarters, before)), Why::Asked, false, false)),
-                Turned::Linked(new) => (new, format!("{stem} – otočené"), Why::Linked),
-                Turned::Beside(new) => (new, format!("{stem} – otočené"), Why::Lossy),
-            }
-        }
+        Act::Turn(quarters) => match picture::turn(p, quarters, None)? {
+            Turned::Here(before, stamp) => return Ok((Made::Turned(turned(p, quarters, before, stamp)), Why::Asked, false, false)),
+            Turned::Linked(new) => (new, format!("{stem} – otočené"), Why::Linked),
+            Turned::Beside(new) => (new, format!("{stem} – otočené"), Why::Lossy),
+        },
         Act::Resize(side) => (picture::made_of(p, &Job { side: Some(side), ..Default::default() })?, format!("{stem} – {side} px"), Why::Asked),
         Act::Convert(f) => (picture::made_of(p, &Job { format: Some(f), ..Default::default() })?, stem.into_owned(), Why::Asked),
     };
@@ -287,35 +329,30 @@ fn put_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
 }
 
 /// The file `p` has just been turned: what undo has to know, and a word to the other programs.
-fn turned(p: &Path, quarters: u8, before: SystemTime) -> Fact {
+fn turned(p: &Path, quarters: u8, before: SystemTime, stamp: Stamp) -> Fact {
+    let _ = swap::step("turned");
     shell::notify_changed(p);
-    // Of a file that has gone in this moment nothing is taken back.
-    Fact::Turned { path: p.to_path_buf(), quarters, stamp: stamp(p).unwrap_or((0, SystemTime::UNIX_EPOCH)), before }
-}
-
-/// The size of the file itself, also behind a link, and when it was written.
-fn stamp(p: &Path) -> std::io::Result<(u64, SystemTime)> {
-    let m = std::fs::metadata(p)?;
-    Ok((m.len(), m.modified()?))
+    Fact::Turned { path: p.to_path_buf(), quarters, stamp, before }
 }
 
 /// Takes a turn back for undo and redo. Why not comes with whether another try makes sense.
-pub fn turn_back(p: &Path, quarters: u8, was: (u64, SystemTime), before: SystemTime) -> Result<Fact, (bool, String)> {
+pub fn turn_back(p: &Path, quarters: u8, was: Stamp, before: SystemTime) -> Result<Fact, (bool, String)> {
     let name = ops::name(p);
-    match stamp(p) {
-        Err(_) => return Err((ops::there(p), format!("„{name}“ tu už není"))),
-        Ok(now) if now != was => return Err((false, format!("„{name}“ se mezitím změnil, otočení se nevrátilo"))),
-        _ => {}
+    if std::fs::metadata(p).is_err() {
+        return Err((ops::there(p), format!("„{name}“ tu už není")));
     }
+    if only_online(p) {
+        // It was freed from the disk since, and an undo does not ask.
+        return Err((true, format!("„{name}“ je jen v cloudu")));
+    }
+    let Some(_mine) = mine(p) else { return Err((true, format!("„{name}“ se právě otáčí"))) };
     let _ours = crate::preview::let_go([p]);
-    match picture::turn(p, 4 - quarters) {
-        Ok(Turned::Here) => {
-            // The picture of then, and its time: an earlier turn of the same file knows it by that.
-            let _ = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0).open(p).and_then(|f| f.set_modified(before));
-            Ok(turned(p, 4 - quarters, was.1))
-        }
+    // The picture of then gets its time too: an earlier turn of the same file knows it by that.
+    match picture::turn(p, 4 - quarters, Some((was, before))) {
+        Ok(Turned::Here(now, stamp)) => Ok(turned(p, 4 - quarters, now, stamp)),
         // Something of it is not as it was: it got another name meanwhile. No copies are made here.
         Ok(_) => Err((false, format!("„{name}“ nejde otočit zpět"))),
+        Err(No::Changed) => Err((false, format!("„{name}“ se mezitím změnil, otočení se nevrátilo"))),
         Err(no) => Err((true, reason(Act::Turn(1), p, &no).trim_end_matches('.').to_string())),
     }
 }
@@ -404,6 +441,8 @@ fn reason(act: Act, p: &Path, no: &No) -> String {
         No::ReadOnly => format!("„{name}“ je jen pro čtení."),
         No::Several => format!("„{name}“ má víc obrázků, otočit nejde."),
         No::Large => format!("„{name}“ je příliš velký obrázek."),
+        No::Changed => format!("„{name}“ mezitím změnil jiný program."),
+        No::Aside(at) => format!("„{name}“ se nepodařilo {}. Obrázek je ve stejné složce pod názvem „{at}“.", act.verb()),
         No::Unread | No::Small => format!("„{name}“ se nepodařilo přečíst."),
         No::Disk(hr) if matches!(hr.0 as u32, 0x8007_0020 | 0x8007_0021) => format!("„{name}“ používá jiný program."),
         No::Disk(hr) => format!("„{name}“ se nepodařilo {}: {}.", act.verb(), ops::reason(HRESULT(hr.0))),
@@ -429,6 +468,8 @@ fn words(act: Act, t: &Told, saved: Option<&str>) -> String {
             } else {
                 v.push(format!("{} se nepodařilo {}: {who}.", count(t.failed.len()), act.verb()));
             }
+            // Whoever looks for one of these has to know where.
+            v.extend(t.failed.iter().filter(|f| matches!(f.1, No::Aside(_))).map(|(p, no)| reason(act, p, no)));
         }
     }
     if t.lossy > 0 {
@@ -483,10 +524,93 @@ fn over(app: Option<&mut App>, act: Act, r: &Report, told: &Told) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::picture::tests::{by_hand, jpeg, seen};
+    use crate::swap::tests::{AT, Dir};
 
     thread_local! {
         /// The question that is expected next, and the answer to it.
         pub static ANSWER: std::cell::Cell<Option<(&'static str, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Whether undo may turn `p` back, and what the file holds then. `at`: where another program saves
+    /// its own version into it, a picture of the same length.
+    fn turned_back_after_a_save(d: &Dir, at: &'static str, during_undo: bool) -> (Result<(), (bool, String)>, bool) {
+        let p = d.file("a.jpg", &jpeg(Some(1), 40, 24));
+        let theirs = jpeg(Some(3), 40, 24);
+        let save = |p: PathBuf, theirs: Vec<u8>| {
+            let mut first = true;
+            Some(Box::new(move |s: &str| {
+                if s == at && std::mem::take(&mut first) {
+                    std::fs::write(&p, &theirs).unwrap();
+                }
+                Ok(())
+            }) as Box<dyn FnMut(&str) -> std::io::Result<()>>)
+        };
+        if !during_undo {
+            AT.set(save(p.clone(), theirs.clone()));
+        }
+        let Ok((Made::Turned(Fact::Turned { quarters, stamp, before, .. }), ..)) = one(Act::Turn(1), &p, false, Path::new("")) else { panic!() };
+        if during_undo {
+            AT.set(save(p.clone(), theirs.clone()));
+        }
+        let r = turn_back(&p, quarters, stamp, before).map(drop);
+        AT.set(None);
+        (r, std::fs::read(&p).unwrap() == theirs)
+    }
+
+    /// Both while undo waits for the previews and right after the turn.
+    #[test]
+    fn what_others_save_is_never_turned_back() {
+        crate::picture::tests::com();
+        let d = Dir::new("undo-saved");
+        let no = Err((false, "„a.jpg“ se mezitím změnil, otočení se nevrátilo".to_string()));
+        assert_eq!(turned_back_after_a_save(&d, "open", true), (no.clone(), true));
+        assert_eq!(turned_back_after_a_save(&d, "turned", false), (no, true));
+    }
+
+    /// The second one begins once the first is done with the file, and stops when it is told to.
+    #[test]
+    fn a_file_is_turned_by_one_at_a_time() {
+        crate::picture::tests::com();
+        let d = Dir::new("one-by-one");
+        let p = d.file("a.jpg", &jpeg(Some(1), 40, 24));
+        let was = seen(&p);
+        let first = mine(&p).unwrap();
+        let (say, hear) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                crate::picture::tests::com();
+                let r = work(HWND::default(), Act::Turn(1), std::slice::from_ref(&p), false, &mut Told::default());
+                say.send(r.facts.len()).unwrap();
+            });
+            assert!(hear.recv_timeout(Duration::from_millis(400)).is_err());
+            assert!(seen(&p) == was);
+            drop(first);
+            assert_eq!(hear.recv().unwrap(), 1);
+        });
+        assert!(seen(&p) == by_hand(&was, 1) && TURNING.0.lock().unwrap().get(&swap::key(&p)).is_none());
+    }
+
+    /// Two commands one after another, the second one before the first is done.
+    #[test]
+    fn two_turns_of_one_file_are_two_quarters() {
+        crate::picture::tests::com();
+        let d = Dir::new("twice");
+        let s = crate::png::Size { w: 400, h: 300, bits: 24 };
+        let was = crate::png::tests::file(s, 8, 2, &crate::png::tests::pixels(s), &[], &[]);
+        for _ in 0..5 {
+            let p = d.file("a.png", &was);
+            let before = seen(&p);
+            let turn = || {
+                crate::picture::tests::com();
+                let mut told = Told::default();
+                let r = work(HWND::default(), Act::Turn(1), std::slice::from_ref(&p), false, &mut told);
+                (r.facts.len(), told.failed)
+            };
+            let made = std::thread::scope(|s| [s.spawn(turn), s.spawn(turn)].map(|t| t.join().unwrap()));
+            assert_eq!(made, [(1, vec![]), (1, vec![])]);
+            assert!(seen(&p) == by_hand(&before, 2));
+        }
     }
 
     #[test]
@@ -504,11 +628,14 @@ pub(crate) mod tests {
             (No::ReadOnly, "„x.jpg“ je jen pro čtení."),
             (No::Several, "„x.jpg“ má víc obrázků, otočit nejde."),
             (No::Large, "„x.jpg“ je příliš velký obrázek."),
+            (No::Aside("~fm-x (2).jpg".into()), "„x.jpg“ se nepodařilo otočit. Obrázek je ve stejné složce pod názvem „~fm-x (2).jpg“."),
             (No::Disk(HRESULT::from_win32(32)), "„x.jpg“ používá jiný program."),
             (No::Disk(HRESULT::from_win32(112)), "„x.jpg“ se nepodařilo otočit: na disku není dost místa."),
         ] {
             assert_eq!(say(Act::Turn(1), Told { all: 1, failed: vec![(p("x.jpg"), no)], ..Default::default() }), text);
         }
+        let two = vec![(p("a.jpg"), No::Unread), (p("b.png"), No::Aside("~fm-b.png".into()))];
+        assert_eq!(say(Act::Turn(1), Told { all: 2, failed: two, ..Default::default() }), "2 obrázky se nepodařilo otočit: „a.jpg“ a 1 další. „b.png“ se nepodařilo otočit. Obrázek je ve stejné složce pod názvem „~fm-b.png“.");
         assert_eq!(say(Act::Turn(1), Told { all: 1, done: 1, lossy: 1, ..Default::default() }), "Tento formát nejde otočit beze ztráty. Vedle originálu je otočená kopie.");
         assert_eq!(say(Act::Turn(1), Told { all: 9, done: 9, lossy: 3, linked: vec![p("x.png")], ..Default::default() }), "3 obrázky nejde otočit beze ztráty. „x.png“ má na disku víc názvů. Vedle originálů jsou otočené kopie.");
         assert_eq!(say(Act::Resize(9), Told { all: 5, done: 2, small: 3, ..Default::default() }), "3 obrázky jsou menší, zůstaly beze změny.");

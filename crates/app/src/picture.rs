@@ -1,9 +1,11 @@
 //! Picture files, one at a time and on a worker: what one says about itself, turning it, and the same
 //! picture in a new file (turned, smaller, in another format). Knows nothing of the window.
-use crate::{exif, png, swap::Old};
+use crate::swap::{Old, Stamp, time_after};
+use crate::{exif, png};
 use std::io;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+use std::time::SystemTime;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::{PROPBAG2, PROPVARIANT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
@@ -43,6 +45,10 @@ pub enum No {
     Unread,
     /// It is not larger than asked for.
     Small,
+    /// It is not the file any more that was to be turned back.
+    Changed,
+    /// The file is whole and as it was, but it could not get its name back: it has this one now.
+    Aside(String),
     Disk(HRESULT),
 }
 
@@ -50,6 +56,7 @@ impl From<io::Error> for No {
     fn from(e: io::Error) -> No {
         match e.kind() {
             io::ErrorKind::OutOfMemory => No::Large,
+            _ if e.get_ref().is_some() => No::Aside(e.to_string()),
             _ => No::Disk(HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32)),
         }
     }
@@ -85,8 +92,8 @@ pub struct New {
 }
 
 pub enum Turned {
-    /// In the file itself.
-    Here,
+    /// In the file itself: when it was written before, and how the turn left it.
+    Here(SystemTime, Stamp),
     /// Without a loss, but only for a new file: the old one has more names, and under the others it
     /// would stay as it was.
     Linked(New),
@@ -98,10 +105,25 @@ pub enum Turned {
 const FILE_MAX: u64 = 1 << 30;
 const PIXELS_MAX: u64 = 400_000_000;
 
+/// An undo: the file has to be as it was left, and gets back the time it had.
+pub type Back = Option<(Stamp, SystemTime)>;
+
+/// The file to turn, when it was written, and the time for it. Asked through the handle that keeps
+/// others from writing: before that they may have.
+fn opened(path: &Path, write: bool, back: Back) -> Result<(Old, SystemTime, SystemTime), No> {
+    let old = Old::open(path, write)?;
+    let now = old.stamp()?;
+    match back {
+        Some((was, _)) if was != now => Err(No::Changed),
+        Some((_, time)) => Ok((old, now.1, time)),
+        None => Ok((old, now.1, time_after(now.1))),
+    }
+}
+
 /// Turns the picture right by `quarters` in its file, if that loses nothing. If it would, or that
 /// cannot be proved, the file stays as it is and the turned picture comes back.
-pub fn turn(path: &Path, quarters: u8) -> Result<Turned, No> {
-    let mut old = Old::open(path, false)?;
+pub fn turn(path: &Path, quarters: u8, back: Back) -> Result<Turned, No> {
+    let (mut old, before, time) = opened(path, false, back)?;
     let mut bytes = old.read(1 << 20)?;
     let all = |old: &mut Old, bytes: &mut Vec<u8>| -> Result<(), No> {
         if bytes.len() == 1 << 20 {
@@ -121,7 +143,7 @@ pub fn turn(path: &Path, quarters: u8) -> Result<Turned, No> {
                     return Err(No::ReadOnly);
                 }
                 drop(old);
-                return turn_byte(path, quarters);
+                return turn_byte(path, quarters, back);
             }
             Ok(exif::Change::Block(place, block)) => {
                 all(&mut old, &mut bytes)?;
@@ -146,18 +168,18 @@ pub fn turn(path: &Path, quarters: u8) -> Result<Turned, No> {
         None => drop(old),
         Some(_) if old.read_only()? => return Err(No::ReadOnly),
         Some(new) if old.names()? > 1 => return Ok(Turned::Linked(new)),
-        Some(new) => return old.replace(&new.bytes).map(|_| Turned::Here).map_err(No::from),
+        Some(new) => return Ok(Turned::Here(before, old.replace(&new.bytes, time)?)),
     }
     made_of(path, &Job { quarters, ..Default::default() }).map(Turned::Beside)
 }
 
 /// The file says how it is held, so one byte of it changes. It is looked at anew through the handle
 /// that writes: others could have changed it until then.
-fn turn_byte(path: &Path, quarters: u8) -> Result<Turned, No> {
-    let mut old = Old::open(path, true)?;
+fn turn_byte(path: &Path, quarters: u8, back: Back) -> Result<Turned, No> {
+    let (mut old, before, time) = opened(path, true, back)?;
     let bytes = whole(&mut old)?;
     match exif::turn(&bytes, quarters) {
-        Ok(exif::Change::Byte(at, v)) => Ok(old.write_byte(at as u64, v).map(|_| Turned::Here)?),
+        Ok(exif::Change::Byte(at, v)) => Ok(Turned::Here(before, old.write_byte(at as u64, v, time)?)),
         _ => Err(No::Disk(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.to_hresult())),
     }
 }
@@ -624,11 +646,11 @@ pub(crate) mod tests {
                 let was = [jpeg(Some(n), 50, 34), b"what a phone hides behind the picture".to_vec()].concat();
                 let p = d.file("a.jpg", &was);
                 let before = seen(&p);
-                assert!(matches!(turn(&p, quarters), Ok(Turned::Here)));
+                assert!(matches!(turn(&p, quarters, None), Ok(Turned::Here(..))));
                 assert_eq!(seen(&p), by_hand(&before, quarters), "orientation {n}, {quarters} quarters");
                 let now = std::fs::read(&p).unwrap();
                 assert_eq!((now.len(), now.iter().zip(&was).filter(|b| b.0 != b.1).count()), (was.len(), 1));
-                assert!(matches!(turn(&p, 4 - quarters), Ok(Turned::Here)));
+                assert!(matches!(turn(&p, 4 - quarters, None), Ok(Turned::Here(..))));
                 assert_eq!(std::fs::read(&p).unwrap(), was, "there and back again");
             }
         }
@@ -646,7 +668,7 @@ pub(crate) mod tests {
             let p = d.file("a.jpg", &was);
             let before = seen(&p);
             for k in 1..=4 {
-                assert!(matches!(turn(&p, 1), Ok(Turned::Here)));
+                assert!(matches!(turn(&p, 1, None), Ok(Turned::Here(..))));
                 assert_eq!(seen(&p), by_hand(&before, k));
             }
             // From the first table on nothing of the picture has changed.
@@ -692,9 +714,9 @@ pub(crate) mod tests {
             for quarters in 1..=3 {
                 let p = d.file("a.png", &was);
                 let before = seen(&p);
-                assert!(matches!(turn(&p, quarters), Ok(Turned::Here)), "colour {colour}, depth {depth}");
+                assert!(matches!(turn(&p, quarters, None), Ok(Turned::Here(..))), "colour {colour}, depth {depth}");
                 assert_eq!(seen(&p), by_hand(&before, quarters), "colour {colour}, depth {depth}, {quarters} quarters");
-                assert!(matches!(turn(&p, 4 - quarters), Ok(Turned::Here)));
+                assert!(matches!(turn(&p, 4 - quarters, None), Ok(Turned::Here(..))));
                 assert_eq!(seen(&p), before);
                 let kept = |f: &[u8]| png::tests::blocks(f).into_iter().filter(|b| b.0 != "IDAT").collect::<Vec<_>>();
                 assert_eq!(kept(&std::fs::read(&p).unwrap()), kept(&was));
@@ -733,7 +755,7 @@ pub(crate) mod tests {
         for (name, was) in [("a.jpg", jpeg(None, 20, 10)), ("a.png", png::tests::file(s, 8, 0, &png::tests::pixels(s), &[], &[]))] {
             let p = d.file(name, &was);
             std::fs::hard_link(&p, d.0.join("b")).unwrap();
-            let Ok(Turned::Linked(new)) = turn(&p, 1) else { panic!("{name}") };
+            let Ok(Turned::Linked(new)) = turn(&p, 1, None) else { panic!("{name}") };
             assert!(std::fs::read(&p).unwrap() == was && std::fs::read(d.0.join("b")).unwrap() == was);
             assert_eq!(seen(&d.file("c", &new.bytes)), by_hand(&seen(&p), 1));
             std::fs::remove_file(d.0.join("b")).unwrap();
@@ -741,7 +763,7 @@ pub(crate) mod tests {
         // One byte changes for all the names.
         let p = d.file("a.jpg", &jpeg(Some(1), 20, 10));
         std::fs::hard_link(&p, d.0.join("b")).unwrap();
-        assert!(matches!(turn(&p, 1), Ok(Turned::Here)));
+        assert!(matches!(turn(&p, 1, None), Ok(Turned::Here(..))));
         assert_eq!(seen(&p), seen(&d.0.join("b")));
     }
 
@@ -759,18 +781,18 @@ pub(crate) mod tests {
                 std::fs::set_permissions(&p, m).unwrap();
             };
             set(true);
-            assert_eq!(turn(&p, 1).err(), Some(No::ReadOnly), "{name}");
+            assert_eq!(turn(&p, 1, None).err(), Some(No::ReadOnly), "{name}");
             set(false);
             for share in [1, 3] {
                 // Another program shows it, or writes to it.
                 let other = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true).write(share == 3), share).open(&p).unwrap();
-                assert_eq!(turn(&p, 1).err(), Some(No::Disk(HRESULT::from_win32(32))), "{name}");
+                assert_eq!(turn(&p, 1, None).err(), Some(No::Disk(HRESULT::from_win32(32))), "{name}");
                 drop(other);
             }
             assert_eq!(&std::fs::read(&p).unwrap(), was);
         }
         assert_eq!(d.names(), ["a.jpg", "b.jpg", "c.png"]);
-        assert_eq!(turn(&d.0.join("nowhere.jpg"), 1).err(), Some(No::Disk(HRESULT::from_win32(2))));
+        assert_eq!(turn(&d.0.join("nowhere.jpg"), 1, None).err(), Some(No::Disk(HRESULT::from_win32(2))));
     }
 
     #[test]
@@ -787,7 +809,7 @@ pub(crate) mod tests {
         ] {
             let was = file(c, layout, (w, h), &[px], &[]);
             let p = d.file("a", &was);
-            let Ok(Turned::Beside(new)) = turn(&p, 1) else { panic!("{c:?}") };
+            let Ok(Turned::Beside(new)) = turn(&p, 1, None) else { panic!("{c:?}") };
             assert_eq!((new.format, new.white, new.first), (Format::Png, false, false));
             assert_eq!(seen(&d.file("b", &new.bytes)), by_hand(&seen(&p), 1));
             assert_eq!(std::fs::read(&p).unwrap(), was);
@@ -798,7 +820,7 @@ pub(crate) mod tests {
         odd[at + 2..at + 4].rotate_left(1);
         odd[at + 2] ^= 7;
         let p = d.file("a.jpg", &odd);
-        let Ok(Turned::Beside(new)) = turn(&p, 1) else { panic!() };
+        let Ok(Turned::Beside(new)) = turn(&p, 1, None) else { panic!() };
         assert_eq!(new.format, Format::Jpg);
         assert_eq!(std::fs::read(&p).unwrap(), odd);
     }
@@ -818,7 +840,7 @@ pub(crate) mod tests {
         ];
         for was in files {
             let p = d.file("a", &was);
-            assert_eq!(turn(&p, 1).err(), Some(No::Several));
+            assert_eq!(turn(&p, 1, None).err(), Some(No::Several));
             let new = made_of(&p, &Job { format: Some(Format::Png), ..Default::default() }).unwrap();
             assert!(new.first);
             assert_eq!(seen(&d.file("b", &new.bytes)), seen(&p));
@@ -1011,7 +1033,7 @@ pub(crate) mod tests {
         let d = Dir::new("broken");
         for b in [&b""[..], b"\xFF\xD8", b"\x89PNG\r\n\x1a\n", b"no picture at all", b"GIF89a", b"RIFF\0\0\0\0WEBPVP8 "] {
             let p = d.file("a.jpg", b);
-            assert_eq!(turn(&p, 1).err(), Some(No::Unread), "{b:?}");
+            assert_eq!(turn(&p, 1, None).err(), Some(No::Unread), "{b:?}");
             assert_eq!(made_of(&p, &Job::default()).err(), Some(No::Unread));
             assert_eq!((size(&p), std::fs::read(&p).unwrap()), (None, b.to_vec()));
         }

@@ -128,6 +128,41 @@ fn a_file_that_changed_meanwhile_is_not_turned_back() {
     assert_eq!(std::fs::read(&p).unwrap(), other);
 }
 
+/// Two names of one file among the selected: it is turned once, and once back.
+#[test]
+fn a_file_selected_by_two_names_is_turned_once() {
+    let mut b = Bench::new("pic-names");
+    let p = b.put("a.jpg", &jpeg(Some(1), 40, 24));
+    let was = seen(&p);
+    std::fs::hard_link(&p, b.p("b.jpg")).unwrap();
+    std::fs::hard_link(&p, b.p("c.jpg")).unwrap();
+    let mut names = vec!["a.jpg", "b.jpg", "c.jpg"];
+    // (Without the right to make a link only the hard ones are tried.)
+    if std::os::windows::fs::symlink_file(&p, b.p("d.jpg")).is_ok() {
+        names.push("d.jpg");
+    }
+    assert_eq!(run(&mut b, &names, C_TURN_RIGHT), "");
+    assert_eq!(seen(&p), by_hand(&was, 1));
+    assert!(b.undo().starts_with("Vráceno: otočení "));
+    assert_eq!(seen(&p), was);
+    assert_eq!(crate::undo::next(true), None);
+}
+
+/// It was freed from the disk since: undo downloads nothing by itself and waits for another try.
+#[test]
+fn undo_leaves_what_is_only_online_alone() {
+    let mut b = Bench::new("pic-freed");
+    let p = b.put("a.jpg", &jpeg(Some(1), 40, 24));
+    run(&mut b, &["a.jpg"], C_TURN_RIGHT);
+    let turned = std::fs::read(&p).unwrap();
+    let offline = |on: &str| assert!(crate::helper::quiet("attrib").arg(on).arg(&p).status().unwrap().success());
+    offline("+o");
+    assert_eq!(b.undo(), "Vrátit se nepodařilo: otočení „a.jpg“ („a.jpg“ je jen v cloudu)");
+    assert_eq!(std::fs::read(&p).unwrap(), turned);
+    offline("-o");
+    assert_eq!(b.undo(), "Vráceno: otočení „a.jpg“");
+}
+
 #[test]
 fn converted_pictures_lie_beside_and_replace_nothing() {
     let mut b = Bench::new("pic-convert");

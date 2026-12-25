@@ -1,5 +1,6 @@
 //! New contents for a file that is there. Whatever fails and whenever fm ends, the file is whole and
-//! under its name: with the old contents or with the new ones.
+//! under its name: with the old contents or with the new ones. (On a volume that cannot do it in one
+//! step a crash can leave it under a „~fm-…“ name beside.)
 //!
 //! Not by `ReplaceFileW`, which moves the old file out of the way first: for a moment there is none
 //! of that name. The new file is made whole beside the old one and takes its name in one step.
@@ -9,10 +10,11 @@ use std::fs::{File, FileTimes, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::windows::{fs::FileTimesExt, fs::MetadataExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{HANDLE, WIN32_ERROR};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HANDLE, WIN32_ERROR};
 use windows::Win32::Security::*;
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
+use windows::Win32::System::SystemServices::{FILE_PERSISTENT_ACLS, FILE_SUPPORTS_POSIX_UNLINK_RENAME};
 use windows::core::PCWSTR;
 
 /// A file that nobody else can write to, rename or delete while this lives.
@@ -23,6 +25,17 @@ pub struct Old {
 }
 
 const CAN_BE_SET: u32 = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0 | FILE_ATTRIBUTE_PINNED.0 | FILE_ATTRIBUTE_UNPINNED.0;
+
+/// The size of a file and when it was written.
+pub type Stamp = (u64, SystemTime);
+
+/// The time for a file that fm has changed: later than the one it had, and an even second, which every
+/// file system keeps as it is. (FAT counts in two seconds and rounds up, so there too the time is
+/// another one when somebody else writes to the file right after.)
+pub fn time_after(was: SystemTime) -> SystemTime {
+    let even = |t: SystemTime| t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 2 * 2);
+    UNIX_EPOCH + Duration::from_secs(even(SystemTime::now()).max(even(was) + 2))
+}
 
 /// Where a link leads; any other path stays as it is.
 fn real(path: &Path) -> io::Result<PathBuf> {
@@ -38,12 +51,44 @@ fn handle(f: &File) -> HANDLE {
     HANDLE(f.as_raw_handle())
 }
 
+fn info(f: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle(f), &mut i) }.map_err(told)?;
+    Ok(i)
+}
+
+/// By what the disk knows the file under every name.
+fn id(f: &File) -> io::Result<(u32, u32, u32)> {
+    info(f).map(|i| (i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow))
+}
+
+/// The file at `path` for a question about it: nothing of it is read, so nothing is downloaded.
+fn look(path: &Path) -> io::Result<File> {
+    OpenOptions::new().access_mode(0).open(path)
+}
+
+/// The same for every name of a file and for the links that lead to it.
+pub fn key(path: &Path) -> String {
+    let find = || {
+        let f = look(path)?;
+        // (Not every disk has numbers that can be trusted; one that knows more names of a file does.)
+        if info(&f)?.nNumberOfLinks > 1 { id(&f).map(|i| format!("{i:?}")) } else { std::fs::canonicalize(path).map(|p| ops::key(&p)) }
+    };
+    find().unwrap_or_else(|_| ops::key(path))
+}
+
 impl Old {
     /// For looking, and for `replace`. `write`: for `write_byte`, which others who read it may prevent.
     pub fn open(path: &Path, write: bool) -> io::Result<Old> {
         let path = real(path)?;
-        let file = OpenOptions::new().read(true).write(write).share_mode(FILE_SHARE_READ.0).open(&path)?;
+        // Windows itself lets nobody write while it reads a picture for its small image.
+        let file = again(&[32, 33], || step("open").and_then(|_| OpenOptions::new().read(true).write(write).share_mode(FILE_SHARE_READ.0).open(&path)))?;
         Ok(Old { path, file })
+    }
+
+    pub fn stamp(&self) -> io::Result<Stamp> {
+        let m = self.file.metadata()?;
+        Ok((m.len(), m.modified()?))
     }
 
     pub fn read_only(&self) -> io::Result<bool> {
@@ -52,9 +97,7 @@ impl Old {
 
     /// How many names the file has (hard links). The others would keep the old contents.
     pub fn names(&self) -> io::Result<u32> {
-        let mut i = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(handle(&self.file), &mut i) }.map_err(told)?;
-        Ok(i.nNumberOfLinks)
+        info(&self.file).map(|i| i.nNumberOfLinks)
     }
 
     /// The first `max` bytes, or all there are.
@@ -66,30 +109,51 @@ impl Old {
         Ok(b)
     }
 
-    /// Changes one byte, which the disk writes whole or not at all.
-    pub fn write_byte(&mut self, at: u64, v: u8) -> io::Result<()> {
+    /// Changes one byte, which the disk writes whole or not at all, and gives the file this time. How
+    /// that left the file.
+    pub fn write_byte(&mut self, at: u64, v: u8, time: SystemTime) -> io::Result<Stamp> {
         self.file.seek(io::SeekFrom::Start(at))?;
         self.file.write_all(&[v])?;
-        self.file.sync_all()
+        // Set through this handle, so that Windows sets no other one when it is closed.
+        let _ = self.file.set_modified(time);
+        if let Err(e) = step("flush").and_then(|_| self.file.sync_all()) {
+            // Some drives do not know how to. What the file says now is what counts.
+            let mut now = [!v];
+            let _ = self.file.seek(io::SeekFrom::Start(at)).and_then(|_| self.file.read_exact(&mut now));
+            if now != [v] {
+                return Err(e);
+            }
+        }
+        // (Of a file that has gone in this moment nothing will be taken back.)
+        Ok(self.stamp().unwrap_or((0, UNIX_EPOCH)))
     }
 
-    /// Puts `new` in the place of the contents. The file keeps its attributes, rights, named streams
-    /// and the time it was made. On an error it is as it was, and nothing is left beside it.
-    pub fn replace(self, new: &[u8]) -> io::Result<()> {
-        self.replace_by(new, true)
+    /// Puts `new` in the place of the contents, with this time. The file keeps its attributes, rights,
+    /// named streams and the time it was made. How that left the file; on an error it is as it was, and
+    /// nothing is left beside it. An error with a text in it is the one exception: the file is whole,
+    /// but it has this name now.
+    pub fn replace(self, new: &[u8], time: SystemTime) -> io::Result<Stamp> {
+        self.replace_by(new, time, true)
     }
 
     /// Not `at_once`: as on volumes that do not know that step.
-    fn replace_by(self, new: &[u8], at_once: bool) -> io::Result<()> {
+    fn replace_by(self, new: &[u8], time: SystemTime, at_once: bool) -> io::Result<Stamp> {
         if self.read_only()? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let new_file = self.beside()?;
-        let done = self.fill(&new_file, new).and_then(|_| self.put(&new_file, at_once));
-        if done.is_err() {
-            let _ = std::fs::remove_file(&new_file);
+        let (path, new_file) = (self.path.clone(), self.beside()?);
+        let (stamp, can) = self.fill(&new_file, new, time).inspect_err(|_| remove(&new_file))?;
+        let Err(e) = self.put(&new_file, at_once && can) else { return Ok(stamp) };
+        if ops::there(&path) || e.get_ref().is_some() {
+            remove(&new_file);
+            return Err(e);
         }
-        done
+        // The disk has lost the old one: this is all that is left of the picture.
+        match renamed("last", &new_file, &path) {
+            Ok(()) => Ok(stamp),
+            Err(_) if ops::there(&new_file) => Err(io::Error::other(ops::name(&new_file))),
+            Err(_) => Err(e),
+        }
     }
 
     /// A copy of the file under a name of its own: Windows takes along the streams and attributes.
@@ -109,7 +173,8 @@ impl Old {
         }
     }
 
-    fn fill(&self, new_file: &Path, new: &[u8]) -> io::Result<()> {
+    /// How the new file is then, and whether the volume says that it can replace a file in one step.
+    fn fill(&self, new_file: &Path, new: &[u8], time: SystemTime) -> io::Result<(Stamp, bool)> {
         step("copied")?;
         // Not emptied on opening, which would take the streams away.
         let mut f = OpenOptions::new().write(true).open(new_file)?;
@@ -118,7 +183,7 @@ impl Old {
         step("half")?;
         f.write_all(two)?;
         f.set_len(new.len() as u64)?;
-        f.set_times(FileTimes::new().set_created(self.file.metadata()?.created()?))?;
+        f.set_times(FileTimes::new().set_created(self.file.metadata()?.created()?).set_modified(time))?;
         let mut can = 0;
         unsafe {
             // Not all of them were copied.
@@ -130,39 +195,76 @@ impl Old {
             rights(&self.path, new_file)?;
         }
         step("written")?;
-        f.sync_all()
+        f.sync_all()?;
+        let m = f.metadata()?;
+        Ok(((m.len(), m.modified()?), can & FILE_SUPPORTS_POSIX_UNLINK_RENAME != 0))
     }
 
     /// The new file takes the name: in one step of the file system, also while others read the old one.
-    /// Where that is not known (FAT, some servers) Windows removes the old one first.
+    /// Where that is not known (FAT, some servers) the old one steps aside, and goes once the new one
+    /// has the name. Not by Windows' own replacing: FAT takes the entries of both files away before it
+    /// writes the new one, and a disk that fails in between has lost them both.
     fn put(self, new_file: &Path, at_once: bool) -> io::Result<()> {
         step("now")?;
+        let was = self.stamp()?;
+        let Old { path, file } = self;
+        // Somebody else has saved the file meanwhile: theirs stays.
+        let theirs = || Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION.0 as i32));
         if at_once {
             // The old file may be taken away from here on, but still not written to.
-            let _still = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0).open(&self.path)?;
-            drop(self.file);
-            match again(|| take_name(new_file, &self.path)) {
-                // The file system (or the server) does not know this step.
-                Err(e) if matches!(e.raw_os_error(), Some(1 | 50 | 87 | 120)) => {}
-                r => return r,
+            let still = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0).open(&path)?;
+            drop(file);
+            let r = again(&BUSY, || {
+                step("at once")?;
+                if id(&look(&path)?)? == id(&still)? { take_name(new_file, &path) } else { theirs() }
+            });
+            match r {
+                // The file system (or the server) does not know this step after all.
+                Err(e) if matches!(e.raw_os_error(), Some(1 | 50 | 87 | 120 | 124)) => {}
+                // (Unless only the answer was lost.)
+                Err(e) if ops::there(new_file) || !ops::there(&path) => return Err(e),
+                _ => return Ok(()),
             }
         } else {
-            drop(self.file);
+            drop(file);
         }
-        let (a, b) = (wide_path(new_file), wide_path(&self.path));
-        again(|| unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }.map_err(told))
+        let away = aside(path.parent().ok_or(io::ErrorKind::NotFound)?, &ops::name(&path));
+        renamed("aside", &path, &away)?;
+        // Here nobody else looks for it: now it shows whether it is the one that was read.
+        let same = std::fs::metadata(&away).and_then(|m| Ok((m.len(), m.modified()?) == was));
+        let Err(e) = same.and_then(|same| if same { renamed("named", new_file, &path) } else { theirs() }) else {
+            remove(&away);
+            return Ok(());
+        };
+        let back = renamed("back", &away, &path);
+        Err(if back.is_err() && ops::there(&away) { io::Error::other(ops::name(&away)) } else { e })
     }
 }
 
-/// A virus scanner or an indexer may have just opened either file: a few more tries.
-fn again(f: impl Fn() -> io::Result<()>) -> io::Result<()> {
+/// Who holds a file for a moment: a virus scanner, an indexer.
+const BUSY: [i32; 3] = [5, 32, 33];
+
+/// A few more tries while it fails with one of these.
+fn again<T>(busy: &[i32], f: impl Fn() -> io::Result<T>) -> io::Result<T> {
     for _ in 0..20 {
         match f() {
-            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) if e.raw_os_error().is_some_and(|c| busy.contains(&c)) => std::thread::sleep(Duration::from_millis(20)),
             r => return r,
         }
     }
     f()
+}
+
+fn remove(p: &Path) {
+    let _ = again(&BUSY, || std::fs::remove_file(p));
+}
+
+/// Another name for a file, never that of one that is there. What is on the disk then counts, not the
+/// answer: that may be lost on the way.
+fn renamed(at: &str, from: &Path, to: &Path) -> io::Result<()> {
+    let (a, b) = (wide_path(from), wide_path(to));
+    let r = again(&BUSY, || step(at).and_then(|_| unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVEFILE_WRITE_THROUGH) }.map_err(told)));
+    if r.is_err() && !ops::there(from) && ops::there(to) { Ok(()) } else { r }
 }
 
 /// Gives the file `from` the name `to`, which another file has: that one is gone in the same moment.
@@ -208,12 +310,12 @@ fn rights(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Where a test looks at the files or lets something fail.
 #[cfg(not(test))]
-fn step(_: &str) -> io::Result<()> {
+pub fn step(_: &str) -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(test)]
-fn step(at: &str) -> io::Result<()> {
+pub fn step(at: &str) -> io::Result<()> {
     tests::AT.with_borrow_mut(|f| f.as_mut().map_or(Ok(()), |f| f(at)))
 }
 
@@ -253,8 +355,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// (What it says of the file it leaves is what the next one finds.)
     fn replace(p: &Path, new: &[u8], at_once: bool) -> io::Result<()> {
-        Old::open(p, false)?.replace_by(new, at_once)
+        let old = Old::open(p, false)?;
+        let time = time_after(old.stamp()?.1);
+        let now = old.replace_by(new, time, at_once)?;
+        assert_eq!(now, (new.len() as u64, time));
+        assert!(!at_once || AT.with_borrow(|a| a.is_some()) || Old::open(p, false)?.stamp()? == now);
+        Ok(())
     }
 
     /// At once, and as on a volume that cannot.
@@ -267,14 +375,15 @@ pub(crate) mod tests {
         for way in WAYS {
             // What is under the name at each step, when all goes well.
             let seen = std::rc::Rc::new(std::cell::RefCell::new(BTreeMap::new()));
-            let (log, at) = (seen.clone(), p.clone());
+            let (log, at) = (seen.clone(), [p.clone(), d.0.join("~fm-foto (2).png")]);
             AT.set(Some(Box::new(move |s| {
-                log.borrow_mut().insert(s.to_string(), std::fs::read(&at).unwrap());
+                // (Without the one step it lies aside for a moment.)
+                log.borrow_mut().insert(s.to_string(), std::fs::read(&at[(s == "named") as usize]).unwrap());
                 Ok(())
             })));
             replace(&p, b"new", way).unwrap();
             let steps: Vec<String> = seen.borrow().keys().cloned().collect();
-            assert_eq!(steps, if way { &["at once", "copied", "half", "now", "written"][..] } else { &["copied", "half", "now", "written"] });
+            assert_eq!(steps, if way { &["at once", "copied", "half", "now", "open", "written"][..] } else { &["aside", "copied", "half", "named", "now", "open", "written"] });
             assert!(seen.borrow().values().all(|b| b == b"the old picture"));
             assert_eq!((std::fs::read(&p).unwrap(), d.names()), (b"new".to_vec(), vec!["foto.png".to_string()]));
             // Each step fails once: with a full disk, a disk that is gone, a refusal.
@@ -297,7 +406,7 @@ pub(crate) mod tests {
     fn a_volume_that_cannot_do_it_at_once_gets_the_other_way() {
         let d = Dir::new("other-way");
         let p = d.file("foto.png", b"old");
-        for code in [1, 50, 87, 120] {
+        for code in [1, 50, 87, 120, 124] {
             std::fs::write(&p, b"old").unwrap();
             AT.set(Some(Box::new(move |at| if at == "at once" { Err(io::Error::from_raw_os_error(code)) } else { Ok(()) })));
             replace(&p, b"new", true).unwrap();
@@ -314,6 +423,134 @@ pub(crate) mod tests {
         replace(&p, b"new", true).unwrap();
         AT.set(None);
         assert_eq!((std::fs::read(&p).unwrap(), tries.get()), (b"new".to_vec(), 4));
+    }
+
+    /// FAT takes the entries of both names away before it writes the new one, and says itself that an
+    /// error in between cannot be undone. Whatever one step loses, one whole picture is left.
+    #[test]
+    fn a_disk_that_fails_in_the_middle_never_takes_both() {
+        for bad in ["aside", "named", "back"] {
+            let d = Dir::new("lost");
+            let p = d.file("foto.png", b"old");
+            let dir = d.0.clone();
+            AT.set(Some(Box::new(move |s| {
+                let gone: &[&str] = match s {
+                    "aside" => &["foto.png"],
+                    "named" => &["~fm-foto.png"],
+                    "back" => &["~fm-foto (2).png"],
+                    _ => return Ok(()),
+                };
+                // (On the way back only once there is one.)
+                if s != bad {
+                    return if bad == "back" && s == "named" { Err(io::Error::from_raw_os_error(1117)) } else { Ok(()) };
+                }
+                gone.iter().for_each(|n| std::fs::remove_file(dir.join(n)).unwrap());
+                Err(io::Error::from_raw_os_error(1117))
+            })));
+            let r = replace(&p, b"new", false);
+            AT.set(None);
+            let left = d.names();
+            assert!(!left.is_empty(), "{bad}: both are gone, and it says {r:?}");
+            assert!(left.iter().all(|n| matches!(&*std::fs::read(d.0.join(n)).unwrap(), b"old" | b"new")));
+            assert_eq!(left, ["foto.png"], "{bad}: {r:?}");
+        }
+        // Nothing goes back to its name, for a disk that fails or because somebody has taken it: it is
+        // said where the picture is.
+        for taken in [false, true] {
+            let d = Dir::new("told");
+            let p = d.file("foto.png", b"old");
+            let at = p.clone();
+            AT.set(Some(Box::new(move |s| match s {
+                "named" | "back" if !taken => Err(io::Error::from_raw_os_error(1117)),
+                "named" => std::fs::write(&at, b"theirs"),
+                _ => Ok(()),
+            })));
+            let e = replace(&p, b"new", false).unwrap_err();
+            AT.set(None);
+            assert_eq!((e.get_ref().is_some(), e.to_string()), (true, "~fm-foto (2).png".into()));
+            assert_eq!(std::fs::read(d.0.join("~fm-foto (2).png")).unwrap(), b"old");
+            assert_eq!((std::fs::read(&p).ok(), d.names().len()), if taken { (Some(b"theirs".to_vec()), 2) } else { (None, 1) });
+        }
+        // The answer is lost, not the work.
+        for lost in ["aside", "named"] {
+            let d = Dir::new("answer");
+            let p = d.file("foto.png", b"old");
+            let dir = d.0.clone();
+            AT.set(Some(Box::new(move |s| {
+                if s != lost {
+                    return Ok(());
+                }
+                let (from, to) = if s == "aside" { ("foto.png", "~fm-foto (2).png") } else { ("~fm-foto.png", "foto.png") };
+                std::fs::rename(dir.join(from), dir.join(to)).unwrap();
+                Err(io::Error::from_raw_os_error(64))
+            })));
+            replace(&p, b"new", false).unwrap();
+            AT.set(None);
+            assert_eq!((std::fs::read(&p).unwrap(), d.names()), (b"new".to_vec(), vec!["foto.png".to_string()]));
+        }
+    }
+
+    /// Another program saves the file while fm waits for its turn: that is the one that stays.
+    #[test]
+    fn what_others_save_meanwhile_is_not_replaced() {
+        for way in WAYS {
+            // Written into the file, or put in its place, as many programs do.
+            for over in [false, true] {
+                if way && !over {
+                    // Nobody writes to it: it is held until the end.
+                    continue;
+                }
+                let d = Dir::new("saved");
+                let p = d.file("foto.png", b"old");
+                let (dir, mut first) = (d.0.clone(), true);
+                AT.set(Some(Box::new(move |s| {
+                    if !matches!(s, "at once" | "aside") || !std::mem::take(&mut first) {
+                        return Ok(());
+                    }
+                    let to = if over { "theirs" } else { "foto.png" };
+                    std::fs::write(dir.join(to), b"saved by another program").unwrap();
+                    if over {
+                        std::fs::rename(dir.join(to), dir.join("foto.png")).unwrap();
+                    }
+                    Err(io::Error::from_raw_os_error(32))
+                })));
+                let r = replace(&p, b"new", way);
+                AT.set(None);
+                assert_eq!((String::from_utf8(std::fs::read(&p).unwrap()).unwrap(), r.is_err(), d.names()), ("saved by another program".into(), true, vec!["foto.png".to_string()]), "at once: {way}, over: {over}");
+            }
+        }
+    }
+
+    /// Windows reads a picture for its small image and lets nobody write meanwhile.
+    #[test]
+    fn a_file_that_is_held_for_a_moment_is_opened_after_it() {
+        let d = Dir::new("moment");
+        let p = d.file("foto.jpg", b"old");
+        for code in [32, 33] {
+            let mut left = 3;
+            AT.set(Some(Box::new(move |s| {
+                left -= (s == "open") as i32;
+                if s == "open" && left >= 0 { Err(io::Error::from_raw_os_error(code)) } else { Ok(()) }
+            })));
+            let r = Old::open(&p, true).map(drop);
+            AT.set(None);
+            assert!(r.is_ok(), "{r:?}");
+        }
+    }
+
+    /// Some drives do not know how to flush; the byte is written all the same.
+    #[test]
+    fn a_byte_that_is_written_is_no_failure() {
+        let d = Dir::new("flush");
+        let p = d.file("foto.jpg", b"old");
+        for (code, v) in [(1, b'1'), (50, b'2'), (87, b'3')] {
+            AT.set(Some(Box::new(move |s| if s == "flush" { Err(io::Error::from_raw_os_error(code)) } else { Ok(()) })));
+            let mut f = Old::open(&p, true).unwrap();
+            let r = f.write_byte(1, v, time_after(f.stamp().unwrap().1));
+            drop(f);
+            AT.set(None);
+            assert_eq!((r.ok(), std::fs::read(&p).unwrap()[1]), (Old::open(&p, false).unwrap().stamp().ok(), v), "{code}");
+        }
     }
 
     #[test]
@@ -448,6 +685,35 @@ pub(crate) mod tests {
             assert_eq!((std::fs::read(&link).unwrap(), std::fs::read(&p).unwrap()), (new.to_vec(), new.to_vec()));
         }
         assert_eq!(d.names(), ["jinde", "odkaz.png"]);
+    }
+
+    #[test]
+    fn a_changed_file_has_a_time_that_every_disk_keeps() {
+        let of = |s: f64| UNIX_EPOCH + Duration::from_secs_f64(s);
+        let even = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_nanos() % 2_000_000_000 == 0;
+        let now = SystemTime::now();
+        let t = time_after(of(1e9));
+        assert!(even(t) && t <= SystemTime::now() && t + Duration::from_secs(2) > now);
+        // Turned twice within a moment, and one whose clock was wrong.
+        let later = time_after(t);
+        assert!(even(later) && later > t);
+        assert_eq!([time_after(of(9e9)), time_after(of(9e9 + 1.5))], [of(9e9 + 2.0); 2]);
+    }
+
+    #[test]
+    fn every_name_of_a_file_is_the_same_file() {
+        let d = Dir::new("key");
+        let (a, b) = (d.file("a.png", b"old"), d.file("b.png", b"old"));
+        assert!(key(&a) != key(&b) && key(&a) == key(&d.0.join("A.PNG")));
+        std::fs::create_dir(d.0.join("jinde")).unwrap();
+        let c = d.file(r"jinde\c.png", b"old");
+        assert!(crate::helper::quiet("cmd").args(["/c", "mklink", "/J"]).arg(d.0.join("cesta")).arg(d.0.join("jinde")).output().unwrap().status.success());
+        assert_eq!(key(&c), key(&d.0.join(r"cesta\c.png")));
+        std::fs::remove_dir(d.0.join("cesta")).unwrap();
+        std::fs::hard_link(&a, d.0.join(r"jinde\d.png")).unwrap();
+        assert_eq!(key(&a), key(&d.0.join(r"jinde\d.png")));
+        // One that is not there is what it is called.
+        assert_eq!(key(Path::new(r"C:\Nikde\X.png")), r"c:\nikde\x.png");
     }
 
     #[test]
