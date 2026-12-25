@@ -87,6 +87,11 @@ fn target(p: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// A link is on the way to `p`, or is `p` itself.
+pub fn behind(p: &Path) -> bool {
+    p.ancestors().any(|a| target(a).is_some())
+}
+
 /// Goes through the links in `p` and remembers where they lead. `enter` hears of every other drive
 /// or share before anything there is touched; on false it ends there. The last one reached. Behind
 /// the name of a server the links are the server's matter.

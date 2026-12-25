@@ -11,7 +11,7 @@ use fm_fs::fold_into;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES};
 use windows::Win32::Storage::FileSystem::{
     FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
-    GetFileInformationByHandleEx,
+    GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
 };
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
@@ -181,6 +181,15 @@ pub struct WalkOptions {
 /// The work between two rests of a paced walk ([`WalkOptions::duty`]).
 pub const PACE_SLICE: Duration = Duration::from_millis(50);
 
+/// The longest rest of a paced walk. One answer of a busy disk takes seconds; the next question is
+/// not put off by as long again.
+const LONGEST_REST: Duration = Duration::from_secs(1);
+
+/// How long a paced walk rests after so much work, for `duty` percent.
+fn rest_after(worked: Duration, duty: u32) -> Duration {
+    (worked * (100 - duty) / duty).min(LONGEST_REST)
+}
+
 impl Default for WalkOptions {
     fn default() -> Self {
         Self {
@@ -252,6 +261,21 @@ pub trait DirSource: Send + Sync {
 /// Real Win32 [`DirSource`] backed by `CreateFileW` + `GetFileInformationByHandleEx`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32DirSource;
+
+/// Names in folder `path` for which [`Win32DirSource`] reads the same id are names of one file. Only
+/// on NTFS: exFAT has no lasting ids, those of ReFS are longer than what is read. Not of a link
+/// itself, which it does not enter.
+#[must_use]
+pub fn unique_ids(path: &str) -> bool {
+    let Ok(DirOpen::Dir(dir)) = open_dir_checked(path, false, &mut Vec::new()) else {
+        return false;
+    };
+    let mut fs = [0u16; 64];
+    let known = unsafe {
+        GetVolumeInformationByHandleW(dir.0, None, None, None, None, Some(&mut fs))
+    };
+    known.is_ok() && String::from_utf16_lossy(&fs).trim_end_matches('\0') == "NTFS"
+}
 
 /// Reusable 8-byte-aligned 64 KiB buffer and UTF-8 scratch string for [`Win32DirSource`].
 pub struct Win32Scratch {
@@ -646,8 +670,7 @@ where
                 loop {
                     if duty < 100 && working_since.elapsed() >= PACE_SLICE {
                         // Rest outside the queue lock, in short steps so a cancel stays prompt.
-                        let rest_until =
-                            Instant::now() + working_since.elapsed() * (100 - duty) / duty;
+                        let rest_until = Instant::now() + rest_after(working_since.elapsed(), duty);
                         while !cancel.load(Ordering::Relaxed) && Instant::now() < rest_until {
                             std::thread::sleep(
                                 rest_until
@@ -1520,6 +1543,14 @@ impl Drop for BackgroundPriorityGuard {
 mod tests {
     use super::*;
     use fm_fs::attrs::ARCHIVE;
+
+    #[test]
+    fn a_paced_walk_does_not_rest_as_long_as_a_slow_answer_took() {
+        let ms = Duration::from_millis;
+        assert_eq!(rest_after(ms(50), 40), ms(75));
+        assert_eq!(rest_after(ms(500), 50), ms(500));
+        assert_eq!(rest_after(Duration::from_secs(30), 33), LONGEST_REST);
+    }
 
     #[test]
     fn cloud_reparse_tags_match_only_cloud_family() {
