@@ -338,6 +338,33 @@ fn a_no_to_deleting_for_good_leaves_the_old_versions_and_a_yes_does_not() {
     assert_eq!((o.copied, o.kept, r.nuked.len(), r.facts.len()), (2, 1, 2, 0), "{r:?}");
 }
 
+/// What went for good after a yes is not promised back when the rest is cancelled.
+#[test]
+fn a_cancel_after_a_yes_to_deleting_for_good_says_what_no_undo_brings_back() {
+    let t = Own::new("lostcancel");
+    for i in 0..20 {
+        t.0.file(LEFT, &format!("novy{i}.txt"), "nová verze", 0.0);
+        t.0.file(RIGHT, &format!("novy{i}.txt"), "stará", 50.0);
+    }
+    (0..3).for_each(|i| t.0.file(LEFT, &format!("chybi{i}.txt"), "jen vlevo", 0.0));
+    let (roots, plan, dir) = (t.roots(), t.plan(LEFT), t.p(RIGHT, ""));
+    let out = Arc::new(Mutex::new(Outcome::default()));
+    let its = out.clone();
+    // The user cancels when half of the old versions are gone.
+    let half = move |_, _| (0..20).filter(|i| ops::there(&dir.join(format!("novy{i}.txt")))).count() <= 10;
+    let (_, r) = progress::tests::as_operation(half, move |h| {
+        ops::bin_holds(0, 0);
+        ops::next_answer(|| ());
+        let (r, o) = run(h, &roots, LEFT, &plan);
+        *its.lock().unwrap() = o;
+        r
+    });
+    let (o, lost) = (out.lock().unwrap().clone(), r.nuked.len());
+    assert!(r.cancelled && lost >= 10 && (o.copied, o.kept, r.facts.len()) == (3 + lost, 20 - lost, 3), "{o:?} {r:?}");
+    let kept = if lost < 20 { format!(" {}", Outcome { kept: 20 - lost, ..Default::default() }.note(&t.p(RIGHT, ""), true).0.trim_start_matches("Zrušeno. ")) } else { String::new() };
+    assert_eq!(o.note(&t.p(RIGHT, ""), true).0, format!("Zrušeno. Zkopírováno {} položek. Ctrl+Z vrátí 3 z nich. {lost} starších verzí je smazaných natrvalo.{kept}", 3 + lost));
+}
+
 /// Files that look like fm's own but are the user's.
 #[test]
 fn names_like_ours_are_not_touched() {

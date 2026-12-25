@@ -21,6 +21,10 @@ use windows::core::HRESULT;
 pub struct Outcome {
     /// Items that are there now.
     pub copied: usize,
+    /// Of these the ones Ctrl+Z leaves: their old version is not in the bin.
+    pub fixed: usize,
+    /// Old versions that were deleted for good, after a yes.
+    pub lost: usize,
     /// Old versions that stayed as they were.
     pub kept: usize,
     /// No longer missing or older when their turn came.
@@ -172,6 +176,7 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
     let b = if items.is_empty() { Report::default() } else { ops::only_if(same, || ops::run_bin_first(owner, items)) };
     let mut binned: HashMap<String, PathBuf> = b.facts.iter().filter_map(|f| if let Fact::Recycled(p, bin) = f { Some((ops::key(p), bin.clone())) } else { None }).collect();
     let nuked: HashSet<String> = b.nuked.iter().map(|p| ops::key(p)).collect();
+    out.lost = nuked.len();
     // Undo goes backwards: the new versions leave, the old ones come back, and then the other copies
     // leave, which may be too big for the bin.
     r.facts.extend(b.facts);
@@ -233,6 +238,7 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
         let place = match put.remove(&k) {
             Some(p) if ops::same(&p, &s.old) => {
                 out.copied += 1;
+                out.fixed += (!binned.contains_key(&k) && !missing.contains(&k)) as usize;
                 out.tags.extend((mask != 0).then(|| (p.clone(), mask)));
                 r.made.push(p.clone());
                 p
@@ -390,8 +396,18 @@ impl Outcome {
         if self.copied > 0 || !cancelled {
             v.push(new_items(self.copied));
         }
-        if cancelled && self.copied > 0 {
-            v.push("Vrátíte je Ctrl+Z.".into());
+        if cancelled {
+            match self.copied - self.fixed {
+                0 => {}
+                _ if self.fixed == 0 => v.push("Vrátíte je Ctrl+Z.".into()),
+                n => v.push(format!("Ctrl+Z vrátí {} z nich.", crate::search::thousands(n))),
+            }
+            match self.lost {
+                0 => {}
+                1 => v.push("1 starší verze je smazaná natrvalo.".into()),
+                n @ 2..=4 => v.push(format!("{n} starší verze jsou smazané natrvalo.")),
+                n => v.push(format!("{} starších verzí je smazaných natrvalo.", crate::search::thousands(n))),
+            }
         }
         match self.kept {
             0 => {}
