@@ -30,7 +30,8 @@ pub enum Piece {
     Rule,
 }
 
-/// One paragraph, or a stretch of a long text (at most some 4000 bytes: it is laid out whole).
+/// One paragraph, or a stretch of a long text (some 4000 bytes: it is laid out whole, so
+/// [`Flow::set`] cuts what has more than [`WHOLE`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Para {
     pub text: String,
@@ -158,6 +159,64 @@ const CELL: (f32, f32) = (8.0, 5.0);
 /// Above and below a block of code, inside its ground.
 const CODE_PAD: f32 = 10.0;
 
+/// Bytes of a text laid out in one, at most: DirectWrite takes seconds for half a megabyte.
+pub const WHOLE: usize = 8000;
+/// Of a name, a size and a mark, which have one line and are laid out in every frame.
+const LINE: usize = 1000;
+/// Columns of a table: [`Row::right`] has a bit for each.
+const COLUMNS: usize = 64;
+
+/// `doc` with nothing in it too long for one layout, whoever made it. Long paragraphs go on in
+/// further pieces; what a cell, a line or a table loses is said there.
+fn bounded(doc: Doc) -> Doc {
+    let line = |s: &mut String| shorten(s, LINE, "…");
+    let mut pieces = Vec::with_capacity(doc.pieces.len());
+    // The table under way has more columns than are shown.
+    let mut wide = None;
+    for mut p in doc.pieces {
+        if wide.is_some_and(|k| !matches!(&p, Piece::Row(r) if r.table == k)) {
+            wide = None;
+            pieces.push(Piece::Text(Para::new(Look::Note, format!("Tabulka pokračuje, zobrazeno je prvních {COLUMNS} sloupců."))));
+        }
+        match &mut p {
+            Piece::Text(p) => {
+                line(&mut p.mark);
+                if p.text.len() > WHOLE {
+                    pieces.extend(crate::highlight::cut(std::mem::take(p)));
+                    continue;
+                }
+            }
+            Piece::Row(r) => {
+                if r.cells.len() > COLUMNS {
+                    r.cells.truncate(COLUMNS);
+                    wide = Some(r.table);
+                }
+                r.cells.iter_mut().for_each(|c| shorten(&mut c.text, WHOLE, " … (zobrazen jen začátek)"));
+            }
+            Piece::File(l) => {
+                line(&mut l.name);
+                line(&mut l.size);
+            }
+            Piece::Page(..) | Piece::Rule => {}
+        }
+        pieces.push(p);
+    }
+    if wide.is_some() {
+        pieces.push(Piece::Text(Para::new(Look::Note, format!("Tabulka pokračuje, zobrazeno je prvních {COLUMNS} sloupců."))));
+    }
+    let mut tables = doc.tables;
+    tables.iter_mut().for_each(|t| t.widths.truncate(COLUMNS));
+    Doc { pieces, tables, ..doc }
+}
+
+/// `s` with at most `max` bytes, and `sign` where it was cut.
+fn shorten(s: &mut String, max: usize, sign: &str) {
+    if s.len() > max {
+        s.truncate(s.floor_char_boundary(max));
+        s.push_str(sign);
+    }
+}
+
 /// Cuts a plain text for layout: at line ends, a line too long for one piece wherever it has to be.
 pub fn blocks(s: &str) -> Vec<Range<usize>> {
     const MAX: usize = 4000;
@@ -193,6 +252,10 @@ pub struct Flow {
     laid: Vec<Laid>,
     /// Of each table whose cells wrap: what the longest word of every column needs.
     least: Vec<Vec<f32>>,
+    /// The widest page, and the widest table with fixed columns. Asked for with every piece, so
+    /// they are counted once.
+    paper: f32,
+    grid: f32,
     /// What the heights are for: the width of the view.
     width: f32,
     /// Pages: the enlargement the user chose; None fits the width.
@@ -301,6 +364,9 @@ fn one_table(a: Option<&Piece>, b: &Row) -> bool {
 impl Flow {
     /// Shows `doc`. The place stays: it may be the same file, changed on the disk.
     pub fn set(&mut self, doc: Doc) {
+        let doc = bounded(doc);
+        self.paper = doc.pieces.iter().map(|p| if let Piece::Page(w, _) = p { *w } else { 0.0 }).fold(0.0, f32::max);
+        self.grid = doc.tables.iter().filter(|t| !t.fit).map(|t| t.widths.iter().sum()).fold(0.0, f32::max);
         self.laid = doc.pieces.iter().map(|_| Laid::default()).collect();
         self.least = doc.tables.iter().map(|t| vec![0.0; if t.fit { t.widths.len() } else { 0 }]).collect();
         for p in &doc.pieces {
@@ -379,17 +445,13 @@ impl Flow {
 
     // ---- pages ---------------------------------------------------------------------------------
 
-    fn paper(&self) -> f32 {
-        self.doc.pieces.iter().map(|p| if let Piece::Page(w, _) = p { *w } else { 0.0 }).fold(0.0, f32::max)
-    }
-
     pub fn zooms(&self) -> bool {
-        self.paper() > 0.0
+        self.paper > 0.0
     }
 
     /// The enlargement that fits the width, at most twice the natural size.
     fn fitting(&self) -> f32 {
-        (self.view.w / self.paper().max(1.0)).clamp(0.01, 2.0)
+        (self.view.w / self.paper.max(1.0)).clamp(0.01, 2.0)
     }
 
     /// Of the natural size.
@@ -423,7 +485,7 @@ impl Flow {
         }
         let into = py - y;
         let on_page = into.clamp(0.0, high(i));
-        let left = self.left(self.paper() * now);
+        let left = self.left(self.paper * now);
         let across = (px - left) / now;
         self.scale = Some(to);
         self.laid.iter_mut().for_each(|l| l.height = None);
@@ -448,7 +510,7 @@ impl Flow {
 
     /// The width of what scrolls sideways: pages, and tables with fixed columns.
     fn wide(&self) -> f32 {
-        self.doc.tables.iter().filter(|t| !t.fit).map(|t| t.widths.iter().sum()).fold(self.paper() * self.scale(), f32::max)
+        self.grid.max(self.paper * self.scale())
     }
 
     fn hold_x(&mut self) {
@@ -467,7 +529,7 @@ impl Flow {
         if matches!(self.doc.pieces.first(), Some(Piece::Text(p)) if p.look == Look::Mono) {
             return v;
         }
-        let w = self.doc.tables.iter().filter(|t| !t.fit).map(|t| t.widths.iter().sum()).fold(COLUMN, f32::max).min(v.w);
+        let w = self.grid.max(COLUMN).min(v.w);
         Rect::new(v.cx() - w / 2.0, v.y, w, v.h)
     }
 
@@ -780,7 +842,7 @@ impl Flow {
             }
             Piece::Page(w, h) => {
                 let z = self.scale();
-                page(c, i, Rect::new(self.left(self.paper() * z) + (self.paper() - w) * z / 2.0, y, w * z, h * z).snap(c.scale));
+                page(c, i, Rect::new(self.left(self.paper * z) + (self.paper - w) * z / 2.0, y, w * z, h * z).snap(c.scale));
             }
             Piece::Rule => c.hline(col.x, col.r(), y + 12.0, t.edge),
         }
@@ -813,10 +875,10 @@ impl Flow {
         self.links_shown().into_iter().find(|l| l.1.iter().any(|r| r.contains(x, y))).map(|l| l.0)
     }
 
-    /// The words that are a link.
+    /// The words that are a link, of one in view.
     pub fn link_text(&self, n: u16) -> String {
         let of = |p: &Para| Some(p.text.get(p.spans.iter().find(|s| s.1 == Style::Link(n))?.0.clone())?.to_string());
-        let mut all = self.doc.pieces.iter().filter_map(|p| match p {
+        let mut all = self.seen.iter().filter_map(|s| match &self.doc.pieces[s.0] {
             Piece::Text(p) => of(p),
             Piece::Row(r) => r.cells.iter().find_map(of),
             _ => None,
@@ -1090,6 +1152,47 @@ mod tests {
         // On two lines it has two places.
         s.draw(&mut f, 300.0, 500.0);
         assert!(f.links_shown()[0].1.len() <= 2);
+    }
+
+    /// Whatever a reader or a helper process gives: the window's thread takes it in and paints it at
+    /// two widths, at both ends, in a time that grows no faster than the document.
+    #[test]
+    fn no_document_is_too_big_for_the_window() {
+        let s = Stage::new("big");
+        let long = "slovo ".repeat((8 << 20) / 6);
+        let row = |table, cells: Vec<Para>| Piece::Row(Row { table, cells, ..Default::default() });
+        let cell = |t: &str| Para::new(Look::Body, t);
+        let table = |fit| Table { widths: vec![1.0; 2], fit };
+        let of = |pieces| Doc { pieces, ..Default::default() };
+        let grids = |fit| Doc { tables: vec![table(fit); 50_000], ..of((0..50_000).map(|n| row(n, vec![cell("a"), cell("b")])).collect()) };
+        let one = |look| of(vec![Piece::Text(Para::new(look, long.as_str()))]);
+        let docs: [(&str, Doc); 11] = [
+            ("200 000 pages", of(vec![Piece::Page(600.0, 800.0); 200_000])),
+            ("50 000 tables", grids(true)),
+            ("50 000 grids", grids(false)),
+            ("a table of 200 000 columns", Doc { tables: vec![Table { widths: vec![1.0; 200_000], fit: true }], ..of(vec![row(0, vec![cell("a"); 200_000]); 3]) }),
+            ("a long heading", one(Look::H1)),
+            ("a long paragraph", one(Look::Body)),
+            ("a line without an end", one(Look::Mono)),
+            ("a long note", one(Look::Note)),
+            ("a long cell", Doc { tables: vec![table(true)], ..of(vec![row(0, vec![cell(&long), cell("b")])]) }),
+            ("a long cell in a grid", Doc { tables: vec![table(false)], ..of(vec![row(0, vec![cell(&long), cell("b")])]) }),
+            ("a long name, number and mark", of(vec![Piece::File(Line { icon: Own::Folder(None), name: long.clone(), size: long.clone(), level: 0 }), Piece::Text(Para { mark: long.clone(), level: 1, ..cell("a") })])),
+        ];
+        for (name, doc) in docs {
+            let start = std::time::Instant::now();
+            let mut f = Flow::default();
+            f.set(doc);
+            for w in [300.0, 700.0] {
+                f.to_start();
+                s.draw(&mut f, w, 500.0);
+                f.to_end();
+                s.draw(&mut f, w, 500.0);
+                f.links_shown();
+            }
+            eprintln!("{name}: {:?}", start.elapsed());
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "{name}: {:?}", start.elapsed());
+        }
     }
 
     #[test]

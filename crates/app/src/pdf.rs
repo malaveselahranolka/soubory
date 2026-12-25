@@ -59,6 +59,8 @@ const HELD_UP: Duration = Duration::from_secs(2);
 const DEATHS: u8 = 3;
 const MEMORY: usize = 2 << 30;
 
+const MANY: &str = "Dokument má přes 100 000 stran, tolik jich náhled nezobrazí. Otevřete ho v jeho programu.";
+
 /// On paper, which is white in every theme.
 const INK: Color = rgb(0x5C5C5C);
 
@@ -715,6 +717,7 @@ fn refused(status: u8, payload: &[u8]) -> Got {
         (engine::PASSWORD, _) => return Got::Locked,
         // The type's handler may know it.
         (engine::ENCRYPTED, _) => LOCKED.into(),
+        (engine::MANY, _) => MANY.into(),
         (engine::UNREAD, Ok(code)) => said(preview::unread(&std::io::Error::from_raw_os_error(code))),
         _ => DAMAGED.into(),
     })
@@ -729,6 +732,9 @@ fn sizes(b: &[u8]) -> Option<Vec<(f32, f32)>> {
         let k = (PAPER / w.max(h)).min(1.0);
         Some(((w * k).max(1.0), (h * k).max(1.0)))
     };
+    if b.len() > engine::PAGES as usize * 8 {
+        return None;
+    }
     let v: Option<Vec<_>> = b.chunks(8).map(|b| if b.len() == 8 { one(b) } else { None }).collect();
     v.filter(|v| !v.is_empty())
 }
@@ -821,6 +827,8 @@ mod tests {
             assert_eq!(sizes(&b(bad)), None, "{bad:?}");
         }
         assert_eq!(sizes(&[1; 13]), None);
+        // The window lays out every one of them.
+        assert_eq!([0, 1].map(|more| sizes(&b(&[5.0, 5.0]).repeat(engine::PAGES as usize + more)).map(|v| v.len())), [Some(100_000), None]);
         let of = Wish { n: 0, w: 100, h: 100, part: [10, 20, 12, 23] };
         let answer = |w: u32, h: u32, n: usize| [&w.to_le_bytes()[..], &h.to_le_bytes(), &vec![7; n]].concat();
         assert_eq!(picture(answer(2, 3, 24), &of), Some(vec![7; 24]));
@@ -1054,7 +1062,7 @@ mod tests {
         p.ask(2..3);
         assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Failed(why)) if why == preview::GONE));
         let why = |status, code: i32| if let Got::Failed(why) = refused(status, &code.to_le_bytes()) { why } else { String::new() };
-        assert!(matches!(refused(engine::PASSWORD, &[]), Got::Locked) && why(engine::ENCRYPTED, 0) == LOCKED);
+        assert!(matches!(refused(engine::PASSWORD, &[]), Got::Locked) && why(engine::ENCRYPTED, 0) == LOCKED && why(engine::MANY, 0) == MANY);
         assert!(why(engine::UNREAD, 21).starts_with("Soubor nelze přečíst: "));
     }
 

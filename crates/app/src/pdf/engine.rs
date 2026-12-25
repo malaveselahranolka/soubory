@@ -36,6 +36,11 @@ pub const UNREAD: u8 = 3;
 /// It is encrypted in a way this engine does not know: AES-256 of PDF 2.0, which Acrobat writes, or
 /// the keys of a program's own. It may even open without a password.
 pub const ENCRYPTED: u8 = 4;
+/// It has more than [`PAGES`].
+pub const MANY: u8 = 5;
+
+/// Pages of one document. A small file may claim any number of them, and the size of each is sent.
+pub const PAGES: u32 = 100_000;
 
 pub fn serve() -> i32 {
     let mut engine = None;
@@ -97,6 +102,7 @@ impl Engine {
                     c if c == HRESULT::from_win32(ERROR_WRONG_PASSWORD.0) => PASSWORD,
                     // The engine's own.
                     HRESULT(c) if matches!(c as u32, 0x8004_8040 | 0x8004_8042) => ENCRYPTED,
+                    E_BOUNDS => MANY,
                     _ => DAMAGED,
                 };
                 (status, e.code().0.to_le_bytes().to_vec())
@@ -109,6 +115,9 @@ impl Engine {
         let _in_use = self.file.lend(file)?;
         let s: IRandomAccessStream = unsafe { CreateRandomAccessStreamOverStream(&self.file.stream(), BSOS_DEFAULT)? };
         let doc = PdfDocument::LoadFromStreamAsync(&s)?.join()?;
+        if doc.PageCount()? > PAGES {
+            return Err(E_BOUNDS.into());
+        }
         let mut sizes = Vec::new();
         // A page that is broken itself is as large as the one before it; drawing it fails later.
         let mut size = (794.0f32, 1123.0f32);
