@@ -81,8 +81,9 @@ impl Old {
     /// For looking, and for `replace`. `write`: for `write_byte`, which others who read it may prevent.
     pub fn open(path: &Path, write: bool) -> io::Result<Old> {
         let path = real(path)?;
-        // Windows itself lets nobody write while it reads a picture for its small image.
-        let file = again(&[32, 33], || step("open").and_then(|_| OpenOptions::new().read(true).write(write).share_mode(FILE_SHARE_READ.0).open(&path)))?;
+        // Windows itself lets nobody write while it reads a picture for its small image, which took it
+        // up to 2.3 s for 60 megapixels on a busy computer.
+        let file = again(if write { 150 } else { 20 }, &[32, 33], || step("open").and_then(|_| OpenOptions::new().read(true).write(write).share_mode(FILE_SHARE_READ.0).open(&path)))?;
         Ok(Old { path, file })
     }
 
@@ -214,7 +215,7 @@ impl Old {
             // The old file may be taken away from here on, but still not written to.
             let still = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0).open(&path)?;
             drop(file);
-            let r = again(&BUSY, || {
+            let r = again(20, &BUSY, || {
                 step("at once")?;
                 if id(&look(&path)?)? == id(&still)? { take_name(new_file, &path) } else { theirs() }
             });
@@ -244,9 +245,9 @@ impl Old {
 /// Who holds a file for a moment: a virus scanner, an indexer.
 const BUSY: [i32; 3] = [5, 32, 33];
 
-/// A few more tries while it fails with one of these.
-fn again<T>(busy: &[i32], f: impl Fn() -> io::Result<T>) -> io::Result<T> {
-    for _ in 0..20 {
+/// So many more tries, 20 ms apart, while it fails with one of these.
+fn again<T>(tries: u32, busy: &[i32], f: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..tries {
         match f() {
             Err(e) if e.raw_os_error().is_some_and(|c| busy.contains(&c)) => std::thread::sleep(Duration::from_millis(20)),
             r => return r,
@@ -256,14 +257,14 @@ fn again<T>(busy: &[i32], f: impl Fn() -> io::Result<T>) -> io::Result<T> {
 }
 
 fn remove(p: &Path) {
-    let _ = again(&BUSY, || std::fs::remove_file(p));
+    let _ = again(20, &BUSY, || std::fs::remove_file(p));
 }
 
 /// Another name for a file, never that of one that is there. What is on the disk then counts, not the
 /// answer: that may be lost on the way.
 fn renamed(at: &str, from: &Path, to: &Path) -> io::Result<()> {
     let (a, b) = (wide_path(from), wide_path(to));
-    let r = again(&BUSY, || step(at).and_then(|_| unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVEFILE_WRITE_THROUGH) }.map_err(told)));
+    let r = again(20, &BUSY, || step(at).and_then(|_| unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVEFILE_WRITE_THROUGH) }.map_err(told)));
     if r.is_err() && !ops::there(from) && ops::there(to) { Ok(()) } else { r }
 }
 
@@ -525,8 +526,8 @@ pub(crate) mod tests {
     fn a_file_that_is_held_for_a_moment_is_opened_after_it() {
         let d = Dir::new("moment");
         let p = d.file("foto.jpg", b"old");
-        for code in [32, 33] {
-            let mut left = 3;
+        for (code, times) in [(33, 3), (32, 100)] {
+            let mut left = times;
             AT.set(Some(Box::new(move |s| {
                 left -= (s == "open") as i32;
                 if s == "open" && left >= 0 { Err(io::Error::from_raw_os_error(code)) } else { Ok(()) }
