@@ -17,6 +17,7 @@ use std::sync::mpsc::Receiver;
 use std::os::windows::io::AsRawHandle;
 use std::time::Duration;
 use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Storage::FileSystem::LockFile;
 
@@ -306,38 +307,51 @@ fn a_video_plays_without_a_device_for_sound() {
     p.state(2);
 }
 
-/// Headphones that are pulled out while it plays (the process is told of it here).
+/// Headphones that are pulled out while it plays, a driver of the screen that starts anew (the
+/// process is told of it here).
 #[test]
-fn a_video_plays_on_when_its_device_for_sound_goes() {
+fn a_video_plays_on_when_a_device_goes() {
     let d = Dir::new("unplugged");
-    let mut p = Play::open(&d.file("obraz.avi", &avi(RAW, PCM, 4)));
-    p.next(SURFACE);
-    p.say("size 400 300");
+    let video = d.file("obraz.avi", &avi(RAW, PCM, 4));
+    let gone = |code: windows::core::HRESULT| format!("fail {}", code.0 as u32);
+    for (code, says) in [(MF_E_NO_AUDIO_PLAYBACK_DEVICE, Some(Problem::NoDevice)), (MF_E_AUDIO_PLAYBACK_DEVICE_IN_USE, Some(Problem::Silent)), (DXGI_ERROR_DEVICE_REMOVED, None)] {
+        let mut p = Play::open(&video);
+        p.next(SURFACE);
+        p.say("size 400 300");
+        p.say("play");
+        while p.seconds(TIME) < 1.0 {}
+        p.say(&gone(code));
+        // The new engine draws on a surface of its own, and goes on from there.
+        p.next(SURFACE);
+        if let Some(says) = says {
+            assert_eq!(p.problem().0, says);
+        }
+        assert!(p.seconds(SOUGHT) >= 1.0);
+        assert!(p.seconds(TIME) >= 1.0);
+        p.state(2);
+    }
+    // Paused it stays paused, at its place.
+    let mut p = Play::open(&video);
     p.say("play");
     while p.seconds(TIME) < 1.0 {}
-    p.say(&format!("fail {}", MF_E_NO_AUDIO_PLAYBACK_DEVICE.0 as u32));
-    assert_eq!(p.problem().0, Problem::NoDevice);
-    // From where it was, on a surface of the new engine.
-    p.next(SURFACE);
-    assert!(p.seconds(TIME) >= 0.9);
-    p.state(2);
-    // Paused it stays paused.
-    let mut p = Play::open(&d.file("jiny.avi", &avi(RAW, PCM, 4)));
-    p.say("play");
-    p.state(1);
     p.say("pause");
     p.state(0);
-    p.say(&format!("fail {}", MF_E_NO_AUDIO_PLAYBACK_DEVICE.0 as u32));
-    assert_eq!(p.problem().0, Problem::NoDevice);
+    p.say(&gone(MF_E_NO_AUDIO_PLAYBACK_DEVICE));
     p.next(SURFACE);
+    p.problem();
+    assert!(p.seconds(SOUGHT) >= 1.0);
+    while let Ok((k, _)) = p.said.recv_timeout(Duration::from_secs(1)) {
+        assert!(k != TIME && k != STATE);
+    }
     p.say("play");
     p.state(2);
-    // A sound has nothing left, and a device that another program keeps is no damaged file.
-    for (code, says) in [(MF_E_NO_AUDIO_PLAYBACK_DEVICE, Problem::NoDevice), (MF_E_AUDIO_PLAYBACK_DEVICE_IN_USE, Problem::Silent), (MF_E_AUDIO_PLAYBACK_DEVICE_INVALIDATED, Problem::Silent)] {
-        let mut p = Play::open(&d.file("ticho.wav", &wav(PCM, 4)));
+    // A sound has nothing left.
+    let sound = d.file("ticho.wav", &wav(PCM, 4));
+    for (code, says) in [(MF_E_NO_AUDIO_PLAYBACK_DEVICE, Problem::NoDevice), (MF_E_AUDIO_PLAYBACK_DEVICE_INVALIDATED, Problem::Silent)] {
+        let mut p = Play::open(&sound);
         p.say("play");
         p.state(1);
-        p.say(&format!("fail {}", code.0 as u32));
+        p.say(&gone(code));
         assert_eq!(p.problem().0, says);
     }
 }

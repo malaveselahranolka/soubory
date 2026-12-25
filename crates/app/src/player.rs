@@ -499,7 +499,7 @@ impl Player {
                     return Step::Failed(reason(&self.job.path, &e));
                 }
                 // It plays on, as far as it can.
-                let on = matches!(p, Problem::CodecPicture | Problem::CodecSound) || p == Problem::NoDevice && self.meta.is_some_and(|m| m.w > 0);
+                let on = matches!(p, Problem::CodecPicture | Problem::CodecSound) || matches!(p, Problem::NoDevice | Problem::Silent) && self.meta.is_some_and(|m| m.w > 0);
                 if !on {
                     return Step::Failed(sentence(p, &codec));
                 }
@@ -1035,6 +1035,8 @@ mod tests {
             (Problem::CodecSound, "AC-3", 9, "Chybí kodek pro zvuk (AC-3), hraje jen obraz.".into(), true),
             (Problem::NoDevice, "", 9, "Není připojené žádné zvukové zařízení.".into(), true),
             (Problem::NoDevice, "", 0, "Není připojené žádné zvukové zařízení.".into(), false),
+            (Problem::Silent, "", 9, "Zvukové zařízení teď nelze použít.".into(), true),
+            (Problem::Silent, "", 0, "Zvukové zařízení teď nelze použít.".into(), false),
             (Problem::Unknown, "", 0, "Windows tento soubor přehrát neumí. Můžete ho otevřít v jiném programu.".into(), false),
             (Problem::Damaged, "", 0, "Soubor nelze přehrát. Může být poškozený.".into(), false),
             (Problem::Protected, "", 0, "Soubor je chráněný proti kopírování a v náhledu ho nelze přehrát.".into(), false),
