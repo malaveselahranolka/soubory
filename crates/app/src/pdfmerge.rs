@@ -585,7 +585,9 @@ impl<W: Write> Doc<W> {
     fn whole(&mut self, pdf: &mut Pdf, raw: &[u8], more: &[u8], linked: bool) -> Res<Vec<u8>> {
         if raw.starts_with(b"<<") {
             // A field below none of ours, for the form does not list it, says itself what holds for all.
-            let alone = linked && more.is_empty() && get(raw, "Parent").is_empty() && matches!(get(raw, "Subtype"), b"" | b"/Widget");
+            // (What a broken file calls the field above is a page.)
+            let above = |raw| reference(get(raw, "Parent")).is_some_and(|n| !self.own.contains(&n));
+            let alone = linked && more.is_empty() && matches!(get(raw, "Subtype"), b"" | b"/Widget") && !above(raw);
             let more = self.for_all.iter().filter(|w| alone && get(raw, w.0).is_empty()).fold(more.to_vec(), |m, w| [m, w.1.clone()].concat());
             return self.entries(pdf, raw, &more, linked);
         }

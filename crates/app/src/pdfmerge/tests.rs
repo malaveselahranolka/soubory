@@ -1193,35 +1193,36 @@ fn fields_that_no_form_lists_show_their_own_value() {
 fn a_field_that_no_form_lists_keeps_what_its_form_says() {
     let d = Dir::new("defaults");
     let (font, sub) = ("/Type/Font/Subtype/Type1/BaseFont", "/FontDescriptor<</Type/FontDescriptor/FontName/ABCDEF+X/Flags 4>>");
-    let form = |form: &str, base: &str, own: &str, more: &str| {
+    let form = |form: &str, base: &str, own: &str| {
         let b = [
             &format!("<</Type/Catalog/Pages 2 0 R/AcroForm<<{form}/DR<</Font<</F1 8 0 R>>>>>>>>")[..],
             "<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 300 300]>>",
             "<</Type/Page/Parent 2 0 R/Annots[4 0 R 5 0 R 6 0 R]>>",
             &format!("<</Type/Annot/Subtype/Widget/FT/Tx/T(a)/V(Jan)/Rect[20 20 280 90]/F 4{own}/P 3 0 R>>"),
-            &format!("<</Type/Annot/Subtype/Widget/FT/Tx/T(b)/V(Petr)/Rect[20 110 280 180]/F 4/DA(/F1 20 Tf 1 0 0 rg)/Q 1{more}>>"),
+            &format!("<</Type/Annot/Subtype/Widget/FT/Tx/T(b)/V(Petr)/Rect[20 110 280 180]/F 4/DA(/F1 20 Tf 1 0 0 rg)/Q 1>>"),
             "<</Type/Annot/Subtype/Widget/Parent 7 0 R/Rect[20 200 280 290]/F 4>>",
             "<</FT/Tx/T(c)/V(Pavel)/Kids[6 0 R]>>",
             &format!("<<{font}/{base}>>"),
         ];
         document(Kind::Table, &b.map(text), "/Root 1 0 R")
     };
-    let own = form("/Fields[4 0 R 5 0 R 7 0 R]/DA(/F1 40 Tf 0 g)", &format!("ABCDEF+X{sub}"), "", "");
-    let none = form("/Fields[]/DA(0 0 1 rg /F1 40 Tf)/Q 2", "Courier", "", "");
-    let some = form("/Fields[5 0 R]/DA(/F1 30 Tf 0 g)/Q 1", "Times-Roman", "", "");
-    for files in [vec![&none], vec![&own, &none, &some], vec![&some, &own, &none], vec![&none, &some, &own]] {
+    let own = form("/Fields[4 0 R 5 0 R 7 0 R]/DA(/F1 40 Tf 0 g)", &format!("ABCDEF+X{sub}"), "");
+    let none = form("/Fields[]/DA(0 0 1 rg /F1 40 Tf)/Q 2", "Courier", "");
+    let broken = form("/Fields[]/DA(0 0 1 rg /F1 40 Tf)/Q 2", "Courier", "/Parent 3 0 R");
+    let some = form("/Fields[5 0 R]/DA(/F1 30 Tf 0 g)/Q 1", "Times-Roman", "");
+    for files in [vec![&none], vec![&own, &none, &some], vec![&some, &own, &none], vec![&none, &some, &own], vec![&own, &broken]] {
         let (new, _) = merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>());
         same_pages(&d, &files.iter().map(|b| b.to_vec()).collect::<Vec<_>>(), &new);
         let (mut p, pages) = inside(&new);
         for (page, file) in pages.iter().zip(&files) {
-            let base = if *file == &own { "/ABCDEF+X" } else if *file == &none { "/Courier" } else { "/Times-Roman" };
+            let base = if *file == &own { "/ABCDEF+X" } else if *file == &some { "/Times-Roman" } else { "/Courier" };
             for n in 0..3 {
                 assert_eq!(font_of(&mut p, page, n), base, "{n}");
             }
         }
     }
     // Whether the viewer is to draw the fields counts for them too.
-    let anew = form("/Fields[]/NeedAppearances true", "Courier", "", "");
+    let anew = form("/Fields[]/NeedAppearances true", "Courier", "");
     for (files, all) in [(vec![&anew, &anew], true), (vec![&anew, &none], false), (vec![&none, &anew], false)] {
         let (new, left) = merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>());
         assert_eq!(inside(&new).0.root("AcroForm.NeedAppearances"), all.to_string());

@@ -463,7 +463,7 @@ fn a_jpeg_that_never_comes_to_its_end_is_refused() {
     com();
     let d = Dir::new("passes");
     let b = hex(JPEG[0]);
-    let (end, own) = (b.len() - 2, super::super::parts::jpeg(&b).unwrap().2);
+    let (end, own) = (b.len() - 2, b.windows(2).filter(|w| *w == b"\xFF\xDA").count());
     let last = b.windows(2).rposition(|w| w == b"\xFF\xDA").unwrap();
     let passes = |n: usize| [&b[..end], &b[last..end].repeat(n - own), &b[end..]].concat();
     let many = large("passes");
@@ -471,12 +471,40 @@ fn a_jpeg_that_never_comes_to_its_end_is_refused() {
     assert_eq!((look(&d.file("a.jpg", &passes(101)), GO), alone(&passes(101)).unwrap_err()), (Err(many), many));
     // What lies behind the picture is not gone over.
     assert!(alone(&[&b[..], &b[last..end].repeat(200)].concat()).is_ok());
-    // One in a TIFF, which need not have an end.
-    let page = |jpeg: u32| [(256, 64), (257, 32), (258, 8), (259, jpeg), (262, 6), (277, 3), (278, 32)];
-    for (n, jpeg, r) in [(100, 7, Ok(())), (101, 7, Err(many)), (101, 6, Err(many)), (101, 1, Ok(()))] {
+    // A mark that stands alone hides nothing. (Inks are read from the file itself.)
+    let hidden = [&b[..end], b"\xFF\x01", &b[last..end].repeat(200), &b[end..]].concat();
+    assert_eq!(alone(&hidden).unwrap_err(), many);
+    // One in a TIFF, whose length a decoder does not believe, and in one of the old kind.
+    let page = |jpeg: u32, more: &[(u16, u32)]| [&[(256, 64), (257, 32), (258, 8), (259, jpeg), (262, 6), (277, 3), (278, 32)], more].concat();
+    let check = super::super::parts::check;
+    for (n, r) in [(100, Ok(())), (101, Err(many))] {
         let data = passes(n);
-        assert_eq!(super::super::parts::check(&tiff(&[(&page(jpeg), &data[..data.len() - 2])])), r, "{n} {jpeg}");
+        let b = tiff(&[(&page(7, &[]), &data)]);
+        assert_eq!(check(&b), r, "{n}");
+        let mut short = b.clone();
+        let i = 10 + 12 * 8;
+        assert_eq!(short[i..i + 2], 279u16.to_le_bytes());
+        short[i + 8..i + 12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(check(&short), r, "{n}");
+        // Without the lengths, which are the last thing it says.
+        short[i..i + 2].copy_from_slice(&280u16.to_le_bytes());
+        assert_eq!(check(&short), r, "{n}");
+        // The old kind says it at another place, and that is where it is looked for.
+        let old = tiff(&[(&page(6, &[(513, 146), (514, 9)]), &data)]);
+        assert_eq!((&old[146..148], check(&old)), (&b"\xFF\xD8"[..], r), "{n}");
+        assert_eq!(check(&tiff(&[(&page(1, &[]), &data)])), Ok(()));
     }
+    // One for many pages, or two places for one.
+    let b = tiff(&[(&page(7, &[]), &passes(50))]);
+    assert_eq!(check(&b), Ok(()));
+    let at = (b.len() as u32).to_le_bytes();
+    let next = 10 + 12 * 9;
+    let twice = [&b[..next], &at, &b[next + 4..], &b[8..next], &[0; 4]].concat();
+    assert_eq!(check(&twice), Err(bad("a cut picture")));
+    let mut two = b.clone();
+    let i = 10 + 12 * 8;
+    two[i..i + 2].copy_from_slice(&273u16.to_le_bytes());
+    assert_eq!(check(&two), Err(bad("a cut picture")));
 }
 
 /// A HEIC as phones write it: tiles below the picture, which is not the first thing in the file and is
