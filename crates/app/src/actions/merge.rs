@@ -226,7 +226,8 @@ pub fn load(app: &mut App) {
     };
     crate::bg::run(app, read, move |app, seen| {
         let Some(m) = app.merge.as_mut().filter(|m| Arc::ptr_eq(&m.stop, &mine)) else { return };
-        if seen.is_ok() {
+        // Also what cannot be used was read.
+        if !matches!(seen, Err(Failed::Unfit(_, "the drive"))) {
             m.heard = Instant::now();
         }
         // The user may have moved it.

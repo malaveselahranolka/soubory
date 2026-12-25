@@ -241,8 +241,14 @@ fn files_that_are_only_online_are_asked_about() {
 #[test]
 fn a_silent_drive() {
     let mut b = bench("merge-silent");
-    opened(&mut b, &["a.pdf", "f.pdf"]);
+    opened(&mut b, &["a.pdf", "d.pdf", "f.pdf"]);
     let now = std::time::Instant::now();
+    // One with a password was heard of as well.
+    let m = b.app.merge.as_mut().unwrap();
+    (m.rows[1].is, m.heard) = (Is::Loading, now.checked_sub(merge::PATIENCE).unwrap());
+    merge::load(&mut b.app);
+    let m = b.app.merge.as_ref().unwrap();
+    assert!(m.rows[1].is == Is::Out("zabezpečené") && m.heard >= now);
     // (Heard in the future: this machine may be busy for longer than the patience lasts.)
     for (heard, breaks, says) in [(now + 100 * merge::PATIENCE, 5, "12 stránek"), (now.checked_sub(merge::PATIENCE).unwrap(), usize::MAX, "nejde přečíst")] {
         let m = b.app.merge.as_mut().unwrap();
@@ -250,7 +256,7 @@ fn a_silent_drive() {
         fsys::HANGS.set(breaks);
         merge::load(&mut b.app);
         fsys::HANGS.set(0);
-        assert_eq!(said(&b)[0], format!("1 z 2, a.pdf, {says}"));
+        assert_eq!(said(&b)[0], format!("1 z 3, a.pdf, {says}"));
     }
     press(&mut b, &[(VK_ESCAPE, false)]);
     let far = PathBuf::from(r"V:\");
