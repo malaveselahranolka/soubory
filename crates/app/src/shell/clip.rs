@@ -246,7 +246,7 @@ pub fn verb_on_selection(app: &mut App, verb: &'static str) {
             app.fail("Schránku teď používá jiný program. Zkuste to znovu.");
             return;
         }
-        note_missing(app, found.count(), asked);
+        note_missing(app, found.count(), asked, found.away);
     });
 }
 
@@ -354,7 +354,7 @@ pub(super) fn write_new(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> Repor
             notify_created(&p, false);
             Report { facts: vec![ops::Fact::Created(p.clone())], made: vec![p], ..Default::default() }
         }
-        Err(e) => Report { failed: vec![ops::Failed { src: dir.join(stem), to: None, hr: HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32).0 }], ..Default::default() },
+        Err(e) => ops::failed(dir.join(stem), None, HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32)),
     }
 }
 

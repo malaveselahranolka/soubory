@@ -97,7 +97,7 @@ fn keep_both_records_the_new_name() {
     d.w("dst/a.txt", "old");
     d.w("dst/X/old.txt", "old");
     let r = go(Kind::Move, &into(&d, &["src/a.txt", "src/c.txt", "src/X"], "dst"), KEEP);
-    assert_eq!(r.replaced, 0);
+    assert_eq!(r.replaced.len(), 0);
     assert_eq!(r.facts.len(), 3);
     for f in &r.facts {
         let Fact::Moved(a, b) = f else { panic!("{f:?}") };
@@ -118,7 +118,7 @@ fn a_merge_records_each_item_and_a_replaced_copy_is_not_called_new() {
         d.w(f, "old");
     }
     let r = go(Kind::Copy, &into(&d, &["src/X", "src/a.txt"], "dst"), REPLACE);
-    assert_eq!(r.replaced, 2);
+    assert_eq!(r.replaced.len(), 2);
     let mut made = r.facts.clone();
     made.sort_by_key(|f| format!("{f:?}"));
     // sub2 is new as a whole, its items are not listed again.
@@ -129,7 +129,7 @@ fn a_merge_records_each_item_and_a_replaced_copy_is_not_called_new() {
     }
     std::fs::remove_dir_all(d.p("dst/X/sub2")).unwrap();
     let r = go(Kind::Move, &into(&d, &["src/X"], "dst"), REPLACE);
-    assert_eq!(r.replaced, 1);
+    assert_eq!(r.replaced.len(), 1);
     assert!(!d.p("src/X").exists());
     assert_eq!(r.facts.iter().filter(|f| matches!(f, Fact::Moved(..))).count(), 4);
     assert_eq!(r.facts[4..], [Fact::DirGone(d.p("src/X/sub")), Fact::DirGone(d.p("src/X"))]);
@@ -173,7 +173,7 @@ fn rename_new_folder_and_long_paths() {
     let d = Dir::new("ren");
     let a = d.w("a.txt", "x");
     let r = go(Kind::Rename, &[Item { src: a.clone(), name: Some("A.TXT".into()), dir: None }], 0);
-    assert_eq!((r.replaced, r.facts.len()), (0, 1));
+    assert_eq!((r.replaced.len(), r.facts.len()), (0, 1));
     let r = go(Kind::NewDir, &[Item::new(d.p("nová"))], 0);
     assert_eq!(r.facts, [Fact::NewDir(d.p("nová"))]);
     let mut deep = d.p("L");
@@ -223,8 +223,11 @@ fn reasons_read_like_a_sentence_part() {
 
 /// A file no bin can hold, which takes no room on the disk.
 pub(in crate::shell) fn too_big(p: &Path) {
+    grow(&std::fs::File::create(p).unwrap());
+}
+
+fn grow(f: &std::fs::File) {
     use std::os::windows::io::AsRawHandle;
-    let f = std::fs::File::create(p).unwrap();
     let h = HANDLE(f.as_raw_handle());
     unsafe {
         windows::Win32::System::IO::DeviceIoControl(h, 0x900C4, None, 0, None, 0, None, None).unwrap(); // FSCTL_SET_SPARSE
@@ -330,7 +333,7 @@ fn a_replacement_that_fails_names_what_is_missing_now() {
         let lock = end_locked(&from);
         let mut r = run(HWND::default(), kind, into(&d, &[src], "dst"));
         assert!(!there(&to) && !r.cancelled && r.failed.len() == 1, "{r:?}");
-        assert_eq!((&r.torn, r.replaced, r.facts.len()), (&vec![to.clone()], 0, 0));
+        assert_eq!((&r.torn, r.replaced.len(), r.facts.len()), (&vec![to.clone()], 0, 0));
         let failed = std::mem::take(&mut r.failed);
         let (_, text) = failure_text(kind, &failed, 1, "", &r);
         assert_eq!(text, "Používá ji jiný program. Původní soubor v cíli chybí.");
@@ -341,7 +344,7 @@ fn a_replacement_that_fails_names_what_is_missing_now() {
         r.refilled();
         assert!(left.is_empty() && there(&to), "{left:?}");
         // As after a replacement that went well at once: the new file is not one to take back.
-        assert_eq!((&r.torn[..], r.replaced, &r.facts[..]), (&[][..], 1, &[][..]));
+        assert_eq!((&r.torn[..], &r.replaced[..], &r.facts[..]), (&[][..], &[to][..], &[][..]));
     }
 }
 
@@ -369,7 +372,7 @@ fn a_replacement_that_fails_names_what_is_not_whole() {
     drop((lock, held, read_only));
     let left = pass_or_nuke(HWND::default(), Kind::Copy, &again(Kind::Copy, &failed), Ask::Conflicts, false, &mut r);
     r.refilled();
-    assert_eq!((left.len(), r.half.len(), r.replaced), (0, 0, 1));
+    assert_eq!((left.len(), r.half.len(), r.replaced.len()), (0, 0, 1));
     assert_eq!(std::fs::metadata(&to).unwrap().len(), 64 << 20);
 }
 
@@ -411,19 +414,22 @@ fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_wri
     let from = d.w("src/a.log", "new");
     let to = d.p("dst/a.log");
     let shell = |p: &Path| Items::default().get(p).unwrap();
+    let (work, old) = (Cell::new(5), Cell::new("old one"));
     let ended = |answer: i32, writes: &str, cancelled: bool| {
-        d.w("dst/a.log", "old one");
-        let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false, only_bin: false, looks: false });
+        d.w("dst/a.log", old.get());
+        let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false });
         let says = sink.to_interface::<IFileOperationProgressSink>();
         let (i, dir) = (shell(&from), shell(&d.p("dst")));
         let pre = || unsafe { says.PreCopyItem(0, &i, &dir, PCWSTR::null()) }.unwrap();
         let post = |hr| unsafe { says.PostCopyItem(0, &i, &dir, PCWSTR::null(), HRESULT(hr), None) }.unwrap();
+        unsafe { says.UpdateProgress(100, 5) }.unwrap();
         pre();
         post(PENDING);
         if answer != PENDING {
             pre();
         }
         std::fs::write(&to, writes).unwrap();
+        unsafe { says.UpdateProgress(100, work.get()) }.unwrap();
         if answer != PENDING {
             post(answer);
         }
@@ -432,11 +438,15 @@ fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_wri
         (r.torn.len(), r.half.len())
     };
     const CANCEL: i32 = 0x8027_0000_u32 as i32;
+    const SHUT: i32 = 0x8027_0028_u32 as i32;
     let source = std::fs::File::options().write(true).open(&from).unwrap();
     source.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1 << 30)).unwrap();
-    // Skipped, also with a file that is as long as the new one (a database).
+    // Skipped, also with a file that is as long as the new one all the time (a database).
     assert_eq!(ended(IGNORED, "old one and more", false), (0, 0));
+    assert_eq!(ended(IGNORED, "", false), (0, 0));
+    old.set("def");
     assert_eq!(ended(IGNORED, "abc", false), (0, 0));
+    old.set("old one");
     // Cancelled in the question, and before it came to it.
     assert_eq!(ended(CANCEL, "old one and more", true), (0, 0));
     assert_eq!(ended(PENDING, "old one and more", true), (0, 0));
@@ -444,15 +454,172 @@ fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_wri
     assert_eq!(ended(CANCEL, "ne\0", true), (0, 1));
     assert_eq!(ended(E_FAIL.0, "ne\0", false), (0, 1));
     assert_eq!(ended(E_FAIL.0, "", false), (0, 1));
+    // It failed, and the user cancelled at a later file.
+    assert_eq!(ended(E_FAIL.0, "", true), (0, 1));
+    // It failed before the engine wrote anything: what is there is its program's.
+    assert_eq!(ended(E_FAIL.0, "old one and more", false), (0, 0));
+    assert_eq!(ended(SHUT, "abc", false), (0, 0));
+    assert_eq!(ended(SHUT, "old one and more", true), (0, 0));
+    // Skipped in the window about an error. The engine counts whole megabytes only, a small file is
+    // written over before that; it has the size of the new one then.
+    assert_eq!(ended(IGNORED, "ne\0", false), (0, 1));
+    assert_eq!(ended(IGNORED, "ne\0", true), (0, 1));
+    // The count says that it had worked on it. (The disk is full: any size.)
+    work.set(7);
+    for (how, cancelled) in [(IGNORED, false), (IGNORED, true), (CANCEL, true), (E_FAIL.0, true)] {
+        assert_eq!(ended(how, "n", cancelled), (0, 1), "{how:x} {cancelled}");
+    }
 }
 
-/// Of files as many go into the bin at once as fit there together, a folder always alone.
+/// The real engine and a log that nobody else may write to or delete, while its program writes on:
+/// it was not touched. A small file that was written over in part, whatever became of the operation, was.
 #[test]
-fn what_goes_back_into_the_bin_goes_in_parts_that_fit() {
-    let d = Dir::new("parts");
-    let (a, x, b, big) = (d.w("a.txt", "a"), d.w("X/in.txt", "x").parent().unwrap().to_path_buf(), d.w("b.txt", "b"), d.p("velky.bin"));
+fn a_file_the_engine_could_not_open_is_not_called_half_written() {
+    use std::io::Write;
+    let d = Dir::new("shut");
+    let (_, log) = (d.w("src/a.log", "new"), d.w("dst/a.log", "old"));
+    std::fs::write(d.p("src/b.bin"), vec![7u8; 64 << 20]).unwrap();
+    let (small, over) = (d.w("src/c.txt", &"new".repeat(9000)), d.w("dst/c.txt", "old"));
+    std::fs::File::options().write(true).open(&small).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1 << 30)).unwrap();
+    let (_held, lock) = (open(&over, false, 3), std::fs::File::open(&small).unwrap());
+    unsafe { LockFile(HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&lock)), 20000, 0, 9, 0).unwrap() };
+    let mut program = open(&log, true, 1);
+    let over_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let its = over_now.clone();
+    let writes = std::thread::spawn(move || {
+        while !its.load(std::sync::atomic::Ordering::SeqCst) {
+            program.write_all(b"a line of the log\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let r = run(HWND::default(), Kind::Copy, into(&d, &["src/a.log", "src/c.txt", "src/b.bin"], "dst"));
+    over_now.store(true, std::sync::atomic::Ordering::SeqCst);
+    writes.join().unwrap();
+    assert_eq!((r.failed.len(), r.torn.len(), there(&d.p("dst/b.bin"))), (2, 0, true), "{r:?}");
+    assert_eq!(r.half.iter().map(|h| &h.0).collect::<Vec<_>>(), [&over], "{r:?}");
+}
+
+/// `p` opened as another program has it: what it lets others do meanwhile.
+fn open(p: &Path, writes: bool, share: u32) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::File::options().read(true).write(writes).share_mode(share).open(p).unwrap()
+}
+
+/// Into the bin or not at all: what does not fit there stays whole.
+#[test]
+fn what_the_bin_does_not_take_is_never_deleted_instead() {
+    let d = Dir::new("intobin");
+    let (a, big, x) = (d.w("a.txt", "a"), d.p("b.bin"), d.w("X/in/small.txt", "x"));
     too_big(&big);
-    let c = d.w("c.txt", "c");
-    let cut = into_bin(&[&a, &x, &b, &big, &c].map(Item::new));
-    assert_eq!(cut.into_iter().map(|v| v.into_iter().map(|i| i.src).collect()).collect::<Vec<Vec<_>>>(), [vec![x], vec![a, b], vec![big], vec![c]]);
+    too_big(&d.p("X/in/v.bin"));
+    let r = pass(HWND::default(), Kind::Recycle, &[&big, &d.p("X"), &a].map(Item::new), Ask::IntoBin, false);
+    assert!(there(&big) && there(&x) && there(&d.p("X/in/v.bin")), "{r:?}");
+    assert_eq!((&r.no_bin, r.nuked.len(), r.failed.len()), (&vec![big, d.p("X")], 0, 0));
+    assert!(matches!(&r.facts[..], [Fact::Recycled(p, bin)] if *p == a && there(bin)), "{r:?}");
+}
+
+thread_local! {
+    /// What is in the bin and how much it may hold, for a test. The real one is the user's.
+    pub(super) static BIN: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+/// A bin that gets too full throws out its oldest things for good: other ones, and then also what undo
+/// has put there a moment ago. So what does not fit beside all that stays, also in the next undo.
+#[test]
+fn what_no_longer_fits_beside_the_others_in_the_bin_stays() {
+    let d = Dir::new("room");
+    let (a, b, c) = (d.w("a.bin", &"a".repeat(30)), d.w("b.bin", &"b".repeat(31)), d.w("c.txt", &"c".repeat(20)));
+    let inside = d.w("X/in/x.bin", &"x".repeat(35));
+    BIN.set(Some((40, 100)));
+    let r = run_binned(HWND::default(), [&a, &b, &d.p("X"), &c].map(Item::new).to_vec());
+    assert!(!there(&a) && there(&b) && there(&inside) && !there(&c), "{r:?}");
+    assert_eq!((&r.no_bin, r.facts.len(), r.nuked.len(), r.failed.len()), (&vec![b.clone(), d.p("X")], 2, 0, 0));
+    BIN.set(Some((90, 100)));
+    let r = run_binned(HWND::default(), vec![Item::new(&b)]);
+    assert!(there(&b) && r.no_bin == [b.clone()], "{r:?}");
+    // The user has emptied it.
+    BIN.set(Some((0, 100)));
+    let r = run_binned(HWND::default(), vec![Item::new(&b), Item::new(d.p("X"))]);
+    assert_eq!((there(&b), there(&inside), r.facts.len()), (false, false, 2), "{r:?}");
+}
+
+/// What the bin has thrown out all the same is not said to be in it.
+#[test]
+fn what_is_not_in_the_bin_any_more_is_called_gone() {
+    let d = Dir::new("fellout");
+    let (a, b) = (d.w("a.txt", "a"), d.w("b.txt", "b"));
+    let mut r = into_bin(&[&a, &b].map(Item::new));
+    let Fact::Recycled(_, bin) = r.facts[0].clone() else { panic!("{r:?}") };
+    std::fs::remove_file(&bin).unwrap();
+    // On a disk that was taken out nobody knows.
+    let far = Fact::Recycled(crate::fsys::free_drive(0).join("c.txt"), crate::fsys::free_drive(0).join(r"$Recycle.Bin\S-1\$Rc.txt"));
+    r.facts.push(far.clone());
+    fell_out(&mut r);
+    assert!(r.nuked == [a] && r.facts.len() == 2 && matches!(&r.facts[0], Fact::Recycled(p, _) if *p == b) && r.facts[1] == far, "{r:?}");
+}
+
+/// Nor on a later try, when the program that had the file open has made it too big meanwhile.
+#[test]
+fn a_file_that_grows_before_the_next_try_stays() {
+    let d = Dir::new("grows");
+    let f = d.w("nahravka.bin", "small");
+    let writer = open(&f, true, 1);
+    let mut all = Report::default();
+    let failed = pass_or_nuke(HWND::default(), Kind::Recycle, &[Item::new(&f)], Ask::IntoBin, false, &mut all);
+    assert!(failed.len() == 1 && is_locked(failed[0].hr), "{failed:?}");
+    grow(&writer);
+    drop(writer);
+    let failed = pass_or_nuke(HWND::default(), Kind::Recycle, &again(Kind::Recycle, &failed), Ask::IntoBin, false, &mut all);
+    assert!(there(&f) && failed.is_empty(), "{all:?}");
+    assert_eq!((all.no_bin, all.nuked.len(), all.facts.len()), (vec![f], 0, 0));
+}
+
+/// Nobody can write to a file on its way there, so what the bin said about its size holds; and a folder
+/// somebody has a file open in goes whole later.
+#[test]
+fn what_another_program_works_with_does_not_go_into_the_bin() {
+    let d = Dir::new("written");
+    let (f, x, a) = (d.w("a.log", "a"), d.w("X/in/b.log", "b"), d.w("c.txt", "c"));
+    // Both let others do anything.
+    let writers = [open(&f, true, 7), open(&x, true, 7)];
+    let its = [&f, &d.p("X"), &a].map(Item::new);
+    let mut r = run_binned(HWND::default(), its.to_vec());
+    assert!(there(&f) && there(&x) && !there(&a), "{r:?}");
+    assert_eq!((r.failed.iter().map(|f| &f.src).collect::<Vec<_>>(), r.facts.len()), (vec![&f, &d.p("X")], 1));
+    assert_eq!(reason(HRESULT(r.failed[0].hr)), "používá ji jiný program");
+    drop(writers);
+    let left = pass_or_nuke(HWND::default(), Kind::Recycle, &again(Kind::Recycle, &r.failed), Ask::IntoBin, false, &mut r);
+    assert_eq!((left.len(), r.facts.len(), there(&f) || there(&d.p("X"))), (0, 3, false));
+}
+
+/// Files that are held so that nobody changes them go into the bin all the same, by this door and by
+/// the shell's engine. One that is held against moving does not.
+#[test]
+fn a_file_goes_into_the_bin_while_it_is_held_and_not_when_it_is_to_be_kept() {
+    let d = Dir::new("held");
+    let doors: [fn(Vec<Item>) -> Report; 2] = [|i| run_binned(HWND::default(), i), |i| silent(Kind::Recycle, &i, 0)];
+    for (n, door) in doors.into_iter().enumerate() {
+        let (go, empty, keep) = (d.w(&format!("go{n}.txt"), "x"), d.w(&format!("empty{n}.txt"), ""), d.w(&format!("keep{n}.txt"), "x"));
+        let _held = [open(&go, false, 5), open(&empty, false, 5), open(&keep, false, 1)];
+        let r = door([&go, &empty, &keep].map(Item::new).to_vec());
+        assert_eq!((there(&go), there(&empty), there(&keep)), (false, false, true), "{r:?}");
+        assert!(r.facts.len() == 2 && r.facts.iter().all(|f| matches!(f, Fact::Recycled(_, bin) if there(bin))), "{r:?}");
+        assert!(r.failed.len() == 1 && r.failed[0].src == keep && is_locked(r.failed[0].hr), "{r:?}");
+    }
+}
+
+/// A folder with names too long for the bin's own paths goes there whole and comes back whole.
+#[test]
+fn a_folder_with_very_long_names_comes_back_from_the_bin() {
+    let d = Dir::new("deep");
+    let x = d.p("X");
+    let deep = ["d", "e", "f", "g"].iter().fold(x.clone(), |p, c| p.join(c.repeat(60)));
+    let f = PathBuf::from(format!(r"\\?\{}", deep.join("a.txt").display()));
+    std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+    std::fs::write(&f, "deep").unwrap();
+    let r = run_binned(HWND::default(), vec![Item::new(&x)]);
+    let [Fact::Recycled(_, bin)] = &r.facts[..] else { panic!("{r:?}") };
+    assert!(!there(&x));
+    let r = run_back(HWND::default(), Kind::Move, vec![Item::onto(bin, &x)]);
+    assert_eq!((r.facts, std::fs::read_to_string(&f).unwrap()), (vec![Fact::Moved(bin.clone(), x)], "deep".to_string()));
 }

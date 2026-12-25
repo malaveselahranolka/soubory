@@ -24,7 +24,10 @@ use windows::{
 
 const PROBE_DEADLINE: Duration = Duration::from_millis(300);
 const DIR_DEADLINE: Duration = Duration::from_millis(200);
-const HUNG_AFTER: Duration = Duration::from_secs(3);
+/// (In tests a computer with much to do is no silent disk.)
+const HUNG_AFTER: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 3 });
+/// How long a list of paths waits for each drive, and for another list that asks there.
+const ANSWER_FOR: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 2 });
 /// Time one listing may spend on localized folder names.
 const LABELS_FOR: Duration = Duration::from_millis(300);
 
@@ -122,6 +125,40 @@ pub fn retry(p: &Path) {
     }
 }
 
+/// Drives and servers that were asked whether they can be reached, each once. On a worker.
+#[derive(Default)]
+pub struct Ways(HashMap<String, Option<u32>>);
+
+impl Ways {
+    /// Why nothing at `p` can be reached now, as an error of Windows: its drive is out or does not
+    /// answer, its server is off. None: what is not found there is not there. Windows says "not
+    /// found" of both.
+    pub fn blocked(&mut self, p: &Path) -> Option<u32> {
+        let key = root_key(p)?;
+        *self.0.entry(key.clone()).or_insert_with(|| if hung(p) { Some(1460) } else { root_says(&key) })
+    }
+}
+
+/// Asks the root of a drive or a share (`root_key`): why there is no way to it, None when there is.
+fn root_says(key: &str) -> Option<u32> {
+    no_way(std::fs::metadata(format!("{}\\", key.trim_end_matches('\\'))).err()?.raw_os_error()? as u32, key.len() > 3)
+}
+
+/// What a root that cannot be read says of the way to it. (No access is an answer.)
+fn no_way(code: u32, server: bool) -> Option<u32> {
+    match code {
+        5 => None,
+        2 | 3 => Some(if server { 53 } else { 15 }),
+        c => Some(c),
+    }
+}
+
+/// A drive letter nothing has here, each test its own.
+#[cfg(test)]
+pub(crate) fn free_drive(n: usize) -> PathBuf {
+    ["J:\\", "K:\\", "L:\\", "M:\\", "N:\\", "P:\\", "T:\\", "U:\\", "W:\\"].iter().map(PathBuf::from).filter(|p| gone(p)).nth(n).unwrap()
+}
+
 /// The device itself failed (not ready, CRC, gone, I/O error…), as opposed to an answer about the
 /// folder (no access, not found) that only came late because a disk had to spin up.
 fn device_error(e: &std::io::Error) -> bool {
@@ -129,7 +166,7 @@ fn device_error(e: &std::io::Error) -> bool {
 }
 
 /// False for network drives: no drive event would clear them, so they keep failing per call.
-fn mark_dead(p: &Path) -> bool {
+pub(crate) fn mark_dead(p: &Path) -> bool {
     let Some(k) = root_key(p).filter(|k| k.len() == 3) else { return false };
     let w = wide(&k);
     if unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == 4 {
@@ -226,7 +263,14 @@ enum Seen {
 /// stay online-only).
 fn see(p: &Path) -> Seen {
     if hung(p) {
-        return Seen::Silent;
+        let mut owed = OWED.lock().unwrap();
+        if !owed.iter().any(|o| root_key(o) == root_key(p)) {
+            owed.push(p.to_path_buf());
+        }
+        // Written down first: one that answers in between is asked, nobody would say it again.
+        if hung(p) {
+            return Seen::Silent;
+        }
     }
     #[cfg(debug_assertions)]
     maybe_fake_hang(p);
@@ -292,12 +336,23 @@ pub fn entries_kept(paths: Vec<PathBuf>) -> Vec<Entry> {
     seen_of(paths).into_iter().map(|(p, s)| if let Some(Seen::There(e)) = s { e } else { Entry { sized: true, ..bare_entry(&p) } }).collect()
 }
 
-/// Drives and shares being asked, since when: a dead server is not asked by a second thread meanwhile.
-static ASKING: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// Something on each drive or share that hung when a list of paths asked there.
+static OWED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Whether one of them does not hang any more: the lists of paths have to ask again.
+pub fn owed() -> bool {
+    let mut owed = OWED.lock().unwrap();
+    let before = owed.len();
+    owed.retain(|p| hung(p));
+    owed.len() < before
+}
+
+/// Drives and shares being asked, since when, and what lists that did not wait for that want to know
+/// there: a dead server is not asked by a second thread meanwhile, the first one asks for them too.
+static ASKING: Mutex<Vec<(String, Instant, Vec<PathBuf>)>> = Mutex::new(Vec::new());
 
 /// What is known of each path after the wait.
 fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
-    const ANSWER_FOR: Duration = Duration::from_secs(2);
     static LAST: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
     let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for p in &paths {
@@ -305,48 +360,63 @@ fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
     }
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let late = Arc::new(Mutex::new(false));
-    for (key, group) in groups {
-        // Another list asks there now: this one after it, unless that one waits for a dead server.
-        // Then what was known last has to do.
-        let free = |key: &String| {
+    for (key, mut group) in groups {
+        // Another list asks there now: this one after it, unless that one waits for a dead server
+        // (true). Then what was known last has to do, and the other list asks for the rest.
+        let free = |key: &String, group: &mut Vec<PathBuf>| {
             let mut asking = ASKING.lock().unwrap();
-            let since = asking.iter().find(|a| a.0 == *key).map(|a| a.1);
-            if since.is_none() {
-                asking.push((key.clone(), Instant::now()));
+            if let Some(a) = asking.iter_mut().find(|a| a.0 == *key) {
+                let stuck = a.1.elapsed() >= ANSWER_FOR;
+                if stuck {
+                    a.2.append(group);
+                }
+                return Some(stuck);
             }
-            since
+            asking.push((key.clone(), Instant::now(), Vec::new()));
+            None
         };
-        let mut taken = free(&key);
-        if taken.is_some_and(|t| t.elapsed() >= ANSWER_FOR) {
+        let mut taken = free(&key, &mut group);
+        if taken == Some(true) {
             continue;
         }
         let (tx, late) = (tx.clone(), late.clone());
         std::thread::spawn(move || {
-            while let Some(since) = taken {
-                if since.elapsed() >= ANSWER_FOR {
+            while let Some(stuck) = taken {
+                if stuck {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(5));
-                taken = free(&key);
+                taken = free(&key, &mut group);
             }
-            let mut news = false;
-            for p in group {
-                let seen = see(&p);
-                let mut last = LAST.lock().unwrap();
-                match (&seen, last.get(&p)) {
-                    // Nothing new: what is shown stays.
-                    (Seen::Silent, _) | (Seen::Gone, Some(Seen::Gone)) => continue,
-                    (Seen::There(e), Some(Seen::There(o))) if (e.size, e.modified, e.attrs) == (o.size, o.modified, o.attrs) => continue,
-                    _ => {}
+            let (mut news, mut others) = (false, false);
+            loop {
+                for p in group {
+                    let seen = see(&p);
+                    let mut last = LAST.lock().unwrap();
+                    match (&seen, last.get(&p)) {
+                        // Nothing new: what is shown stays.
+                        (Seen::Silent, _) | (Seen::Gone, Some(Seen::Gone)) => continue,
+                        (Seen::There(e), Some(Seen::There(o))) if (e.size, e.modified, e.attrs) == (o.size, o.modified, o.attrs) => continue,
+                        _ => {}
+                    }
+                    news = true;
+                    last.insert(p, seen);
                 }
-                news = true;
-                last.insert(p, seen);
+                let mut asking = ASKING.lock().unwrap();
+                // It answers: whoever comes now waits again.
+                group = asking.iter_mut().find(|a| a.0 == key).map(|a| (a.1 = Instant::now(), std::mem::take(&mut a.2)).1).unwrap_or_default();
+                if group.is_empty() {
+                    asking.retain(|a| a.0 != key);
+                    break;
+                }
+                group.sort();
+                group.dedup();
+                others = true;
             }
-            ASKING.lock().unwrap().retain(|a| a.0 != key);
             // Done and "too late" are told apart under one lock, so no news falls in between.
             let too_late = late.lock().unwrap();
             drop(tx);
-            if *too_late && news {
+            if (*too_late || others) && news {
                 post_hub(crate::win::WM_APP_KNOWN, KNOWN_ITEMS);
             }
         });
@@ -478,7 +548,9 @@ fn list_dir_raw(dir: &Path, keep: impl Fn(u32) -> bool) -> std::io::Result<Vec<E
             Err(e) => {
                 // BitLocker's "locked" is an HRESULT of its own, not a Win32 code.
                 let c = e.code().0;
-                return Err(std::io::Error::from_raw_os_error(if c as u32 >> 16 == 0x8007 { c & 0xFFFF } else { c }));
+                let c = if c as u32 >> 16 == 0x8007 { c & 0xFFFF } else { c };
+                // (Not by `Ways`: the disk has just answered, and this listing may count as one that waits.)
+                return Err(std::io::Error::from_raw_os_error(if c == 3 { root_key(dir).and_then(|k| root_says(&k)).map_or(c, |w| w as i32) } else { c }));
             }
         };
         loop {
@@ -1736,7 +1808,7 @@ pub fn disk_space(p: &Path) -> Option<(u64, u64)> {
     now
 }
 
-fn disk_space_raw(p: &Path) -> std::io::Result<(u64, u64)> {
+pub(crate) fn disk_space_raw(p: &Path) -> std::io::Result<(u64, u64)> {
     #[cfg(debug_assertions)]
     if fake_dead(p) {
         return Err(std::io::Error::from_raw_os_error(1117));
@@ -2172,6 +2244,23 @@ mod tests {
         assert!(!dead(p) && !hung(p));
         DEAD.lock().unwrap().push(("B:\\".into(), Instant::now().checked_sub(DEAD_FOR).unwrap()));
         assert!(!dead(p), "it expires");
+        // A folder that is not there, a drive that is out, a server that is off.
+        let code = |p: &Path| list_dir(p, false).err().and_then(|e| e.raw_os_error());
+        assert_eq!((code(&std::env::temp_dir().join("fm-neni")), code(&free_drive(3).join("a"))), (Some(3), Some(15)));
+        assert_eq!([(2, true), (3, false), (5, true), (21, false), (67, true)].map(|(c, s)| no_way(c, s)), [Some(53), Some(15), None, Some(21), Some(67)]);
+    }
+
+    /// The listing that waited for the disk to wake up has its answer: the disk is not silent, also when
+    /// this very listing still counts as one that waits.
+    #[test]
+    fn a_disk_that_has_just_answered_is_not_silent() {
+        let p = free_drive(5).join("neni");
+        let key = root_key(&p).unwrap();
+        dir_tracker().map.lock().unwrap().insert(key.clone(), vec![(u64::MAX, Instant::now() - Duration::from_secs(60))]);
+        assert!(hung(&p));
+        let r = list_shown(&p, false);
+        dir_tracker().forget(&key);
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(15));
     }
 
     #[test]
@@ -2229,18 +2318,38 @@ mod tests {
         let f = std::env::temp_dir().join(format!("fm-asked-{}.txt", std::process::id()));
         std::fs::write(&f, "x").unwrap();
         let key = root_key(&f).unwrap();
-        ASKING.lock().unwrap().push((key.clone(), Instant::now()));
+        ASKING.lock().unwrap().push((key.clone(), Instant::now(), Vec::new()));
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             ASKING.lock().unwrap().retain(|a| a.0 != key);
         });
         assert!(!entries_kept(vec![f.clone()])[0].missing());
         std::fs::remove_file(&f).unwrap();
-        ASKING.lock().unwrap().push((r"Q:\".into(), Instant::now() - Duration::from_secs(60)));
+        let q = PathBuf::from(r"Q:\nic\a.txt");
+        ASKING.lock().unwrap().push((r"Q:\".into(), Instant::now() - Duration::from_secs(60), Vec::new()));
         let t = Instant::now();
-        assert!(entries_kept(vec![PathBuf::from(r"Q:\nic\a.txt")])[0].missing());
-        assert!(t.elapsed() < Duration::from_millis(1500));
-        ASKING.lock().unwrap().retain(|a| a.0 != r"Q:\");
+        assert!(entries_kept(vec![q.clone()])[0].missing());
+        assert!(t.elapsed() < ANSWER_FOR);
+        // The one that asks there does it for this list as well.
+        let mut asking = ASKING.lock().unwrap();
+        let i = asking.iter().position(|a| a.0 == r"Q:\").unwrap();
+        assert_eq!(asking.swap_remove(i).2, [q]);
+    }
+
+    /// A list of paths that found a drive hanging is owed its answer, once.
+    #[test]
+    fn a_drive_that_hung_is_asked_again_by_the_lists() {
+        let p = free_drive(4).join(r"nic\a.txt");
+        let key = root_key(&p).unwrap();
+        // Another test's drive may be owed too.
+        let owes = || OWED.lock().unwrap().contains(&p);
+        dir_tracker().map.lock().unwrap().insert(key.clone(), vec![(u64::MAX, Instant::now() - Duration::from_secs(60))]);
+        assert!(entries_kept(vec![p.clone()])[0].missing() && owes());
+        owed();
+        assert!(owes());
+        dir_tracker().forget(&key);
+        assert!(owed() && !owes());
+        assert!(entries_kept(vec![p.clone()])[0].missing() && !owes());
     }
 
     /// A folder whose desktop.ini names it: shown and sorted by that name, opened by its own.

@@ -134,9 +134,11 @@ impl State {
         Load { big: writes && (self.bytes.1 >= BIG.0 || self.items.1 >= BIG.1), drives, stands: self.paused || self.asking }
     }
 
-    /// Nothing is said of what ends in a moment, nor of what Windows shows by itself.
+    /// Nothing is said of what ends in a moment, nor of what Windows shows by itself. One that has
+    /// not come to the engine for long stands at a disk that does not answer.
     fn shows(&self) -> bool {
-        (self.seen || self.waits.is_some()) && !self.over && self.born.is_none_or(|b| b.elapsed() >= Duration::from_millis(500))
+        let for_ms = |ms| self.born.is_none_or(|b| b.elapsed() >= Duration::from_millis(ms));
+        !self.over && (for_ms(500) && (self.seen || self.waits.is_some()) || for_ms(3000) && self.plan.kind.is_some() && !self.rights)
     }
 }
 

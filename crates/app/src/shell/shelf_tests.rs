@@ -270,3 +270,160 @@ fn where_the_shelf_goes_and_where_not() {
     let rows: Vec<_> = menu.lines().map(|l| (l.split(" [").next().unwrap(), l.contains("šedá"))).collect();
     assert_eq!(rows, [("Kopírovat sem | Ctrl+Shift+V", true), ("Přesunout sem", true), ("---", false), ("Zobrazit poličku", false), ("Vyprázdnit poličku", false)]);
 }
+
+/// The file of the shelf's is gone when another one takes its place. That one is nobody's: the undo
+/// that takes it back leaves the row where it is, as not there.
+#[test]
+fn another_file_in_its_place_does_not_take_the_row_along() {
+    let mut b = Bench::new("shelf-replaced");
+    let mine = b.w("a/1.txt", "moje");
+    b.w("x/1.txt", "cizí");
+    shelve(&mut b, &["a/1.txt"]);
+    transfer(HWND::default(), vec![b.p("x/1.txt")], b.p("a"), true, nothing_after());
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "cizí");
+    for _ in 0..2 {
+        b.undo();
+        assert_eq!((shelf::paths(), mine.exists(), b.p("x/1.txt").exists()), (vec![mine.clone()], false, true));
+        b.redo();
+        assert_eq!((shelf::paths(), mine.exists()), (vec![mine.clone()], true));
+    }
+    // What the new file goes through later the row goes through with it, and that taken back too.
+    rename(&mut b.app, &mine, "2.txt", |_, _, _, r| r.unwrap());
+    assert_eq!(names(), ["2.txt"]);
+    b.undo();
+    assert_eq!(names(), ["1.txt"]);
+    b.undo();
+    assert_eq!((shelf::paths(), b.p("x/1.txt").exists()), (vec![mine.clone()], true));
+    // Put there again it is that file.
+    b.redo();
+    shelve(&mut b, &["a/1.txt"]);
+    b.undo();
+    assert_eq!(shelf::paths(), [b.p("x/1.txt")]);
+}
+
+/// The same when its file was gone before: nothing is replaced then. Also inside a folder.
+#[test]
+fn another_file_where_none_was_any_more_does_not_take_the_row_along() {
+    let mut b = Bench::new("shelf-empty");
+    let mine = vec![b.w("a/1.txt", "moje"), b.w("a/S/in.txt", "moje")];
+    b.w("x/1.txt", "cizí");
+    b.w("x/S/in.txt", "cizí");
+    shelve(&mut b, &["a/1.txt", "a/S/in.txt"]);
+    std::fs::remove_file(&mine[0]).unwrap();
+    std::fs::remove_dir_all(b.p("a/S")).unwrap();
+    let before = b.tree();
+    transfer(HWND::default(), vec![b.p("x/1.txt"), b.p("x/S")], b.p("a"), true, nothing_after());
+    for _ in 0..2 {
+        assert_eq!((shelf::paths(), mine.iter().all(|p| p.exists())), (mine.clone(), true));
+        b.undo();
+        assert_eq!((shelf::paths(), b.tree()), (mine.clone(), before.clone()));
+        b.redo();
+    }
+}
+
+/// Both are on the shelf, and one goes over the other.
+#[test]
+fn one_of_the_shelf_replaces_another_one() {
+    let mut b = Bench::new("shelf-over");
+    b.w("a/1.txt", "one");
+    b.w("t/1.txt", "old");
+    shelve(&mut b, &["t/1.txt", "a/1.txt"]);
+    transfer(HWND::default(), vec![b.p("a/1.txt")], b.p("t"), true, nothing_after());
+    // The row that is left is the one whose file it is; the other one comes back as not there.
+    let after = (vec![b.p("t/1.txt")], vec!["a/".to_string(), "t/".into(), "t/1.txt=one".into()]);
+    assert_eq!((shelf::paths(), b.tree()), after);
+    for _ in 0..2 {
+        b.undo();
+        assert_eq!((shelf::paths(), b.p("t/1.txt").exists()), (vec![b.p("t/1.txt"), b.p("a/1.txt")], false));
+        b.redo();
+        assert_eq!((shelf::paths(), b.tree()), after);
+    }
+}
+
+/// The one that goes over the other was replaced itself before, where it lay then.
+#[test]
+fn one_of_the_shelf_that_was_replaced_replaces_another_one() {
+    for rows in [["t/1.txt", "x/1.txt"], ["x/1.txt", "t/1.txt"]] {
+        let mut b = Bench::new("shelf-over-twice");
+        for (f, text) in [("t/1.txt", "t"), ("x/1.txt", "x"), ("n/1.txt", "newer")] {
+            b.w(f, text);
+        }
+        shelve(&mut b, &rows);
+        transfer(HWND::default(), vec![b.p("n/1.txt")], b.p("x"), false, nothing_after());
+        transfer(HWND::default(), vec![b.p("x/1.txt")], b.p("t"), true, nothing_after());
+        for _ in 0..2 {
+            assert_eq!((shelf::paths(), b.p("x/1.txt").exists()), (vec![b.p("t/1.txt")], false), "{rows:?}");
+            b.undo();
+            assert_eq!((shelf::paths(), b.p("x/1.txt").exists()), (rows.map(|r| b.p(r)).to_vec(), true), "{rows:?}");
+            b.redo();
+        }
+        shelf::empty(&mut b.app);
+    }
+}
+
+/// A folder may be opened by its short name (`SLOKA-~1`); the engine reports long ones.
+#[test]
+fn a_short_name_is_the_same_file() {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    let mut b = Bench::new("shelf-short");
+    let p = b.w("dlouhé jméno složky/dlouhé jméno souboru.txt", "x");
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetShortPathNameW(PCWSTR(fsys::wide_os(&p).as_ptr()), Some(&mut buf)) } as usize;
+    let short = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+    if ops::same(&short, &p) {
+        return; // This disk makes none.
+    }
+    // The folder it is opened in has its real name too.
+    assert_eq!(crate::target::existing(&short.to_string_lossy(), &b.root), Some(p.clone()));
+    std::fs::create_dir(b.p("cil")).unwrap();
+    shelf::add(&mut b.app, vec![short.clone()], 1);
+    shelf::add(&mut b.app, vec![p.clone()], 1);
+    assert_eq!(shelf::paths(), [p]);
+    put(&mut b, "cil", true);
+    assert_eq!((shelf::count(), b.p("cil/dlouhé jméno souboru.txt").exists()), (0, true));
+}
+
+/// What lies in a folder that goes into the Bin too goes there with it.
+#[test]
+fn a_folder_and_a_file_in_it_go_into_the_bin_together() {
+    let mut b = Bench::new("shelf-nested");
+    b.w("a/S/in.txt", "in");
+    b.w("a/S/dalsi.txt", "dalsi");
+    let before = b.tree();
+    shelve(&mut b, &["a/S/in.txt", "a/S"]);
+    let r = std::sync::Arc::new(std::sync::Mutex::new(Report::default()));
+    let its = r.clone();
+    discard(HWND::default(), shelf::paths(), false, Box::new(move |_, r| *its.lock().unwrap() = r.clone()));
+    let r = r.lock().unwrap().clone();
+    assert!(r.facts.len() == 1 && r.failed.is_empty() && !r.unsure && !r.cancelled, "{r:?}");
+    assert_eq!((shelf::count(), b.tree()), (0, vec!["a/".to_string()]));
+    assert!(b.undo().starts_with("Vráceno: "));
+    assert_eq!((names(), b.tree()), (vec!["in.txt".into(), "S".into()], before));
+}
+
+/// A row was not found only because its drive said nothing then. Once it answers, the lists on screen
+/// ask again, the one beside before it is painted, and a hidden one when it is shown.
+#[test]
+fn a_drive_that_answers_gives_the_shelf_its_rows() {
+    let mut b = Bench::new("shelf-late");
+    b.w("a/1.txt", "one");
+    shelve(&mut b, &["a/1.txt"]);
+    let silent = |app: &mut App| {
+        let e = &mut app.tab_mut().entries[0];
+        (e.attrs, e.sized) = (0, true);
+        assert!(e.missing());
+    };
+    b.app.go(Loc::Shelf);
+    silent(&mut b.app);
+    crate::app::paths_answered(&mut b.app);
+    assert!(!b.app.tab().entries[0].missing());
+    // The folder is in use, the shelf beside it.
+    let dir = b.p("a");
+    b.app.go(Loc::Folder(dir.clone()));
+    crate::panes::open(&mut b.app, Loc::Shelf);
+    crate::panes::beside(&mut b.app, |a| a.reload(None)).unwrap();
+    crate::panes::beside(&mut b.app, silent);
+    crate::app::paths_answered(&mut b.app);
+    crate::panes::catch_up(&mut b.app);
+    assert_eq!((crate::panes::beside(&mut b.app, |a| (a.tab().loc == Loc::Shelf, a.tab().entries[0].missing())), b.app.tab().dir()), (Some((true, false)), dir));
+}

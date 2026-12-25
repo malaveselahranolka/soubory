@@ -3,7 +3,7 @@
 //! The UI thread keeps the list. It follows what fm moves and renames; what leaves with a move from
 //! the shelf or into the Recycle Bin is remembered, so that Ctrl+Z puts it back (`Shelf::follow`).
 //!
-//! `%LOCALAPPDATA%\fm\shelf.txt` has one path on a line. It is read once, when the process starts.
+//! `%LOCALAPPDATA%\fm\shelf.txt` has one path on a line, one that is no valid text by its units. It is read once, when the process starts.
 //! A second process (a window run as administrator) has a list of its own, and whoever writes last
 //! wins; only the list can suffer by that, never a file. The process of a picker, pictures, tests
 //! and `--dev-*` runs have no file at all (`--dev-shelf FILE` gives a run one).
@@ -15,6 +15,8 @@ use crate::tags::{at, binned};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering::SeqCst},
 };
@@ -41,8 +43,8 @@ struct Left {
     n: u64,
     /// Where it was then.
     home: PathBuf,
-    /// Where it is now. A folder whose items were merged into another one is nowhere: still `home`.
-    at: PathBuf,
+    /// Where it is now. A folder whose items were merged into another one is nowhere.
+    at: Option<PathBuf>,
 }
 
 #[derive(Default, Debug)]
@@ -53,6 +55,9 @@ struct Shelf {
     away: Vec<Left>,
     /// What an undo brought back leaves again with the redo. The next new operation ends that.
     again: HashSet<String>,
+    /// Items (by number) at whose place another file is since, the old one replaced or gone, and which
+    /// place that is.
+    over: HashMap<u64, String>,
 }
 
 /// The moves of an operation in their order, found by where they start.
@@ -88,10 +93,12 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 
 impl Shelf {
     /// Adds what is not there yet; how many. One added again has nothing to do any more with how it
-    /// left: no undo or redo takes it along.
+    /// left: no undo or redo takes it along. It is the file that is there now.
     fn put(&mut self, paths: &[PathBuf]) -> usize {
         let new = keys(paths);
-        self.away.retain(|l| !new.contains(&key(&l.home)) && !new.contains(&key(&l.at)));
+        self.away.retain(|l| !new.contains(&key(&l.home)) && !l.at.as_ref().is_some_and(|p| new.contains(&key(p))));
+        let items = &self.items;
+        self.over.retain(|n, _| !items.iter().any(|i| i.0 == *n && new.contains(&key(&i.1))));
         self.again.retain(|k| !new.contains(k));
         let mut has = keys(self.items.iter().map(|i| &i.1));
         let before = self.items.len();
@@ -113,7 +120,18 @@ impl Shelf {
         let gone = keys(paths);
         let stays = |p: &Path| gone.is_empty() || !p.ancestors().any(|d| gone.contains(&key(d)));
         self.items.retain(|i| stays(&i.1));
-        self.away.retain(|l| stays(&l.at));
+        self.away.retain(|l| stays(l.at.as_ref().unwrap_or(&l.home)));
+    }
+
+    /// An operation replaced these files, or moved others to where they were (`facts`), and has not been
+    /// followed yet.
+    fn lost(&mut self, facts: &[Fact], replaced: &[PathBuf]) {
+        let (lost, hops) = (keys(replaced), Hops::of(facts, &[]));
+        let came: HashMap<String, usize> = hops.list.iter().enumerate().rev().map(|(i, (_, b))| (key(b), i)).collect();
+        // Something came there, or a folder around it, and did not take the item away from there before.
+        let covered = |p: &Path| p.ancestors().any(|d| came.get(&key(d)).is_some_and(|&i| hops.next(p, 0).is_none_or(|(j, _)| j > i)));
+        let items = self.items.iter().map(|(n, p)| (*n, p)).chain(self.away.iter().filter_map(|l| Some((l.n, l.at.as_ref()?))));
+        self.over.extend(items.filter(|(_, p)| lost.contains(&key(p)) || covered(p)).map(|(n, p)| (n, key(p))));
     }
 
     /// `facts` came from moving `sent` off the shelf: what of them really went leaves it.
@@ -127,8 +145,8 @@ impl Shelf {
                 return true;
             }
             let to = match hops.next(p, 0) {
-                Some((j, tail)) => at(hops.list[j].1, tail),
-                None if merged.contains(&k) => p.clone(),
+                Some((j, tail)) => Some(at(hops.list[j].1, tail)),
+                None if merged.contains(&k) => None,
                 None => return true,
             };
             away.push(Left { n: *n, home: p.clone(), at: to });
@@ -138,8 +156,9 @@ impl Shelf {
 
     /// What an operation did. `back`: it was an undo (true) or a redo (false); `restored`: what Windows
     /// took out of the bin (from, to), which no facts say. Items go where fm moves them, with
-    /// three exceptions: into the bin they leave, a redo takes along what its undo brought back, and
-    /// what left comes back with the undo, or out of the bin, when it returns to its folder.
+    /// four exceptions: into the bin they leave, a redo takes along what its undo brought back, what
+    /// left comes back with the undo, or out of the bin, when it returns to its folder, and an undo
+    /// that takes away the file an item was replaced by leaves the item where it is, as not there.
     fn follow(&mut self, facts: &[Fact], restored: &[(PathBuf, PathBuf)], back: Option<bool>) {
         if back.is_none() && !facts.is_empty() {
             self.again.clear();
@@ -147,24 +166,30 @@ impl Shelf {
         let hops = Hops::of(facts, restored);
         let made = keys(facts.iter().filter_map(|f| if let Fact::NewDir(p) = f { Some(p) } else { None }));
         let unmade = keys(facts.iter().filter_map(|f| if let Fact::DirGone(p) = f { Some(p) } else { None }));
-        let items = std::mem::take(&mut self.items).into_iter().map(|(n, p)| (true, Left { n, home: p.clone(), at: p }));
+        let items = std::mem::take(&mut self.items).into_iter().map(|(n, p)| (true, Left { n, home: p.clone(), at: Some(p) }));
         let mut all: Vec<(bool, Left)> = items.chain(std::mem::take(&mut self.away).into_iter().map(|l| (false, l))).collect();
         for (on, l) in &mut all {
-            let nowhere = !*on && key(&l.at) == key(&l.home);
-            if nowhere {
+            let Some(mut here) = l.at.take() else {
                 if back.is_some() && made.contains(&key(&l.home)) {
                     *on = true;
+                    l.at = Some(l.home.clone());
                     self.again.insert(key(&l.home));
                 }
                 continue;
-            }
+            };
             let mut i = 0;
-            while let Some((j, tail)) = hops.next(&l.at, i) {
+            while let Some((j, tail)) = hops.next(&here, i) {
+                i = j + 1;
+                if back == Some(true) && self.over.get(&l.n).is_some_and(|p| *p == key(&here)) {
+                    // The row may have been that file's until now (below).
+                    *on |= key(&l.home) == key(&here);
+                    continue;
+                }
                 let ((from, to), now) = (hops.list[j], at(hops.list[j].1, tail));
                 if *on {
-                    let again = back == Some(false) && self.again.remove(&key(&l.at));
+                    let again = back == Some(false) && self.again.remove(&key(&here));
                     *on = !again && !binned(to);
-                    l.home = if *on { now.clone() } else { l.at.clone() };
+                    l.home = if *on { now.clone() } else { here.clone() };
                 } else if back == Some(true) || binned(from) {
                     // Of what moved, not of the item somewhere inside. It may have got another name,
                     // the old one being taken.
@@ -175,21 +200,27 @@ impl Shelf {
                         self.again.insert(key(&now));
                     }
                 }
-                l.at = now;
-                i = j + 1;
+                here = now;
             }
             // A folder fm had made and takes away again, and a merged one the redo merges again.
-            if *on && unmade.contains(&key(&l.at)) && (back == Some(true) || back == Some(false) && self.again.remove(&key(&l.at))) {
+            if *on && unmade.contains(&key(&here)) && (back == Some(true) || back == Some(false) && self.again.remove(&key(&here))) {
                 *on = false;
+            } else {
+                l.at = Some(here);
             }
         }
         all.sort_by_key(|x| x.1.n);
         let mut has = HashSet::new();
+        // (One that was replaced elsewhere, and has gone on since, is not covered here.)
+        let covered = |l: &Left| l.at.as_ref().is_some_and(|p| self.over.get(&l.n) == Some(&key(p)));
+        let theirs = keys(all.iter().filter(|(on, l)| *on && !covered(l)).filter_map(|x| x.1.at.as_ref()));
         for (on, l) in all {
-            if !on {
+            // Replaced by another item: the row is that one's as long as its file is there.
+            let under = covered(&l) && l.at.as_ref().is_some_and(|p| theirs.contains(&key(p)));
+            if !on || under {
                 self.away.push(l);
-            } else if has.insert(key(&l.at)) {
-                self.items.push((l.n, l.at));
+            } else if let Some(p) = l.at && has.insert(key(&p)) {
+                self.items.push((l.n, p));
             }
         }
     }
@@ -212,21 +243,36 @@ thread_local! {
     static SAY: RefCell<Option<&'static str>> = const { RefCell::new(None) };
 }
 
+/// Before a name that is no valid text, its UTF-16 units in hexadecimal digits.
+const UNITS: &str = "utf16:";
+
+fn units(hex: &[u8]) -> Option<PathBuf> {
+    let unit = |c: &[u8]| u16::from_str_radix(std::str::from_utf8(c).ok().filter(|c| c.len() == 4)?, 16).ok().filter(|u| *u != 0);
+    Some(OsString::from_wide(&hex.chunks(4).map(unit).collect::<Option<Vec<_>>>()?).into())
+}
+
 /// The paths in the file, and whether something in it was no path.
 fn parse(bytes: &[u8]) -> (Vec<PathBuf>, bool) {
     let mut bad = false;
     let lines = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes).split(|b| *b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).filter(|l| !l.is_empty());
     let paths = lines.filter_map(|l| {
-        let p = std::str::from_utf8(l).ok().filter(|s| !s.contains('\0')).map(PathBuf::from).filter(|p| p.is_absolute());
+        let p = match l.strip_prefix(UNITS.as_bytes()) {
+            Some(hex) => units(hex),
+            None => std::str::from_utf8(l).ok().filter(|s| !s.contains('\0')).map(PathBuf::from),
+        };
+        let p = p.filter(|p| p.is_absolute());
         bad |= p.is_none();
         p
     });
     (paths.collect(), bad)
 }
 
-/// A name that is not valid text cannot be written down: such an item is on the shelf until fm ends.
 fn text(items: &[(u64, PathBuf)]) -> String {
-    items.iter().filter_map(|i| i.1.to_str()).map(|p| format!("{p}\n")).collect()
+    let line = |p: &Path| match p.to_str() {
+        Some(p) => format!("{p}\n"),
+        None => format!("{UNITS}{}\n", p.as_os_str().encode_wide().map(|u| format!("{u:04x}")).collect::<String>()),
+    };
+    items.iter().map(|i| line(&i.1)).collect()
 }
 
 fn write(file: &Path, text: &str) -> std::io::Result<()> {
@@ -455,6 +501,12 @@ pub fn add_selection(app: &mut App) {
 /// Puts these on the shelf and says how it went; `asked`: how many things that was to be.
 pub fn add(app: &mut App, mut paths: Vec<PathBuf>, asked: usize) {
     paths.retain(|p| fits(p));
+    // What fm moves is told by its real name, never by a short one (`SLOKA-~1`).
+    if paths.iter().any(|p| p.to_string_lossy().contains('~')) {
+        let given = paths.clone();
+        let real = crate::bg::within(crate::shell::DRAG_WAIT, move || given.iter().map(|p| crate::shell::long_form(p)).collect());
+        paths = real.unwrap_or(paths);
+    }
     let (n, not) = (paths.len(), asked - paths.len());
     if n == 0 {
         return app.fail("Na poličku lze dát jen soubory a složky na disku.");
@@ -622,8 +674,14 @@ pub fn empty(app: &mut App) {
             s.items.clear();
             s.away.clear();
             s.again.clear();
+            s.over.clear();
         });
     }
+}
+
+/// An operation ended that may have put files where others were. Before anybody follows it.
+pub fn lost(done: &Report) {
+    SHELF.with_borrow_mut(|s| s.lost(&done.facts, &done.replaced));
 }
 
 /// An operation ended. `back` as in `Shelf::follow`.
@@ -691,6 +749,25 @@ mod tests {
         assert_eq!(on(&s), [r"D:\b", r"C:\ab", r"D:\b\sub\n.txt", r"C:\x\1"]);
         s.gone(&v(&[r"D:\b"]));
         assert_eq!(on(&s), [r"C:\ab", r"C:\x\1"]);
+    }
+
+    /// Items that make room for each other are not covered by what comes to their old places.
+    #[test]
+    fn a_swap_covers_nobody() {
+        let mut s = shelf(&[r"C:\x\0", r"C:\x\2", r"C:\y\a.txt"]);
+        let does = |s: &mut Shelf, facts: &[Fact], back| {
+            s.lost(facts, &[]);
+            s.follow(facts, &[], back);
+        };
+        does(&mut s, &[moved(r"C:\x\0", r"C:\x\1")], NEW);
+        does(&mut s, &[moved(r"C:\x\1", r"C:\x\t"), moved(r"C:\x\2", r"C:\x\1"), moved(r"C:\x\t", r"C:\x\2")], NEW);
+        does(&mut s, &[moved(r"C:\y\a.txt", r"C:\y\A.TXT")], NEW);
+        assert!(s.over.is_empty(), "{:?}", s.over);
+        assert_eq!(on(&s), [r"C:\x\2", r"C:\x\1", r"C:\y\A.TXT"]);
+        does(&mut s, &[moved(r"C:\y\A.TXT", r"C:\y\a.txt")], UNDO);
+        does(&mut s, &[moved(r"C:\x\2", r"C:\x\t"), moved(r"C:\x\1", r"C:\x\2"), moved(r"C:\x\t", r"C:\x\1")], UNDO);
+        does(&mut s, &[moved(r"C:\x\1", r"C:\x\0")], UNDO);
+        assert_eq!(on(&s), [r"C:\x\0", r"C:\x\2", r"C:\y\a.txt"]);
     }
 
     #[test]
@@ -803,6 +880,39 @@ mod tests {
         s.follow(&[moved(a, b)], &[], REDO);
         s.follow(&[moved(b, a)], &[], UNDO);
         assert!(on(&s).is_empty());
+    }
+
+    /// Moved back by hand, and then all of it taken back step by step.
+    #[test]
+    fn what_went_home_by_itself_still_belongs_to_its_undo() {
+        let (a, b) = (r"C:\a\1.txt", r"C:\t\1.txt");
+        let mut s = shelf(&[a]);
+        s.sent(&[moved(a, b)], &v(&[a]));
+        s.follow(&[moved(a, b)], &[], NEW);
+        s.follow(&[moved(b, a)], &[], NEW);
+        assert!(on(&s).is_empty());
+        s.follow(&[moved(a, b)], &[], UNDO);
+        s.follow(&[moved(b, a)], &[], UNDO);
+        assert_eq!(on(&s), [a]);
+        // A folder made at its place meanwhile is no way back.
+        let mut s = shelf(&[a]);
+        s.sent(&[moved(a, b)], &v(&[a]));
+        s.follow(&[moved(a, b)], &[], NEW);
+        s.follow(&[moved(b, a)], &[], NEW);
+        s.follow(&[Fact::NewDir(a.into())], &[], REDO);
+        assert!(on(&s).is_empty());
+    }
+
+    /// Two names that differ only in what is no valid text, and their folder.
+    #[test]
+    fn a_name_that_is_no_valid_text_is_written_down_whole() {
+        let odd = |half: u16| PathBuf::from(std::ffi::OsString::from_wide(&r"C:\Žlutá\🙂 a".encode_utf16().chain([half, 0x2E, 0x74]).collect::<Vec<_>>()));
+        let mut s = Shelf::default();
+        let all = [odd(0xD83D), r"C:\x\b.txt".into(), odd(0xDC00), odd(0xD83D).join("in.txt")];
+        assert_eq!(s.put(&all), 4);
+        assert_eq!(parse(text(&s.items).as_bytes()), (all.to_vec(), false));
+        // An older fm calls such a line damaged and keeps the rest.
+        assert_eq!(parse(b"utf16:0043zz\nutf16:\nutf16:0041\nC:\\b\n"), (v(&[r"C:\b"]), true));
     }
 
     #[test]

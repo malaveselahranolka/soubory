@@ -397,26 +397,27 @@ pub fn properties(app: &mut App) {
         0 => places::place_properties(app, &app.tab().loc),
         1 => show_properties(app.hwnd, &paths[0]),
         asked => {
-            let told = crate::bg::reply(app, move |app, used| {
-                note_missing(app, used, asked);
+            let told = crate::bg::reply(app, move |app, (used, away)| {
+                note_missing(app, used, asked, away);
             });
             host::run(move |hwnd| {
                 let found = ids(&paths);
                 if let Some(d) = found.data_object(hwnd) {
                     let _ = unsafe { SHMultiFileProperties(&d, 0) };
             }
-                told.send(found.count());
+                told.send((found.count(), found.away()));
             });
         }
     }
 }
 
-/// Says when some of the selected items are gone (the rest was used).
-fn note_missing(app: &mut App, used: usize, asked: usize) {
+/// Says when some of the selected items are gone (the rest was used), or `away`: cannot be reached.
+fn note_missing(app: &mut App, used: usize, asked: usize, away: Option<u32>) {
+    let why = away.map(|c| ops::reason(HRESULT::from_win32(c)));
     if used == 0 {
-        app.fail("Vybrané položky tu už nejsou.");
+        app.fail(&why.map_or("Vybrané položky tu už nejsou.".into(), |w| format!("Vybrané položky nejde přečíst: {w}.")));
     } else if used < asked {
-        app.fail(&format!("Použito {} z {asked}, ostatní tu už nejsou.", ops::items(used)));
+        app.fail(&format!("Použito {} z {asked}, ostatní {}.", ops::items(used), why.map_or("tu už nejsou".into(), |w| format!("nejde přečíst: {w}"))));
     }
 }
 
@@ -565,7 +566,7 @@ pub fn tags_changed(app: &mut App) {
     crate::win::for_each_other_app(me, refresh);
 }
 
-/// How long a drag waits for its disk before it is given up.
+/// How long a drag waits for its disk before it is given up. (In tests longer, as `fsys::HUNG_AFTER`.)
 pub(crate) const DRAG_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 20 } else { 2 });
 
 /// Drag the selection out (to Explorer, a browser, the desktop…) with the shell's own data object.
@@ -593,7 +594,7 @@ fn files_to_drag(app: &mut App, p: Vec<PathBuf>) -> Option<IDataObject> {
     let asked = p.len();
     match crate::bg::within(DRAG_WAIT, move || ids(&p).lists()) {
         Some(found) => {
-            note_missing(app, found.count(), asked);
+            note_missing(app, found.count(), asked, found.away);
             found.data_object(app.hwnd)
         }
         None => {

@@ -310,11 +310,21 @@ pub fn binned(p: &Path) -> bool {
     bin_part(p).is_some()
 }
 
-/// Whether Windows itself has this bin: it is at the root of a disk or on a server. Asks the disk (on
-/// a worker) when the path does not tell.
+/// Whether Windows itself has this bin: it is at the root of a disk, or on a server in a folder of the
+/// user's that is kept there. Asks the disk (on a worker) when the path does not tell.
 pub fn real_bin(p: &Path) -> bool {
-    let root = |dir: PathBuf| crate::shell::ops::disk_root(&dir).is_some_and(|r| crate::shell::ops::same(&r, &dir));
-    bin_part(p).is_some_and(|n| n == 2 || crate::fsys::is_remote(p) || root(p.components().take(n).collect()))
+    use windows::Win32::UI::Shell::*;
+    let ids = [FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Music, FOLDERID_Videos, FOLDERID_Contacts, FOLDERID_Favorites, FOLDERID_Links, FOLDERID_SavedGames, FOLDERID_SavedSearches, FOLDERID_RoamingAppData, FOLDERID_StartMenu];
+    is_real(p, || ids.iter().filter_map(crate::fsys::known_place).collect())
+}
+
+/// Any other bin on a server may be the backup of an old disk or belong to another computer. One taken
+/// for a backup by mistake loses nothing: its items go back to their places in it, with their notes.
+fn is_real(p: &Path, users: impl FnOnce() -> Vec<PathBuf>) -> bool {
+    let Some(n) = bin_part(p) else { return false };
+    let dir: PathBuf = p.components().take(n).collect();
+    let same = |d: &PathBuf| crate::shell::ops::same(d, &dir);
+    if crate::fsys::is_remote(p) { users().iter().any(same) } else { n == 2 || crate::shell::ops::disk_root(&dir).as_ref().is_some_and(same) }
 }
 
 /// The deleted item (`$R…`) that `p` is or is inside of, by the path alone. The bin of a disk without
@@ -361,8 +371,13 @@ mod tests {
 
     #[test]
     fn a_copy_of_a_bin_is_not_the_bin_of_windows() {
-        for p in [r"C:\$Recycle.Bin\S-1-5-21-1\$RABC", r"Q:\$RECYCLE.BIN\$RABC\in.txt", r"\\server\lide\jana\Dokumenty\$RECYCLE.BIN\$RABC"] {
-            assert!(real_bin(Path::new(p)), "{p}");
+        let real = |p: &str| is_real(Path::new(p), || vec![r"\\server\lide\jana\Dokumenty".into(), r"\\server\jana$\".into()]);
+        for p in [r"C:\$Recycle.Bin\S-1-5-21-1\$RABC", r"Q:\$RECYCLE.BIN\$RABC\in.txt", r"\\Server\lide\Jana\Dokumenty\$RECYCLE.BIN\$RABC", r"\\server\jana$\$RECYCLE.BIN\$RABC"] {
+            assert!(real(p), "{p}");
+        }
+        // Of an old disk, of a disk another computer shares, and in a folder of the user's there.
+        for p in [r"\\nas\zaloha\stary\$RECYCLE.BIN\S-1-5-21-9\$RABC.doc", r"\\pc\d\$RECYCLE.BIN\S-1-5-21-9\$RABC.doc", r"\\server\lide\jana\Dokumenty\stary disk\$RECYCLE.BIN\$RABC"] {
+            assert!(!real(p) && !real_bin(Path::new(p)), "{p}");
         }
         let copy = std::env::temp_dir().join(r"$RECYCLE.BIN\S-1-5-21-1\$RABC");
         assert_eq!((binned(&copy), real_bin(&copy), real_bin(Path::new(r"C:\x"))), (true, false, false));

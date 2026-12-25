@@ -1137,24 +1137,28 @@ pub(crate) fn follow_drives_in(a: &mut App, left: impl Fn(&Path) -> bool) {
 fn drives_ready() {
     follow_drives(crate::fsys::gone);
     crate::removal::sync();
+    answered();
+}
+
+/// Drives or shares that kept someone waiting answered, or failed after all.
+fn answered() {
     for_each_app(crate::app::roots_answered);
+    if crate::fsys::owed() {
+        known(crate::fsys::KNOWN_ITEMS);
+    }
 }
 
 /// WM_APP_KNOWN: names, free space or a drive that kept everyone waiting.
 fn known(what: usize) {
+    if what == crate::fsys::KNOWN_ANSWER {
+        return answered();
+    }
     for_each_app(|a| match what {
         crate::fsys::KNOWN_SPACE => {
             crate::sidebar::refresh_usage(&mut a.side_rows);
             crate::facts::follow(a);
         }
-        crate::fsys::KNOWN_ANSWER => crate::app::roots_answered(a),
-        crate::fsys::KNOWN_ITEMS => {
-            a.tabs.iter_mut().filter(|t| t.loc.lists_paths()).for_each(|t| t.stale = true);
-            if a.tab().loc.lists_paths() && !a.busy() {
-                a.reload(None);
-            }
-            a.invalidate();
-        }
+        crate::fsys::KNOWN_ITEMS => crate::app::paths_answered(a),
         _ => {
             crate::sidebar::rebuild(a);
             set_title(a);

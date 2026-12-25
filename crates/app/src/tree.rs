@@ -205,6 +205,7 @@ fn why(e: &std::io::Error) -> &'static str {
     match e.raw_os_error() {
         Some(5) => "Bez přístupu",
         Some(2 | 3) => "Už tu není",
+        Some(15) => "Není připojeno",
         Some(21) => "Není připraveno",
         Some(1460) => SILENT,
         Some(crate::placebar::LOCKED) => "Zamčeno",

@@ -925,6 +925,9 @@ impl App {
         if let Some(p) = self.tab().loc.folder() {
             fsys::retry(p);
         }
+        if self.tab().loc.lists_paths() {
+            self.tab().entries.iter().filter_map(|e| e.full.as_ref()).for_each(|p| fsys::retry(p));
+        }
         crate::usage::ask_again(self);
         fsys::recheck_names();
         crate::views::refresh_columns(self);
@@ -2015,6 +2018,15 @@ pub fn roots_answered(app: &mut App) {
     app.invalidate();
 }
 
+/// Items in the lists of paths are known better now: these list again, hidden ones when they are shown.
+pub fn paths_answered(app: &mut App) {
+    app.tabs.iter_mut().filter(|t| t.loc.lists_paths()).for_each(|t| t.stale = true);
+    if app.tab().loc.lists_paths() && !app.busy() {
+        app.reload(None);
+    }
+    app.invalidate();
+}
+
 const ONLY_LIST: &str = "Duplicity se zobrazují jen jako seznam.";
 
 const SLOW: &str = "Síťová místa a zařízení mohou chvíli trvat.";
@@ -2050,6 +2062,7 @@ pub fn describe_io(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(5) => "K této složce nemáte přístup.".into(),
         Some(2) | Some(3) => "Složka neexistuje nebo byla přesunuta.".into(),
+        Some(15) => "Jednotka není připojená.".into(),
         Some(21) => "Zařízení není připravené.".into(),
         Some(53) | Some(67) => "Síťové umístění není dostupné.".into(),
         Some(crate::placebar::LOCKED) => "Jednotku zamkl nástroj BitLocker.".into(),
