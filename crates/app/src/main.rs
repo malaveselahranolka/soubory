@@ -34,6 +34,7 @@ mod helper;
 mod highlight;
 mod guard;
 mod history;
+mod home;
 mod facts;
 mod fileicons;
 mod icons;

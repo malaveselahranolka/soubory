@@ -689,6 +689,7 @@ impl App {
         match (vk, ctrl, shift, alt) {
             (VK_LEFT, false, _, true) | (VK_BROWSER_BACK, ..) => self.back(),
             (VK_RIGHT, false, _, true) | (VK_BROWSER_FORWARD, ..) => self.forward(),
+            (VK_HOME, false, _, true) | (VK_BROWSER_HOME, ..) => self.go(Loc::Home),
             // Finder's Ctrl+[ and Ctrl+], where the keyboard has such keys.
             (VK_OEM_4, true, false, false) if keys::types(vk, '[') => self.back(),
             (VK_OEM_6, true, false, false) if keys::types(vk, ']') => self.forward(),

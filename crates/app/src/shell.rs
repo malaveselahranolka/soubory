@@ -706,10 +706,19 @@ fn link_data(lnk: &Path, find: bool) -> Option<(PathBuf, u32)> {
 
 // ---- Recents -------------------------------------------------------------------------------------------------
 
+/// Where Windows keeps the shortcuts to them. Debug builds: `FM_FAKE_RECENT=DIR`.
+fn recent_dir() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(d) = std::env::var_os("FM_FAKE_RECENT") {
+        return Some(d.into());
+    }
+    fsys::known_place(&FOLDERID_Recent)
+}
+
 /// Recently opened files from Windows' Recent folder, newest first. Folders are left out (Finder).
 /// Reads shortcuts and asks every drive they point to: on a worker.
 pub fn recent_items(limit: usize) -> Vec<Entry> {
-    let Some(dir) = fsys::known_folder(&FOLDERID_Recent) else {
+    let Some(dir) = recent_dir() else {
         return Vec::new();
     };
     let mut links: Vec<(u64, PathBuf)> = fsys::list_dir(&dir, true)

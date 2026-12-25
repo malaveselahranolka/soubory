@@ -303,7 +303,7 @@ fn share(s: &str) -> bool {
 /// have these rows hidden or call them otherwise.
 fn alias(s: &str) -> Option<&'static str> {
     Some(match fm_fs::fold(s).as_str() {
-        "domu" | "home" => "shell:Profile",
+        "home" => "shell:Profile",
         "desktop" => "shell:Desktop",
         "documents" => "shell:Personal",
         "downloads" => "shell:Downloads",
@@ -322,6 +322,9 @@ fn alias(s: &str) -> Option<&'static str> {
 /// The places fm shows under their own names.
 fn named(s: &str) -> Option<Loc> {
     let s = fm_fs::fold(s);
+    if s == "domu" {
+        return Some(Loc::Home);
+    }
     if s == "kos" {
         return crate::shellns::recycle_bin();
     }
@@ -439,6 +442,7 @@ mod tests {
         com();
         assert_eq!(resolve("tento počítač", None), place(Loc::Computer));
         assert_eq!(resolve("Nedávné", None), place(Loc::Recents));
+        assert_eq!(resolve("Domů", None), place(Loc::Home));
         assert!(matches!(resolve("koš", None), Found::Place(Target::Open { loc: Loc::Shell { id, .. }, .. }) if crate::shellns::is_recycle_bin(&id)));
         assert!(matches!(resolve("shell:Downloads", None), Found::Place(Target::Open { loc: Loc::Folder(_), .. })));
         assert!(matches!(resolve("::{645FF040-5081-101B-9F08-00AA002F954E}", None), Found::Place(Target::Open { loc: Loc::Shell { .. }, .. })));
@@ -446,7 +450,7 @@ mod tests {
         assert!(matches!(resolve("::{26EE0668-A00A-44D7-9371-BEB064C98683}", None), Found::Place(Target::Explorer(a)) if a.contains("26EE0668")));
         let folder = |id| place(Loc::Folder(crate::fsys::known_folder(id).unwrap()));
         use windows::Win32::UI::Shell::*;
-        for (names, id) in [(["Hudba", "music"], &FOLDERID_Music), (["obrázky", "Pictures"], &FOLDERID_Pictures), (["Videa", "Videos"], &FOLDERID_Videos), (["Dokumenty", "Documents"], &FOLDERID_Documents), (["Plocha", "Desktop"], &FOLDERID_Desktop), (["Domů", "Home"], &FOLDERID_Profile)] {
+        for (names, id) in [(["Hudba", "music"], &FOLDERID_Music), (["obrázky", "Pictures"], &FOLDERID_Pictures), (["Videa", "Videos"], &FOLDERID_Videos), (["Dokumenty", "Documents"], &FOLDERID_Documents), (["Plocha", "Desktop"], &FOLDERID_Desktop), (["Home", "Domovská složka"], &FOLDERID_Profile)] {
             for n in names {
                 assert_eq!(resolve(n, None), folder(id), "{n}");
             }

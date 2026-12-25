@@ -282,6 +282,9 @@ pub fn item_menu(app: &mut App, pt: POINT) {
     if let (1, Some(loc)) = (app.tab().sel.count(), app.tab().sel.first().filter(|&i| app.tab().bin_row(i)).and_then(|i| app.tab().usage_of(i))) {
         return place_menu(app, loc, false, Some(0), pt);
     }
+    if let Some(k) = crate::home::side_row(app) {
+        return sidebar_menu(app, k, pt);
+    }
     let Some(sel) = crate::shellns::selection(app) else { return };
     let shift = unsafe { GetKeyState(0x10) } < 0;
     let t = app.tab();

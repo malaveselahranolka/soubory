@@ -159,6 +159,17 @@ pub(crate) fn free_drive(n: usize) -> PathBuf {
     ["J:\\", "K:\\", "L:\\", "M:\\", "N:\\", "P:\\", "T:\\", "U:\\", "W:\\"].iter().map(PathBuf::from).filter(|p| gone(p)).nth(n).unwrap()
 }
 
+/// The drive of `p` has kept a reader waiting for a minute, or answers.
+#[cfg(test)]
+pub(crate) fn hangs(p: &Path, on: bool) {
+    let key = root_key(p).unwrap();
+    if on {
+        dir_tracker().map.lock().unwrap().insert(key, vec![(u64::MAX, Instant::now() - Duration::from_secs(60))]);
+    } else {
+        dir_tracker().forget(&key);
+    }
+}
+
 /// The device itself failed (not ready, CRC, gone, I/O error…), as opposed to an answer about the
 /// folder (no access, not found) that only came late because a disk had to spin up.
 fn device_error(e: &std::io::Error) -> bool {
@@ -294,7 +305,7 @@ fn see(p: &Path) -> Seen {
 }
 
 /// An item of which only the path is known.
-fn bare_entry(p: &Path) -> Entry {
+pub(crate) fn bare_entry(p: &Path) -> Entry {
     Entry {
         name: p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned()),
         is_dir: false,

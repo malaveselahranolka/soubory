@@ -251,11 +251,12 @@ fn rename_drive(app: &mut App, root: &Path) {
 /// "Odebrat z nedávných": the selected files leave the list; the files stay.
 pub fn forget_recent(app: &mut App) {
     let paths = app.tab().selected_paths();
-    let Some(dir) = fsys::known_place(&FOLDERID_Recent) else { return };
+    let Some(dir) = recent_dir() else { return };
     crate::bg::run(
         app,
         move || forget_in(&dir, &paths),
         |app, _| {
+            crate::home::look(app);
             crate::panes::showing(app, &Loc::Recents, |app| app.reload(None));
         },
     );
@@ -283,6 +284,7 @@ fn clear_recent(app: &mut App) {
         app,
         || unsafe { SHAddToRecentDocs(SHARD_PIDL.0 as u32, None) },
         |app, ()| {
+            crate::home::look(app);
             crate::panes::showing(app, &Loc::Recents, |app| app.reload(None));
         },
     );

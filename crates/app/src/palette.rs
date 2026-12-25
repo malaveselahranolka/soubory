@@ -146,8 +146,10 @@ fn items(app: &App) -> Vec<Item> {
     if crate::shell::can_tag(app) {
         v.extend(crate::theme::TAGS.iter().enumerate().map(|(i, t)| Item { label: format!("Přidat nebo odebrat štítek: {}", t.1), keys: "", act: Act::Tag(i) }));
     }
+    v.push(Item { label: format!("Přejít: {}", Loc::Home.title()), keys: "Alt+Home", act: Act::Go(Loc::Home) });
     for r in app.side_rows.iter().filter(|r| !crate::tree::grown(r)) {
         match r {
+            crate::sidebar::Row::Item { loc: Loc::Home, .. } => {}
             crate::sidebar::Row::Item { label, loc, .. } => {
                 v.push(Item { label: format!("Přejít: {label}"), keys: "", act: Act::Go(loc.clone()) })
             }

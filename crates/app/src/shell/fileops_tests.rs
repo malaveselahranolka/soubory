@@ -1279,6 +1279,54 @@ fn door_item_menu() {
     }
 }
 
+/// „Domů“ as it lists itself, with folders of the bench as favourites, two of its files as the
+/// recent ones and a drive: whatever is selected and whoever asks, nothing on it changes.
+#[test]
+fn doors_of_the_home_page() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let (mut b, _) = doors_bench("home");
+    b.app = crate::home::tests::page(&[b.p("sub"), b.p("one")], &[b.p("one/a.txt"), b.p("two/b.jpg")]);
+    let dst = b.p("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    crate::panes::open(&mut b.app, Loc::Folder(dst));
+    let before = b.tree();
+    type Door = fn(&mut App);
+    let doors: [(&str, Door); 13] = [
+        ("Delete", |a| assert!(a.key(VK_DELETE, false, false, false))),
+        ("Shift+Delete", |a| assert!(a.key(VK_DELETE, false, true, false))),
+        ("Ctrl+X", |a| assert!(a.key(VK_X, true, false, false))),
+        ("F2", |a| assert!(a.key(VK_F2, false, false, false))),
+        ("Ctrl+Shift+M", |a| assert!(a.key(VK_M, true, true, false))),
+        ("batch rename", crate::batch::open),
+        ("new folder with the selection", new_folder_with_selection),
+        ("ZIP", crate::archive::pack),
+        ("move across", |a| crate::panes::send(a, true)),
+        ("the menu's shortcut", |a| assert!(own_verb(a, "link", &a.tab().selected_paths()))),
+        ("turn left", |a| assert!(own_verb(a, "rotate270", &a.tab().selected_paths()))),
+        ("turn right", |a| assert!(own_verb(a, "rotate90", &a.tab().selected_paths()))),
+        ("cut", |a| verb_on_selection(a, "cut")),
+    ];
+    let (file, any) = (DROPEFFECT_COPY | DROPEFFECT_LINK, DROPEFFECT_LINK);
+    for (picked, drag) in [(&["sub"][..], any), (&["Data (Q:)"], any), (&["a.txt"], file), (&FILES, file), (&["sub", "one"], any), (&["sub", "Data (Q:)", "a.txt"], any)] {
+        for (name, door) in doors {
+            b.pick(picked);
+            door(&mut b.app);
+            assert_eq!(b.note(), Loc::Home.refusal().unwrap(), "{name} {picked:?}");
+        }
+        // A folder of its own to work in it has none.
+        for door in [duplicate as Door, new_folder, |a| assert!(a.key(VK_D, true, false, false))] {
+            b.pick(picked);
+            door(&mut b.app);
+            assert_eq!(b.note(), "Tady nelze vytvořit složku.", "{picked:?}");
+        }
+        b.pick(picked);
+        assert_eq!(crate::shell::drag_effects(&b.app), drag, "{picked:?}");
+        // A drive goes to no command for files, alone or among them.
+        assert_eq!(crate::shellns::selected_files(&b.app).is_some(), !picked.contains(&"Data (Q:)"), "{picked:?}");
+        assert_eq!((b.tree(), crate::undo::next(true), b.app.batch.is_none(), crate::win::renaming(&b.app)), (before.clone(), None, true, false), "{picked:?}");
+    }
+}
+
 /// A new file comes whole and under a free name, and what is there stays.
 #[test]
 fn a_new_file_never_takes_the_place_of_another() {
