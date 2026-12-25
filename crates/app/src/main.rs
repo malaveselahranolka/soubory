@@ -56,6 +56,7 @@ mod paint;
 mod panes;
 mod pdf;
 mod pdfmerge;
+#[allow(dead_code)] // An icon nobody draws yet.
 mod phosphor;
 mod placebar;
 mod pick;

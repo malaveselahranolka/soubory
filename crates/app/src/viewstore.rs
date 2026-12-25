@@ -403,6 +403,7 @@ pub fn record(app: &App) {
 /// Folders are somewhere else now (follow.rs) and are shown there as they were; one they were merged into
 /// is shown as it was itself. A picker does not save it.
 pub fn moved(ways: &crate::follow::Ways, save: bool) {
+    let window = crate::win::windows().first().copied();
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         let to = |k: &String| ways.to(Path::new(k)).filter(|t| !t.1).map(|(p, _)| (k.clone(), p.to_string_lossy().to_lowercase()));
@@ -410,12 +411,16 @@ pub fn moved(ways: &crate::follow::Ways, save: bool) {
         let looks: Vec<_> = hits.into_iter().filter_map(|(a, b)| Some((b, s.places.remove(&a)?))).collect();
         s.changed |= save && !looks.is_empty();
         if s.changed
-            && let Some(&h) = crate::win::windows().first()
+            && let Some(h) = window
         {
             later(h);
         }
         s.places.extend(looks);
     });
+    // Nobody has a timer for it any more.
+    if window.is_none() {
+        flush(HWND::default());
+    }
 }
 
 fn later(hwnd: HWND) {
@@ -537,6 +542,22 @@ mod tests {
         assert_eq!(Look::read("tiles|1e9|colour|desc|x|?|name:0,hue:3,size:9e9"), Some(Look { view: View::Tiles, icon: 256.0, asc: false, cols: vec![(SortKey::Name, 0.0), (SortKey::Size, 1200.0)], ..Look::default() }));
         assert_eq!(Look::read("list|NaN|name|asc|none||size:90"), Some(Look::default()), "the name is always there, first");
         assert_eq!(Look::read("list|64"), None);
+    }
+
+    /// Nobody's timer writes it once the last window is closed.
+    #[test]
+    fn a_folder_moved_without_a_window_is_written_at_once() {
+        let f = std::env::temp_dir().join(format!("fm-views-{}.txt", std::process::id()));
+        STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.file = Some(f.clone());
+            s.set(r"x:\a".into(), Look { view: View::Tiles, ..Look::default() });
+            s.changed = false;
+        });
+        moved(&crate::follow::Ways::of(&[crate::shell::ops::Fact::Moved(r"X:\a".into(), r"Y:\b".into())]), true);
+        let text = std::fs::read_to_string(&f).unwrap_or_default();
+        assert!(text.contains(r"y:\b") && !text.contains(r"x:\a"), "{text}");
+        std::fs::remove_file(&f).unwrap();
     }
 
     #[test]

@@ -20,6 +20,12 @@ pub const LAST: &str = "last";
 
 type Place = ([i32; 4], bool);
 
+#[cfg(test)]
+thread_local! {
+    /// This thread's test has a file of its own.
+    static FILE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
 thread_local! {
     static LIVE: Cell<bool> = const { Cell::new(false) };
     static WRITTEN: RefCell<String> = const { RefCell::new(String::new()) };
@@ -165,6 +171,10 @@ fn read_text(text: &str) -> Session {
 /// `--dev-session <file>`: a test run with a session of its own, started with „Poslední otevřené
 /// karty“ on. Any other test run has none.
 fn file() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(f) = FILE.with(|f| f.borrow().clone()) {
+        return Some(f);
+    }
     let dev = std::env::args().skip_while(|a| a != "--dev-session").nth(1);
     match dev {
         Some(f) => Some(f.into()),
@@ -210,6 +220,22 @@ pub fn closing(app: &App) {
     }
 }
 
+/// Folders are somewhere else now (follow.rs), and no window writes the file: the tabs kept in it are led
+/// there as if they were open.
+pub fn follow(ways: &crate::follow::Ways) {
+    let Some(file) = file().filter(|_| !LIVE.with(|l| l.get())) else { return };
+    let Ok(was) = std::fs::read_to_string(&file) else { return };
+    let mut s = read_text(&was);
+    let mut any = false;
+    for k in s.windows.iter_mut().flat_map(|w| &mut w.tabs) {
+        any |= ways.loc(&mut k.loc);
+        k.left = k.left.take().map(|p| ways.path(&p).unwrap_or(p));
+    }
+    if any {
+        write(&file, write_text(&s));
+    }
+}
+
 /// The process ends (`open`: with its windows still open, Windows is shutting down).
 pub fn end(open: bool) {
     save(open);
@@ -238,7 +264,10 @@ fn save(open: bool) {
         }
         LIVE.with(|l| l.set(true));
     }
-    let text = write_text(&s);
+    write(&file, write_text(&s));
+}
+
+fn write(file: &Path, text: String) {
     if WRITTEN.with(|w| w.replace(text.clone())) == text {
         return;
     }
@@ -246,7 +275,7 @@ fn save(open: bool) {
         let _ = std::fs::create_dir_all(d);
     }
     let tmp = file.with_extension("tmp");
-    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, &file).is_err() {
+    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, file).is_err() {
         WRITTEN.with(|w| w.borrow_mut().clear());
     }
 }
@@ -355,6 +384,29 @@ mod tests {
     #[test]
     fn places_to_come_are_not_opened() {
         assert_eq!(["duplicates\tX:\\a", "shelf", "home"].map(place_of), [None, Some(Loc::Shelf), Some(Loc::Home)]);
+    }
+
+    /// The last window was closed while fm still moved the folder it stood in: next time the tab opens where
+    /// the folder is then.
+    #[test]
+    fn a_folder_moved_after_the_last_window_closed_is_found_again() {
+        use crate::shell::ops::Fact;
+        let f = std::env::temp_dir().join(format!("fm-session-{}.txt", std::process::id()));
+        FILE.with(|x| *x.borrow_mut() = Some(f.clone()));
+        let at = |p: &str| {
+            let loc = |n: &str| Loc::Folder(format!(r"{p}\{n}").into());
+            let search = Loc::Search { text: "x".into(), scope: Some(p.into()) };
+            let tabs = vec![Kept { left: Some(p.into()), ..kept(loc("in")) }, kept(search), kept(Loc::Folder(r"X:\jiná".into()))];
+            write_text(&Session { open: false, windows: vec![Window { place: None, cur: 1, tabs }] })
+        };
+        std::fs::write(&f, at(r"X:\projekt")).unwrap();
+        crate::follow::done(None, &[Fact::Moved(r"X:\projekt".into(), r"Y:\projekt".into())]);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), at(r"Y:\projekt"));
+        // As long as there are windows it is written from them.
+        LIVE.with(|l| l.set(true));
+        crate::follow::done(None, &[Fact::Moved(r"Y:\projekt".into(), r"Z:\projekt".into())]);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), at(r"Y:\projekt"));
+        std::fs::remove_file(&f).unwrap();
     }
 
     fn kept(loc: Loc) -> Kept {

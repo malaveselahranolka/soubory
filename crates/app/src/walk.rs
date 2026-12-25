@@ -46,12 +46,12 @@ pub fn run(root: &Path, q: &Query, hidden: bool, token: &CancelToken, mut send: 
     'walk: while let Some(dir) = queue.pop_front() {
         let part = dir.strip_prefix(root).ok().and_then(|r| r.components().next());
         p.at = part.map_or_else(|| fsys::display_name(root), |c| c.as_os_str().to_string_lossy().into_owned());
-        let entries = match fsys::list_dir(&dir, hidden) {
-            Ok(v) => v,
-            Err(_) => {
-                p.failed += 1;
-                continue;
-            }
+        let hold = crate::preview::reading([&*dir]);
+        let entries = fsys::list_dir(&dir, hidden);
+        drop(hold);
+        let Ok(entries) = entries else {
+            p.failed += 1;
+            continue;
         };
         p.dirs += 1;
         // A folder that is only in the cloud would be fetched by listing it.
@@ -73,6 +73,7 @@ pub fn run(root: &Path, q: &Query, hidden: bool, token: &CancelToken, mut send: 
             if !q.matches(&e.name, || path.to_string_lossy().into_owned(), e.attrs, e.size, e.modified as i64) {
                 continue;
             }
+            let _hold = (!q.content().is_empty() && !e.is_dir).then(|| crate::preview::reading([&*path]));
             match reader.look(&path, &e) {
                 Look::Yes => {}
                 Look::No => {
@@ -134,6 +135,14 @@ mod tests {
             true
         });
         (names, last)
+    }
+
+    #[test]
+    fn a_folder_that_is_being_renamed_is_waited_for() {
+        let t = Tree::new("waits");
+        t.file(r"a\b\f.txt", b"x");
+        let root = t.0.clone();
+        crate::preview::hold::tests::waits(&t.0.join("a"), move || assert_eq!(walk(&root, "f").0, [r"a\b\f.txt"]));
     }
 
     #[test]
