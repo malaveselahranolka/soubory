@@ -11,6 +11,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use crate::links;
 use windows::{
     Win32::{
         Foundation::*,
@@ -63,7 +64,7 @@ pub(crate) fn maybe_fake_hang(p: &Path) {
     let Some(val) = std::env::var_os("FM_FAKE_HANG") else {
         return;
     };
-    let Some(target) = root_key(p) else {
+    let Some(target) = links::key(p) else {
         return;
     };
     let val = val.to_string_lossy();
@@ -92,7 +93,7 @@ pub(crate) fn maybe_fake_hang(p: &Path) {
 fn fake_dead(p: &Path) -> bool {
     let hit = std::env::var("FM_FAKE_DEAD")
         .ok()
-        .zip(root_key(p))
+        .zip(links::key(p))
         .is_some_and(|(v, k)| k.len() == 3 && k[..2].eq_ignore_ascii_case(v.trim()));
     if hit {
         std::thread::sleep(Duration::from_secs(5));
@@ -112,12 +113,12 @@ fn is_dead(key: &str) -> bool {
 
 /// Its drive stalled and then failed a moment ago.
 pub fn dead(p: &Path) -> bool {
-    root_key(p).is_some_and(|k| is_dead(&k))
+    links::key(p).is_some_and(|k| is_dead(&k))
 }
 
 /// The user asks for `p` again: its drive gets another try, however it failed last time.
 pub fn retry(p: &Path) {
-    if let Some(k) = root_key(p) {
+    if let Some(k) = links::key(p) {
         DEAD.lock().unwrap().retain(|d| d.0 != k);
     }
 }
@@ -130,7 +131,7 @@ fn device_error(e: &std::io::Error) -> bool {
 
 /// False for network drives: no drive event would clear them, so they keep failing per call.
 fn mark_dead(p: &Path) -> bool {
-    let Some(k) = root_key(p).filter(|k| k.len() == 3) else { return false };
+    let Some(k) = links::key(p).filter(|k| k.len() == 3) else { return false };
     let w = wide(&k);
     if unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == 4 {
         return false;
@@ -225,11 +226,13 @@ enum Seen {
 /// Asks about one path by its attributes alone (never opens the file, so cloud placeholders
 /// stay online-only).
 fn see(p: &Path) -> Seen {
-    if hung(p) {
+    // Of a link itself, wherever it leads.
+    let dir = p.parent().unwrap_or(p);
+    if hung(dir) {
         return Seen::Silent;
     }
     #[cfg(debug_assertions)]
-    maybe_fake_hang(p);
+    maybe_fake_hang(dir);
     let w = wide_path(p);
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
     let got = unsafe { GetFileAttributesExW(PCWSTR(w.as_ptr()), GetFileExInfoStandard, (&mut d as *mut WIN32_FILE_ATTRIBUTE_DATA).cast()) };
@@ -297,11 +300,13 @@ static ASKING: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
 
 /// What is known of each path after the wait.
 fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
-    const ANSWER_FOR: Duration = Duration::from_secs(2);
+    // The machine that runs the tests may be busy for minutes.
+    const ANSWER_FOR: Duration = Duration::from_secs(if cfg!(test) { 30 } else { 2 });
     static LAST: LazyLock<Mutex<HashMap<PathBuf, Seen>>> = LazyLock::new(Default::default);
     let mut groups: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let dir = |p: &Path| p.parent().unwrap_or(p).to_path_buf();
     for p in &paths {
-        groups.entry(root_key(p).unwrap_or_default()).or_default().push(p.clone());
+        groups.entry(links::key(&dir(p)).unwrap_or_default()).or_default().push(p.clone());
     }
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let late = Arc::new(Mutex::new(false));
@@ -329,8 +334,13 @@ fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
                 std::thread::sleep(Duration::from_millis(5));
                 taken = free(&key);
             }
-            let mut news = false;
+            let (mut news, mut elsewhere) = (false, Vec::new());
             for p in group {
+                // Through a link it is on another drive, which was not known.
+                if root_key(&p).as_ref() == Some(&key) && !hung(&dir(&p)) && links::place(&dir(&p)).as_ref() != Some(&key) {
+                    elsewhere.push(p);
+                    continue;
+                }
                 let seen = see(&p);
                 let mut last = LAST.lock().unwrap();
                 match (&seen, last.get(&p)) {
@@ -343,6 +353,10 @@ fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
                 last.insert(p, seen);
             }
             ASKING.lock().unwrap().retain(|a| a.0 != key);
+            if !elsewhere.is_empty() {
+                seen_of(elsewhere);
+                news = true;
+            }
             // Done and "too late" are told apart under one lock, so no news falls in between.
             let too_late = late.lock().unwrap();
             drop(tx);
@@ -425,6 +439,7 @@ pub fn list_all(dir: &Path) -> std::io::Result<Vec<Entry>> {
 /// A folder as lists show it: with the names Windows gives some of its folders.
 pub fn list_shown(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
     let mut v = list_dir_raw(dir, |a| !left_out(a, show_hidden))?;
+    links::learn(&v, dir);
     localize(&mut v, dir);
     Ok(v)
 }
@@ -440,6 +455,9 @@ pub(crate) fn localize(v: &mut [Entry], dir: &Path) {
             Some(n) => n,
             None if start.elapsed() > LABELS_FOR => continue,
             None => {
+                if e.attrs & crate::overlay::LINK != 0 && links::leaves(&p) {
+                    continue;
+                }
                 // Most read-only folders have no desktop.ini; one that is online-only is not downloaded.
                 let a = unsafe { GetFileAttributesW(PCWSTR(wide_path(&p.join("desktop.ini")).as_ptr())) };
                 if a == INVALID_FILE_ATTRIBUTES || fm_fs::attrs::is_cloud_placeholder(a) {
@@ -703,7 +721,8 @@ fn read_name(p: &Path) -> Name {
         maybe_fake_hang(p);
         let a = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
         missing = a == INVALID_FILE_ATTRIBUTES && unsafe { GetLastError() } != ERROR_ACCESS_DENIED;
-        if missing || a & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) == 0 {
+        let away = || a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && links::leaves(p);
+        if missing || a & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) == 0 || away() {
             return Name { name: own.to_string_lossy().into_owned(), missing, fresh: true };
         }
     }
@@ -763,7 +782,11 @@ fn name_of(p: &Path) -> Option<Name> {
     if known.as_ref().is_some_and(|n| n.fresh) {
         return known;
     }
-    let Some(key) = root_key(p) else { return known };
+    let Some(mut key) = links::key(p) else { return known };
+    if read_here(&key) {
+        links::place(p);
+        key = links::key(p).unwrap_or(key);
+    }
     if hung(p) {
         return known;
     }
@@ -1352,7 +1375,7 @@ where
     F: FnOnce(&Path, bool) -> std::io::Result<Vec<Entry>> + Send + 'static,
     D: FnOnce(DirListed) + Send + 'static,
 {
-    let key = root_key(dir);
+    let key = links::key(dir);
     let now = Instant::now();
     let id = tracker.next_id.fetch_add(1, AtomicOrdering::Relaxed);
 
@@ -1380,8 +1403,22 @@ where
             id: u64,
             tracker: Arc<DirTracker>,
         }
-        impl Drop for Guard {
-            fn drop(&mut self) {
+        impl Guard {
+            /// From now on it is this drive that is waited for. False: it hangs already.
+            fn move_to(&mut self, key: &str, hung_after: Duration) -> bool {
+                if self.key.as_deref() == Some(key) {
+                    return true;
+                }
+                if is_dead(key) || self.tracker.is_hung(key, Instant::now(), hung_after) {
+                    return false;
+                }
+                self.leave();
+                self.tracker.map.lock().unwrap().entry(key.into()).or_default().push((self.id, Instant::now()));
+                self.key = Some(key.into());
+                true
+            }
+
+            fn leave(&mut self) {
                 if let Some(k) = &self.key {
                     let mut map = self.tracker.map.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(v) = map.get_mut(k) {
@@ -1393,13 +1430,28 @@ where
                 }
             }
         }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.leave();
+            }
+        }
         let result = {
-            let _guard = Guard {
+            let mut guard = Guard {
                 key,
                 id,
                 tracker: tracker_owned,
             };
-            lister(&dir_owned, show_hidden)
+            // Links may lead to another drive: that one is read, step by step.
+            let mut free = true;
+            let end = links::follow(&dir_owned, |k| {
+                free = guard.move_to(k, hung_after);
+                free
+            });
+            if free && end.is_none_or(|k| guard.move_to(&k, hung_after)) {
+                lister(&dir_owned, show_hidden)
+            } else {
+                Err(std::io::Error::from_raw_os_error(1460))
+            }
         };
         let send_late = {
             let still = waiting_worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -1447,8 +1499,9 @@ where
 /// Lists a folder for a window on a worker: `first` runs there before the listing (the watch
 /// arms), and the entries come with their localized names. Waits up to `wait` for a quick answer
 /// (zero: never, the rows shown stay until the new ones come); a later one arrives as
-/// WM_APP_DIRLIST with `id`.
-pub fn list_dir_timed(dir: &Path, show_hidden: bool, hwnd: usize, id: u64, wait: bool, first: impl FnOnce() + Send + 'static) -> ListOutcome {
+/// WM_APP_DIRLIST with `id`. `opened`: the user went there, it is not only selected
+/// ([`links::UNOPENED`]).
+pub fn list_dir_timed(dir: &Path, show_hidden: bool, hwnd: usize, id: u64, wait: bool, opened: bool, first: impl FnOnce() + Send + 'static) -> ListOutcome {
     if dead(dir) {
         return ListOutcome::Ready(Err(std::io::Error::from_raw_os_error(1460)));
     }
@@ -1462,7 +1515,10 @@ pub fn list_dir_timed(dir: &Path, show_hidden: bool, hwnd: usize, id: u64, wait:
         show_hidden,
         wait,
         HUNG_AFTER,
-        |d: &Path, hidden| {
+        move |d: &Path, hidden| {
+            if !opened && links::to_server(d) {
+                return Err(std::io::Error::from_raw_os_error(links::UNOPENED));
+            }
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
             first();
             let start = Instant::now();
@@ -1493,13 +1549,16 @@ pub fn list_dir_timed(dir: &Path, show_hidden: bool, hwnd: usize, id: u64, wait:
 
 /// [`list_shown`] for a worker that waits for it, under the same guard as a window's listing: a
 /// drive that hangs is not asked, and while this one hangs nobody else joins it.
-pub fn list_guarded(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
+pub fn list_guarded(dir: &Path, show_hidden: bool, opened: bool) -> std::io::Result<Vec<Entry>> {
     let silent = || Err(std::io::Error::from_raw_os_error(1460));
     if hung(dir) {
         return silent();
     }
     let start = Instant::now();
-    let list = |d: &Path, hidden| {
+    let list = move |d: &Path, hidden| {
+        if !opened && links::to_server(d) {
+            return Err(std::io::Error::from_raw_os_error(links::UNOPENED));
+        }
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
         let r = list_shown(d, hidden);
         if com {
@@ -1545,26 +1604,28 @@ fn post_listed(hwnd: usize, listed: DirListed) {
     }
 }
 
-/// True when `p`'s drive or share has a probe or folder listing running for at least 3 s, or its
+/// True when the drive or share that `p` is read from ([`links::key`]) has a probe or folder listing running for at least 3 s, or its
 /// drive stalled and then failed (DEAD).
 pub fn hung(p: &Path) -> bool {
-    let Some(key) = root_key(p) else {
-        return false;
-    };
+    links::key(p).is_some_and(|k| silent(&k))
+}
+
+/// The same for a drive or share.
+pub fn silent(key: &str) -> bool {
     let now = Instant::now();
-    is_dead(&key)
-        || snapshot().is_hung(&key, now, HUNG_AFTER)
-        || dir_tracker().is_hung(&key, now, HUNG_AFTER)
+    is_dead(key)
+        || snapshot().is_hung(key, now, HUNG_AFTER)
+        || dir_tracker().is_hung(key, now, HUNG_AFTER)
 }
 
 /// How long a drive or share has kept a reader waiting.
 pub fn stuck_for(p: &Path) -> Duration {
-    root_key(p).and_then(|k| dir_tracker().stuck_for(&k, Instant::now())).unwrap_or_default()
+    links::key(p).and_then(|k| dir_tracker().stuck_for(&k, Instant::now())).unwrap_or_default()
 }
 
 /// Not to be asked from the UI thread right now: hung, or its drive probe has not answered yet.
 pub fn busy(p: &Path) -> bool {
-    hung(p) || root_key(p).is_some_and(|k| snapshot().is_pending(&k))
+    hung(p) || links::key(p).is_some_and(|k| snapshot().is_pending(&k))
 }
 
 fn root_icon_raw(root: &str) -> i32 {
@@ -1688,7 +1749,7 @@ static SPACE: LazyLock<Mutex<HashMap<String, Space>>> = LazyLock::new(Default::d
 /// Capacity and free space of the drive under `p`, as last read. Every call has it read again off
 /// the UI thread, at most once a second; WM_APP_KNOWN tells when the shown value changed.
 pub fn disk_space(p: &Path) -> Option<(u64, u64)> {
-    let key = root_key(p)?;
+    let key = links::key(p)?;
     // A drive that already keeps a probe or a listing waiting is not asked for this as well.
     if busy(p) || dir_tracker().has_active(&key) {
         return SPACE.lock().unwrap().get(&key).and_then(|s| s.now).or_else(|| snapshot().told(&key, |i| (i.total, i.free)).filter(|t| t.0 > 0));
@@ -2188,6 +2249,46 @@ mod tests {
         );
         assert!(matches!(out, ListOutcome::Late), "however fast the answer is");
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().result.unwrap().len(), 1);
+    }
+
+    /// A junction to a drive that hangs: that one is not asked again, and the drive with the
+    /// junction works on.
+    #[test]
+    fn a_link_does_not_take_the_blame_for_where_it_leads() {
+        use crate::links::tests::{Dir, junction};
+        const LONG: Duration = Duration::from_secs(300);
+        let d = Dir::new("hung");
+        let (here, there) = (root_key(&d.0).unwrap(), d.0.join(r"jinam\a"));
+        junction(&d.0.join("jinam"), r"O:\nic");
+        std::fs::write(d.0.join("b.txt"), "xyz").unwrap();
+        let tracker = Arc::new(DirTracker::default());
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let (began, begun) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stuck = move |_: &Path, _| {
+            began.send(()).unwrap();
+            let _ = gate.recv();
+            Ok(Vec::new())
+        };
+        let first = list_dir_timed_with(&tracker, &there, false, Duration::ZERO, HUNG_AFTER, stuck, move |l| tx.send(l.result.is_ok()).unwrap());
+        assert!(matches!(first, ListOutcome::Late));
+        begun.recv_timeout(LONG).unwrap();
+        let later = Instant::now() + HUNG_AFTER;
+        assert_eq!([r"O:\", &here].map(|k| tracker.is_hung(k, later, HUNG_AFTER)), [true, false]);
+        // From now on whoever is there for a moment hangs.
+        let second = list_dir_timed_with(&tracker, &there, false, LONG, Duration::ZERO, |_, _| Ok(Vec::new()), |_| {});
+        assert!(matches!(second, ListOutcome::Ready(Err(e)) if e.raw_os_error() == Some(1460)));
+        let beside = list_dir_timed_with(&tracker, &d.0, false, LONG, Duration::ZERO, |d, h| list_dir_raw(d, |a| !left_out(a, h)), |_| {});
+        assert!(matches!(beside, ListOutcome::Ready(Ok(v)) if v.len() == 2));
+        open.send(()).unwrap();
+        assert!(rx.recv_timeout(LONG).unwrap());
+        assert!(!tracker.has_active(r"O:\") && !tracker.has_active(&here));
+
+        // The same for a list of items from everywhere.
+        dir_tracker().map.lock().unwrap().insert(r"O:\".into(), vec![(0, Instant::now().checked_sub(HUNG_AFTER).unwrap())]);
+        let v = entries_of(vec![there.join("c.txt"), d.0.join("b.txt"), d.0.join("jinam")]);
+        dir_tracker().map.lock().unwrap().remove(r"O:\");
+        assert_eq!(v.iter().map(|e| (e.name.as_str(), e.size, e.is_dir)).collect::<Vec<_>>(), [("c.txt", 0, false), ("b.txt", 3, false), ("jinam", 0, true)]);
     }
 
     #[test]

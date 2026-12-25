@@ -551,7 +551,7 @@ fn measure(ask: &Ask, s: &Shared) {
             Answer::Cancelled => return,
             Answer::Ready(u) => return indexed(ask, s, u),
             Answer::Partial => {
-                return s.send(match fsys::list_guarded(&ask.dir, true) {
+                return s.send(match fsys::list_guarded(&ask.dir, true, true) {
                     Ok(v) => News { lines: listed(v, &ask.dir), phase: Phase::Indexing, live: true, done: true, ..Default::default() },
                     Err(e) => failed(&e),
                 });
@@ -808,7 +808,7 @@ fn listed(v: Vec<Entry>, dir: &Path) -> Vec<Line> {
 
 /// A place the index does not have: its children at once, their sums growing while it is walked.
 fn walk(ask: &Ask, s: &Shared) {
-    let mut lines = match fsys::list_guarded(&ask.dir, true) {
+    let mut lines = match fsys::list_guarded(&ask.dir, true, true) {
         Ok(v) => listed(v, &ask.dir),
         Err(e) => return s.send(failed(&e)),
     };

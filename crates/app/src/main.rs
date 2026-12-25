@@ -41,6 +41,7 @@ mod jumplist;
 mod keys;
 mod layout;
 mod open;
+mod links;
 mod listing;
 mod listsort;
 mod markdown;

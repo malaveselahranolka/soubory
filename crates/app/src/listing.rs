@@ -28,7 +28,7 @@ pub fn folder(j: &Job) -> Made {
 
 /// The pane has room for the counts only, and what is wrong with a folder is said when it opens.
 fn inside(dir: &Path, hidden: bool, pane: bool) -> Made {
-    let mut list = match fsys::list_guarded(dir, hidden) {
+    let mut list = match fsys::list_guarded(dir, hidden, false) {
         Ok(v) => v,
         Err(_) if pane => return Content::Icon.into(),
         Err(e) => return cannot(crate::app::describe_io(&e)),

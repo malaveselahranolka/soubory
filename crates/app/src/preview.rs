@@ -190,6 +190,8 @@ const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
 /// A way to show what is in a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Way {
+    /// Not one yet: the file is a link, and it is asked first where that leads.
+    Link,
     Folder,
     Picture,
     Player,
@@ -454,12 +456,17 @@ impl Preview {
 
     fn start(&mut self) {
         let Some(e) = &self.entry else { return };
+        let link = !e.is_dir && crate::links::is(e);
         self.left = ways(e);
         self.left.reverse();
+        if link && !self.left.is_empty() {
+            self.left.push(Way::Link);
+        }
         if e.is_placeholder() {
             self.content = Content::Cloud;
-        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() && !(e.attrs == 0 && e.shell.is_none()) {
-            // (Not a row of which only the path is known, fsys::entries_of: `read` finds out.)
+        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() && !(e.attrs == 0 && e.shell.is_none()) && !link {
+            // (Not a row of which only the path is known, fsys::entries_of, nor a link, which has no
+            // size of its own: `read` finds out.)
             self.content = Content::Cannot(EMPTY.into());
         } else if hold::away(&self.path) {
             self.content = Content::Cannot(BUSY.into());
@@ -493,7 +500,7 @@ impl Preview {
         }
         let failed = m.content.failed();
         if let Some(n) = failed {
-            let last = matches!(&m.content, Content::Cannot(why) if why == BUSY || why == GONE);
+            let last = matches!(&m.content, Content::Cannot(why) if [BUSY, GONE, crate::links::SERVER].contains(&why.as_str()));
             if last {
                 self.left.clear();
             }
@@ -1227,6 +1234,9 @@ fn read(j: &Job) -> Made {
     if fsys::hung(&j.path) {
         return cannot(NO_DRIVE);
     }
+    if j.way == Way::Link {
+        return crate::links::barred(&j.path).map_or(Content::Icon.into(), cannot);
+    }
     // Not `wanted` any more, unless the preview asked for something else meanwhile.
     let (newest, mine) = (j.newest.clone(), j.generation);
     let stop = move || {
@@ -1234,7 +1244,7 @@ fn read(j: &Job) -> Made {
     };
     let Some(_held) = hold(&j.path, Some(Box::new(stop))) else { return cannot(BUSY) };
     crate::pool::maybe_fake_stuck(&j.path);
-    if j.entry.size == 0 && std::fs::metadata(&j.path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+    if j.entry.size == 0 && !j.entry.is_dir && std::fs::metadata(&j.path).is_ok_and(|m| m.is_file() && m.len() == 0) {
         return cannot(EMPTY);
     }
     let m = match j.way {
@@ -1252,7 +1262,7 @@ fn read(j: &Job) -> Made {
                 Some((w, h, data)) => Content::Image { w, h, data }.into(),
             },
         },
-        Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
+        Way::Link | Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
     };
     // Undo may bring it back.
     let gone = m.content.failed().is_some() && std::fs::symlink_metadata(&j.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
@@ -1761,6 +1771,27 @@ pub(crate) mod tests {
             assert_eq!((p.why(), p.state()), (reason, reason.unwrap_or("icon")), "{name}");
         }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Neither a folder nor a file behind a link to a server is read for being selected. And the
+    /// size of a link says nothing of the file.
+    #[test]
+    fn a_link_is_not_the_file_it_leads_to() {
+        use crate::links::{SERVER, tests::{Dir, NOWHERE, junction}};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let d = Dir::new("preview");
+        let shows = |name: &str, is_dir| {
+            let mut p = Preview::new(HWND::default(), false, 2560);
+            p.show(&d.0.join(name), &Entry { is_dir, attrs: 0x420 | crate::overlay::LINK, ..entry(name, 0) });
+            p.state().to_string()
+        };
+        for (name, is_dir) in [("složka", true), ("a.txt", false), ("a.png", false), ("a.mp4", false), ("a.pdf", false), ("a.zip", false), ("a.docx", false)] {
+            junction(&d.0.join(name), NOWHERE);
+            assert_eq!(shows(name, is_dir), SERVER, "{name}");
+        }
+        std::fs::write(d.0.join("b.txt"), "text").unwrap();
+        std::fs::write(d.0.join("c.txt"), "").unwrap();
+        assert_eq!([shows("b.txt", false), shows("c.txt", false)], ["text", EMPTY]);
     }
 
     /// The list of what is in a folder is read again once that may have changed, and not because its

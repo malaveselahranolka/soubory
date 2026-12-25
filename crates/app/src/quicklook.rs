@@ -595,6 +595,7 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
 fn note(ql: &Ql) -> String {
     match ql.view.content {
         Content::Flow(_) | Content::Image { .. } | Content::Handler => "",
+        Content::Cloud if ql.entry.is_dir => "Složka je jen v OneDrivu. Její obsah se načte, až ji otevřete.",
         Content::Cloud => "Soubor je jen v OneDrivu. Tlačítkem Otevřít ho stáhnete.",
         Content::Loading => "Načítá se…",
         Content::Media => return ql.view.says().unwrap_or_default(),
@@ -1039,6 +1040,15 @@ mod tests {
         assert_eq!((ql.key(VK_ESCAPE, false, false), ql.focus), (After::Nothing, None));
         assert_eq!(ql.key(VK_ESCAPE, false, false), After::Close);
         assert_eq!((ql.key(VK_DOWN, false, false), ql.key(VK_RETURN, false, false)), (After::Step, After::Press(Part::Open)));
+    }
+
+    #[test]
+    fn what_is_only_in_the_cloud_is_called_what_it_is() {
+        let (mut ql, _) = painted();
+        ql.view.content = Content::Cloud;
+        assert!(note(&ql).starts_with("Soubor je jen v OneDrivu."));
+        ql.entry.is_dir = true;
+        assert!(note(&ql).starts_with("Složka je jen v OneDrivu."));
     }
 
     /// The keyboard was on a link and another file came, or the same one again: Enter opens the
