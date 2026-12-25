@@ -1,5 +1,6 @@
 //! The shelf with real files: what undo, redo and the Bin do, and what each command may touch.
 use super::tests::Bench;
+use super::ops::Fact;
 use super::*;
 use crate::app::{App, Loc};
 use crate::shelf;
@@ -136,6 +137,47 @@ fn what_the_shelf_takes_and_says() {
     b.select(&["2.txt"]);
     shelf::add_selection(&mut b.app);
     assert_eq!((shelf::takes_selection(&b.app), b.note()), (false, String::new()));
+}
+
+/// The bin of an old disk in its backup is a folder like any other: what is in it can be put aside,
+/// and what is moved there stays on the shelf.
+#[test]
+fn a_copy_of_a_bin_is_no_bin_for_the_shelf() {
+    let mut b = Bench::new("shelf-oldbin");
+    const OLD: &str = "záloha/$RECYCLE.BIN/S-1-5-21-1";
+    let one = format!("{OLD}/1.txt");
+    b.w(&one, "one");
+    b.w("a/2.txt", "two");
+    b.w("a/3.txt", "three");
+    shelve(&mut b, &[&one, "a/2.txt", "a/3.txt"]);
+    assert_eq!(names(), ["1.txt", "2.txt", "3.txt"], "{}", b.note());
+    let moved = |b: &Bench, from: &str, to: &str| Report { facts: vec![Fact::Moved(b.p(from), b.p(to))], ..Default::default() };
+    let (from, to) = (b.p("a/2.txt"), b.p(OLD));
+    transfer(HWND::default(), vec![from], to, true, nothing_after());
+    assert_eq!(shelf::paths(), [b.p(&one), b.p(OLD).join("2.txt"), b.p("a/3.txt")]);
+    // One that left with a move from the shelf comes back with an undo or from the Bin, not on its
+    // way out of a folder that only looks like it.
+    shelf::sent(None, &moved(&b, "a/3.txt", "c/3.txt"), &[b.p("a/3.txt")]);
+    for (from, to) in [("c/3.txt", &format!("{OLD}/3.txt")[..]), (&format!("{OLD}/3.txt")[..], "a/3.txt")] {
+        shelf::follow(None, &moved(&b, from, to), None);
+    }
+    assert_eq!(names(), ["1.txt", "2.txt"]);
+}
+
+/// Nobody waits for a disk that does not answer: what the path calls a bin counts as one then.
+#[test]
+fn a_bin_on_a_silent_disk_is_the_bin() {
+    let mut b = Bench::new("shelf-silent");
+    let p = PathBuf::from(r"K:\záloha\$RECYCLE.BIN\1.txt");
+    shelve(&mut b, &["a.txt"]);
+    fsys::pretend_dead(r"K:\");
+    // A drag over the window asks no disk.
+    assert!(shelf::takes(&[p.clone()]) && !shelf::takes(&[PathBuf::from(r"K:\$RECYCLE.BIN\1.txt")]));
+    b.note();
+    shelf::add(&mut b.app, vec![p.clone()], 1);
+    assert_eq!((names(), b.note()), (vec!["a.txt".to_string()], "Na poličku lze dát jen soubory a složky na disku.".into()));
+    shelf::follow(None, &Report { facts: vec![Fact::Moved(b.p("a.txt"), p)], ..Default::default() }, None);
+    assert_eq!(shelf::count(), 0);
 }
 
 /// What is gone or on a drive that is away stays as a row that says so, and comes back by itself.

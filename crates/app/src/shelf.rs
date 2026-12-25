@@ -11,12 +11,13 @@ use crate::app::{App, Focus, Hit, Loc};
 use crate::panes;
 use crate::shell::items_text;
 use crate::shell::ops::{Fact, Report, key, same};
-use crate::tags::{at, binned};
+use crate::tags::{at, binned, doubtful_bin, real_bin};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering::SeqCst},
+    time::Duration,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -86,6 +87,21 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     a.parent().map(key) == b.parent().map(key)
 }
 
+/// How long the UI thread waits for a disk. (The machine that runs the tests may be busy for minutes.)
+const ANSWER: Duration = Duration::from_millis(if cfg!(test) { 60_000 } else { 300 });
+
+/// Which bins are Windows' own. A copy of one, in the backup of an old disk, is a folder like any
+/// other. Each is asked for once; where the disk does not answer it is what its name says.
+#[derive(Default)]
+struct Bins(HashMap<String, bool>);
+
+impl Bins {
+    fn have(&mut self, p: &Path) -> bool {
+        let Some(bin) = doubtful_bin(p) else { return binned(p) };
+        *self.0.entry(key(&bin)).or_insert_with(|| crate::fsys::hung(&bin) || crate::bg::within(ANSWER, move || real_bin(&bin)).unwrap_or(true))
+    }
+}
+
 impl Shelf {
     /// Adds what is not there yet; how many. One added again has nothing to do any more with how it
     /// left: no undo or redo takes it along.
@@ -148,6 +164,7 @@ impl Shelf {
         let made = keys(facts.iter().filter_map(|f| if let Fact::NewDir(p) = f { Some(p) } else { None }));
         let unmade = keys(facts.iter().filter_map(|f| if let Fact::DirGone(p) = f { Some(p) } else { None }));
         let items = std::mem::take(&mut self.items).into_iter().map(|(n, p)| (true, Left { n, home: p.clone(), at: p }));
+        let mut bins = Bins::default();
         let mut all: Vec<(bool, Left)> = items.chain(std::mem::take(&mut self.away).into_iter().map(|l| (false, l))).collect();
         for (on, l) in &mut all {
             let nowhere = !*on && key(&l.at) == key(&l.home);
@@ -163,9 +180,9 @@ impl Shelf {
                 let ((from, to), now) = (hops.list[j], at(hops.list[j].1, tail));
                 if *on {
                     let again = back == Some(false) && self.again.remove(&key(&l.at));
-                    *on = !again && !binned(to);
+                    *on = !again && !bins.have(to);
                     l.home = if *on { now.clone() } else { l.at.clone() };
-                } else if back == Some(true) || binned(from) {
+                } else if back == Some(true) || bins.have(from) {
                     // Of what moved, not of the item somewhere inside. It may have got another name,
                     // the old one being taken.
                     let home = l.home.ancestors().nth(tail.components().count()).unwrap_or(&l.home);
@@ -429,9 +446,9 @@ pub fn lay_out(app: &mut App) {
 }
 
 /// What the shelf takes: a file or a folder at a path. No drive, nothing in the Bin, in an archive
-/// or on a phone.
+/// or on a phone. This is asked while files are dragged, so where only the disk knows [`add`] asks it.
 fn fits(p: &Path) -> bool {
-    p.is_absolute() && p.parent().is_some() && !binned(p)
+    p.is_absolute() && p.parent().is_some() && (!binned(p) || doubtful_bin(p).is_some())
 }
 
 /// Whether any of these can be put on the shelf.
@@ -454,7 +471,8 @@ pub fn add_selection(app: &mut App) {
 
 /// Puts these on the shelf and says how it went; `asked`: how many things that was to be.
 pub fn add(app: &mut App, mut paths: Vec<PathBuf>, asked: usize) {
-    paths.retain(|p| fits(p));
+    let mut bins = Bins::default();
+    paths.retain(|p| fits(p) && !bins.have(p));
     let (n, not) = (paths.len(), asked - paths.len());
     if n == 0 {
         return app.fail("Na poličku lze dát jen soubory a složky na disku.");

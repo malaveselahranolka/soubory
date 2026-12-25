@@ -310,11 +310,17 @@ pub fn binned(p: &Path) -> bool {
     bin_part(p).is_some()
 }
 
+/// The bin's folder in the path when only the disk knows whether it is Windows' own.
+pub fn doubtful_bin(p: &Path) -> Option<PathBuf> {
+    let n = bin_part(p).filter(|&n| n != 2 && !crate::fsys::is_remote(p))?;
+    Some(p.components().take(n + 1).collect())
+}
+
 /// Whether Windows itself has this bin: it is at the root of a disk or on a server. Asks the disk (on
 /// a worker) when the path does not tell.
 pub fn real_bin(p: &Path) -> bool {
-    let root = |dir: PathBuf| crate::shell::ops::disk_root(&dir).is_some_and(|r| crate::shell::ops::same(&r, &dir));
-    bin_part(p).is_some_and(|n| n == 2 || crate::fsys::is_remote(p) || root(p.components().take(n).collect()))
+    let Some(bin) = doubtful_bin(p) else { return binned(p) };
+    bin.parent().is_some_and(|dir| crate::shell::ops::disk_root(dir).is_some_and(|r| crate::shell::ops::same(&r, dir)))
 }
 
 /// The deleted item (`$R…`) that `p` is or is inside of, by the path alone. The bin of a disk without
