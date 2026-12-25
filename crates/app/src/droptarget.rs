@@ -382,14 +382,17 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
         && !files.is_empty()
     {
         let to = linked(p.clone(), folder_there);
-        if !matches!(to, Some(Want::Item(_)))
+        if !matches!(to, Ok(Want::Item(_)))
             && let Some(t) = cur.inner.take()
         {
             let _ = unsafe { t.DragLeave() };
         }
-        let Some(to) = to else {
-            app.fail(crate::shell::HUNG);
-            return 0;
+        let to = match to {
+            Ok(to) => to,
+            Err(e) => {
+                app.fail(&crate::app::describe_io(&std::io::Error::from_raw_os_error(e as i32)));
+                return 0;
+            }
         };
         if matches!(to, Want::None) {
             app.fail("Složka, na kterou zástupce vede, tu už není.");
@@ -504,28 +507,35 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
 }
 
 /// Where a drop on the shortcut `p` goes: into a folder (`Want::None` when it is not there any
-/// more), or onto a file (the shortcut itself where it names none). None: a drive did not answer.
-/// `there`: whether the folder is where the shortcut says.
-fn linked(p: PathBuf, there: impl Fn(&Path) -> bool + Send + 'static) -> Option<Want> {
-    use crate::{bg::within, shell::DRAG_WAIT};
-    let lnk = p.clone();
-    let to = within(DRAG_WAIT, move || crate::shell::link_folder(&lnk).ok_or_else(|| crate::shell::link_target(&lnk)))?;
-    let dir = match to {
-        Ok(dir) => dir,
-        Err(file) => return Some(Want::Item(file.unwrap_or(p))),
-    };
-    let known = dir.clone();
-    let now = within(DRAG_WAIT, move || match there(&dir) {
-        true => Want::Path(dir),
-        false => crate::shell::link_moved(&p).filter(|d| d.is_dir()).map_or(Want::None, Want::Path),
+/// more), or onto a file (the shortcut itself where it names none). Err: its drive cannot be reached
+/// and why (an error of Windows), nothing is started there. `there`: as `folder_there`.
+fn linked(p: PathBuf, there: impl Fn(&Path) -> std::result::Result<bool, u32> + Send + 'static) -> std::result::Result<Want, u32> {
+    use crate::{bg::within, fsys::busy, shell::DRAG_WAIT};
+    const SILENT: u32 = 1460;
+    let (lnk, start) = (p.clone(), Instant::now());
+    let to = within(DRAG_WAIT, move || crate::shell::link_folder(&lnk).ok_or_else(|| crate::shell::link_target(&lnk))).ok_or(SILENT)?;
+    let known = to.clone().unwrap_or_else(|file| file.unwrap_or(p.clone()));
+    if busy(&known) {
+        return Err(SILENT);
+    }
+    let Ok(dir) = to else { return Ok(Want::Item(known)) };
+    let now = within(DRAG_WAIT.saturating_sub(start.elapsed()), move || match there(&dir) {
+        Ok(true) => Ok(Want::Path(dir)),
+        // (A stick may have another letter now.)
+        no @ (Ok(_) | Err(15)) => crate::shell::link_moved(&p).filter(|d| d.is_dir()).map_or(no.map(|_| Want::None), |d| Ok(Want::Path(d))),
+        Err(e) => Err(e),
     });
     // A disk that is still waking up: the operation waits for it, as with any other folder.
-    Some(now.unwrap_or(Want::Path(known)))
+    now.unwrap_or_else(|| if busy(&known) { Err(SILENT) } else { Ok(Want::Path(known)) })
 }
 
-/// Whether there is a folder at `dir`: only what the disk itself says about it counts as a no.
-fn folder_there(dir: &Path) -> bool {
-    std::fs::metadata(dir).map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |m| m.is_dir())
+/// Whether there is a folder at `dir`: only what the disk itself says about it counts as a no. Err:
+/// there is no way to the disk, and why.
+fn folder_there(dir: &Path) -> std::result::Result<bool, u32> {
+    match std::fs::metadata(dir) {
+        Ok(m) => Ok(m.is_dir()),
+        Err(e) => crate::fsys::Ways::default().blocked(dir).map_or(Ok(!matches!(e.raw_os_error(), Some(2 | 3))), Err),
+    }
 }
 
 /// Files that only Windows can give their names, into `dir`.
@@ -1603,11 +1613,46 @@ mod tests {
         let lnk = o.0.join("cil – zástupce.lnk");
         let slow = |_: &Path| {
             std::thread::sleep(crate::shell::DRAG_WAIT * 3);
-            true
+            Ok(true)
         };
-        assert_eq!(linked(lnk.clone(), slow), Some(Want::Path(to.clone())));
+        assert_eq!(linked(lnk.clone(), slow), Ok(Want::Path(to.clone())));
         // One that says something else than "it is not here" has not said that either.
-        assert!(folder_there(&to) && folder_there(Path::new("<")) && !folder_there(&o.0.join("neni")) && !folder_there(&lnk));
+        assert_eq!([&*to, Path::new("<"), &o.0.join("neni"), &lnk].map(folder_there), [Ok(true), Ok(true), Ok(false), Ok(false)]);
+    }
+
+    /// A shortcut to the folder `to`, written by hand: Windows makes none to a drive that is out.
+    fn lnk_to(at: &Path, to: &Path) {
+        // The computer, the drive, then a folder each (type, no size nor time, attributes, name).
+        let mut ids = vec![[&[0x1F, 0x50][..], &0x20D0_4FE0_u32.to_le_bytes(), &[0xEA, 0x3A, 0x69, 0x10, 0xA2, 0xD8, 8, 0, 0x2B, 0x30, 0x30, 0x9D]].concat()];
+        let to = to.to_str().unwrap();
+        ids.push([&[0x2F], &to.as_bytes()[..3], &[0; 19]].concat());
+        ids.extend(to[3..].split('\\').map(|n| [&[0x31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0], n.as_bytes(), &[0; 2][n.len() % 2..]].concat()));
+        let ids = ids.iter().flat_map(|i| [&(i.len() as u16 + 2).to_le_bytes()[..], i].concat()).chain([0, 0]).collect::<Vec<u8>>();
+        // Its header says that the items follow, and that it is a folder.
+        let mut head = vec![0x4C, 0, 0, 0, 1, 0x14, 2, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46, 1, 0, 0, 0, 0x10];
+        head.resize(60, 0);
+        head.extend([1, 0, 0, 0]);
+        head.resize(76, 0);
+        std::fs::write(at, [&head[..], &(ids.len() as u16).to_le_bytes(), &ids, &[0; 4]].concat()).unwrap();
+    }
+
+    /// Nothing is said to be gone from a drive that is out or does not answer, and nothing starts there.
+    #[test]
+    fn a_shortcut_to_a_drive_that_cannot_be_reached_says_so() {
+        let o = Own::new("lnkout");
+        let (a, lnk) = (o.file("a.txt"), o.0.join("x.lnk"));
+        let drive = crate::fsys::free_drive(0);
+        lnk_to(&lnk, &drive.join("zakazky"));
+        let d = crate::shell::data_object(HWND::default(), &[a.clone()]).unwrap();
+        let mut app = offscreen();
+        for text in ["Jednotka není připojená.", crate::shell::HUNG] {
+            for keys in [0, MK_SHIFT.0, MK_CONTROL.0] {
+                assert_eq!(dropped_on(&mut app, &d, &lnk, keys), 0);
+                assert_eq!(app.status_note.take().map(|n| n.text).as_deref(), Some(text));
+            }
+            crate::fsys::mark_dead(&drive);
+        }
+        assert!(a.exists());
     }
 
     /// Undo takes back what came out of the bin and leaves what the folder there had.

@@ -517,6 +517,7 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
     r
 }
 
+const NO_TARGET: i32 = 0x8027_0024_u32 as i32;
 const SUBTREE: i32 = 0x8027_0009_u32 as i32;
 
 /// How much the engine may say and ask.
@@ -774,6 +775,7 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
             all.failed = failed;
             break;
         }
+        find_out(&mut failed);
         if tell(owner, kind, &failed, total, &all) {
             todo = again(kind, &failed);
             how = ask;
@@ -950,7 +952,8 @@ pub fn reason(hr: HRESULT) -> String {
     let code = hr.0 as u32;
     let win32 = match code {
         0x8027_0021 | 0x8027_0022 | 0x8027_0002 => 5,
-        0x8027_0023 | 0x8027_0024 | 0x8027_0035 => 2,
+        0x8027_0023 | 0x8027_0035 => 2,
+        0x8027_0024 => return "cílová složka tu už není".into(),
         0x8027_0027 | 0x8027_0028 => 32,
         0x8027_001D | 0x8027_001E | 0x8027_0038 | 0x8027_003B | 0x8027_003C => 206,
         0x8027_0032 | 0x8027_0033 | 0x8027_000E => 112,
@@ -966,6 +969,7 @@ pub fn reason(hr: HRESULT) -> String {
     match win32 {
         2 | 3 => "položka tu už není".into(),
         5 => "chybí oprávnění".into(),
+        15 => "jednotka není připojená".into(),
         19 => "disk je chráněný proti zápisu".into(),
         21 => "zařízení není připravené".into(),
         32 | 33 => "používá ji jiný program".into(),
@@ -996,6 +1000,30 @@ fn did_not(kind: Kind) -> &'static str {
         Kind::Rename => "přejmenovat",
         Kind::NewDir => "vytvořit",
     }
+}
+
+/// "Not found" is said of an item, but also of one on a drive that is out or on a server that is off, and
+/// when it is the target that is not there: puts down which it is. Asks the disk (a worker).
+pub fn find_out(failed: &mut [Failed]) {
+    let mut ways = fsys::Ways::default();
+    for f in failed {
+        if !matches!(f.hr as u32, 0x8007_0002 | 0x8007_0003 | 0x8027_0023 | 0x8027_0024 | 0x8000_4005) {
+            continue;
+        }
+        let dir = f.to.as_deref().and_then(Path::parent);
+        if let Some(code) = ways.blocked(&f.src).or_else(|| ways.blocked(dir?)) {
+            f.hr = HRESULT::from_win32(code).0;
+        } else if dir.is_some_and(|d| !there(d)) && there(&f.src) {
+            f.hr = NO_TARGET;
+        }
+    }
+}
+
+/// What went wrong with one item outside the engine.
+pub fn failed(src: PathBuf, to: Option<PathBuf>, hr: HRESULT) -> Report {
+    let mut r = Report { failed: vec![Failed { src, to, hr: hr.0 }], ..Default::default() };
+    find_out(&mut r.failed);
+    r
 }
 
 /// The heading and the list of a failure message. `so_far`: it knows what is missing or not whole
@@ -1032,7 +1060,7 @@ fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize, so_far: &Repor
     let locked: Vec<PathBuf> = failed.iter().filter(|f| is_locked(f.hr)).map(|f| f.src.clone()).collect();
     let users = if locked.is_empty() { Vec::new() } else { lockers::who(&locked) };
     let (head, text) = failure_text(kind, failed, total, &lockers::using_it(&users), so_far);
-    let gone = failed.iter().all(|f| !there(&f.src)) && kind != Kind::NewDir;
+    let gone = failed.iter().all(|f| !there(&f.src) && fsys::Ways::default().blocked(&f.src).is_none()) && kind != Kind::NewDir;
     let closable = users.iter().any(|u| u.closable);
     let mut buttons: Vec<(i32, &str)> = Vec::new();
     if !gone {

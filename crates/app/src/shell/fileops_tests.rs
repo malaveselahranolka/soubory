@@ -98,6 +98,61 @@ fn report(b: &mut Bench, r: Report) {
     crate::undo::record("zkouška".into(), r);
 }
 
+/// Windows says "not found" of a drive that is out too, and of the target as of the item. What is told
+/// is what cannot be reached.
+#[test]
+fn what_cannot_be_reached_is_not_called_missing() {
+    let mut b = Bench::new("away");
+    let a = b.w("a.txt", "a");
+    let (away, dead) = (crate::fsys::free_drive(1), crate::fsys::free_drive(2));
+    crate::fsys::mark_dead(&dead);
+    let why = |r: &Report| r.failed.iter().map(|f| ops::reason(HRESULT(f.hr))).collect::<Vec<_>>();
+    let none = HWND::default();
+    for kind in [Kind::Copy, Kind::Move] {
+        for (src, dir, text) in [
+            (&a, away.join("cil"), "jednotka není připojená"),
+            (&a, away.clone(), "jednotka není připojená"),
+            (&away.join("a.txt"), b.root.clone(), "jednotka není připojená"),
+            (&a, dead.join("cil"), "jednotka neodpovídá"),
+            (&dead.join("a.txt"), b.root.clone(), "jednotka neodpovídá"),
+            (&a, b.p("neni"), "cílová složka tu už není"),
+            (&b.p("neni.txt"), b.p("neni"), "položka tu už není"),
+            (&b.p("neni.txt"), b.root.clone(), "položka tu už není"),
+        ] {
+            assert_eq!(why(&ops::run(none, kind, vec![Item::into(src, &dir)])), [text], "{} -> {}", src.display(), dir.display());
+        }
+    }
+    let gone = away.join("a.txt");
+    for kind in [Kind::Recycle, Kind::Delete, Kind::Rename] {
+        assert_eq!(why(&ops::run(none, kind, vec![Item { name: Some("b.txt".into()), ..Item::new(&gone) }])), ["jednotka není připojená"]);
+    }
+    assert_eq!(why(&ops::run_binned(none, vec![Item::new(&gone)])), ["jednotka není připojená"]);
+    assert_eq!(why(&rename_now(none, &gone, "b.txt")), ["jednotka není připojená"]);
+    assert_eq!(why(&make_named_dir(none, &away, "Nová složka")), ["jednotka není připojená"]);
+    make_links(none, vec![gone.clone()], b.root.clone(), nothing_after());
+    make_links(none, vec![a.clone()], away.clone(), nothing_after());
+    assert!(a.exists() && b.tree() == ["a.txt=a"]);
+
+    // Copied or dragged, from the shelf too.
+    for (paths, text) in [
+        (vec![gone.clone()], "Vybrané položky nejde přečíst: jednotka není připojená."),
+        (vec![dead.join("a.txt")], "Vybrané položky nejde přečíst: jednotka neodpovídá."),
+        (vec![a.clone(), gone.clone()], "Použito 1 položka z 2, ostatní nejde přečíst: jednotka není připojená."),
+        (vec![b.p("neni.txt")], "Vybrané položky tu už nejsou."),
+    ] {
+        crate::shell::files_to_drag(&mut b.app, paths);
+        assert_eq!(b.note(), text);
+    }
+
+    // Ctrl+Z of what lies there waits until the drive is back.
+    for (n, fact) in [Fact::Created(gone.clone()), Fact::Moved(b.p("c.txt"), gone.clone()), Fact::Moved(away.join("b.txt"), gone.clone()), Fact::NewDir(gone.clone())].into_iter().enumerate() {
+        report(&mut b, Report { facts: vec![fact], ..Default::default() });
+        assert_eq!(b.undo(), "Vrátit se nepodařilo: zkouška („a.txt“: jednotka není připojená)", "{n}");
+        assert_eq!(crate::undo::next(true).as_deref(), Some("zkouška"), "{n}");
+        b.undo();
+    }
+}
+
 /// The matrix of the old bug: undo of a move took the wrong, older file away.
 #[test]
 fn undo_of_keep_both_replace_and_merge_touches_only_its_own_files() {

@@ -122,6 +122,35 @@ pub fn retry(p: &Path) {
     }
 }
 
+/// Drives and servers that were asked whether they can be reached, each once. On a worker.
+#[derive(Default)]
+pub struct Ways(HashMap<String, Option<u32>>);
+
+impl Ways {
+    /// Why nothing at `p` can be reached now, as an error of Windows: its drive is out or does not
+    /// answer, its server is off. None: what is not found there is not there. Windows says "not
+    /// found" of both.
+    pub fn blocked(&mut self, p: &Path) -> Option<u32> {
+        let key = root_key(p)?;
+        *self.0.entry(key.clone()).or_insert_with(|| if hung(p) { Some(1460) } else { no_way(std::fs::metadata(format!("{}\\", key.trim_end_matches('\\'))).err()?.raw_os_error()? as u32, key.len() > 3) })
+    }
+}
+
+/// What a root that cannot be read says of the way to it. (No access is an answer.)
+fn no_way(code: u32, server: bool) -> Option<u32> {
+    match code {
+        5 => None,
+        2 | 3 => Some(if server { 53 } else { 15 }),
+        c => Some(c),
+    }
+}
+
+/// A drive letter nothing has here, each test its own.
+#[cfg(test)]
+pub(crate) fn free_drive(n: usize) -> PathBuf {
+    ["J:\\", "K:\\", "L:\\", "M:\\", "N:\\", "P:\\", "T:\\", "U:\\", "W:\\"].iter().map(PathBuf::from).filter(|p| gone(p)).nth(n).unwrap()
+}
+
 /// The device itself failed (not ready, CRC, gone, I/O error…), as opposed to an answer about the
 /// folder (no access, not found) that only came late because a disk had to spin up.
 fn device_error(e: &std::io::Error) -> bool {
@@ -129,7 +158,7 @@ fn device_error(e: &std::io::Error) -> bool {
 }
 
 /// False for network drives: no drive event would clear them, so they keep failing per call.
-fn mark_dead(p: &Path) -> bool {
+pub(crate) fn mark_dead(p: &Path) -> bool {
     let Some(k) = root_key(p).filter(|k| k.len() == 3) else { return false };
     let w = wide(&k);
     if unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == 4 {
@@ -478,7 +507,8 @@ fn list_dir_raw(dir: &Path, keep: impl Fn(u32) -> bool) -> std::io::Result<Vec<E
             Err(e) => {
                 // BitLocker's "locked" is an HRESULT of its own, not a Win32 code.
                 let c = e.code().0;
-                return Err(std::io::Error::from_raw_os_error(if c as u32 >> 16 == 0x8007 { c & 0xFFFF } else { c }));
+                let c = if c as u32 >> 16 == 0x8007 { c & 0xFFFF } else { c };
+                return Err(std::io::Error::from_raw_os_error(if c == 3 { Ways::default().blocked(dir).map_or(c, |w| w as i32) } else { c }));
             }
         };
         loop {
@@ -2172,6 +2202,10 @@ mod tests {
         assert!(!dead(p) && !hung(p));
         DEAD.lock().unwrap().push(("B:\\".into(), Instant::now().checked_sub(DEAD_FOR).unwrap()));
         assert!(!dead(p), "it expires");
+        // A folder that is not there, a drive that is out, a server that is off.
+        let code = |p: &Path| list_dir(p, false).err().and_then(|e| e.raw_os_error());
+        assert_eq!((code(&std::env::temp_dir().join("fm-neni")), code(&free_drive(3).join("a"))), (Some(3), Some(15)));
+        assert_eq!([(2, true), (3, false), (5, true), (21, false), (67, true)].map(|(c, s)| no_way(c, s)), [Some(53), Some(15), None, Some(21), Some(67)]);
     }
 
     #[test]

@@ -37,9 +37,10 @@ pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, af
             after(app.as_deref_mut(), r);
             let Some(app) = app else { return };
             crate::placebar::bin_changed(app);
-            let gone = r.failed.iter().filter(|f| f.to.is_none()).count();
-            if gone > 0 {
-                app.fail(&format!("{} už v koši není.", ops::items(gone)));
+            let gone: Vec<_> = r.failed.iter().filter(|f| f.to.is_none()).collect();
+            if let Some(f) = gone.first() {
+                let n = ops::items(gone.len());
+                app.fail(&if f.hr == 0 { format!("{n} už v koši není.") } else { format!("{n}: {}.", ops::reason(HRESULT(f.hr))) });
             }
         })
     } else {
@@ -48,7 +49,8 @@ pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, af
     run_plan(owner, label, plan, move |h| {
         let items = distinct(&paths, &dir, moving);
         let gone = paths.iter().filter(|p| crate::undo::deleted(p) && !items.iter().any(|i| i.src == **p));
-        let gone: Vec<ops::Failed> = gone.map(|p| ops::Failed { src: p.clone(), ..Default::default() }).collect();
+        let mut ways = fsys::Ways::default();
+        let gone: Vec<ops::Failed> = gone.map(|p| ops::Failed { src: p.clone(), hr: ways.blocked(p).map_or(0, |c| HRESULT::from_win32(c).0), ..Default::default() }).collect();
         let mut r = if items.is_empty() { Report::default() } else { crate::undo::from_bin(&items.clone(), || ops::run(h, kind, items)) };
         r.failed.extend(gone);
         r
@@ -267,7 +269,7 @@ pub fn rename_now(owner: HWND, old: &Path, new_name: impl AsRef<std::ffi::OsStr>
         Err(hr) if matches!(hr.0 as u32 & 0xFFFF, 5 | 32 | 33) && (ops::same(old, &new) || !ops::there(&new)) => {
             ops::run(owner, Kind::Rename, vec![Item { src: old.to_path_buf(), name: Some(new_name.into()), dir: None }])
         }
-        Err(hr) => Report { failed: vec![ops::Failed { src: old.to_path_buf(), to: Some(new), hr: hr.0 }], ..Default::default() },
+        Err(hr) => ops::failed(old.to_path_buf(), Some(new), hr),
     }
 }
 
@@ -308,7 +310,7 @@ fn make_named_dir(owner: HWND, dir: &Path, stem: &str) -> Report {
             let name = fm_fs::unique_name(|n| ops::there(&dir.join(n)), stem, "");
             ops::run(owner, Kind::NewDir, vec![Item::new(dir.join(name))])
         }
-        Err(e) => Report { failed: vec![ops::Failed { src: dir.join(stem), to: None, hr: HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32).0 }], ..Default::default() },
+        Err(e) => ops::failed(dir.join(stem), None, HRESULT::from_win32(e.raw_os_error().unwrap_or(0) as u32)),
     }
 }
 
@@ -440,6 +442,7 @@ pub fn make_links(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, after: After) 
             r.facts = m.facts.into_iter().map(|f| if let ops::Fact::Moved(_, to) = f { ops::Fact::Created(to) } else { f }).collect();
         }
         let _ = std::fs::remove_dir_all(&aside);
+        ops::find_out(&mut r.failed);
         r
     }, Box::new(move |app, r| match (app, r.failed.first()) {
         (Some(app), Some(f)) => {
@@ -453,7 +456,7 @@ pub fn make_links(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, after: After) 
 fn write_link(target: &Path, lnk: &Path) -> Result<()> {
     unsafe {
         let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        let id = pidl(target).ok_or_else(|| Error::from_hresult(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)))?;
+        let id = pidl(target).ok_or_else(|| not_found(target))?;
         sl.SetIDList(id.0)?;
         if let Some(d) = target.parent().filter(|_| !target.is_dir()) {
             let w = wide(&d.to_string_lossy());

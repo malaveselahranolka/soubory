@@ -757,6 +757,20 @@ fn a_cancelled_copy_does_not_take_a_strangers_file_for_its_own() {
     assert!(theirs("dst3/c.txt") && !d.p("dst3/a.bin").exists());
 }
 
+/// Files are asked for before the engine starts: on a disk that does not answer that is all that ever
+/// happens, and it must be seen and cancelled too.
+#[test]
+fn what_waits_for_a_disk_before_the_engine_starts_is_seen() {
+    let old = |secs| State { born: Instant::now().checked_sub(Duration::from_secs(secs)), plan: Plan { kind: Some(Kind::Copy), ..Default::default() }, ..Default::default() };
+    assert!(old(4).shows() && !old(1).shows());
+    assert!(!State { over: true, ..old(4) }.shows());
+    // Windows shows these by itself: with its rights, and what is no copy, move or deletion (an archive).
+    assert!(!State { rights: true, ..old(4) }.shows() && !State { plan: Plan::default(), ..old(4) }.shows());
+    let op = earlier(Kind::Copy, "a.txt".into());
+    let row = words::row(&op, &old(4));
+    assert_eq!((&*row.detail, row.buttons), ("Připravuje se", vec![Do::Pause, Do::Cancel]));
+}
+
 /// An earlier operation of which only the plan is real.
 fn earlier(kind: Kind, src: PathBuf) -> Arc<Op> {
     begin(HWND::default(), "kopírování „a.bin“".into(), None, Plan { kind: Some(kind), sources: vec![src], target: None })

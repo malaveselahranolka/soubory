@@ -2050,6 +2050,7 @@ pub fn describe_io(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(5) => "K této složce nemáte přístup.".into(),
         Some(2) | Some(3) => "Složka neexistuje nebo byla přesunuta.".into(),
+        Some(15) => "Jednotka není připojená.".into(),
         Some(21) => "Zařízení není připravené.".into(),
         Some(53) | Some(67) => "Síťové umístění není dostupné.".into(),
         Some(crate::placebar::LOCKED) => "Jednotku zamkl nástroj BitLocker.".into(),

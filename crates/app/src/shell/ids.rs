@@ -230,7 +230,13 @@ impl Ids {
     }
 
     pub fn lists(&self) -> Lists {
-        Lists { ids: self.absolute().iter().map(|p| ShellId::from_raw(p.0)).collect(), one: self.folders.len() < 2 }
+        Lists { ids: self.absolute().iter().map(|p| ShellId::from_raw(p.0)).collect(), one: self.folders.len() < 2, away: self.away() }
+    }
+
+    /// Why one of those that were not found cannot be reached (an error of Windows): it may be there.
+    pub fn away(&self) -> Option<u32> {
+        let mut ways = fsys::Ways::default();
+        self.missing.iter().find_map(|p| ways.blocked(p))
     }
 
     pub fn menu(&self, hwnd: HWND, dirs: usize) -> Option<IContextMenu> {
@@ -280,6 +286,8 @@ pub(super) struct Lists {
     ids: Vec<ShellId>,
     /// All from one folder.
     one: bool,
+    /// As [`Ids::away`].
+    pub away: Option<u32>,
 }
 
 impl Lists {
@@ -315,6 +323,11 @@ pub fn data_object(hwnd: HWND, paths: &[PathBuf]) -> Option<IDataObject> {
     ids(paths).data_object(hwnd)
 }
 
+/// Why the shell knows nothing at `p`: what its disk or server says of it.
+pub(super) fn not_found(p: &Path) -> Error {
+    std::fs::symlink_metadata(p).err().map_or_else(|| E_FAIL.into(), Error::from)
+}
+
 /// Shell items for an IFileOperation. The folder they share is looked up once: that is what
 /// takes the time with thousands of them.
 #[derive(Default)]
@@ -335,7 +348,7 @@ impl Items {
             let c = child_id(folder, p.file_name()?, data)?;
             Some(Pidl(unsafe { ILCombine(Some(id.0), Some(c.0)) }))
         });
-        let id = id.ok_or_else(|| Error::from_hresult(HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)))?;
+        let id = id.ok_or_else(|| not_found(p))?;
         unsafe { SHCreateItemFromIDList(id.0) }
     }
 }

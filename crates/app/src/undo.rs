@@ -4,6 +4,7 @@
 //! files, permanent deletion, work the shell did by itself) is said instead of guessed.
 //! Shared by all windows, like Explorer's.
 use crate::app::App;
+use crate::fsys::Ways;
 use crate::progress::{self, Op, Plan};
 use crate::shell::ops::{self, Fact, Item, Kind, Report};
 use crate::trace::Id;
@@ -437,7 +438,12 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
                         crate::shell::notify_removed(p);
                         out.facts.push(Fact::DirGone(p.clone()));
                     }
-                    Err(_) if !ops::there(p) => {}
+                    Err(_) if !ops::there(p) => {
+                        if let Some(text) = away(p, &mut Ways::default()) {
+                            kept.push(rev[i].clone());
+                            why.push(text);
+                        }
+                    }
                     Err(_) => {
                         kept.push(rev[i].clone());
                         why.push(format!("složka „{}“ zůstala, něco v ní je", ops::name(p)));
@@ -499,11 +505,18 @@ fn make_dirs(p: &Path, facts: &mut Vec<Fact>) {
     }
 }
 
+/// Why `p` cannot be reached now. What is on a drive that is out is not gone: the step waits for it.
+fn away(p: &Path, ways: &mut Ways) -> Option<String> {
+    ways.blocked(p).map(|c| format!("„{}“: {}", ops::name(p), ops::reason(HRESULT::from_win32(c))))
+}
+
 /// A rename taken back in its place; never over another item.
 fn rename_back(owner: HWND, now: &Path, was: &Path, out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
     let fact = Fact::Moved(was.to_path_buf(), now.to_path_buf());
     if !ops::there(now) {
-        why.push(format!("„{}“ tu už není", ops::name(now)));
+        let away = away(now, &mut Ways::default());
+        kept.extend(away.is_some().then_some(fact));
+        why.push(away.unwrap_or_else(|| format!("„{}“ tu už není", ops::name(now))));
         return;
     }
     let r = crate::shell::rename_now(owner, now, was.file_name().unwrap_or_default());
@@ -518,6 +531,11 @@ fn rename_back(owner: HWND, now: &Path, was: &Path, out: &mut Report, kept: &mut
 /// A batch rename in which items swapped names, `run` last step first. All or nothing, as it was
 /// made: a step on its own would leave an item under its temporary name.
 fn swap_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
+    let mut ways = Ways::default();
+    if let Some(text) = run.iter().find_map(|f| if let Fact::Moved(_, now) = f { away(now, &mut ways).filter(|_| !ops::there(now)) } else { None }) {
+        kept.extend(run.iter().map(|f| (*f).clone()));
+        return why.push(text);
+    }
     let mut steps: Vec<(PathBuf, PathBuf)> = Vec::new();
     for f in run {
         let Fact::Moved(was, now) = f else { continue };
@@ -538,6 +556,8 @@ fn swap_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>,
 fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
     let mut asked: Vec<(&Fact, Item)> = Vec::new();
     let mut gone: Vec<&Path> = Vec::new();
+    let mut ways = Ways::default();
+    let mut blocked = None;
     for f in run {
         let item = match f {
             Fact::Moved(_, p) if to_bin => Item::new(p),
@@ -557,6 +577,9 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
                 make_dirs(d, &mut out.facts);
             }
             asked.push((f, item));
+        } else if let Some(text) = away(&item.src, &mut ways) {
+            kept.push((*f).clone());
+            blocked.get_or_insert(text);
         } else {
             gone.push(match f {
                 Fact::Recycled(a, _) => a,
@@ -566,6 +589,7 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
             });
         }
     }
+    why.extend(blocked);
     let from_bin = matches!(run[0], Fact::Recycled(..));
     match &gone[..] {
         [] => {}
@@ -585,6 +609,7 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
         let dir = first.ancestors().skip(1).find(|d| left.iter().all(|p| p.starts_with(d))).unwrap_or(first);
         why.push(format!("{what} odsud do koše {goes}, {stays} v „{}“", dir.display()));
     }
+    let mut ways = Ways::default();
     for (i, (f, item)) in asked.iter().enumerate() {
         let done = r.facts.iter().find_map(|d| match d {
             Fact::Moved(from, to) if ops::same(from, &item.src) => Some(Some(to)),
@@ -605,7 +630,7 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
                 }
             }
             Some(None) => {}
-            None if ops::there(&item.src) => {
+            None if ops::there(&item.src) || ways.blocked(&item.src).is_some() => {
                 kept.push((*f).clone());
                 if let Some(x) = r.failed.iter().find(|x| ops::same(&x.src, &item.src)) {
                     why.push(format!("„{}“: {}", ops::name(item.name.as_ref().map(Path::new).unwrap_or(&item.src)), ops::reason(HRESULT(x.hr))));
