@@ -67,16 +67,17 @@ fn above(key: &str, has: impl Fn(&str) -> bool) -> Option<&str> {
     std::iter::successors(Some(key), |k| k.rfind('\\').map(|i| &k[..i])).find(|k| has(k))
 }
 
-impl Book {
-    /// An operation moves a folder above it.
-    fn taken(&self, key: &str) -> bool {
-        key.rfind('\\').is_some_and(|i| self.moving.iter().any(|m| above(&key[..i], |k| m.1.contains(k)).is_some()))
-    }
+/// A folder above it is among `of`.
+fn inside(of: &HashSet<String>, key: &str) -> bool {
+    key.rfind('\\').is_some_and(|i| above(&key[..i], |k| of.contains(k)).is_some())
+}
 
-    /// Since when the last operation moves one of them, or a folder above it.
-    fn reads_taken(&self, keys: &[String]) -> Option<Instant> {
-        self.moving.iter().filter(|m| keys.iter().any(|k| above(k, |k| m.1.contains(k)).is_some())).map(|m| m.2).max()
-    }
+/// One of them, or a folder above it, is among `of`.
+fn has(of: &HashSet<String>, keys: &[String]) -> bool {
+    keys.iter().any(|k| above(k, |k| of.contains(k)).is_some())
+}
+
+impl Book {
 
     fn refuses(&mut self, key: &str) -> bool {
         let mut any = false;
@@ -154,12 +155,14 @@ pub struct Away(u64);
 pub fn let_go<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Away {
     let paths: Vec<&Path> = paths.into_iter().collect();
     let away = let_go_files(paths.iter().copied());
+    // (Only its own: what another operation has may be read again by now, see `PATIENCE`.)
+    let mine: HashSet<String> = paths.into_iter().map(key).collect();
     let mut b = book();
-    b.moving.push((away.0, paths.into_iter().map(key).collect(), Instant::now()));
-    let watched = b.watched.iter().filter(|w| b.taken(&w.1)).map(|w| w.2()).count();
-    let read = b.reads.iter().filter(|r| b.reads_taken(&r.1).is_some()).map(|r| r.2.store(true, SeqCst)).count();
+    b.moving.push((away.0, mine.clone(), Instant::now()));
+    let watched = b.watched.iter().filter(|w| inside(&mine, &w.1)).map(|w| w.2()).count();
+    let read = b.reads.iter().filter(|r| has(&mine, &r.1)).map(|r| r.2.store(true, SeqCst)).count();
     if watched + read > 0 {
-        drop(FREED.wait_timeout_while(b, LIMIT, |b| b.watched.iter().any(|w| b.taken(&w.1)) || b.reads.iter().any(|r| b.reads_taken(&r.1).is_some())));
+        drop(FREED.wait_timeout_while(b, LIMIT, |b| b.watched.iter().any(|w| inside(&mine, &w.1)) || b.reads.iter().any(|r| has(&mine, &r.1))));
     }
     away
 }
@@ -177,7 +180,7 @@ pub struct Reading(u64, Arc<AtomicBool>);
 pub fn reading<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Reading {
     let keys: Vec<String> = paths.into_iter().map(key).collect();
     let mut b = book();
-    while let Some(left) = b.reads_taken(&keys).map(|since| PATIENCE.saturating_sub(since.elapsed())).filter(|d| !d.is_zero()) {
+    while let Some(left) = b.moving.iter().filter(|m| has(&m.1, &keys)).map(|m| m.2).max().map(|since| PATIENCE.saturating_sub(since.elapsed())).filter(|d| !d.is_zero()) {
         b = FREED.wait_timeout(b, left).unwrap_or_else(|e| e.into_inner()).0;
     }
     b.next += 1;
@@ -235,7 +238,7 @@ pub struct Watched(u64);
 pub fn watch_folder(dir: &Path, end: impl Fn() + Send + 'static) -> Option<Watched> {
     let key = key(dir);
     let mut b = book();
-    if b.taken(&key) {
+    if b.moving.iter().any(|m| inside(&m.1, &key)) {
         return None;
     }
     b.next += 1;
@@ -358,14 +361,13 @@ pub(crate) mod tests {
     /// that was called.
     pub(crate) fn renamed_meanwhile(dir: &Path, work: impl FnOnce(&mut dyn FnMut())) -> usize {
         let aside = dir.with_extension("jinde");
-        let (mut n, mut t) = (0, None);
+        let (whole, mut n, mut t) = (dir, 0, None);
         work(&mut || {
             n += 1;
             if n > 1 {
                 return;
             }
             let (dir, aside) = (dir.to_path_buf(), aside.clone());
-            let k = key(&dir);
             t = Some(std::thread::spawn(move || {
                 let _away = let_go([&*dir]);
                 for (a, b) in [(&dir, &aside), (&aside, &dir)] {
@@ -376,14 +378,31 @@ pub(crate) mod tests {
                     }
                 }
             }));
-            let start = Instant::now();
-            while !book().reads.iter().any(|r| r.2.load(SeqCst) && r.1.iter().any(|p| above(p, |a| a == k).is_some())) {
-                assert!(start.elapsed() < Duration::from_secs(LONG), "nobody says that it reads");
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            asked_for(whole);
         });
         t.unwrap().join().unwrap();
         n
+    }
+
+    /// Until an operation asks for something in `dir` that is being read.
+    pub(crate) fn asked_for(dir: &Path) {
+        let (k, start) = (key(dir), Instant::now());
+        while !book().reads.iter().any(|r| r.2.load(SeqCst) && r.1.iter().any(|p| above(p, |a| a == k).is_some())) {
+            assert!(start.elapsed() < Duration::from_secs(LONG), "nobody says that it reads");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A long move lets reads in again after a while. Another operation has nothing to do with them.
+    #[test]
+    fn an_operation_asks_only_for_its_own_paths() {
+        let long = let_go([Path::new(r"Q:\long")]);
+        // (As if it went on for that long.)
+        book().moving.iter_mut().filter(|m| m.0 == long.0).for_each(|m| m.2 = m.2.checked_sub(PATIENCE).unwrap());
+        let r = reading([Path::new(r"Q:\long\a.bin")]);
+        drop(let_go([Path::new(r"Q:\other")]));
+        assert!(!r.wanted());
+        drop((r, long));
     }
 
     #[test]
