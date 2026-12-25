@@ -547,8 +547,8 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf], other: HashMap<String, P
                 let to_bin = match first {
                     Fact::Moved(a, _) => goes_to_bin(a),
                     // Nor may a full bin throw out for it what the same step put there and has yet to
-                    // bring back.
-                    Fact::Created(_) => of.iter().any(|p| !ops::there(p)) || rev[i..].iter().copied().chain(&kept).any(|f| matches!(f, Fact::Recycled(..))),
+                    // bring back. (Or has brought back already: it waits beside the new one.)
+                    Fact::Created(p) => out.other.contains_key(&ops::key(p)) || of.iter().any(|p| !ops::there(p)) || rev[i..].iter().copied().chain(&kept).any(|f| matches!(f, Fact::Recycled(..))),
                     _ => false,
                 };
                 let run = &rev[i..i + n];

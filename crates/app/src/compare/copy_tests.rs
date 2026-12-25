@@ -895,6 +895,10 @@ fn two_versions_left_beside_each_other_stay_on_ctrl_z() {
         assert_eq!(texts(&t), [("a.txt".into(), is.into()), ("~fm-a.txt".into(), comes.into())], "{}", said(&app));
         let head = if back { "Opakováno jen zčásti" } else { "Vráceno jen zčásti" };
         assert_eq!(said(&app), format!("{head}: kopírování „a.txt“ („a.txt“: položka tu už není, „a.txt“ je teď „~fm-a.txt“, to jméno už tu bylo)"));
+        // Still into the bin or not at all.
+        progress::hook_next(|_| ops::bin_holds(0, 1));
+        go(&mut app);
+        assert_eq!(texts(&t), [("a.txt".into(), is.into()), ("~fm-a.txt".into(), comes.into())], "{}", said(&app));
         go(&mut app);
         assert_eq!(texts(&t), [("a.txt".into(), comes.into())], "{}", said(&app));
         // The way back has two parts now, too.
@@ -927,8 +931,8 @@ fn another_try_knows_the_version_that_waits_in_the_folder() {
 #[test]
 fn an_old_version_that_could_not_be_renamed_does_not_say_that_its_name_is_taken() {
     for back in [false, true] {
-        let (t, mut app, [go, _]) = one(&format!("noname{back}"), back);
-        let comes = if back { "nová verze" } else { "stará" };
+        let (t, mut app, [go, again]) = one(&format!("noname{back}"), back);
+        let (is, comes) = if back { ("stará", "nová verze") } else { ("nová verze", "stará") };
         let scan = scanned(&t, &[true], false);
         go(&mut app);
         drop(scan.lock().unwrap().take());
@@ -937,6 +941,9 @@ fn an_old_version_that_could_not_be_renamed_does_not_say_that_its_name_is_taken(
         assert_eq!(said(&app), format!("{head}: kopírování „a.txt“ („a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: používá ji jiný program)"));
         go(&mut app);
         assert_eq!(texts(&t), [("a.txt".into(), comes.into())], "{}", said(&app));
+        again(&mut app);
+        again(&mut app);
+        assert_eq!(texts(&t), [("a.txt".into(), is.into())], "{}", said(&app));
     }
 }
 
