@@ -1047,6 +1047,60 @@ fn row(name: &str, full: PathBuf, attrs: u32) -> fsys::Entry {
     fsys::Entry { is_dir: attrs == 0x10, attrs, full: Some(full), ..crate::app::tests::test_entry(name) }
 }
 
+/// Two sticks take turns under one letter, with files of the same names: nothing of what was done on one is
+/// taken back or done again on the other.
+#[test]
+fn undo_knows_the_disk_it_is_for() {
+    use crate::undo::{DISKS, next};
+    let mut b = Bench::new("disks");
+    b.w("e/smlouva.txt", "na první");
+    b.w("e/pryc.txt", "p");
+    b.w("e/jmeno.txt", "j");
+    b.w("d/kopie.txt", "k");
+    let (e, d) = (b.p("e"), b.p("d"));
+    let drive = e.clone();
+    let stick = move |n: u32| {
+        let mut v = DISKS.lock().unwrap();
+        v.retain(|d| d.0 != drive);
+        v.push((drive.clone(), n));
+    };
+    stick(1);
+    transfer(HWND::default(), vec![e.join("smlouva.txt")], d.clone(), true, nothing_after());
+    transfer(HWND::default(), vec![d.join("kopie.txt")], e.clone(), false, nothing_after());
+    b.app.go(Loc::Folder(e.clone()));
+    b.select(&["pryc.txt"]);
+    delete(&mut b.app, false);
+    rename(&mut b.app, &e.join("jmeno.txt"), "nove.txt", |_, _, _, r| assert_eq!(r, Ok(())));
+    let first = b.tree();
+    assert_eq!(first, ["d/", "d/kopie.txt=k", "d/smlouva.txt=na první", "e/", "e/kopie.txt=k", "e/nove.txt=j"]);
+    // Another one comes, which has them all.
+    stick(2);
+    let what = next(true).unwrap();
+    for again in [true, false] {
+        let said = b.undo();
+        assert!(said.starts_with(&format!("Vrátit se nepodařilo: {what} (v jednotce ")) && said.contains(" je teď jiný disk)"), "{said}");
+        assert_eq!(b.tree(), first, "{said}");
+        // (Like one on a drive that is out, it gets one more try and then makes way.)
+        assert_eq!(next(true).as_ref() == Some(&what), again);
+    }
+    // Back is the first.
+    stick(1);
+    b.undo();
+    assert!(b.p("e/pryc.txt").is_file());
+    b.undo();
+    b.undo();
+    let back = ["d/", "d/kopie.txt=k", "e/", "e/nove.txt=j", "e/pryc.txt=p", "e/smlouva.txt=na první"];
+    assert_eq!(b.tree(), back);
+    // Nor is anything done again there.
+    stick(2);
+    assert!(b.redo().contains("je teď jiný disk"));
+    assert_eq!(b.tree(), back);
+    stick(1);
+    b.redo();
+    assert_eq!(b.tree_names("e"), ["nove.txt", "pryc.txt"]);
+    DISKS.lock().unwrap().retain(|d| d.0 != e);
+}
+
 const FILES: [&str; 2] = ["a.txt", "b.jpg"];
 
 fn doors_bench(tag: &str) -> (Bench, [Loc; 2]) {
