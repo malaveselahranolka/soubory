@@ -16,7 +16,7 @@ use crate::player::Player;
 use crate::pool::Pool;
 use crate::scroll::{self, Area, Bar};
 use crate::theme::{Color, Theme};
-pub use hold::{Hold, hold, let_go, released};
+pub use hold::{Hold, away, hold, let_go, released};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -415,6 +415,8 @@ impl Preview {
     pub fn leave(&mut self, root: &str) {
         if fsys::root_key(&self.path).as_deref() == Some(root) {
             self.clear();
+            // At once: a reader may take a moment more for a file that is only passed over.
+            self.newest.store(u64::MAX, SeqCst);
         }
     }
 
@@ -1620,6 +1622,23 @@ pub(crate) mod tests {
         (p.left, p.pages) = (vec![Way::Handler], Some(Pages::open(job("není tu.pdf".into()), true).0));
         p.accept(Arrived { id: p.id, generation: p.generation, what: What::Page(crate::pdf::Answer::locked()) });
         assert!(p.left.is_empty() && p.why().is_some_and(|w| w.contains("heslem")));
+    }
+
+    /// The reading of a document may go on for a while when it is only passed over.
+    #[test]
+    fn a_drive_that_is_removed_ends_what_is_read_from_it() {
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        (p.path, p.entry) = (PathBuf::from(r"Q:\a.docx"), Some(entry("a.docx", 9)));
+        p.renew();
+        let j = p.job(Way::Office).unwrap();
+        p.leave("R:\\");
+        assert!(j.wanted());
+        p.leave("Q:\\");
+        assert!(j.over() && p.job(Way::Office).is_none());
+        // What is shown after that is read again.
+        (p.path, p.entry) = (PathBuf::from(r"R:\a.docx"), Some(entry("a.docx", 9)));
+        p.renew();
+        assert!(p.job(Way::Office).unwrap().wanted() && !j.over());
     }
 
     #[test]

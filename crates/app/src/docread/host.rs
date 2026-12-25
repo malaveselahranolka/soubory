@@ -5,7 +5,7 @@
 use super::*;
 use crate::contents;
 use crate::helper::{self, Borrowed, Child, Frame, Refused};
-use crate::preview::{Content, FAILED, Job, Made, cannot, unread};
+use crate::preview::{Content, FAILED, Job, Made, away, cannot, unread};
 use std::io::SeekFrom;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
@@ -102,10 +102,11 @@ impl Desk {
         let lent = child.lend_open(file).ok_or(Content::Stuck)?;
         let ext = j.path.extension().unwrap_or_default().to_string_lossy();
         let line = format!("doc {} {} {ext}", lent.handle(), TIME.as_millis());
-        // Stopped at once when an operation needs the file, or the preview is gone.
+        // Stopped at once when the preview is gone, or an operation needs the file: that ends the job
+        // only as long as the preview has not gone on to another one.
         let left = Cell::new(None);
         let waits = || {
-            j.wanted() || !j.over() && {
+            j.wanted() || !j.over() && !away(&j.path) && {
                 left.set(left.get().or_else(|| Some(Instant::now())));
                 left.get().is_some_and(|t| t.elapsed() < grace)
             }
@@ -380,6 +381,40 @@ mod tests {
             std::fs::rename(&hangs, d.0.join("jinak")).unwrap();
             std::fs::rename(d.0.join("jinak"), &hangs).unwrap();
         }
+    }
+
+    /// The preview has gone on to another file, and the one before may still take as long as a new
+    /// process would: not when an operation needs it.
+    #[test]
+    fn an_operation_takes_a_file_that_was_passed_over() {
+        let d = Dir::new("passed");
+        let (hangs, good) = (d.docx("a.fm-hang", ""), d.docx("b.docx", "text"));
+        let j = job(good.clone());
+        assert_eq!(text(read(&j)), "text");
+        j.docs.0.lock().unwrap().start = LONG;
+        let j = next_job(&j, Some(hangs.clone()));
+        std::thread::scope(|s| {
+            let at_work = s.spawn(|| {
+                let _held = crate::preview::hold(&hangs, None).unwrap();
+                text(read(&j))
+            });
+            // Until the process has the file: the desk is taken for longer than it is to look.
+            let (mut taken, since) = (0, Instant::now());
+            while taken < 100 && since.elapsed() < LONG {
+                taken = if j.docs.0.try_lock().is_err() { taken + 1 } else { 0 };
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _next = next_job(&j, Some(good));
+            let (since, moved) = (Instant::now(), d.0.with_extension("jinam"));
+            let _away = crate::preview::let_go([d.0.as_path()]);
+            // Its folder, too. (Two seconds are enough, but not for a machine that is busy.)
+            while std::fs::rename(&d.0, &moved).is_err() {
+                assert!(since.elapsed() < LONG / 5, "still open");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::fs::rename(&moved, &d.0).unwrap();
+            assert_eq!(at_work.join().unwrap(), "stuck");
+        });
     }
 
     /// By what is in the file, whatever it is called.
