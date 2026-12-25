@@ -116,6 +116,7 @@ fn path_of(a: &Ask) -> &Path {
 
 fn answer(a: &Ask) -> i32 {
     match a {
+        Ask::Path(p, ..) if crate::links::barred(p).is_some() => -1,
         Ask::Path(p, is_dir, _) => {
             crate::pool::maybe_fake_stuck(p);
             sys_index(&p.to_string_lossy(), *is_dir, false)

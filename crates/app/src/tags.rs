@@ -310,6 +310,12 @@ pub fn binned(p: &Path) -> bool {
     bin_part(p).is_some()
 }
 
+/// The bin's folder in the path when that alone does not tell whether it is Windows' own.
+pub fn doubtful_bin(p: &Path) -> Option<PathBuf> {
+    let n = bin_part(p).filter(|&n| n != 2 || crate::fsys::is_remote(p))?;
+    Some(p.components().take(n + 1).collect())
+}
+
 /// Whether Windows itself has this bin: it is at the root of a disk, or on a server in a folder of the
 /// user's that is kept there. Asks the disk (on a worker) when the path does not tell.
 pub fn real_bin(p: &Path) -> bool {

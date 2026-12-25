@@ -836,7 +836,8 @@ pub fn slow_press(app: &App, i: usize, x: f32, y: f32) {
         // In a list the rest of the row is for selecting and dragging, not the name.
         r.contains(x, y) && (icons || x < r.x + w)
     };
-    if alone && !fresh && app.focus == Focus::Content && on_name() {
+    // Where nothing is renamed a slow second click is no request to be refused.
+    if alone && !fresh && app.focus == Focus::Content && !t.loc.only_shows() && on_name() {
         SLOW.with(|s| *s.borrow_mut() = Some(t.path_of(i)));
     }
 }
@@ -1092,7 +1093,7 @@ fn window_key(vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -> bool {
     match vk {
         _ if ctrl && alt => false,
         VK_F10 if shift => false,
-        VIRTUAL_KEY(0x70..=0x87) | VK_BROWSER_BACK | VK_BROWSER_FORWARD => true, // F1 to F24
+        VIRTUAL_KEY(0x70..=0x87) | VK_BROWSER_BACK | VK_BROWSER_FORWARD | VK_BROWSER_HOME => true, // F1 to F24
         // Alt+digits write a character by its number.
         VIRTUAL_KEY(0x60..=0x69) | VK_BACK if alt => false,
         VK_CONTROL | VK_SHIFT | VK_MENU | VK_SPACE => false,

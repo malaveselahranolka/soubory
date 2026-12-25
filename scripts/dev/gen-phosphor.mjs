@@ -19,6 +19,8 @@ const NAMES = [
   'archive', 'table', 'presentation-chart', 'text-aa', 'brackets-curly', 'code',
   // previews: player, zoom, turning and cropping a picture
   'play', 'pause', 'speaker-high', 'speaker-x', 'minus', 'arrow-counter-clockwise', 'arrow-clockwise', 'crop',
+  // „Domů“
+  'compass',
 ]
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const pascal = n => n.split('-').map(p => p[0].toUpperCase() + p.slice(1)).join('')

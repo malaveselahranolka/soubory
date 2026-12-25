@@ -106,6 +106,10 @@ const C_SHARE: u32 = OWN + 145;
 /// "Co zabírá místo", and the button of its bar where that has no room.
 pub(crate) const C_USAGE: u32 = OWN + 170;
 const C_USAGE_BUTTON: u32 = OWN + 169;
+/// "Najít duplicity", and "Označit navržené" where its bar has no room for it.
+pub(crate) const C_DUPS: u32 = OWN + 190;
+const C_DUPS_MARK: u32 = OWN + 191;
+const C_DUPS_UNMARK: u32 = OWN + 192;
 pub(crate) const C_FULL: u32 = OWN + 105;
 pub(crate) const C_UNDO: u32 = OWN + 106;
 pub(crate) const C_REDO: u32 = OWN + 107;
@@ -203,7 +207,7 @@ fn track_aligned(app: &App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) 
         let _ = SetForegroundWindow(app.hwnd);
         #[cfg(test)]
         if menudev::written(m) {
-            return 0;
+            return menudev::MEANWHILE.take().map_or(0, |f| f());
         }
         #[cfg(debug_assertions)]
         menudev::before(m);
@@ -330,7 +334,7 @@ pub(crate) fn on_menu_thread(f: impl FnOnce(HWND) + Send + 'static) {
 /// that is still being opened does nothing.
 pub fn open_path(hwnd: HWND, path: &Path) {
     // Debug builds: with `FM_FAKE_OPEN` set a test run starts no program on the user's desktop.
-    if cfg!(debug_assertions) && std::env::var_os("FM_FAKE_OPEN").is_some() {
+    if cfg!(test) || cfg!(debug_assertions) && std::env::var_os("FM_FAKE_OPEN").is_some() {
         return crate::prefs::log(&format!("open: {}", path.display()));
     }
     static OPENING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -392,6 +396,7 @@ pub fn properties(app: &mut App) {
         app.fail(HUNG);
         return;
     }
+    note_left_out(app);
     match paths.len() {
         0 if app.tab().sel.count() > 0 => {
             // The Bin's row among what takes up space.
@@ -423,6 +428,13 @@ fn note_missing(app: &mut App, used: usize, asked: usize, away: Option<u32>) {
         app.fail(&why.map_or("Vybrané položky tu už nejsou.".into(), |w| format!("Vybrané položky nejde přečíst: {w}.")));
     } else if used < asked {
         app.fail(&format!("Použito {} z {asked}, ostatní {}.", ops::items(used), why.map_or("tu už nejsou".into(), |w| format!("nejde přečíst: {w}"))));
+    }
+}
+
+/// A phone selected with files does not go along with them.
+fn note_left_out(app: &mut App) {
+    if let Some(s) = crate::shellns::left_out(app) {
+        app.note(&s);
     }
 }
 
@@ -537,7 +549,7 @@ fn terminal(exe: &str, dir: &Path) -> std::process::Command {
 /// Tags live in one store for all windows: every window showing a tag place or grouped by tags
 /// lists again (background tabs do it when shown).
 pub fn can_tag(app: &App) -> bool {
-    app.tab().sel.count() > 0 && !matches!(app.tab().loc, crate::app::Loc::Shell { .. })
+    crate::shellns::selected_files(app).is_some()
 }
 
 /// The palette's tag commands, as the item menu's.
@@ -581,7 +593,10 @@ pub fn drag_out(app: &mut App, i: usize) {
     }
     let dobj = match crate::shellns::selection(app) {
         Some(crate::shellns::Sel::Ids(ids)) => crate::shellns::ui_object::<IDataObject>(app.hwnd, &ids),
-        Some(crate::shellns::Sel::Paths(p)) => files_to_drag(app, p),
+        Some(crate::shellns::Sel::Paths(p)) => {
+            note_left_out(app);
+            files_to_drag(app, p)
+        }
         None => None,
     };
     let shelf = app.tab().loc == Loc::Shelf;
@@ -711,10 +726,19 @@ fn link_data(lnk: &Path, find: bool) -> Option<(PathBuf, u32)> {
 
 // ---- Recents -------------------------------------------------------------------------------------------------
 
+/// Where Windows keeps the shortcuts to them. Debug builds: `FM_FAKE_RECENT=DIR`.
+fn recent_dir() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    if let Some(d) = std::env::var_os("FM_FAKE_RECENT") {
+        return Some(d.into());
+    }
+    fsys::known_place(&FOLDERID_Recent)
+}
+
 /// Recently opened files from Windows' Recent folder, newest first. Folders are left out (Finder).
 /// Reads shortcuts and asks every drive they point to: on a worker.
 pub fn recent_items(limit: usize) -> Vec<Entry> {
-    let Some(dir) = fsys::known_folder(&FOLDERID_Recent) else {
+    let Some(dir) = recent_dir() else {
         return Vec::new();
     };
     let mut links: Vec<(u64, PathBuf)> = fsys::list_dir(&dir, true)

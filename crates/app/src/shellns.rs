@@ -4,7 +4,7 @@
 //! Explorer. Listing runs on a worker thread because network and device folders can be slow.
 use crate::app::{App, Loc};
 use crate::fsys::Entry;
-use std::{ffi::c_void, path::PathBuf, sync::Arc};
+use std::{ffi::c_void, path::{Path, PathBuf}, sync::Arc};
 use windows::{
     Win32::{
         Foundation::*,
@@ -396,22 +396,37 @@ pub fn selection(app: &App) -> Option<Sel> {
     if idx.is_empty() {
         return None;
     }
-    if !matches!(t.loc, Loc::Shell { .. }) && idx.iter().all(|&i| t.entries[i].shell.is_none()) {
+    // A phone has only an ID, and the shell takes several only from one folder (ui_object). That is
+    // so with the drives of this computer beside it: they get theirs too. With anything else, and
+    // with a drive that would keep the window waiting for it, the phone stays out (left_out).
+    let near = |p: &Path| crate::fsys::is_letter(p) && !crate::fsys::busy(p) && crate::devices::gone(p).is_none();
+    let by_id = |&i: &usize| t.entries[i].shell.is_some() || t.entries[i].full.as_deref().is_some_and(near);
+    if !matches!(t.loc, Loc::Shell { .. }) && (idx.iter().all(|&i| t.entries[i].shell.is_none()) || !idx.iter().all(by_id)) {
         return Some(Sel::Paths(t.selected_paths()));
     }
-    // A drive selected together with a phone in "Tento počítač" gets its ID too.
     let id = |i: usize| t.entries[i].shell.clone().or_else(|| t.entries[i].full.as_ref().and_then(|p| ShellId::parse(&p.to_string_lossy())));
     let ids: Vec<ShellId> = idx.into_iter().filter_map(id).collect();
     (!ids.is_empty()).then_some(Sel::Ids(ids))
+}
+
+/// What is selected and does not go along with the paths of the rest.
+pub fn left_out(app: &App) -> Option<String> {
+    let Sel::Paths(_) = selection(app)? else { return None };
+    let t = app.tab();
+    let names: Vec<&str> = t.sel.indices().into_iter().map(|i| &t.entries[i]).filter(|e| e.id_only()).map(|e| e.name.as_str()).collect();
+    (!names.is_empty()).then(|| format!("Bez cesty na disku, vynecháno: {}.", names.join(", ")))
 }
 
 /// The selection as plain files and folders on a disk; None elsewhere (a phone, an archive, the
 /// Bin with its `$R…` names) and for drives. To change them ask `App::refuses` as well.
 pub fn selected_files(app: &App) -> Option<Vec<PathBuf>> {
     let t = app.tab();
+    if t.sel.indices().iter().any(|&i| t.is_drive(&t.entries[i])) {
+        return None;
+    }
     match selection(app)? {
-        Sel::Paths(p) if !t.sel.indices().iter().any(|&i| t.is_drive(&t.entries[i])) => Some(p),
-        _ => None,
+        Sel::Paths(p) => Some(p),
+        Sel::Ids(_) => None,
     }
 }
 
@@ -880,6 +895,50 @@ mod tests {
         .join()
         .unwrap();
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A phone has only an ID and what is selected with it a path. The shell takes IDs together
+    /// only from one folder, and to make them of paths may wait for a disk or a server.
+    #[test]
+    fn a_phone_goes_along_with_drives_only() {
+        let far = crate::fsys::free_drive(6);
+        crate::fsys::hangs(&far, true);
+        let c = PathBuf::from(format!("{}\\", std::env::var("SystemDrive").unwrap()));
+        let (folder, file, share) = (PathBuf::from(r"C:\Windows"), PathBuf::from(r"C:\Windows\System32\notepad.exe"), PathBuf::from(r"\\localhost\filmy"));
+        let row = |p: &PathBuf| Entry { is_dir: *p != file, attrs: 0x10, ..crate::fsys::bare_entry(p) };
+        // An ID right under "Tento počítač", as a phone's is.
+        let phone = Entry { name: "Telefon".into(), full: None, shell: ShellId::parse(&c.to_string_lossy()), ..row(&c) };
+        for loc in [Loc::Home, Loc::Computer] {
+            let mut app = crate::home::tests::page(&[], &[]);
+            app.tab_mut().loc = loc.clone();
+            app.tab_mut().entries = std::iter::once(phone.clone()).chain([&c, &folder, &file, &share, &far].map(row)).collect();
+            let mut picked = |rows: &[usize]| {
+                app.tab_mut().sel = crate::sel::Selection::new(6);
+                app.tab_mut().sel.set_many(rows.iter().copied(), &[]);
+                assert_eq!((selected_files(&app).is_some(), rows), (loc == Loc::Home && !rows.contains(&0) && !rows.contains(&1), rows));
+                match selection(&app).unwrap() {
+                    Sel::Paths(p) => {
+                        assert_eq!(left_out(&app).as_deref(), rows.contains(&0).then_some("Bez cesty na disku, vynecháno: Telefon."));
+                        Ok(p)
+                    }
+                    Sel::Ids(ids) => {
+                        assert!(ids.iter().all(|i| i.parent() == ids[0].parent()), "{rows:?}");
+                        assert_eq!(left_out(&app), None, "{rows:?}");
+                        Err(ids.len())
+                    }
+                }
+            };
+            assert_eq!(picked(&[0]), Err(1), "{loc:?}");
+            // (Another test may just be asking C: for its space.)
+            assert!((0..2000).any(|_| picked(&[0, 1]) == Err(2) || { std::thread::sleep(std::time::Duration::from_millis(10)); false }), "{loc:?}");
+            assert_eq!(picked(&[2, 3]), Ok(vec![folder.clone(), file.clone()]));
+            // With anything else the phone stays out of it.
+            assert_eq!(picked(&[0, 2, 3]), Ok(vec![folder.clone(), file.clone()]));
+            assert_eq!(picked(&[0, 1, 2]), Ok(vec![c.clone(), folder.clone()]));
+            assert_eq!(picked(&[0, 4]), Ok(vec![share.clone()]), "a share is no drive of this computer");
+            assert_eq!(picked(&[0, 1, 5]), Ok(vec![c.clone(), far.clone()]), "it does not answer");
+        }
+        crate::fsys::hangs(&far, false);
     }
 
     /// Windows makes no folder in an archive: fm says so, without a dialog of Windows' own.

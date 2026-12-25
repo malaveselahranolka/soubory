@@ -890,7 +890,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             app.pick = Some(p);
         }
         // App::new built the sidebar and the theme from default prefs.
-        if !app.prefs.favorites.is_empty() || !app.prefs.saved.is_empty() || !app.prefs.side_hidden.is_empty() || app.prefs.side_tree {
+        if !app.prefs.favorites.is_empty() || !app.prefs.saved.is_empty() || !app.prefs.side_hidden.is_empty() || app.prefs.side_tree || app.prefs.start == "overview" {
             crate::sidebar::rebuild(&mut app);
         }
         if app.prefs.style != Default::default() {
@@ -946,6 +946,9 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             app.reload(None);
         } else {
             crate::search::request_sizes(app);
+        }
+        if app.tab().loc == Loc::Home {
+            crate::home::look(app);
         }
         crate::win::trace("dwm_title_watch");
         crate::droptarget::register(hwnd);
@@ -1076,7 +1079,7 @@ fn drives_changed() {
 
 /// The drive `root` is to be ejected: every tab leaves it.
 pub fn leave_drive(root: &str) {
-    follow_drives(|p| crate::fsys::root_key(p).as_deref() == Some(root));
+    follow_drives(|p| crate::links::on(p, root));
 }
 
 /// Sidebars, "Tento počítač" and tabs on drives that went away, in every window.
@@ -1792,6 +1795,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
         } else {
             let vk = match key {
                 "del" => VK_DELETE,
+                "ins" => VK_INSERT,
                 "enter" => VK_RETURN,
                 "esc" => VK_ESCAPE,
                 "tab" => VK_TAB,

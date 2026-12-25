@@ -124,7 +124,8 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
 fn start_name(start: &str) -> String {
     let start = if start.is_empty() { "home" } else { start };
     match crate::target::STARTS.iter().find(|s| s.0 == start) {
-        Some(s) => s.1.into(),
+        // The menu says what is in „Domů“, the button has no room for it.
+        Some(s) => s.1.split(" (").next().unwrap_or_default().into(),
         None => std::path::Path::new(start).file_name().map_or_else(|| start.to_string(), |n| n.to_string_lossy().into_owned()),
     }
 }
@@ -836,6 +837,7 @@ mod tests {
     fn start_places_have_names() {
         assert_eq!(start_name(""), "Domovská složka");
         assert_eq!(start_name("computer"), "Tento počítač");
+        assert_eq!(start_name("overview"), "Domů");
         assert_eq!(start_name(r"D:\Práce"), "Práce");
         assert_eq!(start_name(r"D:\"), r"D:\");
     }

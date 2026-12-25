@@ -25,7 +25,7 @@ use windows::core::PCWSTR;
 const LONG: Duration = Duration::from_secs(300);
 
 fn child() -> Child {
-    Child::start("--dev-helper", None).unwrap()
+    Child::start("--dev-helper", None, 1 << 20).unwrap()
 }
 
 fn ask(c: &mut Child, line: &str) -> Result<String, ()> {
@@ -101,6 +101,14 @@ fn one_child_answers_request_after_request() {
     assert!(ask(&mut c, "a\nid").is_err());
 }
 
+/// The folder a process runs in cannot be renamed or deleted, nor its drive removed. A child's is
+/// Windows' own, wherever fm was started.
+#[test]
+fn a_child_holds_no_folder_of_the_user() {
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    assert_eq!(ask(&mut child(), "folder").unwrap().to_lowercase(), system.to_str().unwrap().to_lowercase());
+}
+
 #[test]
 fn a_crash_costs_only_the_child() {
     let mut c = child();
@@ -145,6 +153,21 @@ fn a_child_that_hangs_is_ended() {
     assert!(p.ends());
 }
 
+/// `wanted` may wait inside, while the user has the work paused: that is not the child's time.
+#[test]
+fn a_pause_is_not_waited_for_the_child() {
+    let (limit, asked) = (Duration::from_secs(10), std::cell::Cell::new(0));
+    let paused = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            std::thread::sleep(limit + Duration::from_secs(1));
+        }
+        asked.get() < 3
+    };
+    assert!(child().ask("hang", limit, paused).is_err());
+    assert_eq!(asked.get(), 3, "it was given up although it had its time still before it");
+}
+
 #[test]
 fn broken_frames_end_the_child() {
     // Longer than any frame may be, and cut off.
@@ -154,6 +177,16 @@ fn broken_frames_end_the_child() {
         assert!(ask(&mut c, line).is_err(), "{line}");
         assert!(p.ends());
     }
+}
+
+/// What it says is kept in fm, so not more than its answers need, whatever the pipe would carry.
+#[test]
+fn an_answer_may_be_so_long_and_no_longer() {
+    let mut c = Child::start("--dev-helper", None, 1000).unwrap();
+    let p = Process::of(&ask(&mut c, "id").unwrap());
+    assert_eq!(ask(&mut c, "frame 1000").unwrap().len(), 1000);
+    assert!(ask(&mut c, "frame 1001").is_err());
+    assert!(p.ends());
 }
 
 #[test]
@@ -171,7 +204,7 @@ fn frames_come_unasked_until_the_end() {
 
 #[test]
 fn the_job_allows_one_process_and_so_much_memory() {
-    let mut c = Child::start("--dev-helper", Some(256 << 20)).unwrap();
+    let mut c = Child::start("--dev-helper", Some(256 << 20), 100).unwrap();
     assert_eq!(ask(&mut c, "process").unwrap(), "false");
     assert_eq!(ask(&mut c, "memory 64").unwrap(), "true");
     assert_eq!(ask(&mut c, "memory 512").unwrap(), "false");
@@ -191,21 +224,6 @@ fn a_child_that_hangs_ends_with_fm() {
     fm.kill().unwrap();
     fm.wait().unwrap();
     assert!(p.ends());
-}
-
-#[test]
-fn documents_are_read_and_one_that_hangs_is_given_up() {
-    let d = Dir::new("text");
-    let rtf = d.file("smlouva.rtf", br"{\rtf1\ansi\ansicpg1250\deff0{\fonttbl{\f0\fnil Arial;}}\pard\f0 V\'e1\'9een\'e1 smlouva\par}");
-    let stuck = d.file("fm-helper-uvizne.rtf", &std::fs::read(&rtf).unwrap());
-    // Only this file's name has it, so the other tests do not mind.
-    unsafe { std::env::set_var("FM_FAKE_STUCK", "fm-helper-uvizne") };
-    let mut c = Child::start("--read-text", None).unwrap();
-    let line = |p: &Path| format!("1000\t{}", p.display());
-    let (kind, text) = c.ask(&line(&rtf), LONG, || true).unwrap();
-    assert_eq!((kind, String::from_utf8(text).unwrap().trim()), (1, "Vážená smlouva"));
-    assert_eq!(c.ask(&line(&d.0.join("není.rtf")), LONG, || true).unwrap(), (3, Vec::new()));
-    assert!(c.ask(&line(&stuck), Duration::from_millis(300), || true).is_err());
 }
 
 // ---- lending --------------------------------------------------------------------------------------

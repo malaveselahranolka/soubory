@@ -22,7 +22,7 @@ impl Slide {
         if self.body.is_empty() && title.text.is_empty() {
             self.body.push(Piece::Text(Para::new(Look::Note, "Snímek bez textu")));
         }
-        put(out, Para { text: title.text.replace('\n', " "), look: Look::H2, ..Default::default() });
+        put(out, Para { text: title.text.replace('\n', " "), look: Look::H2, rtl: title.rtl, ..Default::default() });
         out.append(&mut self.body);
     }
 }
@@ -94,13 +94,15 @@ impl Text for Slides<'_> {
         let d = x.depth();
         let (mut line, mut level, mut right) = (Line::default(), 0, false);
         let mut mark = self.points.then(|| "•".to_string());
-        let mut auto = None;
+        let (mut auto, mut rtl) = (None, None);
         let mut look = (false, false);
         while let Some(e) = x.within(d) {
             match e {
                 Event::Open("pPr") => {
                     level = x.num::<usize>("lvl").unwrap_or(0).min(8);
-                    right = x.attr("algn").as_deref() == Some("r");
+                    rtl = x.attr("rtl").map(|_| x.on("rtl"));
+                    // The end of its lines.
+                    right = x.attr("algn").as_deref() == Some(if rtl == Some(true) { "l" } else { "r" });
                     let mut font = String::new();
                     let d = x.depth();
                     while let Some(e) = x.within(d) {
@@ -123,7 +125,6 @@ impl Text for Slides<'_> {
                     let d = x.depth();
                     while let Some(e) = x.within(d) {
                         if let Event::Text(t) = e {
-                            self.stop.took(0, t.len());
                             line.push(&t, look.0, look.1);
                         }
                     }
@@ -132,6 +133,7 @@ impl Text for Slides<'_> {
                 _ => {}
             }
         }
+        self.stop.took(0, line.text.len());
         // An empty paragraph shows no point and takes no number.
         if line.text.trim().is_empty() {
             return right;
@@ -147,7 +149,7 @@ impl Text for Slides<'_> {
         } else {
             self.count[level] = Default::default();
         }
-        put(out, line.para(None, mark.unwrap_or_default(), depth));
+        put(out, Para { rtl, ..line.para(None, mark.unwrap_or_default(), depth) });
         right
     }
 }

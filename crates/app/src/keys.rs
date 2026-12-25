@@ -80,7 +80,7 @@ pub fn open_apart(app: &mut App, window: bool) {
     let shell = matches!(t.loc, Loc::Shell { .. });
     let picked = t.sel.indices();
     if window && !shell && picked.iter().all(|&i| t.entries.get(i).is_some_and(|e| e.is_dir)) {
-        let dirs: Vec<_> = picked.iter().map(|&i| t.usage_of(i).unwrap_or_else(|| Loc::Folder(t.path_of(i)))).collect();
+        let dirs: Vec<_> = picked.iter().filter_map(|&i| crate::shellns::loc_of(app, i)).collect();
         if dirs.len() > 1 && !crate::win::confirm(app, &format!("Otevřít {}, každou v samostatném okně?", folders(dirs.len()))) {
             return;
         }

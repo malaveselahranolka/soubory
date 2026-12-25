@@ -67,6 +67,12 @@ impl Bench {
         v.sort();
         v
     }
+    /// What is right in a folder.
+    pub(super) fn tree_names(&self, dir: &str) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.p(dir)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
     pub(super) fn note(&mut self) -> String {
         self.app.status_note.take().map(|n| n.text).unwrap_or_default()
     }
@@ -584,6 +590,16 @@ fn what_an_undo_brings_back_is_selected() {
     b.select(&["c.txt"]);
     b.undo();
     assert_eq!(picked(&b), ["c.txt"]);
+    // It took so long that something else was selected meanwhile: the next key is meant for that. What
+    // came back is in the list all the same.
+    b.app.go(crate::app::Loc::Folder(b.root.clone()));
+    b.select(&["b.txt"]);
+    let late = b.w("late.txt", "l");
+    let r = Report { facts: vec![Fact::Moved(b.p("cil/late.txt"), late)], ..Default::default() };
+    crate::undo::select_back(Some(&mut b.app), &r, Instant::now().checked_sub(SOON).unwrap());
+    assert_eq!((picked(&b), b.app.tab().entries.iter().any(|e| e.name == "late.txt")), (vec!["b.txt".to_string()], true));
+    crate::undo::select_back(Some(&mut b.app), &r, Instant::now());
+    assert_eq!(picked(&b), ["late.txt"]);
 }
 
 /// A deleted folder may be opened by its path. What is renamed or moved in it is no deleted item of
@@ -776,14 +792,14 @@ fn undo_never_offers_to_delete_for_good_what_came_out_of_the_bin() {
     transfer(HWND::default(), vec![bin.clone()], far.clone(), true, nothing_after());
     let f = far.join(&name);
     let there = || std::fs::read_to_string(format!(r"\\?\{}", f.display())).unwrap_or_default();
-    let why = format!("Vrátit se nepodařilo: přesun z koše („{name}“ odsud do koše nejde, zůstává v „{}“)", far.display());
+    let why = format!("Vrátit se nepodařilo: přesun z koše („{name}“ nejde bezpečně dát do koše, zůstává v „{}“)", far.display());
     assert_eq!((b.undo(), there().as_str()), (why.clone(), "jediná"));
     assert_eq!((b.undo(), there().as_str()), (format!("{why}. Další Ctrl+Z vrátí přesun do koše „{name}“."), "jediná"));
     // Nor a copy, when the bin was emptied since.
     let bin = to_bin(&b.w("a.txt", "kopie"));
     transfer(HWND::default(), vec![bin.clone()], far.clone(), false, nothing_after());
     by_explorer(&bin, None);
-    assert_eq!(b.undo(), format!("Vrátit se nepodařilo: kopírování z koše („a.txt“ odsud do koše nejde, zůstává v „{}“)", far.display()));
+    assert_eq!(b.undo(), format!("Vrátit se nepodařilo: kopírování z koše („a.txt“ nejde bezpečně dát do koše, zůstává v „{}“)", far.display()));
     // Nor something too big for it, alone or with others that go.
     let big = b.p(&format!("velky-{}.bin", std::process::id()));
     ops::tests::too_big(&big);
@@ -791,7 +807,7 @@ fn undo_never_offers_to_delete_for_good_what_came_out_of_the_bin() {
     let small = b.w("maly.txt", "m");
     report(&mut b, Report { facts: vec![Fact::Moved(bins[0].clone(), big.clone()), Fact::Moved(bins[1].clone(), small.clone())], ..Default::default() });
     let note = b.undo();
-    assert_eq!(note, format!("Vráceno jen zčásti: zkouška („{}“ odsud do koše nejde, zůstává v „{}“)", ops::name(&big), b.root.display()));
+    assert_eq!(note, format!("Vráceno jen zčásti: zkouška („{}“ nejde bezpečně dát do koše, zůstává v „{}“)", ops::name(&big), b.root.display()));
     assert_eq!((big.exists(), small.exists()), (true, false));
     let log = std::fs::read_to_string(std::env::temp_dir().join("fm-test-log/fm.log")).unwrap_or_default();
     assert!(!log.lines().any(|l| l.contains("dialog: ") && (l.contains(&name) || l.contains(&ops::name(&big)))));
@@ -826,7 +842,7 @@ fn a_folder_goes_back_into_the_bin_whole_or_not_at_all() {
     let moved = |bin: &str, p: PathBuf| Fact::Moved(Path::new(r"X:\$Recycle.Bin\S-1-5-21-1").join(bin), p);
     let facts = vec![moved("$RAAAAAA", b.p("Velky")), moved("$RBBBBBB", far.join("Druhy"))];
     report(&mut b, Report { facts, ..Default::default() });
-    assert_eq!(b.undo(), format!("Vráceno jen zčásti: zkouška („Velky“ odsud do koše nejde, zůstává v „{}“)", b.root.display()));
+    assert_eq!(b.undo(), format!("Vráceno jen zčásti: zkouška („Velky“ nejde bezpečně dát do koše, zůstává v „{}“)", b.root.display()));
     assert_eq!(there(&b), [true, true, false, true, true]);
     let log = std::fs::read_to_string(std::env::temp_dir().join("fm-test-log/fm.log")).unwrap_or_default();
     assert!(!log.lines().any(|l| l.contains("dialog: ") && (l.contains("„Projekt“") || l.contains("„Velky“"))));
@@ -1120,7 +1136,7 @@ fn door_duplicate_and_new_folder() {
 #[test]
 fn door_delete() {
     refused("door-delete", |app| {
-        // Duplicates have a door of their own, for what is ticked; it is not here yet.
+        // Duplicates have a door of their own, for what is ticked (dups::discard).
         for (permanent, says) in [(false, "Nejdřív označte, co se má přesunout do koše (Insert)."), (true, "Odsud jdou soubory jen do koše.")] {
             delete(app, permanent);
             if matches!(app.tab().loc, Loc::Duplicates(_)) {
@@ -1180,6 +1196,46 @@ fn door_drag_out() {
         b.pick(&["a.txt"]);
         assert_eq!(crate::shell::drag_effects(&b.app), if loc == Loc::Shelf { all } else { DROPEFFECT_LINK });
     }
+}
+
+/// What a folder window of Windows makes of a drag from „Domů“, and of what Ctrl+C there gives it:
+/// a folder dragged out leaves only a shortcut, a file its copy, and nothing leaves its place.
+#[test]
+fn what_leaves_the_home_page_for_a_folder_of_windows() {
+    use windows::Win32::{Foundation::POINTL, System::SystemServices::MK_LBUTTON};
+    let (mut b, _) = doors_bench("out");
+    b.app = crate::home::tests::page(&[b.p("sub")], &[b.p("one/a.txt"), b.p("two/b.jpg")]);
+    let before = b.tree();
+    let there = |b: &Bench, dst: &str| b.tree_names(dst);
+    for (n, (picked, expected)) in [(&["sub"][..], &["sub"][..]), (&FILES, &FILES), (&["sub", "a.txt"], &["a.txt", "sub"])].into_iter().enumerate() {
+        b.pick(picked);
+        let (dragged, copied) = (b.p(&format!("dragged{n}")), b.p(&format!("copied{n}")));
+        [&dragged, &copied].iter().for_each(|d| std::fs::create_dir_all(d).unwrap());
+        let effects = crate::shell::drag_effects(&b.app);
+        let data = || ids(&b.app.tab().selected_paths()).data_object(HWND::default()).unwrap();
+        unsafe {
+            let (to, mut e) = (folder_target(HWND::default(), &dragged).unwrap(), effects);
+            to.DragEnter(&data(), MK_LBUTTON, POINTL::default(), &mut e).unwrap();
+            assert!(effects.contains(e) && e.0 != 0, "{picked:?} {e:?}");
+            let mut e = effects;
+            to.Drop(&data(), MK_LBUTTON, POINTL::default(), &mut e).unwrap();
+            crate::shellns::put(&folder_target(HWND::default(), &copied).unwrap(), &data(), false).unwrap();
+        }
+        let until = Instant::now() + std::time::Duration::from_secs(60);
+        while there(&b, &format!("copied{n}")).len() < expected.len() || there(&b, &format!("dragged{n}")).len() < expected.len() {
+            assert!(Instant::now() < until, "{picked:?}: {:?}", b.tree());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(there(&b, &format!("copied{n}")), expected, "{picked:?}");
+        let linked = there(&b, &format!("dragged{n}"));
+        if effects == DROPEFFECT_LINK {
+            assert!(linked.len() == expected.len() && linked.iter().all(|f| f.ends_with(".lnk")), "{picked:?}: {linked:?}");
+        } else {
+            assert_eq!(linked, expected);
+        }
+        [&dragged, &copied].iter().for_each(|d| std::fs::remove_dir_all(d).unwrap());
+    }
+    assert_eq!(b.tree(), before);
 }
 
 /// Back in the left column after a look into a folder, the place is still itself.
@@ -1244,6 +1300,8 @@ fn door_selected_files() {
         for (picked, n) in [(&["a.txt", "sub"][..], Some(2)), (&["Data (Q:)"], None), (&["a.txt", "Data (Q:)"], None)] {
             b.pick(picked);
             assert_eq!(crate::shellns::selected_files(&b.app).map(|f| f.len()), n.filter(|_| loc == Loc::Home), "{loc:?} {picked:?}");
+            // The palette offers tags where the menu does.
+            assert_eq!(crate::shell::can_tag(&b.app), n.is_some() && loc == Loc::Home, "{loc:?} {picked:?}");
         }
     }
 }
@@ -1252,8 +1310,16 @@ fn door_selected_files() {
 #[test]
 fn door_item_menu() {
     // Windows' own rows come later and are taken out by their verbs: elsewhere these stay.
-    assert!(menus::OWN_ITEM.ends_with(&["link", "rotate90", "rotate270"]));
-    assert!(menus::OWN_SHELL.ends_with(&["link"]), "with a drive among them");
+    let changes = ["cut", "delete", "rename", "extract", "link", "rotate90", "rotate270"];
+    let out = |v: &[&str]| changes.iter().filter(|c| v.contains(c)).count();
+    // Files, files with a drive, a phone with a drive. "Kopírovat" of a drive is refused there.
+    for (files, paths) in [(true, true), (false, true), (false, false)] {
+        let v = menus::own_verbs(files, true, paths);
+        assert_eq!((out(v), v.contains(&"copy")), (changes.len(), true));
+        // fm's own rows need a path.
+        assert_eq!(["properties", "copyaspath"].map(|s| v.contains(&s)), [paths; 2]);
+    }
+    assert_eq!([(true, true), (false, true)].map(|(files, paths)| out(menus::own_verbs(files, false, paths))), [4, 0]);
     let (mut b, places) = doors_bench("door-menu");
     let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
     let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];
@@ -1273,9 +1339,57 @@ fn door_item_menu() {
     };
     let (n, m, log) = menu(&mut b, Loc::Shelf);
     assert_eq!((n, m), (changes.len(), stays.len()), "{log}");
-    for loc in places {
-        let (n, m, log) = menu(&mut b, loc.clone());
-        assert_eq!((n, m), (0, stays.len()), "{loc:?}\n{log}");
+    // (Duplicates have a menu of their own, with a test beside it.)
+    let (n, m, log) = menu(&mut b, places[1].clone());
+    assert_eq!((n, m), (0, stays.len()), "{log}");
+}
+
+/// „Domů“ as it lists itself, with folders of the bench as favourites, two of its files as the
+/// recent ones and a drive: whatever is selected and whoever asks, nothing on it changes.
+#[test]
+fn doors_of_the_home_page() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let (mut b, _) = doors_bench("home");
+    b.app = crate::home::tests::page(&[b.p("sub"), b.p("one")], &[b.p("one/a.txt"), b.p("two/b.jpg")]);
+    let dst = b.p("dst");
+    std::fs::create_dir_all(&dst).unwrap();
+    crate::panes::open(&mut b.app, Loc::Folder(dst));
+    let before = b.tree();
+    type Door = fn(&mut App);
+    let doors: [(&str, Door); 14] = [
+        ("Delete", |a| assert!(a.key(VK_DELETE, false, false, false))),
+        ("Shift+Delete", |a| assert!(a.key(VK_DELETE, false, true, false))),
+        ("Ctrl+X", |a| assert!(a.key(VK_X, true, false, false))),
+        ("F2", |a| assert!(a.key(VK_F2, false, false, false))),
+        ("Ctrl+Shift+M", |a| assert!(a.key(VK_M, true, true, false))),
+        ("batch rename", crate::batch::open),
+        ("new folder with the selection", new_folder_with_selection),
+        ("ZIP", crate::archive::pack),
+        ("move across", |a| crate::panes::send(a, true)),
+        ("the menu's shortcut", |a| assert!(own_verb(a, "link", &a.tab().selected_paths()))),
+        ("turn left", |a| assert!(own_verb(a, "rotate270", &a.tab().selected_paths()))),
+        ("turn right", |a| assert!(own_verb(a, "rotate90", &a.tab().selected_paths()))),
+        ("cut", |a| verb_on_selection(a, "cut")),
+        ("Ctrl+D", |a| assert!(a.key(VK_D, true, false, false))),
+    ];
+    let (file, any) = (DROPEFFECT_COPY | DROPEFFECT_LINK, DROPEFFECT_LINK);
+    for (picked, drag) in [(&["sub"][..], any), (&["Data (Q:)"], any), (&["a.txt"], file), (&FILES, file), (&["sub", "one"], any), (&["sub", "Data (Q:)", "a.txt"], any)] {
+        for (name, door) in doors {
+            b.pick(picked);
+            door(&mut b.app);
+            assert_eq!(b.note(), Loc::Home.refusal().unwrap(), "{name} {picked:?}");
+        }
+        // A folder of its own to work in it has none.
+        b.pick(picked);
+        new_folder(&mut b.app);
+        assert_eq!(b.note(), "Tady nelze vytvořit složku.", "{picked:?}");
+        b.pick(picked);
+        assert_eq!(crate::shell::drag_effects(&b.app), drag, "{picked:?}");
+        // A drive goes to no command for files, alone or among them; nor is it copied.
+        verb_on_selection(&mut b.app, "copy");
+        assert_eq!(b.note(), if picked.contains(&"Data (Q:)") { "Tyto položky nejsou soubory na disku." } else { "" }, "{picked:?}");
+        assert_eq!(crate::shellns::selected_files(&b.app).is_some(), !picked.contains(&"Data (Q:)"), "{picked:?}");
+        assert_eq!((b.tree(), crate::undo::next(true), b.app.batch.is_none(), crate::win::renaming(&b.app)), (before.clone(), None, true, false), "{picked:?}");
     }
 }
 

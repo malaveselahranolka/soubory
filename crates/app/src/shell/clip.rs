@@ -222,7 +222,15 @@ pub(crate) fn copy_ends(me: u32) -> Option<u32> {
 
 /// Copy ("copy") or cut ("cut") the selection, wherever its items live.
 pub fn verb_on_selection(app: &mut App, verb: &'static str) {
-    if verb == "cut" && app.refuses() || app.offscreen || crate::shellns::command(app, verb) {
+    if verb == "cut" && app.refuses() {
+        return;
+    }
+    // A drive among the files of „Domů“ is not one to copy with them: all that is on it would go.
+    if app.tab().loc == crate::app::Loc::Home && app.tab().sel.count() > 0 && crate::shellns::selected_files(app).is_none() {
+        app.fail("Tyto položky nejsou soubory na disku.");
+        return;
+    }
+    if app.offscreen || crate::shellns::command(app, verb) {
         return;
     }
     let paths = app.tab().selected_paths();
@@ -242,6 +250,7 @@ pub fn verb_on_selection(app: &mut App, verb: &'static str) {
         let ok = put(app.hwnd, &found, cut);
         if ok {
             app.note(if cut { "Vyjmuto – vložte klávesami Ctrl+V" } else { "Zkopírováno do schránky" });
+            super::note_left_out(app);
         } else if found.count() > 0 {
             app.fail("Schránku teď používá jiný program. Zkuste to znovu.");
             return;
@@ -464,6 +473,7 @@ pub fn copy_path(app: &mut App) {
     };
     if set_clipboard_text(app.hwnd, &text) {
         app.note("Cesta zkopírována");
+        super::note_left_out(app);
     }
 }
 

@@ -77,6 +77,7 @@ pub enum Above {
     Place,
     Usage,
     Compare,
+    Duplicates,
 }
 
 /// What fills it now. Layout, painting, clicks and screen readers all ask here (Tab goes by what
@@ -84,6 +85,8 @@ pub enum Above {
 pub fn above(app: &App) -> Option<Above> {
     if matches!(app.tab().loc, Loc::Usage { .. }) {
         Some(Above::Usage)
+    } else if matches!(app.tab().loc, Loc::Duplicates(_)) {
+        crate::dups::bar(app.tab()).then_some(Above::Duplicates)
     } else if crate::search::on(app.tab()) {
         Some(Above::Search)
     } else if app.tab().compare.is_some() {

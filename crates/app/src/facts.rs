@@ -45,9 +45,10 @@ pub fn drive_text(root: &Path) -> Option<String> {
     drive(root).map(|(total, free)| format!("Volné: {} z {}", fsys::format_size(free), fsys::format_size(total)))
 }
 
-/// Explorer's word for a drive ("Typ" in Tento počítač).
+/// Explorer's word for a drive ("Typ" in Tento počítač). A share has none: Windows would ask its
+/// server, and the window would wait.
 pub fn drive_kind(root: &Path) -> Option<&'static str> {
-    if root.parent().is_some() {
+    if !fsys::is_letter(root) {
         return None;
     }
     let w = fsys::wide(&root.to_string_lossy());

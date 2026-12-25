@@ -99,8 +99,11 @@ fn find(paths: &[PathBuf]) -> Vec<Locker> {
             return Vec::new();
         }
         let me = std::process::id();
-        info[..count as usize]
-            .iter()
+        let info = &info[..count as usize];
+        // fm itself is no news beside another one: it may hold the file for the very operation that asks.
+        let others = info.iter().any(|i| i.process.pid != me);
+        info.iter()
+            .filter(|i| !others || i.process.pid != me)
             .map(|i| Locker {
                 name: String::from_utf16_lossy(&i.app[..i.app.iter().position(|&c| c == 0).unwrap_or(0)]),
                 process: i.process,

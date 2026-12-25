@@ -254,18 +254,24 @@ pub(super) fn run_shell(app: &mut App, s: &Shown, id: u32, dir: Option<PathBuf>,
     });
 }
 
-/// Verbs of a menu for items that fm offers itself, or does its own way.
+/// Verbs of a menu for items that fm offers itself, or does its own way: the first two only for
+/// what has a path. Whatever is selected where items are only shown has this list too.
 pub(super) const OWN_ITEM: &[&str] = &[
-    "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "cut", "copy", "delete", "rename", "properties", "copyaspath",
+    "properties", "copyaspath", "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "cut", "copy", "delete", "rename",
     "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "extract", "windows.modernshare",
     // Windows' own that change the file or put one beside it: left out only where the items are
     // only shown (CHANGES).
     "link", "rotate90", "rotate270",
 ];
 /// In "Tento počítač" and in a shell place (a phone, a ZIP) the shell says what its items can do.
-/// The first is fm's own only for what has a path ("Vlastnosti" of a drive), the last is left out
-/// only where the items are only shown.
-pub(super) const OWN_SHELL: &[&str] = &["properties", "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete", "link"];
+/// The first is fm's own only for what has a path ("Vlastnosti" of a drive).
+const OWN_SHELL: &[&str] = &["properties", "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete"];
+
+/// What the menu of the selection does not take from Windows.
+pub(super) fn own_verbs(files: bool, shows: bool, paths: bool) -> &'static [&'static str] {
+    if files || shows { &OWN_ITEM[2 * !paths as usize..OWN_ITEM.len() - 3 * !shows as usize] } else { &OWN_SHELL[!paths as usize..] }
+}
+
 /// A folder's background.
 const OWN_FOLDER: &[&str] = &[
     "paste", "refresh", "properties", "view", "arrange", "groupby", "new", "opennewwindow", "opennewtab", "pintohome", "unpinfromhome",
@@ -281,6 +287,12 @@ const CHANGES: [u32; 6] = [C_CUT, C_PANE_MOVE, C_RENAME, C_DELETE, C_UNPACK, C_P
 pub fn item_menu(app: &mut App, pt: POINT) {
     if let (1, Some(loc)) = (app.tab().sel.count(), app.tab().sel.first().filter(|&i| app.tab().bin_row(i)).and_then(|i| app.tab().usage_of(i))) {
         return place_menu(app, loc, false, Some(0), pt);
+    }
+    if let Some(k) = crate::home::side_row(app) {
+        return sidebar_menu(app, k, pt);
+    }
+    if matches!(app.tab().loc, Loc::Duplicates(_)) {
+        return crate::dups::item_menu(app, pt);
     }
     let Some(sel) = crate::shellns::selection(app) else { return };
     let shift = unsafe { GetKeyState(0x10) } < 0;
@@ -380,6 +392,9 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             if app.tab().entries[first].attrs & crate::overlay::LINK == 0 && crate::usage::offered(app, &paths[0]) {
                 append(m, C_USAGE, "Co zabírá místo", false, true);
             }
+            if app.tab().entries[first].attrs & crate::overlay::LINK == 0 && crate::dups::offered(app, &paths[0]) {
+                append(m, C_DUPS, "Najít duplicity", false, true);
+            }
         }
         let zips = own && files && !dirs && n == 1 && crate::open::archive_type(&paths[0]);
         if own && files {
@@ -411,7 +426,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         }
         tidy_separators(m);
         let flags = CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU | if shift { CMF_EXTENDEDVERBS } else { 0 };
-        let without = if files { &OWN_ITEM[..OWN_ITEM.len() - 3 * !shows as usize] } else { &OWN_SHELL[paths.is_empty() as usize..OWN_SHELL.len() - !shows as usize] };
+        let without = own_verbs(files, shows, !paths.is_empty());
         let slots = if hung {
             Vec::new()
         } else {
@@ -456,6 +471,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_NEW_FOLDER_WITH => new_folder_with_selection(app),
             C_FAVORITE => toggle_favorite(app, &paths[0]),
             C_USAGE => crate::usage::open(app, paths[0].clone()),
+            C_DUPS => crate::dups::open(app, paths[0].clone()),
             C_TAG_CLEAR => {
                 crate::tags::clear(&paths);
                 tags_changed(app);
@@ -818,6 +834,12 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         if app.tab().loc.dir_shown().is_some_and(|p| crate::usage::offered(app, p)) {
             append(m, C_USAGE, "Co zabírá místo", matches!(app.tab().loc, Loc::Usage { .. }), true);
         }
+        if let Some((on, b)) = crate::dups::folded(app) {
+            append(m, if on { C_DUPS_MARK } else { C_DUPS_UNMARK }, &b, false, true);
+        }
+        if app.tab().loc.dir_shown().is_some_and(|p| crate::dups::offered(app, p)) {
+            append(m, C_DUPS, "Najít duplicity", matches!(app.tab().loc, Loc::Duplicates(_)), true);
+        }
         append(m, crate::viewmenu::C_UP, "Nahoru\tAlt+↑", false, app.can_up());
         append(m, C_GOTO, "Přejít na složku…\tCtrl+L", false, true);
         append(m, C_TERMINAL, "Otevřít v Terminálu", false, in_folder);
@@ -877,6 +899,9 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_EXPLORER => crate::win::open_in_explorer(app),
         C_USAGE => crate::usage::toggle(app),
         C_USAGE_BUTTON => crate::usage::press_button(app),
+        C_DUPS => crate::dups::toggle(app),
+        C_DUPS_MARK => crate::dups::mark(app, true),
+        C_DUPS_UNMARK => crate::dups::mark(app, false),
         C_PROPS => places::place_properties(app, &app.tab().loc),
         C_HIDDEN => app.toggle_hidden(),
         C_FOLDERS_FIRST => {

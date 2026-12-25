@@ -67,13 +67,13 @@ pub(crate) fn place_text(loc: &Loc) -> String {
     }
 }
 
-/// "home" is read once that place is built; until then such a line is left out.
 fn place_of(text: &str) -> Option<Loc> {
     let (kind, rest) = text.split_once('\t').unwrap_or((text, ""));
     Some(match kind {
         "folder" if !rest.is_empty() => Loc::Folder(rest.into()),
         "computer" => Loc::Computer,
         "recents" => Loc::Recents,
+        "home" => Loc::Home,
         "shelf" => Loc::Shelf,
         "tag" => Loc::Tag(rest.parse().ok().filter(|&i| i < crate::theme::TAGS.len())?),
         "search" => {
@@ -333,7 +333,7 @@ mod tests {
     /// A line of a place to come is left out like any other unknown one, whoever wrote it.
     #[test]
     fn places_to_come_are_not_opened() {
-        assert_eq!(["home", "duplicates\tX:\\a", "shelf"].map(place_of), [None, None, Some(Loc::Shelf)]);
+        assert_eq!(["duplicates\tX:\\a", "shelf", "home"].map(place_of), [None, Some(Loc::Shelf), Some(Loc::Home)]);
     }
 
     fn kept(loc: Loc) -> Kept {

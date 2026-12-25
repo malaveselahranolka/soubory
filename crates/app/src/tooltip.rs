@@ -43,7 +43,7 @@ pub fn moved(app: &mut App, x: f32) {
         return;
     }
     let (k, h) = panes::pointed(app);
-    let on = (h, matches!(h, Hit::Row(i) if panes::with_pane(app, k, |a| a.on_name(i, x))), k);
+    let on = (h, matches!(h, Hit::Row(i) if panes::with_pane(app, k, |a| a.on_name(i, x) || crate::dups::on_advice(a, i, x))), k);
     let (same, soon) = ST.with(|s| {
         let s = s.borrow();
         (s.on == on, s.shown || s.gone.is_some_and(|t| t.elapsed() < Duration::from_millis(300)))
@@ -281,7 +281,10 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
                 View::Columns => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0),
                 View::Gallery => Some(e.shown(app.prefs.show_ext).to_string()),
             };
-            about(&app.tab().path_of(i), e, whole)
+            // Why this copy, in whole also where its column has no room.
+            let why = crate::dups::advice(app.tab(), i);
+            let about = about(&app.tab().path_of(i), e, whole);
+            if why.is_empty() { about } else { format!("{why}\n{about}") }
         }
         Hit::ColRow(k, i) => {
             let t = app.tab();

@@ -115,6 +115,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Vlastnosti složky", "", Act::Own(cmd::PROPS)),
     ("Otevřít umístění souboru", "", Act::Own(cmd::REVEAL)),
     (USAGE, "", Act::F(crate::usage::from_palette)),
+    (DUPS, "", Act::F(crate::dups::from_palette)),
     ("Který program tuto položku používá…", "", Act::F(crate::shell::ask_selected)),
     ("Sdílet…", "", Act::F(crate::share::share)),
     ("Zabalit do ZIP", "", Act::Own(cmd::PACK)),
@@ -126,10 +127,11 @@ const COMMANDS: &[(&str, &str, Act)] = &[
 const USAGE: &str = "Co zabírá místo";
 const COMPARE: &str = "Porovnat panely";
 const END_COMPARING: &str = "Ukončit porovnání";
+const DUPS: &str = "Najít duplicity";
 const TO_BIN: &str = "Přesunout do koše";
 const UNSHELVE: &str = "Odebrat z poličky";
 
-/// The commands that do something here: a picker has one pane and measures nothing.
+/// The commands that do something here: a picker has one pane, measures nothing and searches for none.
 fn offered(app: &App, name: &str, act: &Act) -> bool {
     match act {
         Act::Own(cmd::SPLIT) => app.pick.is_none(),
@@ -137,7 +139,7 @@ fn offered(app: &App, name: &str, act: &Act) -> bool {
         _ if name == UNSHELVE => app.tab().loc == Loc::Shelf,
         _ if name == COMPARE => app.pick.is_none() && app.tab().compare.is_none(),
         Act::Own(cmd::COMPARE | cmd::COMPARE_PICK | cmd::COMPARE_CONTENT) => app.tab().compare.is_some(),
-        _ => app.pick.is_none() || name != USAGE && !name.contains("poličk"),
+        _ => app.pick.is_none() || ![USAGE, DUPS].contains(&name) && !name.contains("poličk"),
     }
 }
 
@@ -154,8 +156,10 @@ fn items(app: &App) -> Vec<Item> {
     if crate::shell::can_tag(app) {
         v.extend(crate::theme::TAGS.iter().enumerate().map(|(i, t)| Item { label: format!("Přidat nebo odebrat štítek: {}", t.1), keys: "", act: Act::Tag(i) }));
     }
+    v.push(Item { label: format!("Přejít: {}", Loc::Home.title()), keys: "Alt+Home", act: Act::Go(Loc::Home) });
     for r in app.side_rows.iter().filter(|r| !crate::tree::grown(r)) {
         match r {
+            crate::sidebar::Row::Item { loc: Loc::Home, .. } => {}
             crate::sidebar::Row::Item { label, loc, .. } => {
                 v.push(Item { label: format!("Přejít: {label}"), keys: "", act: Act::Go(loc.clone()) })
             }

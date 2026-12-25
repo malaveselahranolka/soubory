@@ -281,6 +281,7 @@ impl App {
                 self.drag = Drag::Preview;
             }
             Hit::SideRow(_) if crate::tree::press(self, h, x) => self.pressed = Hit::None,
+            Hit::Row(i) if crate::dups::press(self, i, x) => self.pressed = Hit::None,
             Hit::Row(i) => {
                 if !ctrl && !shift {
                     crate::win::slow_press(self, i, x, y);
@@ -500,6 +501,7 @@ impl App {
                 Some(Above::Place) => crate::placebar::click(self, k),
                 Some(Above::Usage) => crate::usage::click(self, k),
                 Some(Above::Compare) => crate::compare::click(self, k),
+                Some(Above::Duplicates) => crate::dups::click(self, k),
                 None => {}
             },
             Hit::Crumb(k) => {
@@ -526,6 +528,8 @@ impl App {
                 crate::views::column_right(self, true);
                 self.invalidate();
             }
+            // Quick clicks tick and untick.
+            Hit::Row(i) if crate::dups::press(self, i, x) => {}
             // With Ctrl in a new tab, as Explorer.
             Hit::Row(i) => self.open(i, !self.offscreen && crate::win::mods().0),
             Hit::HeaderEdge(c) => crate::columns::fit(self, c),
@@ -690,6 +694,7 @@ impl App {
         match (vk, ctrl, shift, alt) {
             (VK_LEFT, false, _, true) | (VK_BROWSER_BACK, ..) => self.back(),
             (VK_RIGHT, false, _, true) | (VK_BROWSER_FORWARD, ..) => self.forward(),
+            (VK_HOME, false, _, true) | (VK_BROWSER_HOME, ..) => self.go(Loc::Home),
             // Finder's Ctrl+[ and Ctrl+], where the keyboard has such keys.
             (VK_OEM_4, true, false, false) if keys::types(vk, '[') => self.back(),
             (VK_OEM_6, true, false, false) if keys::types(vk, ']') => self.forward(),
@@ -772,6 +777,7 @@ impl App {
             (VK_D, true, false, false) => crate::shell::duplicate(self),
             (VK_D, true, true, false) => panes::toggle(self),
             (VK_DELETE, false, s, false) => crate::shell::delete(self, s),
+            (VK_INSERT, false, false, false) if matches!(self.tab().loc, Loc::Duplicates(_)) => crate::dups::insert(self),
             (VK_F2, false, false, false) => crate::win::begin_rename(self),
             (VK_F2, false, true, false) => crate::compare::toggle(self),
             (VK_K, true, false, false) => crate::palette::open(self),

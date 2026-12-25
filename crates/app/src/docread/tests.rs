@@ -20,7 +20,12 @@ fn package(members: &[(&str, &str)]) -> Vec<u8> {
 }
 
 fn open(b: Vec<u8>) -> Result<Doc, Fail> {
-    document(Cursor::new(b), &Stop::new(&|| true, LONG))
+    let d = document(Cursor::new(b), &Stop::new(&|| true, LONG));
+    // Whatever is made of it gets to the window as it is.
+    if let Ok(d) = &d {
+        assert!(wire::decode(&wire::encode(d)).as_ref() == Some(d));
+    }
+    d
 }
 
 /// A document in a form that is easy to compare: a line for each piece.
@@ -66,6 +71,17 @@ fn d_spans(p: &Para) -> Vec<(usize, char)> {
 
 fn read_lines(b: Vec<u8>) -> Vec<String> {
     lines(&open(b).unwrap())
+}
+
+/// All letters a preview would hold, and the longest paragraph of a table.
+fn letters(d: &Doc) -> (usize, usize) {
+    let all = |p: &Piece| match p {
+        Piece::Text(p) => vec![p.text.len() + p.mark.len()],
+        Piece::Row(r) => r.cells.iter().map(|c| c.text.len()).collect(),
+        _ => Vec::new(),
+    };
+    let long = |p: &Piece| if let Piece::Row(_) = p { all(p).into_iter().max().unwrap_or(0) } else { 0 };
+    (d.pieces.iter().flat_map(all).sum(), d.pieces.iter().map(long).max().unwrap_or(0))
 }
 
 // ---- Word ----------------------------------------------------------------------------------------
@@ -191,6 +207,38 @@ fn word_lists_have_the_numbers_of_the_page() {
 }
 
 #[test]
+fn what_a_recorded_change_took_away_is_not_there() {
+    let gone = |mark: &str, l: u8, text: &str| format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{l}"/><w:numId w:val="1"/></w:numPr><w:rPr>{mark}</w:rPr></w:pPr><w:del w:id="2"><w:r><w:delText>{text}</w:delText></w:r></w:del></w:p>"#);
+    let i = |t: &str| p("", Some((1, 0)), t);
+    let body = [i("a"), gone(r#"<w:del w:id="1" w:author="x"/>"#, 0, "b"), i("c"), gone(r#"<w:rPr/><w:moveFrom w:id="1"/>"#, 0, "d"), i("e"), gone("<w:b/>", 0, "jen text")];
+    assert_eq!(read_lines(docx(&body.concat())), [">1. a", ">2. c", ">3. e", ">4. "]);
+    let tr = |props: &str, cells: &[&str]| format!("<w:tr><w:trPr>{props}</w:trPr>{}</w:tr>", cells.iter().map(|c| format!("<w:tc><w:tcPr/>{}</w:tc>", if c.is_empty() { "<w:p/>".into() } else { i(c) })).collect::<String>());
+    let rows = [tr("", &["a", "b"]), tr(r#"<w:del w:id="5" w:author="x"/>"#, &["pryč", "taky"]), tr(r#"<w:ins w:id="6"/>"#, &["c", "d"])];
+    assert_eq!(read_lines(docx(&format!("<w:tbl>{}</w:tbl>", rows.concat()))), ["0|1. a|2. b", "0|3. c|4. d"]);
+    let cells = |gone: &str| format!("<w:tr><w:tc><w:tcPr/>{}</w:tc><w:tc><w:tcPr>{gone}</w:tcPr>{}</w:tc><w:tc><w:tcPr/>{}</w:tc></w:tr>", p("", None, "x"), p("", None, "y"), p("", None, "z"));
+    assert_eq!(read_lines(docx(&format!("<w:tbl>{}{}</w:tbl>", cells(""), cells(r#"<w:cellDel w:id="7"/>"#)))), ["0|x|y|z", "0|x|z|"]);
+}
+
+#[test]
+fn hidden_by_a_style_is_hidden_too() {
+    let r = |props: &str, text: &str| format!(r#"<w:r><w:rPr>{props}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#);
+    let body = [
+        format!("<w:p>{}{}{}{}</w:p>", r("", "vidět "), r(r#"<w:rStyle w:val="Skryt"/>"#, "TAJNÉ"), r(r#"<w:rStyle w:val="Skryt2"/>"#, "TAKY"), r(r#"<w:rStyle w:val="Skryt"/><w:vanish w:val="0"/>"#, "přece")),
+        p("SkrytOdst", Some((1, 0)), "skrytý odstavec"),
+        p("", Some((1, 0)), "první"),
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="SkrytOdst"/></w:pPr>{}</w:p>"#, r(r#"<w:vanish w:val="false"/>"#, "odkrytý")),
+    ];
+    let own = r#"<w:style w:type="character" w:styleId="Skryt"><w:name w:val="Skryté"/><w:rPr><w:vanish/></w:rPr></w:style><w:style w:type="character" w:styleId="Skryt2"><w:basedOn w:val="Skryt"/></w:style><w:style w:type="paragraph" w:styleId="SkrytOdst"><w:rPr><w:vanish/></w:rPr></w:style></w:styles>"#;
+    let text = format!("{HEAD}<w:document><w:body>{}</w:body></w:document>", body.concat());
+    let styles = STYLES.replace("</w:styles>", own);
+    let b = package(&[("_rels/.rels", &rels(&[("rId1", "officeDocument", "word/document.xml")])), ("word/document.xml", &text), ("word/_rels/document.xml.rels", &rels(&[("rId1", "styles", "styles.xml"), ("rId2", "numbering", "numbering.xml")])), ("word/styles.xml", &styles), ("word/numbering.xml", &lists())]);
+    assert_eq!(read_lines(b), ["vidět přece", ">1. první", "odkrytý"]);
+    let auto = r#"<style:style style:name="PH" style:family="paragraph"><style:text-properties text:display="none"/></style:style><text:list-style style:name="L"><text:list-level-style-number text:level="1" style:num-suffix="." style:num-format="1"/></text:list-style>"#;
+    let items = r#"<text:list-item><text:p>a</text:p></text:list-item><text:list-item><text:p text:style-name="PH">skrytý</text:p></text:list-item><text:list-item><text:p>b</text:p></text:list-item>"#;
+    assert_eq!(read_lines(odf(auto, &format!(r#"<office:text><text:list text:style-name="L">{items}</text:list></office:text>"#))), [">1. a", ">2. b"]);
+}
+
+#[test]
 fn word_tables_frames_and_pictures() {
     let c = |props: &str, inner: &str| format!("<w:tc><w:tcPr><w:tcW w:w=\"100\" w:type=\"dxa\"/>{props}</w:tcPr>{inner}</w:tc>");
     let t = |text: &str| p("", None, text);
@@ -229,14 +277,42 @@ fn a_long_word_document_ends_at_its_limits() {
     assert!(matches!(open(docx(&(p("", None, "nahoře") + &deep))), Ok(d) if lines(&d) == ["nahoře", "dno"]));
     let deep = "<w:p><w:r><w:txbxContent>".repeat(20_000) + "<w:p><w:r><w:t>dno</w:t></w:r></w:p>";
     assert!(matches!(open(docx(&(p("", None, "nahoře") + &deep))), Ok(d) if lines(&d) == ["nahoře", "dno"]));
+    let deep = "<mc:Fallback>".repeat(500_000);
+    assert!(matches!(open(docx(&(p("", None, "nahoře") + &deep))), Ok(d) if lines(&d) == ["nahoře"]));
     // Spans and depths from another world.
     let odd = r#"<w:tbl><w:tr><w:trPr><w:gridBefore w:val="4000000000"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="4000000000"/></w:tcPr><w:p><w:pPr><w:numPr><w:ilvl w:val="900"/><w:numId w:val="1"/></w:numPr><w:outlineLvl w:val="200"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p></w:tc><w:tc/></w:tr></w:tbl>"#;
     let _ = open(docx(&(odd.to_string() + &p("", None, "a"))));
 }
 
+/// A cell is laid out whole, so a long one goes on in further rows of its table.
+#[test]
+fn a_long_cell_loses_nothing() {
+    let paragraph = |k: usize| format!("{k:03} {}", "slovo ".repeat(160).trim_end());
+    let all: Vec<String> = (0..100).map(paragraph).collect();
+    let cell = |inner: &str| format!("<w:tc><w:tcPr/>{inner}</w:tc>");
+    let long: String = all.iter().map(|t| p("", None, t)).collect();
+    let one = "souvislý".repeat(3000);
+    let body = format!(r#"<w:tbl><w:tr>{}{}{}</w:tr><w:tr>{}{}{}</w:tr></w:tbl>"#, cell(&long), cell(&p("", None, "vedle")), cell(&p("", None, &one)), cell(&p("", None, "a")), cell(&p("", None, "b")), cell(&p("", None, "c")));
+    let d = open(docx(&body)).unwrap();
+    assert!(letters(&d).1 <= 4000, "{:?}", letters(&d));
+    let rows: Vec<&Row> = d.pieces.iter().map(|p| if let Piece::Row(r) = p { r } else { panic!("{p:?}") }).collect();
+    let column = |k: usize| rows[..rows.len() - 1].iter().map(|r| r.cells[k].text.as_str()).collect::<Vec<_>>();
+    assert_eq!(column(0).join(" ").split_whitespace().collect::<Vec<_>>(), all.join(" ").split_whitespace().collect::<Vec<_>>());
+    assert_eq!((column(1).concat(), column(2).concat()), ("vedle".to_string(), one));
+    assert_eq!(rows.last().unwrap().cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert!(rows.iter().all(|r| r.table == 0 && r.cells.len() == 3));
+    // One stretch of letters larger than all that is shown.
+    let d = open(docx(&p("", None, &"a".repeat(3 * TEXT)))).unwrap();
+    assert!((TEXT..TEXT + 100).contains(&letters(&d).0) && lines(&d).last().unwrap() == &format!("! {MORE}"));
+    // The name of a sheet comes from the file too.
+    let d = open(odf("", &format!("<office:spreadsheet><table:table table:name=\"{}\"/></office:spreadsheet>", "dlouhý název\n".repeat(50_000)))).unwrap();
+    assert!(letters(&d).0 < 1000 && lines(&d)[0].starts_with("## dlouhý název dlouhý") && lines(&d)[0].ends_with('…'), "{:?}", letters(&d));
+}
+
 // ---- Excel ---------------------------------------------------------------------------------------
 
-/// A book as Excel writes it: sheets by name, state and content after `<worksheet>`.
+/// A book as Excel writes it: sheets by name, state and content after `<worksheet>`. The formats of
+/// its tables and conditions (`<dxfs>`) have numbers of their own, which are not those of the cells.
 fn xlsx(before: &str, sheets: &[(&str, &str, String)], strings: &str) -> Vec<u8> {
     let list: String = sheets.iter().enumerate().map(|(i, s)| format!(r#"<sheet name="{}" sheetId="{}"{} r:id="rId{}"/>"#, s.0, i + 5, s.1, i + 1)).collect();
     let book = format!(r#"{HEAD}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{RELS}"><fileVersion appName="xl"/>{before}<bookViews><workbookView/></bookViews><sheets>{list}</sheets><definedNames><definedName name="x">List1!$A$1</definedName></definedNames></workbook>"#);
@@ -245,7 +321,7 @@ fn xlsx(before: &str, sheets: &[(&str, &str, String)], strings: &str) -> Vec<u8>
     let names: Vec<(String, String)> = (0..sheets.len()).map(|i| (format!("rId{}", i + 1), file(i))).collect();
     let mut links: Vec<(&str, &str, &str)> = names.iter().map(|n| (n.0.as_str(), "worksheet", n.1.as_str())).collect();
     links.extend([("rId90", "styles", "styles.xml"), ("rId91", "sharedStrings", "sharedStrings.xml")]);
-    let styles = r##"<styleSheet xmlns="x"><numFmts count="2"><numFmt numFmtId="164" formatCode="#,##0.00\ &quot;Kč&quot;"/><numFmt numFmtId="165" formatCode="[$-405]d\.\ mmmm\ yyyy;@"/></numFmts><fonts/><cellStyleXfs count="1"><xf numFmtId="9"/></cellStyleXfs><cellXfs count="6"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="10"/><xf numFmtId="20"/></cellXfs></styleSheet>"##;
+    let styles = r##"<styleSheet xmlns="x"><numFmts count="2"><numFmt numFmtId="164" formatCode="#,##0.00\ &quot;Kč&quot;"/><numFmt numFmtId="165" formatCode="[$-405]d\.\ mmmm\ yyyy;@"/></numFmts><fonts/><cellStyleXfs count="1"><xf numFmtId="9"/></cellStyleXfs><cellXfs count="6"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="10"/><xf numFmtId="20"/></cellXfs><dxfs count="2"><dxf><numFmt numFmtId="14" formatCode="0.00%"/></dxf><dxf><numFmt numFmtId="20" formatCode="d.m.yyyy"/></dxf></dxfs></styleSheet>"##;
     let content: Vec<(String, String)> = sheets.iter().enumerate().map(|(i, s)| (format!("xl/{}", file(i)), format!(r#"{HEAD}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{RELS}">{}</worksheet>"#, s.2))).collect();
     let (main, own) = (rels(&[("rId1", "officeDocument", "/xl/workbook.xml")]), rels(&links));
     let mut m: Vec<(&str, &str)> = vec![("[Content_Types].xml", "<Types/>"), ("_rels/.rels", &main), ("xl/workbook.xml", &book), ("xl/_rels/workbook.xml.rels", &own), ("xl/styles.xml", styles), ("xl/sharedStrings.xml", strings)];
@@ -291,6 +367,52 @@ fn excel_cells_stand_where_they_are() {
 }
 
 #[test]
+fn a_formula_whose_result_is_empty_shows_nothing() {
+    let s = r#"<sheetData><row r="1"><c r="A1" t="str"><f>IF(B1=0,"",B1)</f><v></v></c><c r="B1"><f>SUM(C1)</f><v></v></c><c r="C1" t="str"><f>""</f></c><c r="D1"><v>1</v></c></row></sheetData>"#;
+    assert_eq!(read_lines(xlsx("", &[("a", "", s.into())], "")), ["## a", "H0||A|B|C|D", "0|1»||=SUM(C1)+1||1»"]);
+}
+
+#[test]
+fn a_sheet_without_a_table_says_why() {
+    let why = |s: &str| read_lines(xlsx("", &[("a", "", s.into())], STRINGS))[1..].to_vec();
+    assert_eq!(why("<sheetData/>"), ["! List je prázdný."]);
+    assert_eq!(why("<sheetData/><drawing r:id=\"rId1\"/>"), ["! V listu je jen graf nebo obrázek."]);
+    assert_eq!(why(r#"<sheetData><row r="1"><c r="AF1"><v>1</v></c></row></sheetData>"#), ["! V prvních 30 sloupcích není nic vidět, list pokračuje."]);
+    assert_eq!(why(r#"<sheetData><row r="1" hidden="1"><c r="A1"><v>1</v></c></row></sheetData>"#), ["! Obsah listu je skrytý."]);
+    assert_eq!(why(r#"<sheetData><row r="1" hidden="1"/></sheetData>"#), ["! List je prázdný."]);
+    assert_eq!(why(r#"<cols><col min="1" max="2" hidden="1"/></cols><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>"#), ["! Obsah listu je skrytý."]);
+    let why = |s: &str| read_lines(odf("", &format!("<office:spreadsheet><table:table table:name=\"a\">{s}</table:table></office:spreadsheet>")))[1..].to_vec();
+    let cell = "<table:table-cell><text:p>x</text:p></table:table-cell>";
+    assert_eq!(why("<table:table-row/>"), ["! List je prázdný."]);
+    assert_eq!(why("<table:shapes><draw:frame/></table:shapes><table:table-row/>"), ["! V listu je jen graf nebo obrázek."]);
+    assert_eq!(why(&format!("<table:table-row table:visibility=\"collapse\">{cell}</table:table-row>")), ["! Obsah listu je skrytý."]);
+    assert_eq!(why(&format!("<table:table-column table:visibility=\"collapse\"/><table:table-row>{cell}</table:table-row>")), ["! Obsah listu je skrytý."]);
+    assert_eq!(why(&format!("<table:table-row><table:table-cell table:number-columns-repeated=\"40\"/>{cell}</table:table-row>")), ["! V prvních 30 sloupcích není nic vidět, list pokračuje."]);
+}
+
+/// A text that could not be found shows that there is one.
+#[test]
+fn strings_that_are_out_of_reach_leave_a_sign() {
+    let s = r#"<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1"><v>7</v></c><c r="D1" t="s"><v>2</v></c></row></sheetData>"#;
+    // The part ends within the second string.
+    let long = format!("<sst><si><t>první</t></si><si><t>{}</t></si><si><t>třetí</t></si></sst>", "a ".repeat(sheet::STRINGS / 2));
+    let v = read_lines(xlsx("", &[("a", "", s.into())], &long));
+    assert!(v[2].starts_with("0|1»|první|a a ") && v[2].ends_with("|7»|…"), "{}", v[2]);
+    assert_eq!(v[3], format!("! {MORE}"));
+    // Not there at all, or damaged.
+    let b = xlsx("", &[("a", "", s.into())], STRINGS);
+    let mut gone = b.clone();
+    for at in b.windows(20).enumerate().filter(|w| w.1 == b"xl/sharedStrings.xml").map(|w| w.0).collect::<Vec<_>>() {
+        gone[at] = b'y';
+    }
+    assert_eq!(read_lines(gone)[2], "0|1»|…|…|7»|…");
+    let at = b.windows(20).position(|w| w == b"xl/sharedStrings.xml").unwrap();
+    let mut bad = b;
+    bad[at + 20..at + 40].fill(0xFF);
+    assert_eq!(read_lines(bad)[2], "0|1»|…|…|7»|…");
+}
+
+#[test]
 fn excel_numbers_look_as_their_format_says() {
     let n = |v: f64, code: &str| sheet::shown(v, code, false).replace('\u{a0}', " ");
     let table: &[(f64, &str, &str)] = &[
@@ -320,6 +442,31 @@ fn excel_numbers_look_as_their_format_says() {
         (3.25, "# ?/?", "3,25"),
         (3.0, "General\" ks\"", "3 ks"),
         (5.0, ";;;", ""),
+        // Bookkeeping: zero is a dash.
+        (0.0, "_-* #,##0.00\\ \"Kč\"_-;\\-* #,##0.00\\ \"Kč\"_-;_-* \"-\"??\\ \"Kč\"_-;_-@_-", "- Kč"),
+        (0.0, "_-* #,##0.00_-;\\-* #,##0.00_-;_-* \"-\"??_-;_-@_-", "-"),
+        (0.0, "0;-0;\"nic\"#", "nic"),
+        (0.0, "?", "0"),
+        // Fifteen digits of a number are known, the rest is noise.
+        (1234567.8, "#,##0.##########", "1 234 567,8"),
+        (5.0, "0.000000000000000000", "5,000000000000000000"),
+        (0.1 + 0.2, "0.####################", "0,3"),
+        (-9.5, "0.00000000000000", "-9,50000000000000"),
+        (2f64.powi(60), "0.0", "1152921504606846976,0"),
+        (1.005, "0.00", "1,01"),
+        // Sections with conditions of their own.
+        (500.0, "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"k\";0", "500"),
+        (5000.0, "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"k\";0", "5,0k"),
+        (5e6, "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"k\";0", "5,0M"),
+        (-5.0, "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"k\";0", "-5"),
+        (1.0, "[=1]0\" den\";[<5]0\" dny\";0\" dnů\"", "1 den"),
+        (3.0, "[=1]0\" den\";[<5]0\" dny\";0\" dnů\"", "3 dny"),
+        (7.0, "[=1]0\" den\";[<5]0\" dny\";0\" dnů\"", "7 dnů"),
+        (0.25, "[<1]0.00;0", "0,25"),
+        (12.0, "[<1]0.00;0", "12"),
+        (-3.0, "[Red][<0]0\" dluh\";[Blue]0", "3 dluh"),
+        (50.0, "[>100]\"velké\";[<=10]\"malé\"", "50"),
+        (420777123456.0, "[<=9999999]###\\ ##\\ ##;##\\ ##\\ ##\\ ##", "420777 12 34 56"),
         (0.0, "0;-0;;@", ""),
         (1.0, "d.m.yyyy", "1.1.1900"),
         (59.0, "d.m.yyyy", "28.2.1900"),
@@ -340,10 +487,14 @@ fn excel_numbers_look_as_their_format_says() {
         assert_eq!(n(*v, code), *want, "{v} as {code}");
     }
     // Any code gives something, or at least ends.
-    for code in ["\"", "\\", "[", "[$", "_", "*", "0.0.0", ",", ".", "%", "E+", "0E+", "@", "/", "AM/PM", "mmmmmm", "[mmm]", "\"a\"0\"b\"0.0\"c\"", "#,#", "0,0,0,,", "ž0ž", "?"] {
+    for code in ["\"", "\\", "[", "[$", "_", "*", "0.0.0", ",", ".", "%", "E+", "0E+", "@", "/", "AM/PM", "mmmmmm", "[mmm]", "\"a\"0\"b\"0.0\"c\"", "[>", "[>=]0", "[<>x]0;0", "[=0]", "#,#", "0,0,0,,", "ž0ž", "?"] {
         for v in [0.0, -1.5, 1e15, 46380.5, f64::MAX, f64::MIN_POSITIVE] {
             n(v, code);
         }
+    }
+    // More places than a number can have.
+    for code in [format!("0.{}E+0", "0".repeat(70_000)), format!("0.{}", "0".repeat(70_000)), "0".repeat(70_000)] {
+        assert!(n(1.0, &code).len() < 100_000, "{}", &code[..9]);
     }
     assert_eq!([0, 25, 26, 701, 702, 16383].map(sheet::letters), ["A", "Z", "AA", "ZZ", "AAA", "XFD"]);
 }
@@ -367,6 +518,30 @@ fn a_large_book_ends_at_its_limits() {
     let d = open(xlsx("", &[("a", "", long)], "")).unwrap();
     let Piece::Row(r) = &d.pieces[2] else { panic!() };
     assert!(r.cells[1].over == 4 && r.cells[1].text.len() < 310 && d.tables[0].widths[6] > 110.0);
+}
+
+/// What is written once and named by thousands is there once, and no longer than Office has it.
+#[test]
+fn long_formats_and_marks_are_not_copied() {
+    let long = "x".repeat(1 << 20);
+    let styles = format!(r#"<styleSheet><numFmts><numFmt numFmtId="164" formatCode="0\{long}"/></numFmts><cellXfs>{}</cellXfs></styleSheet>"#, r#"<xf numFmtId="164"/>"#.repeat(1000));
+    let f = sheet::formats(&styles, &Stop::new(&|| true, LONG));
+    assert_eq!((f.styles.len(), f.code(999).len()), (1000, 255));
+    // In a list of Word each item has the mark, in the numbering each list its levels.
+    let level = format!(r#"<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="{long}%1"/></w:lvl>"#);
+    let nums: String = (1..=5000).map(|n| format!(r#"<w:num w:numId="{n}"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="{n}"/></w:lvlOverride></w:num>"#)).collect();
+    let numbering = format!("<w:numbering><w:abstractNum w:abstractNumId=\"0\">{level}</w:abstractNum>{nums}</w:numbering>");
+    let text = format!("<w:document><w:body>{}</w:body></w:document>", (1..=1000).map(|n| format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{n}"/></w:numPr></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#)).collect::<String>());
+    let b = package(&[("_rels/.rels", &rels(&[("rId1", "officeDocument", "word/document.xml")])), ("word/document.xml", &text), ("word/_rels/document.xml.rels", &rels(&[("rId2", "numbering", "numbering.xml")])), ("word/numbering.xml", &numbering)]);
+    let d = open(b).unwrap();
+    assert!(d.pieces.len() >= 1000 && letters(&d).0 < TEXT, "{:?}", letters(&d));
+    // The same in the forms of OpenDocument and PowerPoint.
+    let auto = format!(r#"<text:list-style style:name="L"><text:list-level-style-number text:level="1" style:num-prefix="{long}" style:num-suffix="." style:num-format="1"/></text:list-style><text:list-style style:name="B"><text:list-level-style-bullet text:level="1" text:bullet-char="{long}"/></text:list-style>"#);
+    let list = |style: &str| format!(r#"<text:list text:style-name="{style}">{}</text:list>"#, "<text:list-item><text:p>a</text:p></text:list-item>".repeat(500));
+    let d = open(odf(&auto, &format!("<office:text>{}{}</office:text>", list("L"), list("B")))).unwrap();
+    assert!(d.pieces.len() >= 1000 && letters(&d).0 < TEXT, "{:?}", letters(&d));
+    let d = open(pptx(&[("", shape("", &format!(r#"<a:p><a:pPr><a:buChar char="{long}"/></a:pPr><a:r><a:t>a</a:t></a:r></a:p>"#)))])).unwrap();
+    assert!(letters(&d).0 < 2000);
 }
 
 #[test]
@@ -529,6 +704,30 @@ fn full_sheets_are_shown_as_far_as_said() {
 }
 
 #[test]
+fn repeated_cells_end_at_the_limits() {
+    let row = |more: &str, inner: &str| format!(r#"<table:table><table:table-row><table:table-cell{more}>{inner}</table:table-cell></table:table-row></table:table>"#);
+    for deep in [2, 7] {
+        let text = "a".repeat(1000);
+        let inner = (0..deep).fold(format!("<text:p>{text}</text:p>"), |inner, _| row(r#" table:number-columns-repeated="63""#, &inner));
+        let d = open(odf("", &format!("<office:text>{inner}</office:text>"))).unwrap();
+        assert!(letters(&d).0 < 2 * TEXT, "{deep}: {:?}", letters(&d));
+        assert_eq!(lines(&d).last().unwrap(), &format!("! {MORE}"));
+    }
+    let few = open(odf("", &format!("<office:text>{}</office:text>", row(r#" table:number-columns-repeated="3""#, "<text:p>a</text:p>")))).unwrap();
+    assert_eq!(lines(&few), ["0|a|a|a"]);
+}
+
+/// Rows that are repeated millions of times and never seen: that it ends is what is tested.
+#[test]
+fn repeated_rows_that_are_hidden_take_no_time() {
+    let row = r#"<table:table-row table:number-rows-repeated="16777216"><table:table-cell><text:p>x</text:p></table:table-cell></table:table-row>"#;
+    let one = |columns: &str| format!(r#"<office:spreadsheet><table:table table:name="a">{columns}{}</table:table></office:spreadsheet>"#, row.repeat(2000));
+    assert_eq!(read_lines(odf("", &one(r#"<table:table-column table:visibility="collapse"/>"#))).len(), 2);
+    // Hidden columns told one by one, more than a sheet has.
+    assert_eq!(read_lines(odf("", &one(&r#"<table:table-column table:visibility="collapse"/><table:table-column/>"#.repeat(50_000)))).len(), 2);
+}
+
+#[test]
 fn open_slides_and_what_is_locked() {
     let auto = r#"<style:style style:name="dp1" style:family="drawing-page"><style:drawing-page-properties presentation:display-footer="true"/></style:style><style:style style:name="dp2" style:family="drawing-page"><style:drawing-page-properties presentation:visibility="hidden"/></style:style><text:list-style style:name="L2"><text:list-level-style-bullet text:level="1" text:bullet-char="●"/></text:list-style>"#;
     let page = |style: &str, inner: &str| format!(r#"<draw:page draw:name="page1" draw:style-name="{style}" draw:master-page-name="Default"><office:forms/>{inner}<presentation:notes><draw:frame presentation:class="notes"><draw:text-box><text:p>poznámky</text:p></draw:text-box></draw:frame></presentation:notes></draw:page>"#);
@@ -551,9 +750,75 @@ fn open_slides_and_what_is_locked() {
 
 // ---- all kinds -----------------------------------------------------------------------------------
 
+/// Hebrew and Arabic documents say which way they are read. A table or a sheet has its first column
+/// at the right then.
+#[test]
+fn documents_that_are_read_from_the_right() {
+    let rtl = |d: &Doc| d.pieces.iter().map(|p| if let Piece::Text(p) = p { p.rtl } else { None }).collect::<Vec<_>>();
+    let para = |props: &str| format!("<w:p><w:pPr>{props}</w:pPr><w:r><w:t>שלום</w:t></w:r></w:p>");
+    let cell = |more: &str, t: &str| format!("<w:tc><w:tcPr>{more}</w:tcPr>{}</w:tc>", p("", None, t));
+    let table = |props: &str| format!(r#"<w:tbl><w:tblPr>{props}</w:tblPr><w:tblGrid><w:gridCol w:w="100"/><w:gridCol w:w="200"/><w:gridCol w:w="300"/></w:tblGrid><w:tr>{}{}</w:tr><w:tr>{}{}{}</w:tr></w:tbl>"#, cell("", "a"), cell(r#"<w:gridSpan w:val="2"/>"#, "b"), cell("", "x"), cell("", "y"), cell("", "z"));
+    let body = [para("<w:bidi/>"), para(""), para(r#"<w:bidi w:val="0"/>"#), para(r#"<w:pStyle w:val="Ivrit"/>"#), para(r#"<w:pStyle w:val="Ivrit"/><w:bidi w:val="0"/>"#), table("<w:bidiVisual/>"), table("")];
+    let text = format!("<w:document><w:body>{}</w:body></w:document>", body.concat());
+    let styles = r#"<w:styles><w:style w:type="paragraph" w:styleId="Z"><w:pPr><w:bidi/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Ivrit"><w:basedOn w:val="Z"/></w:style></w:styles>"#;
+    let d = open(package(&[("_rels/.rels", &rels(&[("rId1", "officeDocument", "word/document.xml")])), ("word/document.xml", &text), ("word/_rels/document.xml.rels", &rels(&[("rId1", "styles", "styles.xml")])), ("word/styles.xml", styles)])).unwrap();
+    assert_eq!(rtl(&d)[..5], [Some(true), None, Some(false), Some(true), Some(false)]);
+    assert_eq!(lines(&d)[5..], ["0|b+1||a", "0|z|y|x", "1|a|b+1|", "1|x|y|z"]);
+    assert_eq!((&d.tables[0].widths[..], &d.tables[1].widths[..]), (&[300.0, 200.0, 100.0][..], &[100.0, 200.0, 300.0][..]));
+    // PowerPoint says the side of the page, the others the end of a line.
+    let a = |props: &str| format!("<a:p><a:pPr {props}/><a:r><a:t>שלום</a:t></a:r></a:p>");
+    let tc = |props: &str| format!("<a:tc><a:txBody>{}</a:txBody></a:tc>", a(props));
+    let slide = shape("", &(a(r#"algn="r" rtl="1""#) + &a(r#"rtl="0""#) + &a(""))) + &format!(r#"<a:tbl><a:tblPr rtl="1"/><a:tr>{}{}{}</a:tr></a:tbl>"#, tc(r#"algn="r" rtl="1""#), tc(r#"algn="l" rtl="1""#), tc(r#"algn="r""#));
+    let d = open(pptx(&[("", slide)])).unwrap();
+    assert_eq!(rtl(&d)[1..4], [Some(true), Some(false), None]);
+    assert!(matches!(d.pieces.last(), Some(Piece::Row(r)) if r.right == 0b011), "{:?}", d.pieces.last());
+    let auto = r#"<style:style style:name="P9" style:family="paragraph"><style:paragraph-properties fo:text-align="end" style:writing-mode="rl-tb"/></style:style><style:style style:name="P8" style:family="paragraph"><style:paragraph-properties style:writing-mode="page"/></style:style><style:style style:name="T1" style:family="table"><style:table-properties table:display="true" style:writing-mode="rl-tb"/></style:style>"#;
+    let row = "<table:table-row><table:table-cell><text:p>a</text:p></table:table-cell><table:table-cell office:value-type=\"float\"><text:p>5</text:p></table:table-cell></table:table-row>";
+    let d = open(odf(auto, &format!(r#"<office:text><text:p text:style-name="P9">שלום</text:p><text:p text:style-name="P8">שלום</text:p><table:table table:style-name="T1">{row}</table:table></office:text>"#))).unwrap();
+    assert_eq!((&rtl(&d)[..2], &lines(&d)[2]), (&[Some(true), None][..], &"0|5|a".to_string()));
+    // Sheets with their numbers; the text goes on over what is empty beside it.
+    let want = ["H0|B|A|", "0|5»|a»|1»"];
+    let d = open(odf(auto, &format!(r#"<office:spreadsheet><table:table table:name="a" table:style-name="T1">{row}</table:table></office:spreadsheet>"#))).unwrap();
+    assert_eq!((&lines(&d)[1..], d.from_right), (&want.map(String::from)[..], true));
+    let sheet = |view: &str| format!(r#"<sheetViews><sheetView{view} workbookViewId="0"/></sheetViews><sheetData><row r="1"><c r="A1" t="str"><v>a</v></c><c r="B1"><v>5</v></c></row></sheetData>"#);
+    let d = open(xlsx("", &[("a", "", sheet(r#" rightToLeft="1""#)), ("b", "", sheet(""))], "")).unwrap();
+    assert_eq!((&lines(&d)[1..3], &lines(&d)[4..], d.from_right), (&want.map(String::from)[..], &["H1||A|B", "1|1»|a|5»"].map(String::from)[..], true));
+    assert_eq!(d.tables[0].widths.iter().rev().collect::<Vec<_>>(), d.tables[1].widths.iter().collect::<Vec<_>>());
+}
+
+/// What is too long for one layout goes on from the side it began at.
+#[test]
+fn long_texts_go_on_from_the_same_side() {
+    let (hebrew, czech) = ("שלום ".to_string() + &"Praha 12. ".repeat(1500), "Slovo ".to_string() + &"שלום ".repeat(2000));
+    // The way every piece is read, and for a cell whether it stands at the right end.
+    let sides = |d: &Doc| {
+        let all: Vec<(bool, bool)> = d.pieces.iter().filter_map(|p| match p {
+            Piece::Text(p) => Some((p.from_right(), p.from_right())),
+            // As flow.rs puts it.
+            Piece::Row(r) => Some((r.cells[0].from_right(), if r.right & 1 == 1 { !r.cells[0].from_right() || r.cells[0].rtl.is_none() } else { r.cells[0].from_right() })),
+            _ => None,
+        }).collect();
+        assert!(all.len() > 2 && all.iter().all(|s| *s == all[0]), "{all:?}");
+        all[0]
+    };
+    let word = |props: &str, t: &str| format!("<w:p><w:pPr>{props}</w:pPr><w:r><w:t>{t}</w:t></w:r></w:p>");
+    let read = |body: &str| sides(&open(docx(body)).unwrap());
+    let head = r#"<w:outlineLvl w:val="0"/>"#;
+    for (props, t, right) in [("", &hebrew, true), (head, &hebrew, true), ("<w:bidi/>", &czech, true), ("", &czech, false), (r#"<w:bidi w:val="0"/>"#, &hebrew, false)] {
+        assert_eq!(read(&word(props, t)), (right, right), "{props} {}", &t[..10]);
+    }
+    let table = |props: &str, t: &str| format!("<w:tbl><w:tr><w:tc><w:tcPr/>{}</w:tc><w:tc><w:tcPr/>{}</w:tc></w:tr></w:tbl>", word(props, t), word("", "b"));
+    let end = r#"<w:jc w:val="right"/>"#;
+    for (props, t, side) in [("", &hebrew, (true, true)), (end, &hebrew, (true, true)), (end, &czech, (false, true)), ("", &czech, (false, false))] {
+        assert_eq!(read(&table(props, t)), side, "{props} {}", &t[..10]);
+    }
+    // The old formats tell nothing.
+    assert_eq!(sides(&Doc { pieces: host::paragraphs(&hebrew), ..Default::default() }), (true, true));
+}
+
 /// A file of the old format with these names in its directory, four to a sector: the head, the table
 /// of sectors, then the directory with something else between its parts.
-fn old_file(names: &[&str]) -> Vec<u8> {
+pub fn old_file(names: &[&str]) -> Vec<u8> {
     let parts: Vec<&[&str]> = names.chunks(4).collect();
     let mut b = vec![0u8; 512 * (2 + 2 * parts.len())];
     b[..4].copy_from_slice(OLD);

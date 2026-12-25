@@ -448,7 +448,49 @@ try {
       Check 'a failure is announced' ([bool]([Ev]::Said -like '*přehrát neumí*'))
     }
   } finally { Remove-Item -Recurse -Force $d; $d = $all }
-  # 16. Two compared panes: the bar of each says what was found and its buttons can be pressed, a row says its mark with
+  # 16. Duplicates: a row says what is suggested and is ticked by its Toggle pattern, the last copy never; the buttons
+  # follow. (Nothing goes into the Bin here.)
+  $all = $d; $d = Join-Path $env:TEMP "fm-uia-dups-$PID"; New-Item -ItemType Directory "$d\zaloha" | Out-Null
+  try {
+    foreach ($n in 'foto.txt', 'zaloha\foto.txt', 'foto (1).txt') { [IO.File]::WriteAllText("$d\$n", 'the same in all of them') }
+    $Tog = [System.Windows.Automation.TogglePattern]::Pattern
+    Other @('--dev-keys', 'size:1100:700,wait:5000,dups') {
+      param($r)
+      function Rows { Kids (Wait $r 'Duplicity: *') | Where-Object { $_.Current.ControlType -eq $CT::ListItem } }
+      [Ev]::Said.Clear()
+      [System.Windows.Automation.Automation]::AddAutomationEventHandler([System.Windows.Automation.AutomationElement]::NotificationEvent, $r, [System.Windows.Automation.TreeScope]::Subtree, [Delegate]::CreateDelegate([System.Windows.Automation.AutomationEventHandler], [Ev].GetMethod('OnSaid')))
+      for ($i = 0; $i -lt 600 -and [Ev]::Said.Count -eq 0; $i++) { Start-Sleep -Milliseconds 100 }
+      Start-Sleep -Milliseconds 1500
+      "  said at the end: $([Ev]::Said -join ' | ')"
+      Check 'the end is said once' (@([Ev]::Said | Where-Object { $_ -like 'Duplicity ve složce*: 1 skupina, lze uvolnit *' }).Count -eq 1)
+      $rows = @(Rows)
+      "  duplicates: " + (($rows | ForEach-Object { "$($_.Current.Name) [$($_.GetCurrentPattern($Tog).Current.ToggleState)] $($_.Current.HelpText)" }) -join ' | ')
+      Check 'duplicates' ($rows.Count -eq 3 -and $rows[0].Current.HelpText -like 'Ponechat: původní název, *')
+      foreach ($k in 1, 2) { $rows[$k].GetCurrentPattern($Tog).Toggle(); Start-Sleep -Milliseconds 400 }
+      Check 'a row is ticked' ("$($rows[1].GetCurrentPattern($Tog).Current.ToggleState)" -eq 'On' -and $rows[1].Current.HelpText -like 'označeno do koše, *')
+      $rows[0].GetCurrentPattern($Tog).Toggle(); Start-Sleep -Milliseconds 400
+      Check 'the last copy is not' ("$($rows[0].GetCurrentPattern($Tog).Current.ToggleState)" -eq 'Off' -and [bool]([Ev]::Said -like 'Aspoň jedna kopie*'))
+      $b = @(Kids (Named $r $CT::Group 'Duplicity'))
+      "  its bar: " + (($b | ForEach-Object { "'$($_.Current.Name)' $($_.Current.IsEnabled)" }) -join ', ')
+      Check 'its bar' ($b[0].Current.Name -eq 'Zrušit označení' -and $b[1].Current.Name -like 'Přesunout do koše (2, *' -and $b[1].Current.IsEnabled)
+      $b[0].GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 400
+      $b = @(Kids (Named $r $CT::Group 'Duplicity'))
+      Check 'and unticked' ($b[0].Current.Name -eq 'Označit navržené' -and -not $b[1].Current.IsEnabled)
+    }
+  } finally { Remove-Item -Recurse -Force $d; $d = $all }
+  # 17. „Domů“: a list with its groups, and a drive says its free space. (Names and paths are not written out.)
+  Other @('--dev-keys', 'size:1100:700,edit:alt+home,wait:800') {
+    param($r)
+    $l = Named $r $CT::List 'Domů'; $all = @(Kids $l)
+    $g = @($all | Where-Object { $_.Current.ControlType -eq $CT::Group } | ForEach-Object { $_.Current.Name })
+    $drive = @($all | Where-Object { $_.Current.ControlType -eq $CT::ListItem -and $_.Current.HelpText -match 'Volné: .+ z ' })
+    "  home: $($g -join ' | '); drives with free space: $($drive.Count), the first: $($drive[0].Current.HelpText)"
+    Check 'home page groups' ($g.Count -ge 2 -and $g[0] -match '^Složky, \d+ polož' -and $g[1] -match '^Jednotky, \d+ polož')
+    Check 'a drive says its free space' ($drive.Count -gt 0)
+    $all[1].GetCurrentPattern($Sel).Select()
+    Check 'a row of the home page is selected' ($all[1].GetCurrentPattern($Sel).Current.IsSelected)
+  }
+  # 18. Two compared panes: the bar of each says what was found and its buttons can be pressed, a row says its mark with
   # the side, the end of the walk is announced once. The copy asks first.
   $all = $d; $base = Join-Path $env:TEMP "fm-uiacmp-$PID"; $d = "$base\vlevo"
   New-Item -ItemType Directory "$d\spolu", "$base\vpravo\spolu" | Out-Null

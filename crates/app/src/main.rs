@@ -23,6 +23,7 @@ mod devices;
 mod devlist;
 mod docread;
 mod droptarget;
+mod dups;
 mod focus;
 mod filters;
 mod flow;
@@ -36,6 +37,7 @@ mod helper;
 mod highlight;
 mod guard;
 mod history;
+mod home;
 mod facts;
 mod fileicons;
 mod icons;
@@ -43,12 +45,15 @@ mod jumplist;
 mod keys;
 mod layout;
 mod open;
+mod links;
 mod listing;
 mod listsort;
 mod markdown;
 mod paint;
 mod panes;
 mod pdf;
+#[allow(dead_code)] // The sheet and the menu row that call it come next.
+mod pdfmerge;
 #[allow(dead_code)] // The icons for turning a picture come before their use.
 mod phosphor;
 mod placebar;
@@ -116,7 +121,7 @@ fn main() {
         Some("--read-pdf") => std::process::exit(pdf::serve()),
         Some("--list-archive") => std::process::exit(listing::serve()),
         Some("--play") => std::process::exit(playhost::serve()),
-        // The reader of documents for a search in contents (contents.rs).
+        // The reader of documents, also for a search in contents (docread/host.rs, contents.rs).
         Some("--read-text") => std::process::exit(contents::serve()),
         #[cfg(debug_assertions)]
         Some("--dev-helper") => std::process::exit(helper::dev_child()),

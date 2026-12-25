@@ -55,6 +55,10 @@ pub const OPTIONAL: [(&str, &str); 11] = [
 pub fn build(prefs: &crate::app::Prefs) -> Vec<Row> {
     let shown = |key: &str| !prefs.side_hidden.iter().any(|h| h == key);
     let mut rows = Vec::new();
+    // Only for who starts there; the house is the user's own folder.
+    if prefs.start == "overview" {
+        rows.push(Row::item(Loc::Home.title(), Ico::Compass, Loc::Home));
+    }
     if shown("recents") {
         rows.push(Row::item("Nedávné", Ico::ClockCounterClockwise, Loc::Recents));
     }
@@ -134,6 +138,7 @@ pub fn rebuild(app: &mut App) {
     let rows = build(&app.prefs);
     crate::tree::put(app, rows);
     crate::tree::refresh(app);
+    crate::home::follow(app);
 }
 
 /// The favourites on show: (row, place in the saved list).

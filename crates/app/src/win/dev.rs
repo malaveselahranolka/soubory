@@ -6,6 +6,7 @@ use super::*;
 fn key_named(k: &str) -> Option<VIRTUAL_KEY> {
     Some(match k {
         "del" => VK_DELETE,
+        "ins" => VK_INSERT,
         "enter" => VK_RETURN,
         "esc" => VK_ESCAPE,
         "back" => VK_BACK,
@@ -85,22 +86,13 @@ pub fn shelve(app: &mut App, what: &str) {
     crate::shelf::add(app, v, n);
 }
 
-/// "home", "dup": a place that is not built yet, listing what is in the open folder, in two groups
-/// where it has them. The only way there (debug builds; also `--render --place`). "shelf" goes there.
+/// `shelf`, `home`, or `dup`, which searches the open folder (the step `place:`, also `--render --place`).
 pub fn place(app: &mut App, s: &str) {
-    if s == "shelf" {
-        return app.go(Loc::Shelf);
+    match s {
+        "shelf" => app.go(Loc::Shelf),
+        "home" => app.go(Loc::Home),
+        _ => crate::dups::open(app, app.tab().dir()),
     }
-    let dir = app.tab().dir();
-    let mut v = app.tab().entries.clone();
-    v.iter_mut().for_each(|e| e.full = Some(e.path_in(&dir)));
-    let of = v.iter().map(|e| (e.path_in(&dir), !e.is_dir as usize)).collect();
-    app.go(match s {
-        "dup" => Loc::Duplicates(dir),
-        _ => Loc::Home,
-    });
-    app.tab_mut().given = crate::groups::Given { labels: vec!["Složky".into(), "Nedávné soubory".into()], of };
-    app.fill(v);
 }
 
 pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
@@ -162,6 +154,10 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         app.invalidate();
     } else if step == "overview" {
         crate::usage::toggle(app);
+    } else if step == "dups" {
+        crate::dups::toggle(app);
+    } else if step == "dups?" {
+        *log += &crate::dups::dump(app);
     } else if let (true, Some(s)) = (cfg!(debug_assertions), step.strip_prefix("place:")) {
         place(app, s);
     } else if let Some(s) = step.strip_prefix("shelve:") {

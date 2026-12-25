@@ -1,7 +1,6 @@
 //! Whether files have the same content, for the search for duplicates and for comparing two folders.
 //! Everything goes through open files, never through a path that may mean another file a moment
 //! later. No window and no message: it runs on workers.
-#![allow(dead_code)] // Both features that use it come after it.
 use crate::{fsys, overlay};
 use fm_fs::attrs::is_cloud_placeholder;
 use fm_index::CancelToken;
@@ -54,6 +53,7 @@ impl Facts {
             GetFileInformationByHandleEx(h, FileBasicInfo, (&raw mut b).cast(), size_of_val(&b) as u32)?;
             GetFileInformationByHandleEx(h, FileStandardInfo, (&raw mut s).cast(), size_of_val(&s) as u32)?;
             let known = GetVolumeInformationByHandleW(h, None, Some(&mut serial), None, Some(&mut can), None).is_ok()
+                && !bare()
                 && can & FILE_SUPPORTS_OPEN_BY_FILE_ID != 0
                 && GetFileInformationByHandleEx(h, FileIdInfo, (&raw mut id).cast(), size_of_val(&id) as u32).is_ok();
             let facts = Facts {
@@ -61,12 +61,20 @@ impl Facts {
                 id: known.then(|| u128::from_le_bytes(id.FileId.Identifier)),
                 size: s.EndOfFile as u64,
                 written: b.LastWriteTime as u64,
-                changed: (b.ChangeTime != 0).then_some(b.ChangeTime as u64),
+                changed: (b.ChangeTime != 0 && !bare()).then_some(b.ChangeTime as u64),
                 links: s.NumberOfLinks,
             };
             Ok((facts, b.FileAttributes))
         }
     }
+}
+
+/// A test pretends that the disk is one that knows as little as FAT.
+fn bare() -> bool {
+    #[cfg(test)]
+    return tests::BARE.get();
+    #[cfg(not(test))]
+    false
 }
 
 /// A file open for reading, with its facts from before the first byte was read.
@@ -82,7 +90,8 @@ pub enum Refused {
     Online,
     /// A link or a junction, which stands for something elsewhere.
     Link,
-    Failed(Error),
+    /// (The search for duplicates only counts them.)
+    Failed(#[allow(dead_code)] Error),
 }
 
 impl From<Error> for Refused {
@@ -112,6 +121,27 @@ pub fn open_sharing(p: &Path, share: FILE_SHARE_MODE) -> std::result::Result<Ope
     // It may have gone online in between.
     refuse(attrs)?;
     Ok(Opened { file, facts })
+}
+
+/// Whether the open file is what lies at `p`, as Windows' own functions read that path (unlike `exact`).
+pub fn lies_at(f: &File, p: &Path) -> bool {
+    let same = || {
+        let now = std::fs::OpenOptions::new().access_mode(0).custom_flags((FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).0).open(p)?;
+        let (a, b) = (Facts::of(f)?, Facts::of(&now)?);
+        Ok::<bool, Error>(if a.id.is_some() && b.id.is_some() { (a.volume, a.id) == (b.volume, b.id) } else { place(f)? == place(&now)? })
+    };
+    same().unwrap_or(false)
+}
+
+/// Where an open file is now: no two files are in one place.
+fn place(f: &File) -> Result<Vec<u16>> {
+    let mut buf = vec![0; 32_768];
+    let n = unsafe { GetFinalPathNameByHandleW(HANDLE(f.as_raw_handle()), &mut buf, GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_NT.0)) } as usize;
+    if n == 0 || n > buf.len() {
+        return Err(Error::last_os_error());
+    }
+    buf.truncate(n);
+    Ok(buf)
 }
 
 fn refuse(attrs: u32) -> std::result::Result<(), Refused> {
@@ -228,9 +258,14 @@ fn fill(f: &File, buf: &mut [u8], off: u64) -> Result<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
-    use std::{fs, io::Write, time::SystemTime};
+    use std::{cell::Cell, fs, io::Write, time::SystemTime};
+
+    thread_local! {
+        /// Files have no number and no time of change, as on FAT (on this thread).
+        pub static BARE: Cell<bool> = const { Cell::new(false) };
+    }
 
     struct Dir(PathBuf);
     impl Dir {

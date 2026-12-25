@@ -176,6 +176,7 @@ impl Store {
             Kind::Search => Look { view: View::List, group: GroupKey::None, sort: SortKey::Name, asc: true, cols: Vec::new(), ..base },
             Kind::Usage => Look { view: View::List, group: GroupKey::None, group_asc: None, sort: SortKey::Size, asc: false, cols: Vec::new(), ..base },
             Kind::Computer => Look { view: View::Tiles, group: GroupKey::None, sort: SortKey::Name, asc: true, cols: Vec::new(), ..base },
+            Kind::Home => Look { view: View::Tiles, group: GroupKey::None, sort: OWN_ORDER, asc: true, cols: Vec::new(), ..base },
             Kind::Recents => Look { sort: SortKey::Opened, asc: false, cols: Vec::new(), ..base },
             _ if self.all.is_some() => base,
             Kind::Downloads => Look { group: GroupKey::Modified, ..newest(base) },
@@ -199,6 +200,7 @@ enum Kind {
     Bin,
     Search,
     Computer,
+    Home,
     Recents,
     Usage,
     Other,
@@ -309,27 +311,45 @@ fn key(loc: &Loc) -> (String, Kind) {
         // A list in its own order, as a search.
         Loc::Duplicates(_) => (":duplicates".into(), Kind::Search),
         Loc::Shelf => (":shelf".into(), Kind::Other),
-        // Tiles, as "Tento počítač".
-        Loc::Home => (":home".into(), Kind::Computer),
+        Loc::Home => (":home".into(), Kind::Home),
         // The ID list itself may be long; a phone's folder is told apart by its hash.
         Loc::Shell { id, .. } => (format!(":shell{:016x}", id.0.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))), if crate::shellns::is_recycle_bin(id) { Kind::Bin } else { Kind::Other }),
     }
 }
 
+/// Where downloads go: Windows' folder and those browsers use. In lower case.
+pub fn downloads() -> Vec<PathBuf> {
+    KNOWN.with(|k| k.downloads.clone())
+}
+
+/// „Domů“ remembers a sorting, unlike the other places with an order of their own. That order is
+/// kept as this key, which the place has no column for.
+const OWN_ORDER: SortKey = SortKey::Opened;
+
 /// How a place opens.
 pub fn look(loc: &Loc) -> Look {
+    kept(loc).0
+}
+
+/// The same, and whether it opens in the order it has itself (Tab::ranked).
+fn kept(loc: &Loc) -> (Look, bool) {
     let (k, kind) = key(loc);
-    STORE.with(|s| s.borrow_mut().get(&k, kind))
+    let l = STORE.with(|s| s.borrow_mut().get(&k, kind));
+    match l.sort {
+        OWN_ORDER if *loc == Loc::Home => (Look { sort: SortKey::Name, asc: true, ..l }, true),
+        _ => (l, *loc != Loc::Home),
+    }
 }
 
 /// Shows the tab's new place as it was last shown. A tab in Columns stays in them.
 pub fn enter(t: &mut Tab, columns: bool) {
     let columns = columns && Look::of(t).view == View::Columns && matches!(t.loc, Loc::Folder(_));
-    look(&t.loc).put(t);
+    let (look, own) = kept(&t.loc);
+    look.put(t);
     if columns {
         *t.compare.as_mut().map_or(&mut t.view, |c| &mut c.plain.view) = View::Columns;
     }
-    t.by_rank = true;
+    t.by_rank = own;
     t.closed.clear();
     t.chain.clear();
     // Folders opened from Stažené do not take its order over.
@@ -372,6 +392,9 @@ pub fn record(app: &App) {
     if matches!(t.loc, Loc::Search { .. } | Loc::Shelf) {
         // Every search starts by relevance, the shelf in the order things were put there.
         (look.sort, look.asc) = (SortKey::Name, true);
+    }
+    if t.loc == Loc::Home && t.by_rank {
+        look.sort = OWN_ORDER;
     }
     STORE.with(|s| s.borrow_mut().set(key(&t.loc).0, look));
     later(app.hwnd);

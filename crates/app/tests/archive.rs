@@ -17,7 +17,7 @@ use windows::Win32::System::Threading::*;
 const LONG: Duration = Duration::from_secs(300);
 
 fn child() -> (Child, OwnedHandle) {
-    let mut c = Child::start("--list-archive", Some(1 << 30)).unwrap();
+    let mut c = Child::start("--list-archive", Some(1 << 30), 33 << 20).unwrap();
     let (_, id) = c.ask("id", LONG, || true).unwrap();
     let id = String::from_utf8(id).unwrap().parse().unwrap();
     let p = unsafe { OwnedHandle::from_raw_handle(OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, id).unwrap().0) };

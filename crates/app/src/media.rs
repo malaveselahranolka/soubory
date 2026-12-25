@@ -218,7 +218,7 @@ fn read_all(list: Vec<(PathBuf, u64)>) {
                 let com = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED).is_ok();
                 for (p, m) in part {
                     // A drive that stopped answering is not asked for the rest.
-                    let i = if fsys::hung(p) { Info::default() } else { read(p) };
+                    let i = if fsys::hung(p) || crate::links::barred(p).is_some() { Info::default() } else { read(p) };
                     let mut k = KNOWN.lock().unwrap();
                     if k.len() > 200_000 {
                         k.clear();

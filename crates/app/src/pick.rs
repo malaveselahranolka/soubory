@@ -715,6 +715,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Another program waits for a file: Enter in Quick Look gives it the one shown and starts none.
+    #[test]
+    fn quick_look_picks_too() {
+        let d = crate::links::tests::Dir::new("ql-pick");
+        std::fs::create_dir_all(d.0.join("složka")).unwrap();
+        std::fs::write(d.0.join("a.txt"), "x").unwrap();
+        let mut app = App::new(Loc::Folder(d.0.clone()));
+        app.offscreen = true;
+        app.pick = Some(Picker::offline(Default::default()));
+        app.reload(None);
+        // What Enter started, and whether something was picked in the folder.
+        let mut enter = |row: usize, name: &str| {
+            app.tab_mut().sel.select_only(row);
+            crate::quicklook::open_shown(Some(&mut app), HWND::default(), &d.0.join(name));
+            let log = std::fs::read_to_string(std::env::temp_dir().join(r"fm-test-log\fm.log")).unwrap_or_default();
+            let all = log.lines().filter_map(|l| l.split_once(" open: ")).filter_map(|l| std::path::Path::new(l.1).strip_prefix(&d.0).ok().map(PathBuf::from)).collect::<Vec<_>>();
+            (all, LAST.lock().unwrap().as_ref() == Some(&d.0), app.tab().loc == Loc::Folder(d.0.join("složka")))
+        };
+        // The list went on below Quick Look: what it shows is no row any more.
+        assert_eq!(enter(1, "b.txt"), (vec![], false, false));
+        assert_eq!(enter(1, "a.txt"), (vec![], true, false));
+        assert_eq!(enter(0, "složka"), (vec![], true, true));
+    }
+
     #[test]
     fn picker_window_lists_and_selects_as_asked() {
         let dir = std::env::temp_dir().join(format!("fm-pick-app-{}", std::process::id()));
@@ -745,6 +769,22 @@ mod tests {
         app.tab_mut().entries[3].shell = crate::shellns::ShellId::known(&windows::Win32::UI::Shell::FOLDERID_RecycleBinFolder);
         assert_eq!(open(&mut app, 3), Some(()));
         assert!(app.pick.is_some(), "nothing was answered");
+        // „Domů“ in a dialog: its drives and folders are opened, a recent file is the answer.
+        let mut home = crate::home::tests::page(&[dir.join("složka")], &[dir.join("b.txt"), dir.join("c.jpg")]);
+        let req = Request { filters: vec![("Obrázky".into(), "*.png;*.jpg".into())], index: 1, ..Default::default() };
+        home.pick = Some(Picker::offline(req));
+        home.reload(None);
+        assert_eq!(names(&home), ["složka", "Data (Q:)", "c.jpg"]);
+        home.tab_mut().sel.set_many(0..3, &[]);
+        accept_selection(&mut home);
+        assert_eq!(home.status_note.take().map(|n| n.text).as_deref(), Some("Vyberte jen soubory."));
+        *LAST.lock().unwrap() = None;
+        home.tab_mut().sel.select_only(2);
+        accept_selection(&mut home);
+        assert_eq!((home.status_note.is_none(), LAST.lock().unwrap().take()), (true, Some(dir.clone())), "picked");
+        home.tab_mut().sel.select_only(0);
+        accept_selection(&mut home);
+        assert_eq!(home.tab().loc, Loc::Folder(dir.join("složka")));
         // A file gone meanwhile keeps the picker open and says so.
         app.tab_mut().sel.select_only(1);
         std::fs::remove_file(dir.join("a.png")).unwrap();

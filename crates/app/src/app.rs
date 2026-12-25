@@ -36,8 +36,7 @@ pub enum Loc {
     },
     /// What takes up space in `dir` (usage.rs); `files`: the biggest files instead of its children.
     Usage { dir: PathBuf, files: bool },
-    /// Files of the same contents under the folder, in groups. Like `Home` not built yet: every site
-    /// has its answer for them, nothing opens them (only a debug step of win/dev.rs).
+    /// Files of the same contents under the folder, in groups (dups.rs).
     Duplicates(PathBuf),
     /// The shelf: what the user put aside, wherever it lies (shelf.rs).
     Shelf,
@@ -255,6 +254,8 @@ pub struct Tab {
     pub sorted_no: u64,
     /// What takes up space here (Loc::Usage).
     pub usage: crate::usage::State,
+    /// Files of the same contents (Loc::Duplicates).
+    pub dups: crate::dups::State,
     /// The folder changed on disk and was not listed since: when first, and when it will be
     /// (win/watch.rs).
     pub changed: Option<(Instant, Instant)>,
@@ -336,6 +337,7 @@ impl Tab {
             pending_order: None,
             sorted_no: 0,
             usage: Default::default(),
+            dups: Default::default(),
             changed: None,
             compare: None,
         }
@@ -351,7 +353,7 @@ impl Tab {
     pub fn is_drive(&self, e: &Entry) -> bool {
         match self.loc {
             Loc::Computer => true,
-            Loc::Home => e.shell.is_some() || e.full.as_deref().is_some_and(|p| p.parent().is_none()),
+            Loc::Home => crate::home::is_drive(self, e),
             _ => false,
         }
     }
@@ -362,7 +364,7 @@ impl Tab {
         self.sel
             .indices()
             .into_iter()
-            .filter(|&i| !self.bin_row(i))
+            .filter(|&i| !self.bin_row(i) && !self.entries[i].id_only())
             .map(|i| self.path_of(i))
             .collect()
     }
@@ -936,6 +938,7 @@ impl App {
         }
         crate::usage::ask_again(self);
         crate::compare::again(self);
+        crate::dups::ask_again(self);
         fsys::recheck_names();
         crate::views::refresh_columns(self);
     }
@@ -980,6 +983,9 @@ impl App {
         if matches!(self.tab().loc, Loc::Usage { .. }) && self.tab().pending_list.is_none() && !crate::usage::list(self, select) {
             return;
         }
+        if matches!(self.tab().loc, Loc::Duplicates(_)) && self.tab().pending_list.is_none() && !crate::dups::list(self, select) {
+            return;
+        }
         let show_hidden = self.prefs.show_hidden;
         let folders_first = self.prefs.folders_first;
         let file_types = crate::pick::filter_of(self);
@@ -996,11 +1002,13 @@ impl App {
                     delivered = true;
                     Some(res)
                 }
+                // Known already, so it is there before the window is, as "Tento počítač".
+                None if self.tab().loc == Loc::Home => Some(Ok(crate::home::list(self))),
                 None if self.offscreen => Some(match self.tab().loc {
                     Loc::Recents => Ok(crate::shell::recent_items(200)),
                     Loc::Tag(i) => Ok(fsys::entries_of(crate::tags::items_with(i))),
                     Loc::Shelf => Ok(fsys::entries_kept(crate::shelf::paths())),
-                    Loc::Duplicates(_) | Loc::Home => Ok(Vec::new()),
+                    Loc::Duplicates(_) => Ok(Vec::new()),
                     _ => fsys::list_shown(&p, show_hidden),
                 }),
                 None if self.hwnd.is_invalid() => {
@@ -1031,8 +1039,8 @@ impl App {
                             let paths = crate::shelf::paths();
                             fsys::list_place(hwnd, id, wait, move || fsys::entries_kept(paths))
                         }
-                        Loc::Duplicates(_) | Loc::Home => fsys::ListOutcome::Ready(Ok(Vec::new())),
-                        _ => fsys::list_dir_timed(&p, show_hidden, hwnd, id, wait, move || armed.wait()),
+                        Loc::Duplicates(_) => fsys::ListOutcome::Ready(Ok(Vec::new())),
+                        _ => fsys::list_dir_timed(&p, show_hidden, hwnd, id, wait, true, move || armed.wait()),
                     };
                     match out {
                         fsys::ListOutcome::Ready(res) => {
@@ -1087,21 +1095,7 @@ impl App {
                         crate::facts::set_space(&v.root, v.total, v.free);
                     }
                 })
-                .map(|v| Entry {
-                    name: v.label,
-                    is_dir: true,
-                    // A network drive's is known once its server has answered (facts::ask).
-                    size: if v.total > 0 { v.total } else { crate::facts::drive(&v.root).map_or(0, |d| d.0) },
-                    modified: 0,
-                    created: 0,
-                    attrs: 0x10,
-                    full: Some(v.root),
-                    shell: None,
-                    origin: None,
-                    // A drive carries its capacity; 0 (network, no media) is unknown.
-                    sized: false,
-                    label: None,
-                })
+                .map(|v| crate::home::drive(v.label, v.root))
                 .chain(crate::devices::entries())
                 .collect()),
             Loc::Search { .. } | Loc::Shell { .. } => Ok(Vec::new()),
@@ -1189,6 +1183,9 @@ impl App {
         t.took = if delivered { t.took + started.elapsed() } else { started.elapsed() };
         if delivered && again {
             crate::win::folder_changed(self);
+        }
+        if !delivered && self.tab().loc == Loc::Home {
+            crate::home::look(self);
         }
     }
 
@@ -1399,7 +1396,7 @@ impl App {
             self.invalidate();
             return;
         }
-        crate::player::stop();
+        crate::player::stop(self.hwnd);
         let at = panes::card(&self.tabs, self.cur).end;
         self.cur = panes::insert(self, at, vec![new]);
         self.reload(None);
@@ -1413,8 +1410,22 @@ impl App {
             return;
         }
         crate::tabs::closing(self, i);
-        panes::remove(self, i);
-        self.after_tab_switch();
+        self.take_tab(i);
+    }
+
+    /// Takes the card of tab `i` out of a window that keeps others. When it is not the open one,
+    /// that goes on as it is, with what plays in it.
+    pub fn take_tab(&mut self, i: usize) -> Vec<Tab> {
+        let open = panes::start(&self.tabs, i) == panes::start(&self.tabs, self.cur);
+        let gone = panes::remove(self, i);
+        if open {
+            self.after_tab_switch();
+        } else {
+            crate::session::touch();
+            self.relayout();
+            self.invalidate();
+        }
+        gone
     }
 
     /// The card of tab `i` opens, in the half that was used last.
@@ -1431,7 +1442,7 @@ impl App {
     }
 
     pub fn after_tab_switch(&mut self) {
-        crate::player::stop();
+        crate::player::stop(self.hwnd);
         self.bring_up();
         crate::win::sync_search_field(self);
         self.relayout();
@@ -1506,6 +1517,7 @@ impl App {
             self.sort_by(key, natural);
         } else if t.loc.has_rank() && t.asc != natural {
             self.tab_mut().by_rank = true;
+            crate::viewstore::record(self);
             if matches!(self.tab().loc, Loc::Search { .. }) {
                 crate::search::run(self);
             } else {
@@ -1521,9 +1533,9 @@ impl App {
         crate::win::end_rename(self);
         let t = self.tab_mut();
         (t.sort, t.asc) = (key, asc);
+        t.by_rank &= !t.loc.has_rank();
         crate::viewstore::record(self);
         if matches!(self.tab().loc, Loc::Search { .. }) {
-            self.tab_mut().by_rank = false;
             if key == SortKey::Created {
                 // Creation dates are not in the index; the query fetches them.
                 crate::search::run(self);
@@ -1531,9 +1543,8 @@ impl App {
                 crate::search::resort(self);
             }
         } else {
-            let t = self.tab_mut();
-            t.by_rank &= !t.loc.has_rank();
-            self.sort_again();
+            // By these two the place sorts itself.
+            if matches!(key, SortKey::Ticked | SortKey::Advice) { self.reload(None) } else { self.sort_again() }
             crate::views::refresh_columns(self);
         }
         self.invalidate();
@@ -2044,12 +2055,15 @@ const SLOW: &str = "Síťová místa a zařízení mohou chvíli trvat.";
 /// What an empty view says while its listing runs: a disk that spins up or a server that does not
 /// answer is named once it takes long. (title, hint)
 pub fn waiting_text(t: &Tab) -> (&'static str, &'static str) {
+    if matches!(t.loc, Loc::Duplicates(_)) {
+        return ("Hledají se duplicity…", "");
+    }
     let Some(p) = t.loc.dir_shown() else {
         let far = matches!(&t.loc, Loc::Shell { id, .. } if !crate::shellns::is_recycle_bin(id) && crate::shellns::archive_of(id).is_none());
         return ("Načítání…", if far { SLOW } else { "" });
     };
     let waited = t.since.map_or(Duration::ZERO, |s| s.elapsed()).max(if t.waiting { fsys::stuck_for(p) } else { Duration::ZERO });
-    waiting_for(waited, fsys::is_remote(p))
+    waiting_for(waited, crate::links::remote(p))
 }
 
 pub fn waiting_for(waited: Duration, remote: bool) -> (&'static str, &'static str) {
@@ -2076,6 +2090,7 @@ pub fn describe_io(e: &std::io::Error) -> String {
         Some(21) => "Zařízení není připravené.".into(),
         Some(53) | Some(67) => "Síťové umístění není dostupné.".into(),
         Some(crate::placebar::LOCKED) => "Jednotku zamkl nástroj BitLocker.".into(),
+        Some(crate::links::UNOPENED) => crate::links::SERVER.into(),
         Some(86) | Some(1326) | Some(1327) | Some(1331) => "Server vyžaduje jméno a heslo.".into(),
         Some(1460) => "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu.".into(),
         Some(code) => format!("Složku nelze otevřít: {}.", crate::shell::ops::reason(windows::core::HRESULT::from_win32(code as u32))),
@@ -2117,10 +2132,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// Duplicates, the shelf and „Domů“ are not built yet; their answers are there, and nothing the
-    /// user does or an older file says leads to them.
+    /// What duplicates, the shelf and „Domů“ answer everywhere. „home“ stays the user's own folder, and
+    /// nobody gets to duplicates by a name.
     #[test]
-    fn places_to_come_have_their_answers() {
+    fn lists_of_paths_have_their_answers() {
         let root = PathBuf::from(r"X:\Fotky");
         let all = [Loc::Duplicates(root.clone()), Loc::Shelf, Loc::Home];
         let of = |f: &dyn Fn(&App) -> String| {
@@ -2138,13 +2153,14 @@ pub(crate) mod tests {
         assert_eq!(of(&|a| crate::session::place_text(&a.tab().loc)), ["folder\tX:\\Fotky", "shelf", "home"]);
         assert_eq!(of(&|a| crate::target::explorer_args(&a.tab().loc, Some(Path::new(r"X:\a.txt")))), [r#""X:\Fotky""#, r#"/select,"X:\a.txt""#, r#"/select,"X:\a.txt""#]);
         assert_eq!(of(&|a| format!("{:?} {:?} {}", a.tab().view, a.tab().group, a.tab().ranked())), ["List Given true", "List None true", "Tiles Given true"]);
-        assert_eq!(of(&|a| format!("{:?}", crate::columns::shown(a).iter().map(|c| c.0).take(2).collect::<Vec<_>>())), ["[Name, Location]"; 3]);
-        for name in ["Polička", "Domů", "shelf", "home", "Duplicity", "Duplicity: Fotky"] {
+        assert_eq!(of(&|a| format!("{:?}", crate::columns::shown(a).iter().map(|c| c.0).take(2).collect::<Vec<_>>())), ["[Name, Ticked]", "[Name, Location]", "[Name, Location]"]);
+        for name in ["Polička", "shelf", "home", "Duplicity", "Duplicity: Fotky"] {
             if let crate::address::Found::Place(crate::target::Target::Open { loc, .. }) = crate::address::resolve(name, None) {
                 assert!(!all.contains(&loc) && !matches!(loc, Loc::Duplicates(_)), "{name}");
             }
         }
-        assert!(crate::target::STARTS.iter().all(|s| !all.contains(&crate::target::start_loc(s.0))));
+        // Only „Domů“ can be where fm starts, and only for who asks for it.
+        assert_eq!(crate::target::STARTS.iter().filter(|s| all.contains(&crate::target::start_loc(s.0))).map(|s| s.0).collect::<Vec<_>>(), ["overview"]);
         assert!(!crate::sidebar::build(&Default::default()).iter().any(|r| matches!(r, crate::sidebar::Row::Item { loc, .. } if all.contains(loc))));
     }
 
@@ -2159,23 +2175,26 @@ pub(crate) mod tests {
             let row = |n: &str| Entry { full: Some(format!(r"X:\{n}").into()), ..test_entry(n) };
             let rows = || ["z", "a", "m", "b"].map(row).to_vec();
             let names = |app: &App| app.tab().entries.iter().map(|e| e.name.clone()).collect::<String>();
-            app.tab_mut().given = groups::Given { labels: vec!["2".into(), "1".into()], of: [("z", 1), ("a", 0), ("m", 1), ("b", 0)].map(|(n, g)| (format!(r"X:\{n}").into(), g)).into() };
-            app.fill(rows());
+            let fill = |app: &mut App| {
+                app.tab_mut().given = groups::Given { labels: vec!["2".into(), "1".into()], of: [("z", 1), ("a", 0), ("m", 1), ("b", 0)].map(|(n, g)| (format!(r"X:\{n}").into(), g)).into() };
+                app.fill(rows());
+            };
+            fill(&mut app);
             let own = loc.gives_groups();
             assert_eq!(names(&app), if own { "abzm" } else { "zamb" }, "{loc:?}");
             app.set_group(GroupKey::Kind);
             app.set_group_asc(false);
             assert_eq!((app.tab().group, app.status_note.take().is_some()), if own { (GroupKey::Given, true) } else { (GroupKey::Kind, false) });
             app.set_group(GroupKey::None);
-            // Asked for again, a place lists itself: until it is built, nothing.
-            app.fill(rows());
+            // Asked for again, a place lists itself.
+            fill(&mut app);
             app.set_sort(SortKey::Name);
             assert_eq!((names(&app).as_str(), app.tab().ranked()), ("abmz", false));
             app.set_sort(SortKey::Name);
             assert_eq!(names(&app), if own { "bazm" } else { "zmba" }, "groups do not turn");
             app.set_sort(SortKey::Name);
             assert!(app.tab().ranked());
-            app.fill(rows());
+            fill(&mut app);
             assert_eq!(names(&app), if own { "abzm" } else { "zamb" });
             // Its look is not one other places could take over.
             assert_eq!(crate::viewstore::Look::of(app.tab()).group, GroupKey::None);

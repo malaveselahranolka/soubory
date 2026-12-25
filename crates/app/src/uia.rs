@@ -313,6 +313,7 @@ fn pill(app: &App, k: usize) -> Option<(String, Option<bool>, bool)> {
         }),
         Above::Place => crate::placebar::labels(app).get(k).map(|b| (b.0.to_string(), None, b.1)),
         Above::Compare => crate::compare::labels(app).into_iter().nth(k).map(|b| (b.0, None, b.1)),
+        Above::Duplicates => crate::dups::labels(app).into_iter().nth(k).map(|b| (b.0, None, b.1)),
         Above::Usage => crate::usage::labels(app).get(k).filter(|_| k < app.scope_rects.borrow().len()).map(|p| (p.0.to_string(), p.1, true)),
     }
 }
@@ -912,6 +913,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             Kind::Pane => pattern == UIA_ScrollPatternId && scroll_bar(app, &k, true).is_some(),
             Kind::Content | Kind::Sidebar | Kind::Tabs => pattern == UIA_SelectionPatternId,
             Kind::Group(..) => [UIA_ExpandCollapsePatternId, UIA_ScrollItemPatternId].contains(&pattern),
+            Kind::Item(i, _) if pattern == UIA_TogglePatternId => crate::dups::ticked(app.tab(), i).is_some(),
             Kind::Item(..) => [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern),
             Kind::Place(i, _) => twig(app, i).is_some_and(|t| {
                 [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern) || pattern == UIA_ExpandCollapsePatternId && t.open.is_some()
@@ -976,6 +978,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Scope, UIA_NamePropertyId) => VARIANT::from(match crate::placebar::above(app) {
                 Some(Above::Search) => "Kde hledat",
                 Some(Above::Usage) => "Co zabírá místo",
+                Some(Above::Duplicates) => "Duplicity",
                 Some(Above::Place | Above::Compare) | None => "Místo",
             }),
             (Kind::Headers, UIA_ControlTypePropertyId) => control(UIA_HeaderControlTypeId),
@@ -1019,7 +1022,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Item(..), UIA_ControlTypePropertyId) => control(UIA_ListItemControlTypeId),
             (Kind::Item(i, _), UIA_NamePropertyId) => VARIANT::from(app.tab().entries[*i].shown(app.prefs.show_ext)),
             (Kind::Item(i, _), UIA_ItemTypePropertyId) => VARIANT::from(crate::fsys::kind_name(&app.tab().entries[*i]).as_str()),
-            (Kind::Item(i, _), UIA_HelpTextPropertyId) => VARIANT::from(describe(app, &app.tab().entries[*i]).as_str()),
+            (Kind::Item(i, _), UIA_HelpTextPropertyId) => VARIANT::from((crate::dups::describe(app.tab(), *i) + &describe(app, &app.tab().entries[*i])).as_str()),
             (Kind::Item(i, _), UIA_PositionInSetPropertyId) => VARIANT::from((*i - folded(app, *i)) as i32 + 1),
             (Kind::Item(..), UIA_SizeOfSetPropertyId) => VARIANT::from(shown_count(app) as i32),
             (Kind::Item(..), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
@@ -1071,6 +1074,10 @@ fn describe(app: &App, e: &crate::fsys::Entry) -> String {
     let mut parts = vec![crate::fsys::kind_name(e)];
     if matches!(app.tab().loc, crate::app::Loc::Usage { .. }) {
         return format!("{}, {}", parts[0], crate::usage::describe(app.tab(), e));
+    }
+    // A drive: its kind, and in words what its bar shows.
+    if let Some(p) = e.full.as_deref().filter(|_| app.tab().is_drive(e)) {
+        return [Some(crate::columns::text(e, fsys::SortKey::Kind)), crate::facts::drive_text(p)].into_iter().flatten().collect::<Vec<_>>().join(", ");
     }
     if e.size_known() {
         parts.push(crate::fsys::format_size(e.size));
@@ -1243,7 +1250,8 @@ impl IInvokeProvider_Impl for Node_Impl {
 impl IToggleProvider_Impl for Node_Impl {
     fn Toggle(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
-        post(self.hwnd, self.right, Action::Invoke(k));
+        // An item is opened by Invoke.
+        post(self.hwnd, self.right, if matches!(k, Kind::Item(..)) { Action::Tick(k) } else { Action::Invoke(k) });
         Ok(())
     }) }
     fn ToggleState(&self) -> Result<ToggleState> { crate::health::guard(|| {
@@ -1252,6 +1260,7 @@ impl IToggleProvider_Impl for Node_Impl {
         let on = match k {
             Kind::Setting(c) => matches!(setting(app, c), Some((_, crate::settings::Role::Check(true), _))),
             Kind::Part(p, _) => app.pane.value(p) == Value::Toggle(true),
+            Kind::Item(i, _) => crate::dups::ticked(app.tab(), i) == Some(true),
             _ => false,
         };
         Ok(if on { ToggleState_On } else { ToggleState_Off })
@@ -1447,6 +1456,8 @@ enum SelOp {
 
 enum Action {
     Invoke(Kind),
+    /// The box of a duplicate.
+    Tick(Kind),
     Select(Kind, SelOp),
     Focus(Kind),
     Reveal(Kind),
@@ -1485,7 +1496,7 @@ pub fn act(app: &mut App, l: LPARAM) {
     }
     // An open rename closes first, as a click would (the action may move or replace the rows).
     crate::win::end_rename(app);
-    let (Action::Invoke(kind) | Action::Select(kind, _) | Action::Focus(kind) | Action::Reveal(kind) | Action::Set(kind, _) | Action::Fold(kind, _) | Action::Scroll(kind, ..)) = &a;
+    let (Action::Invoke(kind) | Action::Tick(kind) | Action::Select(kind, _) | Action::Focus(kind) | Action::Reveal(kind) | Action::Set(kind, _) | Action::Fold(kind, _) | Action::Scroll(kind, ..)) = &a;
     let pane = if paned(kind) { panes::half(app, right) } else { Some(app.cur) };
     let Some(pane) = pane else { return };
     let Some(mut k) = resolve(&panes::look(app, pane), kind) else { return };
@@ -1505,6 +1516,7 @@ pub fn act(app: &mut App, l: LPARAM) {
     match (a, k) {
         (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Setting(c)) => crate::settings::click(app, c),
         (Action::Invoke(_), Kind::Item(i, _)) => app.open(i, false),
+        (Action::Tick(_), Kind::Item(i, _)) => crate::dups::turn(app, &[i]),
         (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Place(i, _)) => app.activate(Hit::SideRow(i)),
         (Action::Set(_, v), Kind::Button(Hit::IconSlider)) => {
             app.set_icon_size(v as f32);
@@ -1716,6 +1728,11 @@ pub fn after_paint(app: &mut App) {
                 children(Kind::Content, right);
             }
         }
+        for (k, on) in crate::dups::turned(app).into_iter().map(|(i, on)| (item(app, i), on)) {
+            let state = |on: bool| VARIANT::from(if on { ToggleState_On.0 } else { ToggleState_Off.0 });
+            let p: IRawElementProviderSimple = node(hwnd, k, panes::is_right(app)).into();
+            let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ToggleToggleStatePropertyId, &state(!on), &state(on));
+        }
         if prev.progress.0 != now.progress.0 {
             let p: IRawElementProviderSimple = node(hwnd, Kind::Button(Hit::Progress), panes::both(app)).into();
             let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ExpandCollapseExpandCollapseStatePropertyId, &state(!prev.progress.0), &state(!now.progress.0));
@@ -1795,6 +1812,29 @@ mod tests {
         assert_eq!(focused(&app), Some(k.clone()));
         app.pane.play = None;
         assert_eq!((resolve(&app, &k), focused(&app)), (None, None));
+    }
+
+    /// A place in the network that leads into a share, and a drive that is not connected: Windows has
+    /// no word for their kind and nobody knows their space.
+    #[test]
+    fn a_drive_nothing_is_known_of_has_a_description() {
+        let (place, gone) = (std::env::temp_dir().join(r"filmy\2024"), crate::fsys::free_drive(0));
+        // Nor is a server asked, which would hold up the window: this computer's own share has a word.
+        assert_eq!(crate::facts::drive_kind(std::path::Path::new(r"\\localhost\C$\")), None);
+        let mut app = crate::home::tests::page(&[], &[]);
+        for loc in [crate::app::Loc::Home, crate::app::Loc::Computer] {
+            app.tab_mut().loc = loc.clone();
+            for p in [&place, &gone] {
+                let e = crate::home::drive("filmy".into(), p.clone());
+                app.tab_mut().given.of.insert(p.clone(), 1);
+                assert!(app.tab().is_drive(&e));
+                assert_eq!(describe(&app, &e), crate::columns::text(&e, fsys::SortKey::Kind), "{loc:?} {p:?}");
+                app.tab_mut().entries = vec![e];
+                app.tab_mut().sel = crate::sel::Selection::new(1);
+                app.tab_mut().sel.select_only(0);
+                assert!(!pane_text(&app).trim_end().ends_with(','), "{}", pane_text(&app));
+            }
+        }
     }
 
     #[test]

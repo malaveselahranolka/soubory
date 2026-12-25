@@ -179,7 +179,7 @@ pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
 fn adopt(app: &mut App, new: Prefs) {
     let old = std::mem::replace(&mut app.prefs, new);
     let p = &app.prefs;
-    let sidebar = p.side_hidden != old.side_hidden || p.side_tree != old.side_tree || p.favorites != old.favorites || p.saved != old.saved;
+    let sidebar = p.side_hidden != old.side_hidden || p.side_tree != old.side_tree || p.favorites != old.favorites || p.saved != old.saved || p.start != old.start;
     let rows = p.rows != old.rows;
     let bar = p.up_btn != old.up_btn || p.split != old.split;
     crate::fsys::SHOW_PROTECTED.store(p.show_protected, std::sync::atomic::Ordering::Relaxed);
@@ -345,7 +345,7 @@ mod tests {
             search_here: true,
             up_btn: true,
             split: 0.375,
-            start: "recents".into(),
+            start: "overview".into(),
             side_hidden: vec!["tags".into(), "bin".into()],
             side_tree: true,
             favorites: vec![r"C:\a b".into(), r"\\srv\share".into()],
