@@ -28,6 +28,8 @@ pub struct Pane {
     pub waiting: bool,
     /// To be listed by the next TIMER_PANE: a new column, or its folder changed.
     pub due: bool,
+    /// A link that is only selected: one to a server is not listed until the user goes there.
+    link: bool,
     /// How long its last listing took.
     pub took: Duration,
     /// Selected once it is listed: the next column's folder, in a chain built anew.
@@ -36,7 +38,7 @@ pub struct Pane {
 
 impl Pane {
     pub fn new(dir: PathBuf) -> Pane {
-        Pane { dir, place: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, took: Duration::ZERO, want: None }
+        Pane { dir, place: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, link: false, took: Duration::ZERO, want: None }
     }
 
     pub fn loc(&self) -> Loc {
@@ -103,7 +105,7 @@ pub fn left_dirs(t: &crate::app::Tab) -> Vec<PathBuf> {
 
 /// Folders of the columns beside the active one, for the watch.
 pub fn pane_dirs(t: &crate::app::Tab) -> Vec<PathBuf> {
-    t.cols_left.iter().chain(t.col_right.as_ref()).filter(|p| p.place.is_none() && !(p.due && p.since.is_some())).map(|p| p.dir.clone()).collect()
+    t.cols_left.iter().chain(t.col_right.as_ref()).filter(|p| p.place.is_none() && !(p.due && p.since.is_some()) && !p.link).map(|p| p.dir.clone()).collect()
 }
 
 fn arm_panes(app: &App, after: Duration) {
@@ -121,7 +123,7 @@ pub fn load_panes(app: &mut App) {
         let (left, right) = (std::mem::take(&mut app.tab_mut().cols_left), app.tab_mut().col_right.take());
         let list = |mut p: Pane| {
             if p.place.is_none() && std::mem::take(&mut p.due) {
-                p.take(app, fsys::list_shown(&p.dir, hidden));
+                p.take(app, if p.link { fsys::list_guarded(&p.dir, hidden, false) } else { fsys::list_shown(&p.dir, hidden) });
             }
             p
         };
@@ -130,17 +132,17 @@ pub fn load_panes(app: &mut App) {
         (t.cols_left, t.col_right) = (left, right);
         return;
     }
-    let due: Vec<PathBuf> = panes_mut(app.tab_mut()).filter_map(|p| (p.place.is_none() && p.req == 0 && std::mem::take(&mut p.due)).then(|| p.dir.clone())).collect();
+    let due: Vec<(PathBuf, bool)> = panes_mut(app.tab_mut()).filter_map(|p| (p.place.is_none() && p.req == 0 && std::mem::take(&mut p.due)).then(|| (p.dir.clone(), p.link))).collect();
     if due.is_empty() {
         return;
     }
     // As in App::reload: watched first, listed after.
     crate::win::watch_current(app);
     let (hidden, hwnd) = (app.prefs.show_hidden, app.hwnd);
-    for dir in due {
+    for (dir, link) in due {
         let id = fsys::next_request();
         let armed = crate::win::armed_for(hwnd, &dir);
-        let out = fsys::list_dir_timed(&dir, hidden, hwnd.0 as usize, id, false, move || armed.wait());
+        let out = fsys::list_dir_timed(&dir, hidden, hwnd.0 as usize, id, false, !link, move || armed.wait());
         let Some(p) = panes_mut(app.tab_mut()).find(|p| p.dir == dir) else { continue };
         match out {
             fsys::ListOutcome::Late => p.req = id,
@@ -157,6 +159,11 @@ fn finish_pane(app: &mut App, dir: &Path, res: std::io::Result<Vec<Entry>>) {
     let slot = if right { t.col_right.take() } else { t.cols_left.iter().position(|p| p.dir == dir).map(|k| std::mem::replace(&mut t.cols_left[k], Pane::new(dir.to_path_buf()))) };
     let Some(mut p) = slot else { return };
     p.take(app, res);
+    if p.link && p.error.is_none() {
+        // No server: a folder like any other. Read once more, now that it is watched.
+        (p.link, p.due) = (false, true);
+        arm_panes(app, Duration::ZERO);
+    }
     let t = app.tab_mut();
     if right {
         t.col_right = Some(p);
@@ -294,16 +301,14 @@ pub fn sync_columns(app: &mut App) {
     }
     let t = app.tab();
     let idx = t.sel.indices();
-    let want = (idx.len() == 1)
-        .then(|| idx[0])
-        .filter(|&i| t.entries[i].is_dir)
-        .map(|i| t.path_of(i))
-        .filter(|p| p.is_absolute());
+    let row = (idx.len() == 1).then(|| idx[0]).filter(|&i| t.entries[i].is_dir);
+    let want = row.map(|i| t.path_of(i)).filter(|p| p.is_absolute());
+    let link = row.is_some_and(|i| crate::links::is(&t.entries[i]));
     let have = t.col_right.as_ref().map(|p| p.dir.clone());
     if want != have {
         thread_local!(static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
         let quick = LAST.replace(Some(Instant::now())).is_some_and(|t| t.elapsed() < SKIM);
-        app.tab_mut().col_right = want.map(Pane::new);
+        app.tab_mut().col_right = want.map(|d| Pane { link, ..Pane::new(d) });
         if quick && !app.offscreen {
             arm_panes(app, SKIM);
         } else {
@@ -344,6 +349,7 @@ fn take_active(app: &mut App) -> Pane {
         req: t.req.take().map_or(0, |r| r.id),
         waiting: std::mem::take(&mut t.waiting),
         due: std::mem::take(&mut t.again) || sorting || asked,
+        link: false,
         took: t.took,
         want: None,
     }
@@ -435,7 +441,12 @@ pub fn column_right(app: &mut App, select_first: bool) -> bool {
 }
 
 fn to_right(app: &mut App) {
-    let Some(right) = app.tab_mut().col_right.take() else { return };
+    let Some(mut right) = app.tab_mut().col_right.take() else { return };
+    if std::mem::take(&mut right.link) {
+        // Now the user goes there.
+        (right.due, right.req, right.error) = (true, 0, None);
+        right.since.get_or_insert_with(Instant::now);
+    }
     let active = take_active(app);
     app.tab_mut().cols_left.push(active);
     set_active(app, right);
@@ -627,7 +638,7 @@ fn empty_column(c: &mut Canvas, t: &Theme, x: f32, y: f32, error: Option<&str>, 
         (Some(e), _) => e,
         // A quick listing comes before anybody could read this.
         (None, Some(s)) if s.elapsed() < crate::win::SHOW_WAIT => return,
-        (None, Some(s)) => crate::app::waiting_for(s.elapsed(), fsys::is_remote(dir)).0,
+        (None, Some(s)) => crate::app::waiting_for(s.elapsed(), crate::links::remote(dir)).0,
         (None, None) => "Prázdná složka",
     };
     if error.is_none() {
@@ -879,6 +890,9 @@ fn pane_content(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, path: &Path, 
     app.pane.hidden = app.prefs.show_hidden;
     app.pane.put(windows::Win32::Foundation::RECT { left: px(page.x), top: px(page.y), right: px(page.r()), bottom: px(page.b()) });
     app.pane.show(path, e);
+    if app.pane.fresh() && matches!(app.focus, Focus::Bar(Hit::Preview(crate::preview::Part::Link(_)))) {
+        app.focus = Focus::Bar(Hit::Preview(crate::preview::Part::Doc));
+    }
     let area = if media(app) { pic } else { area };
     let shown = app.pane.draw(c, t, area, (12.0, 12.0)) || matches!(app.pane.content, Content::Handler);
     if shown {
@@ -1169,6 +1183,39 @@ mod tests {
     fn visible_range_is_clamped() {
         assert_eq!(visible(0.0, 3, 500.0), 0..3);
         assert_eq!(visible(260.0, 5, 100.0), 5..5);
+    }
+
+    /// Only once the user goes there is a server asked.
+    #[test]
+    fn a_link_to_a_server_waits_for_the_user() {
+        use crate::links::{SERVER, tests::{Dir, NOWHERE, junction}};
+        let d = Dir::new("columns");
+        std::fs::create_dir_all(d.0.join(r"skutečná\a")).unwrap();
+        junction(&d.0.join("sem"), &d.0.join("skutečná").to_string_lossy());
+        junction(&d.0.join("server"), NOWHERE);
+        let mut app = App::new(Loc::Folder(d.0.clone()));
+        app.offscreen = true;
+        app.tab_mut().view = View::Columns;
+        app.reload(None);
+        let select = |app: &mut App, name: &str| {
+            let i = app.tab().entries.iter().position(|e| e.name == name).unwrap();
+            app.tab_mut().sel.select_only(i);
+            sync_columns(app);
+        };
+        for _ in 0..2 {
+            select(&mut app, "sem");
+            let right = app.tab().col_right.as_ref().unwrap();
+            assert_eq!((right.error.as_deref(), right.entries.len()), (None, 1));
+            select(&mut app, "server");
+            assert_eq!(app.tab().col_right.as_ref().unwrap().error.as_deref(), Some(SERVER));
+            assert!(pane_dirs(app.tab()).is_empty(), "a watch would ask it too");
+        }
+        refresh_columns(&mut app);
+        assert_eq!(app.tab().col_right.as_ref().unwrap().error.as_deref(), Some(SERVER));
+        assert!(column_right(&mut app, false));
+        assert_eq!(app.tab().loc, Loc::Folder(d.0.join("server")));
+        // Windows says that this junction is none; it was asked, that is.
+        assert!(app.tab().error.as_ref().is_some_and(|e| e != SERVER), "{:?}", app.tab().error);
     }
 
     /// Going through the columns is history, a column that cannot be read says why, and a refresh

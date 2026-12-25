@@ -192,6 +192,8 @@ pub const FAILED: &str = "Náhled nelze zobrazit. Soubor můžete otevřít v je
 /// A way to show what is in a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Way {
+    /// Not one yet: the file is a link, and it is asked first where that leads.
+    Link,
     Folder,
     Picture,
     Player,
@@ -303,6 +305,10 @@ pub struct Preview {
     moved: bool,
     /// The user has hidden items shown.
     pub hidden: bool,
+    /// What a folder was read with ([`Preview::with`]).
+    listed: (bool, bool),
+    /// The reading whose links the window knows ([`Preview::fresh`]).
+    seen: u64,
     /// Largest side of a decoded picture; 0: pictures are left to thumbnails.
     max_px: u32,
     bmp: Option<ID2D1Bitmap>,
@@ -351,6 +357,8 @@ impl Preview {
             missing: None,
             moved: false,
             hidden: false,
+            listed: (false, false),
+            seen: 0,
             max_px,
             bmp: None,
             flow: Flow::default(),
@@ -371,10 +379,22 @@ impl Preview {
         self.window = window;
     }
 
+    /// Which items of a folder are shown: hidden ones, and Windows' own files.
+    fn with(&self) -> (bool, bool) {
+        (self.hidden, fsys::SHOW_PROTECTED.load(SeqCst))
+    }
+
+    /// Whether `path` is shown as it is now. The size of a folder says nothing about that, it is
+    /// counted later; which items the user wants to see does.
+    pub fn has(&self, path: &Path, e: &Entry) -> bool {
+        let same = |o: &Entry| (o.is_dir, o.modified, o.attrs) == (e.is_dir, e.modified, e.attrs) && (e.is_dir || o.size == e.size);
+        self.path == path && self.entry.as_ref().is_some_and(same) && (!e.is_dir || self.listed == self.with())
+    }
+
     /// Shows `path`; nothing happens when it is shown already and has not changed.
     pub fn show(&mut self, path: &Path, e: &Entry) {
         HUB.store(crate::win::hub().0 as isize, SeqCst);
-        if self.path == path && self.entry.as_ref().is_some_and(|o| o.size == e.size && o.modified == e.modified && o.attrs == e.attrs) {
+        if self.has(path, e) {
             return;
         }
         // Playing goes on while the file grows (a download, a recording).
@@ -390,6 +410,7 @@ impl Preview {
         }
         self.path = path.to_path_buf();
         self.entry = Some(e.clone());
+        self.listed = self.with();
         self.start();
     }
 
@@ -442,12 +463,17 @@ impl Preview {
 
     fn start(&mut self) {
         let Some(e) = &self.entry else { return };
+        let link = !e.is_dir && crate::links::is(e);
         self.left = ways(e);
         self.left.reverse();
+        if link && !self.left.is_empty() {
+            self.left.push(Way::Link);
+        }
         if e.is_placeholder() {
             self.content = Content::Cloud;
-        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() && !(e.attrs == 0 && e.shell.is_none()) {
-            // (Not a row of which only the path is known, fsys::entries_of: `read` finds out.)
+        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() && !(e.attrs == 0 && e.shell.is_none()) && !link {
+            // (Not a row of which only the path is known, fsys::entries_of, nor a link, which has no
+            // size of its own: `read` finds out.)
             self.content = Content::Cannot(EMPTY.into());
         } else if hold::away(&self.path) {
             self.content = Content::Cannot(BUSY.into());
@@ -481,7 +507,7 @@ impl Preview {
         }
         let failed = m.content.failed();
         if let Some(n) = failed {
-            let last = matches!(&m.content, Content::Cannot(why) if why == BUSY || why == GONE);
+            let last = matches!(&m.content, Content::Cannot(why) if [BUSY, GONE, crate::links::SERVER].contains(&why.as_str()));
             if last {
                 self.left.clear();
             }
@@ -1225,6 +1251,9 @@ fn read_one(j: &Job) -> Made {
     if fsys::hung(&j.path) {
         return cannot(NO_DRIVE);
     }
+    if j.way == Way::Link {
+        return crate::links::barred(&j.path).map_or(Content::Icon.into(), cannot);
+    }
     // Not `wanted` any more, unless the preview asked for something else meanwhile.
     let (newest, mine) = (j.newest.clone(), j.generation);
     let stop = move || {
@@ -1232,7 +1261,7 @@ fn read_one(j: &Job) -> Made {
     };
     let Some(_held) = hold(&j.path, Some(Box::new(stop))) else { return cannot(BUSY) };
     crate::pool::maybe_fake_stuck(&j.path);
-    if j.entry.size == 0 && std::fs::metadata(&j.path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+    if j.entry.size == 0 && !j.entry.is_dir && std::fs::metadata(&j.path).is_ok_and(|m| m.is_file() && m.len() == 0) {
         return cannot(EMPTY);
     }
     let m = match j.way {
@@ -1249,7 +1278,7 @@ fn read_one(j: &Job) -> Made {
                 Some((w, h, data)) => Content::Image { w, h, data }.into(),
             },
         },
-        Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
+        Way::Link | Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
     };
     // Undo may bring it back.
     let gone = m.content.failed().is_some() && std::fs::symlink_metadata(&j.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
@@ -1782,6 +1811,53 @@ pub(crate) mod tests {
             p.no_thumbnail();
             assert_eq!((p.why(), p.state()), (reason, reason.unwrap_or("icon")), "{name}");
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Neither a folder nor a file behind a link to a server is read for being selected. And the
+    /// size of a link says nothing of the file.
+    #[test]
+    fn a_link_is_not_the_file_it_leads_to() {
+        use crate::links::{SERVER, tests::{Dir, NOWHERE, junction}};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let d = Dir::new("preview");
+        let shows = |name: &str, is_dir| {
+            let mut p = Preview::new(HWND::default(), false, 2560);
+            p.show(&d.0.join(name), &Entry { is_dir, attrs: 0x420 | crate::overlay::LINK, ..entry(name, 0) });
+            p.state().to_string()
+        };
+        for (name, is_dir) in [("složka", true), ("a.txt", false), ("a.png", false), ("a.mp4", false), ("a.pdf", false), ("a.zip", false), ("a.docx", false)] {
+            junction(&d.0.join(name), NOWHERE);
+            assert_eq!(shows(name, is_dir), SERVER, "{name}");
+        }
+        std::fs::write(d.0.join("b.txt"), "text").unwrap();
+        std::fs::write(d.0.join("c.txt"), "").unwrap();
+        assert_eq!([shows("b.txt", false), shows("c.txt", false)], ["text", EMPTY]);
+    }
+
+    /// The list of what is in a folder is read again once that may have changed, and not because its
+    /// size was counted.
+    #[test]
+    fn a_folder_that_changed_is_read_again() {
+        let d = std::env::temp_dir().join(format!("fm-again-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("složka")).unwrap();
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        let mut again = |hidden: bool, name: &str, e: Entry| {
+            let was = p.stamp();
+            p.hidden = hidden;
+            p.show(&d.join(name), &e);
+            p.stamp() > was
+        };
+        let dir = Entry { is_dir: true, modified: 5, attrs: 0x10, ..entry("složka", 0) };
+        assert!(again(false, "složka", dir.clone()) && !again(false, "složka", dir.clone()));
+        let sized = Entry { size: 9, sized: true, ..dir };
+        assert!(!again(false, "složka", sized.clone()), "only its size is known now");
+        let newer = Entry { modified: 6, ..sized };
+        assert!(again(false, "složka", newer.clone()), "something was added");
+        assert!(again(true, "složka", newer.clone()) && !again(true, "složka", newer), "hidden items are shown");
+        let file = Entry { modified: 5, attrs: 0x20, ..entry("a.txt", 4) };
+        assert!(again(true, "a.txt", file.clone()) && !again(false, "a.txt", file.clone()), "a file has none");
+        assert!(again(false, "a.txt", Entry { size: 5, ..file }));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

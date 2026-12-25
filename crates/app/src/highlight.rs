@@ -4,7 +4,7 @@
 //!
 //! A string that has no end is one until its line ends, so a mistake (or a language the table does
 //! not know quite) costs one line and not the rest of the file.
-use crate::flow::{Look, Para, Piece, Style, blocks};
+use crate::flow::{Look, Para, Piece, Style, WHOLE, blocks};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -27,8 +27,12 @@ pub fn pieces(look: Look, lang: &str, text: &str) -> Vec<Piece> {
     cut(Para { spans: spans(lang, text), ..Para::new(look, text) })
 }
 
-/// A paragraph of any length as pieces of a good one. The mark stands at the first.
+/// A paragraph of any length as pieces of a good one, cut at line ends or between words. The mark
+/// stands at the first.
 pub fn cut(mut p: Para) -> Vec<Piece> {
+    if !matches!(p.look, Look::Mono | Look::Code) {
+        p.text = at_words(p.text);
+    }
     p.spans.sort_by_key(|s| s.0.start);
     let ranges = blocks(&p.text);
     if ranges.len() < 2 {
@@ -50,6 +54,23 @@ pub fn cut(mut p: Para) -> Vec<Piece> {
         }
     }
     out.into_iter().map(Piece::Text).collect()
+}
+
+/// Line ends for [`blocks`] in place of some spaces.
+fn at_words(text: String) -> String {
+    const PART: usize = WHOLE / 2;
+    let mut b = text.into_bytes();
+    let mut from = 0;
+    while b.len() - from > PART {
+        match b[from..from + PART].iter().rposition(|&c| c == b' ') {
+            Some(n) => {
+                b[from + n] = b'\n';
+                from += n + 1;
+            }
+            None => from += PART,
+        }
+    }
+    String::from_utf8(b).unwrap_or_default()
 }
 
 /// The coloured parts of `text`, in order and apart from one another.

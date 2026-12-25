@@ -191,7 +191,7 @@ fn regrow(app: &mut App) {
 
 /// The folders in `dir`, as the list would show them (on a worker).
 fn read(dir: &Path, hidden: bool) -> std::io::Result<Vec<Kid>> {
-    let mut v = fsys::list_guarded(dir, hidden)?;
+    let mut v = fsys::list_guarded(dir, hidden, true)?;
     v.retain(|e| e.is_dir);
     fsys::sort(&mut v, fsys::SortKey::Name, true, true);
     let kid = |e: fsys::Entry| {
@@ -220,7 +220,7 @@ fn load(app: &mut App, dirs: Vec<PathBuf>) {
     let mut drives: HashMap<Option<String>, Vec<PathBuf>> = HashMap::new();
     for d in dirs {
         app.tree.kids.entry(d.clone()).or_default().asked = n;
-        drives.entry(fsys::root_key(&d)).or_default().push(d);
+        drives.entry(crate::links::key(&d)).or_default().push(d);
     }
     for dirs in drives.into_values() {
         let work = move || dirs.into_iter().map(|d| (read(&d, hidden), d)).collect::<Vec<_>>();
