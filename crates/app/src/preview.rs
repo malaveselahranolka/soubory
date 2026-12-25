@@ -439,8 +439,9 @@ impl Preview {
         self.left.reverse();
         if e.is_placeholder() {
             self.content = Content::Cloud;
-        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() && !(e.attrs == 0 && e.shell.is_none()) {
-            // (Not a row of which only the path is known, fsys::entries_of: `read` finds out.)
+        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() && !(e.attrs == 0 && e.shell.is_none()) && e.attrs & 0x400 == 0 {
+            // (Not a row of which only the path is known, fsys::entries_of, and not a symbolic link,
+            // whose size is its own: the way finds out.)
             self.content = Content::Cannot(EMPTY.into());
         } else if hold::away(&self.path) {
             self.content = Content::Cannot(BUSY.into());
@@ -1610,6 +1611,13 @@ pub(crate) mod tests {
         let mut p = quick("není tu.pdf", 9);
         p.start();
         assert!(p.pages.is_none() && p.why() == Some(GONE) && p.missing.is_some());
+        // An empty file is known from the list, a link to one is not.
+        for (attrs, why) in [(0x20, EMPTY), (0x420, GONE)] {
+            let mut p = quick("není tu.pdf", 0);
+            p.entry.as_mut().unwrap().attrs = attrs;
+            p.start();
+            assert_eq!(p.why(), Some(why));
+        }
         // Only the password would help: the handler does not get its turn.
         (p.left, p.pages) = (vec![Way::Handler], Some(Pages::open(job("není tu.pdf".into()), true).0));
         p.accept(Arrived { id: p.id, generation: p.generation, what: What::Page(crate::pdf::Answer::locked()) });
