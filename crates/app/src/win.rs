@@ -1927,13 +1927,16 @@ fn menu_mode(shade: crate::theme::Shade) {
 pub fn restyle(app: &mut App) {
     app.theme = crate::theme::Theme::of(app.prefs.style);
     menu_mode(app.prefs.style.shade);
-    // The backdrop is part of the device's composition tree: another kind needs a new one.
-    if app.gfx.as_ref().is_some_and(|g| g.has_device() && g.see_through() != wants_backdrop(app)) {
-        drop_device(app);
-    }
     // Its text carries the colours of the theme it was set in.
     app.pane.forget_bitmap();
-    setup_dwm(app);
+    // The backdrop is part of the device's composition tree: another kind needs a new one. The
+    // window's frame changes with its first picture (paint_now), not under the old one.
+    if app.gfx.as_ref().is_some_and(|g| g.has_device() && g.see_through() != wants_backdrop(app)) {
+        drop_device(app);
+        app.mica = app.theme.glass.is_none() && app.theme.mode != crate::theme::Mode::HighContrast;
+    } else {
+        setup_dwm(app);
+    }
     app.relayout();
     rebuild_edits(app);
     crate::quicklook::restyle(app);
@@ -1957,7 +1960,7 @@ pub fn watch_pools() {
     }
 }
 
-/// Frees the window's device and what was made for it; the next paint attaches again.
+/// Frees what was made for the window's device; the next paint attaches a new one.
 fn drop_device(app: &mut App) {
     forget_bitmaps(app);
     if let Some(g) = app.gfx.as_mut() {
@@ -2186,7 +2189,14 @@ fn paint_now(app: &mut App) {
     let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.frame(app.scale, |c| paint::paint(app, c))));
     crate::win::trace("frame");
     app.gfx_ref = None;
-    app.gfx = Rc::try_unwrap(g).ok();
+    let mut g = Rc::try_unwrap(g).ok();
+    // The first picture of a new device goes on the window, with the frame of its look.
+    let mica = app.mica;
+    let painted = painted.map(|r| r.and_then(|()| g.as_mut().map_or(Ok(()), |g| g.show(app.hwnd, || setup_dwm(app)))));
+    app.gfx = g;
+    if app.mica != mica {
+        app.invalidate();
+    }
     match painted {
         Ok(Ok(())) => {
             if let Some(g) = app.gfx.as_mut() {
@@ -2896,6 +2906,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::search::forget(hwnd);
                 // fm stays resident: the window's device and bitmaps must not.
                 drop_device(app);
+                app.gfx = None;
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

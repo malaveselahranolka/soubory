@@ -5,45 +5,60 @@
 //! the active one, and a file manager is mostly looked at while another app has the focus.
 //! A window has room for one composition target below its child windows (the EDITs must stay on
 //! top), so in this look the swap chain moves into the same Windows.UI.Composition tree.
+use std::{
+    sync::{Mutex, mpsc::channel},
+    time::Duration,
+};
 use windows::{
-    System::DispatcherQueueController,
+    System::{DispatcherQueueController, DispatcherQueueHandler},
     UI::Composition::{Compositor, Desktop::DesktopWindowTarget},
     Win32::{
-        Foundation::HWND,
+        Foundation::{E_FAIL, HWND},
         Graphics::{
             Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute},
             Dxgi::IDXGISwapChain1,
         },
         System::WinRT::{
             Composition::{ICompositorDesktopInterop, ICompositorInterop},
-            CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
+            CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_DEDICATED, DispatcherQueueOptions,
         },
     },
-    core::{BOOL, Interface, Result},
+    core::{BOOL, Error, Interface, Result},
 };
 use windows_numerics::Vector2;
 
-thread_local! {
-    /// One per UI thread, made with the first glass window and kept: the compositor needs the
-    /// thread's dispatcher queue, which the ordinary message loop drives.
-    static COMPOSITOR: std::cell::RefCell<Option<(DispatcherQueueController, Compositor)>> = const { std::cell::RefCell::new(None) };
-}
+/// Made with the first glass window and kept, on a thread with a queue of its own. Changes of a
+/// tree reach DWM when the loop of the compositor's thread turns. On the UI thread that was after
+/// the window was shown and after all that fm does before its loop: so long the window was black,
+/// or white in the light theme, but for its caption buttons.
+static COMPOSITOR: Mutex<Option<(DispatcherQueueController, Compositor)>> = Mutex::new(None);
 
 fn compositor() -> Result<Compositor> {
-    COMPOSITOR.with(|c| {
-        if let Some((_, k)) = &*c.borrow() {
-            return Ok(k.clone());
-        }
-        let opts = DispatcherQueueOptions {
-            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-            threadType: DQTYPE_THREAD_CURRENT,
-            apartmentType: DQTAT_COM_STA,
-        };
-        let q = unsafe { CreateDispatcherQueueController(opts)? };
-        let k = Compositor::new()?;
-        *c.borrow_mut() = Some((q, k.clone()));
-        Ok(k)
-    })
+    let mut c = COMPOSITOR.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, k)) = &*c {
+        return Ok(k.clone());
+    }
+    let opts = DispatcherQueueOptions {
+        dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+        threadType: DQTYPE_THREAD_DEDICATED,
+        apartmentType: DQTAT_COM_STA,
+    };
+    let q = unsafe { CreateDispatcherQueueController(opts)? };
+    let (tx, rx) = channel();
+    q.DispatcherQueue()?.TryEnqueue(&DispatcherQueueHandler::new(move || {
+        let _ = tx.send(Compositor::new());
+        Ok(())
+    }))?;
+    let k = rx.recv().map_err(|_| Error::from(E_FAIL))??;
+    *c = Some((q, k.clone()));
+    Ok(k)
+}
+
+/// Whether the window can have a [`Tree`] (Windows 11). Asked before anything is painted for it:
+/// that is see-through.
+pub fn ready(hwnd: HWND) -> Result<()> {
+    host_backdrop(hwnd, true)?;
+    compositor().map(|_| ()).inspect_err(|_| _ = host_backdrop(hwnd, false))
 }
 
 pub struct Tree {
@@ -53,14 +68,6 @@ pub struct Tree {
 impl Tree {
     pub fn new(hwnd: HWND, swap: &IDXGISwapChain1) -> Result<Tree> {
         host_backdrop(hwnd, true)?;
-        let made = Self::build(hwnd, swap);
-        if made.is_err() {
-            let _ = host_backdrop(hwnd, false);
-        }
-        made
-    }
-
-    fn build(hwnd: HWND, swap: &IDXGISwapChain1) -> Result<Tree> {
         let k = compositor()?;
         let full = Vector2 { X: 1.0, Y: 1.0 };
         unsafe {
@@ -82,6 +89,11 @@ impl Tree {
             root.Children()?.InsertAtBottom(&behind)?;
             root.Children()?.InsertAtTop(&frame)?;
             target.SetRoot(&root)?;
+            // Until DWM has it (about one of its frames), so that the window can be shown now.
+            // The limit is for a DWM that is stuck.
+            let (tx, rx) = channel();
+            k.RequestCommitAsync()?.when(move |_| _ = tx.send(()))?;
+            let _ = rx.recv_timeout(Duration::from_millis(500));
             Ok(Tree { target })
         }
     }
