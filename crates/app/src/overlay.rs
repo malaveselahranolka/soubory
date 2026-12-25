@@ -75,14 +75,21 @@ pub fn ask(app: &mut App) {
     if app.offscreen || BUSY.with(Cell::get) || !handlers() {
         return;
     }
-    let list: Vec<PathBuf> = list.into_iter().filter(|p| !fsys::hung(p) && !fsys::is_remote(p)).collect();
+    let list: Vec<PathBuf> = list.into_iter().filter(|p| !fsys::hung(p) && !crate::links::remote(p)).collect();
     if list.is_empty() {
         return;
     }
     let round = ROUND.with(Cell::get);
     BUSY.with(|b| b.set(true));
     let free = Free;
-    crate::bg::run(app, move || through_thread(list), move |app, got| {
+    let work = move || {
+        // What a program would look into behind a link to a server has no mark.
+        let (barred, list): (Vec<_>, Vec<_>) = list.into_iter().partition(|p| crate::links::barred(p).is_some());
+        let mut got = through_thread(list);
+        got.extend(barred.into_iter().map(|p| (p, 0)));
+        got
+    };
+    crate::bg::run(app, work, move |app, got| {
         drop(free);
         KNOWN.with(|k| {
             let mut k = k.borrow_mut();

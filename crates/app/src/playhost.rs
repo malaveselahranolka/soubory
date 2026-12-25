@@ -18,6 +18,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Security::*;
@@ -61,21 +62,27 @@ pub enum Problem {
     Protected,
     /// A video plays on without sound.
     NoDevice,
+    /// The same: there is a device, but it cannot be used now.
+    Silent,
+    /// The file could not be read; in place of the codec Windows' number of the error.
+    Unread,
 }
 
 impl Problem {
     pub fn of(n: u8) -> Option<Problem> {
         use Problem::*;
-        [NoPlayer, Unknown, Codec, CodecPicture, CodecSound, Damaged, Protected, NoDevice].into_iter().find(|p| *p as u8 == n)
+        [NoPlayer, Unknown, Codec, CodecPicture, CodecSound, Damaged, Protected, NoDevice, Silent, Unread].into_iter().find(|p| *p as u8 == n)
     }
 }
 
 const TICK: Duration = Duration::from_millis(250);
+/// After an error of reading the engine may just stand still. fm waits longer for a word.
+const STANDS: Duration = Duration::from_secs(3);
 
 enum In {
     Line(String),
-    /// Of the media engine that was made with this hidden, with its two numbers.
-    Event(Hide, u32, usize, u32),
+    /// Of the engine with this number, with its two numbers.
+    Event(u32, u32, usize, u32),
 }
 
 pub fn serve() -> i32 {
@@ -96,12 +103,13 @@ pub fn serve() -> i32 {
     loop {
         match rx.recv_timeout(TICK) {
             Ok(In::Line(l)) => host.line(&l),
-            Ok(In::Event(hide, e, a, b)) if hide == host.hide => host.event(MF_MEDIA_ENGINE_EVENT(e as i32), a, HRESULT(b as i32)),
+            Ok(In::Event(n, e, a, b)) if n == host.n => host.event(MF_MEDIA_ENGINE_EVENT(e as i32), a, HRESULT(b as i32)),
             Ok(In::Event(..)) => {}
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return 0,
         }
         host.tell_time();
+        host.stands();
     }
 }
 
@@ -268,7 +276,7 @@ fn speakers() -> bool {
 }
 
 #[implement(IMFMediaEngineNotify)]
-struct Notify(Sender<In>, Hide);
+struct Notify(Sender<In>, u32);
 
 impl IMFMediaEngineNotify_Impl for Notify_Impl {
     fn EventNotify(&self, event: u32, a: usize, b: u32) -> Result<()> {
@@ -383,19 +391,27 @@ struct Host {
     kind: &'static str,
     mf: Option<Mf>,
     engine: Option<IMFMediaEngineEx>,
+    /// Counts the engines made: what one says after its end is not of the next.
+    n: u32,
     hide: Hide,
-    /// What fm has asked for, for an engine made anew.
+    /// What fm has asked for, for an engine made anew, and where that one goes on.
     volume: f64,
     muted: bool,
     play: bool,
-    /// There is a device for it.
-    sound: bool,
+    size: Option<(i32, i32)>,
+    from: Option<f64>,
+    /// Why there is no device for the sound, and whether the one for the picture was made anew.
+    quiet: Option<Problem>,
+    renewed: bool,
     /// Its picture has a surface.
     video: bool,
     playing: bool,
-    /// The position is being dragged; whether it played before.
+    /// The position is being dragged; whether it is to play then.
     dragged: Option<bool>,
     told: (Instant, f64),
+    /// It knows what is in the file, and when it did something last.
+    known: bool,
+    moved: Instant,
 }
 
 impl Host {
@@ -412,16 +428,22 @@ impl Host {
             kind: "",
             mf: None,
             engine: None,
+            n: 0,
             hide: None,
             // Not a sound before fm has said how loud.
             volume: 0.0,
             muted: true,
             play: false,
-            sound: true,
+            size: None,
+            from: None,
+            quiet: None,
+            renewed: false,
             video: false,
             playing: false,
             dragged: None,
             told: (Instant::now(), -1.0),
+            known: false,
+            moved: Instant::now(),
         }
     }
 
@@ -433,7 +455,7 @@ impl Host {
             say(ALIVE, &[]);
             // A handle is far below what an f64 holds exactly.
             if let Err(p) = self.open(*handle as usize) {
-                problem(p, "");
+                self.refuse(p, "");
             }
             return;
         }
@@ -444,20 +466,41 @@ impl Host {
                 std::thread::park();
             },
             "crash" => unsafe { (8 as *mut u64).write_volatile(0) },
+            // The engine stops with this error, as when a device is gone.
+            "fail" => {
+                if let (Some(e), &[code]) = (&self.engine, &n[..]) {
+                    let _ = unsafe { e.Shutdown() };
+                    // It is asked for its time once more before the error is known.
+                    std::thread::sleep(TICK);
+                    let _ = self.tx.send(In::Event(self.n, MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32, MF_MEDIA_ENGINE_ERR_DECODE.0 as usize, code as u32));
+                }
+            }
             // One of the switches above, for this process alone.
             "fake" => unsafe { std::env::set_var(line.trim_start_matches("fake "), "1") },
             _ => {}
         }
         let Some(e) = self.engine.clone() else { return };
+        self.moved = Instant::now();
         // What cannot be done now shows by what is told, or by the silence.
         let _ = unsafe {
             match (what, &n[..]) {
+                // While the position is dragged it stands still, and does this when it is let go.
+                ("play" | "pause", _) if self.dragged.is_some() => {
+                    self.play = what == "play";
+                    self.dragged = Some(self.play);
+                    say(STATE, &[self.play as u8]);
+                    Ok(())
+                }
                 ("play", _) => {
                     self.play = true;
                     e.Play()
                 }
                 ("pause", _) => {
                     self.play = false;
+                    // One that never played has no event for it.
+                    if e.IsPaused().as_bool() {
+                        say(STATE, &[0]);
+                    }
                     e.Pause()
                 }
                 ("volume", &[v]) => {
@@ -468,7 +511,10 @@ impl Host {
                     self.muted = on != 0.0;
                     e.SetMuted(self.muted)
                 }
-                ("size", &[w, h]) => size(&e, w as i32, h as i32),
+                ("size", &[w, h]) => {
+                    self.size = Some((w as i32, h as i32));
+                    size(&e, w as i32, h as i32)
+                }
                 ("seek", &[to, exact]) => self.seek(&e, to, exact != 0.0),
                 _ => Ok(()),
             }
@@ -477,10 +523,12 @@ impl Host {
 
     /// While it is dragged the nearest whole picture is enough, and there is silence.
     fn seek(&mut self, e: &IMFMediaEngineEx, to: f64, exact: bool) -> Result<()> {
+        self.told.1 = to;
         unsafe {
             if !exact {
                 if self.dragged.is_none() {
-                    self.dragged = Some(self.playing);
+                    // Not whether it does so yet: that is told later.
+                    self.dragged = Some(self.play);
                     e.Pause()?;
                 }
                 return e.SetCurrentTimeEx(to, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE);
@@ -496,7 +544,7 @@ impl Host {
         let n = self.file.read_at(0, &mut head).map_err(|_| Problem::Damaged)?;
         self.kind = container(&head[..n]).ok_or(Problem::Unknown)?;
         self.mf = Some(Mf::load().ok_or(Problem::NoPlayer)?);
-        self.sound = speakers();
+        self.quiet = (!speakers()).then_some(Problem::NoDevice);
         self.start().map_err(|e| if e.code() == REGDB_E_CLASSNOTREG { Problem::NoPlayer } else { Problem::Damaged })
     }
 
@@ -513,7 +561,8 @@ impl Host {
                 self.manager = Some(m);
             }
             let a = made(|a| (mf.attributes)(a, 4))?;
-            a.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &IMFMediaEngineNotify::from(Notify(self.tx.clone(), self.hide)))?;
+            self.n += 1;
+            a.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &IMFMediaEngineNotify::from(Notify(self.tx.clone(), self.n)))?;
             a.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
             if let Some(m) = &self.manager {
                 a.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, m)?;
@@ -522,7 +571,7 @@ impl Host {
                 a.SetUnknown(&MF_MEDIA_ENGINE_EXTENSION, &IMFMediaEngineExtension::from(Opener(mf, kind)))?;
             }
             let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-            let e: IMFMediaEngineEx = factory.CreateInstance(if self.sound { 0 } else { MF_MEDIA_ENGINE_FORCEMUTE.0 as u32 }, &a)?.cast()?;
+            let e: IMFMediaEngineEx = factory.CreateInstance(if self.quiet.is_none() { 0 } else { MF_MEDIA_ENGINE_FORCEMUTE.0 as u32 }, &a)?.cast()?;
             if self.manager.is_some() {
                 e.EnableWindowlessSwapchainMode(true)?;
             }
@@ -530,7 +579,7 @@ impl Host {
             e.SetVolume(self.volume)?;
             e.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC)?;
             e.SetSourceFromByteStream(&mf.bytes(&self.file)?, &BSTR::from(format!("a.{}", self.kind)))?;
-            if self.play {
+            if self.play && self.from.is_none() {
                 e.Play()?;
             }
             self.engine = Some(e);
@@ -543,23 +592,35 @@ impl Host {
         let Some(e) = self.engine.clone() else { return };
         match event {
             MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => {
+                self.known = true;
                 self.meta(&e);
                 self.missing(&e);
+                if let Some(at) = self.from.take() {
+                    let _ = unsafe { e.SetCurrentTimeEx(at, MF_MEDIA_ENGINE_SEEK_MODE_NORMAL) };
+                    if self.play && self.dragged.is_none() {
+                        let _ = unsafe { e.Play() };
+                    }
+                }
             }
             // Another size in the middle of a video.
             MF_MEDIA_ENGINE_EVENT_FORMATCHANGE if self.video => self.meta(&e),
             MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => say(PICTURE, &[]),
             MF_MEDIA_ENGINE_EVENT_PLAYING => self.state(1),
             MF_MEDIA_ENGINE_EVENT_PAUSE => self.state(0),
-            MF_MEDIA_ENGINE_EVENT_ENDED => self.state(2),
+            MF_MEDIA_ENGINE_EVENT_ENDED => {
+                (self.play, self.told.1) = (false, -1.0);
+                self.state(2);
+            }
             MF_MEDIA_ENGINE_EVENT_SEEKED => {
                 let t = unsafe { e.GetCurrentTime() };
                 self.told.1 = t;
                 say(SOUGHT, &t.to_le_bytes());
             }
             MF_MEDIA_ENGINE_EVENT_ERROR => self.failed(MF_MEDIA_ENGINE_ERR(a as i32), hr),
-            _ => {}
+            // Some of these come while it stands still.
+            _ => return,
         }
+        self.moved = Instant::now();
     }
 
     fn state(&mut self, s: u8) {
@@ -591,7 +652,8 @@ impl Host {
             b.push(video as u8 | (sound as u8) << 1);
             say(META, &b);
             // There is no surface before the engine has been told a size.
-            if video && !self.video && size(e, w as i32, h as i32).is_ok() && let Ok(s) = e.GetVideoSwapchainHandle() {
+            let (w, h) = self.size.unwrap_or((w as i32, h as i32));
+            if video && !self.video && size(e, w, h).is_ok() && let Ok(s) = e.GetVideoSwapchainHandle() {
                 self.video = true;
                 say(SURFACE, &(s.0 as u64).to_le_bytes());
             }
@@ -609,8 +671,8 @@ impl Host {
                 }
             }
         }
-        if sound && !self.sound {
-            problem(Problem::NoDevice, "");
+        if let Some(p) = self.quiet.filter(|_| sound) {
+            problem(p, "");
         }
     }
 
@@ -637,13 +699,46 @@ impl Host {
         read().unwrap_or_default()
     }
 
+    /// What cannot be read may well be sound: it is for fm to say what is in the way.
+    fn refuse(&self, p: Problem, codec: &str) {
+        match self.file.failed() {
+            Some(n) => problem(Problem::Unread, &n.to_string()),
+            None => problem(p, codec),
+        }
+    }
+
+    /// Another engine goes on where this one was.
+    fn again(&mut self) -> Result<()> {
+        (self.from, self.video, self.playing) = (Some(self.told.1.max(0.0)), false, false);
+        self.start()
+    }
+
     fn failed(&mut self, kind: MF_MEDIA_ENGINE_ERR, hr: HRESULT) {
-        let tracks = self.tracks();
+        // A device that is gone is not the file's fault. Without one for the sound a video plays on.
+        let quiet = match hr {
+            MF_E_NO_AUDIO_PLAYBACK_DEVICE => Problem::NoDevice,
+            MF_E_AUDIO_PLAYBACK_DEVICE_IN_USE | MF_E_AUDIO_PLAYBACK_DEVICE_INVALIDATED | MF_E_AUDIO_SERVICE_NOT_RUNNING => Problem::Silent,
+            _ => Problem::Damaged,
+        };
+        if quiet != Problem::Damaged {
+            if !self.video || self.quiet.replace(quiet).is_some() || self.again().is_err() {
+                problem(quiet, "");
+            }
+            return;
+        }
+        // The one for the picture is made anew, once.
+        if matches!(hr, DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DEVICE_HUNG) && !std::mem::replace(&mut self.renewed, true) {
+            (self.manager, self.device) = (None, Some(std::thread::spawn(device)));
+            if self.again().is_ok() {
+                return;
+            }
+        }
+        // (Reading on may wait for a drive that is gone.)
+        let tracks = if self.file.failed().is_none() { self.tracks() } else { Vec::new() };
         let there = |k| tracks.iter().find(|t| t.kind == k);
         let (video, sound) = (there(MFMediaType_Video), there(MFMediaType_Audio));
         let p = match hr {
             _ if kind == MF_MEDIA_ENGINE_ERR_ENCRYPTED || tracks.iter().any(|t| t.protected) => Problem::Protected,
-            MF_E_NO_AUDIO_PLAYBACK_DEVICE => Problem::NoDevice,
             // Then one track without the other.
             MF_E_TOPO_CODEC_NOT_FOUND if video.is_some() && sound.is_some() && self.hide != Some(MFMediaType_Video) => {
                 self.hide = Some(if self.hide.is_none() { MFMediaType_Audio } else { MFMediaType_Video });
@@ -657,17 +752,27 @@ impl Host {
             MF_E_UNSUPPORTED_BYTESTREAM_TYPE if self.kind == "ogg" => Problem::Unknown,
             _ => Problem::Damaged,
         };
-        problem(p, if p == Problem::Codec { video.or(sound).map_or("", |t| t.codec) } else { "" });
+        self.refuse(p, if p == Problem::Codec { video.or(sound).map_or("", |t| t.codec) } else { "" });
     }
 
-    /// Only when it has moved: what stands still while it should play is for fm to notice.
+    /// Not even an error comes of some readings that fail.
+    fn stands(&mut self) {
+        if self.file.failed().is_some() && (!self.known || self.play && self.dragged.is_none()) && self.moved.elapsed() >= STANDS {
+            self.moved = Instant::now();
+            self.refuse(Problem::Damaged, "");
+        }
+    }
+
+    /// Only when it has moved: what stands still while it should play is for fm to notice. It never
+    /// goes back by itself: an engine that has failed says 0, and another one is to go on from here.
     fn tell_time(&mut self) {
         if let Some(e) = self.engine.as_ref().filter(|_| self.playing && self.told.0.elapsed() >= TICK) {
             let t = unsafe { e.GetCurrentTime() };
-            if t != self.told.1 {
+            self.told.0 = Instant::now();
+            if t > self.told.1 {
+                (self.told.1, self.moved) = (t, self.told.0);
                 say(TIME, &t.to_le_bytes());
             }
-            self.told = (Instant::now(), t);
         }
     }
 }

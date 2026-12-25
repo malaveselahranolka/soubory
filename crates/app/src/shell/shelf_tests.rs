@@ -1,5 +1,6 @@
 //! The shelf with real files: what undo, redo and the Bin do, and what each command may touch.
 use super::tests::Bench;
+use super::ops::Fact;
 use super::*;
 use crate::app::{App, Loc};
 use crate::shelf;
@@ -52,7 +53,7 @@ fn restoring_from_the_bin_puts_it_back_on_the_shelf() {
     shelve(&mut b, &["a/1.txt"]);
     let r = ops::silent(Kind::Recycle, &[Item::new(&p)], 0);
     let Some(ops::Fact::Recycled(_, bin)) = r.facts.first().cloned() else { panic!("{r:?}") };
-    shelf::follow(None, &r, None);
+    shelf::follow(None, 1, None, &r);
     assert_eq!(shelf::count(), 0);
     crate::undo::out_of_bin(&[bin.clone()], None, || {
         std::fs::rename(&bin, &p).unwrap();
@@ -136,6 +137,48 @@ fn what_the_shelf_takes_and_says() {
     b.select(&["2.txt"]);
     shelf::add_selection(&mut b.app);
     assert_eq!((shelf::takes_selection(&b.app), b.note()), (false, String::new()));
+}
+
+/// The bin of an old disk in its backup is a folder like any other: what is in it can be put aside,
+/// and what is moved there stays on the shelf.
+#[test]
+fn a_copy_of_a_bin_is_no_bin_for_the_shelf() {
+    let mut b = Bench::new("shelf-oldbin");
+    const OLD: &str = "záloha/$RECYCLE.BIN/S-1-5-21-1";
+    let one = format!("{OLD}/1.txt");
+    b.w(&one, "one");
+    b.w("a/2.txt", "two");
+    b.w("a/3.txt", "three");
+    shelve(&mut b, &[&one, "a/2.txt", "a/3.txt"]);
+    assert_eq!(names(), ["1.txt", "2.txt", "3.txt"], "{}", b.note());
+    let moved = |b: &Bench, from: &str, to: &str| Report { facts: vec![Fact::Moved(b.p(from), b.p(to))], ..Default::default() };
+    let (from, to) = (b.p("a/2.txt"), b.p(OLD));
+    transfer(HWND::default(), vec![from], to, true, nothing_after());
+    assert_eq!(shelf::paths(), [b.p(&one), b.p(OLD).join("2.txt"), b.p("a/3.txt")]);
+    // One that left with a move from the shelf comes back with an undo or from the Bin, not on its
+    // way out of a folder that only looks like it.
+    let old = format!("{OLD}/3.txt");
+    shelf::at_work(vec![b.p("a/3.txt")], true)(None, &Report::default());
+    for (op, (from, to)) in [("a/3.txt", "c/3.txt"), ("c/3.txt", &old), (&old, "a/3.txt")].into_iter().enumerate() {
+        shelf::follow(None, op as u64 + 1, None, &moved(&b, from, to));
+    }
+    assert_eq!(names(), ["1.txt", "2.txt"]);
+}
+
+/// Nobody waits for a disk that does not answer: what the path calls a bin counts as one then.
+#[test]
+fn a_bin_on_a_silent_disk_is_the_bin() {
+    let mut b = Bench::new("shelf-silent");
+    let p = PathBuf::from(r"K:\záloha\$RECYCLE.BIN\1.txt");
+    shelve(&mut b, &["a.txt"]);
+    fsys::pretend_dead(r"K:\");
+    // A drag over the window asks no disk.
+    assert!(shelf::takes(&[p.clone()]) && !shelf::takes(&[PathBuf::from(r"K:\$RECYCLE.BIN\1.txt")]));
+    b.note();
+    shelf::add(&mut b.app, vec![p.clone()], 1);
+    assert_eq!((names(), b.note()), (vec!["a.txt".to_string()], "Na poličku lze dát jen soubory a složky na disku.".into()));
+    shelf::follow(None, 1, None, &Report { facts: vec![Fact::Moved(b.p("a.txt"), p)], ..Default::default() });
+    assert_eq!(shelf::count(), 0);
 }
 
 /// What is gone or on a drive that is away stays as a row that says so, and comes back by itself.
@@ -269,6 +312,32 @@ fn where_the_shelf_goes_and_where_not() {
     let menu = menudev::log();
     let rows: Vec<_> = menu.lines().map(|l| (l.split(" [").next().unwrap(), l.contains("šedá"))).collect();
     assert_eq!(rows, [("Kopírovat sem | Ctrl+Shift+V", true), ("Přesunout sem", true), ("---", false), ("Zobrazit poličku", false), ("Vyprázdnit poličku", false)]);
+}
+
+/// A folder moved to another disk while somebody has a file in it open, which follows on the second try: the
+/// row goes with it, like the one of a thing in it, and Ctrl+Z and Ctrl+Y do the same.
+#[test]
+fn a_folder_that_goes_on_the_second_try_takes_its_row_along() {
+    let mut b = Bench::new("shelf-second");
+    b.w("a/S/1.txt", "one");
+    let held = b.w("a/S/in/2.txt", "two");
+    std::fs::create_dir_all(b.p("cíl")).unwrap();
+    let before = b.tree();
+    let far = ops::tests::Subst::new(&b.p("cíl"));
+    let home = vec![b.p("a/S"), b.p("a/S/in/2.txt"), b.p("a/S/in")];
+    shelf::add(&mut b.app, home.clone(), 3);
+    ops::tests::again_after(ops::tests::held_open(&held));
+    let r = ops::run(HWND::default(), Kind::Move, vec![ops::Item::into(b.p("a/S"), &far.0)]);
+    crate::undo::record("přesun „S“".into(), r);
+    let there = ["S", r"S\in\2.txt", r"S\in"].map(|n| far.0.join(n)).to_vec();
+    let after = b.tree();
+    assert_eq!(after, ["a/", "cíl/", "cíl/S/", "cíl/S/1.txt=one", "cíl/S/in/", "cíl/S/in/2.txt=two"]);
+    for _ in 0..2 {
+        assert_eq!((shelf::paths(), b.tree()), (there.clone(), after.clone()));
+        assert_eq!(b.undo(), "Vráceno: přesun „S“");
+        assert_eq!((shelf::paths(), b.tree()), (home.clone(), before.clone()));
+        assert_eq!(b.redo(), "Opakováno: přesun „S“");
+    }
 }
 
 /// The file of the shelf's is gone when another one takes its place. That one is nobody's: the undo

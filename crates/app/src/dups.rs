@@ -27,7 +27,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{ERROR_TIMEOUT, HWND, POINT};
 use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ};
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SetMenuDefaultItem};
 
@@ -289,6 +289,8 @@ fn told(asked: usize, r: &Report) -> (String, bool) {
     let rest = asked.saturating_sub(gone + none + lost);
     // Of what a cancel did not get to nobody knows more.
     let left = if r.cancelled { rest.min(r.skipped + r.failed.len()) } else { rest };
+    let silent = r.failed.iter().filter(|f| f.hr == ERROR_TIMEOUT.to_hresult().0).count().min(left);
+    let changed = left - silent;
     let mut v = vec![match gone {
         0 => "Do koše se nic nepřesunulo.".to_string(),
         n => format!("{} do koše {}{}.", form(n, ["Přesunut", "Přesunuty", "Přesunuto"]), files(n), if r.cancelled { form(n, [", vrátíte ho Ctrl+Z", ", vrátíte je Ctrl+Z", ", vrátíte je Ctrl+Z"]) } else { "" }),
@@ -299,18 +301,25 @@ fn told(asked: usize, r: &Report) -> (String, bool) {
             v.push(format!("{} {} na řadu.", files(rest - left), form(rest - left, ["nepřišel", "nepřišly", "nepřišlo"])));
         }
     }
-    if left > 0 {
-        v.push(format!("{} {}.", thousands(left), form(left, [
+    if changed > 0 {
+        v.push(format!("{} {}.", thousands(changed), form(changed, [
             "zůstal: od hledání se změnil nebo ho používá jiný program",
             "zůstaly: od hledání se změnily nebo je používá jiný program",
             "zůstalo: od hledání se změnily nebo je používá jiný program",
         ])));
     }
+    if silent > 0 {
+        v.push(format!("{} {}.", thousands(silent), form(silent, [
+            "zůstal: jeho jednotka neodpovídá",
+            "zůstaly: jejich jednotka neodpovídá",
+            "zůstalo: jejich jednotka neodpovídá",
+        ])));
+    }
     if none > 0 {
         v.push(format!("{} {}.", thousands(none), form(none, [
-            "zůstal: nevejde se do koše, nebo na jeho jednotce koš není",
-            "zůstaly: nevejdou se do koše, nebo na jejich jednotce koš není",
-            "zůstalo: nevejdou se do koše, nebo na jejich jednotce koš není",
+            "zůstal: v koši pro něj nemusí být místo, nebo na jeho jednotce koš není",
+            "zůstaly: v koši pro ně nemusí být místo, nebo na jejich jednotce koš není",
+            "zůstalo: v koši pro ně nemusí být místo, nebo na jejich jednotce koš není",
         ])));
     }
     // (It cannot come to that as far as fm can tell, but Windows may do it.)
@@ -1980,9 +1989,9 @@ mod tests {
         let c = classes_in(&d);
         ops::tests::BIN.set(Some((0, 50)));
         let r = to_bin(HWND::default(), &parts(&c, &named(&d, &["a2", "a3"])));
-        ops::tests::BIN.set(None);
+        ops::tests::BIN.set(Some((0, u64::MAX)));
         assert_eq!((r.facts.len(), r.no_bin.len(), r.nuked.len(), d.left().len()), (1, 1, 0, 2), "{r:?}");
-        assert_eq!(told(2, &r), ("Přesunut do koše 1 soubor. 1 zůstal: nevejde se do koše, nebo na jeho jednotce koš není.".into(), false));
+        assert_eq!(told(2, &r), ("Přesunut do koše 1 soubor. 1 zůstal: v koši pro něj nemusí být místo, nebo na jeho jednotce koš není.".into(), false));
     }
 
     /// A disk that does not say which file it is, or when it was last changed: the bytes are compared
@@ -2011,9 +2020,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(told(121, &r(121, 0, 0)), ("Přesunuto do koše 121 souborů.".into(), true));
-        let long = "Přesunuto do koše 121 souborů. 3 zůstaly: od hledání se změnily nebo je používá jiný program. 2 zůstaly: nevejdou se do koše, nebo na jejich jednotce koš není.";
+        let long = "Přesunuto do koše 121 souborů. 3 zůstaly: od hledání se změnily nebo je používá jiný program. 2 zůstaly: v koši pro ně nemusí být místo, nebo na jejich jednotce koš není.";
         assert_eq!(told(126, &r(121, 2, 0)), (long.into(), false));
-        assert_eq!(told(6, &r(0, 5, 1)).0, "Do koše se nic nepřesunulo. 5 zůstalo: nevejdou se do koše, nebo na jejich jednotce koš není. 1 soubor koš hned vyhodil, protože je plný: je smazaný natrvalo.");
+        let silent = ops::Failed { src: "a".into(), to: None, hr: ERROR_TIMEOUT.to_hresult().0 };
+        assert_eq!(told(5, &Report { failed: vec![silent; 2], ..r(2, 0, 0) }).0, "Přesunuty do koše 2 soubory. 1 zůstal: od hledání se změnil nebo ho používá jiný program. 2 zůstaly: jejich jednotka neodpovídá.");
+        assert_eq!(told(6, &r(0, 5, 1)).0, "Do koše se nic nepřesunulo. 5 zůstalo: v koši pro ně nemusí být místo, nebo na jejich jednotce koš není. 1 soubor koš hned vyhodil, protože je plný: je smazaný natrvalo.");
     }
 
     /// How many went and what stayed is also said when the user stops it.
@@ -2029,7 +2040,7 @@ mod tests {
         let mut app = App::new(Loc::Duplicates(r"X:\".into()));
         app.offscreen = true;
         over(Some(&mut app), 124, &r(80, 5, 2));
-        assert_eq!(note(&mut app), "Zrušeno. Přesunuto do koše 80 souborů, vrátíte je Ctrl+Z. 37 souborů nepřišlo na řadu. 2 zůstaly: od hledání se změnily nebo je používá jiný program. 5 zůstalo: nevejdou se do koše, nebo na jejich jednotce koš není.");
+        assert_eq!(note(&mut app), "Zrušeno. Přesunuto do koše 80 souborů, vrátíte je Ctrl+Z. 37 souborů nepřišlo na řadu. 2 zůstaly: od hledání se změnily nebo je používá jiný program. 5 zůstalo: v koši pro ně nemusí být místo, nebo na jejich jednotce koš není.");
         assert_eq!(told(3, &r(1, 0, 0)).0, "Zrušeno. Přesunut do koše 1 soubor, vrátíte ho Ctrl+Z. 2 soubory nepřišly na řadu.");
         assert_eq!(told(1, &r(0, 0, 0)), ("Zrušeno. Do koše se nic nepřesunulo. 1 soubor nepřišel na řadu.".into(), false));
         // For real: before the first of them, and in the question about one that is in use.

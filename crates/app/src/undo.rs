@@ -22,11 +22,13 @@ use windows::Win32::{
 };
 use windows::core::HRESULT;
 
-const DEPTH: usize = 100;
+pub const DEPTH: usize = 100;
 
 /// One Ctrl+Z.
 #[derive(Clone, Debug, Default)]
 struct Step {
+    /// What the shelf knows it by, all its parts and also when it is undone and done again.
+    id: u64,
     /// "přesun „a.txt“", for the notes.
     what: String,
     facts: Vec<Fact>,
@@ -48,6 +50,12 @@ struct Stacks {
 
 thread_local! {
     static S: RefCell<Stacks> = RefCell::new(Stacks::default());
+}
+
+/// The number of a new step.
+fn number() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 /// Runs in the window that asked (None when it has closed), once the operation is over.
@@ -178,7 +186,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter_map(|f| if let Fact::Moved(a, b) | Fact::Recycled(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
     crate::tags::moved(&moved);
     crate::tags::gone(&d.report.nuked);
-    let back = if let Goal::Back(back, _) = &d.goal { Some(*back) } else { None };
+    let (id, back) = if let Goal::Back(back, step) = &d.goal { (step.id, Some(*back)) } else { (number(), None) };
     crate::usage::changed(&d.report);
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
@@ -188,7 +196,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
             let (lost, facts) = (lost(&d.report), d.facts);
             if !facts.is_empty() || lost.is_some() {
                 let of = d.op.sources().into_iter().filter(|p| crate::tags::binned(p)).collect();
-                push(Step { what: d.op.what.clone(), facts, lost, of, tried: false, once: d.report.once });
+                push(Step { id, what: d.op.what.clone(), facts, lost, of, tried: false, once: d.report.once });
             }
             if let Some(text) = progress::last_word(&d.op, &d.report) {
                 // A file that is missing now is no quiet news.
@@ -213,10 +221,9 @@ fn finish(d: Done, asking: Option<&mut App>) {
         }
     }
     let owner = app.as_ref().map_or(here, |a| a.hwnd);
-    crate::shelf::lost(&d.report);
     (d.after)(app.as_deref_mut(), &d.report);
-    // After it: what was moved from the shelf is off it by now and does not go along.
-    crate::shelf::follow(app.as_deref_mut(), &d.report, back);
+    // After it: it says what was moved from the shelf.
+    crate::shelf::follow(app.as_deref_mut(), id, back, &d.report);
     // Recents, tag places and searches outside the index have no folder watcher: they follow every
     // operation, in every window (hidden tabs when they are shown).
     if let Some(app) = app {
@@ -314,8 +321,10 @@ fn push(step: Step) {
 /// Records what was already done on the spot (no worker).
 pub fn record(what: String, report: Report) {
     crate::usage::changed(&report);
-    let lost = lost(&report);
-    push(Step { what, facts: report.facts, lost, ..Default::default() });
+    let (id, lost) = (number(), lost(&report));
+    // (New files and folders change no row, so no window has to know.)
+    crate::shelf::follow(None, id, None, &report);
+    push(Step { id, what, facts: report.facts, lost, ..Default::default() });
 }
 
 /// The shell did something by itself (virtual files, an archive, a program's drop): Ctrl+Z must
@@ -361,20 +370,24 @@ fn step(app: &mut App, back: bool) {
     }
     let (facts, of) = (step.facts.clone(), step.of.clone());
     let op = progress::begin(app.hwnd, step.what.clone(), Some(back), Plan::default());
-    let after: After = Box::new(|app, r| {
-        let Some(app) = app.filter(|a| !a.busy()) else { return };
-        // What is back is selected, so that its preview is back too.
-        let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) = f { Some(b.clone()) } else { None }).collect();
-        let pane = crate::panes::with_folder(app, back.first().and_then(|p| p.parent()));
-        if pane.is_some() {
-            crate::shell::show(app, back, false);
-        }
-        if pane != Some(app.cur) {
-            app.reload(None);
-        }
-    });
+    let since = Instant::now();
+    let after: After = Box::new(move |app, r| select_back(app, r, since));
     if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse(h, &facts, &of), after, MOMENT) {
         finish(*d, Some(app));
+    }
+}
+
+/// What an undo or a redo that began at `since` put back is selected, so that its preview is back
+/// too. Not when it took long: the user is at something else, and Delete would go to these files.
+pub fn select_back(app: Option<&mut App>, r: &Report, since: Instant) {
+    let Some(app) = app.filter(|a| !a.busy()) else { return };
+    let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) = f { Some(b.clone()) } else { None }).collect();
+    let pane = crate::panes::with_folder(app, back.first().and_then(|p| p.parent())).filter(|_| since.elapsed() < crate::shell::SOON);
+    if pane.is_some() {
+        crate::shell::show(app, back, false);
+    }
+    if pane != Some(app.cur) {
+        app.reload(None);
     }
 }
 
@@ -390,10 +403,10 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[Strin
         let Stacks { undo, redo } = &mut *s;
         let (from, to) = if back { (undo, redo) } else { (redo, undo) };
         if !kept.is_empty() && !dropped {
-            from.push(Step { what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: in_vain || step.tried && !some, once: step.once });
+            from.push(Step { id: step.id, what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: in_vain || step.tried && !some, once: step.once });
         }
         if some && !step.once {
-            to.push(Step { what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: false, once: false });
+            to.push(Step { id: step.id, what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: false, once: false });
         }
         from.last().map(|s| s.what.clone())
     });
@@ -609,9 +622,9 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
     let r = if to_bin { ops::run_binned(owner, items) } else { ops::run_back(owner, kind, items) };
     if let left @ [first, ..] = &r.no_bin[..] {
         let what = if left.len() == 1 { format!("„{}“", ops::name(first)) } else { ops::items(left.len()) };
-        let (goes, stays) = if (2..5).contains(&left.len()) { ("nejdou", "zůstávají") } else { ("nejde", "zůstává") };
+        let stays = if (2..5).contains(&left.len()) { "zůstávají" } else { "zůstává" };
         let dir = first.ancestors().skip(1).find(|d| left.iter().all(|p| p.starts_with(d))).unwrap_or(first);
-        why.push(format!("{what} odsud do koše {goes}, {stays} v „{}“", dir.display()));
+        why.push(format!("{what} nejde bezpečně dát do koše, {stays} v „{}“", dir.display()));
     }
     let mut ways = Ways::default();
     for (i, (f, item)) in asked.iter().enumerate() {
@@ -634,7 +647,7 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
                 }
             }
             Some(None) => {}
-            None if ops::there(&item.src) || ways.blocked(&item.src).is_some() => {
+            None if ways.blocked(&item.src).is_some() || ops::there(&item.src) => {
                 kept.push((*f).clone());
                 if let Some(x) = r.failed.iter().find(|x| ops::same(&x.src, &item.src)) {
                     why.push(format!("„{}“: {}", ops::name(item.name.as_ref().map(Path::new).unwrap_or(&item.src)), ops::reason(HRESULT(x.hr))));
@@ -775,21 +788,22 @@ fn parse_info(d: &[u8]) -> Option<(PathBuf, u64)> {
     Some((PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&units[..end])), when))
 }
 
-/// Tests leave nothing in the user's bin: what came from `root` is removed from it.
+/// What tests have put into the user's bin (`$R…`).
+#[cfg(test)]
+pub static BINNED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Tests leave nothing in the user's bin: what came from `root` is removed from it. The bin itself is not
+/// listed, the rest in it is the user's.
 #[cfg(test)]
 pub fn empty_bin_of(root: &Path) {
-    let drive: PathBuf = root.components().take(2).collect();
-    for user in std::fs::read_dir(drive.join("$Recycle.Bin")).into_iter().flatten().flatten() {
-        for e in std::fs::read_dir(user.path()).into_iter().flatten().flatten() {
-            let Some(rest) = e.file_name().to_string_lossy().strip_prefix("$I").map(str::to_string) else { continue };
-            let from = std::fs::read(e.path()).ok().and_then(|d| parse_info(&d));
-            if from.is_some_and(|(p, _)| crate::shell::long_form(&p).starts_with(root)) {
-                let item = user.path().join(format!("$R{rest}"));
-                let _ = if item.is_dir() { std::fs::remove_dir_all(&item) } else { std::fs::remove_file(&item) };
-                let _ = std::fs::remove_file(e.path());
-            }
+    BINNED.lock().unwrap().retain(|item| {
+        let ours = info_record(item).is_some_and(|(p, _)| crate::shell::long_form(&p).starts_with(root));
+        if ours {
+            let _ = if item.is_dir() { std::fs::remove_dir_all(item) } else { std::fs::remove_file(item) };
+            let _ = std::fs::remove_file(item.with_file_name(ops::name(item).replacen("$R", "$I", 1)));
         }
-    }
+        !ours
+    });
 }
 
 #[cfg(test)]

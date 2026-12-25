@@ -1,15 +1,13 @@
 //! Markdown for the preview: the parser's events become paragraphs, rows and rules one below the
 //! other. Nothing in a file leads anywhere by itself: pictures are only named, HTML is only its
 //! text, and of links just web and mail addresses leave this file.
-use crate::flow::{Doc, Look, Para, Piece, Row, Style, Table};
+use crate::flow::{Doc, Look, Para, Piece, Row, Style, Table, WHOLE};
 use crate::highlight::{cut, pieces};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 
 /// „Prostý text“ has something to switch.
 pub const BUILT: bool = true;
 
-/// Laid out whole. A longer cell is no table to read, a longer paragraph is cut between words.
-const WHOLE: usize = 8000;
 /// Lists and quotes nested deeper stand below one another: there would be no room for the text.
 const DEEP: usize = 8;
 
@@ -43,9 +41,12 @@ struct Reader {
     row: Row,
     /// Longest cells of the columns.
     widths: Vec<usize>,
-    /// The element whose content is not for reading: `script`, `style`.
-    hidden: Option<&'static str>,
-    /// There was a cell too long, or a table too wide.
+    /// The element whose content is not for reading (`script`, `style`), and where it began: from
+    /// there on the text goes once the element has its end.
+    hidden: Option<(&'static str, usize)>,
+    /// Emphases inside one another, the slanted and the strong ones: only the outermost is a span.
+    deep: [usize; 2],
+    /// There was a cell too long, a table too wide, or too many of them.
     long: bool,
 }
 
@@ -82,6 +83,8 @@ impl Reader {
     fn start(&mut self, t: Tag) {
         match t {
             Tag::Heading { level, .. } => {
+                // An item without blank lines has no paragraph of its own.
+                self.end(false);
                 self.para.look = match level {
                     HeadingLevel::H1 => Look::H1,
                     HeadingLevel::H2 => Look::H2,
@@ -114,17 +117,23 @@ impl Reader {
                     _ => "•".into(),
                 }
             }
-            Tag::FootnoteDefinition(n) => self.text(&format!("[{n}] ")),
+            Tag::FootnoteDefinition(n) => {
+                self.end(false);
+                self.text(&format!("[{n}] "));
+            }
             Tag::Table(columns) => {
                 self.end(true);
                 // More columns have not even the width of a letter.
-                self.long |= columns.len() > 64;
+                self.long |= columns.len() > 64 || self.doc.tables.len() == u16::MAX as usize;
                 self.widths = vec![0; columns.len()];
                 self.row = Row { table: self.doc.tables.len() as u16, ..Default::default() };
                 self.row.right = columns.iter().take(64).enumerate().filter(|c| *c.1 == Alignment::Right).map(|c| 1 << c.0).sum();
             }
             Tag::TableHead => self.row.head = true,
-            Tag::Emphasis | Tag::Strong => self.open.push(self.para.text.len()),
+            Tag::Emphasis | Tag::Strong => {
+                self.deep[(t == Tag::Strong) as usize] += 1;
+                self.open.push(self.para.text.len());
+            }
             Tag::Link { link_type, dest_url, .. } => {
                 self.open.push(self.para.text.len());
                 self.links.push(address(&dest_url, link_type == LinkType::Email));
@@ -160,7 +169,16 @@ impl Reader {
             }
             TagEnd::HtmlBlock => {
                 let (_, text) = self.code.take().unwrap_or_default();
-                self.html(&text, true);
+                let low = text.trim_start().to_ascii_lowercase();
+                // Without its end such a block takes the rest of the file with it. More likely somebody
+                // writes about the tag: it is shown as it stands there.
+                if [("<script", "</script"), ("<style", "</style"), ("<!--", "-->"), ("<![cdata[", "]]>"), ("<!", ">")].iter().any(|(tag, end)| low.starts_with(tag) && !low.contains(end)) {
+                    self.text(text.trim());
+                } else {
+                    self.html(&text, true);
+                    // Without an end it goes to the end of the block, as in a browser.
+                    self.unveil();
+                }
                 self.end(false);
             }
             TagEnd::List(_) => {
@@ -170,8 +188,10 @@ impl Reader {
             TagEnd::Item => self.end(true),
             TagEnd::FootnoteDefinition => self.end(false),
             TagEnd::TableCell => {
+                self.hidden = None;
                 let mut p = std::mem::take(&mut self.para);
                 p.spans.sort_by_key(|s| s.0.start);
+                // No table to read.
                 self.long |= p.text.len() > WHOLE;
                 if let Some(w) = self.widths.get_mut(self.row.cells.len()) {
                     *w = (*w).max(p.text.chars().count());
@@ -186,7 +206,12 @@ impl Reader {
             TagEnd::Table => self.doc.tables.push(Table { widths: self.widths.iter().map(|&w| w.clamp(6, 40) as f32).collect(), fit: true }),
             TagEnd::Emphasis | TagEnd::Strong => {
                 let from = self.open.pop().unwrap_or(0);
-                self.style(from, if t == TagEnd::Strong { Style::Bold } else { Style::Italic });
+                let strong = t == TagEnd::Strong;
+                let deep = &mut self.deep[strong as usize];
+                *deep = deep.saturating_sub(1);
+                if *deep == 0 {
+                    self.style(from, if strong { Style::Bold } else { Style::Italic });
+                }
             }
             TagEnd::Link => {
                 let from = self.open.pop().unwrap_or(0);
@@ -215,9 +240,19 @@ impl Reader {
     }
 
     fn text(&mut self, s: &str) {
-        if self.hidden.is_none() {
-            self.para.text.push_str(s);
-        }
+        self.para.text.push_str(s);
+    }
+
+    /// The end of what is [`Reader::hidden`]: it goes, with its tag.
+    fn unveil(&mut self) {
+        let Some((_, from)) = self.hidden.take() else { return };
+        self.para.text.truncate(from);
+        self.para.spans.retain_mut(|s| {
+            s.0.end = s.0.end.min(from);
+            !s.0.is_empty()
+        });
+        // An emphasis or a link that began in it and has not ended goes on here.
+        self.open.iter_mut().for_each(|o| *o = (*o).min(from));
     }
 
     fn style(&mut self, from: usize, s: Style) {
@@ -232,7 +267,7 @@ impl Reader {
     }
 
     /// The paragraph is complete. `item`: something else follows, so the mark of an item stands
-    /// for itself when there was no text.
+    /// for itself when there was no text. A `<script>` without an end is a word like any other.
     fn end(&mut self, item: bool) {
         let mut p = std::mem::take(&mut self.para);
         self.hidden = None;
@@ -246,7 +281,7 @@ impl Reader {
         p.mark = std::mem::take(&mut self.mark);
         (p.level, p.quote) = self.depth();
         p.spans.sort_by_key(|s| s.0.start);
-        self.doc.pieces.extend(if p.text.len() > WHOLE { cut(Para { text: at_words(p.text), ..p }) } else { vec![Piece::Text(p)] });
+        self.doc.pieces.extend(if p.text.len() > WHOLE { cut(p) } else { vec![Piece::Text(p)] });
     }
 
     /// The text in HTML. In a `block` its elements are paragraphs, as in a browser.
@@ -270,9 +305,15 @@ impl Reader {
             s = rest;
             let name = t.trim_start_matches(['<', '/']).split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("").to_ascii_lowercase();
             match name.as_str() {
-                _ if self.hidden.is_some() => self.hidden = self.hidden.filter(|h| !(t.starts_with("</") && *h == name)),
-                "script" if !t.starts_with("</") => self.hidden = Some("script"),
-                "style" if !t.starts_with("</") => self.hidden = Some("style"),
+                name if let Some((hidden, _)) = self.hidden => {
+                    if t.starts_with("</") && hidden == name {
+                        self.unveil();
+                    }
+                }
+                "script" | "style" if !t.starts_with("</") => {
+                    self.hidden = Some((if name == "script" { "script" } else { "style" }, self.para.text.len()));
+                    self.text(t);
+                }
                 "br" => self.text("\n"),
                 "img" => {
                     let from = self.para.text.len();
@@ -284,22 +325,6 @@ impl Reader {
             }
         }
     }
-}
-
-/// Line ends for `cut` in place of some spaces.
-fn at_words(text: String) -> String {
-    let mut b = text.into_bytes();
-    let mut from = 0;
-    while b.len() - from > WHOLE / 2 {
-        match b[from..from + WHOLE / 2].iter().rposition(|&c| c == b' ') {
-            Some(n) => {
-                b[from + n] = b'\n';
-                from += n + 1;
-            }
-            None => from += WHOLE / 2,
-        }
-    }
-    String::from_utf8(b).unwrap_or_default()
 }
 
 /// Behind the `>` of a tag: one inside quotes is not it.
@@ -337,8 +362,9 @@ fn plain(s: &str) -> String {
 fn address(url: &str, mail: bool) -> Option<String> {
     let url = if mail { format!("mailto:{url}") } else { url.to_string() };
     let low = url.to_ascii_lowercase();
-    let odd = |c: char| c.is_control() || c.is_whitespace() || matches!(c, '"' | '<' | '>' | '\\' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}');
-    (["http://", "https://", "mailto:"].iter().any(|s| low.starts_with(s)) && !url.contains(odd)).then_some(url)
+    let odd = |c: char| c.is_control() || c.is_whitespace() || crate::listing::turns(c) || matches!(c, '"' | '<' | '>' | '\\' | '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{206F}');
+    // Longer ones Windows does not open.
+    (["http://", "https://", "mailto:"].iter().any(|s| low.starts_with(s)) && url.len() <= 2083 && !url.contains(odd)).then_some(url)
 }
 
 #[cfg(test)]
@@ -383,6 +409,9 @@ mod tests {
             &["Body   •|a", "Body   •|b", "Body     1.|c", "Body     2.|d", "Body     |druhý odstavec", "Body   ☑|hotovo", "Body   ⬜|zbývá", "Body   •|", "Body >|citace", "Body >>|uvnitř", "Body >  •|položka"],
         );
         is("7. a\n8. b\n", &["Body   7.|a", "Body   8.|b"]);
+        is("- a\n  # b\n", &["Body   •|a", "H1   |b"]);
+        is("- a\n  [^1]: b\n", &["Body   •|a", "Body   |[1] b"]);
+        is("- [^1]: b\n- c", &["Body   •|[1] b", "Body   •|c"]);
         // Too deep for the window.
         assert!(lines(&(0..60).map(|n| format!("{}- a\n", "  ".repeat(n))).collect::<String>()).contains(&format!("Body {}•|a", "  ".repeat(DEEP))));
         is(&format!("{}a", "> ".repeat(400)), &[&format!("Body {}|a", ">".repeat(DEEP))]);
@@ -421,6 +450,38 @@ mod tests {
         );
         assert_eq!(read("<img src=\"https://a.b/c.png\" onerror=\"x()\"><iframe src=\"file:///c:/\"></iframe>").unwrap().links, [""; 0]);
         assert_eq!((read("<div a='b"), read("<!-- a -->"), read("")), (None, None, None));
+    }
+
+    /// Written as a word, `<script>` has no end: nothing after it goes with it.
+    #[test]
+    fn a_tag_without_an_end_hides_nothing() {
+        is("|a|b|\n|-|-|\n|<script>|x|\n|c|d|\n\nkonec\n", &["Head a | b", "Row <script> | x", "Row c | d", "Body |konec"]);
+        is("Značka <style> **je** slovo.\n\nkonec", &["Body |Značka <style> je slovo. {je Bold}", "Body |konec"]);
+        is("a *b <script>c* d</script> e", &["Body |a b  e {b  Italic}"]);
+        is("<div><script>\nlet a;\n</div>\n\nkonec", &["Body |konec"]);
+        // At the start of a line everything up to the end of the file belongs to it, by the rules of
+        // Markdown: shown as it is written.
+        is("úvod\n\n<script> vloží skript.\n\n# Další\n\n- konec\n", &["Body |úvod", "Body |<script> vloží skript.\n\n# Další\n\n- konec"]);
+        is("<STYLE>\na\n", &["Body |<STYLE>\na"]);
+        for all in ["<!-- začíná komentář.\n\nkonec", "<!DOCTYPE uvozuje stránku.\n\nkonec", "<![CDATA[ > a\n\nkonec", "<?php začíná kód."] {
+            is(all, &[&format!("Body |{all}")]);
+        }
+        is("<script>\nlet a;\n</script>\n<!-- b -->\n\nkonec", &["Body |konec"]);
+        // What began in it goes on behind it.
+        is("a <script>dlouhý *b</script> žluťoučký kůň* c", &["Body |a  žluťoučký kůň c { žluťoučký kůň Italic}"]);
+    }
+
+    /// Each emphasis inside another of its kind says the same again; tens of thousands of them, cut
+    /// with the text into its pieces, would be a span for every one in every piece.
+    #[test]
+    fn emphases_in_one_another_are_one() {
+        is("*a **b *c **d** e* f** g*", &["Body |a b c d e f g {a b c d e f g Italic} {b c d e f Bold}"]);
+        is("*a* *b*", &["Body |a b {a Italic} {b Italic}"]);
+        for n in [100, 60_000] {
+            let d = read(&format!("{}a{}", "*a ".repeat(n), "*".repeat(n))).unwrap();
+            let spans: usize = d.pieces.iter().map(|p| if let Piece::Text(p) = p { p.spans.len() } else { 0 }).sum();
+            assert!(spans <= d.pieces.len(), "{n}: {spans} in {} pieces", d.pieces.len());
+        }
     }
 
     /// Only what a click may open is a link; the rest is text.
@@ -478,11 +539,22 @@ mod tests {
     #[test]
     #[ignore = "a measurement"]
     fn how_long_half_a_megabyte_takes() {
-        for bit in ["[", "![", "[a](", "<a ", "<", "<!--", "*a ", "**a", "`", "- ", "> ", "|a", "a|b\n-|-\n", "<p>a</p>\n", "[a](https://b.cz) ", "\\", "&", "[^1]"] {
-            let text = bit.repeat((512 << 10) / bit.len());
+        for (a, b) in [("*a ", "*"), ("**a ", "**"), ("*a **b ", "***"), ("_a *b ", "*_")] {
+            let n = (512 << 10) / (a.len() + b.len());
+            let text = format!("{}x{}", a.repeat(n), b.repeat(n));
             let t = std::time::Instant::now();
-            let n = read(&text).map_or(0, |d| d.pieces.len());
-            println!("{bit:?}: {n} pieces, {:?}", t.elapsed());
+            let d = read(&text).unwrap_or_default();
+            let spans: usize = d.pieces.iter().map(|p| if let Piece::Text(p) = p { p.spans.len() } else { 0 }).sum();
+            println!("{n} of {a:?} in one another: {} pieces, {spans} spans, {:?}", d.pieces.len(), t.elapsed());
+        }
+        for bit in ["[", "![", "[a](", "<a ", "<", "<!--", "*a ", "**a", "`", "- ", "> ", "|a", "a|b\n-|-\n", "<p>a</p>\n", "[a](https://b.cz) ", "\\", "&", "[^1]", "a|\n-|\n\n", "*a* "] {
+            // Four times as much should not take sixteen times as long.
+            for size in [128 << 10, 512 << 10] {
+                let text = bit.repeat(size / bit.len());
+                let t = std::time::Instant::now();
+                let n = read(&text).map_or(0, |d| d.pieces.len());
+                println!("{size} of {bit:?}: {n} pieces, {:?}", t.elapsed());
+            }
         }
     }
 }

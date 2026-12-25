@@ -1099,8 +1099,12 @@ impl Canvas<'_> {
         }
     }
 
-    /// Creates a bitmap usable on this canvas from premultiplied BGRA pixels.
+    /// Creates a bitmap usable on this canvas from premultiplied BGRA pixels. None also when there
+    /// are fewer of them than its size says: Direct2D would read on.
     pub fn bitmap_from_bgra(&self, w: u32, h: u32, pixels: &[u8]) -> Option<ID2D1Bitmap> {
+        if ((pixels.len() / 4) as u64) < u64::from(w) * u64::from(h) {
+            return None;
+        }
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1152,6 +1156,21 @@ impl Canvas<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Direct2D reads as much as the size says, whatever there is: past the end that ends fm.
+    #[test]
+    fn a_bitmap_needs_all_its_pixels() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let out = std::env::temp_dir().join(format!("fm-pixels-{}.png", std::process::id()));
+        let frame = Gfx::new().unwrap().render_png(&out, 10.0, 10.0, 1.0, |c| {
+            for (w, h, n) in [(10, 10, 0), (10, 10, 399), (1, 1, 3), (1 << 16, 1 << 16, 0), (u32::MAX, u32::MAX, 16)] {
+                assert!(c.bitmap_from_bgra(w, h, &vec![0; n]).is_none(), "{w} x {h} of {n} bytes");
+            }
+            assert!(c.bitmap_from_bgra(10, 10, &[0; 400]).is_some());
+        });
+        let _ = std::fs::remove_file(out);
+        frame.unwrap();
+    }
 
     #[test]
     fn failures_back_off_and_only_a_lost_device_is_made_anew() {
