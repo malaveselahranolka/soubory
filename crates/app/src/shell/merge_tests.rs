@@ -242,8 +242,11 @@ fn files_that_are_only_online_are_asked_about() {
 fn a_silent_drive() {
     let mut b = bench("merge-silent");
     opened(&mut b, &["a.pdf", "f.pdf"]);
-    for (breaks, says) in [(5, "12 stránek"), (usize::MAX, "nejde přečíst")] {
-        b.app.merge.as_mut().unwrap().rows[0].is = Is::Loading;
+    let now = std::time::Instant::now();
+    // (Heard in the future: this machine may be busy for longer than the patience lasts.)
+    for (heard, breaks, says) in [(now + 100 * merge::PATIENCE, 5, "12 stránek"), (now.checked_sub(merge::PATIENCE).unwrap(), usize::MAX, "nejde přečíst")] {
+        let m = b.app.merge.as_mut().unwrap();
+        (m.rows[0].is, m.heard) = (Is::Loading, heard);
         fsys::HANGS.set(breaks);
         merge::load(&mut b.app);
         fsys::HANGS.set(0);

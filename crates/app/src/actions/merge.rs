@@ -28,7 +28,7 @@ pub struct Merge {
     /// Ends the reading once the sheet is gone; also tells this sheet from the next one.
     stop: Arc<AtomicBool>,
     /// When a file was last read, for [`patient`].
-    heard: Instant,
+    pub heard: Instant,
 }
 
 pub struct Row {
@@ -198,10 +198,11 @@ fn allowed(app: &App, items: &Files) -> Option<bool> {
     (far == 0 || ask(app, &far_question(far))).then_some(far > 0)
 }
 
+pub const PATIENCE: Duration = Duration::from_secs(30);
+
 /// Waits for the drive of `p` while it does not answer: a busy one may only take a break, and a file must
 /// not stay out for that. Nothing was heard of it since `heard`.
 fn patient(p: &Path, heard: Instant, stopped: &dyn Fn() -> bool) {
-    const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
     while crate::fsys::hung(p) && heard.elapsed() < PATIENCE && !stopped() {
         std::thread::sleep(Duration::from_millis(100));
     }
