@@ -35,6 +35,12 @@ pub(super) fn before(m: HMENU) {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What happens while the next menu of a test is open, and what is chosen in it then.
+    pub(crate) static MEANWHILE: RefCell<Option<Box<dyn FnOnce() -> u32>>> = const { RefCell::new(None) };
+}
+
 /// Tests open no menu: it is only written down.
 #[cfg(test)]
 pub(super) fn written(m: HMENU) -> bool {

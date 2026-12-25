@@ -202,7 +202,7 @@ fn track_aligned(app: &App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) 
         let _ = SetForegroundWindow(app.hwnd);
         #[cfg(test)]
         if menudev::written(m) {
-            return 0;
+            return menudev::MEANWHILE.take().map_or(0, |f| f());
         }
         #[cfg(debug_assertions)]
         menudev::before(m);

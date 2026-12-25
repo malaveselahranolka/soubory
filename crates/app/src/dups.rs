@@ -291,12 +291,12 @@ fn told(asked: usize, r: &Report) -> (String, bool) {
     let left = if r.cancelled { rest.min(r.skipped + r.failed.len()) } else { rest };
     let mut v = vec![match gone {
         0 => "Do koše se nic nepřesunulo.".to_string(),
-        n => format!("{} do koše {}{}.", form(n, ["Přesunut", "Přesunuty", "Přesunuto"]), files(n), if r.cancelled { ", vrátit to jde Ctrl+Z" } else { "" }),
+        n => format!("{} do koše {}{}.", form(n, ["Přesunut", "Přesunuty", "Přesunuto"]), files(n), if r.cancelled { form(n, [", vrátíte ho Ctrl+Z", ", vrátíte je Ctrl+Z", ", vrátíte je Ctrl+Z"]) } else { "" }),
     }];
     if r.cancelled {
         v.insert(0, "Zrušeno.".into());
         if rest > left {
-            v.push(format!("{} na řadu {}.", files(rest - left), form(rest - left, ["nepřišel", "nepřišly", "nepřišlo"])));
+            v.push(format!("{} {} na řadu.", files(rest - left), form(rest - left, ["nepřišel", "nepřišly", "nepřišlo"])));
         }
     }
     if left > 0 {
@@ -1174,12 +1174,13 @@ fn throw(app: &mut App, parts: Vec<Part>) {
     let asked = paths.len();
     let what = crate::shell::what("přesun do koše", &paths);
     let plan = progress::Plan { kind: Some(ops::Kind::Recycle), sources: paths, target: None };
-    let after = move |app: Option<&mut App>, r: &Report| {
-        let Some(app) = app else { return };
-        let (text, whole) = told(asked, r);
-        if whole { app.note(&text) } else { app.fail(&text) }
-    };
-    crate::undo::run_plan(app.hwnd, what, plan, move |h| to_bin(h, &parts), Box::new(after));
+    crate::undo::run_plan(app.hwnd, what, plan, move |h| to_bin(h, &parts), Box::new(move |app, r| over(app, asked, r)));
+}
+
+fn over(app: Option<&mut App>, asked: usize, r: &Report) {
+    let Some(app) = app else { return };
+    let (text, whole) = told(asked, r);
+    if whole { app.note(&text) } else { app.fail(&text) }
 }
 
 /// Right-click on rows. No menu of Windows here: it can delete and move.
@@ -1651,6 +1652,40 @@ mod tests {
         assert_eq!((found(&d, &s).0.len(), s.now().over), (0, true));
     }
 
+    /// "Zastavit" takes what was found while a comparison is still being read to its end.
+    #[test]
+    fn a_stop_during_a_comparison_does_not_break_the_worker() {
+        let d = Dir::new("halt");
+        (1..=3).for_each(|i| drop(d.file(&i.to_string(), &[1; 5_000])));
+        let s = Arc::<Shared>::default();
+        *s.hook.lock().unwrap() = Some(Box::new(|n, _| n.found.first().is_some_and(|f| f.len() == 2) && n.at == At::Bytes { done: 10_000, of: 10_000 }));
+        let (root, worker) = (d.0.clone(), s.clone());
+        let t = std::thread::spawn(move || search(&root, false, &worker));
+        while s.now().at != (At::Bytes { done: 10_000, of: 10_000 }) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.stop();
+        assert_eq!(std::mem::take(&mut s.now().found)[0].len(), 2);
+        s.go.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+    }
+
+    /// Half an emoji in a name, as some programs cut it: the text of it is not the name on the disk.
+    #[test]
+    fn names_that_are_no_valid_text_are_searched_and_moved() {
+        use std::os::windows::ffi::OsStringExt;
+        let d = Dir::new("half");
+        let _bin = Bin(&d);
+        let odd = |s: &str| std::ffi::OsString::from_wide(&s.encode_utf16().chain([0xD83D]).collect::<Vec<_>>());
+        std::fs::create_dir(d.0.join(odd("x"))).unwrap();
+        let v = [d.0.join("a"), d.0.join(odd("b")), d.0.join(odd("x")).join("c")];
+        v.iter().for_each(|p| std::fs::write(p, b"content").unwrap());
+        let c = classes_in(&d);
+        assert_eq!((c.len(), c[0].files.iter().map(|f| f.path().to_path_buf()).collect::<HashSet<_>>()), (1, v.iter().cloned().collect()));
+        let r = to_bin(HWND::default(), &parts(&c, &v[1..].iter().cloned().collect()));
+        assert_eq!((r.facts.len(), v.map(|p| p.exists())), (2, [true, false, false]), "{r:?}");
+    }
+
     /// The first file, which the others are compared with, changes on the way: what it proved about
     /// the others before still holds.
     #[test]
@@ -1981,6 +2016,45 @@ mod tests {
         assert_eq!(told(6, &r(0, 5, 1)).0, "Do koše se nic nepřesunulo. 5 zůstalo: nevejdou se do koše, nebo na jejich jednotce koš není. 1 soubor koš hned vyhodil, protože je plný: je smazaný natrvalo.");
     }
 
+    /// How many went and what stayed is also said when the user stops it.
+    #[test]
+    fn a_cancel_says_how_far_it_came() {
+        let r = |gone: usize, none: usize, skipped: usize| Report {
+            facts: (0..gone).map(|i| Fact::Recycled(format!("{i}").into(), "x".into())).collect(),
+            no_bin: vec![PathBuf::new(); none],
+            skipped,
+            cancelled: true,
+            ..Default::default()
+        };
+        let mut app = App::new(Loc::Duplicates(r"X:\".into()));
+        app.offscreen = true;
+        over(Some(&mut app), 124, &r(80, 5, 2));
+        assert_eq!(note(&mut app), "Zrušeno. Přesunuto do koše 80 souborů, vrátíte je Ctrl+Z. 37 souborů nepřišlo na řadu. 2 zůstaly: od hledání se změnily nebo je používá jiný program. 5 zůstalo: nevejdou se do koše, nebo na jejich jednotce koš není.");
+        assert_eq!(told(3, &r(1, 0, 0)).0, "Zrušeno. Přesunut do koše 1 soubor, vrátíte ho Ctrl+Z. 2 soubory nepřišly na řadu.");
+        assert_eq!(told(1, &r(0, 0, 0)), ("Zrušeno. Do koše se nic nepřesunulo. 1 soubor nepřišel na řadu.".into(), false));
+        // For real: before the first of them, and in the question about one that is in use.
+        for (tag, before) in [("cancel-0", true), ("cancel-1", false)] {
+            let d = Dir::new(tag);
+            let _bin = Bin(&d);
+            (1..=4).for_each(|i| drop(d.file(&format!("a{i}"), b"content")));
+            let p = parts(&classes_in(&d), &named(&d, &["a2", "a3", "a4"]));
+            let _viewer = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(d.0.join("a3")).unwrap();
+            let op = progress::begin(HWND::default(), "zkouška".into(), None, progress::Plan::default());
+            if before {
+                progress::cancel_all();
+            }
+            ops::tests::ANSWER.set(Some(Box::new(|| {
+                progress::cancel_all();
+                0
+            })));
+            let r = progress::work(&op, |h| to_bin(h, &p));
+            ops::tests::ANSWER.set(None);
+            progress::end(&op);
+            let text = if before { "Zrušeno. Do koše se nic nepřesunulo. 3 soubory nepřišly na řadu." } else { "Zrušeno. Přesunuty do koše 2 soubory, vrátíte je Ctrl+Z. 1 zůstal: od hledání se změnil nebo ho používá jiný program." };
+            assert_eq!((told(3, &r), d.left().len()), ((text.to_string(), false), if before { 4 } else { 2 }), "{r:?}");
+        }
+    }
+
     fn class(names: &[&str]) -> Class {
         let facts = Facts { volume: 1, id: None, size: 10, written: 0, changed: None, links: 1 };
         let twin = |n: &&str| Twin { e: crate::usage::entry(Path::new(n), false, 0x20, 0), facts: facts.clone(), gone: false };
@@ -2215,6 +2289,79 @@ mod tests {
         throw(&mut app, again);
         after_operation(&mut app);
         assert_eq!(app.tab().entries.len(), 0);
+    }
+
+    /// Ctrl+Y would move them with no copy looked at, and here the other one is something else by now.
+    #[test]
+    fn after_an_undo_it_is_not_done_again_blindly() {
+        let d = copies("redo");
+        let _bin = Bin(&d);
+        let mut app = opened(&d);
+        turn(&mut app, &[1]);
+        let f = app.tab().dups.found.as_ref().unwrap();
+        let one = parts(f.shown(), &f.ticks);
+        throw(&mut app, one);
+        assert!(!d.0.join(r"zal\IMG - kopie.jpg").exists());
+        crate::undo::undo(&mut app);
+        assert!(note(&mut app).starts_with("Vráceno: "));
+        std::fs::write(d.0.join(r"foto\IMG.jpg"), "x").unwrap();
+        assert_eq!(crate::undo::next(false), None);
+        crate::undo::redo(&mut app);
+        assert_eq!((note(&mut app).as_str(), std::fs::read(d.0.join(r"zal\IMG - kopie.jpg")).unwrap().len()), ("Není co opakovat.", 5_000));
+    }
+
+    /// Elsewhere the key does nothing, as in Explorer.
+    #[test]
+    fn insert_leaves_the_selection_of_other_places_alone() {
+        let d = copies("insert");
+        let mut app = App::new(Loc::Folder(d.0.join("text")));
+        app.offscreen = true;
+        app.reload(None);
+        app.relayout();
+        app.tab_mut().sel.select_only(0);
+        assert!(!app.key(windows::Win32::UI::Input::KeyboardAndMouse::VK_INSERT, false, false, false));
+        assert_eq!(app.tab().sel.indices(), [0]);
+    }
+
+    /// The list goes on living under an open menu: what was meant when it opened is done, to the same files.
+    #[test]
+    fn a_menu_does_what_it_said_to_the_files_it_was_opened_on() {
+        use crate::shell::menudev::{MEANWHILE, log};
+        let d = copies("menu");
+        let mut app = opened(&d);
+        let own: *mut App = &mut app;
+        let meanwhile = |id: u32, f: Box<dyn FnOnce(&mut App)>| MEANWHILE.set(Some(Box::new(move || { f(unsafe { &mut *own }); id })));
+        let ticks = |app: &App| rows_of(app).iter().filter_map(|r| r.strip_prefix("x ").map(str::to_string)).collect::<Vec<_>>();
+        const TICK: u32 = 4;
+        // The rows above it have gone.
+        app.tab_mut().sel.select_only(2);
+        let gone = d.0.join(r"foto\IMG.jpg");
+        meanwhile(TICK, Box::new(move |app| {
+            std::fs::remove_file(gone).unwrap();
+            after_operation(app);
+        }));
+        item_menu(&mut app, POINT::default());
+        assert_eq!((app.tab().entries.len(), ticks(&app)), (3, vec![r"text\1.txt".to_string()]));
+        // It said "Zrušit označení", and it is not ticked any more.
+        app.tab_mut().sel.select_only(0);
+        meanwhile(TICK, Box::new(|app| turn(app, &[0])));
+        log();
+        item_menu(&mut app, POINT::default());
+        assert!(log().contains("Zrušit označení") && ticks(&app).is_empty());
+        // The same in the ⋯ menu of a narrow list.
+        turn(&mut app, &[0]);
+        let more = |app: &mut App| {
+            *app.scope_rects.borrow_mut() = vec![Rect::new(0.0, 0.0, 1.0, 1.0)];
+            log();
+            crate::shell::more_menu(app);
+            log()
+        };
+        let (mark, unmark) = (crate::shell::C_DUPS + 1, crate::shell::C_DUPS + 2);
+        meanwhile(unmark, Box::new(|app| turn(app, &[0])));
+        assert!(more(&mut app).contains("Zrušit označení") && ticks(&app).is_empty());
+        meanwhile(mark, Box::new(|app| turn(app, &[1])));
+        assert!(more(&mut app).contains("Označit navržené"));
+        assert_eq!(ticks(&app), [r"text\2.txt", r"text\3.txt"]);
     }
 
     /// Of a group only what is there counts; the last one that is there is never ticked.
