@@ -1093,6 +1093,7 @@ pub(crate) fn follow_drives_in(a: &mut App, left: impl Fn(&Path) -> bool) {
     let drives = |loc: &Loc| matches!(loc, Loc::Computer | Loc::Shelf | Loc::Home);
     crate::sidebar::rebuild(a);
     crate::placebar::drives_changed(a);
+    crate::dups::forget(&left);
     // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
     // cancelled first so its edit does not outlive the item.
     let (cur, focus) = (a.cur, a.focus);
@@ -1118,6 +1119,7 @@ pub(crate) fn follow_drives_in(a: &mut App, left: impl Fn(&Path) -> bool) {
             if i == cur {
                 commit_rename(a, true);
             }
+            crate::dups::leave(a.tab_mut());
             a.go(Loc::Computer);
         } else if a.busy() {
             // Under a press or band: flush_deferred lists it once the rows may move.

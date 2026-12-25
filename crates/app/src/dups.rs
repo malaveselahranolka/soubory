@@ -989,14 +989,24 @@ pub fn ask_again(app: &mut App) {
 /// The drive is about to be removed: the search on it ends with what it has found.
 pub fn leave_drive(t: &mut Tab, root: &str) {
     if root_of(t).is_some_and(|r| crate::links::on(r, root)) {
-        t.dups.leaves = true;
-        t.dups.job.iter().for_each(|j| j.s.stop());
+        leave(t);
     }
+}
+
+/// The drive goes or is gone: what the tab has is not kept for the way back.
+pub fn leave(t: &mut Tab) {
+    t.dups.leaves = true;
+    t.dups.job.iter().for_each(|j| j.s.stop());
 }
 
 /// Forgets what was found on a drive that goes away.
 pub fn forget_drive(root: &str) {
-    LAST.with(|l| l.borrow_mut().take_if(|f| crate::links::on(&f.root, root)));
+    forget(|p| crate::links::on(p, root));
+}
+
+/// The same for what is on any drive that `left`.
+pub fn forget(left: impl Fn(&Path) -> bool) {
+    LAST.with(|l| l.borrow_mut().take_if(|f| left(&f.root)));
 }
 
 // ---- what became of the files ------------------------------------------------------------------------------
@@ -2461,6 +2471,24 @@ mod tests {
             forget_drive(root);
             assert_eq!((s.stopped(), app.tabs[0].dups.leaves, LAST.with(|l| l.borrow().is_none())), (over, over, over), "{root}");
         }
+    }
+
+    /// Pulled out without a word: another one may come under its letter. What was found elsewhere stays.
+    #[test]
+    fn a_drive_that_is_gone_takes_its_results_along() {
+        let (d, link) = crate::links::tests::elsewhere("dups-out");
+        let found = |root: PathBuf| Some(Found { root, ..Default::default() });
+        let last = || LAST.with(|l| l.borrow().as_ref().map(|f| f.root.clone()));
+        LAST.with(|l| l.replace(found(d.0.clone())));
+        let mut app = App::new(Loc::Duplicates(link.join("a")));
+        app.offscreen = true;
+        app.tabs[0].dups.found = found(link.join("a"));
+        crate::win::follow_drives_in(&mut app, fsys::gone);
+        assert_eq!((&app.tab().loc, last()), (&Loc::Computer, Some(d.0.clone())));
+        // Its page was left before.
+        LAST.with(|l| l.replace(found(link.join("a"))));
+        crate::win::follow_drives_in(&mut app, fsys::gone);
+        assert_eq!(last(), None);
     }
 
     /// „Aktualizovat“ of the menu and the palette is F5.
