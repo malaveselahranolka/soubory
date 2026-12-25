@@ -458,9 +458,11 @@ enum Bit {
     Sign(char, usize),
     /// „[h]“: all hours, also past 24.
     All(char),
+    /// „[>=1000]“: the numbers its section is for.
+    When(String, f64),
 }
 
-/// The sections of a code: for positive numbers, negative ones, zero.
+/// The sections of a code: for positive numbers, negative ones, zero, or as they say themselves.
 fn sections(code: &str) -> Vec<Vec<Bit>> {
     let mut all = vec![Vec::new()];
     let mut c = code.chars().peekable();
@@ -479,9 +481,13 @@ fn sections(code: &str) -> Vec<Vec<Bit>> {
             '[' => {
                 let s: String = c.by_ref().take_while(|&c| c != ']').collect();
                 match s.chars().next().map(|c| c.to_ascii_lowercase()) {
-                    // „[$Kč-405]“ is a currency, the rest are colours and conditions.
+                    // „[$Kč-405]“ is a currency, the rest are colours.
                     Some('$') => say(s[1..].split('-').next().unwrap_or("").into()),
                     Some(h @ ('h' | 'm' | 's')) if s.chars().all(|c| c.to_ascii_lowercase() == h) => out.push(Bit::All(h)),
+                    Some('<' | '=' | '>') => {
+                        let (op, n) = s.split_at(s.find(|c| !"<=>".contains(c)).unwrap_or(s.len()));
+                        out.extend(n.trim().parse().ok().map(|n| Bit::When(op.into(), n)));
+                    }
                     _ => {}
                 }
             }
@@ -512,15 +518,35 @@ fn sections(code: &str) -> Vec<Vec<Bit>> {
     all
 }
 
+/// The section for `v`, and the number it shows: one that is only for negative ones says itself how
+/// they look. None: no section is for it.
+fn section(all: &[Vec<Bit>], v: f64) -> Option<(&[Bit], f64)> {
+    let when = |k: usize| all[k].iter().find_map(|b| if let Bit::When(op, n) = b { Some((op.as_str(), *n)) } else { None });
+    // (The fourth is for texts.)
+    let last = all.len().min(3) - 1;
+    let k = (0..=last).find(|&k| match when(k) {
+        Some(("<", n)) => v < n,
+        Some(("<=", n)) => v <= n,
+        Some((">", n)) => v > n,
+        Some((">=", n)) => v >= n,
+        Some(("=", n)) => v == n,
+        Some((_, n)) => v != n,
+        None if k == last => true,
+        None => if k == 0 { v > 0.0 || last == 1 && v == 0.0 } else { v < 0.0 },
+    })?;
+    let minus = match when(k) {
+        Some(("<", n)) => n <= 0.0,
+        Some(("<=" | "=", n)) => n < 0.0,
+        Some(_) => false,
+        None => k == 1 && (last == 2 || matches!(when(0), None | Some((">=", ..=0.0)))),
+    };
+    Some((&all[k], if minus { v.abs() } else { v }))
+}
+
 /// A number as its format shows it.
 pub(super) fn shown(v: f64, code: &str, mac: bool) -> String {
     let all = sections(code);
-    let (bits, v) = match &all[..] {
-        [_, _, zero, ..] if v == 0.0 => (zero, v),
-        // This section says itself how a negative number looks.
-        [_, minus, ..] if v < 0.0 => (minus, -v),
-        _ => (&all[0], v),
-    };
+    let Some((bits, v)) = section(&all, v) else { return general(v) };
     let has = |f: fn(&Bit) -> bool| bits.iter().any(f);
     if has(|b| matches!(b, Bit::All(_) | Bit::Sign('y' | 'm' | 'd' | 'h' | 's', _))) {
         return date(v, bits, mac).unwrap_or_else(|| general(v));
@@ -688,7 +714,7 @@ fn date(v: f64, bits: &[Bit], mac: bool) -> Option<String> {
             Bit::Sign('s', n) => out += &two(second % 60, *n),
             Bit::Sign('A', _) => out += if hour < 12 { "AM" } else { "PM" },
             Bit::Sign('.', _) if tenth && matches!(bits.get(i + 1), Some(Bit::Sign('0', _))) => out += &format!(",{part}"),
-            Bit::Sign('0', _) => {}
+            Bit::Sign('0', _) | Bit::When(..) => {}
             Bit::Sign(c, _) => out.push(*c),
         }
     }

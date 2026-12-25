@@ -329,6 +329,52 @@ fn excel_cells_stand_where_they_are() {
 }
 
 #[test]
+fn a_formula_whose_result_is_empty_shows_nothing() {
+    let s = r#"<sheetData><row r="1"><c r="A1" t="str"><f>IF(B1=0,"",B1)</f><v></v></c><c r="B1"><f>SUM(C1)</f><v></v></c><c r="C1" t="str"><f>""</f></c><c r="D1"><v>1</v></c></row></sheetData>"#;
+    assert_eq!(read_lines(xlsx("", &[("a", "", s.into())], "")), ["## a", "H0||A|B|C|D", "0|1»||=SUM(C1)+1||1»"]);
+}
+
+#[test]
+fn a_sheet_without_a_table_says_why() {
+    let why = |s: &str| read_lines(xlsx("", &[("a", "", s.into())], STRINGS))[1..].to_vec();
+    assert_eq!(why("<sheetData/>"), ["! List je prázdný."]);
+    assert_eq!(why("<sheetData/><drawing r:id=\"rId1\"/>"), ["! V listu je jen graf nebo obrázek."]);
+    assert_eq!(why(r#"<sheetData><row r="1"><c r="AF1"><v>1</v></c></row></sheetData>"#), ["! V prvních 30 sloupcích nic není, list pokračuje."]);
+    assert_eq!(why(r#"<sheetData><row r="1" hidden="1"><c r="A1"><v>1</v></c></row></sheetData>"#), ["! Obsah listu je skrytý."]);
+    assert_eq!(why(r#"<sheetData><row r="1" hidden="1"/></sheetData>"#), ["! List je prázdný."]);
+    assert_eq!(why(r#"<cols><col min="1" max="2" hidden="1"/></cols><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>"#), ["! Obsah listu je skrytý."]);
+    let why = |s: &str| read_lines(odf("", &format!("<office:spreadsheet><table:table table:name=\"a\">{s}</table:table></office:spreadsheet>")))[1..].to_vec();
+    let cell = "<table:table-cell><text:p>x</text:p></table:table-cell>";
+    assert_eq!(why("<table:table-row/>"), ["! List je prázdný."]);
+    assert_eq!(why("<table:shapes><draw:frame/></table:shapes><table:table-row/>"), ["! V listu je jen graf nebo obrázek."]);
+    assert_eq!(why(&format!("<table:table-row table:visibility=\"collapse\">{cell}</table:table-row>")), ["! Obsah listu je skrytý."]);
+    assert_eq!(why(&format!("<table:table-column table:visibility=\"collapse\"/><table:table-row>{cell}</table:table-row>")), ["! Obsah listu je skrytý."]);
+    assert_eq!(why(&format!("<table:table-row><table:table-cell table:number-columns-repeated=\"40\"/>{cell}</table:table-row>")), ["! V prvních 30 sloupcích nic není, list pokračuje."]);
+}
+
+/// A text that could not be found shows that there is one.
+#[test]
+fn strings_that_are_out_of_reach_leave_a_sign() {
+    let s = r#"<sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1"><v>7</v></c><c r="D1" t="s"><v>2</v></c></row></sheetData>"#;
+    // The part ends within the second string.
+    let long = format!("<sst><si><t>první</t></si><si><t>{}</t></si><si><t>třetí</t></si></sst>", "a ".repeat(sheet::STRINGS / 2));
+    let v = read_lines(xlsx("", &[("a", "", s.into())], &long));
+    assert!(v[2].starts_with("0|1»|první|a a ") && v[2].ends_with("|7»|…"), "{}", v[2]);
+    assert_eq!(v[3], format!("! {MORE}"));
+    // Not there at all, or damaged.
+    let b = xlsx("", &[("a", "", s.into())], STRINGS);
+    let mut gone = b.clone();
+    for at in b.windows(20).enumerate().filter(|w| w.1 == b"xl/sharedStrings.xml").map(|w| w.0).collect::<Vec<_>>() {
+        gone[at] = b'y';
+    }
+    assert_eq!(read_lines(gone)[2], "0|1»|…|…|7»|…");
+    let at = b.windows(20).position(|w| w == b"xl/sharedStrings.xml").unwrap();
+    let mut bad = b;
+    bad[at + 20..at + 40].fill(0xFF);
+    assert_eq!(read_lines(bad)[2], "0|1»|…|…|7»|…");
+}
+
+#[test]
 fn excel_numbers_look_as_their_format_says() {
     let n = |v: f64, code: &str| sheet::shown(v, code, false).replace('\u{a0}', " ");
     let table: &[(f64, &str, &str)] = &[
@@ -358,6 +404,24 @@ fn excel_numbers_look_as_their_format_says() {
         (3.25, "# ?/?", "3,25"),
         (3.0, "General\" ks\"", "3 ks"),
         (5.0, ";;;", ""),
+        // Bookkeeping: zero is a dash.
+        (0.0, "_-* #,##0.00\\ \"Kč\"_-;\\-* #,##0.00\\ \"Kč\"_-;_-* \"-\"??\\ \"Kč\"_-;_-@_-", "- Kč"),
+        (0.0, "_-* #,##0.00_-;\\-* #,##0.00_-;_-* \"-\"??_-;_-@_-", "-"),
+        (0.0, "0;-0;\"nic\"#", "nic"),
+        (0.0, "?", "0"),
+        // Sections with conditions of their own.
+        (500.0, "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"k\";0", "500"),
+        (5000.0, "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"k\";0", "5,0k"),
+        (5e6, "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"k\";0", "5,0M"),
+        (-5.0, "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"k\";0", "-5"),
+        (1.0, "[=1]0\" den\";[<5]0\" dny\";0\" dnů\"", "1 den"),
+        (3.0, "[=1]0\" den\";[<5]0\" dny\";0\" dnů\"", "3 dny"),
+        (7.0, "[=1]0\" den\";[<5]0\" dny\";0\" dnů\"", "7 dnů"),
+        (0.25, "[<1]0.00;0", "0,25"),
+        (12.0, "[<1]0.00;0", "12"),
+        (-3.0, "[Red][<0]0\" dluh\";[Blue]0", "3 dluh"),
+        (50.0, "[>100]\"velké\";[<=10]\"malé\"", "50"),
+        (420777123456.0, "[<=9999999]###\\ ##\\ ##;##\\ ##\\ ##\\ ##", "420777 12 34 56"),
         (0.0, "0;-0;;@", ""),
         (1.0, "d.m.yyyy", "1.1.1900"),
         (59.0, "d.m.yyyy", "28.2.1900"),
