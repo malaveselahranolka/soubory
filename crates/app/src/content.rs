@@ -14,8 +14,13 @@ use std::{
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
+    time::Duration,
 };
-use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*, System::SystemServices::FILE_SUPPORTS_OPEN_BY_FILE_ID};
+use windows::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::*,
+    System::{SystemInformation::GetSystemTimeAsFileTime, SystemServices::FILE_SUPPORTS_OPEN_BY_FILE_ID},
+};
 use windows::core::PCWSTR;
 
 /// What an open file is known by. Two readings that are equal, `id` and `changed` included: nobody
@@ -29,7 +34,7 @@ pub struct Facts {
     pub size: u64,
     pub written: u64,
     /// The last change of anything in it. Unlike `written` no program sets it back. None where the
-    /// volume does not keep it.
+    /// volume does not keep it, and for a file that somebody goes on writing to.
     pub changed: Option<u64>,
     /// How many names it has.
     pub links: u32,
@@ -43,6 +48,12 @@ impl Facts {
     /// Whether an equal reading later proves that nothing was written. Otherwise only the bytes do.
     pub fn sure(&self) -> bool {
         self.id.is_some() && self.changed.is_some()
+    }
+
+    /// The clock that gives files their times has not moved since the last change.
+    fn just_changed(&self) -> bool {
+        let now = unsafe { GetSystemTimeAsFileTime() };
+        self.changed.is_some_and(|c| c >= (now.dwHighDateTime as u64) << 32 | now.dwLowDateTime as u64)
     }
 
     fn and_attrs(f: &File) -> Result<(Facts, u32)> {
@@ -117,7 +128,19 @@ pub fn open_sharing(p: &Path, share: FILE_SHARE_MODE) -> std::result::Result<Ope
     // The folder's list says what the file is without opening it, which alone could fetch it.
     refuse(listed_attrs(&p)?)?;
     let file = std::fs::OpenOptions::new().read(true).share_mode(share.0).custom_flags((FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_NO_RECALL).0).open(&p)?;
-    let (facts, attrs) = Facts::and_attrs(&file)?;
+    let (mut facts, mut attrs) = Facts::and_attrs(&file)?;
+    // Windows' clock goes in steps of some 16 ms, and two writes in one step have the same time. So the
+    // step of the last change has to be over before the first byte is read: the next write shows then.
+    for _ in 0..3 {
+        if !facts.just_changed() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+        (facts, attrs) = Facts::and_attrs(&file)?;
+    }
+    if facts.just_changed() {
+        facts.changed = None;
+    }
     // It may have gone online in between.
     refuse(attrs)?;
     Ok(Opened { file, facts })
@@ -260,7 +283,7 @@ fn fill(f: &File, buf: &mut [u8], off: u64) -> Result<usize> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::{cell::Cell, fs, io::Write, time::SystemTime};
+    use std::{cell::Cell, fs, io::Write};
 
     thread_local! {
         /// Files have no number and no time of change, as on FAT (on this thread).
@@ -378,16 +401,17 @@ pub mod tests {
         let before = open(&p).unwrap().facts;
         assert!(before.sure(), "the temp folder is on NTFS");
         assert_eq!(open(&p).unwrap().facts, before, "reading changes nothing");
-        // Windows' clock goes in steps: the change has to come in a later one.
-        let at = fs::metadata(&p).unwrap().modified().unwrap();
-        while SystemTime::now() <= at + std::time::Duration::from_millis(1) {
-            std::thread::yield_now();
+        // Also when all of it comes within one step of Windows' clock.
+        for _ in 0..50 {
+            fs::write(&p, b"abc").unwrap();
+            let before = open(&p).unwrap().facts;
+            let at = fs::metadata(&p).unwrap().modified().unwrap();
+            fs::write(&p, b"xyz").unwrap();
+            fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(at).unwrap();
+            let after = open(&p).unwrap().facts;
+            assert_eq!((after.size, after.written, after.id), (before.size, before.written, before.id));
+            assert_ne!(after, before);
         }
-        fs::write(&p, b"xyz").unwrap();
-        fs::OpenOptions::new().write(true).open(&p).unwrap().set_modified(at).unwrap();
-        let after = open(&p).unwrap().facts;
-        assert_eq!((after.size, after.written, after.id), (before.size, before.written, before.id));
-        assert_ne!(after, before);
         assert!(!Facts { changed: None, ..before.clone() }.sure() && !Facts { id: None, ..before }.sure());
     }
 
