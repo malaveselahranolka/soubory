@@ -7,7 +7,7 @@ use crate::gfx::{Align, Canvas, Dress, Font};
 use crate::highlight::Class;
 use crate::theme::{Color, Mode, Theme};
 use std::ops::Range;
-use windows::Win32::Graphics::DirectWrite::{DWRITE_HIT_TEST_METRICS, IDWriteTextLayout};
+use windows::Win32::Graphics::DirectWrite::{DWRITE_HIT_TEST_METRICS, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, IDWriteTextLayout};
 
 /// What a reader made of a file.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -18,6 +18,8 @@ pub struct Doc {
     /// Addresses of the links ([`Style::Link`]), each place in the text with a number of its own,
     /// in reading order. Only http, https and mailto.
     pub links: Vec<String>,
+    /// Its tables are sheets that begin at the right: that is where they are shown from.
+    pub from_right: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,11 +47,19 @@ pub struct Para {
     pub quote: u8,
     /// In a table: how many of the next columns it reaches over. Their own cells are empty.
     pub over: u8,
+    /// Read from right to left. None: its first letter that has a direction tells.
+    pub rtl: Option<bool>,
 }
 
 impl Para {
     pub fn new(look: Look, text: impl Into<String>) -> Para {
         Para { text: text.into(), look, ..Default::default() }
+    }
+
+    fn from_right(&self) -> bool {
+        // Hebrew, Arabic and the scripts beside them, and the invisible marks of a direction.
+        let right = |c: char| matches!(c, '\u{590}'..='\u{8FF}' | '\u{200F}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFE}' | '\u{10800}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}');
+        self.rtl.unwrap_or_else(|| self.text.chars().find(|&c| c.is_alphabetic() || matches!(c, '\u{200E}' | '\u{200F}')).is_some_and(right))
     }
 }
 
@@ -84,7 +94,7 @@ pub struct Row {
     pub table: u16,
     pub cells: Vec<Para>,
     pub head: bool,
-    /// Right-aligned cells, a bit for each.
+    /// Cells whose text stands at the end of its line, a bit for each.
     pub right: u64,
 }
 
@@ -301,6 +311,10 @@ fn one_table(a: Option<&Piece>, b: &Row) -> bool {
 impl Flow {
     /// Shows `doc`. The place stays: it may be the same file, changed on the disk.
     pub fn set(&mut self, doc: Doc) {
+        if doc.from_right && self.laid.is_empty() {
+            // As far as there is something.
+            self.x = 1e6;
+        }
         self.laid = doc.pieces.iter().map(|_| Laid::default()).collect();
         self.least = doc.tables.iter().map(|t| vec![0.0; if t.fit { t.widths.len() } else { 0 }]).collect();
         for p in &doc.pieces {
@@ -476,7 +490,7 @@ impl Flow {
         let Some(t) = self.doc.tables.get(k as usize) else { return Vec::new() };
         let sum: f32 = t.widths.iter().sum::<f32>().max(0.01);
         let col = self.column();
-        let (x, w) = if t.fit { (col.x, col.w) } else if sum <= self.view.w { (col.x, sum) } else { (self.view.x - self.x, sum) };
+        let (x, w) = if t.fit { (col.x, col.w) } else if sum <= self.view.w { (if self.doc.from_right { col.x + col.w - sum } else { col.x }, sum) } else { (self.view.x - self.x, sum) };
         let mut at = x;
         let mut v = vec![x];
         let wide = if t.fit { shared(&t.widths, &self.least[k as usize], w) } else { t.widths.iter().map(|share| share / sum * w).collect() };
@@ -529,13 +543,16 @@ impl Flow {
         match &pieces[i] {
             Piece::Text(p) if p.look == Look::Mono => {
                 // A block of blank lines or an empty one is still a line high.
-                let (set, h) = dress(c, t, if p.text.is_empty() { " " } else { &p.text }, &p.spans, Font::Mono, Align::Start, false, self.view.w, (0.0, 0.0));
+                let (set, h) = dress(c, t, if p.text.is_empty() { " " } else { &p.text }, &p.spans, Font::Mono, Align::Start, false, false, self.view.w, (0.0, 0.0));
                 (set.into_iter().collect(), h)
             }
             // Only parts what would be one: two blocks of code in a row.
             Piece::Text(p) if p.look == Look::Note && p.text.is_empty() => (Vec::new(), 0.0),
             Piece::Text(p) => {
-                let inset = p.quote as f32 * 16.0 + p.level as f32 * STEP_IN;
+                let quote = p.quote as f32 * 16.0;
+                let inset = quote + p.level as f32 * STEP_IN;
+                // Code is read from the left even when it begins with a Hebrew word.
+                let rtl = p.look != Look::Code && p.from_right();
                 let narrow = col.w < 400.0;
                 let (font, above, below) = match p.look {
                     Look::H1 => (Font::Label(if narrow { 20 } else { 26 }), 20.0, 10.0),
@@ -548,12 +565,13 @@ impl Flow {
                 };
                 let above = if before.is_none() && p.look != Look::Code { 0.0 } else { above };
                 let pad = if p.look == Look::Code { 12.0 } else { 0.0 };
-                let (set, h) = dress(c, t, if p.text.is_empty() { " " } else { &p.text }, &p.spans, font, Align::Start, false, (col.w - inset - 2.0 * pad).max(40.0), (inset + pad, above));
+                let (set, h) = dress(c, t, if p.text.is_empty() { " " } else { &p.text }, &p.spans, font, Align::Start, false, rtl, (col.w - inset - 2.0 * pad).max(40.0), (if rtl { quote } else { inset } + pad, above));
                 let mut v: Vec<Set> = set.into_iter().collect();
                 if !p.mark.is_empty() {
                     // A long one („100.“) may stand out into the margin.
                     let w = (inset - 6.0).max(12.0) + 12.0;
-                    v.extend(dress(c, t, &p.mark, &[], font, Align::End, true, w, (-12.0, above)).0);
+                    let x = if rtl { quote + col.w + 12.0 - w } else { -12.0 };
+                    v.extend(dress(c, t, &p.mark, &[], font, Align::End, true, rtl, w, (x, above)).0);
                 }
                 // Items of one list stand closer than paragraphs.
                 let list = |q: Option<&Piece>| matches!(q, Some(Piece::Text(q)) if q.level > 0 && !q.mark.is_empty());
@@ -573,8 +591,10 @@ impl Flow {
                         (false, true) => Font::Body,
                         _ => Font::Small,
                     };
-                    let align = if r.right >> k.min(63) & 1 == 1 { Align::End } else if r.head && !fit { Align::Center } else { Align::Start };
-                    let (set, h) = dress(c, t, &p.text, &p.spans, font, align, !fit, (w - 2.0 * CELL.0).max(8.0), (x + CELL.0, if fit { CELL.1 } else { 4.0 }));
+                    let rtl = p.from_right();
+                    // The numbers of a sheet stand at the right whatever is written around them.
+                    let align = if r.right >> k.min(63) & 1 == 1 { if rtl && !fit { Align::Start } else { Align::End } } else if r.head && !fit { Align::Center } else { Align::Start };
+                    let (set, h) = dress(c, t, &p.text, &p.spans, font, align, !fit, rtl, (w - 2.0 * CELL.0).max(8.0), (x + CELL.0, if fit { CELL.1 } else { 4.0 }));
                     high = high.max(h);
                     v.extend(set);
                 }
@@ -853,9 +873,9 @@ impl Flow {
     }
 }
 
-/// A text set at `at`, with its height.
+/// A text set at `at`, with its height. `rtl`: it starts at the right.
 #[allow(clippy::too_many_arguments)]
-fn dress(c: &Canvas, t: &Theme, text: &str, spans: &[(Range<usize>, Style)], font: Font, align: Align, one: bool, width: f32, at: (f32, f32)) -> (Option<Set>, f32) {
+fn dress(c: &Canvas, t: &Theme, text: &str, spans: &[(Range<usize>, Style)], font: Font, align: Align, one: bool, rtl: bool, width: f32, at: (f32, f32)) -> (Option<Set>, f32) {
     let spans = in_utf16(text, spans);
     let hc = t.mode == Mode::HighContrast;
     let mut parts = Vec::new();
@@ -885,6 +905,9 @@ fn dress(c: &Canvas, t: &Theme, text: &str, spans: &[(Range<usize>, Style)], fon
         }
     }
     let made = c.g.dressed_layout(text, font, align, one, width, &parts);
+    if let Some(m) = made.as_ref().filter(|_| rtl) {
+        let _ = unsafe { m.0.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT) };
+    }
     let h = made.as_ref().map_or(0.0, |m| m.1);
     let of = |f: &dyn Fn(&Style) -> bool| spans.iter().filter(|s| f(&s.1)).cloned().collect::<Vec<_>>();
     let links = of(&|s| matches!(s, Style::Link(_))).into_iter().map(|(r, s)| (if let Style::Link(n) = s { n } else { 0 }, r)).collect();
@@ -1043,6 +1066,45 @@ mod tests {
         f.set(Doc::default());
         s.draw(&mut f, 900.0, 400.0);
         assert_eq!(f.shown(), 0..0);
+    }
+
+    /// Where a text begins, by what the document says or its first letter; the mark of an item goes
+    /// with it, code and plain text do not.
+    #[test]
+    fn hebrew_and_arabic_begin_at_the_right() {
+        let s = Stage::new("rtl");
+        let (he, cs) = ("שלום, Praha 2026.", "Praha שלום.");
+        let p = |text: &str, rtl| Para { rtl, ..Para::new(Look::Body, text) };
+        let all = [(p(he, None), true), (p(cs, None), false), (p("12. مرحبا", None), true), (p("\u{200F}Praha", None), true), (p(cs, Some(true)), true), (p(he, Some(false)), false), (p("2026", None), false), (Para::new(Look::Code, he), false), (Para::new(Look::H1, he), true)];
+        let mut f = Flow::default();
+        let item = Para { mark: "1.".into(), level: 1, ..p(he, None) };
+        let row = Row { cells: vec![p(he, None), p(cs, None), p(he, None)], right: 0b100, ..Default::default() };
+        f.set(Doc { pieces: all.iter().map(|a| Piece::Text(a.0.clone())).chain([Piece::Text(item), Piece::Row(row)]).collect(), tables: vec![Table { widths: vec![1.0; 3], fit: true }], ..Default::default() });
+        s.draw(&mut f, 900.0, 900.0);
+        // Left and right end of what was set, within the column.
+        let ends = |set: &Set| {
+            let r = set.rects(&(0..1000));
+            (set.at.0 + r.iter().map(|r| r.x).fold(f32::MAX, f32::min), set.at.0 + r.iter().map(|r| r.x + r.w).fold(0.0, f32::max))
+        };
+        let w = f.column().w;
+        for (i, (p, right)) in all.iter().enumerate() {
+            let (from, to) = ends(&f.laid[i].made[0]);
+            assert!(if *right { to > w - 13.0 && from > 100.0 } else { from < 13.0 && to < w - 100.0 }, "{p:?}: {from} {to} of {w}");
+        }
+        let (text, mark) = (ends(&f.laid[all.len()].made[0]), ends(&f.laid[all.len()].made[1]));
+        assert!(text.1 <= w - STEP_IN + 1.0 && mark.0 > text.1 && mark.0 < text.1 + 12.0 && mark.1 <= w + 1.0, "{text:?} {mark:?}");
+        let cells: Vec<(f32, f32)> = f.laid[all.len() + 1].made.iter().map(ends).collect();
+        assert!(cells[0].1 > w / 3.0 - 20.0 && cells[1].0 < w / 3.0 + 20.0 && cells[2].0 < w / 1.5 + 20.0, "{cells:?} of {w}");
+        // A plain text is read as an editor shows it.
+        let mut f = Flow::default();
+        f.set(text(he));
+        s.draw(&mut f, 900.0, 900.0);
+        assert!(ends(&f.laid[0].made[0]).0 < 1.0);
+        // A sheet that begins at the right is shown from there.
+        let mut f = Flow::default();
+        f.set(Doc { pieces: vec![Piece::Row(Row { cells: vec![p("a", None); 9], ..Default::default() })], tables: vec![Table { widths: vec![200.0; 9], fit: false }], from_right: true, ..Default::default() });
+        s.draw(&mut f, 900.0, 300.0);
+        assert_eq!(f.across(), (1800.0 - 876.0, 1800.0, 876.0));
     }
 
     /// Every kind of piece, a view at a time: each comes into view, only what is seen is laid out,

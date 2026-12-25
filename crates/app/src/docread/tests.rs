@@ -742,6 +742,42 @@ fn open_slides_and_what_is_locked() {
 
 // ---- all kinds -----------------------------------------------------------------------------------
 
+/// Hebrew and Arabic documents say which way they are read. A table or a sheet has its first column
+/// at the right then.
+#[test]
+fn documents_that_are_read_from_the_right() {
+    let rtl = |d: &Doc| d.pieces.iter().map(|p| if let Piece::Text(p) = p { p.rtl } else { None }).collect::<Vec<_>>();
+    let para = |props: &str| format!("<w:p><w:pPr>{props}</w:pPr><w:r><w:t>שלום</w:t></w:r></w:p>");
+    let cell = |more: &str, t: &str| format!("<w:tc><w:tcPr>{more}</w:tcPr>{}</w:tc>", p("", None, t));
+    let table = |props: &str| format!(r#"<w:tbl><w:tblPr>{props}</w:tblPr><w:tblGrid><w:gridCol w:w="100"/><w:gridCol w:w="200"/><w:gridCol w:w="300"/></w:tblGrid><w:tr>{}{}</w:tr><w:tr>{}{}{}</w:tr></w:tbl>"#, cell("", "a"), cell(r#"<w:gridSpan w:val="2"/>"#, "b"), cell("", "x"), cell("", "y"), cell("", "z"));
+    let body = [para("<w:bidi/>"), para(""), para(r#"<w:bidi w:val="0"/>"#), para(r#"<w:pStyle w:val="Ivrit"/>"#), para(r#"<w:pStyle w:val="Ivrit"/><w:bidi w:val="0"/>"#), table("<w:bidiVisual/>"), table("")];
+    let text = format!("<w:document><w:body>{}</w:body></w:document>", body.concat());
+    let styles = r#"<w:styles><w:style w:type="paragraph" w:styleId="Z"><w:pPr><w:bidi/></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Ivrit"><w:basedOn w:val="Z"/></w:style></w:styles>"#;
+    let d = open(package(&[("_rels/.rels", &rels(&[("rId1", "officeDocument", "word/document.xml")])), ("word/document.xml", &text), ("word/_rels/document.xml.rels", &rels(&[("rId1", "styles", "styles.xml")])), ("word/styles.xml", styles)])).unwrap();
+    assert_eq!(rtl(&d)[..5], [Some(true), None, Some(false), Some(true), Some(false)]);
+    assert_eq!(lines(&d)[5..], ["0|b+1||a", "0|z|y|x", "1|a|b+1|", "1|x|y|z"]);
+    assert_eq!((&d.tables[0].widths[..], &d.tables[1].widths[..]), (&[300.0, 200.0, 100.0][..], &[100.0, 200.0, 300.0][..]));
+    // PowerPoint says the side of the page, the others the end of a line.
+    let a = |props: &str| format!("<a:p><a:pPr {props}/><a:r><a:t>שלום</a:t></a:r></a:p>");
+    let tc = |props: &str| format!("<a:tc><a:txBody>{}</a:txBody></a:tc>", a(props));
+    let slide = shape("", &(a(r#"algn="r" rtl="1""#) + &a(r#"rtl="0""#) + &a(""))) + &format!(r#"<a:tbl><a:tblPr rtl="1"/><a:tr>{}{}{}</a:tr></a:tbl>"#, tc(r#"algn="r" rtl="1""#), tc(r#"algn="l" rtl="1""#), tc(r#"algn="r""#));
+    let d = open(pptx(&[("", slide)])).unwrap();
+    assert_eq!(rtl(&d)[1..4], [Some(true), Some(false), None]);
+    assert!(matches!(d.pieces.last(), Some(Piece::Row(r)) if r.right == 0b011), "{:?}", d.pieces.last());
+    let auto = r#"<style:style style:name="P9" style:family="paragraph"><style:paragraph-properties fo:text-align="end" style:writing-mode="rl-tb"/></style:style><style:style style:name="P8" style:family="paragraph"><style:paragraph-properties style:writing-mode="page"/></style:style><style:style style:name="T1" style:family="table"><style:table-properties table:display="true" style:writing-mode="rl-tb"/></style:style>"#;
+    let row = "<table:table-row><table:table-cell><text:p>a</text:p></table:table-cell><table:table-cell office:value-type=\"float\"><text:p>5</text:p></table:table-cell></table:table-row>";
+    let d = open(odf(auto, &format!(r#"<office:text><text:p text:style-name="P9">שלום</text:p><text:p text:style-name="P8">שלום</text:p><table:table table:style-name="T1">{row}</table:table></office:text>"#))).unwrap();
+    assert_eq!((&rtl(&d)[..2], &lines(&d)[2]), (&[Some(true), None][..], &"0|5|a".to_string()));
+    // Sheets with their numbers; the text goes on over what is empty beside it.
+    let want = ["H0|B|A|", "0|5»|a»|1»"];
+    let d = open(odf(auto, &format!(r#"<office:spreadsheet><table:table table:name="a" table:style-name="T1">{row}</table:table></office:spreadsheet>"#))).unwrap();
+    assert_eq!((&lines(&d)[1..], d.from_right), (&want.map(String::from)[..], true));
+    let sheet = |view: &str| format!(r#"<sheetViews><sheetView{view} workbookViewId="0"/></sheetViews><sheetData><row r="1"><c r="A1" t="str"><v>a</v></c><c r="B1"><v>5</v></c></row></sheetData>"#);
+    let d = open(xlsx("", &[("a", "", sheet(r#" rightToLeft="1""#)), ("b", "", sheet(""))], "")).unwrap();
+    assert_eq!((&lines(&d)[1..3], &lines(&d)[4..], d.from_right), (&want.map(String::from)[..], &["H1||A|B", "1|1»|a|5»"].map(String::from)[..], true));
+    assert_eq!(d.tables[0].widths.iter().rev().collect::<Vec<_>>(), d.tables[1].widths.iter().collect::<Vec<_>>());
+}
+
 /// A file of the old format with these names in its directory, four to a sector: the head, the table
 /// of sectors, then the directory with something else between its parts.
 pub fn old_file(names: &[&str]) -> Vec<u8> {

@@ -26,6 +26,8 @@ pub(super) struct Sheet {
     pub joined: HashMap<(usize, usize), usize>,
     pub more_rows: bool,
     pub more_cols: bool,
+    /// Its first column is at the right.
+    pub rtl: bool,
     /// Something is there that a table does not show.
     pub folded: bool,
     pub drawing: bool,
@@ -148,13 +150,20 @@ impl Sheet {
         }
         let table = doc.tables.len() as u16;
         let first = need(&before.to_string()).max(36.0);
-        doc.tables.push(Table { widths: std::iter::once(first).chain(widths).collect(), fit: false });
+        let mut widths: Vec<f32> = std::iter::once(first).chain(widths).collect();
+        if self.rtl {
+            widths.reverse();
+        }
+        doc.from_right |= self.rtl && doc.tables.is_empty();
+        doc.tables.push(Table { widths, fit: false });
         let mut row = |name: String, mut cells: Vec<Para>, right, head| {
             cells.insert(0, Para { text: name, ..Default::default() });
-            doc.pieces.push(Piece::Row(Row { table, cells, head, right }));
+            let row = Row { table, cells, head, right };
+            doc.pieces.push(Piece::Row(if self.rtl { mirrored(row) } else { row }));
         };
         row(String::new(), cols.iter().map(|&c| Para { text: letters(c), ..Default::default() }).collect(), 0, true);
-        lines.into_iter().for_each(|(n, cells, right)| row(n.to_string(), cells, right | 1, false));
+        // (Where columns begin at the right, so do the texts in them.)
+        lines.into_iter().for_each(|(n, cells, right)| row(n.to_string(), cells, if self.rtl { u64::MAX } else { right | 1 }, false));
         let more = match (self.more_rows, self.more_cols) {
             (true, true) => format!("prvních {ROWS} řádků a {COLS} sloupců"),
             (true, false) => format!("prvních {ROWS} řádků"),
@@ -344,6 +353,7 @@ fn cells(text: &str, f: &Formats, s: &mut Sheet, stop: &Stop) {
     while let Some(e) = x.next() {
         match e {
             Event::Open("drawing") => s.drawing = true,
+            Event::Open("sheetView") => s.rtl = x.attr("rightToLeft").is_some() && x.on("rightToLeft"),
             Event::Open("sheetFormatPr") => s.usual = x.num("defaultColWidth").map_or(64.0, pixels),
             Event::Open("col") => {
                 let Some(from) = x.num::<usize>("min").and_then(|c| c.checked_sub(1)) else { continue };

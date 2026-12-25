@@ -11,6 +11,8 @@ struct Named {
     bold: Option<bool>,
     italic: Option<bool>,
     right: Option<bool>,
+    /// A paragraph, or the columns of a table.
+    rtl: Option<bool>,
     /// A sheet or a slide that is not shown, letters that are not.
     hidden: bool,
     /// Of a column, in pixels.
@@ -119,13 +121,18 @@ impl Odf<'_> {
                 let family = x.attr("family").unwrap_or_default();
                 let mut s = Named { parent: x.attr("parent-style-name").map(|p| format!("{family}/{p}")), ..Default::default() };
                 while let Some(e) = x.within(d) {
+                    if let Event::Open("paragraph-properties" | "table-properties") = e {
+                        // („page“ says nothing.)
+                        s.rtl = x.attr("writing-mode").and_then(|w| if w.starts_with("rl") { Some(true) } else { w.starts_with("lr").then_some(false) });
+                    }
                     match e {
                         Event::Open("text-properties") => {
                             s.bold = x.attr("font-weight").map(|w| w == "bold" || w.parse::<u32>().is_ok_and(|n| n >= 600));
                             s.italic = x.attr("font-style").map(|w| w != "normal");
                             s.hidden |= x.attr("display").as_deref() == Some("none");
                         }
-                        Event::Open("paragraph-properties") => s.right = x.attr("text-align").map(|a| matches!(a.as_str(), "end" | "right")),
+                        // The end of its lines.
+                        Event::Open("paragraph-properties") => s.right = x.attr("text-align").map(|a| a == "end" || a == if s.rtl == Some(true) { "left" } else { "right" }),
                         Event::Open("table-properties") => s.hidden = x.attr("display").as_deref() == Some("false"),
                         Event::Open("drawing-page-properties") => s.hidden = x.attr("visibility").as_deref() == Some("hidden"),
                         Event::Open("table-column-properties") => s.width = x.attr("column-width").map_or(0.0, |w| pixels(&w)),
@@ -248,6 +255,7 @@ impl Odf<'_> {
         let numbered = !(x.attr("is-list-header").is_some() && x.on("is-list-header"));
         let title = self.chain("paragraph", style.clone()).any(|s| s.0 == "paragraph/Title");
         let right = self.chain("paragraph", style.clone()).find_map(|s| s.1.right).unwrap_or(false);
+        let rtl = self.chain("paragraph", style.clone()).find_map(|s| s.1.rtl);
         let by = self.dress("paragraph", style);
         let hidden = by.2;
         // Where a stretch with a style of its own began, and what was before it.
@@ -326,7 +334,7 @@ impl Odf<'_> {
                 _ => (String::new(), 0),
             },
         };
-        put(out.pieces, line.para(head, mark, if head.is_some() { 0 } else { level }));
+        put(out.pieces, Para { rtl, ..line.para(head, mark, if head.is_some() { 0 } else { level }) });
         out.pieces.append(&mut frames);
         right
     }
@@ -337,7 +345,8 @@ impl Odf<'_> {
 
     /// A table within a text or on a slide.
     fn table(&mut self, x: &mut Xml, out: &mut Out, deep: usize) {
-        let (mut g, mut row) = (Grid::default(), Cells::default());
+        let rtl = self.chain("table", x.attr("style-name")).find_map(|s| s.1.rtl).unwrap_or(false);
+        let (mut g, mut row) = (Grid { rtl, ..Default::default() }, Cells::default());
         let (d, mut head) = (x.depth(), None);
         while let Some(e) = x.within(d) {
             if head.is_some_and(|h| h > x.depth()) {
@@ -388,11 +397,12 @@ impl Odf<'_> {
 
     /// None: a hidden one.
     fn sheet(&mut self, x: &mut Xml) -> Option<Sheet> {
-        if x.attr("style-name").is_some_and(|n| self.chain("table", Some(n)).any(|s| s.1.hidden)) {
+        if self.chain("table", x.attr("style-name")).any(|s| s.1.hidden) {
             x.skip();
             return None;
         }
-        let mut s = Sheet { name: x.attr("name").unwrap_or_default(), usual: 85.0, ..Default::default() };
+        let rtl = self.chain("table", x.attr("style-name")).find_map(|s| s.1.rtl).unwrap_or(false);
+        let mut s = Sheet { name: x.attr("name").unwrap_or_default(), usual: 85.0, rtl, ..Default::default() };
         let folded = |x: &Xml| matches!(x.attr("visibility").as_deref(), Some("collapse" | "filter"));
         let (d, mut cols, mut row) = (x.depth(), 0, 0);
         while let Some(e) = x.within(d) {

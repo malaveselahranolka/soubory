@@ -16,7 +16,8 @@ const LOOKS: [Look; 5] = [Look::Body, Look::H1, Look::H2, Look::H3, Look::Note];
 const STYLES: [Style; 2] = [Style::Bold, Style::Italic];
 
 pub fn encode(d: &Doc) -> Vec<u8> {
-    let mut b = (d.tables.len() as u32).to_le_bytes().to_vec();
+    let mut b = vec![d.from_right as u8];
+    b.extend((d.tables.len() as u32).to_le_bytes());
     for t in &d.tables {
         b.extend([t.fit as u8, t.widths.len() as u8]);
         t.widths.iter().for_each(|w| b.extend(w.to_le_bytes()));
@@ -42,7 +43,7 @@ pub fn encode(d: &Doc) -> Vec<u8> {
 }
 
 fn para(b: &mut Vec<u8>, p: &Para) {
-    b.extend([LOOKS.iter().position(|l| *l == p.look).unwrap_or(0) as u8, p.level, p.over]);
+    b.extend([LOOKS.iter().position(|l| *l == p.look).unwrap_or(0) as u8, p.level, p.over, p.rtl.map_or(2, |r| r as u8)]);
     for s in [&p.mark, &p.text] {
         b.extend((s.len() as u32).to_le_bytes());
         b.extend(s.as_bytes());
@@ -58,6 +59,7 @@ fn para(b: &mut Vec<u8>, p: &Para) {
 /// None: this is no document.
 pub fn decode(b: &[u8]) -> Option<Doc> {
     let (mut b, mut d) = (Bytes(b).within(MOST)?, Doc::default());
+    d.from_right = b.yes()?;
     let tables = b.number()?;
     if tables > TABLES {
         return None;
@@ -132,9 +134,10 @@ impl<'a> Bytes<'a> {
     }
 
     fn para(&mut self) -> Option<Para> {
-        let [look, level, over] = self.some()?;
+        let [look, level, over, rtl] = self.some()?;
+        let rtl = [Some(false), Some(true), None].get(rtl as usize)?;
         let (mark, text) = (self.text()?, self.text()?);
-        let mut p = Para { mark, text, look: *LOOKS.get(look as usize)?, level: Some(level).filter(|l| *l < 10)?, over, ..Default::default() };
+        let mut p = Para { mark, text, look: *LOOKS.get(look as usize)?, level: Some(level).filter(|l| *l < 10)?, over, rtl: *rtl, ..Default::default() };
         for _ in 0..self.number()? {
             let (from, to, style) = (self.number()?, self.number()?, *STYLES.get(self.byte()? as usize)?);
             let fits = from <= to && p.text.is_char_boundary(from) && p.text.is_char_boundary(to);
@@ -156,8 +159,8 @@ mod tests {
         let text = |s: &str| Para { text: s.into(), ..Default::default() };
         let full = Para { text: "ěšč tučně a kurzívou".into(), spans: vec![(0..6, Style::Bold), (4..4, Style::Bold), (7..12, Style::Italic), (7..23, Style::Bold)], mark: "1.1.".into(), level: 2, ..Default::default() };
         let row = |table, n: usize, head| Piece::Row(Row { table, cells: (0..n).map(|k| Para { over: k as u8, ..text(&"x".repeat(k)) }).collect(), head, right: 1 << 63 | 5 });
-        let pieces = vec![Piece::Text(Para { look: Look::H1, ..text("Nadpis") }), Piece::Text(full), row(0, 3, true), row(1, 64, false), Piece::Rule, Piece::Text(Para::new(Look::Note, "konec"))];
-        Doc { pieces, tables: vec![Table { widths: vec![0.1 + 0.2, 1e6, 0.0], fit: true }, Table { widths: vec![64.0; 64], fit: false }], ..Default::default() }
+        let pieces = vec![Piece::Text(Para { look: Look::H1, rtl: Some(true), ..text("Nadpis") }), Piece::Text(Para { rtl: Some(false), ..full }), row(0, 3, true), row(1, 64, false), Piece::Rule, Piece::Text(Para::new(Look::Note, "konec"))];
+        Doc { pieces, tables: vec![Table { widths: vec![0.1 + 0.2, 1e6, 0.0], fit: true }, Table { widths: vec![64.0; 64], fit: false }], from_right: true, ..Default::default() }
     }
 
     #[test]

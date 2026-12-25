@@ -326,6 +326,8 @@ fn put(out: &mut Vec<Piece>, mut p: Para) {
 struct Grid {
     widths: Vec<f32>,
     rows: Vec<Cells>,
+    /// Its first column is at the right.
+    rtl: bool,
 }
 
 #[derive(Default)]
@@ -372,7 +374,10 @@ impl Grid {
         let mean = if have == 0 { 1.0 } else { sum / have as f32 };
         // A column with words is never so narrow that each letter would stand alone.
         let words = |k: usize| self.rows.iter().any(|r| r.cells.get(k).is_some_and(|c| !c.is_empty()));
-        let widths = self.widths.iter().enumerate().map(|(k, &w)| if known(w) { w.min(1e6).max(if words(k) { mean / 4.0 } else { mean / 40.0 }) } else { mean }).collect();
+        let mut widths: Vec<f32> = self.widths.iter().enumerate().map(|(k, &w)| if known(w) { w.min(1e6).max(if words(k) { mean / 4.0 } else { mean / 40.0 }) } else { mean }).collect();
+        if self.rtl {
+            widths.reverse();
+        }
         tables.push(Table { widths, fit: true });
         let table = (tables.len() - 1).min(u16::MAX as usize) as u16;
         for r in self.rows {
@@ -390,10 +395,23 @@ impl Grid {
             }
             for mut cells in rows {
                 cells.iter_mut().zip(&r.over).for_each(|(c, &over)| c.over = over as u8);
-                out.push(Piece::Row(Row { table, cells, head: r.head, right: r.right }));
+                let row = Row { table, cells, head: r.head, right: r.right };
+                out.push(Piece::Row(if self.rtl { mirrored(row) } else { row }));
             }
         }
     }
+}
+
+/// The row of a table that begins at the right. A cell that reaches over others starts where they end.
+fn mirrored(r: Row) -> Row {
+    let n = r.cells.len();
+    let mut m = Row { cells: vec![Para::default(); n], right: 0, ..r };
+    for (k, p) in r.cells.into_iter().enumerate().filter(|c| !c.1.text.is_empty()) {
+        let at = n - 1 - (k + p.over as usize).min(n - 1);
+        m.right |= (r.right >> k & 1) << at;
+        m.cells[at] = p;
+    }
+    m
 }
 
 /// What stands in one cell as one paragraph.
@@ -411,6 +429,7 @@ fn flat(cell: Vec<Piece>) -> Para {
         }
         all.spans.extend(p.spans.into_iter().map(|s| (s.0.start + at..s.0.end + at, s.1)));
         all.text.push_str(&p.text);
+        all.rtl = all.rtl.or(p.rtl);
     };
     for piece in cell {
         match piece {

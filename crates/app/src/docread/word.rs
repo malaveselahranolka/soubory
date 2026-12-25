@@ -60,7 +60,11 @@ pub(super) fn table(by: &mut impl Text, x: &mut Xml, out: &mut Vec<Piece>, table
             Event::Open("tc") if lost => x.skip(),
             Event::Open(n) if gone(n) => x.skip(),
             // PowerPoint's; Word says it in the row.
-            Event::Open("tblPr") => head = x.attr("firstRow").is_some() && x.on("firstRow"),
+            Event::Open("tblPr") => {
+                head = x.attr("firstRow").is_some() && x.on("firstRow");
+                g.rtl = x.attr("rtl").is_some() && x.on("rtl");
+            }
+            Event::Open("bidiVisual") => g.rtl = x.on("val"),
             Event::Open("gridCol") if g.widths.len() < COLUMNS => g.widths.push(x.num("w").unwrap_or(0.0)),
             Event::Open("tr") => {
                 by.stop().took(1, 0);
@@ -109,6 +113,7 @@ struct Has {
     list: Option<String>,
     level: Option<usize>,
     right: bool,
+    rtl: Option<bool>,
     /// Its end is not shown: deleted, or hidden.
     gone: Option<bool>,
     run: Run,
@@ -161,6 +166,8 @@ fn properties(x: &mut Xml, has: &mut Has) {
             Event::Open("outlineLvl") => has.outline = x.num("val"),
             Event::Open("numId") => has.list = x.attr("val"),
             Event::Open("ilvl") => has.level = x.num("val"),
+            Event::Open("bidi") => has.rtl = Some(x.on("val")),
+            // (Of a text read from the right it is the left side.)
             Event::Open("jc") => has.right = matches!(x.attr("val").as_deref(), Some("right" | "end")),
             _ => {}
         }
@@ -409,7 +416,8 @@ impl Text for Word<'_> {
         let style = has.style.clone().or_else(|| self.usual.clone());
         let head = self.heading(&has, style.as_ref()).filter(|_| !line.text.trim().is_empty());
         let (mark, level) = self.item(&has, style.as_ref()).unwrap_or_default();
-        put(out, line.para(head, mark, if head.is_some() { 0 } else { level }));
+        let rtl = has.rtl.or_else(|| self.chain(style.as_ref()).find_map(|s| s.1.has.rtl));
+        put(out, Para { rtl, ..line.para(head, mark, if head.is_some() { 0 } else { level }) });
         out.append(&mut frames);
         has.right
     }
