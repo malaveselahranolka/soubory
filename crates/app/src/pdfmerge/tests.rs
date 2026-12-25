@@ -747,6 +747,39 @@ fn a_change_of_a_piece_is_seen() {
     }
 }
 
+/// What the copy cannot take along whole is refused, never left out in silence.
+#[test]
+fn nothing_gets_lost_in_silence() {
+    let root = "/Root 1 0 R";
+    let merge = |b: Vec<u8>| Pdf::open(b, GO).and_then(|mut p| Doc::new(io::sink(), 1)?.add(&mut p, 0, "a"));
+    // Keys after a pair that is none, in a page and in what it is drawn with.
+    for (i, t) in [(7, "<</Type/Page/Parent 2 0 R/Contents 12 0 R 7/Rotate 90>>"), (7, "<</Type/Page/Parent 2 0 R/Contents 12 0 R/Rotate>>"), (8, "<</Type/Font/Subtype/Type1(x)/BaseFont/Helvetica>>")] {
+        let mut b = book();
+        b[i] = text(t);
+        assert_eq!(merge(document(Kind::Table, &b, root)), Err(bad("a dictionary")), "{t}");
+    }
+    // Nothing where a dictionary could be is no mistake.
+    let mut b = rich();
+    b[5] = text("<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/A 99 0 R/Dest 99 0 R>>");
+    b[13] = text("null");
+    assert_eq!(merge(document(Kind::Table, &b, root)), Ok(true));
+    // Older tables that cannot be found.
+    let old = document(Kind::Table, &book(), root);
+    for prev in ["12.0", "9 0 R", "(x)"] {
+        let b = append(old.clone(), Kind::Table, &[(9, text("<<>>"))], &format!("{root}/Prev {prev}"));
+        assert_eq!(pages(b), Err(bad("a table")), "{prev}");
+    }
+    // Page 1 of this file is another one in the new document. A list of no files is no attachment.
+    let mut b = rich();
+    b[0] = text("<</Pages 2 0 R/Names<</EmbeddedFiles<</Names[]>>>>>>");
+    b[5] = text("<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/Dest[1/Fit]>>");
+    let b = document(Kind::Table, &b, root);
+    let (new, notes) = merged(&[("a", &b), ("b", &b)]);
+    assert_eq!(notes, [(false, true); 2]);
+    let (mut p, pages) = inside(&new);
+    assert_eq!(p.at(pages[2].as_bytes(), "Annots.0.Dest"), "");
+}
+
 fn no_step(_: usize, _: usize, _: &str) {}
 
 #[test]

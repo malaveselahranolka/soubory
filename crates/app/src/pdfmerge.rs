@@ -271,7 +271,7 @@ impl<'s> Pdf<'s> {
                 p.table.entry(n).or_insert(place);
             }
             must(p.table.len() <= OBJECTS_MAX, Unfit(LARGE, "objects"))?;
-            next = int(get(&trailer, "Prev"));
+            next = Some(get(&trailer, "Prev")).filter(|v| !v.is_empty()).map(|v| int(v).ok_or(Unfit(BAD, "a table"))).transpose()?;
             newest.get_or_insert(trailer);
         }
         // Neither the streams that objects lie in nor their lengths lie in one again.
@@ -442,8 +442,7 @@ fn unfilter(b: &[u8], row: usize, pixel: usize) -> Vec<u8> {
         for (i, v) in line[1..].iter().enumerate() {
             let (up, left) = (out[out.len() - row], if i < pixel { 0 } else { out[out.len() - pixel] });
             let corner = if i < pixel { 0 } else { out[out.len() - row - pixel] };
-            let guess = left as i32 + up as i32 - corner as i32;
-            let nearest = [left, up, corner].into_iter().min_by_key(|v| (guess - *v as i32).abs());
+            let nearest = [left, up, corner].into_iter().min_by_key(|v| (left as i32 + up as i32 - corner as i32 - *v as i32).abs());
             let add = [0, left, up, ((left as u16 + up as u16) / 2) as u8, nearest.unwrap_or(0)];
             out.push(v.wrapping_add(add.get(line[0] as usize).copied().unwrap_or(0)));
         }
@@ -527,8 +526,9 @@ impl<W: Write> Doc<W> {
     fn entries(&mut self, pdf: &mut Pdf, raw: &[u8], more: &[u8], linked: bool) -> Res<Vec<u8>> {
         pdf.burn(raw.len())?;
         let more = [b"<<", more, b">>"].concat();
-        let (instead, mut t) = (dict(&more), b"<<".to_vec());
-        for (k, v) in dict(raw) {
+        let (instead, mut t, mut l) = (dict(&more), b"<<".to_vec(), Lex(raw.strip_prefix(b"<<").unwrap_or_default(), 0));
+        while let Some(k) = Some(l.token()).filter(|k| !matches!(*k, b">>" | b"")) {
+            let v = l.value().filter(|_| k.starts_with(b"/")).ok_or(Unfit(BAD, "a dictionary"))?;
             let v = match &name(k)[..] {
                 key if instead.iter().any(|m| name(m.0) == key) => continue,
                 // Scripts, the structure and threads of the whole document.
@@ -563,7 +563,7 @@ impl<W: Write> Doc<W> {
         if v.starts_with(b"<<") {
             v = pdf.find(&v, "D")?;
         }
-        let gone = array(&v).first().and_then(|p| reference(p)).is_some_and(|p| !self.own.contains(&p));
+        let gone = array(&v).first().is_some_and(|p| !reference(p).is_some_and(|p| self.own.contains(&p)));
         Ok(if gone || v.is_empty() { b" null".to_vec() } else { self.value(&v, false) })
     }
 
@@ -631,7 +631,8 @@ impl<W: Write> Doc<W> {
             let (begin, end) = if o.1.is_some() { ("stream\n", "\nendstream") } else { ("", "") };
             self.put(n, &[&t, begin.as_bytes(), &pdf.b[data], end.as_bytes()])?;
         }
-        Ok(!get(&names, "EmbeddedFiles").is_empty() || !get(&root, "AF").is_empty())
+        let files = pdf.leaves(get(&names, "EmbeddedFiles"))?.iter().any(|l| !matches!(get(&l.1, "Names"), b"" | b"[]" | b"[ ]"));
+        Ok(files || !get(&root, "AF").is_empty())
     }
 
     fn finish(&mut self) -> Res<()> {
@@ -643,8 +644,7 @@ impl<W: Write> Doc<W> {
         self.put(1, &[form.as_bytes(), &layers])?;
         self.put(2, &[tree.as_bytes()])?;
         self.put(3, &[marks.as_bytes()])?;
-        let (at, n) = (self.at, self.places.len());
         let table: String = self.places.iter().map(|at| format!("{at:010} {} \n", if *at > 0 { "00000 n" } else { "65535 f" })).collect();
-        self.write(format!("xref\n0 {n}\n{table}trailer\n<</Size {n}/Root 1 0 R>>\nstartxref\n{at}\n%%EOF\n").as_bytes())
+        self.write(format!("xref\n0 {0}\n{table}trailer\n<</Size {0}/Root 1 0 R>>\nstartxref\n{1}\n%%EOF\n", self.places.len(), self.at).as_bytes())
     }
 }
