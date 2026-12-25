@@ -75,6 +75,8 @@ impl Problem {
 }
 
 const TICK: Duration = Duration::from_millis(250);
+/// After an error of reading the engine may just stand still. fm waits longer for a word.
+const STANDS: Duration = Duration::from_secs(3);
 
 enum In {
     Line(String),
@@ -106,6 +108,7 @@ pub fn serve() -> i32 {
             Err(RecvTimeoutError::Disconnected) => return 0,
         }
         host.tell_time();
+        host.stands();
     }
 }
 
@@ -400,6 +403,9 @@ struct Host {
     /// The position is being dragged; whether it played before.
     dragged: Option<bool>,
     told: (Instant, f64),
+    /// It knows what is in the file, and when it did something last.
+    known: bool,
+    moved: Instant,
 }
 
 impl Host {
@@ -426,6 +432,8 @@ impl Host {
             playing: false,
             dragged: None,
             told: (Instant::now(), -1.0),
+            known: false,
+            moved: Instant::now(),
         }
     }
 
@@ -437,7 +445,7 @@ impl Host {
             say(ALIVE, &[]);
             // A handle is far below what an f64 holds exactly.
             if let Err(p) = self.open(*handle as usize) {
-                problem(p, "");
+                self.refuse(p, "");
             }
             return;
         }
@@ -460,6 +468,7 @@ impl Host {
             _ => {}
         }
         let Some(e) = self.engine.clone() else { return };
+        self.moved = Instant::now();
         // What cannot be done now shows by what is told, or by the silence.
         let _ = unsafe {
             match (what, &n[..]) {
@@ -565,6 +574,7 @@ impl Host {
         let Some(e) = self.engine.clone() else { return };
         match event {
             MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => {
+                self.known = true;
                 self.meta(&e);
                 self.missing(&e);
             }
@@ -573,15 +583,20 @@ impl Host {
             MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => say(PICTURE, &[]),
             MF_MEDIA_ENGINE_EVENT_PLAYING => self.state(1),
             MF_MEDIA_ENGINE_EVENT_PAUSE => self.state(0),
-            MF_MEDIA_ENGINE_EVENT_ENDED => self.state(2),
+            MF_MEDIA_ENGINE_EVENT_ENDED => {
+                self.play = false;
+                self.state(2);
+            }
             MF_MEDIA_ENGINE_EVENT_SEEKED => {
                 let t = unsafe { e.GetCurrentTime() };
                 self.told.1 = t;
                 say(SOUGHT, &t.to_le_bytes());
             }
             MF_MEDIA_ENGINE_EVENT_ERROR => self.failed(MF_MEDIA_ENGINE_ERR(a as i32), hr),
-            _ => {}
+            // Some of these come while it stands still.
+            _ => return,
         }
+        self.moved = Instant::now();
     }
 
     fn state(&mut self, s: u8) {
@@ -659,8 +674,17 @@ impl Host {
         read().unwrap_or_default()
     }
 
+    /// What cannot be read may well be sound: it is for fm to say what is in the way.
+    fn refuse(&self, p: Problem, codec: &str) {
+        match self.file.failed() {
+            Some(n) => problem(Problem::Unread, &n.to_string()),
+            None => problem(p, codec),
+        }
+    }
+
     fn failed(&mut self, kind: MF_MEDIA_ENGINE_ERR, hr: HRESULT) {
-        let tracks = self.tracks();
+        // (Reading on may wait for a drive that is gone.)
+        let tracks = if self.file.failed().is_none() { self.tracks() } else { Vec::new() };
         let there = |k| tracks.iter().find(|t| t.kind == k);
         let (video, sound) = (there(MFMediaType_Video), there(MFMediaType_Audio));
         let p = match hr {
@@ -679,7 +703,15 @@ impl Host {
             MF_E_UNSUPPORTED_BYTESTREAM_TYPE if self.kind == "ogg" => Problem::Unknown,
             _ => Problem::Damaged,
         };
-        problem(p, if p == Problem::Codec { video.or(sound).map_or("", |t| t.codec) } else { "" });
+        self.refuse(p, if p == Problem::Codec { video.or(sound).map_or("", |t| t.codec) } else { "" });
+    }
+
+    /// Not even an error comes of some readings that fail.
+    fn stands(&mut self) {
+        if self.file.failed().is_some() && (!self.known || self.play && self.dragged.is_none()) && self.moved.elapsed() >= STANDS {
+            self.moved = Instant::now();
+            self.refuse(Problem::Damaged, "");
+        }
     }
 
     /// Only when it has moved: what stands still while it should play is for fm to notice.
@@ -687,6 +719,7 @@ impl Host {
         if let Some(e) = self.engine.as_ref().filter(|_| self.playing && self.told.0.elapsed() >= TICK) {
             let t = unsafe { e.GetCurrentTime() };
             if t != self.told.1 {
+                self.moved = Instant::now();
                 say(TIME, &t.to_le_bytes());
             }
             self.told = (Instant::now(), t);

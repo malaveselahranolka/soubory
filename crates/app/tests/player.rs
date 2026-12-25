@@ -208,6 +208,30 @@ fn a_sound_plays_pauses_moves_and_ends() {
     assert!(p.seconds(TIME) < 1.4);
 }
 
+/// fm waits for an answer to each, also where nothing changes at once.
+#[test]
+fn play_and_pause_are_always_answered() {
+    let d = Dir::new("answers");
+    let mut p = Play::open(&d.file("ticho.wav", &wav(PCM, 30)));
+    p.meta();
+    p.say("pause");
+    p.state(0);
+    p.say("play");
+    p.state(1);
+    // While the position is dragged; it goes on so when that is let go.
+    p.say("seek 5 0");
+    p.seconds(SOUGHT);
+    for (line, s) in [("pause", 0), ("play", 1), ("pause", 0)] {
+        p.say(line);
+        p.state(s);
+    }
+    p.say("seek 6 1");
+    p.seconds(SOUGHT);
+    p.say("play");
+    p.state(1);
+    while p.seconds(TIME) < 6.5 {}
+}
+
 #[test]
 fn a_video_has_a_surface_and_a_first_picture() {
     let d = Dir::new("video");

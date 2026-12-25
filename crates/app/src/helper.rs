@@ -419,7 +419,7 @@ impl Borrowed {
     /// `handle` from the request ([`Lent::handle`]).
     pub fn lend(&self, handle: usize) -> io::Result<InUse> {
         let f = ManuallyDrop::new(unsafe { File::from_raw_handle(handle as *mut _) });
-        let size = f.metadata()?.file_size();
+        let size = f.metadata().inspect_err(|e| self.0.lock().unwrap().failed = e.raw_os_error())?.file_size();
         *self.0.lock().unwrap() = Cache { file: Some(f), size, ..Default::default() };
         Ok(InUse(self.clone()))
     }

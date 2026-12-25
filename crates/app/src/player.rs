@@ -53,6 +53,7 @@ fn sentence(p: Problem, codec: &str) -> String {
         Problem::Protected => "Soubor je chráněný proti kopírování a v náhledu ho nelze přehrát.".into(),
         Problem::NoDevice => NO_DEVICE.into(),
         Problem::Silent => "Zvukové zařízení teď nelze použít.".into(),
+        // (Its number says more: see `reason`.)
         Problem::Unread => String::new(),
     }
 }
@@ -493,6 +494,10 @@ impl Player {
             host::PROBLEM => {
                 let (p, codec) = (b.first().and_then(|n| Problem::of(*n)), String::from_utf8_lossy(b.get(1..).unwrap_or_default()));
                 let p = p.unwrap_or(Problem::Damaged);
+                if p == Problem::Unread {
+                    let e = std::io::Error::from_raw_os_error(codec.parse().unwrap_or(0));
+                    return Step::Failed(reason(&self.job.path, &e));
+                }
                 // It plays on, as far as it can.
                 let on = matches!(p, Problem::CodecPicture | Problem::CodecSound) || p == Problem::NoDevice && self.meta.is_some_and(|m| m.w > 0);
                 if !on {
@@ -1034,6 +1039,8 @@ mod tests {
             (Problem::Damaged, "", 0, "Soubor nelze přehrát. Může být poškozený.".into(), false),
             (Problem::Protected, "", 0, "Soubor je chráněný proti kopírování a v náhledu ho nelze přehrát.".into(), false),
             (Problem::NoPlayer, "", 0, "Ve Windows chybí součást pro přehrávání médií (Media Feature Pack).".into(), false),
+            (Problem::Unread, "33", 9, "Soubor nelze přečíst: používá ho jiný program.".into(), false),
+            (Problem::Unread, "433", 9, "Soubor nelze přečíst: zařízení už není připojené.".into(), false),
         ] {
             assert_eq!(why("a.mp4", problem, name, size), (text, on), "{problem:?}");
         }
@@ -1110,6 +1117,9 @@ mod tests {
             assert!((0..=START).all(|_| p.tick()) && p.run.left());
             assert!(matches!(p.accept(Event(p.run.n, Said::Silent)), Step::Failed(w) if w == why), "{path}");
         }
+        // Not even when it answers after all.
+        let mut p = Player::new(preview::tests::to_play(r"U:\a.mp4", false), HWND::default(), Duration::ZERO);
+        assert!(matches!(frame(&mut p, host::PROBLEM, &[&[Problem::Unread as u8], b"1117"]), Step::Failed(w) if w == NO_DRIVE));
     }
 
     /// Turned down to nothing is silent too, and the button brings the sound back.

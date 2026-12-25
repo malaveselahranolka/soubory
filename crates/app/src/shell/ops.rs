@@ -992,6 +992,8 @@ pub fn reason(hr: HRESULT) -> String {
         32 | 33 => "používá ji jiný program".into(),
         39 | 112 => "na disku není dost místa".into(),
         53 | 67 | 1231 | 1232 => "síťové umístění není dostupné".into(),
+        // A drive that was pulled out.
+        55 | 433 | 1006 | 1167 => "zařízení už není připojené".into(),
         59 | 64 => "spojení bylo přerušeno".into(),
         80 | 183 => "položka s tímto názvem už existuje".into(),
         123 | 161 => "název obsahuje nepovolené znaky".into(),
