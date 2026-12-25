@@ -198,6 +198,12 @@ pub fn shown(app: &App) -> Set {
             room -= if full { 0.0 } else { *w };
             !full
         });
+        // Less than an ordinary list leaves the name.
+        if room + NAME < 160.0
+            && let Some(name) = v.iter_mut().find(|c| c.0 == Col::Name)
+        {
+            name.1 = room.max(0.0) + NAME;
+        }
         return v;
     }
     let mut budget = app.lay.body.w - 260.0;

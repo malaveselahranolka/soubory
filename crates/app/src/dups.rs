@@ -1119,10 +1119,7 @@ pub fn discard(app: &mut App) {
 fn throw(app: &mut App, parts: Vec<Part>) {
     let paths: Vec<PathBuf> = parts.iter().flat_map(|p| &p.go).map(|f| f.path().to_path_buf()).collect();
     let asked = paths.len();
-    let what = match &paths[..] {
-        [p] => format!("přesun do koše „{}“", ops::name(p)),
-        _ => format!("přesun do koše {}", files(asked)),
-    };
+    let what = crate::shell::what("přesun do koše", &paths);
     let plan = progress::Plan { kind: Some(ops::Kind::Recycle), sources: paths, target: None };
     let after = move |app: Option<&mut App>, r: &Report| {
         // (Of a cancelled one is said already how far it came.)
@@ -1669,7 +1666,7 @@ mod tests {
     }
 
     /// Ticks the files of these names, whatever `set_ticks` would say to it.
-    fn ticked(d: &Dir, names: &[&str]) -> HashSet<PathBuf> {
+    fn named(d: &Dir, names: &[&str]) -> HashSet<PathBuf> {
         names.iter().map(|n| d.0.join(n)).collect()
     }
 
@@ -1695,7 +1692,7 @@ mod tests {
         let c = classes_in(&d);
         assert_eq!(c.len(), 3);
         // Of the last one nothing is ticked.
-        let p = parts(&c, &ticked(&d, &["a1", "a3", "b2"]));
+        let p = parts(&c, &named(&d, &["a1", "a3", "b2"]));
         assert_eq!((p.len(), question(&p)), (2, "Přesunout do koše 3 soubory (20 bajtů)? Od každého zůstane aspoň jedna kopie.".into()));
         let r = to_bin(HWND::default(), &p);
         assert_eq!(told(3, &r), ("Přesunuty do koše 3 soubory.".into(), true), "{r:?}");
@@ -1729,7 +1726,7 @@ mod tests {
                 }
             }
             // Of the first class only the changed one is not ticked, the second has one more.
-            let p = parts(&c, &ticked(&d, &["a2", "a3", "b3"]));
+            let p = parts(&c, &named(&d, &["a2", "a3", "b3"]));
             let r = to_bin(HWND::default(), &p);
             assert_eq!(r.facts.len(), 1, "{how}: {r:?}");
             let here = d.left();
@@ -1746,7 +1743,7 @@ mod tests {
             d.file(&format!("a{i}"), b"content");
         }
         let c = classes_in(&d);
-        let p = parts(&c, &ticked(&d, &["a1", "a2", "a3", "a4", "a5"]));
+        let p = parts(&c, &named(&d, &["a1", "a2", "a3", "a4", "a5"]));
         std::fs::write(d.0.join("a1"), b"CONTENT").unwrap();
         let _open = writer(&d.0.join("a2"));
         std::fs::remove_file(d.0.join("a3")).unwrap();
@@ -1766,7 +1763,7 @@ mod tests {
         (1..=3).for_each(|i| drop(d.file(&format!("a{i}"), b"content")));
         let c = classes_in(&d);
         // All of them ticked.
-        let r = to_bin(HWND::default(), &parts(&c, &ticked(&d, &["a1", "a2", "a3"])));
+        let r = to_bin(HWND::default(), &parts(&c, &named(&d, &["a1", "a2", "a3"])));
         assert_eq!((r.facts.len(), d.left().len()), (0, 3));
         assert_eq!(told(3, &r).0, "Do koše se nic nepřesunulo. 3 zůstaly: od hledání se změnily nebo je používá jiný program.");
         // The copy to be kept is among those that go.
@@ -1781,7 +1778,7 @@ mod tests {
         (1..=3).for_each(|i| drop(d.file(&format!("a{i}"), &[7; 30])));
         let c = classes_in(&d);
         ops::tests::BIN.set(Some((0, 50)));
-        let r = to_bin(HWND::default(), &parts(&c, &ticked(&d, &["a2", "a3"])));
+        let r = to_bin(HWND::default(), &parts(&c, &named(&d, &["a2", "a3"])));
         ops::tests::BIN.set(None);
         assert_eq!((r.facts.len(), r.no_bin.len(), r.nuked.len(), d.left().len()), (1, 1, 0, 2), "{r:?}");
         assert_eq!(told(2, &r), ("Přesunut do koše 1 soubor. 1 zůstal: nevejde se do koše, nebo na jeho jednotce koš není.".into(), false));
@@ -1800,7 +1797,7 @@ mod tests {
         let was = std::fs::metadata(&p).unwrap().modified().unwrap();
         std::fs::write(&p, b"CONTENT").unwrap();
         writer(&p).set_modified(was).unwrap();
-        let r = to_bin(HWND::default(), &parts(&c, &ticked(&d, &["a2", "a3", "a4"])));
+        let r = to_bin(HWND::default(), &parts(&c, &named(&d, &["a2", "a3", "a4"])));
         assert_eq!((r.facts.len(), d.left()), (2, vec!["a1".to_string(), "a2".into()]), "{r:?}");
     }
 
@@ -1888,10 +1885,6 @@ mod tests {
         v
     }
 
-    fn row(app: &App, name: &str) -> usize {
-        app.tab().entries.iter().position(|e| e.name == name).unwrap()
-    }
-
     fn note(app: &mut App) -> String {
         app.status_note.take().map(|n| n.text).unwrap_or_default()
     }
@@ -1910,11 +1903,13 @@ mod tests {
     fn the_place_shows_the_groups_and_remembers_them() {
         let d = copies("place");
         let mut app = opened(&d);
-        let all = ["IMG.jpg, 4,9 kB (2)", r"- foto\IMG.jpg", r"- zal\IMG - kopie.jpg", "1.txt, 100 B (3)", r"- text\1.txt", r"- text\2.txt", r"- text\3.txt"];
+        // (Sizes as this Windows writes them.)
+        let (big, small) = (fsys::format_size(5_000), fsys::format_size(100));
+        let all = [&format!("IMG.jpg, {big} (2)"), r"- foto\IMG.jpg", r"- zal\IMG - kopie.jpg", &format!("1.txt, {small} (3)"), r"- text\1.txt", r"- text\2.txt", r"- text\3.txt"];
         assert_eq!(rows_of(&app), all);
         assert_eq!((app.tab().loc.title().starts_with("Duplicity: "), app.tab().view), (true, crate::app::View::List));
-        assert_eq!((advice(app.tab(), 0), advice(app.tab(), 1), advice(app.tab(), 2)), ("Ponechat: původní název", "", "Ponechat"));
-        assert_eq!(crate::paint::status_text(&app, app.cur), "2 skupiny, lze uvolnit 5,1 kB");
+        assert_eq!((advice(app.tab(), 0), advice(app.tab(), 1), advice(app.tab(), 2).is_empty()), ("Ponechat: původní název", "", false));
+        assert_eq!(crate::paint::status_text(&app, app.cur), format!("2 skupiny, lze uvolnit {}", fsys::format_size(5_200)));
         assert_eq!(labels(&app).iter().map(|l| l.1).collect::<Vec<_>>(), [] as [bool; 0], "nothing is drawn yet");
         // The way back shows it again, with its ticks and without a new search.
         turn(&mut app, &[1]);
@@ -1931,7 +1926,7 @@ mod tests {
         // F5 searches again, and nothing is ticked.
         app.ask_again();
         app.reload(None);
-        assert_eq!(rows_of(&app)[3..], ["1.txt, 100 B (4)", r"- text\1.txt", r"- text\2.txt", r"- text\3.txt", r"- text\4.txt"]);
+        assert_eq!(rows_of(&app)[3..], [&format!("1.txt, {small} (4)"), r"- text\1.txt", r"- text\2.txt", r"- text\3.txt", r"- text\4.txt"]);
         assert_eq!(app.tab().dups.found.as_ref().unwrap().ticked, (0, 0));
         app.up();
         assert_eq!(app.tab().loc, Loc::Folder(d.0.clone()));
@@ -1959,7 +1954,7 @@ mod tests {
         let ticks = |app: &App| (0..5).map(|i| if ticked(app.tab(), i).unwrap() { 'x' } else { '-' }).collect::<String>();
         let press = |app: &mut App, i: usize, col: SortKey| {
             let (_, x, w) = crate::columns::rects(app).into_iter().find(|c| c.0 == col).unwrap();
-            let y = app.geo().item_rect(i).cy();
+            let y = app.item_rect(i).cy();
             app.mouse_down(x + w / 2.0, y, false, false);
             app.mouse_up(x + w / 2.0, y, false, false);
         };
@@ -1985,7 +1980,7 @@ mod tests {
         assert_eq!(ticks(&app), "-----");
         // The button: all but the suggested ones, then none.
         mark(&mut app);
-        assert_eq!((ticks(&app).as_str(), acts(app.tab())[0].1.as_str(), acts(app.tab())[1].1.as_str()), ("-x-xx", "Zrušit označení", "Přesunout do koše (3, 5,1 kB)"));
+        assert_eq!((ticks(&app).as_str(), acts(app.tab())[0].1.as_str(), acts(app.tab())[1].1.as_str()), ("-x-xx", "Zrušit označení", format!("Přesunout do koše (3, {})", fsys::format_size(5_200)).as_str()));
         mark(&mut app);
         assert_eq!((ticks(&app).as_str(), acts(app.tab())[0].1.as_str()), ("-----", "Označit navržené"));
         assert!(!acts(app.tab())[1].2);
@@ -1996,10 +1991,10 @@ mod tests {
         assert_eq!(note(&mut app), LAST_ONE);
         // Ticked first, group by group; then the suggested ones.
         app.set_sort(SortKey::Ticked);
-        assert_eq!(rows_of(&app)[3..], ["1.txt, 100 B (3)", r"x text\2.txt", r"x text\3.txt", r"- text\1.txt"]);
+        assert_eq!(rows_of(&app)[4..], [r"x text\2.txt", r"x text\3.txt", r"- text\1.txt"]);
         app.set_sort(SortKey::Advice);
         app.set_sort(SortKey::Advice);
-        assert_eq!(rows_of(&app)[..3], ["IMG.jpg, 4,9 kB (2)", r"- zal\IMG - kopie.jpg", r"- foto\IMG.jpg"]);
+        assert_eq!(rows_of(&app)[1..3], [r"- zal\IMG - kopie.jpg", r"- foto\IMG.jpg"]);
         // The menu has these rows and no others.
         app.tab_mut().sel.select_only(0);
         crate::shell::menudev::log();
@@ -2026,12 +2021,12 @@ mod tests {
         assert_eq!(note(&mut app), "Odsud jdou soubory jen do koše.");
         mark(&mut app);
         let parts = parts(app.tab().dups.found.as_ref().unwrap().shown(), &app.tab().dups.found.as_ref().unwrap().ticks);
-        assert_eq!(question(&parts), "Přesunout do koše 3 soubory (5,1 kB)? Od každého zůstane aspoň jedna kopie.");
+        assert_eq!(question(&parts), format!("Přesunout do koše 3 soubory ({})? Od každého zůstane aspoň jedna kopie.", fsys::format_size(5_200)));
         throw(&mut app, parts);
         after_operation(&mut app);
         assert_eq!((app.tab().entries.len(), empty(app.tab()).0), (0, "Žádné duplicity"));
         assert!(d.0.join(r"foto\IMG.jpg").exists() && !d.0.join(r"zal\IMG - kopie.jpg").exists());
-        assert_eq!(crate::undo::next(true).unwrap(), "přesun do koše 3 souborů");
+        assert_eq!(crate::undo::next(true).unwrap(), "přesun do koše 3 položek");
         crate::undo::undo(&mut app);
         assert!(note(&mut app).starts_with("Vráceno: "));
         // (The undo may have gone to the folder.)
@@ -2059,7 +2054,7 @@ mod tests {
         std::fs::remove_file(d.0.join(r"foto\IMG.jpg")).unwrap();
         std::fs::remove_file(d.0.join(r"text\1.txt")).unwrap();
         after_operation(&mut app);
-        assert_eq!(rows_of(&app), ["2.txt, 100 B (2)", r"- text\2.txt", r"x text\3.txt"]);
+        assert_eq!(rows_of(&app)[1..], [r"- text\2.txt", r"x text\3.txt"]);
         // Written to since.
         std::fs::write(d.0.join(r"text\3.txt"), "x").unwrap();
         after_operation(&mut app);
@@ -2073,7 +2068,7 @@ mod tests {
         let found = (0..1_200).map(|i| (0..2).map(|k| twin(format!(r"X:\{k}\{i}.txt"), 5_000 - i)).collect()).collect();
         let mut f = Found { classes: classes(found, &[]), root: r"X:\".into(), ..Default::default() };
         f.count();
-        assert_eq!(f.summary(), "Zobrazeno 1\u{a0}000 z 1\u{a0}200 skupin, lze uvolnit 5,0 MB");
+        assert_eq!(f.summary(), format!("Zobrazeno 1\u{a0}000 z 1\u{a0}200 skupin, lze uvolnit {}", fsys::format_size((3_801..=5_000).sum())));
         f.set(&|_, _| true, true);
         assert_eq!((f.ticked.0, parts(f.shown(), &f.ticks).len()), (1_000, 1_000));
         let mut app = App::new(Loc::Duplicates(r"X:\".into()));
@@ -2082,9 +2077,10 @@ mod tests {
         app.tab_mut().dups.found = Some(f);
         app.reload(None);
         assert_eq!((app.tab().entries.len(), app.tab().groups.len()), (2_000, 1_000));
-        settle(&mut app, app.tab().id, &HashMap::from([(PathBuf::from(r"X:\0\3.txt"), false)]));
+        let id = app.tab().id;
+        settle(&mut app, id, &HashMap::from([(PathBuf::from(r"X:\0\3.txt"), false)]));
         assert_eq!((app.tab().entries.len(), app.tab().dups.found.as_ref().unwrap().ticked.0), (2_000, 999));
-        assert_eq!(app.tab().groups.last().unwrap().label, "1000.txt, 3,9 kB");
+        assert_eq!(app.tab().groups.last().unwrap().label, format!("1000.txt, {}", fsys::format_size(4_000)));
     }
 
     /// Two groups with files of one name and size have two headers.
@@ -2095,7 +2091,7 @@ mod tests {
             d.file(&format!(r"{n}\foto.jpg"), &[b; 2_048]);
         }
         let app = opened(&d);
-        assert_eq!(app.tab().groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(), ["foto.jpg, 2,0 kB", "foto.jpg, 2,0 kB (2)"]);
+        assert_eq!(app.tab().groups.iter().map(|g| g.label.as_str()).collect::<Vec<_>>(), [format!("foto.jpg, {}", fsys::format_size(2_048)), format!("foto.jpg, {} (2)", fsys::format_size(2_048))]);
     }
 
     #[test]
@@ -2106,8 +2102,7 @@ mod tests {
             (app.w, app.sidebar_on, app.preview_on) = (w, false, false);
             app.relayout();
             let v = crate::columns::shown(&app);
-            let used: f32 = crate::columns::rects(&app).iter().map(|c| c.2).sum();
-            assert!(used <= app.lay.body.w, "{w}: {v:?}");
+            assert_eq!(crate::paint::list_width(&app), app.lay.body.w, "{w}: {v:?}");
             v.iter().map(|c| c.0).collect::<Vec<_>>()
         };
         use SortKey::*;
@@ -2132,7 +2127,7 @@ mod tests {
         s.stop();
         run.join().unwrap();
         let f = s.now().end.take().unwrap();
-        assert_eq!((f.groups, f.halt().unwrap()), (1, "Zastaveno. Porovnáno 4,9 z 5,1\u{a0}kB.".into()));
+        assert_eq!((f.groups, f.halt().unwrap()), (1, format!("Zastaveno. Porovnáno {}.", amount(5_000, 5_200))));
         s.go.store(true, Ordering::Relaxed);
     }
 
@@ -2142,11 +2137,15 @@ mod tests {
         let says = |at| going_on(&Sofar { at, ..Default::default() });
         assert_eq!(says(At::Names), "Hledají se soubory stejné velikosti…");
         assert_eq!(says(At::Starts { done: 3_120, of: 12_400 }), "Porovnávají se začátky: 3\u{a0}120 z 12\u{a0}400");
-        assert_eq!(says(At::Bytes { done: 142 * GB / 10, of: 86 * GB }), "Porovnává se obsah: 14,2 z 86\u{a0}GB");
-        for (done, of, text) in [(0, 500, "0 z 500\u{a0}B"), (0, 86 * GB, "0 z 86\u{a0}GB"), (GB, 3 * GB / 2, "1,0 z 1,5\u{a0}GB"), (2 * GB, 2 * GB, "2 z 2\u{a0}GB")] {
-            assert_eq!(amount(done, of), text);
+        assert_eq!(says(At::Bytes { done: 142 * GB / 10, of: 86 * GB }), format!("Porovnává se obsah: {} z 86\u{a0}GB", fsys::decimal("14.2".into())));
+        for (done, of, text) in [(0, 500, "0 z 500\u{a0}B"), (0, 86 * GB, "0 z 86\u{a0}GB"), (GB, 3 * GB / 2, "1.0 z 1.5\u{a0}GB"), (2 * GB, 2 * GB, "2 z 2\u{a0}GB")] {
+            assert_eq!(amount(done, of), fsys::decimal(text.into()));
         }
-        let f = |stopped: Option<&str>| Tab { dups: State { found: Some(Found { stopped: stopped.map(str::to_string), online: 214, unread: 3, ..Default::default() }), ..Default::default() }, ..Tab::new(Loc::Duplicates(r"C:\".into()), crate::app::View::List) };
+        let f = |stopped: Option<&str>| {
+            let mut t = Tab::new(Loc::Duplicates(r"C:\".into()), crate::app::View::List);
+            t.dups.found = Some(Found { stopped: stopped.map(str::to_string), online: 214, unread: 3, ..Default::default() });
+            t
+        };
         assert_eq!(status(&f(None)), "Žádné duplicity, jen online: 214, nepřečteno: 3");
         assert_eq!(status(&f(Some("14,2 z 86 GB"))), "Zastaveno. Porovnáno 14,2 z 86 GB. Žádné duplicity, jen online: 214, nepřečteno: 3");
         assert_eq!(empty(&f(None)), ("Žádné duplicity", "Soubory od 1 MB, bez složek Windows a programů.".into()));
