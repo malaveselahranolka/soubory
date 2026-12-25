@@ -52,6 +52,8 @@ fn sentence(p: Problem, codec: &str) -> String {
         Problem::Damaged => "Soubor nelze přehrát. Může být poškozený.".into(),
         Problem::Protected => "Soubor je chráněný proti kopírování a v náhledu ho nelze přehrát.".into(),
         Problem::NoDevice => NO_DEVICE.into(),
+        Problem::Silent => "Zvukové zařízení teď nelze použít.".into(),
+        Problem::Unread => String::new(),
     }
 }
 
@@ -1044,6 +1046,112 @@ mod tests {
         assert!(p.tick());
         frame(&mut p, host::STATE, &[&[0]]);
         assert!((0..100).all(|_| !p.tick()) && !p.run.left());
+    }
+
+    /// The process stops the time while the position is dragged and says nothing of it: held still
+    /// for a minute, the slider is no reason to give up a player that is well.
+    #[test]
+    fn a_slider_held_still_is_not_a_player_that_hangs() {
+        let mut p = player("a.mp4", false);
+        meta(&mut p, 60.0, 9);
+        frame(&mut p, host::STATE, &[&[1]]);
+        p.set(Part::Seek, 10.0, false);
+        // The answer is waited for.
+        assert!(p.tick());
+        at(&mut p, host::SOUGHT, 10.0);
+        assert!((0..60).all(|_| !p.tick()) && !p.run.left());
+        // Let go it plays on, and is watched again.
+        p.set(Part::Seek, 11.0, true);
+        at(&mut p, host::SOUGHT, 11.0);
+        frame(&mut p, host::STATE, &[&[1]]);
+        assert!((0..=ANSWER).all(|_| p.tick()) && p.run.left());
+    }
+
+    /// Paused (also by a minimised window) while the process still opens the file again.
+    #[test]
+    fn a_pause_during_the_start_counts() {
+        let mut a = player("a.mp3", true);
+        meta(&mut a, 60.0, 0);
+        at(&mut a, host::TIME, 12.0);
+        let _b = player("b.mp3", false);
+        a.press(Part::Play);
+        a.pause();
+        lines();
+        meta(&mut a, 60.0, 0);
+        // The place is found, but nothing plays, and nobody waits for a word about it.
+        assert_eq!((lines(), name(&a, Part::Play).as_str()), (vec!["seek 12.000 1".to_string()], "Přehrát"));
+        at(&mut a, host::SOUGHT, 12.0);
+        assert!((0..60).all(|_| !a.tick()) && !a.run.left());
+        a.press(Part::Play);
+        assert_eq!(lines(), ["play"]);
+    }
+
+    #[test]
+    fn a_drive_that_hangs_is_not_the_players_fault() {
+        crate::fsys::pretend_dead("U:\\");
+        for (path, why) in [(r"U:\a.mp4", NO_DRIVE), (r"Q:\a.mp4", GONE)] {
+            let mut p = Player::new(preview::tests::to_play(path, false), HWND::default(), Duration::ZERO);
+            assert!((0..=START).all(|_| p.tick()) && p.run.left());
+            assert!(matches!(p.accept(Event(p.run.n, Said::Silent)), Step::Failed(w) if w == why), "{path}");
+        }
+    }
+
+    /// Turned down to nothing is silent too, and the button brings the sound back.
+    #[test]
+    fn no_volume_is_silent_and_the_button_ends_it() {
+        let mut p = player("a.mp3", true);
+        // As it was saved by an earlier run.
+        set_loudness(0.0, false);
+        assert_eq!((name(&p, Part::Mute).as_str(), p.state(Part::Mute)), ("Zapnout zvuk", Value::Toggle(true)));
+        p.press(Part::Mute);
+        assert!(volume() > 0.0 && !muted() && p.state(Part::Mute) == Value::Toggle(false));
+        // As loud as before it was turned down, notch by notch.
+        set_loudness(70.0, false);
+        p.press(Part::Mute);
+        p.press(Part::Mute);
+        while volume() > 0.0 {
+            p.wheel(Part::Mute, -1.0);
+        }
+        assert_eq!(name(&p, Part::Mute), "Zapnout zvuk");
+        p.press(Part::Mute);
+        assert_eq!((volume(), name(&p, Part::Mute).as_str()), (70.0, "Ztlumit"));
+    }
+
+    /// It ends with its own tab and window, not with what happens in others.
+    #[test]
+    fn another_tab_or_window_does_not_end_it() {
+        use crate::app::{App, Loc};
+        let window = |n: isize| {
+            let mut a = App::new(Loc::Computer);
+            (a.offscreen, a.hwnd) = (true, HWND(n as _));
+            (a.w, a.h, a.preview_on) = (1200.0, 700.0, true);
+            a.new_tab(Loc::Computer);
+            a.pane.in_window(a.hwnd);
+            a
+        };
+        let (mut a, mut b) = (window(1), window(2));
+        a.pane.show(std::path::Path::new(r"Q:\a.mp3"), &crate::app::tests::test_entry("a.mp3"));
+        a.pane.press(Part::Play);
+        let run = NOW.with_borrow(|now| now.as_ref().unwrap().0.clone());
+        b.switch_tab(0);
+        b.new_tab(Loc::Computer);
+        b.close_tab(0);
+        assert!(!run.left(), "another window");
+        assert_eq!(a.cur, 1);
+        a.close_tab(0);
+        assert!(!run.left(), "a tab behind it");
+        a.new_tab(Loc::Computer);
+        assert!(run.left());
+        for close in [false, true] {
+            a.pane.press(Part::Play);
+            let run = NOW.with_borrow(|now| now.as_ref().unwrap().0.clone());
+            assert!(!run.left());
+            if close { a.close_tab(a.cur) } else { a.switch_tab(0) }
+            assert!(run.left(), "{close}");
+            if !close {
+                a.new_tab(Loc::Computer);
+            }
+        }
     }
 
     #[test]

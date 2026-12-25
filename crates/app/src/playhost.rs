@@ -61,12 +61,16 @@ pub enum Problem {
     Protected,
     /// A video plays on without sound.
     NoDevice,
+    /// The same: there is a device, but it cannot be used now.
+    Silent,
+    /// The file could not be read; in place of the codec Windows' number of the error.
+    Unread,
 }
 
 impl Problem {
     pub fn of(n: u8) -> Option<Problem> {
         use Problem::*;
-        [NoPlayer, Unknown, Codec, CodecPicture, CodecSound, Damaged, Protected, NoDevice].into_iter().find(|p| *p as u8 == n)
+        [NoPlayer, Unknown, Codec, CodecPicture, CodecSound, Damaged, Protected, NoDevice, Silent, Unread].into_iter().find(|p| *p as u8 == n)
     }
 }
 
@@ -444,6 +448,13 @@ impl Host {
                 std::thread::park();
             },
             "crash" => unsafe { (8 as *mut u64).write_volatile(0) },
+            // The engine stops with this error, as when a device is gone.
+            "fail" => {
+                if let (Some(e), &[code]) = (&self.engine, &n[..]) {
+                    let _ = unsafe { e.Shutdown() };
+                    let _ = self.tx.send(In::Event(self.hide, MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32, MF_MEDIA_ENGINE_ERR_DECODE.0 as usize, code as u32));
+                }
+            }
             // One of the switches above, for this process alone.
             "fake" => unsafe { std::env::set_var(line.trim_start_matches("fake "), "1") },
             _ => {}

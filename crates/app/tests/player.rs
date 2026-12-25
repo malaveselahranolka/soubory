@@ -14,7 +14,11 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
+use std::os::windows::io::AsRawHandle;
 use std::time::Duration;
+use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::Storage::FileSystem::LockFile;
 
 /// For what must come: this machine may be busy with other work for minutes.
 const LONG: Duration = Duration::from_secs(300);
@@ -276,6 +280,65 @@ fn a_video_plays_without_a_device_for_sound() {
     p.say("play");
     assert_eq!(p.problem().0, Problem::NoDevice);
     p.state(2);
+}
+
+/// Headphones that are pulled out while it plays (the process is told of it here).
+#[test]
+fn a_video_plays_on_when_its_device_for_sound_goes() {
+    let d = Dir::new("unplugged");
+    let mut p = Play::open(&d.file("obraz.avi", &avi(RAW, PCM, 4)));
+    p.next(SURFACE);
+    p.say("size 400 300");
+    p.say("play");
+    while p.seconds(TIME) < 1.0 {}
+    p.say(&format!("fail {}", MF_E_NO_AUDIO_PLAYBACK_DEVICE.0 as u32));
+    assert_eq!(p.problem().0, Problem::NoDevice);
+    // From where it was, on a surface of the new engine.
+    p.next(SURFACE);
+    assert!(p.seconds(TIME) >= 0.9);
+    p.state(2);
+    // Paused it stays paused.
+    let mut p = Play::open(&d.file("jiny.avi", &avi(RAW, PCM, 4)));
+    p.say("play");
+    p.state(1);
+    p.say("pause");
+    p.state(0);
+    p.say(&format!("fail {}", MF_E_NO_AUDIO_PLAYBACK_DEVICE.0 as u32));
+    assert_eq!(p.problem().0, Problem::NoDevice);
+    p.next(SURFACE);
+    p.say("play");
+    p.state(2);
+    // A sound has nothing left, and a device that another program keeps is no damaged file.
+    for (code, says) in [(MF_E_NO_AUDIO_PLAYBACK_DEVICE, Problem::NoDevice), (MF_E_AUDIO_PLAYBACK_DEVICE_IN_USE, Problem::Silent), (MF_E_AUDIO_PLAYBACK_DEVICE_INVALIDATED, Problem::Silent)] {
+        let mut p = Play::open(&d.file("ticho.wav", &wav(PCM, 4)));
+        p.say("play");
+        p.state(1);
+        p.say(&format!("fail {}", code.0 as u32));
+        assert_eq!(p.problem().0, says);
+    }
+}
+
+/// Another program has this part of the file to itself: reading it fails, and the file is sound.
+fn locked(p: &Path, from: u32, size: u32) -> std::fs::File {
+    let f = std::fs::File::options().read(true).write(true).open(p).unwrap();
+    unsafe { LockFile(HANDLE(f.as_raw_handle()), from, 0, size, 0).unwrap() };
+    f
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_not_called_damaged() {
+    let d = Dir::new("unread");
+    let sound = d.file("ticho.wav", &wav(PCM, 60));
+    // Its first bytes; its middle, which comes to be read while it plays.
+    for from in [0, 400_000] {
+        let _held = locked(&sound, from, 100);
+        let mut p = Play::open(&sound);
+        p.say("play");
+        assert_eq!(p.problem(), (Problem::Unread, ERROR_LOCK_VIOLATION.0.to_string()), "{from}");
+    }
+    let mut p = Play::open(&sound);
+    p.say("play");
+    p.state(1);
 }
 
 #[test]

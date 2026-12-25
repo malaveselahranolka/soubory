@@ -18,7 +18,7 @@ use windows::{
             Direct3D::*,
             Direct3D11::*,
             DirectWrite::*,
-            Dxgi::{Common::*, IDXGIDevice},
+            Dxgi::{Common::*, DXGI_ERROR_DEVICE_REMOVED, IDXGIDevice},
         },
         Security::*,
         System::{Com::*, LibraryLoader::*, SystemServices::SE_GROUP_INTEGRITY, Threading::*, WinRT::{BSOS_DEFAULT, CreateRandomAccessStreamOverStream, Pdf::*}},
@@ -53,6 +53,10 @@ struct Engine {
     file: Borrowed,
     /// Stays between requests, when its file cannot be read.
     doc: Option<PdfDocument>,
+    #[cfg(debug_assertions)]
+    slow: u64,
+    #[cfg(debug_assertions)]
+    spoilt: bool,
 }
 
 impl Engine {
@@ -71,7 +75,17 @@ impl Engine {
             D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None)?;
             let dxgi: IDXGIDevice = d3d.ok_or(E_FAIL)?.cast()?;
             let dc = D2D1CreateDevice(&dxgi, None)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            Ok(Engine { renderer: renderer(&dxgi)?, dc, _fonts: (write, face), file: Borrowed::default(), doc: None })
+            Ok(Engine {
+                renderer: renderer(&dxgi)?,
+                dc,
+                _fonts: (write, face),
+                file: Borrowed::default(),
+                doc: None,
+                #[cfg(debug_assertions)]
+                slow: 0,
+                #[cfg(debug_assertions)]
+                spoilt: false,
+            })
         }
     }
 
@@ -86,6 +100,18 @@ impl Engine {
             (Some("hang"), _) => loop {
                 std::thread::park();
             },
+            // For tests: a drive that takes so many ms for each page, a drawing device that is gone.
+            #[cfg(debug_assertions)]
+            (Some("slow"), &[ms]) => {
+                self.slow = ms as u64;
+                Ok(Vec::new())
+            }
+            #[cfg(debug_assertions)]
+            (Some("spoil"), _) => {
+                unsafe { self.dc.SetTarget(None) };
+                self.spoilt = true;
+                Ok(Vec::new())
+            }
             _ => Ok(Vec::new()),
         };
         // The file is closed by now, so the answer may go.
@@ -113,6 +139,8 @@ impl Engine {
         // A page that is broken itself is as large as the one before it; drawing it fails later.
         let mut size = (794.0f32, 1123.0f32);
         for i in 0..doc.PageCount()? {
+            #[cfg(debug_assertions)]
+            std::thread::sleep(std::time::Duration::from_millis(self.slow));
             if let Ok(s) = doc.GetPage(i).and_then(|p| p.Size()) {
                 size = (s.Width, s.Height);
             }
@@ -126,6 +154,10 @@ impl Engine {
     fn page(&mut self, file: usize, n: u32, [w, h, l, t, r, b]: [u32; 6]) -> Result<Vec<u8>> {
         let _in_use = self.file.lend(file)?;
         let page = self.doc.as_ref().ok_or(E_FAIL)?.GetPage(n)?;
+        #[cfg(debug_assertions)]
+        if self.spoilt {
+            return Err(DXGI_ERROR_DEVICE_REMOVED.into());
+        }
         let (paper, size) = (page.Size()?, D2D_SIZE_U { width: r.saturating_sub(l), height: b.saturating_sub(t) });
         let (kx, ky) = (paper.Width / w as f32, paper.Height / h as f32);
         let how = PDF_RENDER_PARAMS {
