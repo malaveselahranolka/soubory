@@ -137,10 +137,10 @@ impl Item {
     }
 
     /// What the operation did to it that is taken back now, or done again. What came after it belongs to
-    /// operations that nobody takes back any more.
-    fn known(&mut self, op: u64, back: Option<bool>) -> Option<Did> {
+    /// operations that nobody takes back any more. `other`: only if that is another file that came.
+    fn known(&mut self, op: u64, back: Option<bool>, other: bool) -> Option<Did> {
         let list = if back? { &mut self.done } else { &mut self.undone };
-        let n = list.iter().rposition(|d| d.op == op)?;
+        let n = list.iter().rposition(|d| d.op == op).filter(|&n| list[n].other || !other)?;
         list.drain(n..).next()
     }
 
@@ -169,10 +169,11 @@ impl Item {
             i = j + 1;
             let w = &ways.list[j];
             let Some((from, tail)) = w.from.and_then(|d| Some((d, below(&here, d)?))) else {
+                self.known(op, back, true);
                 self.put_down(op, back, self.now.clone(), true);
                 continue;
             };
-            let did = self.known(op, back);
+            let did = self.known(op, back, false);
             if did.as_ref().is_some_and(|d| d.other) {
                 self.put_down(op, back, self.now.clone(), true);
                 continue;
@@ -191,8 +192,9 @@ impl Item {
             };
             self.put_down(op, back, Place { on, at: w.to.map(|to| at(to, tail)) }, false);
         }
-        // Its folder is made again, or what was in it is there again.
-        if ways.list.iter().any(|w| w.to.is_some_and(|p| p.starts_with(&self.home))) && let Some(d) = self.known(op, back) {
+        // It is nowhere, and what had done that is taken back. (No fact says so when somebody has made its
+        // folder again meanwhile.)
+        if !ways.list.is_empty() && let Some(d) = self.known(op, back, false) {
             self.put_down(op, back, d.was, false);
         }
         true

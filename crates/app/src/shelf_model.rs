@@ -30,7 +30,7 @@ fn left(then: &Files, now: &Files) -> Files {
 struct Step {
     id: u64,
     facts: Vec<Fact>,
-    /// The disk and the rows before it and after it. None: somebody has changed the list by hand since.
+    /// The disk and the rows before it and after it. None: see `not_as_it_was`.
     was: [Option<(Files, Vec<PathBuf>)>; 2],
     tried: bool,
 }
@@ -38,6 +38,8 @@ struct Step {
 #[derive(Default)]
 struct World {
     disk: Files,
+    /// Where the things in the bin came from.
+    homes: BTreeMap<PathBuf, PathBuf>,
     shelf: Shelf,
     steps: [Vec<Step>; 2],
     /// Files that were put on the shelf, and which of them an operation took off it (by its number), now
@@ -62,6 +64,19 @@ impl World {
         }
     }
 
+    /// Everything at `p` is gone for good.
+    fn no_more(&mut self, p: &Path) {
+        for k in below(&self.disk, p).cloned().collect::<Vec<_>>() {
+            let n = self.disk.remove(&k).unwrap();
+            self.own.remove(&n);
+        }
+    }
+
+    /// Whether a file has the name of a folder that `p` would be in.
+    fn blocked(&self, p: &Path) -> bool {
+        p.ancestors().skip(1).any(|d| self.disk.get(d).is_some_and(|n| *n != 0))
+    }
+
     fn free(&self, p: &Path) -> PathBuf {
         let mut to = p.to_path_buf();
         while self.disk.contains_key(&to) {
@@ -73,6 +88,7 @@ impl World {
     fn into_bin(&mut self, p: &Path) -> Fact {
         let bin = PathBuf::from(format!(r"{BIN}\$R{}", self.new_id()));
         self.carry(p, &bin);
+        self.homes.insert(bin.clone(), p.into());
         Fact::Recycled(p.into(), bin)
     }
 
@@ -103,6 +119,12 @@ impl World {
         }
     }
 
+    /// As `undo::goes_to_bin`.
+    fn goes_to_bin(&self, was: &Path) -> bool {
+        let item = was.ancestors().find(|p| p.parent() == Some(Path::new(BIN)));
+        item.is_some_and(|i| i == was || !self.disk.contains_key(i))
+    }
+
     /// As `undo::reverse`. What was done, what still holds, and whether something was not there any more.
     fn reverse(&mut self, facts: &[Fact]) -> (Vec<Fact>, Vec<Fact>, bool) {
         let (mut out, mut kept, mut gone) = (Vec::new(), Vec::new(), false);
@@ -116,10 +138,13 @@ impl World {
                     }
                     _ => kept.push(f.clone()),
                 },
+                Fact::DirGone(p) if self.goes_to_bin(p) => {}
                 Fact::DirGone(p) => self.make(p, &mut out),
                 Fact::Moved(_, p) | Fact::Created(p) | Fact::Recycled(_, p) if !self.disk.contains_key(p) => gone = true,
                 Fact::Created(p) => out.push(self.into_bin(p)),
+                Fact::Moved(a, b) if self.goes_to_bin(a) => out.push(self.into_bin(b)),
                 Fact::Moved(a, b) if a.parent() == b.parent() && self.disk.contains_key(a) => kept.push(f.clone()),
+                Fact::Moved(a, _) | Fact::Recycled(a, _) if self.blocked(a) => kept.push(f.clone()),
                 Fact::Moved(a, b) | Fact::Recycled(a, b) => {
                     self.make(a.parent().unwrap(), &mut out);
                     let to = self.free(a);
@@ -133,6 +158,9 @@ impl World {
     }
 
     fn make(&mut self, p: &Path, out: &mut Vec<Fact>) {
+        if self.blocked(p) {
+            return;
+        }
         let missing: Vec<&Path> = p.ancestors().take_while(|d| !self.disk.contains_key(*d) && !DIRS.contains(&d.to_str().unwrap())).collect();
         for d in missing.into_iter().rev() {
             self.disk.insert(d.into(), 0);
@@ -194,17 +222,21 @@ impl World {
         if let Some((disk, rows)) = s.was[way].as_ref().filter(|w| whole && left(&w.0, &self.disk) == seen(&self.disk)) {
             assert_eq!(&self.rows(), rows, "the disk is as it was, {disk:?}\n{}", self.log.join("\n"));
         }
+        if !whole {
+            s.was = [None, None];
+            self.not_as_it_was();
+        }
         if !kept.is_empty() && !(s.tried && facts.is_empty()) {
             self.steps[way].push(Step { facts: kept, tried: facts.is_empty(), ..s.clone() });
-            s.was = [None, None];
         }
         if !facts.is_empty() {
             self.steps[1 - way].push(Step { facts, tried: false, ..s });
         }
     }
 
-    /// The list was changed by hand: what the rows were says nothing more.
-    fn by_hand(&mut self) {
+    /// The list was changed by hand, a step could not be taken back whole, or something came back or went
+    /// for good without one: what the rows were says nothing more.
+    fn not_as_it_was(&mut self) {
         self.steps.iter_mut().flatten().for_each(|s| s.was = [None, None]);
     }
 
@@ -253,7 +285,7 @@ fn run(seed: u64, steps: usize) {
                 w.does(format!("move {its:?} to {}", dir.display()), None, |w, facts, gone| its.iter().for_each(|p| w.put(false, p, &dir.join(p.file_name().unwrap()), facts, gone)));
             }
             3 => w.does(format!("copy {} to {}", some.display(), place.display()), None, |w, facts, gone| {
-                if place.parent().is_some_and(|d| w.disk.contains_key(d) || DIRS.iter().any(|x| Path::new(x) == d)) {
+                if !w.blocked(&place) && place.parent().is_some_and(|d| w.disk.contains_key(d) || DIRS.iter().any(|x| Path::new(x) == d)) {
                     w.put(true, &some, &place, facts, gone);
                 }
             }),
@@ -263,6 +295,13 @@ fn run(seed: u64, steps: usize) {
                     w.put(false, &some, &to, facts, gone);
                 }
             }),
+            5 if dice.roll(6) == 0 => {
+                w.log.push(format!("delete for good {}", some.display()));
+                w.no_more(&some);
+                w.shelf.follow(w.log.len() as u64, None, &[], &[], &[some.clone()]);
+                assert!(!w.rows().iter().any(|p| p.starts_with(&some)), "{:?}\n{}", w.rows(), w.log.join("\n"));
+                w.not_as_it_was();
+            }
             5 => w.does(format!("delete {}", some.display()), None, |w, facts, _| facts.push(w.into_bin(&some))),
             6 if !w.disk.contains_key(&place) => w.does(format!("new folder {}", place.display()), None, |w, facts, _| w.make(&place, facts)),
             7 => {
@@ -280,20 +319,27 @@ fn run(seed: u64, steps: usize) {
             }
             8 => {
                 // Another program takes something away, or makes a file.
-                let n = w.disk.contains_key(&place).then(|| below(&w.disk, &place).cloned().collect::<Vec<_>>());
-                match n {
-                    Some(all) => all.iter().for_each(|p| {
-                        let n = w.disk.remove(p).unwrap();
-                        w.own.remove(&n);
-                    }),
-                    None if place.file_name().is_some_and(|n| n != "S") => {
+                match w.disk.contains_key(&place) {
+                    true => w.no_more(&place),
+                    false if place.file_name().is_some_and(|n| n != "S") && !w.blocked(&place) => {
                         w.make(place.parent().unwrap(), &mut Vec::new());
                         let n = w.new_id();
                         w.disk.insert(place.clone(), n);
                     }
-                    None => {}
+                    false => {}
                 }
                 w.log.push(format!("another program: {}", place.display()));
+            }
+            6 => {
+                // „Obnovit“ in the bin.
+                let bin = w.homes.iter().find(|(bin, to)| w.disk.contains_key(*bin) && !w.disk.contains_key(*to) && !w.blocked(to));
+                if let Some((bin, to)) = bin.map(|(a, b)| (a.clone(), b.clone())) {
+                    w.make(to.parent().unwrap(), &mut Vec::new());
+                    w.carry(&bin, &to);
+                    w.log.push(format!("restored: {} from {}", to.display(), bin.display()));
+                    w.shelf.follow(0, None, &[], &[(bin, to)], &[]);
+                    w.not_as_it_was();
+                }
             }
             12 | 13 => {
                 w.shelf.put(&[some.clone()]);
@@ -301,7 +347,7 @@ fn run(seed: u64, steps: usize) {
                 w.off.iter_mut().for_each(|o| o.retain(|x| !new.contains(&x.1)));
                 w.own.extend(new);
                 w.log.push(format!("on the shelf: {}", some.display()));
-                w.by_hand();
+                w.not_as_it_was();
             }
             14 if dice.roll(3) == 0 => {
                 let rows = w.rows();
@@ -310,7 +356,7 @@ fn run(seed: u64, steps: usize) {
                     let n = w.disk.get(p).copied();
                     w.own.retain(|x| Some(*x) != n);
                     w.log.push(format!("off the shelf: {}", p.display()));
-                    w.by_hand();
+                    w.not_as_it_was();
                 }
             }
             9 | 10 | 15 => w.back(0),
