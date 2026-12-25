@@ -241,8 +241,13 @@ fn not_for_bin(hr: i32) -> bool {
     matches!(hr as u32, 0x8027_0035..=0x8027_0038 | 0x8027_003A)
 }
 
-fn is_locked(hr: i32) -> bool {
+pub fn is_locked(hr: i32) -> bool {
     matches!(hr as u32, 0x8027_0027 | 0x8027_0028 | 0x8007_0020 | 0x8007_0021)
+}
+
+/// The item itself is not there (once `find_out` has asked about its drive).
+pub fn is_gone(hr: i32) -> bool {
+    matches!(hr as u32, 0x8007_0002 | 0x8007_0003 | 0x8027_0023)
 }
 
 struct Event {

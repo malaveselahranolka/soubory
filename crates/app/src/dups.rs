@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_TIMEOUT, HWND, POINT};
 use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ};
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SetMenuDefaultItem};
+use windows::core::HRESULT;
 
 /// On a whole drive only files from this size on: the small ones are many and free little.
 const LEAST: u64 = 1 << 20;
@@ -308,7 +309,16 @@ fn told(asked: usize, r: &Report) -> (String, bool) {
     let left = if r.cancelled { rest.min(r.skipped + r.failed.len()) } else { rest };
     let silent = r.failed.iter().filter(|f| f.hr == ERROR_TIMEOUT.to_hresult().0).count().min(left);
     let denied = r.failed.iter().filter(|f| ops::is_denied(f.hr)).count().min(left - silent);
-    let changed = left - silent - denied;
+    // The others by their reasons. What is in use or gone is told with those that were changed.
+    let mut other: Vec<(String, usize)> = Vec::new();
+    for f in r.failed.iter().filter(|f| f.hr != ERROR_TIMEOUT.to_hresult().0 && !ops::is_denied(f.hr) && !ops::is_locked(f.hr) && !ops::is_gone(f.hr)) {
+        let why = ops::reason(HRESULT(f.hr));
+        match other.iter_mut().find(|o| o.0 == why) {
+            Some(o) => o.1 += 1,
+            None => other.push((why, 1)),
+        }
+    }
+    let changed = left.saturating_sub(silent + denied + other.iter().map(|o| o.1).sum::<usize>());
     let mut v = vec![match gone {
         0 => "Do koše se nic nepřesunulo.".to_string(),
         n => format!("{} do koše {}{}.", form(n, ["Přesunut", "Přesunuty", "Přesunuto"]), files(n), if r.cancelled { form(n, [", vrátíte ho Ctrl+Z", ", vrátíte je Ctrl+Z", ", vrátíte je Ctrl+Z"]) } else { "" }),
@@ -332,6 +342,9 @@ fn told(asked: usize, r: &Report) -> (String, bool) {
             "zůstaly: chybí k nim oprávnění",
             "zůstalo: chybí k nim oprávnění",
         ])));
+    }
+    for (why, n) in other {
+        v.push(format!("{} {}: {why}.", thousands(n), form(n, ["zůstal", "zůstaly", "zůstalo"])));
     }
     if silent > 0 {
         v.push(format!("{} {}.", thousands(silent), form(silent, [
@@ -2092,6 +2105,27 @@ mod tests {
         icacls(&d.0, &["/remove:d", "*S-1-1-0"]);
         icacls(&d.0.join("a2"), &["/remove:d", "*S-1-1-0"]);
         assert_eq!((told(2, &r).0.as_str(), d.left()), ("Přesunut do koše 1 soubor. 1 zůstal: chybí k němu oprávnění.", vec!["a1".to_string(), "a2".into()]), "{r:?}");
+    }
+
+    /// What stays for another reason is told that one, not that it was changed.
+    #[test]
+    fn why_a_file_stayed_is_not_made_up() {
+        // The cable came out: Windows says that the file is not there, `ops` that the drive is not.
+        let far = crate::fsys::free_drive(0).join("a.txt");
+        let out = ops::run_binned(HWND::default(), vec![Item::new(&far)]).failed;
+        assert_eq!(out.len(), 1);
+        let r = |codes: &[u32]| Report {
+            facts: (0..2).map(|i| Fact::Recycled(format!("{i}").into(), "x".into())).collect(),
+            failed: codes.iter().map(|&c| ops::Failed { hr: HRESULT::from_win32(c).0, ..Default::default() }).chain(out.clone()).collect(),
+            skipped: 1,
+            ..Default::default()
+        };
+        let one = "1 zůstal: od hledání se změnil nebo ho používá jiný program.";
+        assert_eq!(told(4, &r(&[])).0, format!("Přesunuty do koše 2 soubory. {one} 1 zůstal: jednotka není připojená."));
+        // In use, and gone since: that is what the first one says.
+        assert_eq!(told(9, &r(&[32, 2, 19, 15, 1167])).0, "Přesunuty do koše 2 soubory. 3 zůstaly: od hledání se změnily nebo je používá jiný program. 1 zůstal: disk je chráněný proti zápisu. 2 zůstaly: jednotka není připojená. 1 zůstal: zařízení už není připojené.");
+        // After a cancel too.
+        assert_eq!(told(9, &Report { cancelled: true, ..r(&[21]) }).0, format!("Zrušeno. Přesunuty do koše 2 soubory, vrátíte je Ctrl+Z. 4 soubory nepřišly na řadu. {one} 1 zůstal: zařízení není připravené. 1 zůstal: jednotka není připojená."));
     }
 
     /// A disk that does not say which file it is, or when it was last changed: the bytes are compared
