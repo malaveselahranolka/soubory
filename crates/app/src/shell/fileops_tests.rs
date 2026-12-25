@@ -1321,7 +1321,9 @@ fn doors_of_the_home_page() {
         }
         b.pick(picked);
         assert_eq!(crate::shell::drag_effects(&b.app), drag, "{picked:?}");
-        // A drive goes to no command for files, alone or among them.
+        // A drive goes to no command for files, alone or among them; nor is it copied.
+        verb_on_selection(&mut b.app, "copy");
+        assert_eq!(b.note(), if picked.contains(&"Data (Q:)") { "Tyto položky nejsou soubory na disku." } else { "" }, "{picked:?}");
         assert_eq!(crate::shellns::selected_files(&b.app).is_some(), !picked.contains(&"Data (Q:)"), "{picked:?}");
         assert_eq!((b.tree(), crate::undo::next(true), b.app.batch.is_none(), crate::win::renaming(&b.app)), (before.clone(), None, true, false), "{picked:?}");
     }

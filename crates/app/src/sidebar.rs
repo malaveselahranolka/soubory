@@ -138,6 +138,7 @@ pub fn rebuild(app: &mut App) {
     let rows = build(&app.prefs);
     crate::tree::put(app, rows);
     crate::tree::refresh(app);
+    crate::home::follow(app);
 }
 
 /// The favourites on show: (row, place in the saved list).

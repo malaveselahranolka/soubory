@@ -131,7 +131,8 @@ impl Drop for Reading {
 
 /// Reads the recent files again on a worker, one at a time in a window; every window's page follows.
 pub fn look(app: &mut App) {
-    // A window being made has no place for the answer yet: win::open_window asks once it is there.
+    // The page is listed before its window is made, which has no place for the answer until then:
+    // win::open_window asks once it is there.
     if app.hwnd.is_invalid() && !app.offscreen {
         return;
     }
@@ -194,7 +195,7 @@ pub(crate) mod tests {
         app
     }
 
-    /// The sidebar is built again, without the drives of this computer.
+    /// The sidebar is built again as by `sidebar::rebuild`, without the drives of this computer.
     pub fn places(app: &mut App) {
         let mut rows = crate::sidebar::build(&app.prefs);
         rows.retain(|r| !matches!(r, Row::Item { loc: Loc::Folder(p), .. } if p.parent().is_none()));
@@ -339,6 +340,30 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The way it really goes: what is pinned or hidden in the sidebar, and a drive that comes or
+    /// goes, is on the page without anybody asking for it.
+    #[test]
+    fn a_change_of_the_sidebar_reaches_the_page_by_itself() {
+        let (root, dirs, _) = made("pinned", &["a", "b", "c"], &[]);
+        let mut app = page(&dirs[..2], &[]);
+        select(&mut app, "b");
+        // Windows says so: Q: is gone. (This computer's own drives are there from now on.)
+        crate::win::follow_drives_in(&mut app, |p| p == Path::new(r"Q:\"));
+        assert_eq!((app.tab().loc.clone(), names(&app).contains(&"Data (Q:)"), selected(&app)), (Loc::Home, false, vec!["b"]));
+        let folders = |app: &App| {
+            let n = app.shown_groups()[0].len;
+            names(app)[..n].join(" ")
+        };
+        crate::prefs::change(&mut app, |p| p.favorites.push(dirs[2].clone()));
+        assert_eq!((folders(&app).as_str(), selected(&app)), ("a b c", vec!["b"]));
+        // Also with the row of the page above them, in another order.
+        crate::prefs::change(&mut app, |p| (p.start, p.favorites) = ("overview".into(), vec![dirs[2].clone(), dirs[1].clone()]));
+        assert_eq!((folders(&app).as_str(), selected(&app)), ("c b", vec!["b"]));
+        crate::prefs::change(&mut app, |p| p.side_hidden.retain(|k| k != "desktop"));
+        assert_eq!((app.shown_groups()[0].len, selected(&app)), (3, vec!["b"]), "a known folder is shown again");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Sorting works inside the groups and is remembered, as the view is; the third click and
     /// „Obnovit výchozí zobrazení“ are back at the order of the sidebar.
     #[test]
@@ -471,15 +496,17 @@ pub(crate) mod tests {
         let (root, dirs, files) = made("menu", &["a", "b"], &["1.txt"]);
         let mut app = page(&dirs, &files);
         let pt = windows::Win32::Foundation::POINT::default();
+        // The rows of fm: those of Windows come when they come, with a row that says so until then.
+        let rows = || crate::shell::menudev::log().lines().filter(|l| l.contains("[0x80") && !l.contains("se načítají")).collect::<Vec<_>>().join("\n");
         for name in ["a", "Data (Q:)"] {
             select(&mut app, name);
             let k = side_row(&app).unwrap();
             assert!(matches!(&app.side_rows[k], Row::Item { label, .. } if label == name));
-            crate::shell::menudev::log();
+            rows();
             crate::shell::item_menu(&mut app, pt);
-            let here = crate::shell::menudev::log();
+            let here = rows();
             crate::shell::sidebar_menu(&mut app, k, pt);
-            assert_eq!(here, crate::shell::menudev::log(), "{name}");
+            assert_eq!(here, rows(), "{name}");
             let has = |s: &str| here.lines().any(|l| l.starts_with(s));
             assert_eq!((has("Vysunout"), has("Odebrat z oblíbených"), has("Vlastnosti"), has("Vyjmout"), has("Přesunout do koše")), (name != "a", name == "a", true, false, false), "{here}");
         }

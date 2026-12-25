@@ -222,7 +222,15 @@ pub(crate) fn copy_ends(me: u32) -> Option<u32> {
 
 /// Copy ("copy") or cut ("cut") the selection, wherever its items live.
 pub fn verb_on_selection(app: &mut App, verb: &'static str) {
-    if verb == "cut" && app.refuses() || app.offscreen || crate::shellns::command(app, verb) {
+    if verb == "cut" && app.refuses() {
+        return;
+    }
+    // A drive among the files of „Domů“ is not one to copy with them: all that is on it would go.
+    if app.tab().loc == crate::app::Loc::Home && app.tab().sel.count() > 0 && crate::shellns::selected_files(app).is_none() {
+        app.fail("Tyto položky nejsou soubory na disku.");
+        return;
+    }
+    if app.offscreen || crate::shellns::command(app, verb) {
         return;
     }
     let paths = app.tab().selected_paths();

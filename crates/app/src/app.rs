@@ -989,12 +989,13 @@ impl App {
                     delivered = true;
                     Some(res)
                 }
+                // Known already, so it is there before the window is, as "Tento počítač".
+                None if self.tab().loc == Loc::Home => Some(Ok(crate::home::list(self))),
                 None if self.offscreen => Some(match self.tab().loc {
                     Loc::Recents => Ok(crate::shell::recent_items(200)),
                     Loc::Tag(i) => Ok(fsys::entries_of(crate::tags::items_with(i))),
                     Loc::Shelf => Ok(fsys::entries_kept(crate::shelf::paths())),
                     Loc::Duplicates(_) => Ok(Vec::new()),
-                    Loc::Home => Ok(crate::home::list(self)),
                     _ => fsys::list_shown(&p, show_hidden),
                 }),
                 None if self.hwnd.is_invalid() => {
@@ -1026,7 +1027,6 @@ impl App {
                             fsys::list_place(hwnd, id, wait, move || fsys::entries_kept(paths))
                         }
                         Loc::Duplicates(_) => fsys::ListOutcome::Ready(Ok(Vec::new())),
-                        Loc::Home => fsys::ListOutcome::Ready(Ok(crate::home::list(self))),
                         _ => fsys::list_dir_timed(&p, show_hidden, hwnd, id, wait, move || armed.wait()),
                     };
                     match out {
