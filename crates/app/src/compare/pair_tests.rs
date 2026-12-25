@@ -392,3 +392,37 @@ fn a_narrowed_list_is_no_change() {
     paint(&mut app);
     assert_eq!((text(&app).as_str(), app.tabs[0].compare.as_ref().unwrap().changed.1), ("Jen tady 2, novější 1", false));
 }
+
+#[test]
+fn too_many_differences_are_not_copied() {
+    let t = two("much");
+    for n in 0..=MOST {
+        t.file(LEFT, &format!("spolu/{n}"), "", 0.0);
+    }
+    let mut app = window(&t);
+    toggle(&mut app);
+    assert_eq!(text(&app), "Rozdílů je příliš mnoho. Porovnejte jednotlivé podsložky.");
+    for k in [0, 1] {
+        panes::with_pane(&mut app, k, |a| assert!(!labels(a)[0].1 && labels(a)[1].1));
+    }
+    click(&mut app, 0);
+    assert!(!app.compare.as_ref().unwrap().copying);
+}
+
+#[test]
+fn the_palette_offers_what_can_be_done() {
+    let t = two("palette");
+    let mut app = window(&t);
+    let offered = |app: &mut App| {
+        crate::palette::open(app);
+        let names = ["porovn", "rozdíly"].map(|q| {
+            crate::palette::filter(app, q);
+            crate::palette::rows(app).into_iter().map(|r| r.0).collect::<Vec<_>>()
+        });
+        crate::palette::close(app);
+        names.concat()
+    };
+    assert_eq!(offered(&mut app), ["Porovnat panely"]);
+    toggle(&mut app);
+    assert_eq!(offered(&mut app), ["Porovnat obsah", "Ukončit porovnání", "Vybrat rozdíly"]);
+}

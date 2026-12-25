@@ -665,8 +665,9 @@ pub fn cell(app: &App, c: &mut Canvas, e: &Entry, r: Rect, ink: Color, quiet: Co
     let s = m.text();
     let (sign, word) = s.split_once(' ').unwrap_or(("", &s));
     let mut word = word.to_string();
+    // In the narrowest window the column reaches a little past the pane.
     if let Mark::Inside(n) = m
-        && c.measure(&word, Font::Body) > room.w
+        && c.measure(&word, Font::Body) > room.w.min(app.lay.body.r() - 8.0 - room.x)
     {
         word = format!("uvnitř {}", thousands(n));
     }

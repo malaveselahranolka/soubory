@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 pub const LEFT: usize = 0;
 pub const RIGHT: usize = 1;
 
-/// Differences kept; with more of them nothing is copied and the walk stops.
-pub const MOST: usize = 200_000;
+/// Differences kept; with more of them nothing is copied and the walk stops. (Fewer are too many in tests.)
+pub const MOST: usize = if cfg!(test) { 1000 } else { 200_000 };
 /// A walk is shown at most this often.
 const TELL_EVERY: Duration = Duration::from_secs(1);
 /// A drive that says nothing for this long: the bar says so.
