@@ -12,7 +12,7 @@ use crate::search::thousands;
 use crate::theme::{Color, Mode, Theme};
 use fm_index::usage::{Big, Counting, Sum, Usage, sort_big};
 use fm_index::win::service::{Answer, Service};
-use fm_index::win::walker::{DirEntryRef, DirSource, RootInfo, WalkBatch, WalkOptions, Win32DirSource, walk_with_source_streaming};
+use fm_index::win::walker::{DirEntryRef, DirSource, RootInfo, WalkBatch, WalkOptions, Win32DirSource, unique_ids, walk_with_source_streaming};
 use fm_index::{CancelToken, Index};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -301,7 +301,6 @@ fn start(app: &mut App) {
     let ask = Ask {
         svc: crate::search::service().map(|s| Arc::downgrade(&s)),
         covered: crate::search::covered(&dir) || crate::search::starting(),
-        indexed: crate::search::indexed(&dir),
         skipped: !app.tab().usage.stopped,
         dir,
     };
@@ -526,8 +525,6 @@ struct Ask {
     svc: Option<Weak<Service>>,
     /// The index has what is in `dir`, going by its name.
     covered: bool,
-    /// `dir` is on an indexed drive.
-    indexed: bool,
     /// Measure the folders the index leaves out as well.
     skipped: bool,
 }
@@ -671,7 +668,7 @@ fn forget_in_time() {
 
 /// Those on the drive of `dir` that are still there.
 fn remembered(dir: &Path) -> Vec<(String, Arc<Total>)> {
-    let drive = fsys::root_key(dir);
+    let drive = crate::links::key(dir);
     let all = TOTALS.lock().unwrap().clone();
     all.into_iter().filter(|(p, t)| t.fresh() && fsys::root_key(Path::new(p)) == drive && Path::new(p).exists()).collect()
 }
@@ -839,7 +836,8 @@ fn walk(ask: &Ask, s: &Shared) {
         };
         s.send(News { lines: lines.clone(), phase: Phase::Walk { at, seen }, silent, ..Default::default() });
     };
-    let tree = if ask.indexed { Tree::walk(&Win32DirSource, &ask.dir, ask, s, false, Some(&sink), &mut on) } else { Tree::walk(&FindSource, &ask.dir, ask, s, false, Some(&sink), &mut on) };
+    let ids = !crate::links::remote(&ask.dir) && unique_ids(&ask.dir.to_string_lossy());
+    let tree = if ids { Tree::walk(&Win32DirSource, &ask.dir, ask, s, false, Some(&sink), &mut on) } else { Tree::walk(&FindSource, &ask.dir, ask, s, false, Some(&sink), &mut on) };
     let Some(mut tree) = tree else { return };
     tree.follow();
     let Some(u) = tree.usage(&ask.dir, &tree.others(), s) else { return };
@@ -940,17 +938,16 @@ impl Tree {
             sink,
         )?;
         let ids: Vec<u64> = index.iter_ids().filter(|&i| !index.is_dir(i)).map(|i| index.file_id(i)).filter(|&f| f != 0).collect();
-        let (mut links, mut elsewhere) = (!ids.is_empty(), HashSet::new());
-        for part in ids.chunks(4096) {
+        let (links, mut elsewhere) = (!ids.is_empty() && unique_ids(&path), HashSet::new());
+        // Behind a link to another drive they are not the ids the index of this one knows.
+        let own = crate::links::key(root) == fsys::root_key(root);
+        for part in ids.chunks(4096).take_while(|_| links && own) {
             if s.stopped() {
                 return None;
             }
             match ask.svc.as_ref().and_then(Weak::upgrade).and_then(|v| v.known(&path, part)) {
                 Some(k) => elsewhere.extend(part.iter().zip(k).filter(|x| x.1).map(|x| *x.0)),
-                None => {
-                    links = false;
-                    break;
-                }
+                None => break,
             }
         }
         let denied = report.denied.into_iter().chain(report.failed).map(|f| f.rel_path).collect();
@@ -1684,6 +1681,74 @@ mod tests {
         assert_eq!(describe(t, of("a")), format!("{}, podíl 34 %", fsys::format_size(12_000)));
     }
 
+    /// What a walk of `dir` adds up to, in bytes and files.
+    fn see(svc: Option<Weak<Service>>, dir: PathBuf) -> (u64, u64) {
+        TREES.lock().unwrap().retain(|t| !under(&t.0, &dir));
+        let ask = Ask { dir, svc, covered: false, skipped: true };
+        let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) };
+        measure(&ask, &s);
+        let n = s.slot().news.take().unwrap();
+        assert!(n.done && n.error.is_none());
+        n.lines.iter().fold((0, 0), |a, l| (a.0 + l.sum.bytes, a.1 + l.sum.files))
+    }
+
+    /// A window started as administrator has no index, a stick was never in one.
+    #[test]
+    fn a_file_with_more_names_counts_once_without_an_index_too() {
+        let (d, far) = (Dir::new("names"), Dir::new("names-index"));
+        d.file(r"a\pkg.bin", 5000).file(r"a\own.bin", 700).file("b.txt", 300).file(r"c\own.bin", 700);
+        std::fs::hard_link(d.0.join(r"a\pkg.bin"), d.0.join(r"c\pkg.bin")).unwrap();
+        let app = window(over(&d.0));
+        let t = total(app.tab());
+        assert_eq!((t.bytes, t.files, t.linked), (6700, 4, 5000));
+        assert_eq!(app.tab().entries.iter().map(|e| e.size).sum::<u64>(), 6700);
+        // There is an index, but not of this folder.
+        let svc = Arc::new(Service::start(vec![far.0.join("disk").to_string_lossy().into_owned()], far.0.join("data"), Box::new(|_| {})));
+        assert_eq!(see(Some(Arc::downgrade(&svc)), d.0.clone()), (6700, 4));
+        Arc::into_inner(svc).unwrap().stop();
+    }
+
+    #[test]
+    fn a_link_is_measured_where_it_leads() {
+        let (d, other) = (Dir::new("link"), Dir::new("link-other"));
+        other.file("x.bin", 5000).file(r"in\y.bin", 700);
+        link(&d.0.join("odkaz"), &other.0);
+        assert_eq!(see(None, d.0.join("odkaz")), (5700, 2));
+        assert_eq!(see(None, d.0.join(r"odkaz\in")), (700, 1));
+    }
+
+    /// Two drives number their files alike: what the index knows of this one says nothing there.
+    #[test]
+    fn behind_a_link_to_another_drive_no_file_is_taken_for_one_of_this() {
+        let _alone = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
+        let (d, other) = (Dir::new("alike"), Dir::new("alike-other"));
+        d.file(r"disk\pkg.bin", 5000).file(r"disk\own.bin", 700);
+        std::fs::create_dir(other.0.join("in")).unwrap();
+        std::fs::hard_link(d.0.join(r"disk\pkg.bin"), other.0.join(r"in\pkg.bin")).unwrap();
+        let (at, lad) = (d.0.join(r"disk\odkaz"), d.0.join("data"));
+        link(&at, &other.0);
+        let svc = Arc::new(Service::start(vec![d.0.join("disk").to_string_lossy().into_owned()], lad, Box::new(|_| {})));
+        let end = Instant::now() + Duration::from_secs(300);
+        while svc.is_scanning() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let counted = || {
+            let ask = Ask { dir: at.join("in"), svc: Some(Arc::downgrade(&svc)), covered: false, skipped: true };
+            let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) };
+            let t = Tree::walk(&Win32DirSource, &ask.dir, &ask, &s, false, None, &mut |_, _| {}).unwrap();
+            t.usage(&ask.dir, &HashSet::new(), &s).unwrap().total().bytes
+        };
+        // Nor what was measured on this one.
+        let was = d.0.join("disk").to_string_lossy().to_lowercase();
+        TOTALS.lock().unwrap().insert(was.clone(), Arc::new(Total { sum: Default::default(), big: Vec::new(), denied: 0, files: Vec::new(), at: Instant::now() }));
+        let same_drive = || remembered(&at.join("in")).iter().any(|t| t.0 == was);
+        assert_eq!((counted(), same_drive()), (0, true), "it counts in the index");
+        crate::links::tests::leads(&at, r"Q:\");
+        assert_eq!((counted(), same_drive()), (5000, false));
+        TOTALS.lock().unwrap().remove(&was);
+        Arc::into_inner(svc).unwrap().stop();
+    }
+
     #[test]
     fn walking_in_up_and_back_keeps_the_place() {
         let d = Dir::new("steps");
@@ -1891,7 +1956,7 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(300)).expect("the index is ready");
         // What the overview of `at` comes to: per row bytes and those counted elsewhere; the files.
         let see = |at: &Path| {
-            let ask = Ask { dir: at.to_path_buf(), svc: Some(Arc::downgrade(&svc)), covered: true, indexed: true, skipped: true };
+            let ask = Ask { dir: at.to_path_buf(), svc: Some(Arc::downgrade(&svc)), covered: true, skipped: true };
             let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) };
             measure(&ask, &s);
             let n = s.slot().news.take().unwrap();

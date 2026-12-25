@@ -165,6 +165,11 @@ pub(crate) mod tests {
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 
+    /// From now on the link `at` is one that leads to the drive `to`.
+    pub fn leads(at: &Path, to: &str) {
+        ELSEWHERE.lock().unwrap().insert(low(at), to.into());
+    }
+
     /// A junction to a place that need not exist, not even its drive (mklink would refuse). One to a
     /// server Windows does not follow, so no test can reach any; symbolic links need a right.
     pub fn junction(at: &Path, to: &str) {

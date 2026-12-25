@@ -11,7 +11,7 @@ use fm_fs::fold_into;
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES};
 use windows::Win32::Storage::FileSystem::{
     FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
-    GetFileInformationByHandleEx,
+    GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
 };
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
@@ -252,6 +252,21 @@ pub trait DirSource: Send + Sync {
 /// Real Win32 [`DirSource`] backed by `CreateFileW` + `GetFileInformationByHandleEx`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32DirSource;
+
+/// Names in folder `path` for which [`Win32DirSource`] reads the same id are names of one file. Only
+/// on NTFS: exFAT has no lasting ids, those of ReFS are longer than what is read. Not of a link
+/// itself, which it does not enter.
+#[must_use]
+pub fn unique_ids(path: &str) -> bool {
+    let Ok(DirOpen::Dir(dir)) = open_dir_checked(path, false, &mut Vec::new()) else {
+        return false;
+    };
+    let mut fs = [0u16; 64];
+    let known = unsafe {
+        GetVolumeInformationByHandleW(dir.0, None, None, None, None, Some(&mut fs))
+    };
+    known.is_ok() && String::from_utf16_lossy(&fs).trim_end_matches('\0') == "NTFS"
+}
 
 /// Reusable 8-byte-aligned 64 KiB buffer and UTF-8 scratch string for [`Win32DirSource`].
 pub struct Win32Scratch {

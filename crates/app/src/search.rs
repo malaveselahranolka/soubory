@@ -576,11 +576,6 @@ pub fn starting() -> bool {
     ST.with(|s| s.borrow().scanning && s.borrow().roots.is_empty())
 }
 
-/// `dir` is on an indexed drive, whether or not the index has it.
-pub fn indexed(dir: &Path) -> bool {
-    ST.with(|s| s.borrow().roots.iter().any(|r| dir.starts_with(r)))
-}
-
 /// Where a new search looks first: where the last one did (Finder starts with the whole
 /// computer). A folder outside the index is searched itself: the index would not have it.
 pub fn default_scope(app: &App, from: &Loc) -> Option<PathBuf> {
