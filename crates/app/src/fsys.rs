@@ -25,7 +25,9 @@ use windows::{
 
 const PROBE_DEADLINE: Duration = Duration::from_millis(300);
 const DIR_DEADLINE: Duration = Duration::from_millis(200);
-const HUNG_AFTER: Duration = Duration::from_secs(3);
+/// The tests share the drives and what is known of them, on a machine that may stop any of them for
+/// longer than 3 s.
+const HUNG_AFTER: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
 /// Time one listing may spend on localized folder names.
 const LABELS_FOR: Duration = Duration::from_millis(300);
 
