@@ -25,8 +25,12 @@ function Open-Dialog([string]$Dir, [string]$Kind, [switch]$X86) {
   throw "dialog did not appear"
 }
 
-# The helper is a GUI-subsystem exe: piping makes PowerShell wait for it and capture stdout.
-function Kit { (& $kit @args | Out-String).Trim() -split "`r?`n" }
+# The helper is a GUI-subsystem exe: piping makes PowerShell wait for it and capture stdout. It writes
+# UTF-8, which Windows PowerShell would read in the console's code page.
+function Kit {
+  $was = [Console]::OutputEncoding; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+  try { (& $kit @args | Out-String).Trim() -split "`r?`n" } finally { [Console]::OutputEncoding = $was }
+}
 
 function Check($name, $cond, $detail) {
   if ($cond) { "  PASS  $name" } else { "  FAIL  $name :: $detail"; $script:fail++ }
