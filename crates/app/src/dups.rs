@@ -5,6 +5,7 @@
 use crate::app::{App, Loc, Tab};
 use crate::bg::Reply;
 use crate::content::{self, Facts, Opened, Refused, Sample, Verdict};
+use crate::follow::Ways;
 use crate::fsys::{self, Entry, SortKey};
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
@@ -184,24 +185,26 @@ fn parts<'a>(classes: impl IntoIterator<Item = &'a Class>, ticks: &HashSet<PathB
 
 /// Opens a file of the list again, if it is still the one that was compared. `share` holds for others
 /// as long as it stays open. A disk that is only busy is waited for, each as long as `left` says. An error:
-/// it is not to be had, true when that is because its disk does not answer (or after a cancel).
-fn again(f: &Twin, share: FILE_SHARE_MODE, left: &mut HashMap<Option<String>, Duration>) -> Result<Opened, bool> {
+/// it is not to be had, with a code of Windows when that is because its disk does not answer (or after a
+/// cancel) or is out.
+fn again(f: &Twin, share: FILE_SHARE_MODE, left: &mut HashMap<Option<String>, Duration>) -> Result<Opened, Option<u32>> {
     let left = left.entry(crate::links::key(f.path())).or_insert_with(ops::patience);
+    let silent = Err(Some(ERROR_TIMEOUT.0));
     let o = loop {
         if !ops::answers(f.path(), left) {
-            return Err(true);
+            return silent;
         }
         match content::open_sharing(f.path(), share) {
             // (Not for ever, should Windows itself say so each time.)
             Err(Refused::Failed(e)) if ops::is_silent(&e) && !left.is_zero() => *left = left.saturating_sub(Duration::from_millis(100)),
-            Err(Refused::Failed(e)) if ops::is_silent(&e) => return Err(true),
-            o => break o.map_err(|_| false)?,
+            Err(Refused::Failed(e)) if ops::is_silent(&e) => return silent,
+            o => break o.map_err(|_| fsys::Ways::default().blocked(f.path()))?,
         }
     };
     let mut now = o.facts.clone();
     // Where it was not known (or is not any more: `back`), the bytes are compared once more.
     now.changed = f.facts.changed.and(now.changed);
-    if now == f.facts { Ok(o) } else { Err(false) }
+    if now == f.facts { Ok(o) } else { Err(None) }
 }
 
 /// A file on its way into the Bin and the copy it goes for, both open.
@@ -247,14 +250,14 @@ fn to_bin(owner: HWND, parts: &[Part]) -> Report {
 /// may not.
 fn hold(parts: &[Part]) -> (HashMap<PathBuf, Held>, Report) {
     let (mut held, mut not, mut left) = (HashMap::new(), Report::default(), HashMap::new());
-    let silent = |f: &Twin| ops::Failed { src: f.path().to_path_buf(), to: None, hr: ERROR_TIMEOUT.to_hresult().0 };
+    let away = |f: &Twin, c: u32| ops::Failed { src: f.path().to_path_buf(), to: None, hr: HRESULT::from_win32(c).0 };
     for p in parts {
-        let mut waits = false;
-        let copy = p.keep.iter().find_map(|f| again(f, FILE_SHARE_READ, &mut left).map(|o| (f, Rc::new(o))).map_err(|s| waits |= s).ok());
+        let mut why = None;
+        let copy = p.keep.iter().find_map(|f| again(f, FILE_SHARE_READ, &mut left).map(|o| (f, Rc::new(o))).map_err(|c| why = why.or(c)).ok());
         for f in &p.go {
             let file = match &copy {
                 Some(_) => again(f, FILE_SHARE_READ | FILE_SHARE_DELETE, &mut left),
-                None => Err(waits),
+                None => Err(why),
             };
             // (`run_binned` says so.)
             if progress::stopped() {
@@ -265,7 +268,7 @@ fn hold(parts: &[Part]) -> (HashMap<PathBuf, Held>, Report) {
                 (Ok(file), Some((kept, copy))) if file.facts.id.is_none() || (file.facts.volume, file.facts.id) != (copy.facts.volume, copy.facts.id) => {
                     held.insert(f.path().to_path_buf(), Held { file, copy: copy.clone(), sure: kept.facts.sure() && f.facts.sure(), same: OnceCell::new() });
                 }
-                (Err(true), _) => not.failed.push(silent(f)),
+                (Err(Some(c)), _) => not.failed.push(away(f, c)),
                 _ => not.skipped += 1,
             }
         }
@@ -762,6 +765,33 @@ impl Found {
         self.ticked = ticked.fold((0, 0), |(n, b), f| (n + 1, b + f.facts.size));
     }
 
+    /// fm renamed or moved something. False: this says nothing about the folder that is there now.
+    fn follow(&mut self, ways: &Ways) -> bool {
+        match ways.to(&self.root) {
+            // On another drive all of them are new files, and one that was merged has others too.
+            Some((to, merged)) if merged || crate::links::key(&to) != crate::links::key(&self.root) => return false,
+            Some((to, _)) => self.root = to,
+            None if ways.came(&self.root) => return false,
+            None => {}
+        }
+        let (root, mut led) = (&self.root, HashMap::new());
+        for f in self.classes.iter_mut().flat_map(|c| &mut c.files) {
+            let was = f.path().to_path_buf();
+            let Some(to) = ways.path(&was).filter(|p| under(p, root)) else { continue };
+            // To rename the file itself is a change, too.
+            if was.parent().and_then(|d| ways.path(d)).zip(was.file_name()).is_none_or(|(d, n)| d.join(n) != to) {
+                f.facts.changed = None;
+            }
+            if to.file_name() != was.file_name() {
+                (f.e.name, f.e.label) = (ops::name(&to), None);
+            }
+            f.e.full = Some(to.clone());
+            led.insert(was, to);
+        }
+        self.ticks = self.ticks.drain().map(|p| led.remove(&p).unwrap_or(p)).collect();
+        true
+    }
+
     /// Ticks or unticks what is `wanted` of the groups on show. False: a last copy was refused.
     fn set(&mut self, wanted: &dyn Fn(&Class, &Twin) -> bool, on: bool) -> bool {
         let mut all = true;
@@ -835,6 +865,7 @@ pub fn list(app: &mut App, select: Option<&str>) -> bool {
     let (Some(root), Some(key)) = (root_of(app.tab()).map(Path::to_path_buf), crate::app::list_key(&app.tab().loc)) else { return true };
     rehook(app);
     if app.tab().dups.job.is_none() {
+        app.tab_mut().dups.found.take_if(|f| f.root != root);
         if app.tab().dups.found.is_none() {
             let f = remembered(app, &root);
             app.tab_mut().dups.found = f;
@@ -1022,6 +1053,21 @@ pub fn ask_again(app: &mut App) {
     (t.dups.job, t.dups.found, t.loaded_dir) = (None, None, None);
     // (Not left to `list`, which would take over what another tab has.)
     start(app);
+}
+
+/// fm renamed or moved something, `moved`: the folder that is searched, too.
+/// True: it has to be searched anew.
+pub fn follow(t: &mut Tab, ways: &Ways, moved: bool) -> bool {
+    // (What the worker has says the old paths.)
+    t.dups.job.take_if(|_| moved);
+    let anew = t.dups.found.take_if(|f| !f.follow(ways)).is_some();
+    t.stale |= anew;
+    anew
+}
+
+/// The same for what is kept for the way back.
+pub fn follow_last(ways: &Ways) {
+    LAST.with(|l| l.borrow_mut().take_if(|f| !f.follow(ways)));
 }
 
 /// The drive is about to be removed: the search on it ends with what it has found.
@@ -2082,6 +2128,26 @@ mod tests {
         assert_eq!(d.left(), ["a1", "a2", "a3", "b1", "b2"]);
     }
 
+    /// The cable came out before the files were opened: they have not changed.
+    #[test]
+    fn a_drive_that_is_out_is_said_to_be_out() {
+        let d = Dir::new("outsaid");
+        let _bin = Bin(&d);
+        (1..=2).for_each(|i| drop(d.file(&format!("a{i}"), b"first")));
+        (1..=3).for_each(|i| drop(d.file(&format!("b{i}"), b"the second")));
+        let mut c = classes_in(&d);
+        let ticks = named(&d, &["a2", "b2", "b3"]);
+        let far = fsys::free_drive(0).join("a1");
+        // The copy of the one, and of the other group a file that is to go.
+        for (c, n) in c.iter_mut().zip(["b2", "a1"]) {
+            c.files.iter_mut().find(|f| f.path() == d.0.join(n)).unwrap().e.full = Some(if n == "a1" { far.clone() } else { far.with_file_name("b2") });
+        }
+        let ticks = ticks.into_iter().map(|p| if p.ends_with("b2") { far.with_file_name("b2") } else { p }).collect();
+        let r = to_bin(HWND::default(), &parts(&c, &ticks));
+        assert_eq!(told(3, &r).0, "Přesunut do koše 1 soubor. 2 zůstaly: jednotka není připojená.", "{r:?}");
+        assert_eq!(d.left(), ["a1", "a2", "b1", "b2"]);
+    }
+
     /// A cancel while it is waited for says nothing about the files.
     #[test]
     fn a_cancel_while_the_disk_is_waited_for_says_so() {
@@ -2328,6 +2394,64 @@ mod tests {
         // A drive that goes takes what was found on it along.
         forget_drive(&fsys::root_key(&d.0).unwrap());
         assert!(LAST.with(|l| l.borrow().is_none()));
+    }
+
+    /// fm renames the searched folder or one in it: what was found there and ticked goes along, in the tab
+    /// and in what is kept for the way back. A folder that takes the old name has nothing to do with it.
+    #[test]
+    fn what_was_found_goes_with_the_folder() {
+        let d = Dir::new("follow");
+        let _bin = Bin(&d);
+        for n in [r"fotky\a\1.bin", r"fotky\b\1 - kopie.bin", r"fotky\b\1 - kopie (2).bin", r"jine\x.bin", r"jine\y.bin"] {
+            d.file(n, &[n.starts_with("fotky") as u8; 3_000]);
+        }
+        (0..2).for_each(|i| drop(d.file(&format!(r"fotky\c{i}.txt"), b"text")));
+        let mut app = opened(&d);
+        open(&mut app, d.0.join("fotky"));
+        let row = |app: &App, n: &str| app.tab().entries.iter().position(|e| e.name == n).unwrap();
+        let k = row(&app, "1 - kopie.bin");
+        turn(&mut app, &[k]);
+        let was = rows_of(&app);
+        assert_eq!((was.len(), app.tab().dups.found.as_ref().unwrap().ticked.0), (7, 1));
+        let rename = |app: &mut App, from: &str, to: &str| crate::shell::rename(app, &d.0.join(from), to, |_, _, _, r| assert_eq!(r, Ok(())));
+        rename(&mut app, "fotky", "fotky 2024");
+        assert_eq!(app.tab().loc, Loc::Duplicates(d.0.join("fotky 2024")));
+        let now: Vec<String> = was.iter().map(|r| r.replace(r"fotky\", r"fotky 2024\")).collect();
+        assert_eq!(rows_of(&app), now);
+        rename(&mut app, r"fotky 2024\b", "bb");
+        let now: Vec<String> = now.iter().map(|r| r.replace(r" b\", r" bb\")).collect();
+        assert_eq!(rows_of(&app), now);
+        // One of the files: it is known to be the same only once it is read again.
+        rename(&mut app, r"fotky 2024\bb\1 - kopie.bin", "2.bin");
+        assert_eq!(app.tab().dups.found.as_ref().unwrap().ticks, HashSet::from([d.0.join(r"fotky 2024\bb\2.bin")]));
+        // Left, renamed, and another folder gets the name.
+        app.go(Loc::Folder(d.0.clone()));
+        rename(&mut app, "fotky 2024", "stare");
+        rename(&mut app, "jine", "fotky 2024");
+        app.new_tab(Loc::Duplicates(d.0.join("fotky 2024")));
+        assert_eq!(app.tab().entries.iter().map(|e| &*e.name).collect::<Vec<_>>(), ["x.bin", "y.bin"]);
+        app.switch_tab(0);
+        d.file(r"stare\c2.txt", b"text");
+        open(&mut app, d.0.join("stare"));
+        assert_eq!((app.tab().entries.len(), app.tab().dups.found.as_ref().unwrap().ticked.0), (5, 1), "not searched again");
+        // And it can go.
+        let f = app.tab().dups.found.as_ref().unwrap();
+        let r = to_bin(HWND::default(), &parts(f.shown(), &f.ticks));
+        assert_eq!((told(1, &r).0.as_str(), d.0.join(r"stare\bb\2.bin").exists()), ("Přesunut do koše 1 soubor.", false), "{r:?}");
+    }
+
+    /// A search that is under way begins anew where the folder is now.
+    #[test]
+    fn a_search_goes_on_in_the_renamed_folder() {
+        let d = Dir::new("followjob");
+        ["1", "2"].iter().for_each(|n| drop(d.file(&format!(r"p\{n}"), b"same")));
+        let mut app = opened(&d);
+        app.tab_mut().loc = Loc::Duplicates(d.0.join("p"));
+        let s = Arc::<Shared>::default();
+        (app.tab_mut().dups.found, app.tab_mut().dups.job) = (None, Some(Job { s: s.clone(), hwnd: 0 }));
+        crate::shell::rename(&mut app, &d.0.join("p"), "q", |_, _, _, r| assert_eq!(r, Ok(())));
+        assert!(s.stopped());
+        assert_eq!((&app.tab().loc, app.tab().entries.len()), (&Loc::Duplicates(d.0.join("q")), 2));
     }
 
     #[test]
