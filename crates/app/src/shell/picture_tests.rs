@@ -324,3 +324,186 @@ fn the_menu_offers_what_makes_sense() {
     assert!(at("Duplikovat") < at("Rychlé akce") && at("Rychlé akce") < at("Který program"), "{log}");
     assert!(!menu(&mut b, &["e.txt"]).contains("Rychlé akce"));
 }
+
+/// Rows from elsewhere, as places that list files have them.
+fn listed(b: &mut Bench, loc: Loc, files: &[&str]) {
+    let rows = files.iter().map(|s| fsys::Entry { full: Some(b.p(s)), attrs: 0x20, ..crate::app::tests::test_entry(&ops::name(&b.p(s))) }).collect();
+    b.app.tab_mut().loc = loc;
+    b.app.fill(rows);
+    b.app.tab_mut().sel.select_all();
+    b.note();
+}
+
+/// Wherever the menu packs files into a ZIP it offers the quick actions too, and the new files lie by
+/// their originals, which the note says: such a place does not show them.
+#[test]
+fn places_that_list_files_offer_the_quick_actions() {
+    let mut b = Bench::new("pic-places");
+    b.put("Dovolená/a.bmp", &a_bmp());
+    let root = b.root.clone();
+    let found = Loc::Search { text: "a".into(), scope: Some(root.clone()) };
+    for loc in [found, Loc::Shelf, Loc::Recents, Loc::Tag(1), Loc::Usage { dir: root.clone(), files: true }, Loc::Usage { dir: b.p("Dovolená"), files: false }, Loc::Folder(root)] {
+        listed(&mut b, loc.clone(), &["Dovolená/a.bmp"]);
+        assert_eq!(crate::actions::rows(&b.app).len(), 7, "{loc:?}");
+        menudev::log();
+        item_menu(&mut b.app, POINT::default());
+        let log = menudev::log();
+        assert!(["Rychlé akce", "Otočit doprava", "Převést na PNG", "Zabalit do ZIP"].iter().all(|n| log.contains(n)), "{loc:?}\n{log}");
+        b.note();
+        run_command(&mut b.app, C_TO_PNG);
+        assert_eq!((b.note().as_str(), b.tree_names("Dovolená")), ("Uloženo do složky „Dovolená“.", vec!["a.bmp".to_string(), "a.png".into()]), "{loc:?}");
+        assert_eq!(b.undo(), "Vráceno: převedení „a.bmp“");
+        assert_eq!(b.tree_names("Dovolená"), ["a.bmp"], "{loc:?}");
+    }
+    // With its folder in the other pane they are selected there.
+    listed(&mut b, Loc::Shelf, &["Dovolená/a.bmp"]);
+    let dir = b.p("Dovolená");
+    crate::panes::open(&mut b.app, Loc::Folder(dir));
+    b.note();
+    run_command(&mut b.app, C_TO_PNG);
+    assert_eq!((b.note(), b.app.cur, b.app.tabs[1].selected_paths()), (String::new(), 0, vec![b.p("Dovolená/a.png")]));
+}
+
+/// „Domů“ and duplicates only point at their files, and what has no path on a disk (a phone, an
+/// archive, the Bin) is no file to work with: no rows, and the commands of the palette do nothing.
+#[test]
+fn places_without_files_of_their_own_offer_no_quick_actions() {
+    let mut b = Bench::new("pic-nowhere");
+    b.put("a.bmp", &a_bmp());
+    let bin = crate::shellns::ShellId::known(&windows::Win32::UI::Shell::FOLDERID_RecycleBinFolder).unwrap();
+    let shell = Loc::Shell { id: bin.clone(), name: "Telefon".into() };
+    for loc in [Loc::Home, Loc::Duplicates(b.root.clone()), shell] {
+        listed(&mut b, loc.clone(), &["a.bmp"]);
+        if let Loc::Shell { .. } = loc {
+            let e = &mut b.app.tab_mut().entries[0];
+            (e.full, e.shell) = (None, Some(bin.clone()));
+        }
+        assert_eq!(crate::actions::rows(&b.app), [], "{loc:?}");
+        for c in C_TURN_RIGHT..=C_TO_PNG {
+            run_command(&mut b.app, c);
+            assert_eq!(b.note(), loc.refusal().unwrap_or("Nejdřív vyberte obrázky."), "{loc:?}");
+        }
+        assert_eq!((b.names(), b.app.resize.is_none(), crate::undo::next(true)), (vec!["a.bmp".to_string()], true, None), "{loc:?}");
+    }
+}
+
+/// Nothing is asked of a disk that does not answer, also when only a link leads there.
+#[test]
+fn pictures_on_a_silent_disk_are_left_alone() {
+    let mut b = Bench::new("pic-silent");
+    let far = PathBuf::from(r"V:\");
+    crate::links::tests::junction(&b.p("jinam"), &far.join("fotky").to_string_lossy());
+    let link = b.p("jinam/a.jpg");
+    fsys::hangs(&far, true);
+    for p in [far.join("a.jpg"), link] {
+        let rows = vec![fsys::Entry { full: Some(p.clone()), attrs: 0x20, ..crate::app::tests::test_entry("a.jpg") }];
+        b.app.tab_mut().loc = Loc::Shelf;
+        b.app.fill(rows);
+        b.app.tab_mut().sel.select_all();
+        for c in C_TURN_RIGHT..=C_TO_PNG {
+            b.note();
+            run_command(&mut b.app, c);
+            assert_eq!((b.note().as_str(), b.app.resize.is_none()), (HUNG, true), "{}", p.display());
+        }
+    }
+    fsys::hangs(&far, false);
+}
+
+/// The disk is out or does not answer: that is what is said, and the step waits for it.
+#[test]
+fn undo_waits_for_the_disk_of_the_pictures() {
+    let mut b = Bench::new("pic-out");
+    let (out, silent) = (fsys::free_drive(0), PathBuf::from(r"Y:\"));
+    let now = std::time::SystemTime::now();
+    let turned = |p: PathBuf| Fact::Turned { path: p, quarters: 1, stamp: (1, now), before: now };
+    fsys::hangs(&silent, true);
+    for (disk, why) in [(&out, "jednotka není připojená"), (&silent, "jednotka neodpovídá")] {
+        for fact in [turned(disk.join("a.jpg")), Fact::Created(disk.join("a.jpg"))] {
+            crate::undo::record("otočení „a.jpg“".into(), Report { facts: vec![fact], ..Default::default() });
+            assert_eq!(b.undo(), format!("Vrátit se nepodařilo: otočení „a.jpg“ („a.jpg“: {why})"));
+            assert_eq!(crate::undo::next(true).as_deref(), Some("otočení „a.jpg“"), "{why}");
+        }
+    }
+    fsys::hangs(&silent, false);
+}
+
+/// New files are taken back exactly as copies are, also when the bin is full: by Windows' engine as any
+/// deletion, for the originals are there.
+#[test]
+fn new_pictures_go_back_as_copies_do() {
+    let mut b = Bench::new("pic-bin");
+    b.put("a.bmp", &a_bmp());
+    for picture in [true, false] {
+        b.select(&["a.bmp"]);
+        if picture { run_command(&mut b.app, C_TO_PNG) } else { duplicate(&mut b.app) }
+        assert_eq!(b.names().len(), 2);
+        crate::progress::hook_next(|_| ops::bin_holds(100, 100));
+        assert!(b.undo().starts_with("Vráceno: "), "{picture}");
+        assert_eq!(b.names(), ["a.bmp"]);
+        b.redo();
+        assert_eq!(b.names().len(), 2);
+        b.undo();
+    }
+}
+
+/// Quick Look keeps the picture it has read, and the rows of a search do not follow the disk: it is
+/// read again when it was turned, also in the other window, and back again.
+#[test]
+fn a_preview_shows_a_turned_picture_whatever_its_row_says() {
+    use crate::preview::{Content, Preview, tests::told};
+    let mut b = Bench::new("pic-preview");
+    let p = b.put("a.jpg", &jpeg(Some(1), 40, 24));
+    let _ = b.put("b.jpg", &jpeg(Some(1), 40, 24));
+    b.select(&["a.jpg"]);
+    let row = b.app.tab().entries[0].clone();
+    let mut looks = [Preview::new(HWND::default(), false, 2560), Preview::new(HWND::default(), false, 2560)];
+    looks.iter_mut().for_each(|l| l.show(&p, &row));
+    let size = |l: &Preview| if let Content::Image { w, h, .. } = l.content { (w, h) } else { panic!("{}", l.state()) };
+    assert_eq!(size(&looks[0]), (40, 24));
+    run_command(&mut b.app, C_TURN_RIGHT);
+    looks[0].show(&p, &row);
+    assert_eq!(size(&looks[0]), (40, 24), "the row is the old one");
+    assert!(told(&mut looks[0]));
+    assert_eq!(size(&looks[0]), (24, 40));
+    b.undo();
+    assert!(told(&mut looks[0]));
+    assert_eq!(size(&looks[0]), (40, 24));
+    // Another file, and a copy of this one, are none of its business.
+    run(&mut b, &["b.jpg"], C_TURN_RIGHT);
+    assert!(!told(&mut looks[1]));
+    run(&mut b, &["a.jpg"], C_TO_PNG);
+    assert!(!told(&mut looks[1]));
+}
+
+/// A deletion of the pictures (the Bin, duplicates, a move) waits until they are done, and a copy
+/// that runs beside them does not.
+#[test]
+fn what_takes_the_pictures_away_waits_for_them() {
+    use crate::progress::{self, Plan};
+    let mut b = Bench::new("pic-queue");
+    let p = b.put("a.bmp", &a_bmp());
+    let other = b.w("b.txt", "b");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut once = Some((p.clone(), other));
+    progress::hook_next(move |_| {
+        let Some((p, other)) = once.take() else { return };
+        let go = |kind, p: PathBuf| {
+            let op = progress::begin(HWND::default(), "zkouška".into(), None, Plan::default());
+            std::thread::spawn(move || {
+                progress::work(&op, |_| progress::ready(kind, &[Item::new(p)]));
+                progress::end(&op);
+            })
+        };
+        // These end while the pictures wait right here.
+        go(Kind::Copy, p.clone()).join().unwrap();
+        go(Kind::Recycle, other).join().unwrap();
+        let t = go(Kind::Recycle, p);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        tx.send((t.is_finished(), t)).unwrap();
+    });
+    assert_eq!(run(&mut b, &["a.bmp"], C_TO_PNG), "");
+    let (early, t) = rx.recv().unwrap();
+    assert!(!early);
+    t.join().unwrap();
+    assert_eq!(b.names(), ["a.bmp", "a.png", "b.txt"]);
+}

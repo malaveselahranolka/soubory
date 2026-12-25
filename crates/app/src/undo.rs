@@ -199,7 +199,9 @@ fn finish(d: Done, asking: Option<&mut App>) {
     }
     let (id, back) = if let Goal::Back(back, step) = &d.goal { (step.id, Some(*back)) } else { (number(), None) };
     crate::usage::changed(&d.report);
-    crate::thumbs::forget(&d.report.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(&**path) } else { None }).collect());
+    let turned = d.report.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(&**path) } else { None }).collect();
+    crate::thumbs::forget(&turned);
+    crate::preview::changed(&turned);
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
     }
@@ -504,6 +506,12 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
                 progress::step(i, rev.len(), &ops::name(path));
                 if progress::stopped() {
                     out.cancelled = true;
+                    continue;
+                }
+                if let Some(text) = away(path, &mut ways) {
+                    kept.push(rev[i].clone());
+                    why.push(text);
+                    i += 1;
                     continue;
                 }
                 match crate::actions::turn_back(path, *quarters, *stamp, *before) {

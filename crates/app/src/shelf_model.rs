@@ -140,7 +140,8 @@ impl World {
                 },
                 Fact::DirGone(p) if self.goes_to_bin(p) => {}
                 Fact::DirGone(p) => self.make(p, &mut out),
-                Fact::Moved(_, p) | Fact::Created(p) | Fact::Recycled(_, p) if !self.disk.contains_key(p) => gone = true,
+                Fact::Moved(_, p) | Fact::Created(p) | Fact::Recycled(_, p) | Fact::Turned { path: p, .. } if !self.disk.contains_key(p) => gone = true,
+                Fact::Turned { .. } => out.push(f.clone()),
                 Fact::Created(p) => out.push(self.into_bin(p)),
                 Fact::Moved(a, b) if self.goes_to_bin(a) => out.push(self.into_bin(b)),
                 Fact::Moved(a, b) if a.parent() == b.parent() && self.disk.contains_key(a) => kept.push(f.clone()),
@@ -471,6 +472,25 @@ fn undo_of_what_was_made_at_an_empty_place_leaves_its_row() {
             assert_eq!(w.shows(), [(r"C:\t\1".to_string(), false)], "{folder}");
             w.back(1);
         }
+    }
+}
+
+/// A turned picture is the same file where it was. Its row stays, whatever came before and after.
+#[test]
+fn a_picture_that_is_turned_and_turned_back_keeps_its_row() {
+    let mut w = world(&[r"C:\a\1"], &[r"C:\a\1"]);
+    w.moves(r"C:\a\1", r"C:\t\1");
+    let now = std::time::SystemTime::UNIX_EPOCH;
+    w.does("turn".into(), None, |_, facts, _| facts.push(Fact::Turned { path: r"C:\t\1".into(), quarters: 1, stamp: (1, now), before: now }));
+    let at = |p: &str| [(p.to_string(), true)];
+    for _ in 0..2 {
+        assert_eq!(w.shows(), at(r"C:\t\1"));
+        w.back(0);
+        assert_eq!(w.shows(), at(r"C:\t\1"));
+        w.back(0);
+        assert_eq!(w.shows(), at(r"C:\a\1"));
+        w.back(1);
+        w.back(1);
     }
 }
 

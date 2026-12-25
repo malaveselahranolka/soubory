@@ -1073,7 +1073,7 @@ fn refused(tag: &str, command: impl Fn(&mut App)) {
         }
     }
     assert_eq!(b.tree(), before);
-    assert_eq!((crate::undo::next(true), b.app.batch.is_none()), (None, true));
+    assert_eq!((crate::undo::next(true), b.app.batch.is_none(), b.app.resize.is_none()), (None, true, true));
 }
 
 #[test]
@@ -1366,7 +1366,7 @@ fn doors_of_the_home_page() {
     crate::panes::open(&mut b.app, Loc::Folder(dst));
     let before = b.tree();
     type Door = fn(&mut App);
-    let doors: [(&str, Door); 14] = [
+    let doors: [(&str, Door); 19] = [
         ("Delete", |a| assert!(a.key(VK_DELETE, false, false, false))),
         ("Shift+Delete", |a| assert!(a.key(VK_DELETE, false, true, false))),
         ("Ctrl+X", |a| assert!(a.key(VK_X, true, false, false))),
@@ -1379,6 +1379,11 @@ fn doors_of_the_home_page() {
         ("the menu's shortcut", |a| assert!(own_verb(a, "link", &a.tab().selected_paths()))),
         ("turn left", |a| assert!(own_verb(a, "rotate270", &a.tab().selected_paths()))),
         ("turn right", |a| assert!(own_verb(a, "rotate90", &a.tab().selected_paths()))),
+        ("picture right", |a| run_command(a, C_TURN_RIGHT)),
+        ("picture left", |a| run_command(a, C_TURN_LEFT)),
+        ("picture size", |a| run_command(a, C_RESIZE)),
+        ("picture JPG", |a| run_command(a, C_TO_JPG)),
+        ("picture PNG", |a| run_command(a, C_TO_PNG)),
         ("cut", |a| verb_on_selection(a, "cut")),
         ("Ctrl+D", |a| assert!(a.key(VK_D, true, false, false))),
     ];
@@ -1399,7 +1404,7 @@ fn doors_of_the_home_page() {
         verb_on_selection(&mut b.app, "copy");
         assert_eq!(b.note(), if picked.contains(&"Data (Q:)") { "Tyto položky nejsou soubory na disku." } else { "" }, "{picked:?}");
         assert_eq!(crate::shellns::selected_files(&b.app).is_some(), !picked.contains(&"Data (Q:)"), "{picked:?}");
-        assert_eq!((b.tree(), crate::undo::next(true), b.app.batch.is_none(), crate::win::renaming(&b.app)), (before.clone(), None, true, false), "{picked:?}");
+        assert_eq!((b.tree(), crate::undo::next(true), b.app.batch.is_none() && b.app.resize.is_none(), crate::win::renaming(&b.app)), (before.clone(), None, true, false), "{picked:?}");
     }
 }
 

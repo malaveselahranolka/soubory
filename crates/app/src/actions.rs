@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::HRESULT;
@@ -130,7 +130,8 @@ fn start(app: &mut App, act: Act, paths: Vec<PathBuf>, fetch: bool) {
     let plan = Plan { sources: paths.clone(), ..Default::default() };
     let theirs = told.clone();
     let what = format!("{} {}", act.noun(), if let [p] = &paths[..] { format!("„{}“", ops::name(p)) } else { format!("{} obrázků", paths.len()) });
-    crate::undo::run_here(app, what, plan, move |owner| work(owner, act, &paths, fetch, &mut theirs.lock().unwrap()), Box::new(move |app, r| over(app, act, r, &told.lock().unwrap())));
+    let since = Instant::now();
+    crate::undo::run_here(app, what, plan, move |owner| work(owner, act, &paths, fetch, &mut theirs.lock().unwrap()), Box::new(move |app, r| over(app, act, r, &told.lock().unwrap(), since)));
 }
 
 // ---- on the worker -------------------------------------------------------------------------------
@@ -504,11 +505,11 @@ fn words(act: Act, t: &Told, saved: Option<&str>) -> String {
 }
 
 /// In the window that asked, once all is done.
-fn over(app: Option<&mut App>, act: Act, r: &Report, told: &Told) {
+fn over(app: Option<&mut App>, act: Act, r: &Report, told: &Told, since: Instant) {
     let Some(app) = app else { return };
     let dir = r.made.first().and_then(|p| p.parent());
     let shown = crate::panes::with_folder(app, dir).is_some();
-    if shown && !app.busy() {
+    if shown && !app.busy() && since.elapsed() < shell::SOON {
         shell::show(app, r.made.clone(), false);
     }
     let one = dir.filter(|d| !shown && r.made.iter().all(|p| p.parent() == Some(*d))).map(crate::fsys::display_name);
@@ -530,6 +531,27 @@ pub(crate) mod tests {
     thread_local! {
         /// The question that is expected next, and the answer to it.
         pub static ANSWER: std::cell::Cell<Option<(&'static str, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// Selected is only what came while the user waited for it: later the next key is meant for
+    /// something else.
+    #[test]
+    fn what_took_long_is_not_selected() {
+        let d = Dir::new("late");
+        let made = d.file("nový.png", b"");
+        d.file("starý.txt", b"");
+        let mut app = App::new(crate::app::Loc::Folder(d.0.clone()));
+        app.offscreen = true;
+        app.reload(None);
+        let old = app.tab().entries.iter().position(|e| e.name == "starý.txt").unwrap();
+        let r = Report { made: vec![made], ..Default::default() };
+        for (since, name) in [(Instant::now().checked_sub(shell::SOON).unwrap(), "starý.txt"), (Instant::now(), "nový.png")] {
+            app.tab_mut().sel.select_only(old);
+            over(Some(&mut app), Act::Resize(100), &r, &Told { all: 1, done: 1, ..Default::default() }, since);
+            assert_eq!(app.tab().focused_name().as_deref(), Some(name));
+        }
+        // The window is gone: there is nobody to tell.
+        over(None, Act::Resize(100), &r, &Told::default(), Instant::now());
     }
 
     /// Whether undo may turn `p` back, and what the file holds then. `at`: where another program saves

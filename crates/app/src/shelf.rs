@@ -94,11 +94,13 @@ struct Ways<'a> {
 impl<'a> Ways<'a> {
     fn of(facts: &'a [Fact], restored: &'a [(PathBuf, PathBuf)], gone: &'a [PathBuf]) -> Ways<'a> {
         let way = |from: Option<&'a PathBuf>, to: Option<&'a PathBuf>, whole| Way { from: from.map(|p| &**p), to: to.map(|p| &**p), whole };
-        let facts = facts.iter().map(|f| match f {
-            Fact::Moved(a, b) | Fact::Recycled(a, b) => way(Some(a), Some(b), true),
-            Fact::Created(p) => way(None, Some(p), true),
-            Fact::NewDir(p) => way(None, Some(p), false),
-            Fact::DirGone(p) => way(Some(p), None, false),
+        let facts = facts.iter().filter_map(|f| match f {
+            Fact::Moved(a, b) | Fact::Recycled(a, b) => Some(way(Some(a), Some(b), true)),
+            Fact::Created(p) => Some(way(None, Some(p), true)),
+            Fact::NewDir(p) => Some(way(None, Some(p), false)),
+            Fact::DirGone(p) => Some(way(Some(p), None, false)),
+            // It stays the same file where it is.
+            Fact::Turned { .. } => None,
         });
         let list: Vec<Way> = facts.chain(restored.iter().map(|(a, b)| way(Some(a), Some(b), true))).chain(gone.iter().map(|p| way(Some(p), None, true))).collect();
         let mut ends: HashMap<String, Vec<usize>> = HashMap::new();

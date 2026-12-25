@@ -2260,7 +2260,7 @@ mod tests {
         for name in ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Označit do koše", "Označit kopie ze složky „zal“", "Kopírovat", "Kopírovat cestu", "Vlastnosti"] {
             assert!(log.contains(name), "{name}\n{log}");
         }
-        for name in ["Vyjmout", "Přejmenovat", "Přesunout", "Odstranit", "Zabalit", "Vytvořit"] {
+        for name in ["Vyjmout", "Přejmenovat", "Přesunout", "Odstranit", "Zabalit", "Vytvořit", "Rychlé akce"] {
             assert!(!log.contains(name), "{name}\n{log}");
         }
     }
@@ -2300,6 +2300,33 @@ mod tests {
         throw(&mut app, again);
         after_operation(&mut app);
         assert_eq!(app.tab().entries.len(), 0);
+    }
+
+    /// A copy that was turned elsewhere is no copy until it is turned back, and then it is read again
+    /// before the other one goes.
+    #[test]
+    fn a_picture_that_is_turned_leaves_its_group_until_undo() {
+        use crate::shell::{C_TURN_RIGHT, run_command};
+        let d = Dir::new("turned");
+        let _bin = Bin(&d);
+        let jpg = crate::picture::tests::jpeg(Some(1), 40, 24);
+        let (a, b) = (d.file(r"foto\a.jpg", &jpg), d.file(r"zal\b.jpg", &jpg));
+        let mut app = opened(&d);
+        assert_eq!(app.tab().entries.len(), 2);
+        let mut other = App::new(Loc::Folder(d.0.join("foto")));
+        other.offscreen = true;
+        other.reload(None);
+        other.tab_mut().sel.select_only(0);
+        run_command(&mut other, C_TURN_RIGHT);
+        assert!(std::fs::read(&a).unwrap() != jpg, "{}", note(&mut other));
+        after_operation(&mut app);
+        assert_eq!(app.tab().entries.len(), 0);
+        crate::undo::undo(&mut other);
+        assert!(std::fs::read(&a).unwrap() == jpg);
+        after_operation(&mut app);
+        assert_eq!(app.tab().entries.len(), 2);
+        let f = app.tab().dups.found.as_ref().unwrap();
+        assert_eq!(f.classes[0].files.iter().map(|f| (f.path().to_path_buf(), f.facts.sure())).collect::<HashSet<_>>(), [(a, false), (b, true)].into());
     }
 
     /// Ctrl+Y would move them with no copy looked at, and here the other one is something else by now.
