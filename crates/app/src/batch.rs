@@ -456,6 +456,8 @@ pub fn left_aside<'a>(steps: impl IntoIterator<Item = &'a (PathBuf, PathBuf)>) -
 /// Runs the renames on a worker. All or nothing: when one fails (after the shell offered an
 /// administrator or another try), the finished ones are taken back.
 pub fn rename_all(owner: HWND, steps: &[(PathBuf, PathBuf)]) -> Report {
+    // All at once: who is let back into one before the last is done finds nothing there.
+    let _away = crate::preview::let_go(steps.iter().map(|s| &*s.0));
     let journal = steps.iter().any(|s| is_aside(&s.1)).then(|| Journal::write(steps)).flatten();
     let mut r = Report::default();
     for (i, (from, to)) in steps.iter().enumerate() {
@@ -731,6 +733,36 @@ mod tests {
         assert_eq!(new_names(&names, &dirs, Mode::Add, " (kopie)", "", false), n(&["IMG_001 (kopie).jpg", "IMG_002 (kopie).JPG", "Složka (kopie)"]));
         assert_eq!(new_names(&names, &dirs, Mode::Format, "Dovolená", "7", false), n(&["Dovolená 7.jpg", "Dovolená 8.JPG", "Dovolená 9"]));
         assert_eq!(new_names(&n(&[".gitignore"]), &[false], Mode::Add, "x", "", true), n(&["x.gitignore"]));
+    }
+
+    /// A pane that stands in one of the folders is not watched again before all of them have their names: its
+    /// tab is led there only then. On the way back it is the same.
+    #[test]
+    fn no_folder_is_watched_until_the_last_one_has_its_name() {
+        use crate::preview::hold;
+        let d = dir("watched");
+        let steps: Vec<(PathBuf, PathBuf)> = ["a", "b", "c"].iter().map(|n| (d.join(n), d.join(format!("{n}2")))).collect();
+        steps.iter().for_each(|s| std::fs::create_dir_all(s.0.join("sub")).unwrap());
+        // When the last one is asked for, is the first one still where it was?
+        let asked = |last: PathBuf, first: PathBuf| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let held = hold::watch_folder(&last.join("sub"), move || _ = tx.send(first.is_dir())).unwrap();
+            std::thread::spawn(move || {
+                let first = rx.recv().unwrap();
+                drop(held);
+                first
+            })
+        };
+        let t = asked(d.join("c"), d.join("a"));
+        let mut app = App::new(crate::app::Loc::Folder(d.clone()));
+        app.offscreen = true;
+        crate::undo::run_quick(&mut app, "x".into(), move |h| rename_all(h, &steps), Box::new(|_, r| assert_eq!(r.facts.len(), 3)));
+        assert!(t.join().unwrap(), "asked for one by one");
+        let t = asked(d.join("a2"), d.join("c2"));
+        crate::undo::undo(&mut app);
+        assert!(t.join().unwrap(), "asked for one by one on the way back");
+        assert!(d.join("a").is_dir() && d.join("c").is_dir());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     fn dir(tag: &str) -> PathBuf {

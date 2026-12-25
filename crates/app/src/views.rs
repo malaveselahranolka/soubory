@@ -88,11 +88,12 @@ impl Pane {
     }
 }
 
-/// Groups, their direction and the list's columns: each column has its own, unlike the order.
-type Kept = (GroupKey, Option<bool>, crate::columns::Set);
+/// Groups, their direction, the list's columns and the size of icons: each column has its own, unlike the
+/// order.
+type Kept = (GroupKey, Option<bool>, crate::columns::Set, f32);
 
 fn kept(l: Look) -> Kept {
-    (l.group, l.group_asc, l.cols)
+    (l.group, l.group_asc, l.cols, l.icon)
 }
 
 /// By name instead of what only a place is sorted by.
@@ -430,7 +431,7 @@ fn set_active(app: &mut App, p: Pane) {
     let own = crate::viewstore::own_order(&p.dir);
     t.shared = own.map(|_| others);
     (t.sort, t.asc) = own.unwrap_or(others);
-    (t.group, t.group_asc, t.cols) = p.kept.unwrap_or_else(|| kept(crate::viewstore::look(&loc)));
+    (t.group, t.group_asc, t.cols, t.icon) = p.kept.unwrap_or_else(|| kept(crate::viewstore::look(&loc)));
     if loc.gives_groups() {
         t.group = GroupKey::Given;
     }

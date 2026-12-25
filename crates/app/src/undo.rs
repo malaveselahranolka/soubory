@@ -649,6 +649,8 @@ fn both(f: &Fact) -> impl Iterator<Item = &Path> {
 /// [`reverse`] of what is on the same `disks` as then. On another one the files are others, whatever their
 /// names: like what is on a drive that is out, its part stays.
 fn reverse_there(owner: HWND, facts: &[Fact], of: &[PathBuf], other: HashMap<String, PathBuf>, then: &HashMap<String, u32>) -> Outcome {
+    // (As in `batch::rename_all`.)
+    let _away = crate::preview::let_go(facts.iter().filter_map(|f| if let Fact::Moved(a, b) = f { Some(&**b).filter(|_| a.parent() == b.parent()) } else { None }));
     let now = disks(facts);
     let strange = |p: &Path| drive(p).filter(|k| then.get(k).zip(now.get(k)).is_some_and(|(a, b)| a != b));
     let Some(k) = facts.iter().flat_map(both).find_map(strange) else { return reverse(owner, facts, of, other) };
