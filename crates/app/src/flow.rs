@@ -836,9 +836,11 @@ impl Flow {
                 let x = r.x + l.level as f32 * 20.0;
                 let none = Entry { name: String::new(), is_dir: false, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None };
                 crate::fileicons::draw(c, t, l.icon, &none, Rect::new(x, r.y + (h - 18.0) / 2.0, 18.0, 18.0), None, 1.0);
-                let w = c.measure(&l.size, Font::Small).ceil();
-                c.text(&l.size, r.right(w), Font::Small, t.ink2, Align::End);
-                c.text(&l.name, Rect::new(x + 26.0, r.y, r.r() - w - 16.0 - x - 26.0, h), Font::Body, t.ink, Align::Start);
+                let (name, size) = name_and_size(r.cut_left(x + 26.0 - r.x), &l.size, &|s| c.measure(s, Font::Small).ceil());
+                if let Some((size, r)) = size {
+                    c.text(size, r, Font::Small, t.ink2, Align::End);
+                }
+                c.text(&l.name, name, Font::Body, t.ink, Align::Start);
             }
             Piece::Page(w, h) => {
                 let z = self.scale();
@@ -912,6 +914,19 @@ impl Flow {
             s.push('\n');
         }
         s
+    }
+}
+
+/// Where the name of a [`Line`] stands in `r`, and what is said at its right end. Deep in an archive
+/// a narrow pane has no room for both: which one it is comes before how large, so of „3 soubory,
+/// 1,2 MB“ first the size alone stays, then nothing.
+fn name_and_size<'a>(r: Rect, size: &'a str, wide: &dyn Fn(&str) -> f32) -> (Rect, Option<(&'a str, Rect)>) {
+    const NAME: f32 = 90.0;
+    let short = size.rsplit(", ").next().unwrap_or("");
+    let fits = [size, short].into_iter().map(|s| (s, wide(s))).find(|(s, w)| !s.is_empty() && r.w - w - 16.0 >= NAME);
+    match fits {
+        Some((s, w)) => (r.cut_right(w + 16.0), Some((s, r.right(w)))),
+        None => (r.cut_right(16.0), None),
     }
 }
 
@@ -1256,6 +1271,24 @@ mod tests {
         // Small paper is not blown up past twice its size.
         f.set(Doc { pieces: vec![Piece::Page(100.0, 100.0)], ..Default::default() });
         assert_eq!((draw(&mut f), f.scale(), f.scrolls()), (vec![(0, Rect::new(112.0, 12.0, 200.0, 200.0))], 2.0, false));
+    }
+
+    /// Five levels down in the pane, where a closed folder says the most about itself.
+    #[test]
+    fn a_name_keeps_its_room() {
+        // As wide as in the pane: 6 px a letter.
+        let place = |level: f32, size: &'static str| {
+            let r = Rect::new(20.0 * level + 26.0, 0.0, 255.0 - 20.0 * level - 26.0, 26.0);
+            let (name, size) = name_and_size(r, size, &|s| s.chars().count() as f32 * 6.0);
+            assert!(name.x == r.x && size.is_none_or(|s| s.1.x >= name.r() + 16.0 - 0.01 && s.1.r() == r.r()), "{name:?} {size:?}");
+            (name.w, size.map(|s| s.0))
+        };
+        assert_eq!(place(4.0, "345 souborů, 12,3 MB"), (91.0, Some("12,3 MB")));
+        assert_eq!(place(4.0, "345 souborů, 12,34 MB"), (133.0, None));
+        assert_eq!(place(4.0, "12,3 MB"), (91.0, Some("12,3 MB")));
+        assert_eq!(place(1.0, "345 souborů, 12,3 MB"), (151.0, Some("12,3 MB")));
+        assert_eq!(place(0.0, "345 souborů, 1 MB"), (111.0, Some("345 souborů, 1 MB")));
+        assert_eq!(place(0.0, ""), (213.0, None));
     }
 
     #[test]
