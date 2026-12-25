@@ -138,7 +138,12 @@ impl<'a> Bytes<'a> {
         let rtl = [Some(false), Some(true), None].get(rtl as usize)?;
         let (mark, text) = (self.text()?, self.text()?);
         let mut p = Para { mark, text, look: *LOOKS.get(look as usize)?, level: Some(level).filter(|l| *l < 10)?, over, rtl: *rtl, ..Default::default() };
-        for _ in 0..self.number()? {
+        let styles = self.number()?;
+        // Every letter may have each style once. More of them would only keep the window busy.
+        if styles > STYLES.len() * p.text.len() {
+            return None;
+        }
+        for _ in 0..styles {
             let (from, to, style) = (self.number()?, self.number()?, *STYLES.get(self.byte()? as usize)?);
             let fits = from <= to && p.text.is_char_boundary(from) && p.text.is_char_boundary(to);
             if !fits || p.spans.last().is_some_and(|s| s.0.start > from) {
@@ -172,6 +177,14 @@ mod tests {
         assert_eq!(decode(&encode(&many(0))), None);
         let long = |n| Doc { pieces: vec![Piece::Text(Para::new(Look::Body, "a".repeat(n)))], ..Default::default() };
         assert!(decode(&encode(&long(STRETCH))).is_some() && decode(&encode(&long(STRETCH + 1))).is_none());
+        // Each letter bold and italic by itself, which is as many styles as there can be.
+        let styled = |n| Doc { pieces: vec![Piece::Text(Para { spans: (0..n).map(|i| (i / 2..i / 2 + 1, STYLES[i % 2])).collect(), ..Para::new(Look::Body, "a".repeat(n / 2)) })], ..Default::default() };
+        assert_eq!(decode(&encode(&styled(2000))), Some(styled(2000)));
+        let mut more = styled(2000);
+        if let Piece::Text(p) = &mut more.pieces[0] {
+            p.spans.push((999..1000, Style::Bold));
+        }
+        assert_eq!(decode(&encode(&more)), None);
     }
 
     /// Whatever a process that was taken over sends, it is a document flow.rs can show, or none.

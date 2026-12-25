@@ -38,7 +38,9 @@ pub fn cut(mut p: Para) -> Vec<Piece> {
     if ranges.len() < 2 {
         return vec![Piece::Text(p)];
     }
-    let mut out: Vec<Para> = ranges.iter().map(|r| Para { level: p.level, quote: p.quote, ..Para::new(p.look, &p.text[r.clone()]) }).collect();
+    // A piece may begin with a word of the other direction.
+    let rtl = Some(p.from_right());
+    let mut out: Vec<Para> = ranges.iter().map(|r| Para { level: p.level, quote: p.quote, rtl, ..Para::new(p.look, &p.text[r.clone()]) }).collect();
     out[0].mark = p.mark;
     let mut k = 0;
     for (s, style) in p.spans {
@@ -694,6 +696,20 @@ mod tests {
     #[track_caller]
     fn is(lang: &str, text: &str, want: &[(&str, Class)]) {
         assert_eq!(parts(lang, text), want, "{lang}: {text}");
+    }
+
+    /// A paragraph goes on from the side it began at, also where a piece begins with a word of the
+    /// other direction.
+    #[test]
+    fn all_pieces_of_a_paragraph_are_read_the_same_way() {
+        let from_right = |text: &str, rtl| {
+            let all: Vec<bool> = cut(Para { rtl, ..Para::new(Look::H1, text) }).iter().map(|p| if let Piece::Text(p) = p { p.from_right() } else { panic!("{p:?}") }).collect();
+            assert!(all.len() > 2 && all.iter().all(|r| *r == all[0]), "{all:?}");
+            all[0]
+        };
+        let (hebrew, czech) = ("שלום ".to_string() + &"Praha 12. ".repeat(WHOLE / 4), "Slovo ".to_string() + &"שלום ".repeat(WHOLE / 4));
+        assert!(from_right(&hebrew, None) && from_right(&czech, Some(true)));
+        assert!(!from_right(&czech, None) && !from_right(&hebrew, Some(false)));
     }
 
     #[test]

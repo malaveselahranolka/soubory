@@ -785,6 +785,36 @@ fn documents_that_are_read_from_the_right() {
     assert_eq!(d.tables[0].widths.iter().rev().collect::<Vec<_>>(), d.tables[1].widths.iter().collect::<Vec<_>>());
 }
 
+/// What is too long for one layout goes on from the side it began at.
+#[test]
+fn long_texts_go_on_from_the_same_side() {
+    let (hebrew, czech) = ("שלום ".to_string() + &"Praha 12. ".repeat(1500), "Slovo ".to_string() + &"שלום ".repeat(2000));
+    // The way every piece is read, and for a cell whether it stands at the right end.
+    let sides = |d: &Doc| {
+        let all: Vec<(bool, bool)> = d.pieces.iter().filter_map(|p| match p {
+            Piece::Text(p) => Some((p.from_right(), p.from_right())),
+            // As flow.rs puts it.
+            Piece::Row(r) => Some((r.cells[0].from_right(), if r.right & 1 == 1 { !r.cells[0].from_right() || r.cells[0].rtl.is_none() } else { r.cells[0].from_right() })),
+            _ => None,
+        }).collect();
+        assert!(all.len() > 2 && all.iter().all(|s| *s == all[0]), "{all:?}");
+        all[0]
+    };
+    let word = |props: &str, t: &str| format!("<w:p><w:pPr>{props}</w:pPr><w:r><w:t>{t}</w:t></w:r></w:p>");
+    let read = |body: &str| sides(&open(docx(body)).unwrap());
+    let head = r#"<w:outlineLvl w:val="0"/>"#;
+    for (props, t, right) in [("", &hebrew, true), (head, &hebrew, true), ("<w:bidi/>", &czech, true), ("", &czech, false), (r#"<w:bidi w:val="0"/>"#, &hebrew, false)] {
+        assert_eq!(read(&word(props, t)), (right, right), "{props} {}", &t[..10]);
+    }
+    let table = |props: &str, t: &str| format!("<w:tbl><w:tr><w:tc><w:tcPr/>{}</w:tc><w:tc><w:tcPr/>{}</w:tc></w:tr></w:tbl>", word(props, t), word("", "b"));
+    let end = r#"<w:jc w:val="right"/>"#;
+    for (props, t, side) in [("", &hebrew, (true, true)), (end, &hebrew, (true, true)), (end, &czech, (false, true)), ("", &czech, (false, false))] {
+        assert_eq!(read(&table(props, t)), side, "{props} {}", &t[..10]);
+    }
+    // The old formats tell nothing.
+    assert_eq!(sides(&Doc { pieces: host::paragraphs(&hebrew), ..Default::default() }), (true, true));
+}
+
 /// A file of the old format with these names in its directory, four to a sector: the head, the table
 /// of sectors, then the directory with something else between its parts.
 pub fn old_file(names: &[&str]) -> Vec<u8> {

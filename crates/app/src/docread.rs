@@ -311,7 +311,8 @@ fn put(out: &mut Vec<Piece>, mut p: Para) {
     while p.text.len() > STRETCH {
         let mut at = (0..=STRETCH).rev().find(|&i| p.text.is_char_boundary(i)).unwrap_or(0);
         at = p.text[..at].rfind(char::is_whitespace).filter(|&i| i > STRETCH / 2).unwrap_or(at);
-        let mut rest = Para { text: p.text.split_off(at), mark: String::new(), ..p.clone() };
+        // The rest may begin with a word of the other direction.
+        let mut rest = Para { rtl: Some(p.from_right()), text: p.text.split_off(at), mark: String::new(), ..p.clone() };
         rest.spans = p.spans.iter().filter(|s| s.0.end > at).map(|s| (s.0.start.max(at) - at..s.0.end - at, s.1)).collect();
         p.spans.retain(|s| s.0.start < at);
         p.spans.iter_mut().for_each(|s| s.0.end = s.0.end.min(at));
@@ -385,12 +386,16 @@ impl Grid {
         }
         tables.push(Table { widths, fit: true });
         let table = (tables.len() - 1).min(u16::MAX as usize) as u16;
-        for r in self.rows {
+        for mut r in self.rows {
             // A cell is laid out whole too: a long one goes on in further rows.
             let mut rows = vec![vec![Para::default(); n]];
             for (k, cell) in r.cells.into_iter().enumerate() {
-                let mut parts = Vec::new();
-                put(&mut parts, flat(cell));
+                let (mut parts, p) = (Vec::new(), flat(cell));
+                if p.text.len() > STRETCH && p.rtl.is_none() && p.from_right() {
+                    // `put` says so by `rtl` in what follows, and then the right is where lines begin.
+                    r.right &= !(1 << k);
+                }
+                put(&mut parts, p);
                 rows.resize(rows.len().max(parts.len()), vec![Para::default(); n]);
                 for (row, part) in rows.iter_mut().zip(parts) {
                     if let Piece::Text(p) = part {
@@ -429,12 +434,14 @@ fn flat(cell: Vec<Piece>) -> Para {
             all.text.push_str(gap);
         }
         let at = all.text.len();
+        if at == 0 {
+            all.rtl = p.rtl;
+        }
         if matches!(p.look, Look::H1 | Look::H2 | Look::H3) {
             p.spans = vec![(0..p.text.len(), Style::Bold)];
         }
         all.spans.extend(p.spans.into_iter().map(|s| (s.0.start + at..s.0.end + at, s.1)));
         all.text.push_str(&p.text);
-        all.rtl = all.rtl.or(p.rtl);
     };
     for piece in cell {
         match piece {

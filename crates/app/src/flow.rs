@@ -57,7 +57,7 @@ impl Para {
         Para { text: text.into(), look, ..Default::default() }
     }
 
-    fn from_right(&self) -> bool {
+    pub fn from_right(&self) -> bool {
         // Hebrew, Arabic and the scripts beside them, and the invisible marks of a direction.
         let right = |c: char| matches!(c, '\u{590}'..='\u{8FF}' | '\u{200F}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFE}' | '\u{10800}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}');
         self.rtl.unwrap_or_else(|| self.text.chars().find(|&c| c.is_alphabetic() || matches!(c, '\u{200E}' | '\u{200F}')).is_some_and(right))
