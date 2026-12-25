@@ -1202,11 +1202,11 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
         }
         all.cancelled |= progress::cancelled();
         all.refilled();
+        find_out(&mut failed);
         if failed.is_empty() || all.cancelled {
             all.failed = failed;
             break;
         }
-        find_out(&mut failed);
         if tell(owner, kind, &failed, total, &all) {
             todo = again(kind, &failed);
             how = ask;

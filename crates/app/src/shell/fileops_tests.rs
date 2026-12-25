@@ -133,6 +133,10 @@ fn what_cannot_be_reached_is_not_called_missing() {
         assert_eq!(why(&ops::run(none, kind, vec![Item { name: Some("b.txt".into()), ..Item::new(&gone) }])), ["jednotka není připojená"]);
     }
     assert_eq!(why(&ops::run_binned(none, vec![Item::new(&gone)])), ["jednotka není připojená"]);
+    // Also when the user cancels meanwhile.
+    let two = [&gone, &away.join("b.txt")].map(Item::new).to_vec();
+    let (_, r) = crate::progress::tests::as_operation(|done, _| done == 1, move |h| ops::run_binned(h, two));
+    assert_eq!((r.cancelled, why(&r)), (true, vec!["jednotka není připojená".to_string(); 2]));
     assert_eq!(why(&rename_now(none, &gone, "b.txt")), ["jednotka není připojená"]);
     assert_eq!(why(&make_named_dir(none, &away, "Nová složka")), ["jednotka není připojená"]);
     make_links(none, vec![gone.clone()], b.root.clone(), nothing_after());

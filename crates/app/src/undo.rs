@@ -450,6 +450,12 @@ fn at(f: &Fact) -> &Path {
     }
 }
 
+/// Whether `o`, the other version of the one at `p`, is there. (In the very same place: that one was gone, and
+/// the one at `p` came there instead.)
+fn is_there(o: &Path, p: &Path) -> bool {
+    !ops::same(o, p) && ops::there(o)
+}
+
 /// Of the two versions of a file (`Report::other`) one was moved.
 fn follow(other: &mut HashMap<String, PathBuf>, facts: &[Fact]) {
     for (from, to) in facts.iter().filter_map(|f| if let Fact::Moved(a, b) | Fact::Recycled(a, b) = f { Some((a, b)) } else { None }) {
@@ -472,7 +478,7 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf], other: HashMap<String, P
     // The version there is the only one left where the other one is not in the bin any more: it stays.
     let mut ways = Ways::default();
     let leaves = |f: &&Fact| matches!(f, Fact::Created(_)) || matches!(f, Fact::Moved(a, _) if goes_to_bin(a));
-    let lone: HashSet<String> = facts.iter().filter(leaves).map(|f| ops::key(at(f))).filter(|k| out.other.get(k).is_some_and(|o| ways.blocked(o).is_none() && !ops::there(o))).collect();
+    let lone: HashSet<String> = facts.iter().filter(leaves).map(at).filter(|p| out.other.get(&ops::key(p)).is_some_and(|o| ways.blocked(o).is_none() && !is_there(o, p)) && ops::there(p)).map(ops::key).collect();
     let is_of = |f: &Fact, set: &HashSet<String>, other: &HashMap<String, PathBuf>| {
         let k = ops::key(at(f));
         set.contains(&k) || other.get(&k).is_some_and(|o| set.contains(&ops::key(o)))
@@ -540,7 +546,7 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf], other: HashMap<String, P
                     let (other, late) = (out.other.clone(), late.clone());
                     let has_other = move |p: &Path| {
                         let k = ops::key(p);
-                        let there = other.get(&k).is_none_or(|o| ops::there(o));
+                        let there = other.get(&k).is_none_or(|o| is_there(o, p));
                         late.borrow_mut().extend((!there).then_some(k));
                         there
                     };
