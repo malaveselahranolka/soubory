@@ -8,9 +8,11 @@ use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font, Gfx};
 use crate::phosphor::{Ico, Weight};
 use crate::preview::{Content, Part, Preview, Value};
+use crate::swap::Stamp;
 use crate::theme::Theme;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use crop::Crop;
+use turn::Then;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -69,13 +71,19 @@ struct Ql {
     crop: Option<Crop>,
     /// It is to be cropped, as soon as it is here.
     crops: bool,
-    /// What waits until the picture is turned in its file.
-    then: Option<After>,
+    /// The file is to be opened, as soon as the picture is turned in it.
+    opens: bool,
+    /// How fm has left the file, when it has turned or made it. For a picture that was not read since.
+    left: Option<Stamp>,
+    /// By so many quarters it was turned in the file while it was on show.
+    stands: u8,
     /// The copy or the crop on show was made from this file. True: it stands for the row of that one,
     /// for its own is not in the list, or not yet.
     from: Option<(PathBuf, bool)>,
     /// What came of the last turn or crop, and whether that is bad news.
     said: Option<(String, bool)>,
+    /// It has been painted where it can be seen, and goes after a while.
+    seen: bool,
     /// It came of an undo and names its file, so it stays when that brings another one on show.
     names: bool,
 }
@@ -170,8 +178,8 @@ impl Ql {
     fn new(hwnd: HWND, gfx: Gfx, entry: Entry, theme: Theme) -> Ql {
         let view = Preview::new(hwnd, false, 2560);
         let (path, index, size, scale) = (PathBuf::new(), (1, 1), (0.0, 0.0), 1.0);
-        let (hover, pressed, focus, own, crop, then, from, said) = Default::default();
-        Ql { hwnd, owner: HWND::default(), gfx, rt: None, view, quiet: false, path, entry, index, size, scale, hover, pressed, focus, theme, own, edits: false, crop, crops: false, then, from, said, names: false }
+        let (hover, pressed, focus, own, crop, left, from, said) = Default::default();
+        Ql { hwnd, owner: HWND::default(), gfx, rt: None, view, quiet: false, path, entry, index, size, scale, hover, pressed, focus, theme, own, edits: false, crop, crops: false, opens: false, left, stands: 0, from, said, seen: false, names: false }
     }
 
     /// The frame in the theme's colours. The glass look brings its opaque tokens, not real glass:
@@ -277,15 +285,19 @@ pub fn with_preview(f: &mut dyn FnMut(&mut Preview) -> bool) {
             ql.changed();
         }
     });
-    go_on();
 }
 
 pub fn close() {
-    write();
+    leave(OWNER.get());
+}
+
+/// Closes it, then writes the turns: what is said of them meets a window `to` that can show it.
+fn leave(to: HWND) {
     OWNER.set(HWND::default());
     if let Some(ql) = QL.with(|q| q.borrow_mut().take()) {
         destroy(ql);
     }
+    write_for(to);
 }
 
 /// Closes it when its file is on the drive `root` ("E:\\"), which is to be removed.
@@ -375,7 +387,7 @@ pub fn pause(window: HWND) {
 /// `window` is closing: a preview it opened goes with it.
 pub fn owner_closed(window: HWND) {
     if OWNER.get() == window {
-        close();
+        leave(crate::win::windows().into_iter().find(|&w| w != window).unwrap_or(window));
     }
 }
 
@@ -426,14 +438,12 @@ pub fn follow(app: &mut App) {
 }
 
 fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
-    if with_ql(|ql| ql.path != path) == Some(true) {
-        write();
-    }
     let (own, hidden, edits) = (crate::paint::own_icon(app, &entry), app.prefs.show_hidden, actions::in_look(app, index.0 - 1));
     crate::media::soon(app, &path, &entry);
-    with_ql(|ql| {
-        if ql.path != path {
-            (ql.crop, ql.crops, ql.then, ql.from) = Default::default();
+    let other = with_ql(|ql| {
+        let other = ql.path != path;
+        if other {
+            (ql.crop, ql.crops, ql.opens, ql.left, ql.stands, ql.from) = Default::default();
             if !ql.names {
                 ql.said = None;
             }
@@ -441,7 +451,12 @@ fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
         ql.view.hidden = hidden;
         (ql.own, ql.edits, ql.index) = (own, edits, index);
         ql.show(path, entry);
+        other
     });
+    // Only now: what is said of the picture that was left is not for this window any more.
+    if other == Some(true) {
+        write();
+    }
 }
 
 /// The next or previous item in the folder's order. Up and down in a grid go by rows, as there.
@@ -470,38 +485,38 @@ fn write_for(owner: HWND) {
     }
 }
 
-/// Does what waits, once the picture is turned in its file; what is cropped has to be read from there
-/// again as well.
+/// Opens the file, once the picture is turned in it.
 fn go_on() {
-    let ready = |ql: &mut Ql| {
-        let save = matches!(ql.then, Some(After::Save));
-        (!turn::busy(&ql.path) && (!save || ql.view.settled())).then(|| ql.then.take()).flatten()
-    };
-    let app = || unsafe { crate::win::app_of(OWNER.get()).as_mut() };
-    match with_ql(ready).flatten() {
-        Some(After::Press(Part::Open)) => {
-            if let Some((h, path)) = with_ql(|ql| (ql.hwnd, ql.path.clone())) {
-                let app = app();
-                close();
-                open_shown(app, h, &path);
-            }
-        }
-        Some(After::Save) => {
-            let job = with_ql(|ql| {
-                let c = ql.crop.as_mut().filter(|c| !c.whole())?;
-                c.saving = true;
-                Some((ql.owner, c.wic(), ql.view.image()?.was, ql.path.clone()))
-            });
-            if let Some((owner, part, was, path)) = job.flatten() {
-                actions::look(owner, Act::Crop(part, was), path);
-            }
-        }
-        Some(After::Undo(back)) => {
-            if let Some(app) = app() {
-                undo(app, back);
-            }
-        }
-        _ => {}
+    let ready = |ql: &mut Ql| (!turn::busy(&ql.path) && std::mem::take(&mut ql.opens)).then(|| (ql.hwnd, ql.path.clone()));
+    if let Some((h, path)) = with_ql(ready).flatten() {
+        let app = unsafe { crate::win::app_of(OWNER.get()).as_mut() };
+        close();
+        open_shown(app, h, &path);
+    }
+}
+
+/// Saves the crop, or has that wait for the turn. It is cut out of the picture that is on show now: of
+/// the file as it was read, or as fm has left it since.
+fn save() {
+    let job = with_ql(|ql| {
+        let was = ql.view.image().and_then(|p| p.was).or(ql.left);
+        let c = ql.crop.as_mut().filter(|c| !c.whole())?;
+        c.saving = true;
+        Some((ql.owner, c.wic(), was, ql.path.clone()))
+    });
+    let Some((owner, part, was, path)) = job.flatten() else { return };
+    if turn::then(&path, Then::Save(part)) {
+        write();
+    } else {
+        actions::look(owner, Act::Crop(part, was), path);
+    }
+}
+
+/// What has waited for a turn of `path`, which is over now and has left the file like this.
+pub fn after(app: &mut App, path: PathBuf, left: Option<Stamp>, then: Then) {
+    match then {
+        Then::Save(part) => actions::look(app.hwnd, Act::Crop(part, left), path),
+        Then::Undo(back) => undo(app, back),
     }
 }
 
@@ -518,6 +533,9 @@ fn undo(app: &mut App, back: bool) {
 /// „Oříznout…“ in the menu of the selection.
 pub fn crop(app: &mut App) {
     if OWNER.get() == app.hwnd {
+        if let Some((path, ..)) = current_item(app) {
+            chosen(app, &path);
+        }
         follow(app);
     } else {
         close();
@@ -530,14 +548,32 @@ pub fn crop(app: &mut App) {
     });
     write();
     if let Some(h) = hwnd {
-        let _ = unsafe { SetForegroundWindow(h) };
+        unsafe {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+        }
     }
 }
 
-/// A turn or a crop of `path` for Quick Look over `owner` is over. `new`: the file that came of it.
-pub fn over(owner: HWND, act: Act, path: &Path, done: bool, new: Option<(PathBuf, Entry)>, text: &str) -> Look {
+/// The user asks for `path` itself: the copy or the crop that stands for its row makes way.
+pub fn chosen(app: &mut App, path: &Path) {
+    if OWNER.get() == app.hwnd && with_ql(|ql| ql.from.take_if(|f| f.1 && f.0 == path).is_some()) == Some(true) {
+        app.invalidate();
+    }
+}
+
+/// A crop of `path` waits for its turn.
+pub fn saves(path: &Path) -> bool {
+    turn::saves(path)
+}
+
+/// A turn or a crop of `path` for Quick Look over `owner` is over. `new`: the file that came of it;
+/// `left`: how that one is now, or the one that was turned. Comes back with what has waited for it.
+pub fn over(owner: HWND, act: Act, path: &Path, done: bool, new: Option<(PathBuf, Entry)>, left: Option<Stamp>, text: &str) -> (Look, Option<Then>) {
     let turned = if let Act::Turn(q) = act { Some(q) } else { None };
-    let rest = turned.is_some() && turn::over(path, done, new.as_ref().map(|n| &*n.0));
+    let (rest, then) = if turned.is_some() { turn::over(path, done, new.as_ref().map(|n| &*n.0)) } else { Default::default() };
     let here = with_ql(|ql| {
         if ql.owner != owner || ql.path != path {
             return false;
@@ -545,8 +581,11 @@ pub fn over(owner: HWND, act: Act, path: &Path, done: bool, new: Option<(PathBuf
         // The frame goes with a crop that is saved, and with a turn that never came about.
         if turned.is_some() != done {
             ql.crop = None;
-        } else if let Some(c) = &mut ql.crop {
+        } else if let Some(c) = ql.crop.as_mut().filter(|_| turned.is_none()) {
             c.saving = false;
+        }
+        if done {
+            (ql.left, ql.stands) = (left, (ql.stands + turned.unwrap_or(0)) % 4);
         }
         match (new, turned) {
             (Some((p, e)), _) => {
@@ -555,7 +594,7 @@ pub fn over(owner: HWND, act: Act, path: &Path, done: bool, new: Option<(PathBuf
             }
             (None, Some(q)) if done => ql.view.written(q),
             _ => {
-                (ql.crops, ql.then) = (false, None);
+                (ql.crops, ql.opens) = (false, false);
                 ql.view.anew();
                 ql.changed();
             }
@@ -563,16 +602,16 @@ pub fn over(owner: HWND, act: Act, path: &Path, done: bool, new: Option<(PathBuf
         if !text.is_empty() {
             ql.say(text, !done);
         }
-        ql.soon(if ql.then.is_some() { 10 } else { REST });
+        ql.soon(if ql.opens || saves(&ql.path) { 10 } else { REST });
         true
     });
     match here {
-        Some(true) => return Look::Here,
+        Some(true) => return (Look::Here, then),
         // Nobody looks at it any more.
         _ if rest => write_for(owner),
         _ => {}
     }
-    if here.is_some() { Look::Elsewhere } else { Look::Closed }
+    (if here.is_some() { Look::Elsewhere } else { Look::Closed }, then)
 }
 
 /// An undo or a redo in the window `app` is over: it says so here as well, for this window lies over
@@ -612,9 +651,24 @@ impl Ql {
     }
 
     fn say(&mut self, text: &str, bad: bool) {
-        (self.said, self.names) = (Some((text.to_string(), bad)), false);
-        self.after(TIMER_SAID, if bad { 9000 } else { 4000 });
+        (self.said, self.names, self.seen) = (Some((text.to_string(), bad)), false, false);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SAID);
+        }
         self.invalidate();
+    }
+
+    /// The window was painted. A minimised one shows nothing, and a hidden one does not come here.
+    fn painted(&mut self) {
+        if let Some((_, bad)) = self.said.as_ref().filter(|_| !self.seen && !unsafe { IsIconic(self.hwnd) }.as_bool()) {
+            self.after(TIMER_SAID, if *bad { 9000 } else { 4000 });
+            self.seen = true;
+        }
+    }
+
+    /// How the picture stands, seen from how it did when it came.
+    fn stand(&self) -> u8 {
+        (self.stands + turn::wanted(&self.path)) % 4
     }
 
     fn say_of_undo(&mut self, text: &str, bad: bool) {
@@ -622,9 +676,9 @@ impl Ql {
         self.names = true;
     }
 
-    /// A picture that can be turned and cropped is on show.
+    /// A picture that can be turned and cropped is on show, or will be in a moment.
     fn picture(&self) -> bool {
-        self.edits && self.view.image().is_some()
+        self.edits && (self.view.image().is_some() || self.view.returns())
     }
 
     /// The picture as it is to be seen now: turned as was pressed, with the frame of a crop that fits.
@@ -636,7 +690,9 @@ impl Ql {
         let Some(full) = self.view.image().map(|p| p.full) else {
             // Being read, or it cannot be.
             if !self.view.returns() {
-                (self.crop, self.crops, self.then) = (None, false, None);
+                (self.crop, self.crops, self.opens) = (None, false, false);
+                // Nobody has seen what would be turned.
+                turn::forget(&self.path);
             }
             return;
         };
@@ -646,24 +702,24 @@ impl Ql {
         }
     }
 
-    /// Where the picture lies while it is cropped.
-    fn on(&self) -> Rect {
-        self.view.fitted(areas(self).0, PAD, self.scale)
+    /// Where the picture lies while it is cropped. None: it is being read, and its frame has no place.
+    fn on(&self) -> Option<Rect> {
+        self.view.image().map(|_| self.view.fitted(areas(self).0, PAD, self.scale))
     }
 
     /// The button went down below the bar.
     fn hold(&mut self, x: f32, y: f32) {
         let on = self.on();
-        match &mut self.crop {
-            Some(c) if y >= BAR_H && !c.saving => c.down(on, x, y),
-            Some(_) => {}
-            None => self.view.down(x, y),
+        match (&mut self.crop, on) {
+            (Some(c), Some(on)) if y >= BAR_H && !c.saving => c.down(on, x, y),
+            (Some(_), _) => {}
+            (None, _) => self.view.down(x, y),
         }
     }
 
     /// The pointer moved; true when the frame of the crop went with it.
     fn drag(&mut self, x: f32, y: f32, ratio: bool) -> bool {
-        let on = self.on();
+        let Some(on) = self.on() else { return false };
         self.crop.as_mut().is_some_and(|c| c.drag(on, x, y, ratio))
     }
 
@@ -671,7 +727,8 @@ impl Ql {
     fn edit(&mut self, p: Part) -> After {
         self.invalidate();
         match p {
-            Part::TurnLeft | Part::TurnRight if self.picture() => {
+            // (A crop that waits to be saved was drawn on the picture as it stands.)
+            Part::TurnLeft | Part::TurnRight if self.picture() && !turn::saves(&self.path) => {
                 turn::press(&self.path, if p == Part::TurnRight { 1 } else { 3 });
                 self.soon(REST);
             }
@@ -680,7 +737,12 @@ impl Ql {
                 self.settle_picture();
                 return After::Write;
             }
-            Part::CropCancel => (self.crop, self.focus) = (None, None),
+            Part::CropCancel => {
+                if self.crop.as_ref().is_some_and(|c| c.saving) {
+                    turn::unsave(&self.path);
+                }
+                (self.crop, self.focus) = (None, None);
+            }
             Part::CropSave if self.saves() => return After::Save,
             _ => {}
         }
@@ -689,7 +751,7 @@ impl Ql {
 
     /// „Uložit výřez“ has something to save.
     fn saves(&self) -> bool {
-        self.crop.as_ref().is_some_and(|c| !c.whole() && !c.saving) && !matches!(self.then, Some(After::Save))
+        self.crop.as_ref().is_some_and(|c| !c.whole() && !c.saving) && !turn::saves(&self.path)
     }
 
     /// While a picture is cropped all keys are for that, so that none closes the window or goes on to
@@ -798,14 +860,13 @@ fn bar(ql: &Ql) -> Bar {
 
 /// Tab's way round the window.
 fn ring(ql: &Ql) -> Vec<Part> {
-    let frame = ql.crop.as_ref().map(|c| (Part::Frame, c.rect(ql.on())));
     let buttons = bar(ql).buttons.into_iter().filter(|b| b.0 != Part::CropSave || ql.saves());
-    frame.into_iter().chain(ql.view.parts()).chain(buttons).map(|p| p.0).collect()
+    ql.crop.iter().map(|_| Part::Frame).chain(ql.view.parts().into_iter().chain(buttons).map(|p| p.0)).collect()
 }
 
 impl Ql {
     fn at(&self, x: f32, y: f32) -> Option<Part> {
-        bar(self).buttons.into_iter().find(|b| b.1.contains(x, y)).map(|b| b.0).or_else(|| self.crop.as_ref().and_then(|_| self.on().contains(x, y).then_some(Part::Frame))).or_else(|| self.view.at(x, y))
+        bar(self).buttons.into_iter().find(|b| b.1.contains(x, y)).map(|b| b.0).or_else(|| self.crop.as_ref().and_then(|_| self.on()?.contains(x, y).then_some(Part::Frame))).or_else(|| self.view.at(x, y))
     }
 
     /// What has the keyboard, while it is there.
@@ -851,9 +912,10 @@ impl Ql {
             (VK_SPACE | VK_RETURN, Some(p)) if p != Part::Doc => return After::Press(p),
             (VK_R, _) if !ctrl && self.edits => return self.edit(if shift { Part::TurnLeft } else { Part::TurnRight }),
             (VK_C, _) if !ctrl && !shift && self.edits => return self.edit(Part::Crop),
-            // Not in the file yet: nothing to undo.
-            (VK_Z, _) if ctrl && self.edits && turn::forget(&self.path) => {}
-            (VK_Z | VK_Y, _) if ctrl && self.edits => return After::Undo(vk == VK_Z),
+            // Not in a file yet: nothing to undo.
+            (VK_Z, _) if ctrl && !shift && self.edits && (turn::unsave(&self.path) || turn::forget(&self.path)) => {}
+            (VK_Z, _) if ctrl && self.edits => return After::Undo(!shift),
+            (VK_Y, _) if ctrl && !shift && self.edits => return After::Undo(false),
             (VK_ESCAPE, Some(_)) => self.focus = None,
             _ if !ctrl && !shift && focus.is_some_and(|p| self.view.key_on(p, vk)) || self.view.key(vk, ctrl, shift) => {}
             (VK_ESCAPE | VK_SPACE, _) => return After::Close,
@@ -889,21 +951,36 @@ fn run(a: After) {
         After::Press(p) if p != Part::Open => press(p),
         After::Close => close(),
         After::Write => write(),
-        After::Press(_) | After::Save | After::Undo(_) => {
-            with_ql(|ql| ql.then = Some(a));
+        After::Press(_) => {
+            with_ql(|ql| ql.opens = true);
             write();
             go_on();
+        }
+        After::Save => save(),
+        After::Undo(back) => {
+            if with_ql(|ql| turn::then(&ql.path, Then::Undo(back))) == Some(true) {
+                write();
+            } else if let Some(app) = unsafe { crate::win::app_of(OWNER.get()).as_mut() } {
+                undo(app, back);
+            }
         }
     }
 }
 
 /// WM_KEYDOWN. `again`: the key has been down since before.
-fn down(vk: VIRTUAL_KEY, (ctrl, shift, _alt): (bool, bool, bool), _again: bool) {
+fn down(vk: VIRTUAL_KEY, (ctrl, shift, alt): (bool, bool, bool), again: bool) {
+    // The Enter that saved a crop must not open it, nor the Esc that left one close the window. AltGr
+    // comes as Ctrl with Alt.
+    if again && matches!(vk, VK_RETURN | VK_ESCAPE | VK_SPACE) || alt && matches!(vk, VK_Z | VK_Y) {
+        return;
+    }
     match with_ql(|ql| ql.key(vk, ctrl, shift)) {
-        // Moves the selection in the main window; the preview follows.
+        // Moves the selection in the main window, and the preview at once: the next key may be here
+        // before that window paints.
         Some(After::Step) => {
             if let Some(app) = unsafe { crate::win::app_of(OWNER.get()).as_mut() } {
                 step(app, vk);
+                follow(app);
             }
         }
         Some(a) => run(a),
@@ -953,8 +1030,8 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
     let (area, strip) = areas(ql);
     c.fill(Rect::new(0.0, BAR_H, w, h - BAR_H), t.card);
     draw_content(ql, c, t, area);
-    if let Some(crop) = &ql.crop {
-        crop.draw(c, ql.on());
+    if let (Some(crop), Some(on)) = (&ql.crop, ql.on()) {
+        crop.draw(c, on);
     }
     let focus = ql.focused();
     ql.view.draw_strip(c, t, strip, (ql.hover, focus));
@@ -1207,7 +1284,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 BeginPaint(hwnd, &mut ps);
                 with_ql(|ql| {
                     let theme = ql.theme.clone();
-                    paint(ql, &theme)
+                    paint(ql, &theme);
+                    ql.painted();
                 });
                 let _ = EndPaint(hwnd, &ps);
                 uia::after_paint(hwnd);
@@ -1238,12 +1316,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
-            // (On while something is being written: what was pressed meanwhile is next.)
+            // (On while something is being written: what was pressed meanwhile is next. And while the
+            // picture is being read, which may turn out to be none.)
             WM_TIMER if w.0 == TIMER_TURN => {
-                if with_ql(|ql| turn::writing(&ql.path)) != Some(true) {
+                let (writing, unread) = with_ql(|ql| (turn::writing(&ql.path), ql.view.returns())).unwrap_or_default();
+                if !writing && !unread {
                     let _ = KillTimer(Some(hwnd), TIMER_TURN);
                 }
-                write();
+                if !unread {
+                    write();
+                }
                 go_on();
                 LRESULT(0)
             }
@@ -1321,7 +1403,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let shape = with_ql(|ql| {
                     let (x, y) = (p.x as f32 / ql.scale, p.y as f32 / ql.scale);
                     let c = ql.crop.as_ref().filter(|c| y >= BAR_H && !c.saving)?;
-                    Some(match c.hold(ql.on(), x, y) {
+                    Some(match c.hold(ql.on()?, x, y) {
                         crop::Hold::Inside => IDC_SIZEALL,
                         crop::Hold::Outside => IDC_CROSS,
                         crop::Hold::Edge(0, _) => IDC_SIZENS,

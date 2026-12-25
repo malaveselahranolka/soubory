@@ -83,7 +83,7 @@ pub fn id(p: Part) -> [i32; 2] {
 impl Ql {
     /// Everything below the window, in the order of Tab.
     fn all(&self) -> Vec<(Part, Rect)> {
-        let frame = self.crop.as_ref().map(|c| (Part::Frame, c.rect(self.on())));
+        let frame = self.crop.as_ref().map(|c| (Part::Frame, self.on().map_or(Rect::default(), |on| c.rect(on))));
         frame.into_iter().chain(self.view.all()).chain(bar(self).buttons).collect()
     }
 
@@ -454,12 +454,25 @@ struct Seen {
     /// What came of a turn or a crop, and where the frame of a crop is.
     said: String,
     frame: String,
+    /// How the picture of this file stands ([`Ql::stand`]).
+    stand: (PathBuf, u8),
     parts: Vec<(Of, Value)>,
     focus: Option<Of>,
 }
 
 thread_local! {
     static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
+}
+
+/// A picture that turns looks the same to who does not see it. Nothing of another file.
+fn turned(was: &(PathBuf, u8), is: &(PathBuf, u8)) -> Option<&'static str> {
+    match (is.1 + 4 - was.1) % 4 {
+        _ if was.0 != is.0 => None,
+        1 => Some("Otočeno doprava"),
+        2 => Some("Otočeno o 180 stupňů"),
+        3 => Some("Otočeno doleva"),
+        _ => None,
+    }
 }
 
 /// After every paint: tells listening clients what changed. Outside `with_ql`, for raising an event
@@ -475,6 +488,7 @@ pub fn after_paint(hwnd: HWND) {
         note: note(ql),
         said: ql.said.as_ref().map_or(String::new(), |s| s.0.clone()),
         frame: ql.crop.as_ref().map_or(String::new(), Crop::value),
+        stand: (ql.path.clone(), ql.stand()),
         parts: ql.all().iter().map(|p| (of(ql, p.0), ql.view.value(p.0))).collect(),
         focus: ql.focused().filter(|_| unsafe { GetFocus() } == ql.hwnd).map(|p| of(ql, p)),
     });
@@ -492,7 +506,7 @@ pub fn after_paint(hwnd: HWND) {
         now.note = prev.as_ref().map(|p| p.note.clone()).unwrap_or_default();
         now.path = prev.as_ref().map(|p| p.path.clone()).unwrap_or_default();
     }
-    let (words, frame) = (now.said.clone(), now.frame.clone());
+    let (words, frame, stand) = (now.said.clone(), now.frame.clone(), now.stand.clone());
     let (told, page, note) = (now.path.clone(), now.page, now.note.clone());
     let (parts, focus) = (now.parts.iter().map(|p| p.0).collect::<Vec<_>>(), now.focus);
     let values: Vec<(Of, Value, Value)> = prev
@@ -529,6 +543,8 @@ pub fn after_paint(hwnd: HWND) {
         }
         if prev.said != words && !words.is_empty() {
             say(&words);
+        } else if let Some(way) = turned(&prev.stand, &stand) {
+            say(way);
         }
         for (o, old, new) in values {
             let bit = |v: &Value| VARIANT::from(if *v == Value::Toggle(true) { ToggleState_On.0 } else { ToggleState_Off.0 });
@@ -546,6 +562,40 @@ pub fn after_paint(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is pressed is heard, and nothing when the turn has only got into the file.
+    #[test]
+    fn a_turn_is_told() {
+        let (mut ql, _) = super::super::tests::painted();
+        ql.path = PathBuf::from(r"C:\fm-uia\a.jpg");
+        let mut was = (ql.path.clone(), ql.stand());
+        let mut heard = |ql: &Ql| {
+            let is = (ql.path.clone(), ql.stand());
+            turned(&std::mem::replace(&mut was, is.clone()), &is)
+        };
+        let press = |ql: &Ql, q| turn::press(&ql.path, q);
+        press(&ql, 1);
+        assert_eq!(heard(&ql), Some("Otočeno doprava"));
+        // Two before the next frame.
+        press(&ql, 1);
+        press(&ql, 1);
+        assert_eq!(heard(&ql), Some("Otočeno o 180 stupňů"));
+        press(&ql, 3);
+        assert_eq!((heard(&ql), heard(&ql)), (Some("Otočeno doleva"), None));
+        // Written, as `over` has it.
+        assert_eq!(turn::begin(), [(ql.path.clone(), 2)]);
+        QL.with(|q| *q.borrow_mut() = Some(Box::new(ql)));
+        super::super::over(HWND::default(), crate::actions::Act::Turn(2), std::path::Path::new(r"C:\fm-uia\a.jpg"), true, None, None, "");
+        let mut ql = *QL.with(|q| q.borrow_mut().take()).unwrap();
+        assert_eq!((heard(&ql), ql.stand()), (None, 2));
+        // Taken back with Ctrl+Z, and another file.
+        press(&ql, 1);
+        heard(&ql);
+        turn::forget(&ql.path);
+        assert_eq!(heard(&ql), Some("Otočeno doleva"));
+        (ql.path, ql.stands) = (PathBuf::from(r"C:\fm-uia\b.jpg"), 0);
+        assert_eq!(heard(&ql), None);
+    }
 
     /// The tree over a document with a link: names and order, what each can do, a link that belongs
     /// to another file, and a call while the state is away.

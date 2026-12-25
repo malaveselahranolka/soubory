@@ -153,7 +153,7 @@ fn five_presses_are_one_quarter_in_the_file() {
     assert!(seen(&p) == by_hand(&was, 1) && on_show() == by_hand(&was, 1));
     assert_eq!(crate::undo::next(true).as_deref(), Some("otočení „a.jpg“"));
     l.done();
-    assert!(on_show() == by_hand(&was, 1) && ql(|q| q.view.settled()));
+    assert!(on_show() == by_hand(&was, 1) && ql(|q| q.view.image().unwrap().was.is_some()));
     // Four presses are no step at all, nor are as many to one side as to the other.
     let bytes = std::fs::read(&p).unwrap();
     for keys in ["r r r r", "r shift+r", "r r shift+r r r r"] {
@@ -212,7 +212,7 @@ fn a_turn_that_fails_goes_back_and_says_why() {
     // The file is not opened in a program then either.
     l.keys("r");
     run(After::Press(Part::Open));
-    assert!(is_open() && ql(|q| q.then.is_none()));
+    assert!(is_open() && ql(|q| !q.opens));
     lock(false);
 }
 
@@ -297,8 +297,8 @@ fn a_crop_is_what_was_in_the_frame() {
         // Saved at once, though the picture is still to be read again after its turn.
         let a = l.keys("enter").pop().unwrap();
         assert_eq!(a, After::Save);
+        assert!(ql(|q| q.view.image().unwrap().was.is_none()));
         run(a);
-        assert!(ql(|q| q.then.is_some() && !q.saves()));
         l.done();
         let new = format!("{n} – výřez.jpg");
         assert_eq!((said(), l.shown()), (format!("Uloženo jako „{new}“. Originál zůstal beze změny."), new.clone()));
@@ -525,13 +525,13 @@ fn undo_and_redo_have_the_keys_of_the_window() {
     assert_eq!(press(VK_Z, true, true, false), 1, "Ctrl+Shift+Z");
     assert_eq!([press(VK_Z, true, false, true), press(VK_Y, true, false, true), press(VK_Z, true, true, true)], [1; 3], "AltGr");
     assert_eq!((press(VK_Z, true, false, false), press(VK_Y, true, false, false)), (0, 1));
-    // What is not in the file yet stays pressed with all of them but Ctrl+Z.
+    // What is not in the file yet is dropped by Ctrl+Z alone.
     press(VK_R, false, false, false);
-    press(VK_Z, true, true, false);
+    assert_eq!(press(VK_Z, true, true, false), 2);
+    press(VK_R, false, false, false);
     press(VK_Z, true, false, true);
     assert!(turn::busy(&p));
-    press(VK_Z, true, false, false);
-    assert!(!turn::busy(&p));
+    assert_eq!((press(VK_Z, true, false, false), turn::busy(&p)), (2, false));
 }
 
 /// The next key is there before the window has painted.
@@ -587,6 +587,20 @@ fn what_is_said_waits_until_it_can_be_seen() {
     let runs = || unsafe { KillTimer(Some(h), TIMER_SAID) }.is_ok();
     ql(|q| q.say("„a.jpg“ je jen pro čtení.", true));
     assert!(!runs());
+    let _ = unsafe { ShowWindow(h, SW_SHOWMINNOACTIVE) };
+    ql(Ql::painted);
+    assert!(!runs());
+    let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+    // From the first time it is there, not from the last one; and anew for what is said next.
+    ql(Ql::painted);
+    assert!(runs());
+    ql(Ql::painted);
+    assert!(!runs());
+    ql(|q| q.say("Uloženo.", false));
+    ql(Ql::painted);
+    assert!(runs());
+    ql(|q| q.hwnd = HWND::default());
+    let _ = unsafe { DestroyWindow(h) };
 }
 
 #[test]
@@ -611,7 +625,7 @@ fn the_original_can_be_had_again() {
     let mut l = Look::new("ql-original");
     l.put("a.bmp", &a_bmp());
     l.on("a.bmp");
-    let mut made = |l: &mut Look| {
+    let made = |l: &mut Look| {
         run(l.keys("c ctrl+shift+left enter").pop().unwrap());
         l.follow();
         assert!(l.shown().starts_with("a – výřez"), "it stays");
@@ -661,8 +675,8 @@ fn a_frame_without_its_picture_is_left_alone() {
     l.on("a.bmp");
     l.keys("c ctrl+shift+left");
     let g = Gfx::new().unwrap();
-    let mut frame = || ql(|q| super::tests::frame(q, &g));
-    let corner = ql(|q| q.crop.as_ref().unwrap().rect(q.on()));
+    let frame = || ql(|q| super::tests::frame(q, &g));
+    let corner = ql(|q| q.crop.as_ref().unwrap().rect(q.on().unwrap()));
     let there = ql(|q| std::mem::replace(&mut q.view.content, Content::Loading));
     let with = frame();
     let part = || ql(|q| q.crop.as_ref().unwrap().part);

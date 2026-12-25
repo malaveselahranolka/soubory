@@ -449,10 +449,6 @@ impl Preview {
         if let Content::Image(p) = &self.content { Some(p) } else { None }
     }
 
-    /// The picture on show is what the file holds now, as far as anybody has said.
-    pub fn settled(&self) -> bool {
-        !self.rereads && self.image().is_some_and(|p| p.was.is_some())
-    }
 
     /// Shows the picture turned right by so many quarters from how it is in the file.
     pub fn turn_to(&mut self, quarters: u8) {

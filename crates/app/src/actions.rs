@@ -157,29 +157,44 @@ fn start(app: &mut App, act: Act, paths: Vec<PathBuf>, fetch: bool) {
 /// Turns or crops the picture `path` for Quick Look over the window `owner`. What came of it, and what
 /// there is to say, goes there; to the window, when it does not show that picture any more.
 pub fn look(owner: HWND, act: Act, path: PathBuf) {
+    // A crop that has waited for this turn goes with it.
+    let lost = |p: &Path, text: &str| format!("{text}{}", if crate::quicklook::saves(p) { " Výřez se neuložil." } else { "" }).trim_start().to_string();
     if crate::fsys::hung(&path) {
-        if crate::quicklook::over(owner, act, &path, false, None, shell::HUNG) != Look::Here {
-            to_window(None, |a| a.fail(shell::HUNG));
+        let text = lost(&path, shell::HUNG);
+        if crate::quicklook::over(owner, act, &path, false, None, None, &text).0 != Look::Here {
+            to_window(crate::win::app_at(owner), |a| a.fail(&text));
         }
         return;
     }
-    let told = Arc::new(Mutex::new((Told { all: 1, ..Default::default() }, None)));
+    let told = Arc::new(Mutex::new((Told { all: 1, ..Default::default() }, None, None)));
     let (what, plan, asked) = (act.what(std::slice::from_ref(&path)), Plan { sources: vec![path.clone()], ..Default::default() }, owner.0 as isize);
     let (theirs, one, since) = (told.clone(), path.clone(), Instant::now());
     let work = move |h| {
         let mut t = theirs.lock().unwrap();
         let r = work(h, act, std::slice::from_ref(&one), false, &mut t.0);
         t.1 = r.made.first().and_then(|p| Some((p.clone(), crate::fsys::entry_of(p)?)));
+        t.2 = match r.facts.first() {
+            Some(Fact::Turned { stamp, .. }) => Some(*stamp),
+            _ => r.made.first().and_then(|p| p.metadata().ok()).and_then(|m| Some((m.len(), m.modified().ok()?))),
+        };
         r
     };
     let after = move |mut app: Option<&mut App>, r: &Report| {
-        let (told, new) = std::mem::take(&mut *told.lock().unwrap());
-        match crate::quicklook::over(HWND(asked as *mut _), act, &path, !r.facts.is_empty(), new, &words(act, &told, &r.made, None)) {
-            Look::Here => _ = app.map(|a| select(a, r, since)),
+        let (told, new, left) = std::mem::take(&mut *told.lock().unwrap());
+        let (done, said) = (!r.facts.is_empty(), words(act, &told, &r.made, None));
+        let text = if done { said.clone() } else { lost(&path, &said) };
+        let now = new.as_ref().map_or_else(|| path.clone(), |n| n.0.clone());
+        let (look, then) = crate::quicklook::over(HWND(asked as *mut _), act, &path, done, new, left, &text);
+        match look {
+            Look::Here => _ = app.as_deref_mut().map(|a| select(a, r, since)),
+            _ if text != said => to_window(app.as_deref_mut(), |a| a.fail(&text)),
             // The user is at another picture by now, and stays there.
-            Look::Elsewhere => to_window(app, |a| say(a, act, r, &told, true)),
+            Look::Elsewhere => to_window(app.as_deref_mut(), |a| say(a, act, r, &told, true)),
             Look::Closed if app.is_some() => over(app.as_deref_mut(), act, r, &told, since),
             Look::Closed => to_window(None, |a| say(a, act, r, &told, true)),
+        }
+        if let Some(then) = then {
+            to_window(app, |a| crate::quicklook::after(a, now, left, then));
         }
     };
     crate::undo::run_plan(owner, what, plan, work, Box::new(after));
