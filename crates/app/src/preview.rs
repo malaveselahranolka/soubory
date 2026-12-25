@@ -1309,7 +1309,7 @@ pub fn watch() -> bool {
             p.made(if fsys::hung(&p.path) { cannot(NO_DRIVE) } else { Content::Stuck.into() });
         }
         let drawing = p.pages.as_ref().is_some_and(Pages::at_work);
-        busy |= drawing;
+        busy |= drawing || p.pages.as_ref().is_some_and(Pages::waits);
         busy |= p.tick();
         busy |= p.player.as_mut().is_some_and(Player::tick);
         drawing || was != std::mem::discriminant(&p.content)

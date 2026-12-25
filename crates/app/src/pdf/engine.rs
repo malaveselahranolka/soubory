@@ -135,6 +135,7 @@ impl Engine {
         let _in_use = self.file.lend(file)?;
         let s: IRandomAccessStream = unsafe { CreateRandomAccessStreamOverStream(&self.file.stream(), BSOS_DEFAULT)? };
         let doc = PdfDocument::LoadFromStreamAsync(&s)?.join()?;
+        self.read()?;
         let mut sizes = Vec::new();
         // A page that is broken itself is as large as the one before it; drawing it fails later.
         let mut size = (794.0f32, 1123.0f32);
@@ -192,8 +193,14 @@ impl Engine {
                 out.extend_from_slice(std::slice::from_raw_parts(m.bits.add(y * m.pitch as usize), row));
             }
             copy.Unmap()?;
+            self.read()?;
             Ok(out)
         }
+    }
+
+    /// The engine goes on without what it could not read, and says nothing of it.
+    fn read(&self) -> Result<()> {
+        self.file.failed().map_or(Ok(()), |e| Err(HRESULT::from_win32(e as u32).into()))
     }
 }
 
