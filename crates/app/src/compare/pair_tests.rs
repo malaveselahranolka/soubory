@@ -235,7 +235,7 @@ fn differences_are_selected() {
 
 #[test]
 fn the_summary_says_what_was_found() {
-    let c = |only, newer, other, unsure, all, hidden| Counts { only, newer, other, unsure, all, hidden };
+    let c = |only, newer, other, unsure, all, hidden| Counts { only, newer, other, unsure, all, hidden, protected: 0 };
     for (c, hidden, want) in [
         (c(0, 0, 0, 0, 0, 0), false, "Složky jsou stejné"),
         (c(12, 3, 1, 0, 20, 0), false, "Jen tady 12, novější 3, jiné 1"),
@@ -291,7 +291,7 @@ fn the_bar_drops_the_text_first_and_then_shortens_its_button() {
 
 #[test]
 fn the_question_says_all_that_will_happen() {
-    let d = |kind, size, online| Diff { rel: "x".into(), kind, dir: false, size, online, hidden: false };
+    let d = |kind, size, online| Diff { rel: "x".into(), kind, dir: false, size, online, cloud: false, hidden: Hidden::No };
     let q = |missing: usize, newer: usize, online: usize, side: usize| {
         let mut v = vec![d(Kind::Only(side), 100, 0); missing];
         v.extend(vec![d(Kind::Newer(side), 100, 0); newer]);
@@ -304,6 +304,8 @@ fn the_question_says_all_that_will_happen() {
     assert_eq!(q(1, 1, 0, RIGHT), ("Kopírovat doleva 1 chybějící a 1 novější položku (200 bajtů)?".into(), "Starší verze se přesune do koše.".into()));
     assert_eq!(q(2, 0, 1, LEFT), ("Kopírovat doprava 2 chybějící položky (200 bajtů)?".into(), "1 soubor se nejdřív stáhne z cloudu.".into()));
     assert_eq!(q(0, 5, 12, LEFT).0, "Kopírovat doprava 5 novějších položek (500 bajtů)?");
+    let folder = Diff { dir: true, cloud: true, ..d(Kind::Only(LEFT), 0, 0) };
+    assert_eq!(question(LEFT, &[folder]).1, "Některé složky jsou jen v cloudu: také se nejdřív stáhnou a v uvedené velikosti nejsou.");
 }
 
 #[test]
@@ -406,7 +408,7 @@ fn too_many_differences_are_not_copied() {
         panes::with_pane(&mut app, k, |a| assert!(!labels(a)[0].1 && labels(a)[1].1));
     }
     click(&mut app, 0);
-    assert!(!app.compare.as_ref().unwrap().copying);
+    assert!(note(&mut app).is_none());
 }
 
 #[test]
@@ -425,4 +427,113 @@ fn the_palette_offers_what_can_be_done() {
     assert_eq!(offered(&mut app), ["Porovnat panely"]);
     toggle(&mut app);
     assert_eq!(offered(&mut app), ["Porovnat obsah", "Ukončit porovnání", "Vybrat rozdíly"]);
+}
+
+/// A compared card dragged into a window that compares something else: it is out of its pair, and its
+/// button must not copy between the folders of the other one.
+#[test]
+fn a_card_from_another_window_is_out_of_its_pair() {
+    let (t, u) = (two("card1"), two("card2"));
+    u.file(LEFT, "dalsi.txt", "x", 0.0);
+    let (mut from, mut app) = (window(&t), window(&u));
+    toggle(&mut from);
+    toggle(&mut app);
+    from.new_tab(Loc::Folder(t.0.clone()));
+    let card = panes::remove(&mut from, 0);
+    from.after_tab_switch();
+    paint(&mut from);
+    assert!(from.compare.is_none() && from.tabs.len() == 1);
+    let ids: Vec<u64> = card.iter().map(|t| t.id).collect();
+    let at = panes::insert(&mut app, 2, card);
+    app.cur = at;
+    // Also before anything is painted.
+    assert!(button(&app).is_none_or(|b| !b.1), "{:?}", labels(&app));
+    app.after_tab_switch();
+    paint(&mut app);
+    assert!(app.tabs.iter().all(|t| t.compare.is_none() == ids.contains(&t.id)));
+    assert_eq!(rows(&app, at).iter().filter(|r| r.1 != "…").count(), 0);
+    assert!(app.compare.is_some() && crate::placebar::above(&app).is_none());
+    // The pair of the window goes on as it was.
+    app.cur = 0;
+    app.after_tab_switch();
+    paint(&mut app);
+    assert_eq!(labels(&app)[0], ("Kopírovat doprava (4)".to_string(), true));
+}
+
+/// A tab in Columns stays in them wherever it goes, so it is in them again after the comparison.
+#[test]
+fn columns_come_back_after_a_walk_through_folders() {
+    let t = two("columns");
+    let mut app = window(&t);
+    app.set_view(View::Columns);
+    toggle(&mut app);
+    assert_eq!(app.tab().view, View::List);
+    app.go(Loc::Folder(t.root(LEFT).join("spolu")));
+    paint(&mut app);
+    toggle(&mut app);
+    assert_eq!((app.tabs[0].view, places(&t, &app)), (View::Columns, ["spolu".to_string(), "spolu".to_string()]));
+    assert_ne!(app.tabs[1].view, View::Columns);
+}
+
+/// A slow server answers when the user looks at another tab already.
+#[test]
+fn the_other_pane_catches_up_when_its_tab_is_seen_again() {
+    let t = two("catchup");
+    let mut app = window(&t);
+    toggle(&mut app);
+    paint(&mut app);
+    let id = app.tabs[1].id;
+    app.go(Loc::Folder(t.root(LEFT).join("spolu")));
+    // It was asked for, and only now comes the answer.
+    app.compare.as_mut().unwrap().at = ["spolu".into(), "".into()];
+    app.new_tab(Loc::Folder(t.0.clone()));
+    led(&mut app, RIGHT, id, "".into(), "spolu".into(), Some(t.root(RIGHT).join("spolu")));
+    paint(&mut app);
+    app.cur = 0;
+    app.after_tab_switch();
+    paint(&mut app);
+    assert_eq!(places(&t, &app), ["spolu", "spolu"]);
+}
+
+fn at_root(t: &Trees, rel: &str) -> PathBuf {
+    at(&t.root(RIGHT), Path::new(rel))
+}
+
+#[test]
+fn the_other_pane_shows_the_name_its_disk_has() {
+    let t = Trees::new("names");
+    t.file(LEFT, r"Faktury\Leden\a.txt", "x", 0.0);
+    t.file(RIGHT, r"FAKTURY\leden\a.txt", "x", 0.0);
+    let mut app = window(&t);
+    toggle(&mut app);
+    paint(&mut app);
+    app.go(Loc::Folder(t.root(LEFT).join(r"Faktury\Leden")));
+    paint(&mut app);
+    // On the way up the folder it came from is selected.
+    for (at, from) in [("FAKTURY", r"FAKTURY\leden"), ("", "FAKTURY")] {
+        assert_eq!(app.tabs[1].loc, Loc::Folder(t.root(RIGHT).join(from)));
+        app.up();
+        paint(&mut app);
+        assert_eq!((&app.tabs[1].loc, app.tabs[1].selected_paths()), (&Loc::Folder(at_root(&t, at)), vec![t.root(RIGHT).join(from)]));
+    }
+}
+
+/// What a copy has only half done is no difference: a comparison of the same folders waits for its end.
+#[test]
+fn a_comparison_begun_during_a_copy_waits_for_its_end() {
+    let (t, u) = (two("during"), two("elsewhere"));
+    let (mut app, mut other) = (window(&t), window(&u));
+    let copy = copy::Running::new(&[t.root(LEFT).join("spolu"), t.0.join("jinam")]);
+    t.file(RIGHT, "~fm-novy.txt", "zpola hotov", 0.0);
+    toggle(&mut app);
+    toggle(&mut other);
+    assert_eq!((text(&app).as_str(), &labels(&app)[0]), ("Porovná se po skončení kopírování", &("Kopírovat doprava".to_string(), false)));
+    assert_eq!(rows(&app, 0).iter().filter(|r| r.1 != "…").count(), 0);
+    // F5 waits too. Other folders have nothing to wait for.
+    app.ask_again();
+    assert!(!labels(&app)[0].1 && labels(&other)[0].1);
+    std::fs::remove_file(t.root(RIGHT).join("~fm-novy.txt")).unwrap();
+    drop(copy);
+    again(&mut app);
+    assert_eq!((text(&app).as_str(), labels(&app)[0].1), ("Jen tady 2, novější 1", true));
 }

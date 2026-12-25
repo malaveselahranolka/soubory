@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The panes, as indexes.
@@ -19,7 +19,7 @@ pub const RIGHT: usize = 1;
 /// Differences kept; with more of them nothing is copied and the walk stops. (Fewer are too many in tests.)
 pub const MOST: usize = if cfg!(test) { 1000 } else { 200_000 };
 /// A walk is shown at most this often.
-const TELL_EVERY: Duration = Duration::from_secs(1);
+const TELL_EVERY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 1 });
 /// A drive that says nothing for this long: the bar says so.
 const SILENT: Duration = Duration::from_secs(5);
 /// How long such a drive is left alone before it is asked again.
@@ -95,8 +95,30 @@ pub struct Diff {
     pub size: u64,
     /// Files in it that are only in the cloud.
     pub online: usize,
-    /// Hidden itself or in a hidden folder.
-    pub hidden: bool,
+    /// Some of it is a folder that is only in the cloud: nobody knows what is in it.
+    pub cloud: bool,
+    /// Itself or a folder it is in.
+    pub hidden: Hidden,
+}
+
+/// Which lists leave an item out (`fsys::left_out`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Hidden {
+    No,
+    /// With hidden files shown.
+    Yes,
+    /// Only with Windows' protected files shown too. A virus on a stick makes the user's folders such.
+    Protected,
+}
+
+impl Hidden {
+    fn of(e: &Entry) -> Hidden {
+        match e.attrs & 6 {
+            6 => Hidden::Protected,
+            2 => Hidden::Yes,
+            _ => Hidden::No,
+        }
+    }
 }
 
 impl Diff {
@@ -177,7 +199,20 @@ pub struct Counts {
     pub unsure: usize,
     /// On both sides, without the unsure ones.
     pub all: usize,
+    /// Of these the hidden ones, and of those the ones Windows calls its own.
     pub hidden: usize,
+    pub protected: usize,
+}
+
+impl Counts {
+    /// How many are in no list.
+    pub fn unseen(&self, shows_hidden: bool) -> usize {
+        match shows_hidden {
+            false => self.hidden,
+            true if !fsys::SHOW_PROTECTED.load(std::sync::atomic::Ordering::Relaxed) => self.protected,
+            true => 0,
+        }
+    }
 }
 
 impl Found {
@@ -191,7 +226,8 @@ impl Found {
                 _ => c.other += 1,
             }
             c.all += !d.unsure() as usize;
-            c.hidden += (d.hidden && !d.unsure()) as usize;
+            c.hidden += (d.hidden > Hidden::No && !d.unsure()) as usize;
+            c.protected += (d.hidden == Hidden::Protected && !d.unsure()) as usize;
         }
         c
     }
@@ -431,22 +467,30 @@ enum Miss {
 struct Lister {
     ask: Sender<PathBuf>,
     got: Receiver<Result<Vec<Entry>, Miss>>,
+    /// Where the root really is, and whether that is on FAT: known with its list.
+    place: Arc<OnceLock<(Option<PathBuf>, bool)>>,
 }
 
 impl Lister {
     fn new(root: PathBuf) -> Lister {
         let (ask, asked) = channel::<PathBuf>();
         let (tx, got) = channel();
+        let place = Arc::new(OnceLock::new());
+        let its = place.clone();
         std::thread::spawn(move || {
             for rel in asked {
                 // The folder cannot be read, or nothing on that drive can.
                 let miss = |e: std::io::Error| if e.raw_os_error() == Some(1460) || std::fs::metadata(&root).is_err() { Miss::Silent } else { Miss::Unread };
-                if tx.send(fsys::list_dir(&at(&root, &rel), true).map_err(miss)).is_err() {
+                let list = fsys::list_all(&at(&root, &rel)).map_err(miss);
+                if list.is_ok() && rel.as_os_str().is_empty() {
+                    its.get_or_init(|| place_of(&root));
+                }
+                if tx.send(list).is_err() {
                     return;
                 }
             }
         });
-        Lister { ask, got }
+        Lister { ask, got, place }
     }
 }
 
@@ -456,15 +500,22 @@ struct Level {
     diffs: Vec<Diff>,
     folder: Folder,
     /// The folders both sides have, and whether they are hidden.
-    deeper: Vec<(PathBuf, bool)>,
+    deeper: Vec<(PathBuf, Hidden)>,
     pairs: Vec<Twins>,
 }
 
 /// Windows' own, in the root of a drive: nobody's files.
 const NOT_OURS: [&str; 2] = ["$recycle.bin", "system volume information"];
 
+/// Windows' own that no list shows: its notes about a folder, its memory in the root of a drive, and the
+/// signposts for old programs in „Dokumenty“. What else is marked as protected may be the user's.
+fn windows_own(dir: &Path, e: &Entry) -> bool {
+    const FILES: [&str; 7] = ["desktop.ini", "thumbs.db", "pagefile.sys", "swapfile.sys", "hiberfil.sys", "dumpstack.log", "dumpstack.log.tmp"];
+    fsys::left_out(e.attrs, true) && (FILES.contains(&&*low(&e.name)) || crate::walk::is_link(dir, e))
+}
+
 /// `wants`: the files whose contents are looked at, by [`key`].
-fn level(roots: &[PathBuf; 2], rel: &Path, hidden: bool, both: [&[Entry]; 2], fat: bool, wants: &dyn Fn(&str) -> bool) -> Level {
+fn level(roots: &[PathBuf; 2], rel: &Path, hidden: Hidden, both: [&[Entry]; 2], fat: bool, wants: &dyn Fn(&str) -> bool) -> Level {
     let mut out = Level::default();
     let mut names: BTreeMap<String, [Option<&Entry>; 2]> = BTreeMap::new();
     // Two names of one folder that only differ in case: which one belongs to which is not known.
@@ -472,7 +523,7 @@ fn level(roots: &[PathBuf; 2], rel: &Path, hidden: bool, both: [&[Entry]; 2], fa
     for (side, list) in both.iter().enumerate() {
         for e in *list {
             let k = low(&e.name);
-            if rel.as_os_str().is_empty() && roots[side].parent().is_none() && NOT_OURS.contains(&k.as_str()) {
+            if windows_own(&at(&roots[side], rel), e) || rel.as_os_str().is_empty() && roots[side].parent().is_none() && NOT_OURS.contains(&k.as_str()) {
                 continue;
             }
             if names.entry(k.clone()).or_default()[side].replace(e).is_some() {
@@ -491,8 +542,8 @@ fn level(roots: &[PathBuf; 2], rel: &Path, hidden: bool, both: [&[Entry]; 2], fa
             kind = Kind::Unread;
         }
         let Some(e) = pair[if matches!(kind, Kind::Only(RIGHT) | Kind::Newer(RIGHT)) { RIGHT } else { LEFT }].or(pair[RIGHT]) else { continue };
-        let (rel, hidden) = (rel.join(&e.name), hidden || there().any(Entry::is_hidden));
-        let diff = Diff { rel: rel.clone(), kind, dir, size: if dir { 0 } else { e.size }, online: (!dir && e.is_placeholder()) as usize, hidden };
+        let (rel, hidden) = (rel.join(&e.name), there().map(Hidden::of).fold(hidden, Hidden::max));
+        let diff = Diff { rel: rel.clone(), kind, dir, size: if dir { 0 } else { e.size }, online: (!dir && e.is_placeholder()) as usize, cloud: dir && e.is_placeholder(), hidden };
         // A file that is only in the cloud is never opened.
         if let ([Some(l), Some(r)], false, Kind::Same | Kind::Newer(_)) = (pair, dir, kind)
             && l.size == r.size
@@ -528,6 +579,13 @@ fn on_fat(p: &Path) -> bool {
     .is_some_and(|n| n == "FAT" || n == "FAT32")
 }
 
+/// Where the folder really is, and whether that is on FAT.
+fn place_of(root: &Path) -> (Option<PathBuf>, bool) {
+    #[cfg(test)]
+    tests::stuck(root);
+    (std::fs::canonicalize(root).ok(), on_fat(root))
+}
+
 impl Walk {
     pub fn new(roots: [PathBuf; 2]) -> Walk {
         Walk { roots, token: CancelToken::new(), found: Default::default(), content: false, known: Default::default() }
@@ -544,18 +602,9 @@ impl Walk {
 
     /// The whole walk, on the caller's thread. `tell` is called when there is something new to show.
     pub fn run(&self, mut tell: impl FnMut()) {
-        // The same folder may have two paths (a junction, a mapped drive).
-        if let [Ok(a), Ok(b)] = [LEFT, RIGHT].map(|s| std::fs::canonicalize(&self.roots[s]))
-            && let Some(why) = refusal(&a, &b)
-        {
-            let mut f = self.found();
-            (f.refused, f.done) = (Some(why), true);
-            return;
-        }
-        let fat = self.roots.iter().any(|r| on_fat(r));
         let listers = self.roots.clone().map(Lister::new);
         let mut told = Instant::now();
-        let mut queue = VecDeque::from([(PathBuf::new(), false)]);
+        let mut queue = VecDeque::from([(PathBuf::new(), Hidden::No)]);
         let known: HashSet<String> = self.known.lock().unwrap().keys().cloned().collect();
         let mut pairs = Vec::new();
         while let Some((rel, hidden)) = queue.pop_front() {
@@ -563,9 +612,19 @@ impl Walk {
             listers.iter().for_each(|l| drop(l.ask.send(rel.clone())));
             let Some(left) = self.take(&listers[LEFT], &rel, &mut told, &mut tell) else { return };
             let Some(right) = self.take(&listers[RIGHT], &rel, &mut told, &mut tell) else { return };
+            let places = [LEFT, RIGHT].map(|s| listers[s].place.get());
+            // The same folder may have two paths (a junction, a mapped drive).
+            if let [Some((Some(a), _)), Some((Some(b), _))] = places
+                && let Some(why) = refusal(a, b)
+            {
+                let mut f = self.found();
+                (f.refused, f.done) = (Some(why), true);
+                return;
+            }
+            let fat = places.iter().flatten().any(|p| p.1);
             let l = match (&left, &right) {
                 (Some(l), Some(r)) => level(&self.roots, &rel, hidden, [l, r], fat, &|k| self.content || known.contains(k)),
-                _ => Level { diffs: vec![Diff { rel: rel.clone(), kind: Kind::Unread, dir: true, size: 0, online: 0, hidden }], ..Default::default() },
+                _ => Level { diffs: vec![Diff { rel: rel.clone(), kind: Kind::Unread, dir: true, size: 0, online: 0, cloud: false, hidden }], ..Default::default() },
             };
             let mut f = self.found();
             f.dirs += 1;
@@ -585,9 +644,9 @@ impl Walk {
         }
         self.found().judged = true;
         // How much there is in the folders of one side.
-        let only: Vec<(String, PathBuf, usize)> = self.found().diffs.iter().filter(|d| d.1.dir).filter_map(|(k, d)| if let Kind::Only(s) = d.kind { Some((k.clone(), d.rel.clone(), s)) } else { None }).collect();
+        let only: Vec<(String, PathBuf, usize)> = self.found().diffs.iter().filter(|d| d.1.dir && !d.1.cloud).filter_map(|(k, d)| if let Kind::Only(s) = d.kind { Some((k.clone(), d.rel.clone(), s)) } else { None }).collect();
         for (k, rel, side) in only {
-            let (mut size, mut online, mut queue) = (0, 0, vec![rel]);
+            let (mut size, mut online, mut cloud, mut queue) = (0, 0, false, vec![rel]);
             while let Some(rel) = queue.pop() {
                 let _ = listers[side].ask.send(rel.clone());
                 let Some(list) = self.take(&listers[side], &rel, &mut told, &mut tell) else { return };
@@ -596,14 +655,16 @@ impl Walk {
                     if !e.is_dir {
                         size += e.size;
                         online += e.is_placeholder() as usize;
-                    } else if !e.is_placeholder() && !crate::walk::is_link(&dir, &e) {
+                    } else if e.is_placeholder() {
+                        cloud = true;
+                    } else if !crate::walk::is_link(&dir, &e) {
                         queue.push(rel.join(&e.name));
                     }
                 }
                 self.found().dirs += 1;
             }
             if let Some(d) = self.found().diffs.get_mut(&k) {
-                (d.size, d.online) = (size, online);
+                (d.size, d.online, d.cloud) = (size, online, cloud);
             }
         }
         self.found().done = true;
@@ -623,13 +684,28 @@ impl Walk {
         // On a thread of its own, which a drive may keep for as long as it likes.
         std::thread::spawn(move || {
             for (paths, before) in files {
-                let verdict = if content { same_content(&paths, &token, |n| drop(tx.send(Read::More(n)))) } else { before.filter(|b| facts(&paths).is_some_and(|f| f == b.1)) };
+                let read = || same_content(&paths, &token, |n| drop(tx.send(Read::More(n))));
+                let verdict = match before {
+                    _ if content => read(),
+                    Some(b) if facts(&paths).is_some_and(|f| f == b.1) => {
+                        if b.1.iter().all(Facts::sure) {
+                            Some(b)
+                        } else if b.0 {
+                            None
+                        } else {
+                            // On a stick nothing says whether somebody has put the good file there since.
+                            read()
+                        }
+                    }
+                    _ => None,
+                };
                 if token.is_cancelled() || tx.send(Read::Known(verdict)).is_err() {
                     return;
                 }
             }
         });
         let mut last = Instant::now();
+        let mut over = 0;
         for p in pairs {
             let verdict = loop {
                 if self.token.is_cancelled() {
@@ -655,6 +731,9 @@ impl Walk {
             };
             let k = key(&p.was.rel);
             let mut f = self.found();
+            // Also what need not be read: the first difference is enough.
+            over += p.size;
+            f.reading.iter_mut().for_each(|r| r.0 = over);
             match (&verdict, p.was.kind) {
                 (Some((false, _)), Kind::Same) => drop(f.diffs.insert(k.clone(), Diff { kind: Kind::Content, ..p.was })),
                 (Some((true, _)), Kind::Newer(_)) => {
@@ -722,6 +801,9 @@ impl Walk {
 /// The files as they are now; None when one cannot be read.
 fn facts(paths: &[PathBuf; 2]) -> Option<[Facts; 2]> {
     let [Ok(a), Ok(b)] = [LEFT, RIGHT].map(|s| content::open(&paths[s])) else { return None };
+    #[cfg(test)]
+    return Some(tests::by_volume(paths, [a.facts, b.facts]));
+    #[cfg(not(test))]
     Some([a.facts, b.facts])
 }
 
@@ -733,6 +815,9 @@ fn same_content(paths: &[PathBuf; 2], token: &CancelToken, more: impl FnMut(u64)
         Verdict::Different => false,
         _ => return None,
     };
+    #[cfg(test)]
+    return Some((same, tests::by_volume(paths, [a.facts, b.facts])));
+    #[cfg(not(test))]
     Some((same, [a.facts, b.facts]))
 }
 

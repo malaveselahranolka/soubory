@@ -37,9 +37,7 @@ pub struct Pair {
     next: Option<Walk>,
     state: State,
     counts: [Counts; 2],
-    /// fm copies the differences: the marks stand still until that is over.
-    copying: bool,
-    /// Something changed while the contents were read: the folders are walked again after it.
+    /// Something changed while fm copied or the contents were read: the folders are walked again after it.
     due: bool,
     /// What a screen reader heard last.
     said: String,
@@ -87,9 +85,15 @@ impl Pair {
         self.next.as_ref().is_some_and(|w| w.content)
     }
 
+    /// fm copies differences into one of these folders or out of it, for this pair or another one, also in
+    /// another window: the marks stand still until that is over.
+    fn copying(&self) -> bool {
+        copy::runs_in(&self.roots)
+    }
+
     /// Everything is known and nothing is being done about it.
     fn ready(&self) -> bool {
-        self.state == State::Done && self.next.is_none() && !self.copying
+        self.state == State::Done && self.next.is_none() && !self.copying()
     }
 
     /// What copying from `side` would take, once that is known. (An old number stays while the folders
@@ -176,7 +180,7 @@ pub fn start(app: &mut App) {
     }
     crate::win::end_rename(app);
     if app.compare.take().is_some() {
-        undress(app);
+        undress(app, NOBODY);
     }
     let roots = [l, r];
     let walk = Walk::new(roots.clone());
@@ -189,9 +193,11 @@ pub fn start(app: &mut App) {
         (t.view, t.group, t.group_asc, t.cols) = (View::List, GroupKey::None, None, Vec::new());
         (t.scroll, t.scroll_x) = (0.0, 0.0);
     }
-    app.compare = Some(Box::new(Pair { roots, tabs: tabs.map(|k| app.tabs[k].id), at: Default::default(), walk: walk.clone(), next: None, state: State::Walking(0), counts: Default::default(), copying: false, due: false, said: String::new() }));
+    app.compare = Some(Box::new(Pair { roots, tabs: tabs.map(|k| app.tabs[k].id), at: Default::default(), walk: walk.clone(), next: None, state: State::Walking(0), counts: Default::default(), due: false, said: String::new() }));
     relist(app, &tabs);
-    run(app, walk);
+    let Some(p) = app.compare.as_mut().filter(|p| p.copying()) else { return run(app, walk) };
+    // What a copy has only half done is no difference.
+    p.due = true;
 }
 
 /// The menu of two selected folders: the first opens here, the second in the other pane.
@@ -210,15 +216,18 @@ pub fn two(app: &mut App, [a, b]: [PathBuf; 2]) {
 
 pub fn end(app: &mut App) {
     if app.compare.take().is_some() {
-        undress(app);
+        undress(app, NOBODY);
         app.note(ENDED);
     }
 }
 
-/// The tabs look as they would without a comparison.
-fn undress(app: &mut App) {
+/// No tab has this number.
+const NOBODY: [u64; 2] = [0; 2];
+
+/// The tabs but those of `pair` look as they would without a comparison.
+fn undress(app: &mut App, pair: [u64; 2]) {
     let mut was = Vec::new();
-    for (k, t) in app.tabs.iter_mut().enumerate() {
+    for (k, t) in app.tabs.iter_mut().enumerate().filter(|t| !pair.contains(&t.1.id)) {
         let Some(c) = t.compare.take() else { continue };
         c.plain.put(t);
         (t.scroll, t.scroll_x) = (c.scroll.unwrap_or(t.scroll), 0.0);
@@ -334,7 +343,7 @@ fn arrived(app: &mut App, found: &Arc<Mutex<Found>>) {
 pub fn again(app: &mut App) {
     let Some(p) = &mut app.compare else { return };
     // The end of the copy comes here too, and long reading is not begun anew.
-    p.due = p.copying || p.reads();
+    p.due = p.copying() || p.reads();
     if !p.due {
         walk(app, false);
     }
@@ -385,13 +394,12 @@ pub fn follow(app: &mut App) {
     if app.guest || app.busy() {
         return;
     }
-    let Some(p) = &app.compare else {
-        // A tab that came from another window is out of its pair.
-        if app.tabs.iter().any(|t| t.compare.is_some()) {
-            undress(app);
-        }
-        return;
-    };
+    // A tab that came from another window is out of its pair.
+    let pair = app.compare.as_ref().map_or(NOBODY, |p| p.tabs);
+    if app.tabs.iter().any(|t| t.compare.is_some() && !pair.contains(&t.id)) {
+        undress(app, pair);
+    }
+    let Some(p) = &app.compare else { return };
     let tabs = p.tabs.map(|id| app.tabs.iter().position(|t| t.id == id));
     let together = matches!(tabs, [Some(l), Some(r)] if r == l + 1 && app.tabs[r].right);
     let place = |s: usize| rel(&p.roots[s], &app.tabs[tabs[s]?].loc).filter(|_| together);
@@ -434,16 +442,24 @@ fn lead(app: &mut App, side: usize, to: PathBuf) {
         return;
     }
     let rel = to.clone();
-    crate::bg::run(app, move || real(&root, &rel), move |app, there| {
-        // One of them may have gone on meanwhile.
-        let shown = panes::shown(app).find(|&k| app.tabs[k].id == id);
-        let still = app.compare.as_mut().filter(|p| p.tabs[side] == id && p.at[side] == from && p.at[1 - side] == to);
-        let (Some(dir), Some(k), Some(p)) = (there, shown, still) else { return };
-        // Coming there is no news that would send the first one anywhere.
-        p.at[side] = to;
-        panes::with_pane(app, k, |a| step(a, Loc::Folder(dir)));
-        app.invalidate();
-    });
+    crate::bg::run(app, move || real(&root, &rel), move |app, there| led(app, side, id, from, to, there));
+}
+
+/// The folder for the pane of `side` (tab `id`) was looked for, from `from`.
+fn led(app: &mut App, side: usize, id: u64, from: PathBuf, to: PathBuf, there: Option<PathBuf>) {
+    // One of them may have gone on meanwhile.
+    let shown = panes::shown(app).find(|&k| app.tabs[k].id == id);
+    let still = app.compare.as_mut().filter(|p| p.tabs[side] == id && p.at[side] == from && p.at[1 - side] == to);
+    let (Some(dir), Some(p)) = (there, still) else { return };
+    let Some(k) = shown else {
+        // Its tab is not in view: `follow` sends it there once it is.
+        p.at[1 - side] = from;
+        return;
+    };
+    // Coming there is no news that would send the first one anywhere.
+    p.at[side] = to;
+    panes::with_pane(app, k, |a| step(a, Loc::Folder(dir)));
+    app.invalidate();
 }
 
 /// Back and Forward stay the same in both panes: a step the history has is taken, not added.
@@ -477,8 +493,7 @@ pub fn pick(app: &mut App) {
 
 /// The button of the pane in use: copies what is missing on the other side or newer here.
 fn send(app: &mut App) {
-    let (Some(p), Some(c)) = (&app.compare, &app.tab().compare) else { return };
-    let side = c.side;
+    let Some((p, side)) = of_tab(app) else { return };
     if !p.ready() || p.takes(side) == 0 {
         return;
     }
@@ -491,16 +506,10 @@ fn send(app: &mut App) {
 }
 
 fn copy(app: &mut App, side: usize, plan: Vec<Diff>) {
-    let Some(p) = &mut app.compare else { return };
-    p.copying = true;
-    let roots = p.roots.clone();
-    copy::start(app, roots, side, plan);
+    let Some(p) = &app.compare else { return };
+    // (The walk that follows every operation shows what came of it.)
+    copy::start(app, p.roots.clone(), side, plan);
     app.invalidate();
-}
-
-/// The copy is over; the walk that follows every operation shows what came of it.
-pub(super) fn copied(app: &mut App) {
-    app.compare.iter_mut().for_each(|p| p.copying = false);
 }
 
 /// „Kopírovat doprava 12 chybějících a 3 novější položky (1,2 GB)?“, and what else happens.
@@ -528,7 +537,8 @@ fn question(side: usize, plan: &[Diff]) -> (String, String) {
         n @ 2..=4 => Some(format!("{n} soubory se nejdřív stáhnou z cloudu.")),
         n => Some(format!("{} souborů se nejdřív stáhne z cloudu.", thousands(n))),
     };
-    (head, old.into_iter().chain(cloud).collect::<Vec<_>>().join(" "))
+    let unknown = plan.iter().any(|d| d.cloud).then(|| "Některé složky jsou jen v cloudu: také se nejdřív stáhnou a v uvedené velikosti nejsou.".to_string());
+    (head, old.into_iter().chain(cloud).chain(unknown).collect::<Vec<_>>().join(" "))
 }
 
 /// The menu of the bar.
@@ -555,15 +565,16 @@ fn menu(app: &mut App) {
 
 /// What the bar of the pane in use says, the longest wording first.
 fn texts(app: &App) -> Vec<String> {
-    let (Some(p), Some(c)) = (&app.compare, &app.tab().compare) else { return Vec::new() };
+    let Some((p, side)) = of_tab(app) else { return Vec::new() };
     match p.state {
         State::Stopped => vec!["Zastaveno, F5 porovná znovu".into()],
         State::Silent => vec!["Jednotka neodpovídá.".into()],
+        State::Walking(_) if p.copying() => vec!["Porovná se po skončení kopírování".into(), "Čeká na kopírování".into()],
         State::Walking(n) => vec![format!("Porovnává se… {}", folders(n)), "Porovnává se…".into()],
         State::Reading(done, all) => vec![format!("Porovnává se obsah: {}", amount(done, all)), "Porovnává se obsah…".into()],
         State::Much => vec!["Rozdílů je příliš mnoho. Porovnejte jednotlivé podsložky.".into(), "Rozdílů je příliš mnoho.".into()],
         State::Done => {
-            let all = summary(&p.counts[c.side], app.prefs.show_hidden);
+            let all = summary(&p.counts[side], app.prefs.show_hidden);
             // While fm itself changes files, the folders are compared again afterwards anyway.
             if !app.tabs.iter().any(|t| t.compare.as_ref().is_some_and(|c| c.changed.1)) || crate::progress::running() {
                 return vec![all];
@@ -609,17 +620,24 @@ fn summary(c: &Counts, shows_hidden: bool) -> String {
     if c.unsure > 0 {
         v.push(format!("neporovnáno {}", thousands(c.unsure)));
     }
-    if c.hidden > 0 && !shows_hidden {
-        v.push(format!("{} ve skrytých", differences(c.hidden)));
+    if c.unseen(shows_hidden) > 0 {
+        v.push(format!("{} ve skrytých", differences(c.unseen(shows_hidden))));
     }
     let s = v.join(", ");
     let first = s.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
     first + &s[s.chars().next().map_or(0, char::len_utf8)..]
 }
 
+/// The pair that the pane in use belongs to, and its side. (A tab that has just come from another window
+/// is still dressed for another one.)
+fn of_tab(app: &App) -> Option<(&Pair, usize)> {
+    let (p, side) = (app.compare.as_deref()?, app.tab().compare.as_ref()?.side);
+    (p.tabs[side] == app.tab().id).then_some((p, side))
+}
+
 /// How the button reads in full and where there is little room, and whether it does something now.
 fn button(app: &App) -> Option<([String; 2], bool)> {
-    let (p, side) = (app.compare.as_ref()?, app.tab().compare.as_ref()?.side);
+    let (p, side) = of_tab(app)?;
     if p.reads() {
         return Some((["Zastavit".into(), "Zastavit".into()], true));
     }

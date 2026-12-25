@@ -618,6 +618,10 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             flags |= FOF_NOCONFIRMATION.0 as u32;
         }
     }
+    // With a saved page Windows takes along the folder of its pictures: not where each item is meant by itself.
+    if ask == Ask::KeepBoth || ONLY_IF.with_borrow(Option::is_some) {
+        flags |= FOF_NO_CONNECTED_ELEMENTS.0 as u32;
+    }
     let before: Vec<Option<u32>> = items.iter().map(|i| i.target(kind).and_then(|t| attrs(&t))).collect();
     let mut failed = Vec::new();
     let mut queued = Vec::new();

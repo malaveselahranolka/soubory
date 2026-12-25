@@ -324,10 +324,10 @@ pub fn look(loc: &Loc) -> Look {
 
 /// Shows the tab's new place as it was last shown. A tab in Columns stays in them.
 pub fn enter(t: &mut Tab, columns: bool) {
-    let columns = columns && t.view == View::Columns && matches!(t.loc, Loc::Folder(_));
+    let columns = columns && Look::of(t).view == View::Columns && matches!(t.loc, Loc::Folder(_));
     look(&t.loc).put(t);
     if columns {
-        t.view = View::Columns;
+        *t.compare.as_mut().map_or(&mut t.view, |c| &mut c.plain.view) = View::Columns;
     }
     t.by_rank = true;
     t.closed.clear();

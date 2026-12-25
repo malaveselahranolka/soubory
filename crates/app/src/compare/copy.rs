@@ -36,6 +36,8 @@ pub struct Outcome {
     pub tags: Vec<(PathBuf, u8)>,
     /// Why one of the folders cannot be reached.
     pub blocked: Option<String>,
+    /// The folder it all went to, by its real name.
+    pub to: PathBuf,
 }
 
 /// A newer file and the older one whose place it takes.
@@ -60,7 +62,7 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
     // The engine reports real names, never short ones.
     let roots = &roots.each_ref().map(|r| crate::shell::long_form(r));
     let (from, to) = (&roots[side], &roots[1 - side]);
-    let mut out = Outcome::default();
+    let mut out = Outcome { to: to.clone(), ..Default::default() };
     for root in roots {
         if let Some(code) = fsys::Ways::default().blocked(root) {
             let hr = HRESULT::from_win32(code);
@@ -289,6 +291,32 @@ fn remove(p: &Path) -> bool {
     })
 }
 
+/// The folders between which copies run, in all windows.
+static RUNNING: Mutex<Vec<Arc<[PathBuf; 2]>>> = Mutex::new(Vec::new());
+
+/// Such a copy, from its start until its end is known.
+pub struct Running(Arc<[PathBuf; 2]>);
+
+impl Running {
+    pub fn new(roots: &[PathBuf; 2]) -> Running {
+        let r = Arc::new(roots.clone().map(|p| PathBuf::from(super::key(&p))));
+        RUNNING.lock().unwrap().push(r.clone());
+        Running(r)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap().retain(|r| !Arc::ptr_eq(r, &self.0));
+    }
+}
+
+/// A copy runs in one of these folders, around it or below it.
+pub fn runs_in(roots: &[PathBuf; 2]) -> bool {
+    let roots = roots.each_ref().map(|p| PathBuf::from(super::key(p)));
+    RUNNING.lock().unwrap().iter().flat_map(|r| r.iter()).any(|a| roots.iter().any(|b| a.starts_with(b) || b.starts_with(a)))
+}
+
 /// The operation in a window: one step for Ctrl+Z.
 pub fn start(app: &App, roots: [PathBuf; 2], side: usize, plan: Vec<Diff>) {
     let sources: Vec<PathBuf> = plan.iter().map(|d| at(&roots[side], &d.rel)).collect();
@@ -296,13 +324,13 @@ pub fn start(app: &App, roots: [PathBuf; 2], side: usize, plan: Vec<Diff>) {
     let known = progress::Plan { kind: Some(ops::Kind::Copy), sources, target: Some(roots[1 - side].clone()) };
     let out = Arc::new(Mutex::new(Outcome::default()));
     let its = out.clone();
-    let to = crate::shell::long_form(&roots[1 - side]);
+    let running = Running::new(&roots);
     let work = move |h| {
         let (r, o) = run(h, &roots, side, &plan);
         *its.lock().unwrap() = o;
         r
     };
-    let after = move |mut app: Option<&mut App>, r: &Report| {
+    let after = move |app: Option<&mut App>, r: &Report| {
         let o = std::mem::take(&mut *out.lock().unwrap());
         // The old versions have taken theirs into the bin by now.
         for i in 0..8 {
@@ -314,8 +342,8 @@ pub fn start(app: &App, roots: [PathBuf; 2], side: usize, plan: Vec<Diff>) {
         for p in o.stuck.iter().map(|s| &s.0).chain(&o.litter) {
             crate::prefs::log(&format!("comparing: left {}", p.display()));
         }
-        let (text, bad) = o.note(&to, r.cancelled);
-        app.iter_mut().for_each(|a| super::pair::copied(a));
+        let (text, bad) = o.note(&o.to, r.cancelled);
+        drop(running);
         match app {
             Some(app) if bad => app.fail(&text),
             // What the engine has left half done is said already.

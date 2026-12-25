@@ -103,7 +103,7 @@ fn two_items_are_judged_by_time_and_size() {
 
 #[test]
 fn only_what_is_missing_there_or_newer_here_is_taken() {
-    let d = |kind, dir| Diff { rel: "x".into(), kind, dir, size: 1, online: 0, hidden: false };
+    let d = |kind, dir| Diff { rel: "x".into(), kind, dir, size: 1, online: 0, cloud: false, hidden: Hidden::No };
     for kind in [Kind::Same, Kind::Only(LEFT), Kind::Only(RIGHT), Kind::Newer(LEFT), Kind::Newer(RIGHT), Kind::Size, Kind::Content, Kind::Type, Kind::Unread, Kind::Link] {
         for dir in [false, true] {
             for side in [LEFT, RIGHT] {
@@ -163,8 +163,8 @@ fn the_walk_finds_every_difference_in_every_folder() {
     assert!(f.done && !f.much && !f.silent);
     assert_eq!(f.dirs, 3 + 2, "the shared ones and what is in the other");
     assert_eq!(f.diffs["jen vpravo"].size, 8);
-    assert_eq!(f.counts(LEFT), Counts { only: 2, newer: 1, other: 2, unsure: 0, all: 8, hidden: 0 });
-    assert_eq!(f.counts(RIGHT), Counts { only: 2, newer: 1, other: 2, unsure: 0, all: 8, hidden: 0 });
+    assert_eq!(f.counts(LEFT), Counts { only: 2, newer: 1, other: 2, unsure: 0, all: 8, hidden: 0, protected: 0 });
+    assert_eq!(f.counts(RIGHT), Counts { only: 2, newer: 1, other: 2, unsure: 0, all: 8, hidden: 0, protected: 0 });
 
     let says = |rel: &str, side: usize, names: &[&str]| names.iter().map(|n| f.marks(Path::new(rel), side).of(n).text()).collect::<Vec<_>>();
     assert_eq!(says("", LEFT, &["stejný.txt", "Sdílená", "nový.txt", "velikost.txt", "druh", "právě přibyl.txt"]), ["stejné", "≠ uvnitř 2 rozdíly", "+ jen tady", "≠ jiná velikost", "≠ jiný druh", "…"]);
@@ -227,22 +227,88 @@ fn a_junction_to_the_other_folder_is_refused() {
     assert_eq!(got, [(Some(NESTED), true, 0), (Some(ONE), true, 0)]);
 }
 
+/// Gives an item of `side` these attributes.
+fn attrs(t: &Trees, side: usize, rel: &str, bits: u32) {
+    use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
+    unsafe { SetFileAttributesW(windows::core::PCWSTR(fsys::wide_path(&t.root(side).join(rel)).as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(bits)) }.unwrap()
+}
+
 #[test]
 fn hidden_items_are_compared_and_counted() {
     let t = Trees::new("hidden");
-    use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
-    let hide = |side: usize, rel: &str, bits: u32| unsafe { SetFileAttributesW(windows::core::PCWSTR(fsys::wide_path(&t.root(side).join(rel)).as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(bits)) }.unwrap();
     t.file(LEFT, r".tajné\a.txt", "x", 0.0);
     t.dir(RIGHT, ".tajné");
-    hide(LEFT, ".tajné", 2);
+    attrs(&t, LEFT, ".tajné", 2);
     t.file(LEFT, "skrytý.txt", "x", 0.0);
-    hide(LEFT, "skrytý.txt", 2);
-    // Windows' own protected files are nobody's difference.
-    t.file(LEFT, "desktop.ini", "x", 0.0);
-    hide(LEFT, "desktop.ini", 6);
+    attrs(&t, LEFT, "skrytý.txt", 2);
+    // Windows' own notes about a folder are nobody's difference.
+    for own in ["desktop.ini", "Thumbs.db"] {
+        t.file(LEFT, own, "x", 0.0);
+        attrs(&t, LEFT, own, 6);
+    }
     let w = t.walk();
     assert_eq!(kinds(&w).iter().map(|k| k.0.as_str()).collect::<Vec<_>>(), [r".tajné\a.txt", "skrytý.txt"]);
     assert_eq!(w.found().counts(LEFT), Counts { only: 2, all: 2, hidden: 2, ..Default::default() });
+    // A virus on a stick marks the user's folders as Windows' own: no list shows them, but they are there.
+    t.file(LEFT, r"Fotky\1.jpg", "x", 0.0);
+    attrs(&t, LEFT, "Fotky", 6);
+    let w = t.walk();
+    assert_eq!(kinds(&w)[1], ("Fotky".to_string(), Kind::Only(LEFT)));
+    let c = w.found().counts(LEFT);
+    assert_eq!((c.hidden, c.protected, c.unseen(false), c.unseen(true)), (3, 1, 3, 1));
+    // Windows' signposts for old programs in „Dokumenty“ lead elsewhere, and nobody ever sees them.
+    let ok = crate::helper::quiet("cmd").args(["/c", "mklink", "/J"]).arg(t.root(LEFT).join("Obrázky")).arg(t.root(RIGHT)).output().unwrap();
+    assert!(ok.status.success());
+    attrs(&t, LEFT, "Obrázky", 6);
+    let w = t.walk();
+    let _ = std::fs::remove_dir(t.root(LEFT).join("Obrázky"));
+    assert_eq!((kinds(&w).len(), w.found().counts(LEFT).unsure), (3, 0));
+}
+
+/// A drive that does not answer where a folder really is.
+pub fn stuck(root: &Path) {
+    while root.join("neodpovídá").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_drive_that_is_silent_from_the_start_is_said_and_can_be_left() {
+    let t = Trees::new("stuck");
+    t.both("a.txt", "x");
+    t.file(RIGHT, "neodpovídá", "", 0.0);
+    let w = Walk::new([t.root(LEFT), t.root(RIGHT)]);
+    let its = w.clone();
+    let (tx, over) = channel();
+    std::thread::spawn(move || {
+        its.run(|| {});
+        let _ = tx.send(());
+    });
+    let start = Instant::now();
+    while !w.found().silent && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let silent = w.found().silent;
+    w.token.cancel();
+    let left = over.recv_timeout(Duration::from_secs(30));
+    std::fs::remove_file(t.root(RIGHT).join("neodpovídá")).unwrap();
+    assert!(silent && left.is_ok(), "silent {silent}, left {left:?}");
+}
+
+/// A folder that is only in the cloud is not fetched to learn how big it is, and that is said.
+#[test]
+fn a_folder_that_is_only_in_the_cloud_is_not_opened() {
+    let t = Trees::new("cloud");
+    t.file(LEFT, r"tady\a.txt", "123", 0.0);
+    t.file(LEFT, r"tady\online.txt", "12345", 0.0);
+    t.file(LEFT, r"tady\cloud\b.txt", "1", 0.0);
+    t.file(LEFT, r"cloud\c.txt", "1", 0.0);
+    [r"tady\online.txt", r"tady\cloud", "cloud"].iter().for_each(|p| attrs(&t, LEFT, p, 0x1000));
+    let w = t.walk();
+    let f = w.found();
+    let said = |k: &str| (f.diffs[k].size, f.diffs[k].online, f.diffs[k].cloud);
+    assert_eq!([said("cloud"), said("tady")], [(0, 0, true), (8, 1, true)]);
+    assert_eq!(f.dirs, 2);
 }
 
 /// A pane shows a folder as it is now; the marks say whether that is what was compared.
@@ -308,7 +374,7 @@ fn contents_say_more_than_times() {
     read.run(|| seen.extend(read.found().reading));
     assert_eq!(kinds(&read), by_content);
     assert!(matches!(&*read.found(), Found { reading: None, done: true, .. }));
-    assert_eq!(seen, [(0, 4 + 1 + 2 + 1)]);
+    assert_eq!(seen[0], (0, 4 + 1 + 2 + 1));
     assert_eq!(taken(&read, LEFT), ["novejsi.txt"]);
     let mark = |w: &Walk, rel: &str, name: &str| w.found().marks(Path::new(rel), LEFT).of(name);
     assert_eq!([mark(&read, "", "jen cas.txt"), mark(&read, "", "stejny.txt"), mark(&read, "spolu", "tajne.txt")], [Mark::Same, Mark::Same, Mark::Content]);
@@ -335,4 +401,48 @@ fn a_file_whose_content_cannot_be_read_is_not_called_the_same() {
     read.run(|| {});
     assert_eq!(kinds(&read), [("zamceny.txt".to_string(), Kind::Unread)]);
     assert_eq!(read.found().counts(LEFT).unsure, 1);
+}
+
+/// A volume that numbers no files and keeps no time of a change (exFAT, FAT32), for the tests: what is
+/// under „flash“.
+pub fn by_volume(paths: &[PathBuf; 2], facts: [Facts; 2]) -> [Facts; 2] {
+    let stick = paths[0].components().any(|c| c.as_os_str() == "flash");
+    facts.map(|f| if stick { Facts { id: None, changed: None, ..f } } else { f })
+}
+
+/// The good file over the damaged one has the same size and time: a stick does not say that anybody wrote.
+#[test]
+fn a_repaired_file_on_a_stick_is_not_called_different_any_more() {
+    let t = Trees::new("stick");
+    t.file(LEFT, r"flash\a.bin", "abcd", 0.0);
+    t.file(RIGHT, r"flash\a.bin", "abXd", 0.0);
+    t.file(LEFT, r"flash\jen cas.txt", "x", 0.0);
+    t.file(RIGHT, r"flash\jen cas.txt", "x", 500.0);
+    let read = t.walk().anew(true);
+    read.run(|| {});
+    let bad = [(r"flash\a.bin".to_string(), Kind::Content)];
+    assert_eq!(kinds(&read), bad);
+    // Nobody wrote to it: still different. That another file only has another time was not kept.
+    let after = read.anew(false);
+    after.run(|| {});
+    assert_eq!(kinds(&after), [bad[0].clone(), (r"flash\jen cas.txt".to_string(), Kind::Newer(LEFT))]);
+    t.file(RIGHT, r"flash\a.bin", "abcd", 0.0);
+    let after = after.anew(false);
+    after.run(|| {});
+    assert_eq!(kinds(&after), [(r"flash\jen cas.txt".to_string(), Kind::Newer(LEFT))]);
+}
+
+/// Two big files that differ at once are done with, however little of them was read.
+#[test]
+fn the_progress_of_reading_reaches_the_end() {
+    let t = Trees::new("reading");
+    let big = "x".repeat(9 << 20);
+    t.file(LEFT, "a.bin", &format!("1{big}"), 0.0);
+    t.file(RIGHT, "a.bin", &format!("2{big}"), 0.0);
+    t.both("b.txt", "y");
+    let read = t.walk().anew(true);
+    let mut seen = Vec::new();
+    read.run(|| seen.extend(read.found().reading));
+    let one = 1 + (9 << 20);
+    assert!(seen.contains(&(one, one + 1)), "{seen:?}");
 }

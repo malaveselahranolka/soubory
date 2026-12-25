@@ -3,7 +3,7 @@
 use super::*;
 use crate::app::Loc;
 use crate::compare::tests::Trees;
-use crate::compare::{LEFT, RIGHT};
+use crate::compare::{LEFT, RIGHT, Walk};
 use crate::shell::long_form;
 use std::collections::BTreeMap;
 
@@ -595,4 +595,59 @@ fn an_exchanged_file_stays_on_the_shelf() {
         crate::undo::redo(&mut app);
         assert_eq!(crate::shelf::paths(), [p.clone()]);
     }
+}
+
+/// Windows keeps a saved page and the folder of its pictures together, whatever is done with one of them.
+/// Here each is compared by itself.
+#[test]
+fn a_saved_page_does_not_take_its_folder_along() {
+    let t = Own::new("page");
+    for name in ["stránka", "page"] {
+        let dir = if name == "page" { "page_files" } else { "stránka_soubory" };
+        t.0.file(LEFT, &format!("{name}.htm"), "nová verze", 0.0);
+        t.0.file(RIGHT, &format!("{name}.htm"), "stará", 50.0);
+        t.0.file(LEFT, &format!(r"{dir}\obr.txt"), "starší vlevo", 90.0);
+        t.0.file(RIGHT, &format!(r"{dir}\obr.txt"), "novější vpravo", 0.0);
+        t.0.file(RIGHT, &format!(r"{dir}\jen vpravo.txt"), "zůstane", 0.0);
+    }
+    // A page that is missing there, whose folder is not.
+    t.0.file(LEFT, "web.htm", "jen vlevo", 0.0);
+    t.0.file(LEFT, r"web_soubory\obr.txt", "starší vlevo", 90.0);
+    t.0.file(RIGHT, r"web_soubory\obr.txt", "novější vpravo", 0.0);
+    let was = t.all(RIGHT);
+    let mut app = app();
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    let mut want = was.clone();
+    let left = t.all(LEFT);
+    ["stránka.htm", "page.htm", "web.htm"].iter().for_each(|n| drop(want.insert(n.to_string(), left[*n].clone())));
+    assert_eq!(t.all(RIGHT), want, "{}", said(&app));
+    crate::undo::undo(&mut app);
+    assert_eq!(t.all(RIGHT), was, "{}", said(&app));
+    crate::undo::redo(&mut app);
+    assert_eq!(t.all(RIGHT), want, "{}", said(&app));
+}
+
+/// A place with no bin at all: this computer over the network, by its own name.
+#[test]
+fn on_a_server_old_versions_go_for_good_only_after_a_yes() {
+    let t = mixed("server");
+    let local = t.0.root(RIGHT).to_string_lossy().into_owned();
+    let far = PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
+    if std::fs::metadata(&far).is_err() {
+        return eprintln!("this computer has no share of its disk");
+    }
+    let was = t.all(RIGHT);
+    let roots = [t.0.root(LEFT), far];
+    let (r, o) = run(HWND::default(), &roots, LEFT, &t.plan(LEFT));
+    t.safe(&was, &r, &[]);
+    assert_eq!((o.copied, o.kept, r.nuked.len(), r.failed.len()), (4, 3, 0, 0), "{r:?}");
+    let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+    let its = asked.clone();
+    ops::next_answer(move || its.set(true));
+    let w = Walk::new(roots.clone());
+    w.run(|| {});
+    let (r, o) = run(HWND::default(), &roots, LEFT, &w.found().plan(LEFT));
+    assert!(asked.get());
+    assert_eq!((o.copied, o.kept, r.nuked.len(), r.facts.len()), (3, 0, 3, 0), "{r:?}");
+    assert!(t.plan(LEFT).is_empty() && t.all(RIGHT).keys().all(|k| !k.contains("~fm-")));
 }
