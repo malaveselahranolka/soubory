@@ -651,6 +651,22 @@ impl Ql {
         self.view.fitted(areas(self).0, PAD, self.scale)
     }
 
+    /// The button went down below the bar.
+    fn hold(&mut self, x: f32, y: f32) {
+        let on = self.on();
+        match &mut self.crop {
+            Some(c) if y >= BAR_H && !c.saving => c.down(on, x, y),
+            Some(_) => {}
+            None => self.view.down(x, y),
+        }
+    }
+
+    /// The pointer moved; true when the frame of the crop went with it.
+    fn drag(&mut self, x: f32, y: f32, ratio: bool) -> bool {
+        let on = self.on();
+        self.crop.as_mut().is_some_and(|c| c.drag(on, x, y, ratio))
+    }
+
     /// One of the buttons for a picture.
     fn edit(&mut self, p: Part) -> After {
         self.invalidate();
@@ -878,6 +894,20 @@ fn run(a: After) {
             write();
             go_on();
         }
+    }
+}
+
+/// WM_KEYDOWN. `again`: the key has been down since before.
+fn down(vk: VIRTUAL_KEY, (ctrl, shift, _alt): (bool, bool, bool), _again: bool) {
+    match with_ql(|ql| ql.key(vk, ctrl, shift)) {
+        // Moves the selection in the main window; the preview follows.
+        Some(After::Step) => {
+            if let Some(app) = unsafe { crate::win::app_of(OWNER.get()).as_mut() } {
+                step(app, vk);
+            }
+        }
+        Some(a) => run(a),
+        None => {}
     }
 }
 
@@ -1248,9 +1278,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let (x, y) = ((l.0 & 0xFFFF) as i16 as f32, ((l.0 >> 16) & 0xFFFF) as i16 as f32);
                 with_ql(|ql| {
                     let (x, y) = (x / ql.scale, y / ql.scale);
-                    let (hover, on) = (ql.at(x, y), ql.on());
-                    let dragged = ql.crop.as_mut().is_some_and(|c| c.drag(on, x, y, crate::win::mods().1));
-                    if dragged || ql.view.drag(x, y) || hover != ql.hover {
+                    let hover = ql.at(x, y);
+                    if ql.drag(x, y, crate::win::mods().1) || ql.view.drag(x, y) || hover != ql.hover {
                         ql.invalidate();
                     }
                     if hover != ql.hover {
@@ -1316,12 +1345,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 with_ql(|ql| {
                     let (x, y) = (x / ql.scale, y / ql.scale);
                     ql.pressed = bar(ql).buttons.into_iter().find(|b| b.1.contains(x, y)).map(|b| b.0);
-                    let on = ql.on();
-                    match &mut ql.crop {
-                        _ if ql.pressed.is_some() => {}
-                        Some(c) if y >= BAR_H && !c.saving => c.down(on, x, y),
-                        Some(_) => {}
-                        None => ql.view.down(x, y),
+                    if ql.pressed.is_none() {
+                        ql.hold(x, y);
                     }
                     ql.invalidate();
                 });
@@ -1351,18 +1376,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 LRESULT(0)
             }
             WM_KEYDOWN => {
-                let vk = VIRTUAL_KEY(w.0 as u16);
-                let (ctrl, shift, _) = crate::win::mods();
-                match with_ql(|ql| ql.key(vk, ctrl, shift)) {
-                    // Moves the selection in the main window; the preview follows.
-                    Some(After::Step) => {
-                        if let Some(app) = crate::win::app_of(OWNER.get()).as_mut() {
-                            step(app, vk);
-                        }
-                    }
-                    Some(a) => run(a),
-                    None => {}
-                }
+                down(VIRTUAL_KEY(w.0 as u16), crate::win::mods(), l.0 & 1 << 30 != 0);
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -1438,7 +1452,7 @@ mod tests {
     }
 
     /// Its pixels, four bytes each.
-    fn frame(ql: &mut Ql, g: &Gfx) -> Vec<u8> {
+    pub(super) fn frame(ql: &mut Ql, g: &Gfx) -> Vec<u8> {
         let out = std::env::temp_dir().join(format!("fm-ql-{}-{:?}.png", std::process::id(), std::thread::current().id()));
         let (t, (w, h)) = (ql.theme.clone(), ql.size);
         g.render_png(&out, w, h, 1.0, |c| draw(ql, c, &t)).unwrap();

@@ -1849,6 +1849,11 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The file of the picture on show is being read again, until [`Preview::anew`].
+    pub fn reads_again(p: &mut Preview) {
+        p.rereads = true;
+    }
+
     /// Gives `p` what operations have to say (there is no hub: it waits in this thread's queue).
     pub fn told(p: &mut Preview) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};

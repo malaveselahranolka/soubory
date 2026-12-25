@@ -26,6 +26,24 @@ impl Look {
         Look { app, dir }
     }
 
+    /// The window is one that the keys and what is said find by its handle. (From here on this must
+    /// not move.)
+    fn window(&mut self) {
+        crate::win::stand_in(&mut self.app);
+        OWNER.set(self.app.hwnd);
+        ql(|q| q.owner = OWNER.get());
+    }
+
+    /// What the window under Quick Look says.
+    fn note(&mut self) -> String {
+        self.app.status_note.take().map_or(String::new(), |n| n.text)
+    }
+
+    /// The turn that [`turn::begin`] has given out is done, or has failed.
+    fn written(&self, p: &Path, quarters: u8) {
+        actions::look(self.app.hwnd, Act::Turn(quarters), p.to_path_buf());
+    }
+
     fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
         self.dir.file(name, bytes)
     }
@@ -36,6 +54,17 @@ impl Look {
         let i = self.app.tab().entries.iter().position(|e| e.name == name).unwrap();
         self.app.tab_mut().sel.select_only(i);
         self.follow();
+    }
+
+    /// The same with Quick Look opened once more.
+    fn reopen(&mut self, name: &str) {
+        close();
+        let mut ql = Ql::new(HWND::default(), Gfx::new().unwrap(), test_entry(""), self.app.theme.clone());
+        (ql.owner, ql.size) = (self.app.hwnd, (900.0, 600.0));
+        OWNER.set(self.app.hwnd);
+        QL.with(|q| *q.borrow_mut() = Some(Box::new(ql)));
+        self.on(name);
+        self.app.status_note = None;
     }
 
     fn follow(&mut self) {
@@ -125,11 +154,16 @@ fn five_presses_are_one_quarter_in_the_file() {
     assert_eq!(crate::undo::next(true).as_deref(), Some("otočení „a.jpg“"));
     l.done();
     assert!(on_show() == by_hand(&was, 1) && ql(|q| q.view.settled()));
-    // Undone and done again, and four presses are no step at all.
-    l.keys("r r shift+r r r r");
-    l.keys("shift+r shift+r shift+r");
-    assert!(!turn::busy(&p) || turn::forget(&p));
+    // Four presses are no step at all, nor are as many to one side as to the other.
+    let bytes = std::fs::read(&p).unwrap();
+    for keys in ["r r r r", "r shift+r", "r r shift+r r r r"] {
+        l.keys(keys);
+        write();
+        assert!(!turn::busy(&p) && std::fs::read(&p).unwrap() == bytes, "{keys}");
+    }
+    // Undone and done again: that one step is all there is.
     assert_eq!(l.undo("ctrl+z"), "Vráceno: otočení „a.jpg“");
+    assert_eq!(crate::undo::next(true), None);
     assert!(seen(&p) == was && on_show() == was);
     assert_eq!(l.undo("ctrl+y"), "Opakováno: otočení „a.jpg“");
     assert!(seen(&p) == by_hand(&was, 1) && on_show() == by_hand(&was, 1));
@@ -395,4 +429,299 @@ fn the_menu_begins_with_the_frame_and_some_places_have_no_buttons() {
         l.app.tab_mut().entries[a].full = Some(crate::fsys::free_drive(0).join(name));
         assert_eq!(has(&l, a), may, "{name}");
     }
+}
+
+/// A large picture takes a while to be turned in its file. What the user has asked for meanwhile is done
+/// after that, though Quick Look is closed by then or shows another file, and the window says so.
+#[test]
+fn what_waits_for_a_turn_is_done_wherever_the_user_is() {
+    let mut l = Look::new("ql-waits");
+    l.window();
+    let b = l.put("b.jpg", &jpeg(Some(1), 60, 40));
+    for (k, closed) in [true, false].into_iter().enumerate() {
+        let leave = |l: &mut Look| if closed { close() } else { l.on("b.jpg") };
+        let name = format!("a{k}.jpg");
+        let p = l.put(&name, &jpeg(Some(1), 60, 40));
+        let was = seen(&p);
+        // A crop that was saved.
+        l.reopen(&name);
+        l.keys("r");
+        assert_eq!(turn::begin(), [(p.clone(), 1)]);
+        run(l.keys("c").pop().unwrap());
+        l.keys("ctrl+shift+left");
+        run(l.keys("enter").pop().unwrap());
+        let new = l.dir.0.join(format!("a{k} – výřez.jpg"));
+        assert!(!new.exists(), "not before");
+        leave(&mut l);
+        l.written(&p, 1);
+        let got = seen(&new);
+        assert_eq!((got.0, got.1), (30, 60), "{closed}");
+        assert!(l.note().starts_with(&format!("Uloženo jako „a{k} – výřez.jpg“.")), "{closed}");
+        assert!(!turn::busy(&p) && seen(&p) == by_hand(&was, 1));
+        // A turn that was taken back.
+        l.reopen(&name);
+        l.keys("r");
+        assert_eq!(turn::begin(), [(p.clone(), 1)]);
+        run(l.keys("ctrl+z").pop().unwrap());
+        leave(&mut l);
+        l.written(&p, 1);
+        assert!(seen(&p) == by_hand(&was, 1), "{closed}");
+        assert_eq!(l.note(), format!("Vráceno: otočení „{name}“"));
+    }
+    // Without the turn there is no crop either, and that is said too.
+    l.reopen("b.jpg");
+    l.keys("r");
+    turn::begin();
+    run(l.keys("c").pop().unwrap());
+    l.keys("ctrl+shift+left");
+    run(l.keys("enter").pop().unwrap());
+    let lock = |on| {
+        let mut m = std::fs::metadata(&b).unwrap().permissions();
+        m.set_readonly(on);
+        std::fs::set_permissions(&b, m).unwrap();
+    };
+    lock(true);
+    close();
+    l.written(&b, 1);
+    lock(false);
+    assert_eq!(l.note(), "„b.jpg“ je jen pro čtení. Výřez se neuložil.");
+    assert!(!l.names().contains(&"b – výřez.jpg".to_string()));
+}
+
+/// Its drive does not answer, and Quick Look is gone from the picture in the same moment.
+#[test]
+fn a_turn_that_cannot_begin_is_said_in_the_window() {
+    let mut l = Look::new("ql-hung");
+    l.window();
+    let a = l.put("a.jpg", &jpeg(Some(1), 60, 40));
+    l.put("b.jpg", &jpeg(Some(1), 60, 40));
+    for closed in [false, true] {
+        l.reopen("a.jpg");
+        l.keys("r");
+        l.app.tab_mut().sel.select_only(1);
+        crate::fsys::HANGS.set(usize::MAX);
+        if closed { close() } else { follow(&mut l.app) }
+        crate::fsys::HANGS.set(0);
+        assert_eq!((l.note().as_str(), turn::busy(&a)), (crate::shell::HUNG, false), "{closed}");
+    }
+}
+
+/// As in the window that Quick Look lies over.
+#[test]
+fn undo_and_redo_have_the_keys_of_the_window() {
+    let mut l = Look::new("ql-redo");
+    l.window();
+    let p = l.put("a.jpg", &jpeg(Some(1), 60, 40));
+    let was = seen(&p);
+    l.on("a.jpg");
+    let mut press = |vk, ctrl, shift, alt| {
+        down(vk, (ctrl, shift, alt), false);
+        l.done();
+        (0..4).find(|&q| seen(&p) == by_hand(&was, q)).unwrap()
+    };
+    press(VK_R, false, false, false);
+    write();
+    assert_eq!(press(VK_Z, true, false, false), 0);
+    assert_eq!(press(VK_Z, true, true, false), 1, "Ctrl+Shift+Z");
+    assert_eq!([press(VK_Z, true, false, true), press(VK_Y, true, false, true), press(VK_Z, true, true, true)], [1; 3], "AltGr");
+    assert_eq!((press(VK_Z, true, false, false), press(VK_Y, true, false, false)), (0, 1));
+    // What is not in the file yet stays pressed with all of them but Ctrl+Z.
+    press(VK_R, false, false, false);
+    press(VK_Z, true, true, false);
+    press(VK_Z, true, false, true);
+    assert!(turn::busy(&p));
+    press(VK_Z, true, false, false);
+    assert!(!turn::busy(&p));
+}
+
+/// The next key is there before the window has painted.
+#[test]
+fn a_key_after_an_arrow_is_for_the_next_file() {
+    let mut l = Look::new("ql-arrow");
+    l.window();
+    let [a, b] = ["a.jpg", "b.jpg"].map(|n| l.put(n, &jpeg(Some(1), 60, 40)));
+    let was = seen(&a);
+    l.on("a.jpg");
+    for vk in [VK_R, VK_RIGHT, VK_R] {
+        down(vk, (false, false, false), false);
+    }
+    assert_eq!((l.shown(), turn::wanted(&b)), ("b.jpg".into(), 1));
+    assert!(seen(&a) == by_hand(&was, 1));
+}
+
+/// Enter saves a crop, and Esc leaves it: held a little longer they must not go on with the window.
+#[test]
+fn a_key_that_is_held_acts_once() {
+    let mut l = Look::new("ql-held");
+    l.window();
+    l.put("a.bmp", &a_bmp());
+    l.on("a.bmp");
+    let press = |vk, again| down(vk, (false, false, false), again);
+    press(VK_C, false);
+    l.keys("ctrl+shift+left");
+    press(VK_RETURN, false);
+    assert_eq!(l.shown(), "a – výřez.png");
+    for vk in [VK_RETURN, VK_ESCAPE, VK_SPACE] {
+        press(vk, true);
+        assert!(is_open(), "{vk:?}");
+    }
+    // An arrow goes on as long as it is held.
+    l.on("a – výřez.png");
+    press(VK_RIGHT, true);
+    assert_eq!(l.shown(), "a.bmp");
+    press(VK_ESCAPE, false);
+    assert!(!is_open());
+}
+
+/// A window that nobody sees: minimised, or gone with the one below it.
+fn unseen_window() -> HWND {
+    unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, None, None, None, None).unwrap() }
+}
+
+#[test]
+fn what_is_said_waits_until_it_can_be_seen() {
+    let _l = Look::new("ql-said");
+    let h = unseen_window();
+    ql(|q| q.hwnd = h);
+    // (Only a timer that is on can be ended.)
+    let runs = || unsafe { KillTimer(Some(h), TIMER_SAID) }.is_ok();
+    ql(|q| q.say("„a.jpg“ je jen pro čtení.", true));
+    assert!(!runs());
+}
+
+#[test]
+fn the_frame_brings_a_minimised_window_back() {
+    let mut l = Look::new("ql-min");
+    l.put("a.bmp", &a_bmp());
+    l.on("a.bmp");
+    let h = unseen_window();
+    ql(|q| q.hwnd = h);
+    let small = || unsafe { IsIconic(h) }.as_bool();
+    let _ = unsafe { ShowWindow(h, SW_SHOWMINNOACTIVE) };
+    assert!(small());
+    crop(&mut l.app);
+    assert!(!small());
+    let _ = unsafe { DestroyWindow(h) };
+    ql(|q| q.hwnd = HWND::default());
+}
+
+/// The copy or the crop on show lies over the row of its original. Who asks for that one gets it.
+#[test]
+fn the_original_can_be_had_again() {
+    let mut l = Look::new("ql-original");
+    l.put("a.bmp", &a_bmp());
+    l.on("a.bmp");
+    let mut made = |l: &mut Look| {
+        run(l.keys("c ctrl+shift+left enter").pop().unwrap());
+        l.follow();
+        assert!(l.shown().starts_with("a – výřez"), "it stays");
+    };
+    made(&mut l);
+    crop(&mut l.app);
+    ql(|q| q.settle_picture());
+    assert_eq!((l.shown(), ql(|q| q.crop.as_ref().map(Crop::value))), ("a.bmp".into(), Some("60 × 40 px, od 0, 0".into())));
+    // A click on the row, which is selected already.
+    l.keys("esc");
+    made(&mut l);
+    (l.app.w, l.app.h) = (1000.0, 700.0);
+    l.app.relayout();
+    let r = l.app.item_rect(l.app.tab().sel.first().unwrap());
+    l.app.mouse_down(r.x + 60.0, r.cy(), false, false);
+    l.follow();
+    assert_eq!(l.shown(), "a.bmp");
+}
+
+/// Saved, but the turn before it is not in the file yet: Esc takes that back, and the next frame is a
+/// new one.
+#[test]
+fn leaving_the_crop_takes_back_its_saving() {
+    let mut l = Look::new("ql-esc");
+    let p = l.put("a.jpg", &jpeg(Some(1), 60, 40));
+    l.on("a.jpg");
+    l.keys("r");
+    turn::begin();
+    run(l.keys("c").pop().unwrap());
+    l.keys("ctrl+shift+left");
+    run(l.keys("enter").pop().unwrap());
+    assert!(ql(|q| !q.saves()));
+    l.keys("esc");
+    run(l.keys("c").pop().unwrap());
+    l.keys("ctrl+shift+up");
+    assert!(ql(|q| q.saves()), "the new frame can be saved");
+    l.written(&p, 1);
+    l.done();
+    assert_eq!((l.names(), ql(|q| q.crop.is_some())), (vec!["a.jpg".to_string()], true));
+}
+
+/// The copy that a turn has made is still being read: its frame has no place in the window until then.
+#[test]
+fn a_frame_without_its_picture_is_left_alone() {
+    let mut l = Look::new("ql-none");
+    l.put("a.bmp", &a_bmp());
+    l.on("a.bmp");
+    l.keys("c ctrl+shift+left");
+    let g = Gfx::new().unwrap();
+    let mut frame = || ql(|q| super::tests::frame(q, &g));
+    let corner = ql(|q| q.crop.as_ref().unwrap().rect(q.on()));
+    let there = ql(|q| std::mem::replace(&mut q.view.content, Content::Loading));
+    let with = frame();
+    let part = || ql(|q| q.crop.as_ref().unwrap().part);
+    let was = part();
+    ql(|q| q.hold(corner.r(), corner.b()));
+    assert!(!ql(|q| q.drag(corner.r() - 9.0, corner.b() - 9.0, false)) && part() == was);
+    ql(|q| q.let_loose());
+    // Nothing of it is painted below the bar (which says how large it is).
+    let crop = ql(|q| q.crop.take());
+    let row = 900 * 4 * BAR_H as usize;
+    assert!(with[row..] == frame()[row..]);
+    ql(|q| (q.crop, q.view.content) = (crop, there));
+    // A button that went down before the picture was gone holds the same corner after it.
+    ql(|q| q.hold(corner.r(), corner.b()));
+    let there = ql(|q| std::mem::replace(&mut q.view.content, Content::Loading));
+    ql(|q| q.drag(corner.r() - 5.0, corner.b() - 5.0, false));
+    assert_eq!(part(), was);
+    ql(|q| q.view.content = there);
+    ql(|q| q.drag(corner.r() - 5.0, corner.b() - 5.0, false));
+    assert_eq!((part().r, part().b), (was.r - 5, was.b - 5));
+}
+
+/// It was drawn on a picture that another program has replaced since; the new one is being read.
+#[test]
+fn a_crop_of_what_is_gone_is_refused() {
+    let mut l = Look::new("ql-replaced");
+    let p = l.put("a.bmp", &a_bmp());
+    l.on("a.bmp");
+    l.keys("c ctrl+shift+left");
+    let other: Vec<u8> = colours(60, 40).into_iter().rev().collect();
+    std::fs::write(&p, file(&GUID_ContainerFormatBmp, GUID_WICPixelFormat24bppBGR, (60, 40), &[&other], &[])).unwrap();
+    ql(|q| crate::preview::tests::reads_again(&mut q.view));
+    run(l.keys("enter").pop().unwrap());
+    // It is here now.
+    ql(|q| q.view.anew());
+    go_on();
+    assert_eq!((said().as_str(), l.names()), ("„a.bmp“ mezitím změnil jiný program.", vec!["a.bmp".to_string()]));
+}
+
+/// The buttons are there while a picture is being read, and so are their keys.
+#[test]
+fn a_press_counts_before_the_picture_is_there() {
+    let mut l = Look::new("ql-early");
+    let p = l.put("a.jpg", &jpeg(Some(1), 60, 40));
+    let was = seen(&p);
+    l.on("a.jpg");
+    let loading = || ql(|q| std::mem::replace(&mut q.view.content, Content::Loading));
+    let there = loading();
+    l.keys("r c");
+    assert_eq!((turn::wanted(&p), ql(|q| q.crops)), (1, true));
+    ql(|q| q.view.content = there);
+    assert!(on_show() == by_hand(&was, 1) && ql(|q| q.crop.is_some()));
+    l.keys("esc ctrl+z");
+    // Nobody has seen what cannot be shown: it is not turned.
+    let _ = loading();
+    l.keys("r");
+    ql(|q| {
+        q.view.content = Content::Cannot("Obrázek nelze zobrazit. Může být poškozený.".into());
+        q.settle_picture();
+    });
+    assert!(!turn::busy(&p));
 }
