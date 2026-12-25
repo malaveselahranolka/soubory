@@ -76,7 +76,7 @@ struct Ql {
     from: Option<(PathBuf, bool)>,
     /// What came of the last turn or crop, and whether that is bad news.
     said: Option<(String, bool)>,
-    /// It names its file, as after an undo, so it stays when another file comes on show.
+    /// It came of an undo and names its file, so it stays when that brings another one on show.
     names: bool,
 }
 
@@ -510,7 +510,7 @@ fn undo(app: &mut App, back: bool) {
     if back { crate::undo::undo(app) } else { crate::undo::redo(app) }
     // Why it does not even begin.
     match &app.status_note {
-        Some(n) => _ = with_ql(|ql| ql.say(&n.text, n.bad)),
+        Some(n) => _ = with_ql(|ql| ql.say_of_undo(&n.text, n.bad)),
         None => app.status_note = was,
     }
 }
@@ -583,8 +583,7 @@ pub fn undone(app: &mut App, text: &str, bad: bool, r: &crate::shell::ops::Repor
     }
     let gone = |p: &Path| r.facts.iter().any(|f| matches!(f, crate::shell::ops::Fact::Recycled(a, _) if a == p));
     let from = with_ql(|ql| {
-        ql.say(text, bad);
-        ql.names = true;
+        ql.say_of_undo(text, bad);
         ql.from.take_if(|_| gone(&ql.path))
     });
     if let Some((from, false)) = from.flatten() {
@@ -616,6 +615,11 @@ impl Ql {
         (self.said, self.names) = (Some((text.to_string(), bad)), false);
         self.after(TIMER_SAID, if bad { 9000 } else { 4000 });
         self.invalidate();
+    }
+
+    fn say_of_undo(&mut self, text: &str, bad: bool) {
+        self.say(text, bad);
+        self.names = true;
     }
 
     /// A picture that can be turned and cropped is on show.
