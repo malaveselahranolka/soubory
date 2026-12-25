@@ -132,6 +132,38 @@ pub fn as_operation(cancel: impl Fn(u64, u64) -> bool + Send + 'static, f: impl 
     (op.lock().seen, r)
 }
 
+thread_local!(static ASK: RefCell<Option<(usize, Box<dyn FnOnce()>)>> = const { RefCell::new(None) });
+
+/// `f` just before the `n`th time this thread's work asks whether to stop.
+pub fn at_ask(n: usize, f: impl FnOnce() + 'static) {
+    ASK.set(Some((n, Box::new(f))));
+}
+
+/// The user cancels then.
+pub fn cancel_at(n: usize) {
+    at_ask(n, || mine().unwrap().lock().cancel = true);
+}
+
+/// The user pauses it then and goes on after `f`.
+pub fn pause_at(n: usize, f: impl FnOnce() + Send + 'static) {
+    at_ask(n, || {
+        let op = mine().unwrap();
+        op.lock().paused = true;
+        std::thread::spawn(move || {
+            f();
+            op.change(|s| s.paused = false);
+        });
+    });
+}
+
+pub(super) fn asked() {
+    match ASK.take() {
+        Some((1, f)) => f(),
+        Some((n, f)) => ASK.set(Some((n - 1, f))),
+        None => {}
+    }
+}
+
 /// Until `f`, however slow the machine is.
 fn until(op: &Op, f: impl Fn(&State) -> bool) {
     let start = Instant::now();

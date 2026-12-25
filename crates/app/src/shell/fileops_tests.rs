@@ -776,14 +776,14 @@ fn undo_never_offers_to_delete_for_good_what_came_out_of_the_bin() {
     transfer(HWND::default(), vec![bin.clone()], far.clone(), true, nothing_after());
     let f = far.join(&name);
     let there = || std::fs::read_to_string(format!(r"\\?\{}", f.display())).unwrap_or_default();
-    let why = format!("Vrátit se nepodařilo: přesun z koše („{name}“ odsud do koše nejde, zůstává v „{}“)", far.display());
+    let why = format!("Vrátit se nepodařilo: přesun z koše („{name}“ nejde bezpečně dát do koše, zůstává v „{}“)", far.display());
     assert_eq!((b.undo(), there().as_str()), (why.clone(), "jediná"));
     assert_eq!((b.undo(), there().as_str()), (format!("{why}. Další Ctrl+Z vrátí přesun do koše „{name}“."), "jediná"));
     // Nor a copy, when the bin was emptied since.
     let bin = to_bin(&b.w("a.txt", "kopie"));
     transfer(HWND::default(), vec![bin.clone()], far.clone(), false, nothing_after());
     by_explorer(&bin, None);
-    assert_eq!(b.undo(), format!("Vrátit se nepodařilo: kopírování z koše („a.txt“ odsud do koše nejde, zůstává v „{}“)", far.display()));
+    assert_eq!(b.undo(), format!("Vrátit se nepodařilo: kopírování z koše („a.txt“ nejde bezpečně dát do koše, zůstává v „{}“)", far.display()));
     // Nor something too big for it, alone or with others that go.
     let big = b.p(&format!("velky-{}.bin", std::process::id()));
     ops::tests::too_big(&big);
@@ -791,7 +791,7 @@ fn undo_never_offers_to_delete_for_good_what_came_out_of_the_bin() {
     let small = b.w("maly.txt", "m");
     report(&mut b, Report { facts: vec![Fact::Moved(bins[0].clone(), big.clone()), Fact::Moved(bins[1].clone(), small.clone())], ..Default::default() });
     let note = b.undo();
-    assert_eq!(note, format!("Vráceno jen zčásti: zkouška („{}“ odsud do koše nejde, zůstává v „{}“)", ops::name(&big), b.root.display()));
+    assert_eq!(note, format!("Vráceno jen zčásti: zkouška („{}“ nejde bezpečně dát do koše, zůstává v „{}“)", ops::name(&big), b.root.display()));
     assert_eq!((big.exists(), small.exists()), (true, false));
     let log = std::fs::read_to_string(std::env::temp_dir().join("fm-test-log/fm.log")).unwrap_or_default();
     assert!(!log.lines().any(|l| l.contains("dialog: ") && (l.contains(&name) || l.contains(&ops::name(&big)))));
@@ -826,7 +826,7 @@ fn a_folder_goes_back_into_the_bin_whole_or_not_at_all() {
     let moved = |bin: &str, p: PathBuf| Fact::Moved(Path::new(r"X:\$Recycle.Bin\S-1-5-21-1").join(bin), p);
     let facts = vec![moved("$RAAAAAA", b.p("Velky")), moved("$RBBBBBB", far.join("Druhy"))];
     report(&mut b, Report { facts, ..Default::default() });
-    assert_eq!(b.undo(), format!("Vráceno jen zčásti: zkouška („Velky“ odsud do koše nejde, zůstává v „{}“)", b.root.display()));
+    assert_eq!(b.undo(), format!("Vráceno jen zčásti: zkouška („Velky“ nejde bezpečně dát do koše, zůstává v „{}“)", b.root.display()));
     assert_eq!(there(&b), [true, true, false, true, true]);
     let log = std::fs::read_to_string(std::env::temp_dir().join("fm-test-log/fm.log")).unwrap_or_default();
     assert!(!log.lines().any(|l| l.contains("dialog: ") && (l.contains("„Projekt“") || l.contains("„Velky“"))));

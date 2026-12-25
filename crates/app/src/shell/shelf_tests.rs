@@ -52,7 +52,7 @@ fn restoring_from_the_bin_puts_it_back_on_the_shelf() {
     shelve(&mut b, &["a/1.txt"]);
     let r = ops::silent(Kind::Recycle, &[Item::new(&p)], 0);
     let Some(ops::Fact::Recycled(_, bin)) = r.facts.first().cloned() else { panic!("{r:?}") };
-    shelf::follow(None, &r, None);
+    shelf::follow(None, 1, None, &r);
     assert_eq!(shelf::count(), 0);
     crate::undo::out_of_bin(&[bin.clone()], None, || {
         std::fs::rename(&bin, &p).unwrap();
@@ -269,6 +269,32 @@ fn where_the_shelf_goes_and_where_not() {
     let menu = menudev::log();
     let rows: Vec<_> = menu.lines().map(|l| (l.split(" [").next().unwrap(), l.contains("šedá"))).collect();
     assert_eq!(rows, [("Kopírovat sem | Ctrl+Shift+V", true), ("Přesunout sem", true), ("---", false), ("Zobrazit poličku", false), ("Vyprázdnit poličku", false)]);
+}
+
+/// A folder moved to another disk while somebody has a file in it open, which follows on the second try: the
+/// row goes with it, like the one of a thing in it, and Ctrl+Z and Ctrl+Y do the same.
+#[test]
+fn a_folder_that_goes_on_the_second_try_takes_its_row_along() {
+    let mut b = Bench::new("shelf-second");
+    b.w("a/S/1.txt", "one");
+    let held = b.w("a/S/in/2.txt", "two");
+    std::fs::create_dir_all(b.p("cíl")).unwrap();
+    let before = b.tree();
+    let far = ops::tests::Subst::new(&b.p("cíl"));
+    let home = vec![b.p("a/S"), b.p("a/S/in/2.txt"), b.p("a/S/in")];
+    shelf::add(&mut b.app, home.clone(), 3);
+    ops::tests::again_after(ops::tests::held_open(&held));
+    let r = ops::run(HWND::default(), Kind::Move, vec![ops::Item::into(b.p("a/S"), &far.0)]);
+    crate::undo::record("přesun „S“".into(), r);
+    let there = ["S", r"S\in\2.txt", r"S\in"].map(|n| far.0.join(n)).to_vec();
+    let after = b.tree();
+    assert_eq!(after, ["a/", "cíl/", "cíl/S/", "cíl/S/1.txt=one", "cíl/S/in/", "cíl/S/in/2.txt=two"]);
+    for _ in 0..2 {
+        assert_eq!((shelf::paths(), b.tree()), (there.clone(), after.clone()));
+        assert_eq!(b.undo(), "Vráceno: přesun „S“");
+        assert_eq!((shelf::paths(), b.tree()), (home.clone(), before.clone()));
+        assert_eq!(b.redo(), "Opakováno: přesun „S“");
+    }
 }
 
 /// The file of the shelf's is gone when another one takes its place. That one is nobody's: the undo

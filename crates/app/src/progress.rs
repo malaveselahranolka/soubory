@@ -187,7 +187,7 @@ impl Drop for Event {
 
 /// Messages sent to the thread's windows are answered meanwhile: a broadcast must not stand still with
 /// a pause.
-fn wait(on: &[HANDLE], ms: u32) {
+pub fn wait(on: &[HANDLE], ms: u32) {
     unsafe {
         MsgWaitForMultipleObjectsEx(Some(on), ms, QS_SENDMESSAGE, MSG_WAIT_FOR_MULTIPLE_OBJECTS_EX_FLAGS(0));
         let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PEEK_MESSAGE_REMOVE_TYPE(QS_SENDMESSAGE.0 << 16));
@@ -604,10 +604,19 @@ pub fn step(done: usize, total: usize, name: &str) {
     s.clock.mark(at, 0, done);
 }
 
+thread_local!(static PAUSES: Cell<usize> = const { Cell::new(0) });
+
+/// Changes whenever [`stopped`] has kept this thread waiting: what was found out before may not hold.
+pub fn pauses() -> usize {
+    PAUSES.get()
+}
+
 /// Whether to stop: asked before each item, and within one that takes long. Stays in here while the
 /// user has it paused.
 pub fn stopped() -> bool {
     let Some(op) = mine() else { return false };
+    #[cfg(test)]
+    tests::asked();
     loop {
         {
             let mut s = op.lock();
@@ -619,6 +628,7 @@ pub fn stopped() -> bool {
             }
             s.clock.stop();
         }
+        PAUSES.set(PAUSES.get() + 1);
         op.wait();
     }
 }

@@ -1617,9 +1617,18 @@ fn post_listed(hwnd: usize, listed: DirListed) {
     }
 }
 
+// So many times the disks do not answer the work of this thread.
+#[cfg(test)]
+thread_local!(pub(crate) static HANGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// True when `p`'s drive or share has a probe or folder listing running for at least 3 s, or its
 /// drive stalled and then failed (DEAD).
 pub fn hung(p: &Path) -> bool {
+    #[cfg(test)]
+    if let Some(n) = HANGS.get().checked_sub(1) {
+        HANGS.set(n);
+        return true;
+    }
     let Some(key) = root_key(p) else {
         return false;
     };
