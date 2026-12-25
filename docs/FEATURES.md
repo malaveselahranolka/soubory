@@ -131,6 +131,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | Alt+P, Ctrl+Shift+P; Ctrl+Shift+S (Ctrl+/ where the keyboard has it) | Preview pane; sidebar |
 | Ctrl with + and −, also on the number pad | Icon size. On a Czech keyboard + is the 1 key, which stays Ctrl+1: use the number pad |
 | Space; Ctrl+Space | Quick Look; adds or takes the focused item |
+| Insert | In the list of duplicates: marks the selected files for the Bin or takes the mark back, and goes to the next one |
 | In Quick Look | Arrows, Home, End: other files. Page Up, Page Down, Ctrl+Home, Ctrl+End: scroll a text. Tab goes round the content, „Prostý text“ and „Otevřít“; on the content the arrows scroll. In Markdown Tab goes round the links too, Enter follows one, P is „Prostý text“. Ctrl with +, − and 0 enlarges pages, makes them smaller and fits them to the width. Esc leaves that, then closes, Space closes, Enter opens the item as in the list: a folder or an archive in fm's window |
 | In Quick Look on a video or a sound | K plays and pauses, as a click on the picture; Shift+← and → jump 5 s; Shift+↑ and ↓ change the volume by 5 %, and so does the wheel over the speaker or the volume; M mutes. Tab goes to the controls, there Space presses and the arrows move a slider |
 | Ctrl+K; Ctrl+, | Command palette; settings |
