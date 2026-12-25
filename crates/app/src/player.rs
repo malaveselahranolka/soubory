@@ -80,6 +80,13 @@ fn silent() -> bool {
     muted() || volume() == 0.0
 }
 
+/// A volume the user has come to, not one on the way down to nothing.
+fn heard() {
+    if volume() > 0.0 {
+        HEARD.set(volume());
+    }
+}
+
 /// As it was saved, or as the user sets it.
 pub fn set_loudness(volume: f32, muted: bool) {
     LOUD.set((volume, muted));
@@ -346,6 +353,8 @@ struct Meta {
 impl Player {
     /// Plays the job's file in `window`, not before `after`: a held arrow key must not start fifty.
     pub fn new(job: Job, window: HWND, after: Duration) -> Player {
+        // Also the one that was saved.
+        heard();
         let (run, todo) = start(&job, window, after);
         let mut p = Player {
             job,
@@ -822,9 +831,7 @@ pub fn faked() -> Option<String> {
 
 /// Has the hub save how loud it plays.
 fn keep() {
-    if volume() > 0.0 {
-        HEARD.set(volume());
-    }
+    heard();
     #[cfg(test)]
     tests::KEPT.with(|k| k.set(k.get() + 1));
     post(0, 0, What::Loudness);
@@ -1143,6 +1150,16 @@ mod tests {
         assert_eq!(name(&p, Part::Mute), "Zapnout zvuk");
         p.press(Part::Mute);
         assert_eq!((volume(), name(&p, Part::Mute).as_str()), (70.0, "Ztlumit"));
+    }
+
+    /// Also the volume that was saved by an earlier run is one to go back to.
+    #[test]
+    fn the_saved_volume_is_brought_back() {
+        set_loudness(80.0, false);
+        let mut p = player("a.mp3", true);
+        p.set(Part::Volume, 0.0, true);
+        p.press(Part::Mute);
+        assert_eq!((volume(), muted()), (80.0, false));
     }
 
     /// It ends with its own tab and window, not with what happens in others.
