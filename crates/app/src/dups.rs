@@ -2463,6 +2463,19 @@ mod tests {
         }
     }
 
+    /// „Aktualizovat“ of the menu and the palette is F5.
+    #[test]
+    fn the_command_searches_again_as_the_key_does() {
+        let d = copies("refresh");
+        let mut app = opened(&d);
+        for k in 4..6 {
+            turn(&mut app, &[1]);
+            d.file(&format!(r"text\{k}.txt"), &[8; 100]);
+            if k == 4 { app.key(windows::Win32::UI::Input::KeyboardAndMouse::VK_F5, false, false, false); } else { crate::shell::run_command(&mut app, crate::shell::cmd::REFRESH) }
+            assert_eq!((app.tab().entries.len(), app.tab().dups.found.as_ref().unwrap().ticked), (k + 2, (0, 0)), "{k}");
+        }
+    }
+
     /// Groups past the limit wait for their turn, and nothing is done to what is not on show.
     #[test]
     fn a_thousand_groups_at_most() {

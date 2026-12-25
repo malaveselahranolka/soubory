@@ -932,7 +932,9 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
             let _ = windows::Win32::NetworkManagement::WNet::WNetDisconnectDialog(Some(app.hwnd), windows::Win32::NetworkManagement::WNet::RESOURCETYPE_DISK.0);
         },
         C_REFRESH => {
-            crate::compare::again(app);
+            // As the key F5.
+            app.ask_again();
+            crate::sidebar::rebuild(app);
             app.reload(None);
             app.invalidate();
         }
