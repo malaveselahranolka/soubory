@@ -226,7 +226,7 @@ fn filtered(s: Size, px: &[u8], pays: bool) -> Option<Vec<u8>> {
     let (row, n) = (s.row(), s.bits.div_ceil(8));
     let mut out = Vec::new();
     out.try_reserve_exact((row + 1) * s.h).ok()?;
-    let mut tried = vec![0; row];
+    let mut tried = zeroes(row)?;
     for (y, line) in px.chunks_exact(row).enumerate() {
         let above = (y > 0).then(|| &px[(y - 1) * row..][..row]);
         let up = |x: usize| above.map_or(0, |r| r[x]);
