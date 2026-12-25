@@ -825,10 +825,15 @@ pub fn run_bin_first(owner: HWND, items: Vec<Item>) -> Report {
     r
 }
 
+/// Whether what was put into the bin there is not in it any more. (Not on a disk that is out.)
+pub fn thrown_out(bin: &Path) -> bool {
+    !there(bin) && bin.parent().is_some_and(there)
+}
+
 /// What the bin has thrown out again to make room (`into_bin` does not let it come to that, as far as it
 /// can tell) is not in it.
 fn fell_out(r: &mut Report) {
-    let (out, facts) = std::mem::take(&mut r.facts).into_iter().partition(|f| matches!(f, Fact::Recycled(_, bin) if !there(bin) && bin.parent().is_some_and(there)));
+    let (out, facts) = std::mem::take(&mut r.facts).into_iter().partition(|f| matches!(f, Fact::Recycled(_, bin) if thrown_out(bin)));
     r.facts = facts;
     let out: Vec<Fact> = out;
     r.nuked.extend(out.into_iter().filter_map(|f| if let Fact::Recycled(p, _) = f { Some(p) } else { None }));

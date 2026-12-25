@@ -737,6 +737,7 @@ fn a_new_version_stays_while_the_old_one_cannot_come_back() {
 /// Exchanged, and undone too with `back`: which way it goes next, and the way after that.
 type Way = fn(&mut App);
 fn one(tag: &str, back: bool) -> (Own, App, [Way; 2]) {
+    crate::undo::forget_steps();
     let t = Own::new(tag);
     t.0.file(LEFT, "a.txt", "nová verze", 0.0);
     t.0.file(RIGHT, "a.txt", "stará", 50.0);
@@ -1046,7 +1047,7 @@ fn many_versions_that_wait_in_the_folder_are_counted() {
     open.lock().unwrap().clear();
     let of = |n: &str| format!("druhá verze „{n}.txt“ je teď ve složce jako „~fm-{n}.txt“");
     let note = said(&app);
-    assert!(note.starts_with(&format!("Vráceno jen zčásti: kopírování 5 položek ({}, {}, stejně tak 3 položky, „", of("e"), of("d"))), "{note}");
+    assert!(note.starts_with(&format!("Vráceno jen zčásti: kopírování 5 položek ({}, {}, stejně tak 3 položky, „", of("a"), of("b"))), "{note}");
 }
 
 /// The row of a file on the shelf stays with the file, after every press.
@@ -1058,7 +1059,8 @@ fn a_file_exchanged_in_two_parts_stays_on_the_shelf() {
             let (p, waits) = (long_form(&t.p(RIGHT, "a.txt")), long_form(&t.p(RIGHT, "")).join("~fm-a.txt"));
             crate::shelf::add(&mut app, vec![p.clone()], 1);
             let open = stuck(&t, if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
-            for _ in 0..2 {
+            // The second time the new version can go, but the old one is still open.
+            for goes in [goes, true] {
                 go(&mut app);
                 assert_eq!(crate::shelf::paths(), [if goes { &waits } else { &p }.clone()], "{back} {goes} {}", said(&app));
             }
@@ -1066,6 +1068,74 @@ fn a_file_exchanged_in_two_parts_stays_on_the_shelf() {
             for way in [go, again, go, again] {
                 way(&mut app);
                 assert_eq!(crate::shelf::paths(), [p.clone()], "{back} {goes} {}", said(&app));
+            }
+            crate::shelf::empty(&mut app);
+        }
+    }
+}
+
+/// Any presses, with a program that has now this and now that open: each file has a version under its name, or a note
+/// that says under which name; both versions are there, in the folder and in the bin; and in the end everything goes
+/// back and forth at once.
+#[test]
+fn whatever_is_in_use_no_version_and_no_name_is_lost() {
+    const NAMES: [&str; 3] = ["a.txt", "b.txt", "c.txt"];
+    for seed in 1..=3 {
+        crate::undo::forget_steps();
+        let (t, mut app) = some(&format!("any{seed}"), &NAMES);
+        let (mut dice, mut log): (u64, _) = (seed, Vec::new());
+        let mut roll = |n: u64| {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (dice >> 33) % n
+        };
+        let mut given_up = false;
+        for _ in 0..8 {
+            let (mut used, mut how) = (Vec::new(), Vec::new());
+            for n in NAMES {
+                let what = roll(5);
+                match what {
+                    1 => how.push((n, &[false][..])),
+                    2 => how.push((n, &[true][..])),
+                    3 | 4 => {
+                        let p = t.p(RIGHT, &if what == 3 { n.to_string() } else { format!("~fm-{n}") });
+                        used.extend(p.exists().then(|| held(&p)));
+                    }
+                    _ => {}
+                }
+                log.push(format!("{n} {what}"));
+            }
+            let open = stuck(&t, how.leak(), false);
+            let steps = crate::undo::stacks();
+            let back = !steps[0].is_empty() && (steps[1].is_empty() || roll(3) > 0);
+            if back { crate::undo::undo(&mut app) } else { crate::undo::redo(&mut app) };
+            open.lock().unwrap().clear();
+            drop(used);
+            log.push(format!("{back}: {} {:?}", said(&app), texts(&t)));
+            let (is, log) = (t.all(RIGHT), log.join("\n"));
+            let bins = crate::undo::BINNED.lock().unwrap().clone();
+            for n in NAMES {
+                let (p, waits) = (long_form(&t.p(RIGHT, "")).join(n), format!("~fm-{n}"));
+                let here = [is.get(n), is.get(&waits)].into_iter().flatten().map(|v| v.0.clone());
+                let binned = bins.iter().filter(|b| ops::there(b) && crate::undo::info_record(b).is_some_and(|r| ops::same(&long_form(&r.0), &p)));
+                let mut all: Vec<String> = here.chain(binned.map(|b| std::fs::read_to_string(b).unwrap())).collect();
+                all.sort();
+                assert_eq!(all, ["nová verze", "stará"], "{n}\n{log}");
+                assert!(is.contains_key(n) || is.contains_key(&waits), "{n}\n{log}");
+                // (Beside what the other stack has.)
+                let its = steps[!back as usize].iter().flatten().any(|f| f.contains(n));
+                assert!(!its || !is.contains_key(&waits) || said(&app).contains(&waits) || said(&app).contains("stejně tak"), "{n}\n{log}");
+            }
+            assert!(crate::undo::stacks().iter().all(|s| s.len() < 2), "{:?}\n{log}", crate::undo::stacks());
+            given_up = said(&app).contains("Znovu se to už zkoušet nebude");
+            if given_up {
+                break;
+            }
+        }
+        if !given_up {
+            crate::undo::undo(&mut app);
+            for (way, text) in [(crate::undo::redo as Way, "nová verze"), (crate::undo::undo, "stará"), (crate::undo::redo, "nová verze")] {
+                way(&mut app);
+                assert_eq!(texts(&t), NAMES.map(|n| (n.to_string(), text.to_string())), "{} {}", said(&app), log.join("\n"));
             }
         }
     }
@@ -1094,10 +1164,12 @@ fn an_exchange_in_two_parts_never_goes_past_a_full_bin() {
     open.lock().unwrap().clear();
     drop(used);
     let all = [("a.txt", new), ("x.txt", new), ("~fm-a.txt", old)];
-    assert_eq!((texts(&t).iter().map(|f| (&*f.0, &*f.1)).collect::<Vec<_>>(), &crate::undo::stacks()[0][..]), (all.to_vec(), &[step.iter().map(|s| s.to_string()).collect::<Vec<_>>()][..]), "{}", said(&app));
+    let are = |app: &App| assert_eq!(texts(&t).iter().map(|f| (&*f.0, &*f.1)).collect::<Vec<_>>(), all, "{}", said(app));
+    are(&app);
     progress::hook_next(|_| ops::bin_holds(0, 1));
     crate::undo::undo(&mut app);
-    assert_eq!(texts(&t).iter().map(|f| (&*f.0, &*f.1)).collect::<Vec<_>>(), all, "{}", said(&app));
+    are(&app);
+    assert_eq!(crate::undo::stacks()[0], [step]);
 }
 
 /// The user takes the version that waits for rubbish and deletes it: the other one stays, and nobody says anything of
