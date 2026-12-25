@@ -1158,13 +1158,7 @@ fn known(what: usize) {
             crate::sidebar::refresh_usage(&mut a.side_rows);
             crate::facts::follow(a);
         }
-        crate::fsys::KNOWN_ITEMS => {
-            a.tabs.iter_mut().filter(|t| t.loc.lists_paths()).for_each(|t| t.stale = true);
-            if a.tab().loc.lists_paths() && !a.busy() {
-                a.reload(None);
-            }
-            a.invalidate();
-        }
+        crate::fsys::KNOWN_ITEMS => crate::app::paths_answered(a),
         _ => {
             crate::sidebar::rebuild(a);
             set_title(a);

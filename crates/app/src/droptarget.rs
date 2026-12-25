@@ -510,12 +510,12 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
 /// more), or onto a file (the shortcut itself where it names none). Err: its drive cannot be reached
 /// and why (an error of Windows), nothing is started there. `there`: as `folder_there`.
 fn linked(p: PathBuf, there: impl Fn(&Path) -> std::result::Result<bool, u32> + Send + 'static) -> std::result::Result<Want, u32> {
-    use crate::{bg::within, fsys::busy, shell::DRAG_WAIT};
+    use crate::{bg::within, fsys::hung, shell::DRAG_WAIT};
     const SILENT: u32 = 1460;
     let (lnk, start) = (p.clone(), Instant::now());
     let to = within(DRAG_WAIT, move || crate::shell::link_folder(&lnk).ok_or_else(|| crate::shell::link_target(&lnk))).ok_or(SILENT)?;
     let known = to.clone().unwrap_or_else(|file| file.unwrap_or(p.clone()));
-    if busy(&known) {
+    if hung(&known) {
         return Err(SILENT);
     }
     let Ok(dir) = to else { return Ok(Want::Item(known)) };
@@ -526,7 +526,7 @@ fn linked(p: PathBuf, there: impl Fn(&Path) -> std::result::Result<bool, u32> + 
         Err(e) => Err(e),
     });
     // A disk that is still waking up: the operation waits for it, as with any other folder.
-    now.unwrap_or_else(|| if busy(&known) { Err(SILENT) } else { Ok(Want::Path(known)) })
+    now.unwrap_or_else(|| if hung(&known) { Err(SILENT) } else { Ok(Want::Path(known)) })
 }
 
 /// Whether there is a folder at `dir`: only what the disk itself says about it counts as a no. Err:

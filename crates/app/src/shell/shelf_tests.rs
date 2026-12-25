@@ -309,10 +309,15 @@ fn one_of_the_shelf_replaces_another_one() {
     b.w("t/1.txt", "old");
     shelve(&mut b, &["t/1.txt", "a/1.txt"]);
     transfer(HWND::default(), vec![b.p("a/1.txt")], b.p("t"), true, nothing_after());
-    // The row that is left is the one whose file it is.
-    assert_eq!((shelf::paths(), b.tree()), (vec![b.p("t/1.txt")], vec!["a/".to_string(), "t/".into(), "t/1.txt=one".into()]));
-    b.undo();
-    assert_eq!(shelf::paths(), [b.p("a/1.txt")]);
+    // The row that is left is the one whose file it is; the other one comes back as not there.
+    let after = (vec![b.p("t/1.txt")], vec!["a/".to_string(), "t/".into(), "t/1.txt=one".into()]);
+    assert_eq!((shelf::paths(), b.tree()), after);
+    for _ in 0..2 {
+        b.undo();
+        assert_eq!((shelf::paths(), b.p("t/1.txt").exists()), (vec![b.p("t/1.txt"), b.p("a/1.txt")], false));
+        b.redo();
+        assert_eq!((shelf::paths(), b.tree()), after);
+    }
 }
 
 /// A folder may be opened by its short name (`SLOKA-~1`); the engine reports long ones.
@@ -353,4 +358,31 @@ fn a_folder_and_a_file_in_it_go_into_the_bin_together() {
     assert_eq!((shelf::count(), b.tree()), (0, vec!["a/".to_string()]));
     assert!(b.undo().starts_with("Vráceno: "));
     assert_eq!((names(), b.tree()), (vec!["in.txt".into(), "S".into()], before));
+}
+
+/// A row was not found only because its drive said nothing then. Once it answers, the lists on screen
+/// ask again, the one beside before it is painted, and a hidden one when it is shown.
+#[test]
+fn a_drive_that_answers_gives_the_shelf_its_rows() {
+    let mut b = Bench::new("shelf-late");
+    b.w("a/1.txt", "one");
+    shelve(&mut b, &["a/1.txt"]);
+    let silent = |app: &mut App| {
+        let e = &mut app.tab_mut().entries[0];
+        (e.attrs, e.sized) = (0, true);
+        assert!(e.missing());
+    };
+    b.app.go(Loc::Shelf);
+    silent(&mut b.app);
+    crate::app::paths_answered(&mut b.app);
+    assert!(!b.app.tab().entries[0].missing());
+    // The folder is in use, the shelf beside it.
+    let dir = b.p("a");
+    b.app.go(Loc::Folder(dir.clone()));
+    crate::panes::open(&mut b.app, Loc::Shelf);
+    crate::panes::beside(&mut b.app, |a| a.reload(None)).unwrap();
+    crate::panes::beside(&mut b.app, silent);
+    crate::app::paths_answered(&mut b.app);
+    crate::panes::catch_up(&mut b.app);
+    assert_eq!((crate::panes::beside(&mut b.app, |a| (a.tab().loc == Loc::Shelf, a.tab().entries[0].missing())), b.app.tab().dir()), (Some((true, false)), dir));
 }

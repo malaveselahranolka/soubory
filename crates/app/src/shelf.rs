@@ -176,6 +176,8 @@ impl Shelf {
             while let Some((j, tail)) = hops.next(&here, i) {
                 i = j + 1;
                 if back == Some(true) && self.over.get(&l.n).is_some_and(|p| *p == key(&here)) {
+                    // The row may have been that file's until now (below).
+                    *on |= key(&l.home) == key(&here);
                     continue;
                 }
                 let ((from, to), now) = (hops.list[j], at(hops.list[j].1, tail));
@@ -206,9 +208,11 @@ impl Shelf {
         let mut has = HashSet::new();
         let theirs = keys(all.iter().filter(|(on, l)| *on && !self.over.contains_key(&l.n)).filter_map(|x| x.1.at.as_ref()));
         for (on, l) in all {
-            if !on {
+            // Replaced by another item: the row is that one's as long as its file is there.
+            let under = self.over.contains_key(&l.n) && l.at.as_ref().is_some_and(|p| theirs.contains(&key(p)));
+            if !on || under {
                 self.away.push(l);
-            } else if let Some(p) = l.at && !(self.over.contains_key(&l.n) && theirs.contains(&key(&p))) && has.insert(key(&p)) {
+            } else if let Some(p) = l.at && has.insert(key(&p)) {
                 self.items.push((l.n, p));
             }
         }

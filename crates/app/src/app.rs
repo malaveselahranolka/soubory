@@ -2018,6 +2018,15 @@ pub fn roots_answered(app: &mut App) {
     app.invalidate();
 }
 
+/// Items in the lists of paths are known better now: these list again, hidden ones when they are shown.
+pub fn paths_answered(app: &mut App) {
+    app.tabs.iter_mut().filter(|t| t.loc.lists_paths()).for_each(|t| t.stale = true);
+    if app.tab().loc.lists_paths() && !app.busy() {
+        app.reload(None);
+    }
+    app.invalidate();
+}
+
 const ONLY_LIST: &str = "Duplicity se zobrazují jen jako seznam.";
 
 const SLOW: &str = "Síťová místa a zařízení mohou chvíli trvat.";
