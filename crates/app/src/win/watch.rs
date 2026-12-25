@@ -174,7 +174,8 @@ const OPERATION: Duration = Duration::from_millis(250);
 
 /// The watch thread. A folder that cannot be watched (deleted, the server dropped the connection)
 /// is tried again, less and less often, and listed when it is back. While fm itself renames, moves
-/// or deletes a folder above it, it is not watched: Windows would refuse that.
+/// or deletes a folder above it, it is not watched: Windows would refuse that. If it is not there
+/// afterwards, nobody has said so yet, and it is listed too.
 fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn Fn()) {
     let w = crate::fsys::wide_path(dir);
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -182,7 +183,7 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
         | FILE_NOTIFY_CHANGE_SIZE
         | FILE_NOTIFY_CHANGE_LAST_WRITE
         | FILE_NOTIFY_CHANGE_ATTRIBUTES;
-    let mut missed = again;
+    let (mut missed, mut lent) = (again, false);
     let mut pause = Duration::from_secs(1);
     let stopped = |d: Duration| unsafe { WaitForSingleObject(stop.0, d.as_millis() as u32) } == WAIT_OBJECT_0;
     let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else { return };
@@ -198,7 +199,7 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
         let ch = if held.is_none() || crate::fsys::hung(dir) { None } else { unsafe { FindFirstChangeNotificationW(PCWSTR(w.as_ptr()), false, filter) }.ok() };
         missed |= armed.up();
         if held.is_none() {
-            missed = true;
+            (missed, lent) = (true, true);
             if stopped(OPERATION) {
                 return;
             }
@@ -206,6 +207,11 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
         }
         let Some(ch) = ch else {
             missed = true;
+            if std::mem::take(&mut lent) {
+                changed();
+            }
+            // No operation has to wait for this one.
+            drop(held);
             if stopped(pause) {
                 return;
             }
@@ -216,7 +222,8 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
             changed();
         }
         let armed_at = Instant::now();
-        let (over, lent) = loop {
+        let over;
+        (over, lent) = loop {
             let r = unsafe { WaitForMultipleObjects(&[stop.0, ch, taken.0], false, INFINITE) };
             if r != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
                 let lent = r == WAIT_EVENT(WAIT_OBJECT_0.0 + 2);
@@ -433,6 +440,60 @@ mod tests {
         let _ = unsafe { DestroyWindow(app.hwnd) };
         app.hwnd = HWND::default();
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A folder that fm's own operation takes away is listed once more, whether it was watched before the
+    /// operation or came on screen during it. While it is gone, it is in no other operation's way.
+    #[test]
+    fn a_folder_that_an_operation_takes_away_is_listed_once_more() {
+        use crate::preview::hold;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        /// This machine may be busy with other work.
+        const LONG: Duration = Duration::from_secs(60);
+        let until = |what: &str, is: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !is() {
+                assert!(t.elapsed() < LONG, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        for before in [true, false] {
+            let d = std::env::temp_dir().join(format!("fm-watch-gone-{before}-{}", std::process::id()));
+            let (above, dir) = (d.join("a"), d.join(r"a\sub"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let stop = Arc::new(StopEvent(unsafe { CreateEventW(None, true, false, None) }.unwrap()));
+            let (armed, told) = (Armed::default(), Arc::new(AtomicUsize::new(0)));
+            let run = || {
+                let its = (stop.clone(), dir.clone(), armed.clone(), told.clone());
+                let t = std::thread::spawn(move || {
+                    watch(&its.0, &its.1, &its.2, false, &|| {
+                        its.3.fetch_add(1, SeqCst);
+                    })
+                });
+                until("it is up", &|| *armed.0.0.lock().unwrap() == Arming::Done);
+                t
+            };
+            let early = before.then(run);
+            let away = hold::let_go([&*above]);
+            let t = early.unwrap_or_else(run);
+            std::fs::remove_dir_all(&above).unwrap();
+            drop(away);
+            until("it is listed", &|| told.load(SeqCst) == 1);
+            // It is tried again and again now, without a hold on it in between.
+            until("nobody waits for it", &|| {
+                (0..20).all(|_| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    !hold::watched(&dir)
+                })
+            });
+            std::thread::sleep(Duration::from_millis(1500));
+            assert_eq!(told.load(SeqCst), 1, "once");
+            std::fs::create_dir_all(&dir).unwrap();
+            until("it is back", &|| told.load(SeqCst) == 2);
+            let _ = unsafe { SetEvent(stop.0) };
+            t.join().unwrap();
+            std::fs::remove_dir_all(&d).unwrap();
+        }
     }
 
     #[test]

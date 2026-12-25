@@ -193,6 +193,16 @@ pub fn archive_of(id: &ShellId) -> Option<PathBuf> {
     None
 }
 
+/// `id` in the archive `zip`, which is the place `root` now.
+pub fn moved(id: &ShellId, zip: &std::path::Path, root: &ShellId) -> Option<ShellId> {
+    let mut at = id.clone();
+    while !fs_path(&at).is_some_and(|p| crate::shell::ops::same(&p, zip)) {
+        at = at.parent()?;
+    }
+    // (Two zero bytes end a list.)
+    Some(ShellId([&root.0[..root.0.len() - 2], &id.0[at.0.len() - 2..]].concat().into()))
+}
+
 /// Everything above `id` and itself, from the root. What hangs on the desktop (Koš, Síť) starts
 /// its path there. On a worker: a server may be asked.
 fn chain(id: &ShellId) -> Vec<(Loc, String)> {
@@ -873,6 +883,8 @@ mod tests {
                 // Nothing taken: said so, and at once.
                 assert!(!crate::archive::hand_over(Some(&z), || false));
                 let to = crate::shell::folder_target(none, &d.join("ven")).unwrap();
+                // (Alone: a test in win/launch.rs plays Windows' threads.)
+                let _turn = crate::archive::turn();
                 assert!(crate::archive::hand_over(None, || put(&to, &ui_object(none, &[inside.shell.unwrap()]).unwrap(), false).is_ok()));
                 assert_eq!(std::fs::read(d.join(r"ven\ahoj.txt")).unwrap(), b"ahoj", "unpacked by the time it says so");
             }

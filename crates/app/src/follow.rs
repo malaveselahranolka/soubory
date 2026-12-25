@@ -7,9 +7,11 @@ use crate::{
     fsys::Entry,
     sel::Selection,
     shell::ops::{Fact, key},
+    shellns::{self, ShellId},
     tags, views,
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
 };
@@ -17,9 +19,12 @@ use std::{
 /// From where to where, one after another as it happened: a swap goes a → x, b → a, x → b.
 #[derive(Default)]
 pub struct Ways {
-    ways: Vec<(PathBuf, PathBuf)>,
+    /// The last says that the folder was merged into another one, which has more in it than that.
+    ways: Vec<(PathBuf, PathBuf, bool)>,
     /// The ways that begin at a path.
     from: HashMap<String, Vec<usize>>,
+    /// Archives where they are now, as places.
+    archives: RefCell<HashMap<PathBuf, Option<Loc>>>,
 }
 
 impl Ways {
@@ -29,11 +34,11 @@ impl Ways {
         // Where the items of a folder went that stay beside each other.
         let mut into: HashMap<String, PathBuf> = HashMap::new();
         for f in facts {
-            let (a, b) = match f {
-                Fact::Moved(a, b) if !tags::binned(b) => (a.clone(), b.clone()),
+            let (a, b, one) = match f {
+                Fact::Moved(a, b) if !tags::binned(b) => (a.clone(), b.clone(), false),
                 // Merged into another one: its items went one by one, and it is gone.
                 Fact::DirGone(d) => match into.get(&key(d)) {
-                    Some(to) => (d.clone(), to.clone()),
+                    Some(to) => (d.clone(), to.clone(), true),
                     None => continue,
                 },
                 _ => continue,
@@ -45,22 +50,27 @@ impl Ways {
                 into.entry(key(d)).or_insert_with(|| to.to_path_buf());
             }
             w.from.entry(key(&a)).or_default().push(w.ways.len());
-            w.ways.push((a, b));
+            w.ways.push((a, b, one));
         }
         w
     }
 
     /// Where `p` is now, if that is somewhere else (or written in another case).
     pub fn path(&self, p: &Path) -> Option<PathBuf> {
-        let (mut now, mut next) = (p.to_path_buf(), 0);
+        self.to(p).map(|t| t.0)
+    }
+
+    /// The same, and whether it was merged there.
+    pub fn to(&self, p: &Path) -> Option<(PathBuf, bool)> {
+        let (mut now, mut next, mut merged) = (p.to_path_buf(), 0, false);
         loop {
             let way = |d: &Path| self.from.get(&key(d)).and_then(|v| v.iter().copied().find(|&i| i >= next));
             // The first one that took it or a folder above it.
             let Some((i, d)) = now.ancestors().filter_map(|d| Some((way(d)?, d))).min_by_key(|x| x.0) else { break };
             let to = tags::at(&self.ways[i].1, now.strip_prefix(d).unwrap_or(Path::new("")));
-            (now, next) = (to, i + 1);
+            (now, next, merged) = (to, i + 1, merged | self.ways[i].2);
         }
-        (now.as_os_str() != p.as_os_str()).then_some(now)
+        (now.as_os_str() != p.as_os_str()).then_some((now, merged))
     }
 
     fn put(&self, p: &mut PathBuf) -> bool {
@@ -71,8 +81,23 @@ impl Ways {
     pub fn loc(&self, l: &mut Loc) -> bool {
         match l {
             Loc::Folder(p) | Loc::Usage { dir: p, .. } | Loc::Duplicates(p) | Loc::Search { scope: Some(p), .. } => self.put(p),
+            Loc::Shell { id, name } => self.archived(id, name).map(|n| *l = n).is_some(),
             _ => false,
         }
+    }
+
+    /// A place in an archive that went along: the same way inside it. The archive is asked for once, and
+    /// a server gets a moment.
+    fn archived(&self, id: &ShellId, name: &str) -> Option<Loc> {
+        let was = shellns::archive_of(id)?;
+        let now = self.path(&was)?;
+        let find = |p: &PathBuf| {
+            let p = p.clone();
+            crate::bg::within(crate::shell::DRAG_WAIT, move || crate::open::as_folder(&p)).flatten()
+        };
+        let Some(Loc::Shell { id: root, name: its }) = self.archives.borrow_mut().entry(now).or_insert_with_key(find).clone() else { return None };
+        let id = shellns::moved(id, &was, &root)?;
+        Some(Loc::Shell { name: if id == root { its } else { name.into() }, id })
     }
 
     /// The new name of an item called `name` in the list of `dir`, or its path where it is known by that.
@@ -94,6 +119,16 @@ impl Ways {
             e.name = n.file_name().unwrap_or(n.as_os_str()).to_string_lossy().into_owned();
             e.full = e.full.take().map(|_| n);
         }
+    }
+
+    /// Whether `dir` was merged into another folder, which may have other files of the same names. The
+    /// rows then keep the paths they had, where nothing is any more, until that one is listed.
+    pub fn merged(&self, dir: &Path, rows: &mut [Entry]) -> bool {
+        let merged = self.to(dir).is_some_and(|t| t.1);
+        for e in rows.iter_mut().filter(|e| merged && e.full.is_none() && e.shell.is_none()) {
+            e.full = Some(dir.join(&e.name));
+        }
+        merged
     }
 
     fn at(&self, dir: &Path, at: &mut At) {
@@ -176,8 +211,9 @@ fn tab(t: &mut Tab, ways: &Ways, asked: bool) -> bool {
     let moved = ways.loc(&mut t.loc);
     if moved {
         // The same rows, until they are listed where they are now.
+        let merged = ways.merged(&dir, &mut t.entries);
         if t.loaded_dir == list_key(&was) {
-            t.loaded_dir = list_key(&t.loc);
+            t.loaded_dir = list_key(&t.loc).filter(|_| !merged);
         }
         (t.req, t.pending_list, t.pending_order, t.again, t.waiting) = (None, None, None, false, false);
         (t.usage, t.stale) = (Default::default(), true);
@@ -321,6 +357,102 @@ mod tests {
         assert_eq!((look(&d.join("b")), look(&d.join("c")) == View::Tiles), (View::Tiles, false));
         rename(&mut app, &d.join("b"), "c");
         assert_eq!((look(&d.join("c")), look(&d.join("b")) == View::Tiles), (View::Tiles, false));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Merged into a folder that has a file of the same name: until that is listed, no row of the old one
+    /// stands for a file of the other, neither in a list nor in a column. The other keeps its look, and so
+    /// does the folder that takes back what was put into a new one.
+    #[test]
+    fn rows_of_a_merged_folder_stand_for_nothing_of_the_other() {
+        let (mut app, d) = panes::tests::real("follow-merge");
+        let (from, to) = (d.join(r"a\m"), d.join(r"b\m"));
+        for p in [&from, &to] {
+            std::fs::create_dir_all(p.join("in")).unwrap();
+            ["1.txt", "2.txt"].iter().for_each(|n| std::fs::write(p.join(n), "x").unwrap());
+        }
+        std::fs::remove_file(to.join("2.txt")).unwrap();
+        let look = |p: &Path| crate::viewstore::look(&Loc::Folder(p.to_path_buf())).view;
+        for (p, v) in [(&from, View::Tiles), (&to, View::Gallery), (&d.join("a"), View::Icons)] {
+            app.go(Loc::Folder(p.clone()));
+            app.set_view(v);
+        }
+        // Behind the tab in use one in Columns, inside it; the one in use has a row pressed, so it is not
+        // listed again before the button is up.
+        app.new_tab(Loc::Folder(from.clone()));
+        app.tab_mut().view = View::Columns;
+        app.reload(None);
+        app.tab_mut().sel.select_only(0);
+        views::sync_columns(&mut app);
+        assert!(views::column_right(&mut app, false));
+        assert_eq!(app.tab().loc, Loc::Folder(from.join("in")));
+        let columns = app.cur;
+        app.new_tab(Loc::Folder(from.clone()));
+        app.pressed = crate::app::Hit::Row(1);
+        let facts = [("1.txt", "1 (2).txt"), ("2.txt", "2.txt")].map(|(a, b)| {
+            std::fs::rename(from.join(a), to.join(b)).unwrap();
+            Fact::Moved(from.join(a), to.join(b))
+        });
+        std::fs::remove_dir_all(&from).unwrap();
+        done(Some(&mut app), &[&facts[..], &[Fact::DirGone(from.join("in")), Fact::DirGone(from.clone())]].concat());
+        assert_eq!((&app.tab().loc, &app.tabs[columns].loc), (&Loc::Folder(to.clone()), &Loc::Folder(to.join("in"))));
+        let rows = |dir: &Path, rows: &[Entry]| rows.iter().map(|e| e.path_in(dir)).collect::<Vec<_>>();
+        let column = &app.tabs[columns].cols_left[0];
+        assert_eq!((app.tab().entries.len(), column.dir.clone(), column.entries.len()), (3, to.clone(), 3));
+        let other = to.join("1.txt");
+        assert!(!rows(&to, &app.tab().entries).contains(&other) && !rows(&to, &column.entries).contains(&other), "{:?}", rows(&to, &app.tab().entries));
+        // The button is up: they are listed.
+        app.pressed = crate::app::Hit::None;
+        app.flush_deferred();
+        assert_eq!(rows(&to, &app.tab().entries), ["in", "1 (2).txt", "1.txt", "2.txt"].map(|n| to.join(n)));
+        app.switch_tab(columns);
+        let column = &app.tab().cols_left[0];
+        assert_eq!((rows(&to, &column.entries).len(), column.sel.first().map(|i| column.entries[i].name.clone())), (4, Some("in".into())));
+
+        assert_eq!((look(&to), look(&d.join("a"))), (View::Gallery, View::Icons));
+        // „Nová složka s výběrem“ taken back.
+        done(Some(&mut app), &[Fact::Moved(to.join("1.txt"), d.join(r"a\1.txt")), Fact::DirGone(to.clone())]);
+        assert_eq!(look(&d.join("a")), View::Icons);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Inside an archive a tab stands below the folder with the archive, and in the archive itself.
+    #[test]
+    fn a_tab_in_an_archive_goes_with_it() {
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        let (mut app, d) = panes::tests::real("follow-zip");
+        std::fs::create_dir(d.join("p")).unwrap();
+        // An empty file "in/f.txt" and nothing else.
+        let (n, date) = (&b"in/f.txt"[..], [0, 0, 0x21, 0]);
+        let head = [&[20, 0, 0, 0, 0, 0][..], &date, &[0; 12], &[8, 0, 0, 0]].concat();
+        let local = [&b"PK\x03\x04"[..], &head, n].concat();
+        let dir = [&b"PK\x01\x02\x14\0"[..], &head, &[0; 14], n].concat();
+        let end = [&b"PK\x05\x06\0\0\0\0\x01\0\x01\0"[..], &(dir.len() as u32).to_le_bytes(), &(local.len() as u32).to_le_bytes(), &[0, 0]].concat();
+        std::fs::write(d.join(r"p\a.zip"), [local, dir, end].concat()).unwrap();
+        let names = |app: &App| app.tab().entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+
+        app.new_tab(crate::open::as_folder(&d.join(r"p\a.zip")).unwrap());
+        assert_eq!(names(&app), ["in"]);
+        app.go(crate::shellns::loc(app.tab().entries[0].shell.clone().unwrap()));
+        assert_eq!(names(&app), ["f.txt"]);
+        // The folder above, the archive itself, and both back while the tab is behind another one.
+        rename(&mut app, &d.join("p"), "q");
+        assert_eq!((names(&app), app.tab().loc.title()), (vec!["f.txt".to_string()], "in".to_string()));
+        rename(&mut app, &d.join(r"q\a.zip"), "b.zip");
+        assert_eq!(names(&app), ["f.txt"]);
+        app.back();
+        assert_eq!((names(&app), app.tab().loc.title()), (vec!["in".to_string()], "b.zip".to_string()));
+        let k = app.cur;
+        app.switch_tab(0);
+        undo::undo(&mut app);
+        undo::undo(&mut app);
+        app.switch_tab(k);
+        assert_eq!((names(&app), app.tab().loc.title(), app.tab().error.clone()), (vec!["in".to_string()], "a.zip".to_string(), None));
+        app.forward();
+        assert_eq!(names(&app), ["f.txt"]);
+        app.up();
+        app.up();
+        assert_eq!(app.tab().loc, Loc::Folder(d.join("p")));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

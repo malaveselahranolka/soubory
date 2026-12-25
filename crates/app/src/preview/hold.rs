@@ -194,6 +194,12 @@ pub fn watch_folder(dir: &Path, end: impl Fn() + Send + 'static) -> Option<Watch
     Some(Watched(id))
 }
 
+#[cfg(test)]
+pub fn watched(dir: &Path) -> bool {
+    let key = key(dir);
+    book().watched.iter().any(|w| w.1 == key)
+}
+
 impl Drop for Watched {
     fn drop(&mut self) {
         book().watched.retain(|w| w.0 != self.0);

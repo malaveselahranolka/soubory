@@ -106,6 +106,7 @@ pub fn left_dirs(t: &crate::app::Tab) -> Vec<PathBuf> {
 pub fn follow(t: &mut crate::app::Tab, ways: &crate::follow::Ways, mut any: bool) -> bool {
     for p in panes_mut(t) {
         ways.rows(&p.dir, &p.sel, &mut p.entries);
+        ways.merged(&p.dir, &mut p.entries);
         if let Some(n) = p.want.as_ref().and_then(|n| ways.item(&p.dir, n.as_ref())) {
             p.want = Some(n.to_string_lossy().into_owned());
         }
