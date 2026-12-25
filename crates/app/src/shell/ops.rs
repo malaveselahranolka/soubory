@@ -114,6 +114,9 @@ pub struct Report {
     /// It went only because of what was looked at right before it. Taken back, it cannot be done again
     /// without that: Ctrl+Y does not offer it.
     pub once: bool,
+    /// The two versions of each exchanged file, by the `key` of the place where one lies the place of the other,
+    /// in the bin or not. Undo takes one of two away only while it has the other.
+    pub other: HashMap<String, PathBuf>,
 }
 
 /// The size of a file and when it was written.
@@ -139,6 +142,12 @@ impl Report {
         self.no_bin.extend(r.no_bin);
         self.torn.extend(r.torn);
         self.half.extend(r.half);
+    }
+
+    /// Two versions of one file, where they lie (`other`).
+    pub fn pair(&mut self, a: &Path, b: &Path) {
+        self.other.insert(key(a), b.to_path_buf());
+        self.other.insert(key(b), a.to_path_buf());
     }
 
     /// The folder `d` is gone, and `to`, which this operation has made, has all that was in it and nothing else
@@ -195,6 +204,8 @@ const NO_BIN: i32 = 0xA027_0001_u32 as i32;
 thread_local! {
     /// See [`only_if`].
     static ONLY_IF: RefCell<Option<Box<dyn Fn(&Path) -> bool>>> = const { RefCell::new(None) };
+    /// See [`run_exchange`].
+    static BACK: RefCell<Option<Box<dyn Fn(&Path, &Path) -> bool>>> = const { RefCell::new(None) };
 }
 
 /// `f` deletes only what `ok` agrees to at the very moment, after every question and with every new
@@ -221,7 +232,7 @@ fn is_cancel(hr: i32) -> bool {
     matches!(hr as u32, 0x8027_0000 | 0x8027_0001 | 0x8007_04C7 | 0x8000_4004)
 }
 
-fn is_denied(hr: i32) -> bool {
+pub fn is_denied(hr: i32) -> bool {
     matches!(hr as u32, 0x8007_0005 | 0x8027_0002 | 0x8027_0021 | 0x8027_0022)
 }
 
@@ -230,8 +241,13 @@ fn not_for_bin(hr: i32) -> bool {
     matches!(hr as u32, 0x8027_0035..=0x8027_0038 | 0x8027_003A)
 }
 
-fn is_locked(hr: i32) -> bool {
+pub fn is_locked(hr: i32) -> bool {
     matches!(hr as u32, 0x8027_0027 | 0x8027_0028 | 0x8007_0020 | 0x8007_0021)
+}
+
+/// The item itself is not there (once `find_out` has asked about its drive).
+pub fn is_gone(hr: i32) -> bool {
+    matches!(hr as u32, 0x8007_0002 | 0x8007_0003 | 0x8027_0023)
 }
 
 struct Event {
@@ -781,6 +797,15 @@ pub fn run_binned(owner: HWND, items: Vec<Item>) -> Report {
     r
 }
 
+/// [`run_binned`] for files that have another version in the bin: right after each is in (from, to), `back` brings
+/// that one, so that the bin may be emptied at any time. When it says no, the file is put back too.
+pub fn run_exchange(owner: HWND, items: Vec<Item>, back: impl Fn(&Path, &Path) -> bool + 'static) -> Report {
+    BACK.set(Some(Box::new(back)));
+    let r = run_binned(owner, items);
+    BACK.take();
+    r
+}
+
 /// Into the bin like [`run_binned`], for the old versions a comparison replaces: the shell's engine lets
 /// them push one another out of a full bin. What has no room there, or no bin, goes for good after a
 /// question that says so; after a no it stays.
@@ -887,7 +912,10 @@ fn into_bin(items: &[Item]) -> Report {
                     binless.extend(disks);
                     return Err(Error::from_hresult(BIN_NOT_FOUND));
                 }
-                let made = unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) };
+                let put = || unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) };
+                #[cfg(test)]
+                let put = || tests::PUT.with_borrow(|f| f.as_ref().map_or_else(put, |f| Items::default().get(&f(&it.src, n))));
+                let made = put();
                 // (Through a link to another disk nobody knows which of the two it is.)
                 if let (Err(e), [only]) = (&made, &disks[..]) && e.code() == BIN_NOT_FOUND {
                     binless.insert(only.clone());
@@ -903,8 +931,12 @@ fn into_bin(items: &[Item]) -> Report {
         match one() {
             Ok(Some(bin)) => {
                 fileops::notify(&it.src, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
-                r.facts.push(Fact::Recycled(it.src.clone(), bin));
                 disk.1 = patience();
+                if !BACK.with_borrow(|back| back.as_ref().is_none_or(|back| back(&it.src, &bin))) && crate::undo::put_back(&bin, &it.src) {
+                    r.skipped += 1;
+                    continue;
+                }
+                r.facts.push(Fact::Recycled(it.src.clone(), bin));
             }
             // (It was still being read.)
             Err(e) if e.code().0 == IGNORED && progress::cancelled() => {
@@ -927,15 +959,15 @@ fn into_bin(items: &[Item]) -> Report {
 
 /// How long a disk that does not answer is waited for.
 #[cfg(not(test))]
-fn patience() -> Duration {
+pub fn patience() -> Duration {
     Duration::from_secs(30)
 }
 #[cfg(test)]
-use tests::patience;
+pub use tests::patience;
 
 /// Whether the disk of `p` answers. A healthy one is only busy for a while (a long listing in another tab),
 /// so it is waited for while there is patience `left`. False also after a cancel.
-fn answers(p: &Path, left: &mut Duration) -> bool {
+pub fn answers(p: &Path, left: &mut Duration) -> bool {
     while fsys::hung(p) {
         if left.is_zero() || fsys::dead(p) || progress::stopped() {
             return false;
@@ -948,7 +980,7 @@ fn answers(p: &Path, left: &mut Duration) -> bool {
 }
 
 /// A listing that was not made, the disk did not answer.
-fn is_silent(e: &std::io::Error) -> bool {
+pub fn is_silent(e: &std::io::Error) -> bool {
     e.raw_os_error() == Some(ERROR_TIMEOUT.0 as i32)
 }
 

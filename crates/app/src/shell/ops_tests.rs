@@ -526,8 +526,10 @@ thread_local! {
     pub(crate) static BINLESS: Cell<bool> = const { Cell::new(false) };
     /// What the user presses in a dialog, and does meanwhile.
     pub(crate) static ANSWER: RefCell<Option<Box<dyn FnMut() -> i32>>> = const { RefCell::new(None) };
+    /// What goes into the bin (and its bytes) goes there instead: it says where.
+    pub(super) static PUT: RefCell<Option<Box<dyn Fn(&Path, u64) -> PathBuf>>> = const { RefCell::new(None) };
     static FRESH: Cell<Duration> = const { Cell::new(Duration::ZERO) };
-    static PATIENCE: Cell<Duration> = const { Cell::new(Duration::from_secs(600)) };
+    pub(crate) static PATIENCE: Cell<Duration> = const { Cell::new(Duration::from_secs(600)) };
     /// The next question is "Zkusit znovu" and hears yes, once this is done; what it said.
     pub(super) static AGAIN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static SAID: RefCell<String> = const { RefCell::new(String::new()) };
@@ -542,14 +544,15 @@ pub(in crate::shell) fn again_after(held: std::fs::File) {
     AGAIN.set(Some(Box::new(|| drop(held))));
 }
 
-pub(super) fn patience() -> Duration {
+pub fn patience() -> Duration {
     PATIENCE.get()
 }
 
+thread_local!(static BINS: Cell<&'static Bins> = Cell::new(Box::leak(Box::default())));
+
 /// Each test has a bin of its own.
 pub(super) fn bins() -> &'static Bins {
-    thread_local!(static BINS: &'static Bins = Box::leak(Box::default()));
-    BINS.with(|b| *b)
+    BINS.get()
 }
 
 pub(super) fn answer(head: &str, text: &str) -> i32 {
@@ -1019,4 +1022,113 @@ fn a_cancel_does_not_wait_for_another_operation_at_the_bin() {
         into_bin(&its)
     });
     assert!(there(&a) && r.cancelled && r.facts.is_empty() && r.no_bin.is_empty() && r.failed.is_empty(), "{r:?}");
+}
+
+/// Not the user's bin: a folder that holds `room` bytes and says when more is put into it, as when Windows
+/// throws the oldest things out. Two operations use it at once, each on its thread, as those of the app do.
+struct Fake {
+    d: Dir,
+    room: u64,
+    bins: &'static Bins,
+    used: Arc<Mutex<(u64, bool)>>,
+}
+
+impl Fake {
+    fn new(tag: &str, room: u64) -> Fake {
+        let d = Dir::new(tag);
+        std::fs::create_dir(d.p("bin")).unwrap();
+        Fake { d, room, bins: Box::leak(Box::default()), used: Arc::default() }
+    }
+
+    /// `run` on these files; `begin` before it on its thread, `put` before each goes in. The report, and what
+    /// was asked. Windows says all the time that the bin is empty: it is late.
+    fn go(&self, run: fn(HWND, Vec<Item>) -> Report, files: &[PathBuf], begin: impl FnOnce() + Send + 'static, put: impl Fn() + Send + 'static) -> (Report, String) {
+        let (bins, room, used, dir, said) = (self.bins, self.room, self.used.clone(), self.d.p("bin"), Arc::<Mutex<String>>::default());
+        let (its, files) = (said.clone(), files.iter().map(Item::new).collect());
+        let (_, r) = crate::progress::tests::as_operation(|_, _| false, move |h| {
+            BINS.set(bins);
+            BIN.set(Some((0, room)));
+            PUT.set(Some(Box::new(move |p, n| {
+                put();
+                let mut u = used.lock().unwrap();
+                *u = (u.0 + n, u.1 || u.0 + n > room);
+                let to = dir.join(p.file_name().unwrap());
+                std::fs::rename(p, &to).unwrap();
+                to
+            })));
+            begin();
+            let r = run(h, files);
+            *its.lock().unwrap() = SAID.take();
+            r
+        });
+        let said = said.lock().unwrap().clone();
+        (r, said)
+    }
+}
+
+/// How long something is waited for that must come, on a machine as slow as you like.
+const LONG: Duration = Duration::from_secs(600);
+
+/// Two threads at one bin, the second one at the very moment when the first has asked for room and is about
+/// to put its file in: it waits for that and no longer, and is told of the room that is left then. That it had
+/// to wait is no reason for the question whether to delete for good.
+#[test]
+fn a_second_operation_waits_until_the_first_has_put_its_file_into_the_bin() {
+    use std::sync::mpsc::channel;
+    for (n, (run, room)) in [run_binned as fn(HWND, Vec<Item>) -> Report, run_bin_first].into_iter().flat_map(|r| [(r, 100), (r, 70)]).enumerate() {
+        let f = Fake::new(&format!("atonce{n}"), room);
+        let [a, b] = ["a.txt", "b.txt"].map(|n| f.d.w(n, &"x".repeat(40)));
+        let ((inside, comes), (waits, waited), (ended, end)) = (channel(), channel(), channel());
+        let (first, second) = std::thread::scope(|s| {
+            let (f, a, b, over) = (&f, &a, &b, ended.clone());
+            let first = s.spawn(move || {
+                let r = f.go(run, std::slice::from_ref(a), || (), move || {
+                    inside.send(()).unwrap();
+                    // (It ends without having waited: an error at once.)
+                    waited.recv_timeout(LONG).expect("the other one did not wait");
+                });
+                over.send(()).unwrap();
+                r
+            });
+            comes.recv_timeout(LONG).unwrap();
+            // Asked before its file, before the bin and after each time it had to wait.
+            let second = s.spawn(move || {
+                let r = f.go(run, std::slice::from_ref(b), move || crate::progress::tests::at_ask(4, move || waits.send(()).unwrap()), || ());
+                ended.send(()).unwrap();
+                r
+            });
+            // Neither waits for ever.
+            (0..2).for_each(|_| end.recv_timeout(LONG).unwrap());
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let both = room == 100;
+        assert_eq!(*f.used.lock().unwrap(), (if both { 80 } else { 40 }, false), "{n}");
+        assert_eq!((first.0.facts.len(), first.0.no_bin.len(), first.1.as_str(), there(&a)), (1, 0, "", false), "{n}: {first:?}");
+        assert_eq!((second.0.facts.len(), there(&b)), (both as usize, !both), "{n}: {second:?}");
+        assert!([&first.0, &second.0].iter().all(|r| !r.cancelled && r.failed.is_empty() && r.nuked.is_empty()), "{n}: {first:?} {second:?}");
+        // Only where the room is really gone, and only for old versions of a comparison, there is a question.
+        assert_eq!(second.1, if both || n < 2 { "" } else { "Trvale odstranit „b.txt“? Do koše se to nevejde, vrátit to nepůjde." }, "{n}");
+    }
+}
+
+/// And whoever comes first each time: together they never put in more than there is room for, nor less.
+#[test]
+fn two_operations_at_once_fill_the_bin_and_no_more() {
+    let f = Fake::new("race", 95);
+    let files = ["a", "b"].map(|k| (0..12).map(|i| f.d.w(&format!("{k}{i}.txt"), &"x".repeat(10))).collect::<Vec<_>>());
+    BINS.set(f.bins);
+    // (It ends with the last operation. Later Windows would know, but here it never does.)
+    let _account = bin_of(&disks_of(&files[0][0]).unwrap()[0]);
+    let start = Arc::new(std::sync::Barrier::new(2));
+    let r = std::thread::scope(|s| {
+        let t = files.each_ref().map(|v| {
+            let (f, start) = (&f, start.clone());
+            s.spawn(move || f.go(run_binned, v, move || drop(start.wait()), || ()))
+        });
+        t.map(|t| t.join().unwrap())
+    });
+    assert_eq!(*f.used.lock().unwrap(), (90, false));
+    let sum = |n: fn(&Report) -> usize| r.iter().map(|r| n(&r.0)).sum::<usize>();
+    assert_eq!((sum(|r| r.facts.len()), sum(|r| r.no_bin.len()), sum(|r| r.failed.len() + r.nuked.len())), (9, 15, 0), "{r:?}");
+    assert!(r.iter().all(|r| !r.0.cancelled && r.1.is_empty()) && files.iter().flatten().filter(|p| there(p)).count() == 15);
 }
