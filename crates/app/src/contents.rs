@@ -1,8 +1,10 @@
 //! What files say, for the search scope „Obsah souborů“. Text files are read here. Documents
 //! (Word, Excel, PowerPoint, PDF, …) are read by Windows' own components in a second fm process:
-//! a damaged document that crashes or hangs them costs that process, not the windows.
-use crate::fsys::{Entry, wide_path};
-use crate::helper;
+//! a damaged document that crashes or hangs them costs that process, not the windows. The previews
+//! have processes of the same kind (docread/host.rs).
+use crate::docread::{self, BROKEN, NONE, PASSWORD, READ};
+use crate::fsys::Entry;
+use crate::helper::{self, Borrowed};
 use fm_index::CancelToken;
 use std::io::Read;
 use std::path::Path;
@@ -11,7 +13,6 @@ use windows::Win32::Storage::IndexServer::*;
 use windows::Win32::Storage::Packaging::Opc::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithStream;
-use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 use windows::core::{GUID, Interface, PCWSTR};
 
 /// Larger text files are not read.
@@ -20,14 +21,11 @@ const TEXT_MAX: u64 = 64 << 20;
 const DOC_MAX: usize = 16 << 20;
 /// A document that takes longer is given up, with the process that reads it.
 const DOC_WAIT: Duration = Duration::from_secs(20);
-/// The same for a preview. Its reader is given up after 10 s, with a thread that could still answer.
-const SHOWN_MAX: usize = 512 << 10;
-const SHOWN_WAIT: Duration = Duration::from_secs(8);
 
 /// Office documents: zip packages of XML parts, read by Windows' packaging component.
 const PACKAGES: &[&str] = &["docx", "docm", "dotx", "xlsx", "xlsm", "pptx", "pptm", "ppsx"];
 /// Read by the text filter Windows has for them, if it does.
-const FILTERED: &[&str] = &["pdf", "doc", "dot", "xls", "ppt", "pps", "rtf", "msg", "eml", "mht", "mhtml"];
+pub const FILTERED: &[&str] = &["pdf", "doc", "dot", "xls", "ppt", "pps", "rtf", "msg", "eml", "mht", "mhtml"];
 /// Never text.
 const BINARY: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp", "heic", "avif", "ico", "psd", "raw", "cr2", "cr3", "nef", "arw", "dng", "mp3", "m4a", "wav", "flac", "ogg", "opus", "wma", "aac", "mp4", "m4v", "mov",
@@ -79,7 +77,7 @@ impl<'a> Reader<'a> {
             if e.name.starts_with("~$") {
                 return Look::No;
             }
-            self.document(path)
+            self.document(path, &ext)
         } else {
             match read_text(path) {
                 Ok(Some(t)) => Some(t),
@@ -100,75 +98,22 @@ impl<'a> Reader<'a> {
         self.terms.iter().all(|t| folded.contains(t.as_str()) || t.contains(' ') && line.get_or_insert_with(|| one_line(&folded)).contains(t.as_str()))
     }
 
-    fn document(&mut self, path: &Path) -> Option<String> {
+    fn document(&mut self, path: &Path, ext: &str) -> Option<String> {
+        let file = helper::open(path, None).ok()?;
         if self.helper.is_none() {
-            self.helper = helper::Child::start("--read-text", None).ok();
+            self.helper = docread::child().ok();
         }
-        let r = self.helper.as_mut()?.ask(&request(DOC_MAX, path), DOC_WAIT, || !self.token.is_cancelled());
-        if r.is_err() {
+        let c = self.helper.as_mut()?;
+        let lent = c.lend_open(file);
+        let ext = if crate::pool::fakes_stuck(path) { "fm-hang" } else { ext };
+        let r = lent.as_ref().and_then(|l| c.ask(&format!("text {} {DOC_MAX} {ext}", l.handle()), DOC_WAIT, || !self.token.is_cancelled()).ok());
+        drop(lent);
+        if r.is_none() {
             // Crashed, hung or no longer wanted: the next document gets a new one.
             self.helper = None;
         }
-        r.ok().filter(|(kind, _)| *kind == TEXT).map(|(_, b)| String::from_utf8_lossy(&b).into_owned())
+        r.filter(|(kind, _)| *kind == READ).map(|(_, b)| String::from_utf8_lossy(&b).into_owned())
     }
-}
-
-/// The line for the second process.
-fn request(max: usize, path: &Path) -> String {
-    format!("{max}\t{}", path.display())
-}
-
-/// The text of an old Office file for the preview: Windows' filter knows the words and where a
-/// paragraph ends, not how they look.
-pub fn old_text(j: &crate::preview::Job) -> crate::preview::Made {
-    use crate::docread::{DAMAGED, LOCKED, MORE, NO_TEXT, PIECES, SIMPLE};
-    use crate::flow::{Doc, Look, Para, Piece};
-    use crate::preview::{Content, Made, cannot, unread};
-    let start = match start_of(&j.path) {
-        Ok(s) => s,
-        Err(e) => return unread(&e),
-    };
-    // A new document under an old name.
-    if start.starts_with(b"PK") {
-        return crate::docread::read(j);
-    }
-    let answer = helper::Child::start("--read-text", None).ok().and_then(|mut c| c.ask(&request(SHOWN_MAX, &j.path), SHOWN_WAIT, || j.wanted()).ok());
-    let text = match answer {
-        Some((TEXT, b)) => String::from_utf8_lossy(&b).into_owned(),
-        Some((PASSWORD, _)) => return cannot(LOCKED),
-        Some((BROKEN, _)) if start.starts_with(&[0xD0, 0xCF]) || start.starts_with(RTF_START) => return cannot(DAMAGED),
-        // Windows has no filter for the type, or it is a web page that an export called a sheet.
-        Some(_) => return Content::Icon.into(),
-        None => return Content::Stuck.into(),
-    };
-    let mut pieces = paragraphs(&text);
-    if pieces.is_empty() {
-        return cannot(NO_TEXT);
-    }
-    if text.len() >= SHOWN_MAX || pieces.len() > PIECES {
-        pieces.truncate(PIECES);
-        pieces.push(Piece::Text(Para::new(Look::Note, MORE)));
-    }
-    Made { content: Content::Flow(Doc { pieces, ..Default::default() }), note: SIMPLE.into() }
-}
-
-const RTF_START: &[u8] = b"{\\rtf";
-
-fn start_of(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut b = Vec::new();
-    std::fs::File::open(path)?.take(8).read_to_end(&mut b)?;
-    Ok(b)
-}
-
-fn paragraphs(text: &str) -> Vec<crate::flow::Piece> {
-    let mut pieces = Vec::new();
-    for line in text.split(['\n', '\r', '\u{b}', '\u{c}']) {
-        // Signs of the old formats: the end of a cell, a field, a picture.
-        let line: String = line.chars().map(|c| if c == '\u{7}' { '\t' } else { c }).filter(|&c| c == '\t' || !c.is_control()).collect();
-        crate::docread::put(&mut pieces, crate::flow::Para::new(crate::flow::Look::Body, line.trim()));
-    }
-    pieces
 }
 
 /// White space, line ends included, as single spaces: a phrase may be broken anywhere.
@@ -198,39 +143,54 @@ fn read_text(path: &Path) -> std::io::Result<Option<String>> {
 
 // ---- the second process ----------------------------------------------------------------------
 
-/// Kinds of its answers: the text, or why there is none to be had.
-const TEXT: u8 = 1;
-const NONE: u8 = 0;
-const PASSWORD: u8 = 2;
-const BROKEN: u8 = 3;
-
-/// The helper process (`main`): how many characters at most and a path per line, the text back.
+/// `fm --read-text`. What it is asked: [`docread::child`].
 pub fn serve() -> i32 {
     use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
+    // The filters are from another time, and any reader may be taken over by its file.
+    if crate::listing::lower().is_err() {
+        return 1;
+    }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     }
-    helper::serve(|line| {
-        let Some((max, path)) = line.split_once('\t').and_then(|(max, path)| Some((max.parse().ok()?, Path::new(path)))) else { return Some((NONE, Vec::new())) };
-        crate::pool::maybe_fake_stuck(path);
-        Some(document_text(path, max).map_or_else(|why| (why, Vec::new()), |t| (TEXT, t.into_bytes())))
+    let file = Borrowed::default();
+    helper::serve(move |line| {
+        let mut words = line.splitn(4, ' ');
+        let what = words.next()?;
+        match what {
+            "ready" => return Some((READ, Vec::new())),
+            // For tests/documents.rs.
+            #[cfg(debug_assertions)]
+            "id" => return Some((READ, std::process::id().to_string().into_bytes())),
+            _ => {}
+        }
+        let (handle, n, ext) = (words.next()?.parse().ok()?, words.next()?.parse::<usize>().ok()?, words.next()?);
+        #[cfg(debug_assertions)]
+        match ext {
+            "fm-hang" => std::thread::sleep(Duration::from_secs(600)),
+            "fm-crash" => std::process::abort(),
+            _ => {}
+        }
+        // The file is given back before the answer.
+        let Ok(_in_use) = file.lend(handle) else { return Some((BROKEN, Vec::new())) };
+        if what == "doc" {
+            return Some(docread::answer(&file, n as u64, ext));
+        }
+        // A search is work for the background, a preview is waited for.
+        unsafe {
+            let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        }
+        Some(document_text(&file, ext, n).map_or_else(|why| (why, Vec::new()), |t| (READ, t.into_bytes())))
     })
 }
 
-fn document_text(path: &Path, max: usize) -> Result<String, u8> {
-    let ext = path.extension().ok_or(NONE)?.to_string_lossy().to_ascii_lowercase();
-    if PACKAGES.contains(&ext.as_str()) {
-        // (An old document may have a new name.)
-        return match std::fs::File::open(path).ok().and_then(crate::docread::old_kind) {
-            Some("") => Err(PASSWORD),
-            Some(kind) => filter_text(path, kind, max),
-            None => package_text(path).map_err(|_| BROKEN),
-        };
+fn document_text(file: &Borrowed, ext: &str, max: usize) -> Result<String, u8> {
+    match docread::old_type(file, ext) {
+        Ok(Some(kind)) => filter_text(&file.stream(), kind, max, &|| true),
+        Ok(None) => package_text(&file.stream()).map_err(|_| BROKEN),
+        Err(crate::zip::Bad::Locked) => Err(PASSWORD),
+        Err(_) => Err(BROKEN),
     }
-    // Many a program writes RTF and calls it .doc; the filter for .doc knows only the real ones.
-    let rtf = ext == "doc" && start_of(path).is_ok_and(|s| s.starts_with(RTF_START));
-    filter_text(path, if rtf { "rtf" } else { &ext }, max)
 }
 
 /// The parts of an Office document that hold its text.
@@ -246,13 +206,11 @@ fn has_text(part: &str) -> bool {
         }
 }
 
-fn package_text(path: &Path) -> windows::core::Result<String> {
+fn package_text(file: &IStream) -> windows::core::Result<String> {
     let mut text = String::new();
     unsafe {
         let factory: IOpcFactory = CoCreateInstance(&OpcFactory, None, CLSCTX_INPROC_SERVER)?;
-        let w = wide_path(path);
-        let file = factory.CreateStreamOnFile(PCWSTR(w.as_ptr()), OPC_STREAM_IO_READ, std::ptr::null(), 0)?;
-        let parts = factory.ReadPackageFromStream(&file, OPC_READ_DEFAULT)?.GetPartSet()?.GetEnumerator()?;
+        let parts = factory.ReadPackageFromStream(file, OPC_READ_DEFAULT)?.GetPartSet()?.GetEnumerator()?;
         while parts.MoveNext()?.as_bool() && text.len() < DOC_MAX {
             let part = parts.GetCurrent()?;
             let name = part.GetName()?.GetAbsoluteUri().or_else(|_| part.GetName()?.GetPath())?.to_string();
@@ -318,22 +276,18 @@ pub fn unescape(s: &str, out: &mut String) {
     out.push_str(rest);
 }
 
-/// Text by the IFilter registered for the type.
-fn filter_text(path: &Path, ext: &str, max: usize) -> Result<String, u8> {
+/// Text by the IFilter registered for the type, as long as `go` says so.
+pub fn filter_text(file: &IStream, ext: &str, max: usize, go: &dyn Fn() -> bool) -> Result<String, u8> {
     let class = windows_filter(ext).ok_or(NONE)?;
     let why = |r: i32| if r == FILTER_E_PASSWORD.0 { PASSWORD } else { BROKEN };
     let mut text = String::new();
     unsafe {
         let f: IFilter = CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER).map_err(|_| NONE)?;
-        let w = wide_path(path);
-        let open = || SHCreateStreamOnFileEx(PCWSTR(w.as_ptr()), STGM_READ.0 | STGM_SHARE_DENY_NONE.0, 0, false, None);
-        // The PDF filter takes a stream the property system's way, older ones the others.
+        // The PDF filter takes a stream the property system's way, older ones the other.
         let ready = if let Ok(i) = f.cast::<IInitializeWithStream>() {
-            open().and_then(|s| i.Initialize(&s, STGM_READ.0))
-        } else if let Ok(i) = f.cast::<IPersistStream>() {
-            open().and_then(|s| i.Load(&s))
+            i.Initialize(file, STGM_READ.0)
         } else {
-            f.cast::<IPersistFile>().and_then(|i| i.Load(PCWSTR(w.as_ptr()), STGM_READ))
+            f.cast::<IPersistStream>().map_err(|_| NONE)?.Load(file)
         };
         ready.map_err(|e| why(e.code().0))?;
         let mut flags = 0;
@@ -343,7 +297,7 @@ fn filter_text(path: &Path, ext: &str, max: usize) -> Result<String, u8> {
             return Err(why(r));
         }
         let mut errors = 0;
-        while text.len() < max && errors < 100 {
+        while text.len() < max && errors < 100 && go() {
             let mut chunk = STAT_CHUNK::default();
             let r = f.GetChunk(&mut chunk);
             if r == FILTER_E_END_OF_CHUNKS.0 {
@@ -364,7 +318,7 @@ fn filter_text(path: &Path, ext: &str, max: usize) -> Result<String, u8> {
                 let mut buf = [0u16; 4096];
                 let mut n = buf.len() as u32;
                 let r = f.GetText(&mut n, windows::core::PWSTR(buf.as_mut_ptr()));
-                if r < 0 || n == 0 || text.len() >= max {
+                if r < 0 || n == 0 || text.len() >= max || !go() {
                     break;
                 }
                 text.push_str(&String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())]));
@@ -398,6 +352,7 @@ fn windows_filter(ext: &str) -> Option<GUID> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::AsRawHandle;
 
     #[test]
     fn text_of_xml_parts() {
@@ -419,11 +374,9 @@ mod tests {
             let f = f.clone();
             move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                let doc = f.with_extension("doc");
-                let _ = std::fs::copy(&f, &doc);
-                let r = (document_text(&f, DOC_MAX), document_text(&f, 5000), document_text(&f.with_extension("fm-no-such"), 9), document_text(&doc, DOC_MAX));
-                let _ = std::fs::remove_file(&doc);
-                r
+                let (f, b) = (std::fs::File::open(f).unwrap(), Borrowed::default());
+                let _in_use = b.lend(f.as_raw_handle() as usize).unwrap();
+                (document_text(&b, "rtf", DOC_MAX), document_text(&b, "rtf", 5000), filter_text(&b.stream(), "fm-no-such", 9, &|| true), document_text(&b, "doc", DOC_MAX))
             }
         })
         .join()
@@ -433,20 +386,46 @@ mod tests {
         assert!(one_line(&all).starts_with("Vážená smlouva cena slova na každý řádek slova"), "{}", &all[..200]);
         assert!(all.len() > 60_000 && (5000..20_000).contains(&short.len()), "{} {}", all.len(), short.len());
         assert_eq!((t.2, t.3.as_ref()), (Err(NONE), Ok(&all)));
-        let v = crate::docread::tests::lines(&crate::flow::Doc { pieces: paragraphs(&all), ..Default::default() });
+        let v = crate::docread::tests::lines(&crate::flow::Doc { pieces: docread::paragraphs(&all), ..Default::default() });
         assert_eq!((v.len(), &v[0][..], &v[v.len() - 1][..]), (3002, "Vážená smlouva", "slova na každý řádek"));
-        assert_eq!(crate::docread::tests::lines(&crate::flow::Doc { pieces: paragraphs("a\u{7}b\u{7}\r\n\n \u{13}c\u{c}"), ..Default::default() }), ["a→b", "c"]);
+        assert_eq!(crate::docread::tests::lines(&crate::flow::Doc { pieces: docread::paragraphs("a\u{7}b\u{7}\r\n\n \u{13}c\u{c}"), ..Default::default() }), ["a→b", "c"]);
     }
 
     /// As Word writes it, with the groups it adds about itself.
     const WORD: &str = r"{\rtf1\adeflang1025\ansi\ansicpg1250\uc1\deff0\deflang1029{\fonttbl{\f0\fbidi \froman\fcharset238\fprq2{\*\panose 02020603050405020304}Times New Roman;}}{\colortbl;\red0\green0\blue0;}{\stylesheet{\ql \li0\ri0\widctlpar \snext0 Normal;}{\s1\ql \b\fs32 \sbasedon0 heading 1;}}{\*\generator Microsoft Word 15.0;}{\info{\title Titulek}{\author Autor}}\paperw11906\paperh16838\pard\plain \s1\ql {\rtlch\fcs1 \af0 \ltrch\fcs0 \b V\'e1\'9een\'e1 }{smlouva\par }\pard\plain {cena\par TEXT}}";
 
     #[test]
-    fn a_crashed_or_missing_helper_only_loses_its_document() {
-        // This test program is no fm: started as a helper it ends without an answer.
+    fn a_crashed_helper_only_loses_its_document() {
+        let f = std::env::temp_dir().join(format!("fm-contents-{}.rtf", std::process::id()));
+        std::fs::write(&f, WORD.replace("TEXT", "a")).unwrap();
         let token = CancelToken::new();
         let mut r = Reader::new(&["x".into()], &token);
-        assert_eq!(r.document(Path::new(r"C:\nic.docx")), None);
+        // This test program is no fm: started as a helper it ends without an answer.
+        r.helper = helper::Child::start("--read-text", None).ok();
+        assert_eq!(r.document(&f, "rtf"), None);
         assert!(r.helper.is_none());
+        assert_eq!(r.document(&f, "rtf").map(|t| one_line(&t)).as_deref(), Some("Vážená smlouva cena a"));
+        assert!(r.helper.is_some());
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(r.document(&f, "rtf"), None);
+        // Windows' reader of packages takes a lent file too, whatever it is called.
+        std::fs::write(&f, docx("Vážená paní")).unwrap();
+        assert_eq!(["docx", "xlsx", "doc"].map(|e| r.document(&f, e).map(|t| one_line(&t))), ["Vážená paní"; 3].map(|t| Some(t.to_string())));
+        std::fs::remove_file(&f).unwrap();
+    }
+
+    /// With all that Windows asks of a package.
+    fn docx(text: &str) -> Vec<u8> {
+        let sum = |b: &[u8]| !b.iter().fold(!0u32, |c, b| (0..8).fold(c ^ *b as u32, |c, _| c >> 1 ^ 0xEDB88320 * (c & 1)));
+        let types = r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>"#;
+        let (mut out, mut list) = (Vec::new(), Vec::new());
+        for (name, data) in [("[Content_Types].xml", types.to_string()), ("word/document.xml", format!("<w:document xmlns:w=\"w\"><w:body><w:p><w:t>{text}</w:t></w:p></w:body></w:document>"))] {
+            let n = (data.len() as u32).to_le_bytes();
+            let same = [&[0x14, 0, 0, 0, 0, 0, 0, 0, 0x21, 0][..], &sum(data.as_bytes()).to_le_bytes(), &n, &n, &(name.len() as u16).to_le_bytes(), &[0, 0]].concat();
+            list.extend([&b"PK\x01\x02\x14\0"[..], &same, &[0; 10], &(out.len() as u32).to_le_bytes(), name.as_bytes()].concat());
+            out.extend([&b"PK\x03\x04"[..], &same, name.as_bytes(), data.as_bytes()].concat());
+        }
+        let end = [&b"PK\x05\x06\0\0\0\0\x02\0\x02\0"[..], &(list.len() as u32).to_le_bytes(), &(out.len() as u32).to_le_bytes(), &[0, 0]].concat();
+        [out, list, end].concat()
     }
 }

@@ -1,9 +1,8 @@
 //! Word, Excel, PowerPoint and OpenDocument read by fm itself, where no preview handler does it:
 //! the words and how they are arranged, not how they look. All of it is safe Rust with hard
-//! limits, for it runs in fm's own process on files from anywhere. Nothing outside the package is
-//! ever followed: no linked picture, no address.
+//! limits, and it runs in a process of its own (host.rs), for the files are from anywhere. Nothing
+//! outside the package is ever followed: no linked picture, no address.
 use crate::flow::{Doc, Look, Para, Piece, Row, Style, Table};
-use crate::preview::{Content, Job, Made, cannot, unread};
 use crate::xml::Xml;
 use crate::zip::{Bad, Zip};
 use std::cell::Cell;
@@ -11,10 +10,16 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::time::{Duration, Instant};
 
+mod host;
 mod odf;
 mod sheet;
 mod slides;
+mod wire;
 mod word;
+
+pub use host::{BROKEN, Desk, NONE, PASSWORD, READ, answer, child, old_type, read};
+#[cfg(test)]
+pub use host::paragraphs;
 
 pub const LOCKED: &str = "Dokument je chráněný heslem. Otevřete ho v jeho programu.";
 pub const DAMAGED: &str = "Dokument je poškozený nebo neúplný, náhled nelze zobrazit.";
@@ -22,36 +27,25 @@ pub const NO_TEXT: &str = "V dokumentu není žádný text.";
 pub const SIMPLE: &str = "zjednodušený náhled";
 pub const MORE: &str = "Náhled tu končí, dokument pokračuje.";
 
-/// Two threads read for all windows: what is there after this time is shown.
+/// What is there after this time is shown.
 const TIME: Duration = Duration::from_secs(3);
 /// One part of the package, unpacked.
 const PART: usize = 8 << 20;
-pub const PIECES: usize = 3000;
+const PIECES: usize = 3000;
 const TEXT: usize = 512 << 10;
+/// So much text is laid out as a whole.
+const STRETCH: usize = 4000;
 /// Tables in tables, lists, frames in frames: each level is a call in a call, so the text of deeper
 /// ones is read as if they were not there.
 const DEEP: usize = 8;
 /// Columns of a table; [`Row::right`] has a bit for each.
 const COLUMNS: usize = 63;
 
-pub fn read(j: &Job) -> Made {
-    let doc = std::fs::File::open(&j.path).map_err(|e| Bad::Unread(e).into()).and_then(|f| document(f, &Stop::new(&|| j.wanted(), TIME)));
-    match doc {
-        Ok(doc) => Made { content: Content::Flow(doc), note: SIMPLE.into() },
-        Err(Fail::Zip(Bad::Unread(e))) => unread(&e),
-        Err(Fail::Zip(Bad::Damaged)) => cannot(DAMAGED),
-        Err(Fail::Zip(Bad::Locked)) => cannot(LOCKED),
-        Err(Fail::Old) => crate::contents::old_text(j),
-        Err(Fail::Empty) => cannot(NO_TEXT),
-        Err(Fail::Late) => Content::Stuck.into(),
-    }
-}
-
 #[derive(Debug)]
 enum Fail {
     Zip(Bad),
-    /// An old document under a new name.
-    Old,
+    /// Windows has no filter for the old type.
+    Unknown,
     Empty,
     /// The time was up before there was anything to show.
     Late,
@@ -96,21 +90,12 @@ impl<'a> Stop<'a> {
 }
 
 /// The package, whatever its file is called: a renamed document is read as what it is.
-fn document(mut file: impl Read + Seek, stop: &Stop) -> Result<Doc, Fail> {
-    let mut head = Vec::new();
-    file.by_ref().take(8).read_to_end(&mut head)?;
-    if head.starts_with(OLD) {
-        return Err(match old_kind(&mut file) {
-            Some("") => Bad::Locked.into(),
-            Some(_) => Fail::Old,
-            None => Bad::Damaged.into(),
-        });
-    }
+fn document(file: impl Read + Seek, stop: &Stop) -> Result<Doc, Fail> {
     let mut pack = Pack { zip: Zip::open(file)?, stop };
     if pack.aside(Some("META-INF/manifest.xml")).contains("encryption-data") {
         return Err(Bad::Locked.into());
     }
-    let mut doc = if pack.zip.has("content.xml") {
+    let doc = if pack.zip.has("content.xml") {
         odf::read(&mut pack)?
     } else {
         let main = pack.links("")?.into_iter().find(|l| l.is("officeDocument")).ok_or(Bad::Damaged)?.target;
@@ -133,6 +118,11 @@ fn document(mut file: impl Read + Seek, stop: &Stop) -> Result<Doc, Fail> {
         stop.more.set(stop.more.get() || cut);
         doc
     };
+    ended(doc, stop)
+}
+
+/// The document as far as it was read, and whether it goes on.
+fn ended(mut doc: Doc, stop: &Stop) -> Result<Doc, Fail> {
     if doc.pieces.len() > PIECES {
         doc.pieces.truncate(PIECES);
         stop.more.set(true);
@@ -151,7 +141,7 @@ const OLD: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0];
 
 /// What is in a file of the old format, by the names in its directory: the extension of an old
 /// document, "" for a new one with a password, which Office puts into such a file.
-pub fn old_kind(mut file: impl Read + Seek) -> Option<&'static str> {
+fn old_kind(mut file: impl Read + Seek) -> Option<&'static str> {
     const KINDS: [(&str, &str); 5] = [("EncryptedPackage", ""), ("WordDocument", "doc"), ("Workbook", "xls"), ("Book", "xls"), ("PowerPoint Document", "ppt")];
     let mut at = |place: u64, n: usize| {
         let mut b = vec![0; n];
@@ -312,11 +302,10 @@ fn into_text(p: &mut Para) {
 }
 
 /// Adds a paragraph, in stretches short enough to be laid out whole.
-pub fn put(out: &mut Vec<Piece>, mut p: Para) {
-    const MAX: usize = 4000;
-    while p.text.len() > MAX {
-        let mut at = (0..=MAX).rev().find(|&i| p.text.is_char_boundary(i)).unwrap_or(0);
-        at = p.text[..at].rfind(char::is_whitespace).filter(|&i| i > MAX / 2).unwrap_or(at);
+fn put(out: &mut Vec<Piece>, mut p: Para) {
+    while p.text.len() > STRETCH {
+        let mut at = (0..=STRETCH).rev().find(|&i| p.text.is_char_boundary(i)).unwrap_or(0);
+        at = p.text[..at].rfind(char::is_whitespace).filter(|&i| i > STRETCH / 2).unwrap_or(at);
         let mut rest = Para { text: p.text.split_off(at), mark: String::new(), ..p.clone() };
         rest.spans = p.spans.iter().filter(|s| s.0.end > at).map(|s| (s.0.start.max(at) - at..s.0.end - at, s.1)).collect();
         p.spans.retain(|s| s.0.start < at);

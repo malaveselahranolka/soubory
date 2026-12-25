@@ -114,7 +114,7 @@ fn main() {
         Some("--read-pdf") => std::process::exit(pdf::serve()),
         Some("--list-archive") => std::process::exit(listing::serve()),
         Some("--play") => std::process::exit(playhost::serve()),
-        // The reader of documents for a search in contents (contents.rs).
+        // The reader of documents, also for a search in contents (docread/host.rs, contents.rs).
         Some("--read-text") => std::process::exit(contents::serve()),
         #[cfg(debug_assertions)]
         Some("--dev-helper") => std::process::exit(helper::dev_child()),

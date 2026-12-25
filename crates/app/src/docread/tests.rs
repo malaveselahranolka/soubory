@@ -20,7 +20,12 @@ fn package(members: &[(&str, &str)]) -> Vec<u8> {
 }
 
 fn open(b: Vec<u8>) -> Result<Doc, Fail> {
-    document(Cursor::new(b), &Stop::new(&|| true, LONG))
+    let d = document(Cursor::new(b), &Stop::new(&|| true, LONG));
+    // Whatever is made of it gets to the window as it is.
+    if let Ok(d) = &d {
+        assert!(wire::decode(&wire::encode(d)).as_ref() == Some(d));
+    }
+    d
 }
 
 /// A document in a form that is easy to compare: a line for each piece.
@@ -739,7 +744,7 @@ fn open_slides_and_what_is_locked() {
 
 /// A file of the old format with these names in its directory, four to a sector: the head, the table
 /// of sectors, then the directory with something else between its parts.
-fn old_file(names: &[&str]) -> Vec<u8> {
+pub fn old_file(names: &[&str]) -> Vec<u8> {
     let parts: Vec<&[&str]> = names.chunks(4).collect();
     let mut b = vec![0u8; 512 * (2 + 2 * parts.len())];
     b[..4].copy_from_slice(OLD);

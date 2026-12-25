@@ -193,21 +193,6 @@ fn a_child_that_hangs_ends_with_fm() {
     assert!(p.ends());
 }
 
-#[test]
-fn documents_are_read_and_one_that_hangs_is_given_up() {
-    let d = Dir::new("text");
-    let rtf = d.file("smlouva.rtf", br"{\rtf1\ansi\ansicpg1250\deff0{\fonttbl{\f0\fnil Arial;}}\pard\f0 V\'e1\'9een\'e1 smlouva\par}");
-    let stuck = d.file("fm-helper-uvizne.rtf", &std::fs::read(&rtf).unwrap());
-    // Only this file's name has it, so the other tests do not mind.
-    unsafe { std::env::set_var("FM_FAKE_STUCK", "fm-helper-uvizne") };
-    let mut c = Child::start("--read-text", None).unwrap();
-    let line = |p: &Path| format!("1000\t{}", p.display());
-    let (kind, text) = c.ask(&line(&rtf), LONG, || true).unwrap();
-    assert_eq!((kind, String::from_utf8(text).unwrap().trim()), (1, "Vážená smlouva"));
-    assert_eq!(c.ask(&line(&d.0.join("není.rtf")), LONG, || true).unwrap(), (3, Vec::new()));
-    assert!(c.ask(&line(&stuck), Duration::from_millis(300), || true).is_err());
-}
-
 // ---- lending --------------------------------------------------------------------------------------
 
 #[test]

@@ -284,6 +284,8 @@ pub struct Preview {
     generation: u64,
     /// The same for the readers, which ask it from their threads.
     newest: Arc<AtomicU64>,
+    /// The process that reads documents for it, one after the other.
+    docs: Arc<crate::docread::Desk>,
     path: PathBuf,
     entry: Option<Entry>,
     pub content: Content,
@@ -337,6 +339,7 @@ impl Preview {
             composed,
             generation: 0,
             newest: Default::default(),
+            docs: Default::default(),
             path: PathBuf::new(),
             entry: None,
             content: Content::Nothing,
@@ -496,7 +499,7 @@ impl Preview {
 
     fn job(&self, way: Way) -> Option<Job> {
         let (id, generation, path, entry) = (self.id, self.generation, self.path.clone(), self.entry.clone()?);
-        Some(Job { id, generation, path, entry, max_px: self.max_px, hidden: self.hidden, newest: self.newest.clone(), way })
+        Some(Job { id, generation, path, entry, max_px: self.max_px, hidden: self.hidden, newest: self.newest.clone(), docs: self.docs.clone(), way })
     }
 
     fn begin(&mut self, way: Way) -> Made {
@@ -1144,6 +1147,7 @@ pub struct Job {
     pub hidden: bool,
     /// The preview's newest generation.
     newest: Arc<AtomicU64>,
+    pub docs: Arc<crate::docread::Desk>,
     way: Way,
 }
 
@@ -1232,8 +1236,7 @@ fn read_one(j: &Job) -> Made {
     let m = match j.way {
         Way::Folder => crate::listing::folder(j),
         Way::Archive => crate::listing::archive(j),
-        Way::Office => crate::docread::read(j),
-        Way::Filter => crate::contents::old_text(j),
+        Way::Office | Way::Filter => crate::docread::read(j),
         Way::Text => read_text(j),
         Way::Picture => match std::fs::File::open(&j.path) {
             Err(e) => unread(&e),
@@ -1307,6 +1310,7 @@ pub fn watch() -> bool {
         busy |= drawing;
         busy |= p.tick();
         busy |= p.player.as_mut().is_some_and(Player::tick);
+        busy |= p.docs.rest();
         drawing || was != std::mem::discriminant(&p.content)
     });
     // Handlers left behind by a closed preview while they were at work.
@@ -1480,7 +1484,7 @@ pub(crate) mod tests {
 
     pub fn job(path: PathBuf) -> Job {
         let entry = crate::app::tests::test_entry(&path.file_name().unwrap().to_string_lossy());
-        Job { id: 1, generation: 1, path, entry, max_px: 2560, hidden: false, newest: Arc::new(AtomicU64::new(1)), way: Way::Text }
+        Job { id: 1, generation: 1, path, entry, max_px: 2560, hidden: false, newest: Arc::new(AtomicU64::new(1)), docs: Default::default(), way: Way::Text }
     }
 
     /// What the same preview shows after `j`; None: it is closed.

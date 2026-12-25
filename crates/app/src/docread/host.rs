@@ -1,0 +1,396 @@
+//! Documents are read in a second fm process (`fm --read-text`, helper.rs): the readers here are
+//! safe Rust, but a file made for it can still take all the memory or the stack, and the old formats
+//! need Windows' own filters. Each preview has a [`Desk`] with at most one such process, for one file
+//! after the other. The search in contents has one of its own (contents.rs).
+use super::*;
+use crate::contents;
+use crate::helper::{self, Borrowed, Child, Frame, Refused};
+use crate::preview::{Content, Job, Made, cannot, unread};
+use std::io::SeekFrom;
+use std::sync::{Mutex, MutexGuard, TryLockError};
+
+/// What the process answers: the text or the document, or why there is none.
+pub const READ: u8 = 1;
+/// Nothing here knows the type.
+pub const NONE: u8 = 0;
+pub const PASSWORD: u8 = 2;
+pub const BROKEN: u8 = 3;
+const EMPTY: u8 = 4;
+const LATE: u8 = 5;
+/// The file could not be read; with Windows' number of the error.
+const UNREAD: u8 = 6;
+
+/// More than any document needs.
+const MEMORY: usize = 1 << 30;
+/// How long all of it may take. The pool gives a reader up after 10 s, with a thread that could
+/// still answer. (The machine that runs the tests may be busy for minutes.)
+const WAIT: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 8 });
+/// So much longer a file may take that nobody waits for any more: most are done by then, and a new
+/// process takes longer to start.
+const GRACE: Duration = Duration::from_millis(250);
+/// The process ends when it had no work for so long.
+const IDLE: Duration = Duration::from_secs(60);
+
+// ---- fm's side --------------------------------------------------------------------------------------
+
+pub fn read(j: &Job) -> Made {
+    let (status, b) = match j.docs.ask(j, Instant::now() + WAIT) {
+        Ok(f) => f,
+        Err(why) => return why,
+    };
+    match status {
+        READ => match wire::decode(&b) {
+            Some(doc) => Made { content: Content::Flow(doc), note: SIMPLE.into() },
+            None => {
+                log("answered what cannot be");
+                j.docs.end();
+                cannot(DAMAGED)
+            }
+        },
+        PASSWORD => cannot(LOCKED),
+        EMPTY => cannot(NO_TEXT),
+        LATE => Content::Stuck.into(),
+        UNREAD => unread(&std::io::Error::from_raw_os_error(b.try_into().map_or(0, i32::from_le_bytes))),
+        // Windows has no filter for the type, or it is a web page that an export called a sheet.
+        NONE => Content::Icon.into(),
+        _ => cannot(DAMAGED),
+    }
+}
+
+/// A process that reads documents: `ready` tells that it can, `doc <lent handle> <ms> <extension>`
+/// asks for a document to be shown, `text <lent handle> <most characters> <extension>` for its words.
+pub fn child() -> std::io::Result<Child> {
+    #[cfg(not(test))]
+    return Child::start("--read-text", Some(MEMORY));
+    #[cfg(test)]
+    Child::start_exe(&helper::fm_beside_tests(), "--read-text", Some(MEMORY))
+}
+
+fn log(what: &str) {
+    crate::prefs::log(&format!("the reader of documents {what}"));
+}
+
+/// The process of one preview, kept for its next file.
+#[derive(Default)]
+pub struct Desk(Mutex<Kept>);
+
+#[derive(Default)]
+struct Kept {
+    child: Option<Child>,
+    /// Since when it has had no work.
+    since: Option<Instant>,
+}
+
+impl Desk {
+    /// The answer about one file, or what the preview says instead.
+    fn ask(&self, j: &Job, until: Instant) -> Result<Frame, Made> {
+        // First the process and then the file: nobody has it open while a process starts, and no
+        // other file waits for a drive that does not answer.
+        drop(self.ready(j, until)?);
+        let file = helper::open(&j.path, None).map_err(|e| match e {
+            Refused::Unread(e) => unread(&e),
+            _ => Content::Cloud.into(),
+        })?;
+        let mut k = self.ready(j, until)?;
+        let child = k.child.as_mut().ok_or(Content::Stuck)?;
+        let lent = child.lend_open(file).ok_or(Content::Stuck)?;
+        let line = format!("doc {} {} {}", lent.handle(), TIME.as_millis(), j.entry.ext());
+        // Stopped at once when an operation needs the file, or the preview is gone.
+        let left = Cell::new(None);
+        let waits = || {
+            j.wanted() || !j.over() && {
+                left.set(left.get().or_else(|| Some(Instant::now())));
+                left.get().is_some_and(|t| t.elapsed() < GRACE)
+            }
+        };
+        let r = child.ask(&line, until.saturating_duration_since(Instant::now()), waits);
+        // Closes the file. After an answer the process goes on.
+        drop(lent);
+        r.map_err(|()| {
+            let child = k.child.take();
+            if !j.wanted() || Instant::now() >= until {
+                return Content::Stuck.into();
+            }
+            // It crashed, or wanted more memory than any document needs.
+            log(&format!("ended while it read a document (exit code {:#x})", child.and_then(|c| c.exit_code()).unwrap_or(0)));
+            cannot(DAMAGED)
+        })
+    }
+
+    /// The process, able to work, as soon as the file before is done.
+    fn ready(&self, j: &Job, until: Instant) -> Result<MutexGuard<'_, Kept>, Made> {
+        let mut k = loop {
+            match self.0.try_lock() {
+                Ok(k) => break k,
+                Err(TryLockError::Poisoned(e)) => break e.into_inner(),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            if !j.wanted() || Instant::now() >= until {
+                return Err(Content::Stuck.into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        // Not cut short for a file nobody waits for any more: with an arrow key held down there would
+        // never be a process.
+        let works = |c: &mut Child| c.ask("ready", until.saturating_duration_since(Instant::now()), || !j.over()).is_ok();
+        if !k.child.as_mut().is_some_and(works) {
+            // Before the new one: never two at a time.
+            k.child = None;
+            let mut child = child().map_err(|e| {
+                log(&format!("does not start: {e}"));
+                Made::from(Content::Icon)
+            })?;
+            if !works(&mut child) {
+                if j.over() || Instant::now() >= until {
+                    return Err(Content::Stuck.into());
+                }
+                log(&format!("cannot work (exit code {:#x})", child.exit_code().unwrap_or(0)));
+                return Err(Content::Icon.into());
+            }
+            k.child = Some(child);
+        }
+        k.since = Some(Instant::now());
+        if j.wanted() { Ok(k) } else { Err(Content::Stuck.into()) }
+    }
+
+    /// Once a second: ends a process without work. True while there is one.
+    pub fn rest(&self) -> bool {
+        let Ok(mut k) = self.0.try_lock() else { return true };
+        if k.since.is_some_and(|t| t.elapsed() >= IDLE) {
+            k.child = None;
+        }
+        k.child.is_some()
+    }
+
+    fn end(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).child = None;
+    }
+}
+
+// ---- in the process ---------------------------------------------------------------------------------
+
+/// What the preview shows of the lent file, within `ms`.
+pub fn answer(file: &Borrowed, ms: u64, ext: &str) -> Frame {
+    match shown(file, ext, &Stop::new(&|| true, Duration::from_millis(ms))) {
+        Ok(doc) => (READ, wire::encode(&doc)),
+        // Whatever the reader makes of it: the disk did not give the file.
+        Err(_) if file.failed().is_some() => (UNREAD, file.failed().unwrap_or(0).to_le_bytes().to_vec()),
+        Err(Fail::Zip(Bad::Unread(e))) => (UNREAD, e.raw_os_error().unwrap_or(0).to_le_bytes().to_vec()),
+        Err(Fail::Zip(Bad::Damaged)) => (BROKEN, Vec::new()),
+        Err(Fail::Zip(Bad::Locked)) => (PASSWORD, Vec::new()),
+        Err(Fail::Unknown) => (NONE, Vec::new()),
+        Err(Fail::Empty) => (EMPTY, Vec::new()),
+        Err(Fail::Late) => (LATE, Vec::new()),
+    }
+}
+
+fn shown(file: &Borrowed, ext: &str, stop: &Stop) -> Result<Doc, Fail> {
+    let Some(kind) = old_type(file, ext)? else { return document(Place::new(file), stop) };
+    let text = contents::filter_text(&file.stream(), kind, TEXT, &|| stop.go());
+    let text = text.map_err(|why| match why {
+        PASSWORD => Bad::Locked.into(),
+        // By its name alone it is a document.
+        BROKEN if start(file).is_ok_and(|s| s.starts_with(OLD) || s.starts_with(RTF)) => Fail::from(Bad::Damaged),
+        _ => Fail::Unknown,
+    })?;
+    stop.more.set(text.len() >= TEXT);
+    ended(Doc { pieces: paragraphs(&text), ..Default::default() }, stop)
+}
+
+/// Words and paragraphs are all that a filter knows, not how they look.
+pub fn paragraphs(text: &str) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    for line in text.split(['\n', '\r', '\u{b}', '\u{c}']) {
+        // Signs of the old formats: the end of a cell, a field, a picture.
+        let line: String = line.chars().map(|c| if c == '\u{7}' { '\t' } else { c }).filter(|&c| c == '\t' || !c.is_control()).collect();
+        put(&mut pieces, Para::new(Look::Body, line.trim()));
+    }
+    pieces
+}
+
+const RTF: &[u8] = b"{\\rtf";
+
+fn start(file: &Borrowed) -> std::io::Result<Vec<u8>> {
+    let mut b = vec![0; 8];
+    let n = file.read_at(0, &mut b)?;
+    b.truncate(n);
+    Ok(b)
+}
+
+/// The type Windows has a filter for, by what is in the file and only then by its name: an old
+/// document may have a new name and the other way round. None: a new one, or nothing known.
+pub fn old_type<'a>(file: &Borrowed, ext: &'a str) -> Result<Option<&'a str>, Bad> {
+    let (start, named) = (start(file)?, Some(ext).filter(|e| contents::FILTERED.contains(&e.to_ascii_lowercase().as_str())));
+    Ok(match () {
+        _ if start.starts_with(OLD) => match old_kind(Place::new(file)) {
+            Some("") => return Err(Bad::Locked),
+            k => k.or(named),
+        },
+        _ if start.starts_with(b"PK") => None,
+        // Many a program writes RTF and calls it .doc.
+        _ if start.starts_with(RTF) => Some("rtf"),
+        _ => named,
+    })
+}
+
+/// The lent file for whoever wants a place in it.
+struct Place<'a> {
+    file: &'a Borrowed,
+    at: u64,
+}
+
+impl Place<'_> {
+    fn new(file: &Borrowed) -> Place<'_> {
+        Place { file, at: 0 }
+    }
+}
+
+impl Read for Place<'_> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read_at(self.at, b)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Place<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let at = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.file.size().checked_add_signed(n),
+            SeekFrom::Current(n) => self.at.checked_add_signed(n),
+        };
+        self.at = at.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preview::tests::{job, next_job};
+    use crate::zip::pack;
+    use std::path::{Path, PathBuf};
+
+    /// For what must come: this machine may be busy with other work for minutes.
+    const LONG: Duration = Duration::from_secs(300);
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!("fm-docs-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+
+        fn docx(&self, name: &str, text: &str) -> PathBuf {
+            let rels = r#"<Relationships><Relationship Id="rId1" Type="http://x/officeDocument" Target="word/document.xml"/></Relationships>"#;
+            let body = format!("<w:document><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>");
+            let f = self.0.join(name);
+            std::fs::write(&f, pack(&[("_rels/.rels", rels.as_bytes()), ("word/document.xml", body.as_bytes())])).unwrap();
+            f
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn text(m: Made) -> String {
+        match m.content {
+            Content::Flow(d) => crate::docread::tests::lines(&d).join("|"),
+            Content::Cannot(why) => why,
+            Content::Stuck => "stuck".into(),
+            _ => "nothing".into(),
+        }
+    }
+
+    fn process(j: &Job) -> Option<u32> {
+        j.docs.0.lock().unwrap().child.as_ref().map(Child::id)
+    }
+
+    #[test]
+    fn one_process_reads_one_file_after_the_other() {
+        let d = Dir::new("one");
+        let (a, b) = (d.docx("a.docx", "první"), d.docx("b.docx", "druhý"));
+        let j = job(a.clone());
+        assert_eq!((text(read(&j)), process(&j).is_some()), ("první".into(), true));
+        let first = process(&j);
+        // Neither what cannot be read nor what is not there costs it.
+        std::fs::write(d.0.join("c.docx"), "nic").unwrap();
+        for (f, says) in [(b.clone(), "druhý"), (d.0.join("c.docx"), DAMAGED), (d.0.join("není.docx"), "Soubor nelze přečíst:"), (a.clone(), "první")] {
+            assert!(text(read(&next_job(&j, Some(f.clone())))).starts_with(says), "{f:?}");
+            assert_eq!(process(&j), first, "{f:?}");
+        }
+        // Nobody has the file any more.
+        std::fs::remove_file(&a).unwrap();
+        // One that ended while nobody asked it, and one that crashes: the next file has a new one.
+        j.docs.0.lock().unwrap().child.as_ref().unwrap().end();
+        assert_eq!(text(read(&next_job(&j, Some(b.clone())))), "druhý");
+        assert_ne!(process(&j), first);
+        assert_eq!(text(read(&next_job(&j, Some(d.docx("a.fm-crash", ""))))), DAMAGED);
+        assert_eq!(process(&j), None);
+        assert_eq!(text(read(&next_job(&j, Some(b)))), "druhý");
+        // It is kept for a while, and then there is nothing to watch.
+        assert!(j.docs.rest() && process(&j).is_some());
+        j.docs.0.lock().unwrap().since = Instant::now().checked_sub(IDLE);
+        assert!(!j.docs.rest() && process(&j).is_none());
+    }
+
+    #[test]
+    fn a_reader_that_hangs_is_given_up_and_gives_the_file_back() {
+        let d = Dir::new("hang");
+        let (hangs, good) = (d.docx("a.fm-hang", ""), d.docx("b.docx", "text"));
+        // The time is up.
+        let j = job(hangs.clone());
+        assert!(j.docs.ask(&j, Instant::now() + Duration::from_millis(300)).is_err_and(|m| text(m) == "stuck"));
+        assert_eq!(process(&j), None);
+        // An operation needs the file, the preview is closed, or another file is shown.
+        for next in [None, Some(good.clone())] {
+            let j = job(hangs.clone());
+            std::thread::scope(|s| {
+                let at_work = s.spawn(|| text(read(&j)));
+                let waits = Instant::now();
+                // Held by the reader until it has an answer.
+                while j.docs.0.try_lock().is_ok_and(|k| k.child.is_none()) && waits.elapsed() < LONG {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let n = next_job(&j, next.clone());
+                if next.is_some() {
+                    assert_eq!(text(read(&n)), "text");
+                }
+                assert_eq!(at_work.join().unwrap(), "stuck");
+            });
+            std::fs::rename(&hangs, d.0.join("jinak")).unwrap();
+            std::fs::rename(d.0.join("jinak"), &hangs).unwrap();
+        }
+    }
+
+    /// By what is in the file, whatever it is called.
+    #[test]
+    fn a_name_does_not_say_what_a_document_is() {
+        let d = Dir::new("names");
+        let rtf: &[u8] = br"{\rtf1\ansi\ansicpg1250 V\'e1\'9een\'e1\par}";
+        let locked = crate::docread::tests::old_file(&["EncryptionInfo", "EncryptedPackage"]);
+        let j = job(d.docx("a.docx", "text"));
+        for ext in ["doc", "docx", "xls", "odt", "rtf", "ppt"] {
+            let named = |b: &[u8]| {
+                let f = d.0.join(format!("b.{ext}"));
+                std::fs::write(&f, b).unwrap();
+                text(read(&next_job(&j, Some(f))))
+            };
+            assert_eq!(named(&std::fs::read(d.0.join("a.docx")).unwrap()), "text", "{ext}");
+            assert_eq!(named(rtf), "Vážená", "{ext}");
+            assert_eq!(named(&locked), LOCKED, "{ext}");
+        }
+        // A web page that an export called a sheet is no damaged one.
+        let page = |name: &str| {
+            std::fs::write(d.0.join(name), "<html><table><tr><td>1</td></tr></table></html>").unwrap();
+            text(read(&next_job(&j, Some(d.0.join(name)))))
+        };
+        assert_eq!((page("c.xls"), page("c.xlsx")), ("nothing".into(), DAMAGED.into()));
+    }
+}

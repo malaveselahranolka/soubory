@@ -174,27 +174,9 @@ impl Child {
         }
     }
 
-    /// Lends the file for reading if it still has the size and date fm knows. Never fetches one
-    /// that is only online. The caller has asked `fsys::hung`.
+    /// Lends the file for reading if it still has the size and date fm knows.
     pub fn lend(&self, path: &Path, size: u64, modified: u64) -> Result<Lent, Refused> {
-        let online = |attrs| fm_fs::attrs::is_cloud_placeholder(attrs);
-        let now = std::fs::symlink_metadata(path)?;
-        if online(now.file_attributes()) {
-            return Err(Refused::Online);
-        }
-        // Overlapped: closing any other handle waits for the read under way, on a drive that does
-        // not answer for ever.
-        let f = File::options().read(true).custom_flags(FILE_FLAG_OVERLAPPED.0).open(path)?;
-        let open = f.metadata()?;
-        if online(open.file_attributes()) {
-            return Err(Refused::Online);
-        }
-        // Lists show the size and date of a link itself.
-        let known = if now.file_type().is_symlink() { &now } else { &open };
-        if (known.file_size(), known.last_write_time()) != (size, modified) {
-            return Err(Refused::Changed);
-        }
-        self.lend_open(f).ok_or(Refused::Ended)
+        self.lend_open(open(path, Some((size, modified)))?).ok_or(Refused::Ended)
     }
 
     /// Lends an open file; fm's own handle is closed. None: the child has ended.
@@ -214,6 +196,29 @@ impl Drop for Child {
     fn drop(&mut self) {
         self.end();
     }
+}
+
+/// Opens a file to lend it ([`Child::lend_open`]), if it still has the size and date that fm knows,
+/// if it knows any. Never fetches one that is only online. The caller has asked `fsys::hung`.
+pub fn open(path: &Path, known: Option<(u64, u64)>) -> Result<File, Refused> {
+    let online = |attrs| fm_fs::attrs::is_cloud_placeholder(attrs);
+    let now = std::fs::symlink_metadata(path)?;
+    if online(now.file_attributes()) {
+        return Err(Refused::Online);
+    }
+    // Overlapped: closing any other handle waits for the read under way, on a drive that does
+    // not answer for ever.
+    let f = File::options().read(true).custom_flags(FILE_FLAG_OVERLAPPED.0).open(path)?;
+    let open = f.metadata()?;
+    if online(open.file_attributes()) {
+        return Err(Refused::Online);
+    }
+    // Lists show the size and date of a link itself.
+    let is = if now.file_type().is_symlink() { &now } else { &open };
+    if known.is_some_and(|k| k != (is.file_size(), is.last_write_time())) {
+        return Err(Refused::Changed);
+    }
+    Ok(f)
 }
 
 /// The fm.exe that Cargo builds before it runs all the tests, above the folder of a unit test's program.

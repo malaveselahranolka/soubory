@@ -324,7 +324,7 @@ pub fn serve() -> i32 {
 }
 
 /// Gives up the right to write anywhere the user can: the integrity of a page in a browser.
-fn lower() -> windows::core::Result<()> {
+pub fn lower() -> windows::core::Result<()> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT | TOKEN_QUERY, &mut token)?;
