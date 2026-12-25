@@ -229,6 +229,8 @@ fn a_long_word_document_ends_at_its_limits() {
     assert!(matches!(open(docx(&(p("", None, "nahoře") + &deep))), Ok(d) if lines(&d) == ["nahoře", "dno"]));
     let deep = "<w:p><w:r><w:txbxContent>".repeat(20_000) + "<w:p><w:r><w:t>dno</w:t></w:r></w:p>";
     assert!(matches!(open(docx(&(p("", None, "nahoře") + &deep))), Ok(d) if lines(&d) == ["nahoře", "dno"]));
+    let deep = "<mc:Fallback>".repeat(500_000);
+    assert!(matches!(open(docx(&(p("", None, "nahoře") + &deep))), Ok(d) if lines(&d) == ["nahoře"]));
     // Spans and depths from another world.
     let odd = r#"<w:tbl><w:tr><w:trPr><w:gridBefore w:val="4000000000"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="4000000000"/></w:tcPr><w:p><w:pPr><w:numPr><w:ilvl w:val="900"/><w:numId w:val="1"/></w:numPr><w:outlineLvl w:val="200"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p></w:tc><w:tc/></w:tr></w:tbl>"#;
     let _ = open(docx(&(odd.to_string() + &p("", None, "a"))));
