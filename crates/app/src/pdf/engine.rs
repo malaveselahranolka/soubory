@@ -3,11 +3,14 @@
 //!
 //!     ready                                                  -> nothing, once it can work
 //!     open <file>                                            -> width f32, height f32 of each page
-//!     page <file> <n> <width> <height> <left> <top> <right> <bottom>  -> width u32, height u32, BGRA
+//!     again <file>                                           -> nothing: they are known
+//!     page <file> <n> <width> <height> <left> <top> <right> <bottom>
+//!                                    -> width u32, height u32, BGRA, the page's width f32, height f32
 //!
 //! The page is enlarged to so many pixels, and the part of it with these edges comes back. An answer
 //! that is not [`OK`] carries Windows' error.
 use crate::helper::{self, Borrowed, Frame};
+use std::time::{Duration, Instant};
 use windows::{
     Data::Pdf::PdfDocument,
     Storage::Streams::IRandomAccessStream,
@@ -36,6 +39,10 @@ pub const UNREAD: u8 = 3;
 /// It is encrypted in a way this engine does not know: AES-256 of PDF 2.0, which Acrobat writes, or
 /// the keys of a program's own. It may even open without a password.
 pub const ENCRYPTED: u8 = 4;
+
+/// For so long opening asks the pages for their sizes. Each has to be read for it, and there may be
+/// thousands on a slow drive: the rest count as large as the last one, until they are drawn.
+const MEASURING: Duration = Duration::from_secs(2);
 
 pub fn serve() -> i32 {
     let mut engine = None;
@@ -94,7 +101,8 @@ impl Engine {
         let what = words.next();
         let n: Vec<usize> = words.map_while(|w| w.parse().ok()).collect();
         let made = match (what, &n[..]) {
-            (Some("open"), &[file]) => self.open(file),
+            (Some("open"), &[file]) => self.open(file, true),
+            (Some("again"), &[file]) => self.open(file, false),
             (Some("page"), &[file, n, w, h, l, t, r, b]) => self.page(file, n as u32, [w, h, l, t, r, b].map(|v| v as u32)),
             #[cfg(debug_assertions)]
             (Some("hang"), _) => loop {
@@ -130,7 +138,7 @@ impl Engine {
         }
     }
 
-    fn open(&mut self, file: usize) -> Result<Vec<u8>> {
+    fn open(&mut self, file: usize, measure: bool) -> Result<Vec<u8>> {
         self.doc = None;
         let _in_use = self.file.lend(file)?;
         let s: IRandomAccessStream = unsafe { CreateRandomAccessStreamOverStream(&self.file.stream(), BSOS_DEFAULT)? };
@@ -139,11 +147,14 @@ impl Engine {
         let mut sizes = Vec::new();
         // A page that is broken itself is as large as the one before it; drawing it fails later.
         let mut size = (794.0f32, 1123.0f32);
-        for i in 0..doc.PageCount()? {
-            #[cfg(debug_assertions)]
-            std::thread::sleep(std::time::Duration::from_millis(self.slow));
-            if let Ok(s) = doc.GetPage(i).and_then(|p| p.Size()) {
-                size = (s.Width, s.Height);
+        let (pages, start) = (if measure { doc.PageCount()? } else { 0 }, Instant::now());
+        for i in 0..pages {
+            if start.elapsed() < MEASURING {
+                #[cfg(debug_assertions)]
+                std::thread::sleep(Duration::from_millis(self.slow));
+                if let Ok(s) = doc.GetPage(i).and_then(|p| p.Size()) {
+                    size = (s.Width, s.Height);
+                }
             }
             sizes.extend(size.0.to_le_bytes());
             sizes.extend(size.1.to_le_bytes());
@@ -186,13 +197,15 @@ impl Engine {
             copy.CopyFromBitmap(None, &target, None)?;
             let m = copy.Map(D2D1_MAP_OPTIONS_READ)?;
             let row = size.width as usize * 4;
-            let mut out = Vec::with_capacity(8 + row * size.height as usize);
+            let mut out = Vec::with_capacity(16 + row * size.height as usize);
             out.extend(size.width.to_le_bytes());
             out.extend(size.height.to_le_bytes());
             for y in 0..size.height as usize {
                 out.extend_from_slice(std::slice::from_raw_parts(m.bits.add(y * m.pitch as usize), row));
             }
             copy.Unmap()?;
+            out.extend(paper.Width.to_le_bytes());
+            out.extend(paper.Height.to_le_bytes());
             self.read()?;
             Ok(out)
         }

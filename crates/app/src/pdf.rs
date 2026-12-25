@@ -84,7 +84,8 @@ impl Answer {
 
 enum Got {
     Sizes(Vec<(f32, f32)>),
-    Page(Wish, Vec<u8>),
+    /// With its pixels, and as large as the page really is.
+    Page(Wish, Vec<u8>, (f32, f32)),
     /// This was not drawn: why, "" without a reason of its own, and whether that may pass.
     Bad(Wish, String, bool),
     /// Given up, because it was scrolled past.
@@ -225,9 +226,14 @@ impl Pages {
                 self.bad.clear();
                 return Step::Sizes(v);
             }
-            Got::Page(of, px) => {
+            Got::Page(of, px, paper) => {
                 self.busy = None;
                 self.bad.retain(|b| b.of != of);
+                // Opening did not get as far, and it is drawn in the shape of another one.
+                if self.sizes.get(of.n).is_some_and(|s| *s != paper) {
+                    self.sizes[of.n] = paper;
+                    return Step::Sizes(self.sizes.clone());
+                }
                 self.shots.retain(|s| s.of.n != of.n || s.of.whole() != of.whole());
                 self.shots.push(Shot { of, px, bmp: None });
             }
@@ -258,11 +264,11 @@ impl Pages {
         if view[0] >= view[2] || view[1] >= view[3] {
             return;
         }
-        let (seen, w0, h0) = (Seen { n, w, h, view }, w, h);
+        let seen = Seen { n, w, h, view };
         self.seen.push(seen);
         if let Some(mut reader) = self.now.take() {
             while let Some(got) = seen.lacks(&self.shots, &self.bad).and_then(|w| reader.answer(&self.desk, &self.job, Todo::Page(w)))
-                && let Step::Repaint = self.accept(Answer(got))
+                && let Step::Repaint | Step::Sizes(_) = self.accept(Answer(got))
             {}
             self.now = Some(reader);
         }
@@ -296,7 +302,7 @@ impl Pages {
             self.failed(of, String::new(), true);
         }
         // What was asked for in vain, of that which would show more.
-        let why = seen.wants(&self.shots).into_iter().flatten().filter(|w| !drawn || w.as_large_as(w0, h0)).find_map(|w| seen.failures(&self.bad, w).next().map(|b| b.why.clone()));
+        let why = seen.wants(&self.shots).into_iter().flatten().filter(|w| !drawn || w.as_large_as(seen.w, seen.h)).find_map(|w| seen.failures(&self.bad, w).next().map(|b| b.why.clone()));
         let [x0, y0, x1, y1] = view.map(|v| v as f32 / c.scale);
         let sheet = Rect::new(r.x + x0, r.y + y0, x1 - x0, y1 - y0);
         if drawn {
@@ -620,21 +626,22 @@ impl Reader {
             let page = wish.filter(|_| self.open);
             let fault = match (self.request(desk, job, page), page) {
                 (Ok((engine::OK, b)), Some(w)) => match picture(b, &w) {
-                    Some(px) => {
+                    Some((px, paper)) => {
                         (self.used, self.shown) = (true, true);
-                        return Some(Got::Page(w, px));
+                        return Some(Got::Page(w, px, paper));
                     }
                     None => nonsense(),
                 },
                 (Ok((engine::UNREAD, b)), _) if self.told => Fault::Unread(code(&b)),
                 (Ok(_), Some(_)) => Fault::Refused,
+                (Ok((engine::OK, _)), None) if self.told => {
+                    self.open = true;
+                    continue;
+                }
                 (Ok((engine::OK, b)), None) => match sizes(&b) {
                     Some(v) => {
-                        self.open = true;
-                        if !std::mem::replace(&mut self.told, true) {
-                            return Some(Got::Sizes(v));
-                        }
-                        continue;
+                        (self.open, self.told) = (true, true);
+                        return Some(Got::Sizes(v));
                     }
                     None => nonsense(),
                 },
@@ -719,7 +726,7 @@ impl Reader {
             // Debug builds: the process is told to hang where FM_FAKE_STUCK names the file, or one
             // of its pages („a.pdf\\strana 3“).
             p if crate::pool::fakes_stuck(&p.map_or(job.path.clone(), |w| job.path.join(format!("strana {}", w.n + 1)))) => "hang".into(),
-            None => format!("open {file}"),
+            None => format!("{} {file}", if self.told { "again" } else { "open" }),
             Some(Wish { n, w, h, part: [l, t, r, b] }) => format!("page {file} {n} {w} {h} {l} {t} {r} {b}"),
         };
         let taken = Arc::new(AtomicBool::new(false));
@@ -860,16 +867,17 @@ fn sizes(b: &[u8]) -> Option<Vec<(f32, f32)>> {
     v.filter(|v| !v.is_empty())
 }
 
-/// The pixels of an answer to `of`.
-fn picture(mut b: Vec<u8>, of: &Wish) -> Option<Vec<u8>> {
+/// The pixels of an answer to `of`, and the size of the page.
+fn picture(mut b: Vec<u8>, of: &Wish) -> Option<(Vec<u8>, (f32, f32))> {
     let side = |k: usize| Some(u32::from_le_bytes(b.get(k..k + 4)?.try_into().ok()?));
     let [l, t, r, bottom] = of.part;
     let (w, h) = (side(0)?, side(4)?);
-    if (w, h) != (r - l, bottom - t) || b.len() as u64 != 8 + u64::from(w) * u64::from(h) * 4 {
+    if (w, h) != (r - l, bottom - t) || b.len() as u64 != 16 + u64::from(w) * u64::from(h) * 4 {
         return None;
     }
+    let paper = sizes(&b.split_off(b.len() - 8))?[0];
     b.drain(..8);
-    Some(b)
+    Some((b, paper))
 }
 
 #[cfg(test)]
@@ -949,8 +957,9 @@ mod tests {
         }
         assert_eq!(sizes(&[1; 13]), None);
         let of = Wish { n: 0, w: 100, h: 100, part: [10, 20, 12, 23] };
-        let answer = |w: u32, h: u32, n: usize| [&w.to_le_bytes()[..], &h.to_le_bytes(), &vec![7; n]].concat();
-        assert_eq!(picture(answer(2, 3, 24), &of), Some(vec![7; 24]));
+        let answer = |w: u32, h: u32, n: usize| [&w.to_le_bytes()[..], &h.to_le_bytes(), &vec![7; n], &b(&[10.0, 40_000.0])].concat();
+        assert_eq!(picture(answer(2, 3, 24), &of), Some((vec![7; 24], (5.0, 20_000.0))));
+        assert_eq!(picture([&answer(2, 3, 24)[..36], &[255; 4]].concat(), &of), None);
         for bad in [answer(2, 3, 23), answer(2, 3, 25), answer(2, 3, 0), answer(3, 2, 24), answer(1 << 30, 1 << 30, 0), vec![2, 0, 0], Vec::new()] {
             assert_eq!(picture(bad, &of), None);
         }
@@ -1017,17 +1026,17 @@ mod tests {
         for n in [0, 1] {
             // The next one is drawn ahead.
             p.frame(0);
-            let Ok(Got::Page(w, px)) = rx.recv_timeout(LONG) else { panic!() };
+            let Ok(Got::Page(w, px, paper)) = rx.recv_timeout(LONG) else { panic!() };
             assert_eq!((w, px.len()), (whole(n, 100, 100), 40_000));
             assert!(px[90 * 400 + 40..][..4] == [0, 0, 0, 255] && px[..4] == [255; 4]);
-            p.accept(Answer(Got::Page(w, px)));
+            p.accept(Answer(Got::Page(w, px, paper)));
         }
         p.frame(0);
         assert_eq!(p.state(), "drawn");
         // It ended after a while. The document is opened again for a page, and nobody is told.
         std::thread::sleep(IDLE + Duration::from_secs(1));
         p.frame(4);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 4));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == 4));
         // The thread, and with it the process, ends with the preview.
         let desk = Arc::downgrade(&p.desk);
         next_job(&j, None);
@@ -1100,7 +1109,7 @@ mod tests {
         drop(away);
         p.busy = None;
         p.frame(1);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 1));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == 1));
     }
 
     #[test]
@@ -1114,7 +1123,7 @@ mod tests {
         assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Sizes(v)) if v.len() == 7));
         p.busy = None;
         p.frame(6);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 6));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == 6));
         // Gone.
         std::fs::remove_file(&p.job.path).unwrap();
         p.busy = None;
@@ -1157,14 +1166,14 @@ mod tests {
             assert!(matches!(&got, Got::Bad(w, why, _) if w.n == bad && why.is_empty()), "{bad}");
             p.accept(Answer(got));
             p.frame(next);
-            assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == next));
+            assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == next));
             (p.busy, p.bad) = (None, Vec::new());
         }
         // Killed between two pages it is only started again: the page is not to blame.
         kill(&p);
         std::thread::sleep(Duration::from_millis(500));
         p.frame(1);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 1));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == 1));
     }
 
     /// A document of which nothing can be shown is left to the type's next way.
@@ -1194,7 +1203,7 @@ mod tests {
         let Ok(got @ Got::Passed) = rx.recv_timeout(LONG) else { panic!() };
         p.accept(Answer(got));
         p.frame(4);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 4));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == 4));
     }
 
     #[test]
@@ -1297,6 +1306,56 @@ mod tests {
             assert!(!matches!(got, Got::Failed(_)));
             p.accept(Answer(got));
         }
+    }
+
+    /// The graphics card has no room for it now: that is no empty sheet for good.
+    #[test]
+    fn a_picture_that_gets_no_bitmap_is_asked_for_again() {
+        let mut p = Pages::new(job(PathBuf::from("a.pdf")), Default::default(), None);
+        p.sizes = vec![(100.0, 100.0)];
+        p.shots.push(Shot { of: whole(0, 100, 100), px: vec![0; 10], bmp: None });
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let (d, t) = (Dir::new("no-bitmap"), Theme::light(&crate::theme::AccentPalette::default()));
+        crate::gfx::Gfx::new().unwrap().render_png(&d.0.join("a.png"), 100.0, 100.0, 1.0, |c| p.page(c, &t, 0, r, r)).unwrap();
+        assert!(p.shots.is_empty() && p.bad.len() == 1);
+        p.ask(0..1);
+        assert!(p.waits() && !p.at_work() && p.busy.is_none());
+        p.bad[0].again = Some(Instant::now());
+        p.frame(0);
+        assert!(p.at_work() && p.busy == Some(0));
+        // Later each time.
+        for n in 1..9 {
+            let of = p.bad[0].of;
+            p.accept(Answer(Got::Bad(of, String::new(), true)));
+            assert_eq!((p.bad.len(), p.bad[0].tries), (1, n + 1));
+            assert!(!p.bad[0].due() && p.bad[0].again.unwrap() <= Instant::now() + Duration::from_secs(32));
+        }
+    }
+
+    /// While something of the document is shown, a drive that hangs does not take it away.
+    #[test]
+    fn a_drive_that_hangs_leaves_what_is_shown() {
+        let mut p = Pages::new(job(PathBuf::from("a.pdf")), Default::default(), None);
+        p.desk.lock().lending = Instant::now().checked_sub(OPENING);
+        assert!(p.stuck());
+        p.accept(Answer(Got::Sizes(vec![(100.0, 100.0)])));
+        assert!(!p.stuck());
+    }
+
+    /// Opening a long document on a slow drive does not get to the size of every page.
+    #[test]
+    fn a_page_of_another_size_is_laid_out_anew() {
+        let mut p = Pages::new(job(PathBuf::from("a.pdf")), Default::default(), None);
+        p.accept(Answer(Got::Sizes(vec![(100.0, 100.0); 3])));
+        p.shots.push(shot(whole(0, 100, 100)));
+        // It was drawn in the wrong shape: nothing of that is shown, and what there is stays.
+        let sizes = vec![(100.0, 100.0), (100.0, 50.0), (100.0, 100.0)];
+        assert!(matches!(p.accept(Answer(Got::Page(whole(1, 100, 100), vec![0; 40_000], (100.0, 50.0)))), Step::Sizes(v) if v == sizes));
+        assert_eq!(p.shots.iter().map(|s| s.of.n).collect::<Vec<_>>(), [0]);
+        assert_eq!(p.need(vec![Seen { n: 1, w: 100, h: 50, view: [0, 0, 100, 50] }], &(1..2)), Some(whole(1, 100, 50)));
+        assert!(matches!(p.accept(Answer(Got::Page(whole(1, 100, 50), vec![0; 20_000], (100.0, 50.0)))), Step::Repaint));
+        assert_eq!(p.shots.len(), 2);
     }
 
     /// Enlarged it cannot be drawn: that is no reason to lose the page as it was.
