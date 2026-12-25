@@ -942,6 +942,8 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
     draw_words(ql, c, t, bar.middle);
     if let Some(p) = focus.filter(|p| *p != Part::Frame) {
         match bar.buttons.iter().find(|b| b.0 == p) {
+            // Around it, as in a sheet: on the button itself it would be blue on blue.
+            Some(b) if b.0 == Part::CropSave => c.round_stroke(b.1.inset(-3.0, -3.0), t.round(9.0, b.1.h + 6.0), t.focus, 2.0),
             Some(b) => c.round_stroke(b.1.inset(1.0, 1.0), t.round(5.0, b.1.h - 2.0), t.focus, 1.5),
             None => ql.view.ring(c, t, p),
         }
@@ -1412,6 +1414,12 @@ mod tests {
             }
         }
         assert!(bar_in(1200.0, Some(82.0), true, false).buttons.len() == 5 && bar_in(420.0, Some(82.0), true, false).buttons.len() == 2);
+        // For a picture the text gives way first, then the counter, and the three buttons last.
+        for (w, text, counter, edits) in [(900.0, true, true, true), (419.0, false, true, true), (324.0, false, true, true), (300.0, false, false, true), (220.0, false, false, true), (219.0, true, false, false)] {
+            let b = bar_in(w, None, false, true);
+            assert_eq!((b.middle.w > 0.0, b.counter, b.buttons.len() == 4), (text, counter, edits), "{w}");
+            assert!(b.buttons[0].1.x >= 16.0 && b.buttons.last().unwrap().1.r() <= w - 15.99, "{w}");
+        }
         // As it always was, without anything to press but the one button.
         assert_eq!(bar_in(900.0, None, false, false).middle, Rect::new(120.0, 0.0, 664.0, BAR_H));
     }
