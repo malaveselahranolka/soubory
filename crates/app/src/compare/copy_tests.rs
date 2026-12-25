@@ -740,6 +740,7 @@ fn a_version_under_the_name_of_another_file_is_still_its_own() {
     t.0.file(LEFT, r"zkouska\a.txt", "x", 0.0);
     t.0.file(RIGHT, "a.txt", "x", 0.0);
     let r = ops::run_back(HWND::default(), ops::Kind::Move, vec![Item::onto(&from, &to)]);
+    assert_eq!(r.made.len(), 1, "{} {:?}", r.cancelled, r.failed.iter().map(|f| (f.hr, &f.src)).collect::<Vec<_>>());
     let other = ops::name(&r.made[0]);
     std::fs::remove_file(&r.made[0]).unwrap();
     std::fs::remove_dir(t.p(LEFT, "zkouska")).unwrap();
