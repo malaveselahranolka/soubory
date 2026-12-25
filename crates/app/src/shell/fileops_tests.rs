@@ -144,12 +144,13 @@ fn what_cannot_be_reached_is_not_called_missing() {
         assert_eq!(b.note(), text);
     }
 
-    // Ctrl+Z of what lies there waits until the drive is back.
+    // Ctrl+Z of what lies there waits for one more try, as after any other failure. Then it goes, and says so.
     for (n, fact) in [Fact::Created(gone.clone()), Fact::Moved(b.p("c.txt"), gone.clone()), Fact::Moved(away.join("b.txt"), gone.clone()), Fact::NewDir(gone.clone())].into_iter().enumerate() {
         report(&mut b, Report { facts: vec![fact], ..Default::default() });
         assert_eq!(b.undo(), "Vrátit se nepodařilo: zkouška („a.txt“: jednotka není připojená)", "{n}");
         assert_eq!(crate::undo::next(true).as_deref(), Some("zkouška"), "{n}");
-        b.undo();
+        assert_eq!(b.undo(), "Vrátit se nepodařilo: zkouška („a.txt“: jednotka není připojená). Znovu se to už zkoušet nebude.", "{n}");
+        assert_eq!(crate::undo::next(true), None, "{n}");
     }
 }
 

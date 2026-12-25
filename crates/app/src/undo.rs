@@ -506,7 +506,8 @@ fn make_dirs(p: &Path, facts: &mut Vec<Fact>) {
     }
 }
 
-/// Why `p` cannot be reached now. What is on a drive that is out is not gone: the step waits for it.
+/// Why `p` cannot be reached now. What is on a drive that is out is not gone: the step stays for one more
+/// try (`settle_back`).
 fn away(p: &Path, ways: &mut Ways) -> Option<String> {
     ways.blocked(p).map(|c| format!("„{}“: {}", ops::name(p), ops::reason(HRESULT::from_win32(c))))
 }
