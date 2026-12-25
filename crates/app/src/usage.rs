@@ -1154,24 +1154,27 @@ impl<S> Heard<'_, S> {
 }
 
 impl<S: DirSource> DirSource for Heard<'_, S> {
-    type Handle = S::Handle;
+    /// (What is open is closed first.)
+    type Handle = (S::Handle, crate::preview::hold::Reading);
     type Scratch = S::Scratch;
 
-    fn open_dir(&self, path: &str) -> std::io::Result<S::Handle> {
-        self.ask(false, |s| {
+    fn open_dir(&self, path: &str) -> std::io::Result<Self::Handle> {
+        let hold = crate::preview::reading([Path::new(path)]);
+        let dir = self.ask(false, |s| {
             #[cfg(debug_assertions)]
             fsys::maybe_fake_hang(Path::new(path));
             let first = self.root.lock().unwrap_or_else(|e| e.into_inner()).take();
             s.open_dir(first.as_deref().unwrap_or(path))
-        })
+        })?;
+        Ok((dir, hold))
     }
 
-    fn root_info(&self, dir: &S::Handle) -> std::io::Result<RootInfo> {
-        self.ask(false, |s| s.root_info(dir))
+    fn root_info(&self, dir: &Self::Handle) -> std::io::Result<RootInfo> {
+        self.ask(false, |s| s.root_info(&dir.0))
     }
 
-    fn read_batch(&self, dir: &S::Handle, restart: bool, scratch: &mut S::Scratch, emit: &mut dyn FnMut(DirEntryRef<'_>)) -> std::io::Result<bool> {
-        self.ask(true, |s| s.read_batch(dir, restart, scratch, emit))
+    fn read_batch(&self, dir: &Self::Handle, restart: bool, scratch: &mut S::Scratch, emit: &mut dyn FnMut(DirEntryRef<'_>)) -> std::io::Result<bool> {
+        self.ask(true, |s| s.read_batch(&dir.0, restart, scratch, emit))
     }
 }
 
@@ -2443,6 +2446,18 @@ mod tests {
         let n = s.slot().news.take().unwrap();
         assert!(n.done && n.left == 0, "left {}", n.left);
         assert_eq!(n.lines.iter().map(|l| (&*l.e.name, l.sum.bytes)).max_by_key(|l| l.1), Some(("b", 5000)));
+    }
+
+    #[test]
+    fn a_folder_that_is_being_renamed_is_waited_for() {
+        let d = Dir::new("waits");
+        d.file(r"a\b\x.bin", 5000);
+        let dir = d.0.clone();
+        crate::preview::hold::tests::waits(&d.0.join("a"), move || {
+            let s = shared();
+            walk(&Ask { dir, svc: None, covered: false, skipped: true }, &s);
+            assert_eq!(s.slot().news.take().unwrap().lines[0].sum.bytes, 5000);
+        });
     }
 
     /// Another folder came to the path of one that was measured: what is known by the path is the old one's.

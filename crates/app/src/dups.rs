@@ -499,7 +499,10 @@ fn walk(root: &Path, hidden: bool, s: &Shared) -> Vec<Entry> {
         if !dirs.is_empty() {
             s.wait_for(&dir);
         }
-        let list = match fsys::list_dir(&dir, hidden) {
+        let hold = crate::preview::reading([&*dir]);
+        let list = fsys::list_dir(&dir, hidden);
+        drop(hold);
+        let list = match list {
             Ok(v) => v,
             Err(e) if dirs.is_empty() => {
                 s.say(|n| n.error = Some(e.raw_os_error().unwrap_or(1)));
@@ -556,6 +559,7 @@ fn samples(files: Vec<Entry>, s: &Shared) -> Vec<Vec<Entry>> {
                 return;
             }
             s.wait_for(e.full.as_deref().unwrap_or(Path::new("")));
+            let _hold = crate::preview::reading(e.full.as_deref());
             match look(e).and_then(|o| Ok(content::sample(&o)?)) {
                 Ok(key) => alike.lock().unwrap().entry((e.size, key)).or_default().push(i),
                 Err(why) => s.refused(&why),
@@ -626,10 +630,27 @@ impl Kind {
     }
 }
 
-/// Sorts one group by content: each file is compared with one of every content met so far.
+/// Sorts one group by content. When fm itself renames or moves a folder with one of its files, which it
+/// cannot while that is open, it begins again after that.
 fn sort_out(group: Vec<Entry>, s: &Shared, before: u64) {
+    let had = |n: &Sofar| (n.found.len(), n.online, n.unread);
+    let (found, online, unread) = had(&s.now());
+    while !sorted(group.clone(), s, before) {
+        s.say(|n| {
+            n.found.truncate(found);
+            (n.online, n.unread) = (online, unread);
+        });
+    }
+}
+
+/// Each file is compared with one of every content met so far. False: an operation waits for them.
+fn sorted(group: Vec<Entry>, s: &Shared, before: u64) -> bool {
+    let hold = crate::preview::reading(group.iter().filter_map(|e| e.full.as_deref()));
     let mut kinds: Vec<Kind> = Vec::new();
     'files: for (n, e) in group.into_iter().enumerate() {
+        if hold.wanted() {
+            return false;
+        }
         let from = before + e.size * (n as u64).saturating_sub(1);
         s.wait_for(e.full.as_deref().unwrap_or(Path::new("")));
         let o = match look(&e) {
@@ -646,9 +667,12 @@ fn sort_out(group: Vec<Entry>, s: &Shared, before: u64) {
                 if o.facts.id.is_some() && (o.facts.volume, o.facts.id) == (k.open.facts.volume, k.open.facts.id) {
                     continue 'files;
                 }
-                let mut read = from;
-                let v = content::same_bytes(&k.open, &o, &s.token, |b| {
+                let (mut read, stop) = (from, CancelToken::new());
+                let v = content::same_bytes(&k.open, &o, &stop, |b| {
                     read += b;
+                    if s.stopped() || hold.wanted() {
+                        stop.cancel();
+                    }
                     s.say(|n| {
                         if let At::Bytes { done, .. } = &mut n.at {
                             *done = read.max(*done);
@@ -668,7 +692,7 @@ fn sort_out(group: Vec<Entry>, s: &Shared, before: u64) {
                         continue 'files;
                     }
                     Verdict::Different => break,
-                    Verdict::Stopped => return,
+                    Verdict::Stopped => return s.stopped(),
                     Verdict::Unread(first, this) => {
                         if first {
                             k.renew(s);
@@ -683,6 +707,7 @@ fn sort_out(group: Vec<Entry>, s: &Shared, before: u64) {
         }
         kinds.push(Kind { open: o, files: vec![twin], at: None });
     }
+    true
 }
 
 // ---- what a tab knows ----------------------------------------------------------------------------------
@@ -2438,6 +2463,46 @@ mod tests {
         let f = app.tab().dups.found.as_ref().unwrap();
         let r = to_bin(HWND::default(), &parts(f.shown(), &f.ticks));
         assert_eq!((told(1, &r).0.as_str(), d.0.join(r"stare\bb\2.bin").exists()), ("Přesunut do koše 1 soubor.", false), "{r:?}");
+    }
+
+    /// An operation of fm's gets a folder whose files are being read, which begins again after it.
+    #[test]
+    fn a_folder_can_be_renamed_while_its_files_are_read() {
+        use crate::preview::hold::tests as hold;
+        let d = Dir::new("reads");
+        for n in ["1", "2", "3"] {
+            d.file(&format!(r"p\{n}"), &vec![7; 9 << 20]);
+        }
+        let found = |s: &Shared| s.now().found.iter().map(Vec::len).collect::<Vec<_>>();
+        let root = d.0.clone();
+        hold::waits(&d.0.join("p"), move || {
+            let s = Shared::default();
+            search(&root, false, &s);
+            assert_eq!(found(&s), [3]);
+        });
+        // In the middle of the third one, when two are found already.
+        let steps = |s: &Shared| s.now().steps;
+        let plain = Shared::default();
+        search(&d.0, false, &plain);
+        let s = Arc::<Shared>::default();
+        let (tx, rx) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<()>>();
+        *s.hook.lock().unwrap() = Some(Box::new(move |n, _| {
+            if matches!(n.at, At::Bytes { done, .. } if done > 9 << 20) {
+                let (back, wait) = std::sync::mpsc::channel();
+                let _ = tx.send(back).is_ok() && wait.recv().is_ok();
+            }
+            false
+        }));
+        let (its, root) = (s.clone(), d.0.clone());
+        let t = std::thread::spawn(move || search(&root, false, &its));
+        hold::renamed_meanwhile(&d.0.join("p"), |step| {
+            let first = rx.recv().unwrap();
+            step();
+            drop((first, rx));
+        });
+        t.join().unwrap();
+        assert_eq!((found(&s), s.now().unread), (vec![3], 0));
+        assert!(steps(&s) > steps(&plain), "it began again");
     }
 
     /// A search that is under way begins anew where the folder is now.

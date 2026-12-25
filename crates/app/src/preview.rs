@@ -16,7 +16,7 @@ use crate::player::Player;
 use crate::pool::Pool;
 use crate::scroll::{self, Area, Bar};
 use crate::theme::{Color, Theme};
-pub use hold::{Hold, away, hold, let_go, released};
+pub use hold::{Hold, away, hold, let_go, reading, released};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},

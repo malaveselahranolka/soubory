@@ -446,3 +446,29 @@ fn the_progress_of_reading_reaches_the_end() {
     let one = 1 + (9 << 20);
     assert!(seen.contains(&(one, one + 1)), "{seen:?}");
 }
+
+/// An operation of fm's gets a folder that is compared, and its files are read from the beginning after it.
+#[test]
+fn a_folder_can_be_renamed_while_it_is_compared() {
+    use crate::preview::hold::tests as hold;
+    let t = Trees::new("holds");
+    let big = "x".repeat(9 << 20);
+    t.both(r"a\b\1.bin", &big);
+    let paths = [LEFT, RIGHT].map(|s| t.root(s).join(r"a\b\1.bin"));
+    let w = Walk { content: true, ..Walk::new([t.root(LEFT), t.root(RIGHT)]) };
+    hold::waits(&t.root(LEFT).join("a"), move || {
+        w.run(|| ());
+        assert!(w.found().done && w.found().diffs.is_empty());
+    });
+    let read = |step: &mut dyn FnMut()| {
+        let mut all = 0;
+        let r = same_content(&paths, &CancelToken::new(), |n| {
+            all += n;
+            step();
+        });
+        assert_eq!((r.map(|r| r.0), all), (Some(true), 9 << 20));
+    };
+    let mut plain = 0;
+    read(&mut || plain += 1);
+    assert!(hold::renamed_meanwhile(&t.root(RIGHT).join("a"), read) > plain, "it began again");
+}
