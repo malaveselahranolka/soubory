@@ -301,6 +301,16 @@ fn a_stopped_merge_leaves_nothing() {
     assert_eq!((b.names().len(), crate::undo::next(true)), (7, None));
 }
 
+/// A fault of fm's own in the middle of it ends the merge, not fm, and is said.
+#[test]
+fn a_merge_that_breaks_down_is_said() {
+    let mut b = bench("merge-panic");
+    opened(&mut b, &["a.pdf", "f.pdf"]);
+    b.w("pád", "");
+    press(&mut b, &[(VK_RETURN, false)]);
+    assert_eq!((b.note().as_str(), b.app.merge.is_some()), ("PDF se nepodařilo vytvořit.", true));
+}
+
 /// Cancelled while a drive is silent: that is no fault of the file that was to be read next.
 #[test]
 fn a_merge_stopped_at_a_silent_drive() {

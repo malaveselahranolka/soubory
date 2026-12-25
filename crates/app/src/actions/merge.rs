@@ -217,9 +217,9 @@ fn allowed(app: &App, items: &Files) -> Option<bool> {
     (far == 0 || ask(app, &far_question(far))).then_some(far > 0)
 }
 
-const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
+const PATIENCE: Duration = Duration::from_secs(30);
 /// How often a drive is asked while a file is being read from it.
-const LOOK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 3000 });
+const LOOK: Duration = Duration::from_secs(3);
 
 /// Waits for the drive of `p` while it does not answer: a busy one may only take a break, and a file must
 /// not stay out for that.
@@ -251,7 +251,7 @@ fn see(path: &Path, limit: Duration, fetch: bool, stop: &Arc<AtomicBool>, #[cfg(
         let seen = crate::bg::in_com(|| {
             #[cfg(test)]
             while stuck && !stopped() {
-                std::thread::sleep(LOOK);
+                std::thread::sleep(Duration::from_millis(50));
             }
             if fetch {
                 download(&its, &stopped);
@@ -260,6 +260,9 @@ fn see(path: &Path, limit: Duration, fetch: bool, stop: &Arc<AtomicBool>, #[cfg(
         });
         let _ = tx.send(seen.unwrap_or(Err(Failed::Stopped)));
     });
+    let patience = PATIENCE;
+    #[cfg(test)]
+    let patience = if stuck { Duration::ZERO } else { patience };
     #[cfg(test)]
     crate::fsys::HANGS.set(if stuck { usize::MAX } else { 0 });
     let mut heard = Instant::now();
@@ -270,7 +273,7 @@ fn see(path: &Path, limit: Duration, fetch: bool, stop: &Arc<AtomicBool>, #[cfg(
         crate::fsys::ask_drive(path);
         if !crate::fsys::hung(path) {
             heard = Instant::now();
-        } else if heard.elapsed() >= PATIENCE {
+        } else if heard.elapsed() >= patience {
             left.store(true, Relaxed);
             #[cfg(test)]
             crate::fsys::HANGS.set(0);
@@ -283,7 +286,13 @@ fn see(path: &Path, limit: Duration, fetch: bool, stop: &Arc<AtomicBool>, #[cfg(
 /// Reads the next row, and then the one after it: a large file is all in memory meanwhile.
 pub fn load(app: &mut App) {
     let Some(m) = &app.merge else { return };
-    let Some(r) = m.rows.iter().find(|r| r.is == Is::Loading) else { return crate::uia::say(app.hwnd, &m.line()) };
+    let Some(r) = m.rows.iter().find(|r| r.is == Is::Loading) else {
+        let line = m.line();
+        if !line.is_empty() {
+            crate::uia::say(app.hwnd, &line);
+        }
+        return;
+    };
     let drive = crate::links::key(&r.path);
     let limit = if drive.as_ref().is_some_and(|d| m.silent.contains(d)) { Duration::ZERO } else { PATIENCE };
     let (path, of, fetch, stop, mine) = (r.path.clone(), r.path.clone(), m.fetch, m.stop.clone(), m.stop.clone());
@@ -449,7 +458,7 @@ fn start(app: &mut App, job: Job, sheet: Option<Merge>) {
     let told = Arc::new(Mutex::new(Told { out, ..Default::default() }));
     let plan = Plan { sources: job.items.clone(), target: Some(job.dir.clone()), kind: None };
     let (theirs, since) = (told.clone(), Instant::now());
-    crate::undo::run_here(app, job.what.clone(), plan, move |owner| work(owner, &job, &mut theirs.lock().unwrap()), Box::new(move |app, r| over(app, r, &told.lock().unwrap(), since, sheet)));
+    crate::undo::run_here(app, job.what.clone(), plan, move |owner| work(owner, &job, &mut theirs.lock().unwrap()), Box::new(move |app, r| over(app, r, &told.lock().unwrap_or_else(|e| e.into_inner()), since, sheet)));
 }
 
 fn work(owner: HWND, job: &Job, told: &mut Told) -> Report {
@@ -516,6 +525,8 @@ fn write(job: &Job, dir: &Path) -> Result<pdfmerge::Made, (usize, Failed)> {
     if ops::there(&dir.join("bez práv")) {
         return Err((job.items.len(), Failed::Target(5)));
     }
+    #[cfg(test)]
+    assert!(!ops::there(&dir.join("pád")), "for a test");
     let step = |i: usize, all: usize, name: &str| {
         progress::step(i, all, name);
         #[cfg(test)]
@@ -569,7 +580,9 @@ fn over(app: Option<&mut App>, r: &Report, told: &Told, since: Instant, sheet: O
     let left = if asked { None } else { crate::win::windows().last().and_then(|h| crate::win::app_at(*h)) };
     let Some(app) = app.or(left) else { return };
     let rename = sheet.is_some();
-    if let Some(why) = &told.failed {
+    // (It broke down: nobody has said why.)
+    let broken = (r.unsure && r.made.is_empty()).then(|| "PDF se nepodařilo vytvořit.".to_string());
+    if let Some(why) = told.failed.as_ref().or(broken.as_ref()) {
         if let Some(m) = sheet.filter(|_| asked) {
             again(app, m, &told.bad);
         }
@@ -590,19 +603,19 @@ fn over(app: Option<&mut App>, r: &Report, told: &Told, since: Instant, sheet: O
     if lost(told, 1).is_empty() {
         return place.into_iter().for_each(|s| app.note(&s));
     }
-    // As many names as the window has room for.
+    // As many names as leave a part of the list in sight.
     for most in [usize::MAX, 30, 10, 3, 1] {
         app.keep(&place.iter().cloned().chain(lost(told, most)).collect::<Vec<_>>().join("\n"));
-        if crate::paint::note_rect(app).is_none_or(|n| n.h + 28.0 <= crate::panes::bodies(app).h) {
+        if crate::paint::note_rect(app).is_none_or(|n| n.h < crate::panes::bodies(app).h * 0.7) {
             break;
         }
     }
 }
 
 /// The sheet as it was, with the row that made the merge fail left out: the order is the user's work. Not
-/// while the user is at something else, which the next key would be meant for.
+/// when the user is at something else, or in another place.
 fn again(app: &mut App, mut m: Merge, bad: &Option<(PathBuf, &'static str)>) {
-    if app.busy() || app.sheet_open() || app.focus == Focus::Search || crate::win::path_editing(app) {
+    if app.tab().loc != m.loc || app.busy() || app.sheet_open() || app.focus == Focus::Search || crate::win::path_editing(app) {
         return;
     }
     if let Some((p, why)) = bad && let Some(i) = m.rows.iter().position(|r| r.path == *p) {
@@ -795,6 +808,7 @@ pub(crate) mod tests {
     /// Later the next key is meant for something else, so the name does not open for it.
     #[test]
     fn what_took_long_is_only_told() {
+        let _com = crate::picture::tests::com();
         let d = crate::swap::tests::Dir::new("merge-late");
         let made = d.file("nový.pdf", b"");
         d.file("starý.txt", b"");
@@ -817,14 +831,27 @@ pub(crate) mod tests {
             let n = app.status_note.take().unwrap();
             assert_eq!((n.text.as_str(), n.kept, app.tab().focused_name().as_deref(), app.merge.is_none()), (note, kept, picked, true));
         }
+        // More names than fit leave the list in sight.
+        for (w, h) in [(1000.0, 700.0), (420.0, 320.0)] {
+            (app.w, app.h) = (w, h);
+            app.relayout();
+            let out = (1..=400).map(|k| format!("„Faktura číslo {k}.pdf“ (nejde přečíst)")).collect();
+            over(Some(&mut app), &r, &Told { out, ..Default::default() }, late, None);
+            let (n, all) = (crate::paint::note_rect(&app).unwrap(), crate::panes::bodies(&app));
+            let text = app.status_note.take().unwrap().text;
+            assert!(n.h < all.h * 0.7 && text.contains("V PDF chybí 400 souborů: „Faktura číslo 1.pdf“") && text.ends_with(" dalších."), "{} of {}: {text}", n.h, all.h);
+        }
         assert_eq!(names(&some(40).out, 2), "„1“, „2“ a 38 dalších");
         assert_eq!(names(&some(3).out, 1), "„1“ a 2 další");
-        // It failed: the sheet comes back in its order, however long it took, unless the user types elsewhere.
-        for (typing, rows) in [(false, Some(vec![Is::Pages(1), Is::Out("zabezpečené"), Is::Pages(1)])), (true, None)] {
-            if typing {
-                app.focus = Focus::Search;
+        // It failed: the sheet comes back in its order, however long it took, unless the user types or has gone elsewhere.
+        let back = Some(vec![Is::Pages(1), Is::Out("zabezpečené"), Is::Pages(1)]);
+        for (typing, moved, rows) in [(false, false, back), (true, false, None), (false, true, None)] {
+            app.focus = if typing { Focus::Search } else { Focus::Content };
+            let mut m = sheet(&app, 3);
+            if moved {
+                m.loc = Loc::Computer;
             }
-            let (m, bad) = (sheet(&app, 3), Some((d.0.join("1.pdf"), "zabezpečené")));
+            let (m, bad) = (m, Some((d.0.join("1.pdf"), "zabezpečené")));
             over(Some(&mut app), &Report::default(), &Told { failed: Some("Ne.".into()), bad, ..Default::default() }, late, Some(m));
             assert_eq!(app.status_note.take().map(|n| (n.text, n.bad, n.kept)), Some(("Ne.".into(), true, false)));
             assert_eq!(app.merge.take().map(|m| { assert_eq!((m.picked, m.focus), (1, Control::List)); m.rows.iter().map(|r| r.is).collect::<Vec<_>>() }), rows);

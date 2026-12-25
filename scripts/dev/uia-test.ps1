@@ -580,9 +580,9 @@ try {
       $made = Join-Path $d "$(Split-Path $d -Leaf).pdf"
       for ($i = 0; $i -lt 300 -and -not (Test-Path $made); $i++) { Start-Sleep -Milliseconds 100 }
       Check 'merged PDF made' (Test-Path $made)
-      for ($i = 0; $i -lt 300 -and -not ([Ev]::Said -like 'V PDF chyb*'); $i++) { Start-Sleep -Milliseconds 100 }
+      for ($i = 0; $i -lt 300 -and -not ([Ev]::Said -like '*V PDF chyb*'); $i++) { Start-Sleep -Milliseconds 100 }
       "  said: $([Ev]::Said -join ' | ')"
-      Check 'what is missing is announced' ([bool]([Ev]::Said -like 'V PDF chybí „c.pdf“ (nejde přečíst).'))
+      Check 'what is missing is announced' ([bool]([Ev]::Said -like '*V PDF chybí „c.pdf“ (nejde přečíst).'))
     }
   } finally { Remove-Item -Recurse -Force $d; $d = $all }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
