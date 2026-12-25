@@ -108,10 +108,13 @@ pub fn follow(p: &Path, mut enter: impl FnMut(&str) -> bool) -> Option<String> {
     }
     let away = found.iter().any(|f| f.1 != home);
     let mut map = ELSEWHERE.lock().unwrap();
-    for a in p.ancestors().skip(if whole { 0 } else { rest }).map(low) {
+    for (k, a) in p.ancestors().map(low).enumerate() {
+        // Not all the way: what is known already may say more. But nothing behind a link that leads
+        // away is at home, or [`key`] would say so and whoever asks there would ask again and again.
+        let more = !whole && map.get(&a).is_some_and(|k| *k != home);
         match found.iter().rev().find(|f| f.0 == a) {
-            // Not all the way: what is known already may say more.
-            Some(f) if away => _ = if whole { map.insert(a, f.1.clone()) } else { Some(map.entry(a).or_insert(f.1.clone()).clone()) },
+            Some(f) if away => _ = (!more).then(|| map.insert(a, f.1.clone())),
+            None if more && k < rest => {}
             _ => _ = map.remove(&a),
         }
     }
@@ -226,6 +229,15 @@ pub(crate) mod tests {
         assert!(remote(&d.join(r"server\a")) && to_server(&d.join("server")) && !to_server(&d.join(r"server\a")) && !remote(&d.join("Jinam")));
         assert!(!to_server(Path::new(NOWHERE)) && !to_server(&Path::new(NOWHERE).join("a")));
         assert_eq!([d.join("server"), d.join("Jinam"), d.join(r"sem\ven"), d.join("sem"), d.join("skutečná")].map(|p| leaves(&p)), [true, true, true, false, false]);
+        // It leads elsewhere now, and what was known of it and of a link behind it was "home".
+        junction(&d.join(r"skutečná\doma"), &d.join(r"skutečná\uvnitř").to_string_lossy());
+        junction(&d.join(r"skutečná\uvnitř\ven"), r"Q:\nic");
+        assert_eq!(went(&d.join(r"sem\doma\ven")), q());
+        assert_eq!(key(&d.join(r"sem\doma\a")).unwrap(), home);
+        std::fs::remove_dir(d.join("sem")).unwrap();
+        junction(&d.join("sem"), r"R:\nic");
+        let p = d.join(r"sem\doma\a");
+        assert_eq!((place(&p), key(&p)), (Some(r"R:\".into()), Some(r"R:\".into())));
         // A folder took the place of the link.
         std::fs::remove_dir(d.join("Jinam")).unwrap();
         std::fs::create_dir(d.join("Jinam")).unwrap();

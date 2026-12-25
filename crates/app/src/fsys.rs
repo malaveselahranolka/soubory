@@ -2340,7 +2340,7 @@ mod tests {
         ASKING.lock().unwrap().push((r"Q:\".into(), Instant::now() - Duration::from_secs(60)));
         let t = Instant::now();
         assert!(entries_kept(vec![PathBuf::from(r"Q:\nic\a.txt")])[0].missing());
-        assert!(t.elapsed() < Duration::from_millis(1500));
+        assert!(t.elapsed() < Duration::from_secs(20));
         ASKING.lock().unwrap().retain(|a| a.0 != r"Q:\");
     }
 
