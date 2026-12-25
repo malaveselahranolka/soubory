@@ -557,3 +557,37 @@ fn a_comparison_begun_during_a_copy_waits_for_its_end() {
     again(&mut app);
     assert_eq!((text(&app).as_str(), labels(&app)[0].1), ("Jen tady 2, novější 1", true));
 }
+
+/// One of the compared folders is renamed, and back: the comparison goes along with all it has found.
+#[test]
+fn a_comparison_goes_with_a_renamed_folder() {
+    let t = two("renamed");
+    let mut app = window(&t);
+    toggle(&mut app);
+    let was = [rows(&app, 0), rows(&app, 1)];
+    let now = t.root(LEFT).with_file_name("jinak");
+    crate::shell::rename(&mut app, &t.root(LEFT), "jinak", |_, _, _, r| assert_eq!(r, Ok(())));
+    paint(&mut app);
+    assert_eq!((note(&mut app), &app.tabs[0].loc), (None, &Loc::Folder(now.clone())));
+    assert!(app.compare.as_ref().is_some_and(|p| p.roots[LEFT] == now && p.walk.roots[LEFT] == now));
+    assert_eq!([rows(&app, 0), rows(&app, 1)], was);
+    app.go(Loc::Folder(now.join("spolu")));
+    paint(&mut app);
+    assert_eq!(app.tabs[1].loc, Loc::Folder(t.root(RIGHT).join("spolu")));
+    // While their contents are read: they are read where they are now.
+    let p = app.compare.as_mut().unwrap();
+    p.next = Some(p.walk.anew(true));
+    let old = p.next.as_ref().unwrap().token.clone();
+    crate::undo::undo(&mut app);
+    assert!(old.is_cancelled());
+    let p = app.compare.as_ref().unwrap();
+    assert!(p.roots[LEFT] == t.root(LEFT) && p.walk.roots[LEFT] == t.root(LEFT) && p.next.is_none());
+    // Merged into another folder it is that one, and the comparison is over.
+    crate::follow::done(Some(&mut app), &[
+        crate::shell::ops::Fact::Moved(t.root(LEFT).join("novy.txt"), t.0.join("cil").join("novy.txt")),
+        crate::shell::ops::Fact::DirGone(t.root(LEFT)),
+    ]);
+    note(&mut app);
+    paint(&mut app);
+    assert_eq!(note(&mut app).as_deref(), Some("Porovnávání skončilo."));
+}

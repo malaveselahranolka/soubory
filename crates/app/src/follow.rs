@@ -168,6 +168,8 @@ pub fn done(mut app: Option<&mut App>, facts: &[Fact]) {
         any |= window(app, &ways, true);
     }
     crate::win::for_each_other_app(hwnd, |a| any |= window(a, &ways, false));
+    crate::prefs::follow(app, &ways);
+    crate::session::follow(&ways);
     if any {
         crate::session::touch();
     }
@@ -175,6 +177,8 @@ pub fn done(mut app: Option<&mut App>, facts: &[Fact]) {
 
 fn window(app: &mut App, ways: &Ways, asked: bool) -> bool {
     crate::tree::follow(app, ways);
+    crate::win::follow_rename(app.hwnd, ways);
+    crate::compare::moved(app, ways);
     let cur = app.cur;
     let moved: Vec<bool> = app.tabs.iter_mut().enumerate().map(|(k, t)| tab(t, ways, asked && k == cur)).collect();
     if !moved.contains(&true) {
@@ -214,6 +218,7 @@ fn tab(t: &mut Tab, ways: &Ways, asked: bool) -> bool {
     if !asked {
         ways.rows(&dir, &t.sel, &mut t.entries);
     }
+    crate::search::follow(t, ways);
     let moved = ways.loc(&mut t.loc);
     if moved {
         // The same rows, until they are listed where they are now.

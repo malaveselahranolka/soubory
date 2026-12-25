@@ -175,6 +175,26 @@ pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
     });
 }
 
+/// Folders are somewhere else now (follow.rs): the user's places and saved searches lead there. `app`: the
+/// window that asked. Without a window they are changed in the file.
+pub fn follow(app: Option<&mut App>, ways: &crate::follow::Ways) {
+    let lead = |p: &mut Prefs| {
+        let mut seen = std::collections::HashSet::new();
+        p.favorites.iter_mut().for_each(|f| *f = ways.path(f).unwrap_or(std::mem::take(f)));
+        p.favorites.retain(|f| seen.insert(crate::shell::ops::key(f)));
+        p.saved.iter_mut().filter_map(|s| s.1.as_mut()).for_each(|f| *f = ways.path(f).unwrap_or(std::mem::take(f)));
+    };
+    let mut its = app.filter(|a| a.pick.is_none());
+    let open = || crate::win::windows().into_iter().filter_map(crate::win::app_at).find(|a| a.pick.is_none());
+    if let Some(app) = its.take().or_else(open) {
+        change(app, lead);
+    } else if !cfg!(test) && !crate::win::dev_run() {
+        let mut app = App::new(crate::app::Loc::Computer);
+        load(&mut app);
+        change(&mut app, lead);
+    }
+}
+
 /// Puts `new` in force in one window and refreshes what it changes.
 fn adopt(app: &mut App, new: Prefs) {
     let old = std::mem::replace(&mut app.prefs, new);

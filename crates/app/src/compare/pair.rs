@@ -391,6 +391,27 @@ pub fn leave(app: &mut App, left: impl Fn(&Path) -> bool) {
     }
 }
 
+/// fm renamed or moved a compared folder (follow.rs): the comparison goes along, as its panes do. One that
+/// was merged into another is that one now, and [`follow`] ends there.
+pub fn moved(app: &mut App, ways: &crate::follow::Ways) {
+    let Some(p) = &mut app.compare else { return };
+    let to = p.roots.each_ref().map(|r| ways.to(r));
+    if to.iter().all(Option::is_none) || to.iter().flatten().any(|t| t.1) {
+        return;
+    }
+    for (root, (to, _)) in p.roots.iter_mut().zip(to).filter_map(|(r, t)| Some((r, t?))) {
+        *root = to;
+    }
+    p.walk.roots = p.roots.clone();
+    for c in app.tabs.iter_mut().filter(|t| p.tabs.contains(&t.id)).filter_map(|t| t.compare.as_mut()) {
+        c.root = p.roots[c.side].clone();
+    }
+    // (Without the contents the operation has it walked again, `again`.)
+    if p.reads() {
+        walk(app, true);
+    }
+}
+
 // ---- going through both folders together ----------------------------------------------------------
 
 /// Before every painting (panes::catch_up), never inside a pane: a pane that went to another folder
