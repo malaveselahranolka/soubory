@@ -556,6 +556,40 @@ try {
       Check 'smaller pictures made' (& $made)
     }
   } finally { Remove-Item -Recurse -Force $d; $d = $all }
+  # 20. A picture of its own in Quick Look: turned in the file, cropped into a new one.
+  $all = $d; $d = Join-Path $env:TEMP "fm-uia-crop-$PID"; New-Item -ItemType Directory $d | Out-Null
+  try {
+    $b = New-Object System.Drawing.Bitmap 400, 300; $b.Save("$d\a.png"); $b.Dispose(); $first = (Get-FileHash "$d\a.png").Hash
+    Other @('--dev-keys', 'size:1100:700,sel:0,ql,wait:800') {
+      param($r)
+      $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook'))
+      $right = Wait $ql 'Otočit doprava'; $c = @(Kids $ql)
+      "  picture: " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)' $($_.Current.AcceleratorKey)" }) -join ', ')
+      Check 'buttons of a picture' ((($c | ForEach-Object { "$($_.Current.Name) $($_.Current.AcceleratorKey)" }) -join ',') -eq 'Otočit doleva Shift+R,Otočit doprava R,Oříznout C,Otevřít Enter')
+      $right.GetCurrentPattern($Inv).Invoke()
+      for ($i = 0; $i -lt 300 -and (Get-FileHash "$d\a.png").Hash -eq $first; $i++) { Start-Sleep -Milliseconds 100 }
+      Start-Sleep -Milliseconds 500; $script:turned = (Get-FileHash "$d\a.png").Hash
+      Check 'turned in the file' ($turned -ne $first)
+      (Wait $ql 'Oříznout').GetCurrentPattern($Inv).Invoke()
+      $frame = Wait $ql 'Výřez'; $save = Wait $ql 'Uložit výřez'; $c = @(Kids $ql)
+      "  crop: " + (($c | ForEach-Object { "$($_.Current.LocalizedControlType) '$($_.Current.Name)' $($_.Current.IsEnabled)" }) -join ', ')
+      $size = { $frame.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value }
+      Check 'frame of the crop' ((& $size) -match '^300 × 400 px, od 0, 0$' -and $frame.Current.HasKeyboardFocus -and -not $save.Current.IsEnabled)
+      (Wait $ql 'Zrušit').GetCurrentPattern($Inv).Invoke(); $null = Wait $ql 'Oříznout'
+      Check 'the crop is left alone' (@(Kids $ql | Where-Object { $_.Current.Name -eq 'Výřez' }).Count -eq 0)
+    }
+    # The mouse has no way through UI Automation: the frame is moved by the keys of the dev run.
+    Other @('--dev-keys', 'size:1100:700,sel:0,ql,wait:1500,ql:c,ql:ctrl+shift+left,wait:60000') {
+      param($r)
+      $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook')); $save = Wait $ql 'Uložit výřez'
+      for ($i = 0; $i -lt 300 -and -not $save.Current.IsEnabled; $i++) { Start-Sleep -Milliseconds 100 }
+      $value = (Wait $ql 'Výřez').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+      $save.GetCurrentPattern($Inv).Invoke()
+      for ($i = 0; $i -lt 300 -and $ql.Current.Name -notlike 'a – výřez.png, *'; $i++) { Start-Sleep -Milliseconds 100 }
+      "  cropped: $value, '$($ql.Current.Name)'"
+      Check 'cropped into a new file' ($value -eq '290 × 400 px, od 0, 0' -and (Test-Path -LiteralPath "$d\a – výřez.png") -and $ql.Current.Name -like 'a – výřez.png, *' -and (Get-FileHash "$d\a.png").Hash -eq $turned)
+    }
+  } finally { Remove-Item -Recurse -Force $d; $d = $all }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }

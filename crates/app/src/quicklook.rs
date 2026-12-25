@@ -1089,7 +1089,7 @@ fn draw_content(ql: &mut Ql, c: &mut Canvas, t: &Theme, area: Rect) {
 }
 
 /// `--render --quicklook file`: all that is inside the window, once the file is read. `keys`, one
-/// after the other as in `--dev-keys` („tab,ctrl+end“), and where the pointer is.
+/// after the other as in `--dev-keys` („tab,ctrl+end“; „say:“ or „fail:“ and what the bar says), and where the pointer is.
 pub fn render(app: &mut App, out: &std::path::Path, file: &std::path::Path, keys: &str, pointer: Option<(f32, f32)>) -> windows::core::Result<()> {
     let entry = fsys::entry_of(file).ok_or_else(windows::core::Error::from_thread)?;
     let mut ql = Ql::new(HWND::default(), Gfx::new()?, entry, app.theme.clone());
@@ -1105,6 +1105,8 @@ pub fn render(app: &mut App, out: &std::path::Path, file: &std::path::Path, keys
         if let Some((vk, ctrl, shift, _)) = crate::win::dev::combo(k) {
             ql.key(vk, ctrl, shift);
             frame(&mut ql)?;
+        } else if let Some((how, text)) = k.split_once(':') {
+            ql.say(text, how == "fail");
         }
     }
     ql.hover = pointer.and_then(|(x, y)| ql.at(x, y));
