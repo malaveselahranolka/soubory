@@ -1931,7 +1931,7 @@ pub fn restyle(app: &mut App) {
     app.pane.forget_bitmap();
     // The backdrop is part of the device's composition tree: another kind needs a new one. The
     // window's frame changes with its first picture (paint_now), not under the old one.
-    if app.gfx.as_ref().is_some_and(|g| g.has_device() && g.see_through() != wants_backdrop(app)) {
+    if app.gfx.as_ref().is_some_and(|g| !g.has_device() || g.see_through() != wants_backdrop(app)) {
         drop_device(app);
         app.mica = app.theme.glass.is_none() && app.theme.mode != crate::theme::Mode::HighContrast;
     } else {
@@ -1994,9 +1994,6 @@ fn setup_dwm(app: &mut App) {
         );
         let hc = app.theme.mode == crate::theme::Mode::HighContrast;
         let glass = app.theme.glass.is_some();
-        if !glass {
-            let _ = crate::glass::host_backdrop(app.hwnd, false);
-        }
         let backdrop = if hc || glass { DWMSBT_NONE } else { DWMSBT_MAINWINDOW };
         app.mica = !hc
             && !glass
@@ -2192,13 +2189,14 @@ fn paint_now(app: &mut App) {
     let mut g = Rc::try_unwrap(g).ok();
     // The first picture of a new device goes on the window, with the frame of its look.
     let mica = app.mica;
-    let painted = painted.map(|r| r.and_then(|()| g.as_mut().map_or(Ok(()), |g| g.show(app.hwnd, || setup_dwm(app)))));
+    let painted = painted.map(|r| r.and_then(|()| g.as_mut().map_or(Ok(true), |g| g.show(app.hwnd, || setup_dwm(app)))));
     app.gfx = g;
     if app.mica != mica {
         app.invalidate();
     }
     match painted {
-        Ok(Ok(())) => {
+        Ok(Ok(false)) => return paint_now(app),
+        Ok(Ok(true)) => {
             if let Some(g) = app.gfx.as_mut() {
                 g.trouble.over();
             }
@@ -2954,5 +2952,72 @@ mod tests {
         assert_eq!(cascade(r(-3000, 0, 1000, 2000), work, 26), r(0, 0, 1920, 1040));
         // A monitor left of the primary one.
         assert_eq!(cascade(r(-1900, 50, -900, 700), r(-1920, 0, 0, 1080), 26), r(-1874, 76, -874, 726));
+    }
+
+    /// fm in the glass look with a real window that is not shown yet.
+    fn glass_app() -> App {
+        let hwnd = crate::gfx::tests::window();
+        let mut app = App::new(Loc::Folder(std::path::PathBuf::from(r"Q:\seznam")));
+        app.tab_mut().loading = false;
+        app.hwnd = hwnd;
+        (app.w, app.h) = (320.0, 240.0);
+        app.prefs.style.look = crate::theme::Look::Glass;
+        app.theme = crate::theme::Theme::of(app.prefs.style);
+        app.relayout();
+        app
+    }
+
+    fn end(mut app: App) {
+        app.gfx = None;
+        let _ = unsafe { DestroyWindow(app.hwnd) };
+    }
+
+    /// Windows gives no backdrop after all: the window must not wait for its loop to have a picture.
+    #[test]
+    fn without_a_backdrop_the_first_picture_is_there_at_once() {
+        let mut app = glass_app();
+        if !wants_backdrop(&app) {
+            return end(app);
+        }
+        crate::gfx::tests::FAKE.set(Some("glass"));
+        paint_now(&mut app);
+        let g = app.gfx.as_ref().unwrap();
+        let state = (g.has_device(), g.see_through(), g.trouble.waiting());
+        let _ = unsafe { ShowWindow(app.hwnd, SW_SHOWNOACTIVATE) };
+        // In the light and in the dark theme the empty window is one colour.
+        let seen = |app: &App| dev::seen(app.hwnd);
+        let t = std::time::Instant::now();
+        while seen(&app).ends_with("colours 1") && t.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let what = seen(&app);
+        end(app);
+        assert_eq!(state, (true, false, false), "{what}");
+        assert!(!what.ends_with("colours 1"), "{what}");
+    }
+
+    /// Windows says a change of its theme with several messages, and the next paint comes after them.
+    #[test]
+    fn the_frame_changes_with_the_picture_not_before_it() {
+        let mut app = glass_app();
+        if !wants_backdrop(&app) {
+            return end(app);
+        }
+        paint_now(&mut app);
+        let backdrop = |app: &App| unsafe {
+            let mut b = DWMSBT_AUTO;
+            DwmGetWindowAttribute(app.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&mut b as *mut DWM_SYSTEMBACKDROP_TYPE).cast(), 4).unwrap();
+            b
+        };
+        let mut was = vec![backdrop(&app)];
+        app.prefs.style.look = crate::theme::Look::Classic;
+        for _ in 0..3 {
+            restyle(&mut app);
+            was.push(backdrop(&app));
+        }
+        paint_now(&mut app);
+        was.push(backdrop(&app));
+        end(app);
+        assert_eq!((&was[1..4], was[4]), (&[was[0]; 3][..], DWMSBT_MAINWINDOW));
     }
 }
