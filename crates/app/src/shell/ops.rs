@@ -1206,4 +1206,4 @@ pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)],
 
 #[cfg(test)]
 #[path = "ops_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;

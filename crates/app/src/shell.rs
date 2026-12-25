@@ -106,6 +106,9 @@ const C_SHARE: u32 = OWN + 145;
 /// "Co zabírá místo", and the button of its bar where that has no room.
 pub(crate) const C_USAGE: u32 = OWN + 170;
 const C_USAGE_BUTTON: u32 = OWN + 169;
+/// "Najít duplicity", and "Označit navržené" where its bar has no room for it.
+pub(crate) const C_DUPS: u32 = OWN + 190;
+const C_DUPS_MARK: u32 = OWN + 191;
 pub(crate) const C_FULL: u32 = OWN + 105;
 pub(crate) const C_UNDO: u32 = OWN + 106;
 pub(crate) const C_REDO: u32 = OWN + 107;

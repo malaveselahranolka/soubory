@@ -539,6 +539,7 @@ fn rerun(app: &mut App) {
 /// A file operation of fm's ended: walks have no index to tell them what is gone.
 pub fn after_operation(a: &mut App) {
     crate::panes::each_shown(a, clean_up);
+    crate::dups::after_operation(a);
 }
 
 fn clean_up(a: &mut App) {
@@ -626,6 +627,7 @@ pub fn landed(t: &mut Tab) {
     };
     t.find = Find { from, ..Default::default() };
     t.usage = Default::default();
+    t.dups = Default::default();
 }
 
 /// The field's text changed.
@@ -880,8 +882,10 @@ pub fn stop_walks_on(root: &str) {
         a.tabs.iter_mut().for_each(|t| {
             stop_walk(t, root);
             crate::usage::leave_drive(t, root);
+            crate::dups::leave_drive(t, root);
         });
         crate::usage::forget_drive(root);
+        crate::dups::forget_drive(root);
         a.invalidate();
     });
 }

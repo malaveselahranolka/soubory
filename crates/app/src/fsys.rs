@@ -603,6 +603,9 @@ pub enum SortKey {
     Location,
     /// Nedávné: when the file was last opened.
     Opened,
+    /// Duplicates: the box that sends a file to the Bin, and which copy to keep.
+    Ticked,
+    Advice,
     /// A drive's free space.
     Free,
     /// What a picture, a song or a video says about itself.

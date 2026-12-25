@@ -127,12 +127,13 @@ fn ranks(labels: &[String]) -> Vec<u64> {
 
 /// Sorts the entries of `dir` (a list from many places has full paths and needs none).
 pub fn sort_in(entries: &mut [Entry], dir: &Path, key: SortKey, ascending: bool, folders_first: bool) {
-    if entries.len() < 2 {
+    // (The place has sorted by its own two itself.)
+    if entries.len() < 2 || matches!(key, SortKey::Ticked | SortKey::Advice) {
         return;
     }
     // The column first. Text of which there is little becomes a rank; every location its own key.
     let nums: Vec<u64> = match key {
-        SortKey::Name | SortKey::Location => Vec::new(),
+        SortKey::Name | SortKey::Location | SortKey::Ticked | SortKey::Advice => Vec::new(),
         SortKey::Modified => entries.iter().map(|e| e.modified).collect(),
         SortKey::Created => entries.iter().map(|e| e.created).collect(),
         // Folders carry their size once the index has reported it (0 until then).

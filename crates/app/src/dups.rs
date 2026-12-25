@@ -2,17 +2,33 @@
 //! walks the folders, puts files of one size side by side, tells most of them apart by a few pieces
 //! of each, and compares the rest byte by byte. Nothing is chosen by itself: the user ticks what is
 //! to go, one copy of each always stays unticked, and [`discard`] is the only door out, into the Bin.
+use crate::app::{App, Loc, Tab};
+use crate::bg::Reply;
 use crate::content::{self, Facts, Opened, Refused, Sample, Verdict};
-use crate::fsys::{self, Entry};
+use crate::fsys::{self, Entry, SortKey};
+use crate::geom::Rect;
+use crate::gfx::{Align, Canvas, Font};
+use crate::groups::Given;
 use crate::overlay::LINK;
+use crate::progress;
+use crate::search::thousands;
+use crate::shell::ops::{self, Fact, Item, Report};
+use crate::shell::{append, sep, track};
+use crate::theme::{Color, Theme};
 use crate::usage::under;
 use fm_index::CancelToken;
 use fm_index::win::walker::skip_context;
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ};
+use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SetMenuDefaultItem};
 
 /// On a whole drive only files from this size on: the small ones are many and free little.
 const LEAST: u64 = 1 << 20;
@@ -146,6 +162,124 @@ fn keep_one(class: &Class, ticks: &mut HashSet<PathBuf>) {
     }
 }
 
+// ---- the only door out -------------------------------------------------------------------------------
+
+/// What is to go of one class, and its copies that are not ticked: one of them has to be there for it.
+struct Part {
+    go: Vec<Twin>,
+    keep: Vec<Twin>,
+}
+
+fn parts<'a>(classes: impl IntoIterator<Item = &'a Class>, ticks: &HashSet<PathBuf>) -> Vec<Part> {
+    let part = |c: &Class| {
+        let (go, keep) = c.there().cloned().partition(|f| ticks.contains(f.path()));
+        Part { go, keep }
+    };
+    classes.into_iter().map(part).filter(|p| !p.go.is_empty()).collect()
+}
+
+/// Opens a file of the list again, if it is still the one that was compared. `share` holds for others
+/// as long as it stays open.
+fn again(f: &Twin, share: FILE_SHARE_MODE) -> Option<Opened> {
+    let o = content::open_sharing(f.path(), share).ok()?;
+    let mut now = o.facts.clone();
+    // Where it was not known (or is not any more: `back`), the bytes are compared once more.
+    now.changed = f.facts.changed.and(now.changed);
+    (now == f.facts).then_some(o)
+}
+
+/// Moves files into the Bin (on a worker). The list is not believed, whatever it says: a file goes only
+/// while a copy that is not to go lies open beside it, both of them as they were when they were
+/// compared. All of them stay open until the Bin is done, so nobody can write to a file that goes, nor
+/// write to, move or delete the copy it goes for, and neither can fm. What fails here stays and
+/// is counted by `told`.
+fn to_bin(owner: HWND, parts: &[Part]) -> Report {
+    let _away = crate::preview::let_go(parts.iter().flat_map(|p| &p.go).map(Twin::path));
+    let (mut held, mut items) = (Vec::new(), Vec::new());
+    for p in parts {
+        let Some((kept, copy)) = p.keep.iter().find_map(|f| Some((f, again(f, FILE_SHARE_READ)?))) else { continue };
+        for f in &p.go {
+            if progress::stopped() {
+                return Report { cancelled: true, ..Default::default() };
+            }
+            let Some(o) = again(f, FILE_SHARE_READ | FILE_SHARE_DELETE) else { continue };
+            // The same file under another path.
+            if o.facts.id.is_some() && (o.facts.volume, o.facts.id) == (copy.facts.volume, copy.facts.id) {
+                continue;
+            }
+            if !(kept.facts.sure() && f.facts.sure()) {
+                let token = CancelToken::default();
+                match content::same_bytes(&copy, &o, &token, |_| if progress::stopped() { token.cancel() }) {
+                    Verdict::Same => {}
+                    Verdict::Stopped => return Report { cancelled: true, ..Default::default() },
+                    Verdict::Different | Verdict::Unread(..) => continue,
+                }
+            }
+            items.push(Item::new(f.path()));
+            held.push(o);
+        }
+        held.push(copy);
+    }
+    if items.is_empty() { Report::default() } else { ops::run_binned(owner, items) }
+}
+
+/// "1 soubor", "2 soubory", "124 souborů".
+fn files(n: usize) -> String {
+    format!("{} {}", thousands(n), match n {
+        1 => "soubor",
+        2..=4 => "soubory",
+        _ => "souborů",
+    })
+}
+
+/// Which of the three forms goes with the number.
+fn form<'a>(n: usize, forms: [&'a str; 3]) -> &'a str {
+    forms[match n {
+        1 => 0,
+        2..=4 => 1,
+        _ => 2,
+    }]
+}
+
+fn question(parts: &[Part]) -> String {
+    let go: Vec<&Twin> = parts.iter().flat_map(|p| &p.go).collect();
+    let size = fsys::format_size(go.iter().map(|f| f.facts.size).sum());
+    match go[..] {
+        [f] => format!("Přesunout do koše soubor „{}“ ({size})? Zůstane od něj aspoň jedna kopie.", f.e.name),
+        _ => format!("Přesunout do koše {} ({size})? Od každého zůstane aspoň jedna kopie.", files(go.len())),
+    }
+}
+
+/// What became of the `asked` files, and whether all went well.
+fn told(asked: usize, r: &Report) -> (String, bool) {
+    let gone = r.facts.iter().filter(|f| matches!(f, Fact::Recycled(..))).count();
+    let (none, lost) = (r.no_bin.len(), r.nuked.len());
+    let left = asked.saturating_sub(gone + none + lost);
+    let mut v = vec![match gone {
+        0 => "Do koše se nic nepřesunulo.".to_string(),
+        n => format!("{} do koše {}.", form(n, ["Přesunut", "Přesunuty", "Přesunuto"]), files(n)),
+    }];
+    if left > 0 {
+        v.push(format!("{} {}.", thousands(left), form(left, [
+            "zůstal: od hledání se změnil nebo ho používá jiný program",
+            "zůstaly: od hledání se změnily nebo je používá jiný program",
+            "zůstalo: od hledání se změnily nebo je používá jiný program",
+        ])));
+    }
+    if none > 0 {
+        v.push(format!("{} {}.", thousands(none), form(none, [
+            "zůstal: nevejde se do koše, nebo na jeho jednotce koš není",
+            "zůstaly: nevejdou se do koše, nebo na jejich jednotce koš není",
+            "zůstalo: nevejdou se do koše, nebo na jejich jednotce koš není",
+        ])));
+    }
+    // (It cannot come to that as far as fm can tell, but Windows may do it.)
+    if lost > 0 {
+        v.push(format!("{} koš hned vyhodil, protože je plný: {} natrvalo.", files(lost), form(lost, ["je smazaný", "jsou smazané", "jsou smazané"])));
+    }
+    (v.join(" "), left + none + lost == 0)
+}
+
 // ---- the search (on a worker) ------------------------------------------------------------------------
 
 /// How far the search is.
@@ -174,12 +308,21 @@ struct Sofar {
     error: Option<i32>,
     /// The worker has nothing more to say.
     over: bool,
+    /// Counts what it says; for a while it has said nothing.
+    steps: u64,
+    silent: bool,
+    /// The way to the window, which is there once it has looked at the last news.
+    way: Option<Reply<()>>,
+    /// The search has ended, or was stopped.
+    end: Option<Found>,
 }
 
 #[derive(Default)]
 struct Shared {
     token: CancelToken,
     now: Mutex<Sofar>,
+    /// `over`, or the token was cancelled.
+    news: Condvar,
     /// Called with each step of the worker, on its thread.
     #[cfg(test)]
     hook: Mutex<Option<Box<dyn FnMut(&Sofar, &CancelToken) + Send>>>,
@@ -194,8 +337,24 @@ impl Shared {
         self.token.is_cancelled()
     }
 
+    fn stop(&self) {
+        let _now = self.now();
+        self.token.cancel();
+        self.news.notify_all();
+    }
+
+    /// A drive that does not answer somebody else refuses everything for a while: it is waited for.
+    fn wait_for(&self, p: &Path) {
+        while fsys::hung(p) && !self.stopped() {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     fn say(&self, change: impl FnOnce(&mut Sofar)) {
-        change(&mut self.now());
+        let mut n = self.now();
+        n.steps += 1;
+        change(&mut n);
+        drop(n);
         #[cfg(test)]
         if let Some(h) = &mut *self.hook.lock().unwrap() {
             h(&self.now(), &self.token);
@@ -240,6 +399,10 @@ fn walk(root: &Path, hidden: bool, s: &Shared) -> Vec<Entry> {
     while let Some(dir) = queue.pop_front() {
         if s.stopped() {
             return Vec::new();
+        }
+        s.say(|_| ());
+        if !dirs.is_empty() {
+            s.wait_for(&dir);
         }
         let list = match fsys::list_dir(&dir, hidden) {
             Ok(v) => v,
@@ -297,6 +460,7 @@ fn samples(files: Vec<Entry>, s: &Shared) -> Vec<Vec<Entry>> {
             if s.stopped() {
                 return;
             }
+            s.wait_for(e.full.as_deref().unwrap_or(Path::new("")));
             match look(e).and_then(|o| Ok(content::sample(&o)?)) {
                 Ok(key) => alike.lock().unwrap().entry((e.size, key)).or_default().push(i),
                 Err(why) => s.refused(&why),
@@ -371,6 +535,7 @@ fn sort_out(group: Vec<Entry>, s: &Shared, before: u64) {
     let mut kinds: Vec<Kind> = Vec::new();
     'files: for (n, e) in group.into_iter().enumerate() {
         let from = before + e.size * (n as u64).saturating_sub(1);
+        s.wait_for(e.full.as_deref().unwrap_or(Path::new("")));
         let o = match look(&e) {
             Ok(o) => o,
             Err(why) => {
@@ -422,6 +587,858 @@ fn sort_out(group: Vec<Entry>, s: &Shared, before: u64) {
         }
         kinds.push(Kind { open: o, files: vec![twin], at: None });
     }
+}
+
+// ---- what a tab knows ----------------------------------------------------------------------------------
+
+/// Groups on show at most; the next ones come up as these go.
+const MOST: usize = 1000;
+/// The window hears of the search this often.
+const EVERY: Duration = Duration::from_secs(1);
+/// A search that got no further for this long: the bar says that the disk does not answer.
+const SILENT: Duration = Duration::from_secs(5);
+
+/// A tab's duplicates. Empty in every other place.
+#[derive(Default)]
+pub struct State {
+    job: Option<Job>,
+    found: Option<Found>,
+    /// Its drive is being removed: another one may come under the same letter.
+    leaves: bool,
+    /// Files ticked or unticked a moment ago, for screen readers.
+    turned: Vec<PathBuf>,
+}
+
+impl Drop for State {
+    /// The tab went elsewhere or was closed: what it had is kept for the way back.
+    fn drop(&mut self) {
+        if let Some(f) = self.found.take().filter(|f| f.error.is_none() && !self.leaves) {
+            let _ = LAST.try_with(|l| l.replace(Some(f)));
+        }
+    }
+}
+
+thread_local! {
+    /// The last result no tab shows, with its ticks.
+    static LAST: RefCell<Option<Found>> = const { RefCell::new(None) };
+}
+
+/// The search under way. Dropped (left, closed, searched again), it ends.
+struct Job {
+    s: Arc<Shared>,
+    /// The window its news goes to; the tab may have moved to another one.
+    hwnd: isize,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.s.stop();
+    }
+}
+
+/// How a search ended, and what the user did with it since.
+#[derive(Clone, Default)]
+struct Found {
+    root: PathBuf,
+    /// Also those with one file left, or none: Ctrl+Z may bring the others back.
+    classes: Vec<Class>,
+    ticks: HashSet<PathBuf>,
+    downloads: Vec<PathBuf>,
+    online: usize,
+    unread: usize,
+    /// The user stopped it here: "14,2 z 86 GB", or nothing when it had not begun to compare.
+    stopped: Option<String>,
+    /// The folder did not open (a Windows error).
+    error: Option<i32>,
+    /// Something may have happened to the files: they are looked for again before they are shown.
+    due: bool,
+    /// Added up by `count`: groups, what they can free, ticked files on show and their size.
+    groups: usize,
+    saving: u64,
+    ticked: (usize, u64),
+}
+
+impl Found {
+    fn shown(&self) -> impl Iterator<Item = &Class> {
+        self.classes.iter().filter(|c| c.shows()).take(MOST)
+    }
+
+    fn count(&mut self) {
+        (self.groups, self.saving) = self.classes.iter().filter(|c| c.shows()).fold((0, 0), |(n, b), c| (n + 1, b + c.saving()));
+        let ticked = self.shown().flat_map(|c| c.there()).filter(|f| self.ticks.contains(f.path()));
+        self.ticked = ticked.fold((0, 0), |(n, b), f| (n + 1, b + f.facts.size));
+    }
+
+    /// Ticks or unticks what is `wanted` of the groups on show. False: a last copy was refused.
+    fn set(&mut self, wanted: &dyn Fn(&Class, &Twin) -> bool, on: bool) -> bool {
+        let mut all = true;
+        for c in self.classes.iter().filter(|c| c.shows()).take(MOST) {
+            all &= set_ticks(c, &mut self.ticks, &|f| wanted(c, f), on);
+        }
+        self.count();
+        all
+    }
+
+    /// Something more of these can be ticked.
+    fn free(&self, wanted: &HashSet<PathBuf>) -> bool {
+        let open = |f: &&Twin| !self.ticks.contains(f.path());
+        self.shown().any(|c| c.there().filter(open).nth(1).is_some() && c.there().filter(open).any(|f| wanted.contains(f.path())))
+    }
+
+    /// "128 skupin, lze uvolnit 3,2 GB".
+    fn summary(&self) -> String {
+        let n = match self.groups {
+            0 => return "Žádné duplicity".into(),
+            n if n > MOST => format!("Zobrazeno {} z {} skupin", thousands(MOST), thousands(n)),
+            n => format!("{} {}", thousands(n), form(n, ["skupina", "skupiny", "skupin"])),
+        };
+        format!("{n}, lze uvolnit {}", fsys::format_size(self.saving))
+    }
+
+    /// "Zastaveno. Porovnáno 14,2 z 86 GB."
+    fn halt(&self) -> Option<String> {
+        self.stopped.as_ref().map(|s| if s.is_empty() { "Zastaveno.".into() } else { format!("Zastaveno. Porovnáno {s}.") })
+    }
+}
+
+fn root_of(t: &Tab) -> Option<&Path> {
+    if let Loc::Duplicates(root) = &t.loc { Some(root) } else { None }
+}
+
+/// The group of row `i`.
+fn class_of(t: &Tab, i: usize) -> Option<&Class> {
+    root_of(t)?;
+    let p = t.entries.get(i)?.full.as_ref()?;
+    let c = t.dups.found.as_ref()?.shown().nth(*t.given.of.get(p)?)?;
+    c.files.iter().any(|f| f.path() == p).then_some(c)
+}
+
+/// Why the file of row `i` is the one to keep; empty for the others.
+pub fn advice(t: &Tab, i: usize) -> &'static str {
+    let first = class_of(t, i).filter(|c| c.there().next().map(Twin::path) == t.entries[i].full.as_deref());
+    first.map_or("", |c| c.why)
+}
+
+/// `x` is on that text of row `i`.
+pub fn on_advice(app: &App, i: usize, x: f32) -> bool {
+    !advice(app.tab(), i).is_empty() && crate::columns::rects(app).iter().any(|(c, cx, w)| *c == SortKey::Advice && x >= *cx && x < cx + w)
+}
+
+/// Whether row `i` is ticked; None in every other place.
+pub fn ticked(t: &Tab, i: usize) -> Option<bool> {
+    class_of(t, i)?;
+    Some(t.dups.found.as_ref()?.ticks.contains(t.entries[i].full.as_ref()?))
+}
+
+// ---- the search and the window ---------------------------------------------------------------------------
+
+/// `App::reload` of the duplicates. True: the rows are in `Tab::pending_list`. False: they are on
+/// their way.
+pub fn list(app: &mut App, select: Option<&str>) -> bool {
+    let (Some(root), Some(key)) = (root_of(app.tab()).map(Path::to_path_buf), crate::app::list_key(&app.tab().loc)) else { return true };
+    rehook(app);
+    if app.tab().dups.job.is_none() {
+        if app.tab().dups.found.is_none() {
+            let f = remembered(app, &root);
+            app.tab_mut().dups.found = f;
+        }
+        if app.tab().dups.found.is_some() {
+            check(app);
+            let t = app.tab_mut();
+            let rows = match t.dups.found.as_ref().and_then(|f| f.error) {
+                Some(c) => Err(std::io::Error::from_raw_os_error(c)),
+                None => Ok(rows(t)),
+            };
+            t.pending_list = Some((key, rows));
+            return true;
+        }
+    }
+    app.mark_dir_loading(&key, select);
+    // Without a window yet: listed again once there is one.
+    let early = app.hwnd.is_invalid() && !app.offscreen && !crate::win::hub().is_invalid();
+    if app.tab().dups.job.is_none() && !early {
+        start(app);
+    }
+    false
+}
+
+/// What was found there before: the user came back, or opened the same in another tab.
+fn remembered(app: &App, root: &Path) -> Option<Found> {
+    let last = LAST.with(|l| l.borrow_mut().take_if(|f| f.root == root));
+    let other = || app.tabs.iter().filter_map(|t| t.dups.found.as_ref()).find(|f| f.root == root).cloned();
+    last.or_else(other).map(|f| Found { due: true, ..f })
+}
+
+/// The rows, group by group, with the suggested copy first; their groups go to `Tab::given`.
+fn rows(t: &mut Tab) -> Vec<Entry> {
+    let Some(f) = &t.dups.found else { return Vec::new() };
+    let mut given = Given::default();
+    let mut names: HashMap<String, usize> = HashMap::new();
+    let mut rows: Vec<(bool, Entry)> = Vec::new();
+    for (k, c) in f.shown().enumerate() {
+        for (i, file) in c.there().enumerate() {
+            if i == 0 {
+                let label = format!("{}, {}", file.e.name, fsys::format_size(c.size()));
+                let n = names.entry(label.clone()).and_modify(|n| *n += 1).or_insert(1);
+                given.labels.push(if *n > 1 { format!("{label} ({n})") } else { label });
+            }
+            given.of.insert(file.path().to_path_buf(), k);
+            rows.push((i == 0, file.e.clone()));
+        }
+    }
+    // Only this place knows these two; the other columns are sorted as in any list.
+    match (t.ranked(), t.sort) {
+        (false, SortKey::Ticked) => rows.sort_by_key(|r| r.1.full.as_ref().is_some_and(|p| f.ticks.contains(p)) != t.asc),
+        (false, SortKey::Advice) => rows.sort_by_key(|r| r.0 != t.asc),
+        _ => {}
+    }
+    t.given = given;
+    rows.into_iter().map(|r| r.1).collect()
+}
+
+fn start(app: &mut App) {
+    let Some(root) = root_of(app.tab()).map(Path::to_path_buf) else { return };
+    let (id, hwnd, hidden) = (app.tab().id, app.hwnd.0 as isize, app.prefs.show_hidden);
+    let (s, downloads) = (Arc::<Shared>::default(), crate::viewstore::downloads());
+    // Tests and offscreen renders have no message loop: bg::run searches at once.
+    if !app.offscreen && !crate::win::hub().is_invalid() {
+        s.now().way = Some(way(app, id, &s));
+    }
+    app.tab_mut().dups.job = Some(Job { s: s.clone(), hwnd });
+    let worker = s.clone();
+    crate::bg::run(app, move || run(root, hidden, downloads, &worker), move |app, ()| arrived(app, id, &s));
+}
+
+fn way(app: &App, id: u64, s: &Arc<Shared>) -> Reply<()> {
+    let s = s.clone();
+    crate::bg::reply(app, move |app, ()| arrived(app, id, &s))
+}
+
+/// The tab came from another window: its news comes here from now on.
+fn rehook(app: &mut App) {
+    let (here, id) = (app.hwnd.0 as isize, app.tab().id);
+    let Some(j) = app.tab_mut().dups.job.as_mut().filter(|j| j.hwnd != here) else { return };
+    j.hwnd = here;
+    let s = j.s.clone();
+    let w = way(app, id, &s);
+    let mut n = s.now();
+    if n.end.is_some() { w.send(()) } else { n.way = Some(w) }
+}
+
+/// Searches, on a thread of its own: what reads from a disk that does not answer cannot be stopped,
+/// and the one that waits here then goes on without it. Sends news once in a while and the result.
+fn run(root: PathBuf, hidden: bool, downloads: Vec<PathBuf>, s: &Arc<Shared>) {
+    let (dir, worker) = (root.clone(), s.clone());
+    std::thread::spawn(move || {
+        if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| search(&dir, hidden, &worker))) {
+            crate::prefs::log(&format!("panic in the search for duplicates: {}", crate::win::panic_text(&e)));
+        }
+        worker.say(|n| n.over = true);
+        worker.news.notify_all();
+    });
+    let mut n = s.now();
+    let mut heard = (n.steps, Instant::now());
+    while !n.over && !s.stopped() {
+        n = s.news.wait_timeout(n, EVERY).unwrap_or_else(|e| e.into_inner()).0;
+        if n.steps != heard.0 {
+            heard = (n.steps, Instant::now());
+        }
+        n.silent = heard.1.elapsed() >= SILENT;
+        if let Some(w) = n.way.take() {
+            w.send(());
+        }
+    }
+    let stopped = match n.at {
+        _ if !s.stopped() => None,
+        At::Bytes { done, of } if done == of => None,
+        At::Bytes { done, of } => Some(amount(done, of)),
+        _ => Some(String::new()),
+    };
+    let mut f = Found { root, online: n.online, unread: n.unread, stopped, error: n.error, ..Default::default() };
+    let found = std::mem::take(&mut n.found);
+    drop(n);
+    f.classes = classes(found, &downloads);
+    f.downloads = downloads;
+    f.count();
+    let mut n = s.now();
+    n.end = Some(f);
+    if let Some(w) = n.way.take() {
+        w.send(());
+    }
+}
+
+/// The search has said something.
+fn arrived(app: &mut App, id: u64, s: &Arc<Shared>) {
+    let mine = |t: &Tab| t.id == id && t.dups.job.as_ref().is_some_and(|j| Arc::ptr_eq(&j.s, s));
+    if !app.tabs.iter().any(mine) {
+        return;
+    }
+    let next = way(app, id, s);
+    let mut n = s.now();
+    let Some(f) = n.end.take() else {
+        n.way = Some(next);
+        drop(n);
+        return app.invalidate();
+    };
+    drop(n);
+    let words = f.stopped.as_ref().map_or_else(|| ended(&f), |_| f.halt().unwrap_or_default());
+    let quiet = f.stopped.is_some() || f.error.is_some();
+    if let Some(t) = app.tabs.iter_mut().find(|t| mine(t)) {
+        (t.dups.job, t.dups.found, t.stale) = (None, Some(f), true);
+    }
+    let mut here = false;
+    crate::panes::each_shown(app, |app| {
+        if app.tab().id == id {
+            here = true;
+            show(app);
+        }
+    });
+    // (A note is said too.)
+    if !here && !quiet { app.note(&words) } else { crate::uia::say(app.hwnd, &words) }
+}
+
+/// Said at the end: "Duplicity ve složce „Fotky“: 128 skupin, lze uvolnit 3,2 GB."
+fn ended(f: &Found) -> String {
+    let at = if f.root.parent().is_none() { "na jednotce" } else { "ve složce" };
+    let name = fsys::display_name(&f.root);
+    match f.groups {
+        0 => format!("Duplicity {at} „{name}“: žádné."),
+        _ => format!("Duplicity {at} „{name}“: {}.", f.summary()),
+    }
+}
+
+fn show(app: &mut App) {
+    app.reload(None);
+    app.picked_sum.take();
+    app.invalidate();
+}
+
+/// F5: searches again, and what was ticked is forgotten.
+pub fn ask_again(app: &mut App) {
+    let Some(root) = root_of(app.tab()).map(Path::to_path_buf) else { return };
+    fsys::retry(&root);
+    LAST.with(|l| l.borrow_mut().take_if(|f| f.root == root));
+    let t = app.tab_mut();
+    (t.dups.job, t.dups.found, t.loaded_dir) = (None, None, None);
+}
+
+/// The drive is about to be removed: the search on it ends with what it has found.
+pub fn leave_drive(t: &mut Tab, root: &str) {
+    if root_of(t).and_then(fsys::root_key).as_deref() == Some(root) {
+        t.dups.leaves = true;
+        t.dups.job.iter().for_each(|j| j.s.stop());
+    }
+}
+
+/// Forgets what was found on a drive that goes away.
+pub fn forget_drive(root: &str) {
+    LAST.with(|l| l.borrow_mut().take_if(|f| fsys::root_key(&f.root).as_deref() == Some(root)));
+}
+
+// ---- what became of the files ------------------------------------------------------------------------------
+
+/// A file operation of fm's ended: every list looks for its files, those not on screen when they are
+/// shown again.
+pub fn after_operation(app: &mut App) {
+    app.tabs.iter_mut().filter_map(|t| t.dups.found.as_mut()).for_each(|f| f.due = true);
+    crate::panes::each_shown(app, |app| {
+        if root_of(app.tab()).is_some() {
+            check(app);
+        }
+    });
+}
+
+/// Looks for the files of the list, where that is due.
+fn check(app: &mut App) {
+    let id = app.tab().id;
+    let Some(f) = app.tab_mut().dups.found.as_mut().filter(|f| std::mem::take(&mut f.due)) else { return };
+    let files: Vec<(PathBuf, u64, u64)> = f.classes.iter().flat_map(|c| &c.files).map(|f| (f.path().to_path_buf(), f.facts.size, f.facts.written)).collect();
+    let root = f.root.clone();
+    let work = move || {
+        // A drive that is out or does not answer says nothing about its files.
+        if fsys::Ways::default().blocked(&root).is_some() {
+            return HashMap::new();
+        }
+        let same = |p: &Path, size: u64, written: u64| match std::fs::symlink_metadata(p) {
+            Ok(m) => Some(m.is_file() && (m.file_size(), m.last_write_time()) == (size, written)),
+            Err(e) => (e.kind() == std::io::ErrorKind::NotFound).then_some(false),
+        };
+        files.into_iter().filter_map(|(p, size, written)| same(&p, size, written).map(|s| (p, s))).collect::<HashMap<_, _>>()
+    };
+    crate::bg::run(app, work, move |app, now| settle(app, id, &now));
+}
+
+/// `now`: which files are there as they were. Groups with one left go, and come back with the others.
+fn settle(app: &mut App, id: u64, now: &HashMap<PathBuf, bool>) {
+    let Some(t) = app.tabs.iter_mut().find(|t| t.id == id) else { return };
+    let Some(f) = &mut t.dups.found else { return };
+    let mut any = false;
+    for c in &mut f.classes {
+        let mut news = false;
+        for file in &mut c.files {
+            let Some(there) = now.get(file.path()).copied().filter(|there| *there == file.gone) else { continue };
+            file.gone = !there;
+            if there {
+                // The way through the Bin is a change too, and what else has happened nobody knows.
+                file.facts.changed = None;
+            }
+            news = true;
+        }
+        if news {
+            keep_one(c, &mut f.ticks);
+            c.arrange(&f.downloads);
+        }
+        any |= news;
+    }
+    if !any {
+        return;
+    }
+    f.count();
+    t.stale = true;
+    crate::panes::each_shown(app, |app| {
+        if app.tab().id == id {
+            show(app);
+        }
+    });
+}
+
+// ---- ticking -----------------------------------------------------------------------------------------------
+
+const LAST_ONE: &str = "Aspoň jedna kopie musí zůstat.";
+
+/// Whether `x` is in the column with the boxes: a press there ticks and leaves the selection alone.
+pub fn box_at(app: &App, i: usize, x: f32) -> bool {
+    ticked(app.tab(), i).is_some() && crate::columns::rects(app).iter().any(|(c, cx, w)| *c == SortKey::Ticked && x >= *cx && x < cx + w)
+}
+
+/// A press on row `i`. True: it was on the box and is dealt with.
+pub fn press(app: &mut App, i: usize, x: f32) -> bool {
+    let on = box_at(app, i, x);
+    if on {
+        app.focus = crate::app::Focus::Content;
+        turn(app, &[i]);
+    }
+    on
+}
+
+fn paths_of(t: &Tab, rows: &[usize]) -> HashSet<PathBuf> {
+    rows.iter().filter_map(|&i| t.entries.get(i)?.full.clone()).collect()
+}
+
+/// Ticks these rows, as many as can be; when none can, unticks them.
+pub fn turn(app: &mut App, rows: &[usize]) {
+    let of = paths_of(app.tab(), rows);
+    let d = &mut app.tab_mut().dups;
+    let Some(f) = &mut d.found else { return };
+    let before = f.ticks.clone();
+    let on = f.free(&of) || !of.iter().any(|p| before.contains(p));
+    let all = f.set(&|_, file| of.contains(file.path()), on);
+    // Of many at once a reader would talk for minutes.
+    d.turned = f.ticks.symmetric_difference(&before).take(10).cloned().collect();
+    if !all {
+        app.note(LAST_ONE);
+    }
+    app.invalidate();
+}
+
+/// The rows ticked (true) or unticked since this was asked.
+pub fn turned(app: &mut App) -> Vec<(usize, bool)> {
+    let files = std::mem::take(&mut app.tab_mut().dups.turned);
+    let t = app.tab();
+    files.iter().filter_map(|p| t.entries.iter().position(|e| e.full.as_ref() == Some(p))).filter_map(|i| Some((i, ticked(t, i)?))).collect()
+}
+
+/// For screen readers, before what is said of any file: "označeno do koše, C:\Zálohy, ".
+pub fn describe(t: &Tab, i: usize) -> String {
+    let Some(on) = ticked(t, i) else { return String::new() };
+    let what = if on { "označeno do koše" } else { advice(t, i) };
+    let at = crate::columns::location(&t.entries[i]);
+    if what.is_empty() { format!("{at}, ") } else { format!("{what}, {at}, ") }
+}
+
+/// Insert: the selected rows, then on to the next one.
+pub fn insert(app: &mut App) {
+    let sel = &app.tab().sel;
+    let rows = if sel.count() > 0 { sel.indices() } else { sel.focus.into_iter().collect() };
+    let Some(&last) = rows.last() else { return };
+    turn(app, &rows);
+    if last + 1 < app.tab().entries.len()
+        && let Some(i) = app.geo().open_item(last + 1, true)
+    {
+        app.tab_mut().sel.select_only(i);
+        app.reveal_focus();
+    }
+}
+
+/// "Označit navržené" and "Zrušit označení".
+pub fn mark(app: &mut App) {
+    let Some(f) = &mut app.tab_mut().dups.found else { return };
+    if f.ticked.0 > 0 {
+        f.ticks.clear();
+        f.count();
+    } else {
+        f.set(&|c, file| c.there().next().is_some_and(|first| first.path() != file.path()), true);
+    }
+    app.invalidate();
+}
+
+/// All copies from `dir` and below.
+fn mark_folder(app: &mut App, dir: &Path) {
+    let Some(f) = &mut app.tab_mut().dups.found else { return };
+    let before = f.ticked.0;
+    f.set(&|_, file| under(file.path(), dir), true);
+    let text = match f.ticked.0 - before {
+        0 => LAST_ONE.into(),
+        n => format!("{} {}.", form(n, ["Označen", "Označeny", "Označeno"]), files(n)),
+    };
+    app.note(&text);
+    app.invalidate();
+}
+
+/// The button "Přesunout do koše" and the Delete key: what is ticked goes, after a question. The only
+/// way out of here for a file.
+pub fn discard(app: &mut App) {
+    let parts = app.tab().dups.found.as_ref().map_or_else(Vec::new, |f| parts(f.shown(), &f.ticks));
+    let paths: Vec<PathBuf> = parts.iter().flat_map(|p| &p.go).map(|f| f.path().to_path_buf()).collect();
+    if paths.is_empty() {
+        return app.fail("Nejdřív označte, co se má přesunout do koše (Insert).");
+    }
+    if !crate::win::confirm(app, &question(&parts)) {
+        return;
+    }
+    let asked = paths.len();
+    let what = match &paths[..] {
+        [p] => format!("přesun do koše „{}“", ops::name(p)),
+        _ => format!("přesun do koše {}", files(asked)),
+    };
+    let plan = progress::Plan { kind: Some(ops::Kind::Recycle), sources: paths, target: None };
+    let after = move |app: Option<&mut App>, r: &Report| {
+        // (Of a cancelled one is said already how far it came.)
+        let Some(app) = app.filter(|_| !r.cancelled) else { return };
+        let (text, whole) = told(asked, r);
+        if whole { app.note(&text) } else { app.fail(&text) }
+    };
+    crate::undo::run_plan(app.hwnd, what, plan, move |h| to_bin(h, &parts), Box::new(after));
+}
+
+/// Right-click on rows. No menu of Windows here: it can delete and move.
+pub fn item_menu(app: &mut App, pt: POINT) {
+    const OPEN: u32 = 1;
+    const REVEAL: u32 = 2;
+    const LOOK: u32 = 3;
+    const TICK: u32 = 4;
+    const FOLDER: u32 = 5;
+    const COPY: u32 = 6;
+    const PATH: u32 = 7;
+    const PROPS: u32 = 8;
+    let rows = app.tab().sel.indices();
+    let of = paths_of(app.tab(), &rows);
+    let Some(f) = app.tab().dups.found.as_ref().filter(|_| !of.is_empty()) else { return };
+    let on = f.free(&of) || !of.iter().any(|p| f.ticks.contains(p));
+    let dir = of.iter().next().filter(|_| of.len() == 1).and_then(|p| p.parent()).map(Path::to_path_buf);
+    let cmd = unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        append(m, OPEN, "Otevřít\tEnter", false, true);
+        let _ = SetMenuDefaultItem(m, OPEN, 0);
+        if dir.is_some() {
+            append(m, REVEAL, "Otevřít umístění souboru", false, true);
+        }
+        append(m, LOOK, "Rychlý náhled\tMezerník", false, true);
+        sep(m);
+        append(m, TICK, if on { "Označit do koše\tInsert" } else { "Zrušit označení\tInsert" }, false, true);
+        if let Some(d) = &dir {
+            append(m, FOLDER, &format!("Označit kopie ze složky „{}“", fsys::display_name(d).replace('&', "&&")), false, true);
+        }
+        sep(m);
+        append(m, COPY, "Kopírovat\tCtrl+C", false, true);
+        append(m, PATH, "Kopírovat cestu\tCtrl+Shift+C", false, true);
+        sep(m);
+        append(m, PROPS, "Vlastnosti\tAlt+Enter", false, true);
+        let cmd = track(app, m, pt);
+        let _ = DestroyMenu(m);
+        cmd
+    };
+    match cmd {
+        OPEN => app.open_selection(),
+        REVEAL => crate::shell::run_command(app, crate::shell::cmd::REVEAL),
+        LOOK => crate::quicklook::toggle(app),
+        TICK => turn(app, &rows),
+        FOLDER => {
+            if let Some(d) = dir {
+                mark_folder(app, &d);
+            }
+        }
+        COPY => crate::shell::verb_on_selection(app, "copy"),
+        PATH => crate::shell::copy_path(app),
+        PROPS => crate::shell::properties(app),
+        _ => {}
+    }
+}
+
+// ---- words -------------------------------------------------------------------------------------------------
+
+/// "14,2 z 86 GB": both in the unit of the whole.
+fn amount(done: u64, of: u64) -> String {
+    let (unit, by) = match of {
+        ..0x400 => ("B", 0),
+        ..0x10_0000 => ("kB", 10),
+        ..0x4000_0000 => ("MB", 20),
+        ..0x100_0000_0000 => ("GB", 30),
+        _ => ("TB", 40),
+    };
+    let text = |n: u64| format!("{:.1}", n as f64 / (1u64 << by) as f64);
+    let whole = |s: String| s.strip_suffix(".0").map(str::to_string).unwrap_or(s);
+    // With its zero, or the text would jump about; at the ends it is the same word as the whole.
+    let part = if done == 0 || done == of || by == 0 { whole(text(done)) } else { text(done) };
+    format!("{} z {}\u{a0}{unit}", fsys::decimal(part), fsys::decimal(whole(text(of))))
+}
+
+fn going_on(n: &Sofar) -> String {
+    match n.at {
+        _ if n.silent => "Disk teď neodpovídá, čeká se na něj…".into(),
+        At::Names => "Hledají se soubory stejné velikosti…".into(),
+        At::Starts { done, of } => format!("Porovnávají se začátky: {} z {}", thousands(done), thousands(of)),
+        At::Bytes { done, of } => format!("Porovnává se obsah: {}", amount(done, of)),
+    }
+}
+
+/// What the right end of the bar says, the first that fits.
+fn words(t: &Tab) -> Vec<String> {
+    match (&t.dups.job, &t.dups.found) {
+        (Some(j), _) => vec![going_on(&j.s.now())],
+        (None, Some(f)) => match f.halt() {
+            Some(s) => vec![format!("{s} {}", f.summary()), s],
+            None => vec![f.summary()],
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// The status bar without a selection.
+pub fn status(t: &Tab) -> String {
+    let Some(mut s) = words(t).into_iter().next().filter(|_| t.error.is_none()) else { return String::new() };
+    if let Some(f) = t.dups.found.as_ref().filter(|_| t.dups.job.is_none()) {
+        for (what, n) in [("jen online", f.online), ("nepřečteno", f.unread)] {
+            if n > 0 {
+                s += &format!(", {what}: {}", thousands(n));
+            }
+        }
+    }
+    s
+}
+
+/// What the empty list says: (title, hint).
+pub fn empty(t: &Tab) -> (&'static str, String) {
+    let halt = t.dups.found.as_ref().and_then(Found::halt);
+    match (root_of(t), t.dups.found.as_ref().and_then(|f| f.stopped.as_deref())) {
+        (_, Some("")) => ("Hledání je zastavené", "Znovu ho spustíte klávesou F5.".into()),
+        (_, Some(_)) => ("Žádné duplicity", halt.unwrap_or_default()),
+        (Some(r), None) if r.parent().is_none() => ("Žádné duplicity", "Soubory od 1 MB, bez složek Windows a programů.".into()),
+        _ => ("Žádné duplicity", "Soubory ve složce a jejích podsložkách, bez prázdných.".into()),
+    }
+}
+
+// ---- the bar above the list ------------------------------------------------------------------------------------
+
+const MARK: [&str; 2] = ["Označit navržené", "Zrušit označení"];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Act {
+    Stop,
+    Mark,
+    Bin,
+}
+
+/// The buttons, and which can be pressed.
+fn acts(t: &Tab) -> Vec<(Act, String, bool)> {
+    match (&t.dups.job, &t.dups.found) {
+        (Some(_), _) => vec![(Act::Stop, "Zastavit".into(), true)],
+        (None, Some(f)) if f.groups > 0 => {
+            let (n, size) = f.ticked;
+            let bin = if n == 0 { "Přesunout do koše".into() } else { format!("Přesunout do koše ({}, {})", thousands(n), fsys::format_size(size)) };
+            vec![(Act::Mark, MARK[(n > 0) as usize].into(), true), (Act::Bin, bin, n > 0)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// There is something in the bar.
+pub fn bar(t: &Tab) -> bool {
+    !acts(t).is_empty()
+}
+
+/// Those that fit, as they were drawn last: when there is no room for all, the last one stays.
+fn fitting(app: &App) -> Vec<(Act, String, bool)> {
+    let mut v = acts(app.tab());
+    v.drain(..v.len().saturating_sub(app.scope_rects.borrow().len()));
+    v
+}
+
+/// The bar has no room for this one: the ⋯ menu offers it.
+pub fn folded(app: &App) -> Option<String> {
+    let v = acts(app.tab());
+    (crate::placebar::above(app) == Some(crate::placebar::Above::Duplicates) && app.scope_rects.borrow().len() < v.len()).then(|| v[0].1.clone())
+}
+
+pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
+    let mut v = acts(app.tab());
+    // "Označit navržené" is as wide as what it turns into, so the next button stays where it is.
+    let width = |c: &Canvas, a: &(Act, String, bool)| if a.0 == Act::Mark { MARK.iter().map(|s| c.measure(s, Font::Small)).fold(0.0, f32::max) } else { c.measure(&a.1, Font::Small) } + 24.0;
+    let all: f32 = v.iter().map(|a| width(c, a) + 8.0).sum::<f32>() - 8.0;
+    if all + 32.0 > bar.w && v.len() > 1 {
+        v.remove(0);
+    }
+    let edge = if v.first().is_some_and(|a| width(c, a) + 32.0 > bar.w) { 8.0 } else { 16.0 };
+    let mut rects = Vec::new();
+    let mut x = bar.x + edge;
+    for (k, a) in v.iter().enumerate() {
+        let r = Rect::new(x, bar.cy() - 12.0, width(c, a).min(bar.r() - edge - x), 24.0);
+        crate::placebar::draw_button(app, c, t, crate::app::Hit::Scope(k), r, &a.1, a.2);
+        x = r.r() + 8.0;
+        rects.push(r);
+    }
+    let room = Rect::new(x + 8.0, bar.y, bar.r() - 16.0 - x - 8.0, bar.h);
+    // Whole or not at all; the status bar says it too.
+    if let Some(s) = words(app.tab()).iter().find(|s| c.measure(s, Font::Caption) + 1.0 <= room.w) {
+        c.text(s, room, Font::Caption, t.ink3, Align::End);
+    }
+    *app.scope_rects.borrow_mut() = rects;
+    c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
+}
+
+/// The buttons for screen readers: name and whether it can be used.
+pub fn labels(app: &App) -> Vec<(String, bool)> {
+    fitting(app).into_iter().map(|a| (a.1, a.2)).collect()
+}
+
+pub fn click(app: &mut App, k: usize) {
+    match fitting(app).get(k) {
+        Some((Act::Stop, ..)) => stop(app),
+        Some((Act::Mark, ..)) => mark(app),
+        Some((Act::Bin, _, true)) => discard(app),
+        _ => {}
+    }
+}
+
+/// "Zastavit": what is proven stays. The result comes at once, also from a disk that does not answer.
+fn stop(app: &mut App) {
+    if let Some(j) = &app.tab().dups.job {
+        j.s.stop();
+    }
+}
+
+/// The box in the column "Do koše".
+pub fn tick_box(c: &mut Canvas, t: &Theme, cell: Rect, on: bool, ink: Color, ground: Color, picked: bool) {
+    let r = Rect::new(cell.x + 8.0, cell.cy() - 8.0, 16.0, 16.0).snap(c.scale);
+    if on {
+        // On a selected row the text's colour is the one that shows.
+        let (fill, mark) = if picked { (ink, ground) } else { (t.accent, t.on_accent) };
+        c.round(r, 4.0, fill);
+        c.icon(crate::phosphor::Ico::Check, crate::phosphor::Weight::Bold, r, 11.0, mark);
+    } else {
+        c.round_stroke(r.inset(0.5, 0.5), 3.5, if picked { ink } else { t.ink3 }, 1.0);
+    }
+}
+
+// ---- getting there --------------------------------------------------------------------------------------------------
+
+/// Whether duplicates can be looked for in `p`: a folder or drive that is there, by path, and not one
+/// of Windows or of programs.
+pub fn offered(app: &App, p: &Path) -> bool {
+    crate::usage::offered(app, p) && !system(p)
+}
+
+pub fn open(app: &mut App, root: PathBuf) {
+    app.go(Loc::Duplicates(root));
+}
+
+/// The ⋯ menu's entry: from the duplicates back to the folder.
+pub fn toggle(app: &mut App) {
+    match root_of(app.tab()).map(Path::to_path_buf) {
+        Some(root) => app.go(Loc::Folder(root)),
+        None => {
+            if let Some(d) = app.tab().loc.dir_shown().map(Path::to_path_buf) {
+                open(app, d);
+            }
+        }
+    }
+}
+
+/// The command palette: the picked folder or drive, else the open one.
+pub fn from_palette(app: &mut App) {
+    let t = app.tab();
+    let one = match t.sel.indices()[..] {
+        [i] if !t.bin_row(i) => t.entries.get(i).filter(|e| e.is_dir && e.attrs & LINK == 0 && e.path_in(&t.dir()).is_absolute()).map(|_| t.path_of(i)),
+        _ => None,
+    };
+    match one.or_else(|| t.loc.dir_shown().map(Path::to_path_buf)) {
+        Some(p) if offered(app, &p) => open(app, p),
+        Some(p) if system(&p) => app.fail("Ve složkách Windows a programů se duplicity nehledají."),
+        _ => app.fail("Nejdřív otevřete nebo vyberte složku nebo jednotku, ve které se má hledat."),
+    }
+}
+
+/// For scripted test windows: what the place shows.
+pub fn dump(app: &App) -> String {
+    let t = app.tab();
+    let mut s = format!("duplicates {:?} | {} | searching {} | bar {:?} folded {:?}\n", t.loc.title(), status(t), t.dups.job.is_some(), labels(app), folded(app));
+    for (i, e) in t.entries.iter().enumerate().take(40) {
+        if let Some(g) = t.groups.iter().find(|g| g.start == i) {
+            s += &format!(" == {} ({}){}\n", g.label, g.len, if g.closed { " folded" } else { "" });
+        }
+        let mark = if t.sel.focus == Some(i) { ">" } else if t.sel.is(i) { "*" } else { " " };
+        s += &format!(" {mark}[{}] {} | {} | {}\n", if ticked(t, i) == Some(true) { "x" } else { " " }, e.shown(true), crate::columns::location(e), advice(t, i));
+    }
+    s
+}
+
+/// `--dups-demo`: fixed files, so that pictures do not change with the disk.
+/// `running|comparing|silent|found|ticked|stopped|many|none|halted`.
+pub fn demo(app: &mut App, stage: &str) {
+    const MB: u64 = 1 << 20;
+    let root = PathBuf::from(if stage == "none" { r"D:\" } else { r"C:\Users\Eva\Fotky" });
+    let twin = |p: &str, size: u64, day: u64| {
+        let written = 133_800_000_000_000_000 + day * 864_000_000_000;
+        Twin { e: Entry { size, sized: true, ..crate::usage::entry(Path::new(p), false, 0x20, written as i64) }, facts: Facts { volume: 1, id: None, size, written, changed: None, links: 1 }, gone: false }
+    };
+    let mut found: Vec<Vec<Twin>> = vec![
+        vec![twin(r"C:\Users\Eva\Fotky\Dovolená 2026\Chorvatsko z lodi.mp4", 1843 * MB, 10), twin(r"C:\Users\Eva\Fotky\Zálohy\Telefon\Chorvatsko z lodi.mp4", 1843 * MB, 40)],
+        vec![twin(r"C:\Users\Eva\Fotky\IMG_2041.jpg", 15 * MB + 200_000, 90), twin(r"C:\Users\Eva\Fotky\IMG_2041 (1).jpg", 15 * MB + 200_000, 91), twin(r"C:\Users\Eva\Downloads\IMG_2041.jpg", 15 * MB + 200_000, 20), twin(r"C:\Users\Eva\Fotky\Zálohy\2026\IMG_2041.jpg", 15 * MB + 200_000, 90)],
+        vec![twin(r"C:\Users\Eva\Fotky\Rodina\Oslava - kopie.png", 8 * MB, 5), twin(r"C:\Users\Eva\Fotky\Rodina\Oslava.png", 8 * MB, 6)],
+        vec![twin(r"C:\Users\Eva\Fotky\Rozpis letu a ubytování v přístavu pro všechny.pdf", 800_000, 5), twin(r"C:\Users\Eva\Fotky\Plán.pdf", 800_000, 5)],
+    ];
+    if stage == "many" {
+        found = (0..8_412).map(|i| (0..20).map(|k| twin(&format!(r"C:\Users\Eva\Fotky\{k}\Foto {i}.jpg"), 9_000 * MB / (i + 1), k)).collect()).collect();
+    } else if stage == "none" || stage == "halted" {
+        found.clear();
+    }
+    let downloads = vec![PathBuf::from(r"C:\Users\Eva\Downloads")];
+    let mut f = Found { root: root.clone(), classes: classes(found, &downloads), downloads, online: 214, unread: 3, ..Default::default() };
+    f.stopped = match stage {
+        "stopped" => Some(amount(15_247_000_000, 86 << 30)),
+        "halted" => Some(String::new()),
+        _ => None,
+    };
+    f.count();
+    let t = app.tab_mut();
+    t.loc = Loc::Duplicates(root);
+    crate::viewstore::enter(t, false);
+    let at = match stage {
+        "running" => Some(At::Starts { done: 3_120, of: 12_400 }),
+        "comparing" | "silent" => Some(At::Bytes { done: 15_247_000_000, of: 86 << 30 }),
+        _ => None,
+    };
+    t.dups = State::default();
+    t.dups.found = at.is_none().then_some(f);
+    if let Some(at) = at {
+        let s = Shared::default();
+        (s.now().at, s.now().silent) = (at, stage == "silent");
+        t.dups.job = Some(Job { s: Arc::new(s), hwnd: app.hwnd.0 as isize });
+    }
+    if stage == "ticked" {
+        mark(app);
+    }
+    app.reload(None);
 }
 
 #[cfg(test)]
@@ -601,6 +1618,177 @@ mod tests {
         for (p, copy) in [("a (1)", true), ("a (2026).txt", false), ("(1).txt", false), ("a(1).txt", false), ("a (x).txt", false), ("Kopie - a.txt", false), ("a - KOPIE", true)] {
             assert_eq!(named_as_copy(Path::new(p)), copy, "{p}");
         }
+    }
+
+    // ---- the door out ----
+
+    /// The files of `d` as the search found them. The door is used on this thread.
+    fn classes_in(d: &Dir) -> Vec<Class> {
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        // The times of files go in steps of the clock: what a test changes later has another one.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let s = Shared::default();
+        search(&d.0, false, &s);
+        classes(std::mem::take(&mut s.now().found), &[])
+    }
+
+    impl Dir {
+        /// What is there, below the folder.
+        fn left(&self) -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(&self.0).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        }
+    }
+
+    /// Ticks the files of these names, whatever `set_ticks` would say to it.
+    fn ticked(d: &Dir, names: &[&str]) -> HashSet<PathBuf> {
+        names.iter().map(|n| d.0.join(n)).collect()
+    }
+
+    fn writer(p: &Path) -> std::fs::File {
+        std::fs::OpenOptions::new().write(true).share_mode(7).open(p).unwrap()
+    }
+
+    /// The end of a test: what it put into the Bin goes from there.
+    struct Bin<'a>(&'a Dir);
+    impl Drop for Bin<'_> {
+        fn drop(&mut self) {
+            crate::undo::empty_bin_of(&self.0.0);
+        }
+    }
+
+    #[test]
+    fn what_is_ticked_goes_into_the_bin_while_a_copy_is_there() {
+        let d = Dir::new("door");
+        let _bin = Bin(&d);
+        (1..=3).for_each(|i| drop(d.file(&format!("a{i}"), b"first")));
+        (1..=3).for_each(|i| drop(d.file(&format!("b{i}"), b"the second")));
+        (1..=2).for_each(|i| drop(d.file(&format!("c{i}"), b"the third one")));
+        let c = classes_in(&d);
+        assert_eq!(c.len(), 3);
+        // Of the last one nothing is ticked.
+        let p = parts(&c, &ticked(&d, &["a1", "a3", "b2"]));
+        assert_eq!((p.len(), question(&p)), (2, "Přesunout do koše 3 soubory (20 bajtů)? Od každého zůstane aspoň jedna kopie.".into()));
+        let r = to_bin(HWND::default(), &p);
+        assert_eq!(told(3, &r), ("Přesunuty do koše 3 soubory.".into(), true), "{r:?}");
+        assert_eq!(d.left(), ["a2", "b1", "b3", "c1", "c2"]);
+    }
+
+    /// The copy that is to stay is no longer what the ticked ones were compared with: another
+    /// one that is not ticked does for it, and where there is none, nothing goes.
+    #[test]
+    fn nothing_goes_without_a_copy_that_is_still_the_same() {
+        for how in ["changed", "gone", "written to", "changed and set back"] {
+            let d = Dir::new(&format!("keep-{how}"));
+            let _bin = Bin(&d);
+            for n in ["a1", "a2", "a3", "b1", "b2", "b3"] {
+                d.file(n, if n.starts_with('a') { b"first" } else { b"the second" });
+            }
+            let c = classes_in(&d);
+            let mut open = Vec::new();
+            for n in ["a1", "b1"] {
+                let p = d.0.join(n);
+                let was = std::fs::metadata(&p).unwrap().modified().unwrap();
+                match how {
+                    "gone" => std::fs::remove_file(&p).unwrap(),
+                    "written to" => open.push(writer(&p)),
+                    _ => {
+                        std::fs::write(&p, if n == "a1" { &b"FIRST"[..] } else { b"THE SECOND" }).unwrap();
+                        if how == "changed and set back" {
+                            writer(&p).set_modified(was).unwrap();
+                        }
+                    }
+                }
+            }
+            // Of the first class only the changed one is not ticked, the second has one more.
+            let p = parts(&c, &ticked(&d, &["a2", "a3", "b3"]));
+            let r = to_bin(HWND::default(), &p);
+            assert_eq!(r.facts.len(), 1, "{how}: {r:?}");
+            let here = d.left();
+            assert!(["a2", "a3", "b2"].iter().all(|n| here.contains(&n.to_string())) && !here.contains(&"b3".into()), "{how}: {here:?}");
+            assert_eq!(told(3, &r), ("Přesunut do koše 1 soubor. 2 zůstaly: od hledání se změnily nebo je používá jiný program.".into(), false));
+        }
+    }
+
+    #[test]
+    fn a_ticked_file_that_is_not_the_same_any_more_stays() {
+        let d = Dir::new("victim");
+        let _bin = Bin(&d);
+        for i in 0..6 {
+            d.file(&format!("a{i}"), b"content");
+        }
+        let c = classes_in(&d);
+        let p = parts(&c, &ticked(&d, &["a1", "a2", "a3", "a4", "a5"]));
+        std::fs::write(d.0.join("a1"), b"CONTENT").unwrap();
+        let _open = writer(&d.0.join("a2"));
+        std::fs::remove_file(d.0.join("a3")).unwrap();
+        // A new file of the same content is still not the one that was ticked.
+        std::fs::remove_file(d.0.join("a4")).unwrap();
+        d.file("a4", b"content");
+        let r = to_bin(HWND::default(), &p);
+        assert_eq!(d.left(), ["a0", "a1", "a2", "a4"]);
+        assert_eq!(told(5, &r).0, "Přesunut do koše 1 soubor. 4 zůstaly: od hledání se změnily nebo je používá jiný program.");
+    }
+
+    /// Whatever the list says, the last copy does not go.
+    #[test]
+    fn a_wrong_list_cannot_take_every_copy() {
+        let d = Dir::new("wrong");
+        let _bin = Bin(&d);
+        (1..=3).for_each(|i| drop(d.file(&format!("a{i}"), b"content")));
+        let c = classes_in(&d);
+        // All of them ticked.
+        let r = to_bin(HWND::default(), &parts(&c, &ticked(&d, &["a1", "a2", "a3"])));
+        assert_eq!((r.facts.len(), d.left().len()), (0, 3));
+        assert_eq!(told(3, &r).0, "Do koše se nic nepřesunulo. 3 zůstaly: od hledání se změnily nebo je používá jiný program.");
+        // The copy to be kept is among those that go.
+        let r = to_bin(HWND::default(), &[Part { go: c[0].files.clone(), keep: vec![c[0].files[1].clone()] }]);
+        assert_eq!((r.facts.len(), d.left()), (2, vec![c[0].files[1].e.name.clone()]));
+    }
+
+    #[test]
+    fn what_the_bin_does_not_take_stays() {
+        let d = Dir::new("nobin");
+        let _bin = Bin(&d);
+        (1..=3).for_each(|i| drop(d.file(&format!("a{i}"), &[7; 30])));
+        let c = classes_in(&d);
+        ops::tests::BIN.set(Some((0, 50)));
+        let r = to_bin(HWND::default(), &parts(&c, &ticked(&d, &["a2", "a3"])));
+        ops::tests::BIN.set(None);
+        assert_eq!((r.facts.len(), r.no_bin.len(), r.nuked.len(), d.left().len()), (1, 1, 0, 2), "{r:?}");
+        assert_eq!(told(2, &r), ("Přesunut do koše 1 soubor. 1 zůstal: nevejde se do koše, nebo na jeho jednotce koš není.".into(), false));
+    }
+
+    /// A disk that does not say which file it is, or when it was last changed: the bytes are compared
+    /// once more, whatever else has stayed the same.
+    #[test]
+    fn where_nothing_proves_that_a_file_is_unchanged_it_is_read_again() {
+        let d = Dir::new("unsure");
+        let _bin = Bin(&d);
+        (1..=4).for_each(|i| drop(d.file(&format!("a{i}"), b"content")));
+        let mut c = classes_in(&d);
+        c[0].files.iter_mut().for_each(|f| f.facts.changed = None);
+        let p = d.0.join("a2");
+        let was = std::fs::metadata(&p).unwrap().modified().unwrap();
+        std::fs::write(&p, b"CONTENT").unwrap();
+        writer(&p).set_modified(was).unwrap();
+        let r = to_bin(HWND::default(), &parts(&c, &ticked(&d, &["a2", "a3", "a4"])));
+        assert_eq!((r.facts.len(), d.left()), (2, vec!["a1".to_string(), "a2".into()]), "{r:?}");
+    }
+
+    #[test]
+    fn the_end_is_told_in_czech() {
+        let r = |gone: usize, none: usize, lost: usize| Report {
+            facts: (0..gone).map(|i| Fact::Recycled(format!("{i}").into(), "x".into())).collect(),
+            no_bin: vec![PathBuf::new(); none],
+            nuked: vec![PathBuf::new(); lost],
+            ..Default::default()
+        };
+        assert_eq!(told(121, &r(121, 0, 0)), ("Přesunuto do koše 121 souborů.".into(), true));
+        let long = "Přesunuto do koše 121 souborů. 3 zůstaly: od hledání se změnily nebo je používá jiný program. 2 zůstaly: nevejdou se do koše, nebo na jejich jednotce koš není.";
+        assert_eq!(told(126, &r(121, 2, 0)), (long.into(), false));
+        assert_eq!(told(6, &r(0, 5, 1)).0, "Do koše se nic nepřesunulo. 5 zůstalo: nevejdou se do koše, nebo na jejich jednotce koš není. 1 soubor koš hned vyhodil, protože je plný: je smazaný natrvalo.");
     }
 
     fn class(names: &[&str]) -> Class {

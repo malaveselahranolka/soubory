@@ -309,6 +309,11 @@ fn key(loc: &Loc) -> (String, Kind) {
     }
 }
 
+/// Where downloads go: Windows' folder and those browsers use. In lower case.
+pub fn downloads() -> Vec<PathBuf> {
+    KNOWN.with(|k| k.downloads.clone())
+}
+
 /// How a place opens.
 pub fn look(loc: &Loc) -> Look {
     let (k, kind) = key(loc);

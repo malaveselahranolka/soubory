@@ -520,7 +520,7 @@ fn what_the_bin_does_not_take_is_never_deleted_instead() {
 
 thread_local! {
     /// What is in the bin and how much it may hold, for a test. The real one is the user's.
-    pub(super) static BIN: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    pub(crate) static BIN: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
 }
 
 /// A bin that gets too full throws out its oldest things for good: other ones, and then also what undo

@@ -281,6 +281,7 @@ impl App {
                 self.drag = Drag::Preview;
             }
             Hit::SideRow(_) if crate::tree::press(self, h, x) => self.pressed = Hit::None,
+            Hit::Row(i) if crate::dups::press(self, i, x) => self.pressed = Hit::None,
             Hit::Row(i) => {
                 if !ctrl && !shift {
                     crate::win::slow_press(self, i, x, y);
@@ -499,6 +500,7 @@ impl App {
                 Some(Above::Search) => crate::search::pick_pill(self, k),
                 Some(Above::Place) => crate::placebar::click(self, k),
                 Some(Above::Usage) => crate::usage::click(self, k),
+                Some(Above::Duplicates) => crate::dups::click(self, k),
                 None => {}
             },
             Hit::Crumb(k) => {
@@ -525,6 +527,8 @@ impl App {
                 crate::views::column_right(self, true);
                 self.invalidate();
             }
+            // Quick clicks tick and untick.
+            Hit::Row(i) if crate::dups::box_at(self, i, x) => {}
             // With Ctrl in a new tab, as Explorer.
             Hit::Row(i) => self.open(i, !self.offscreen && crate::win::mods().0),
             Hit::HeaderEdge(c) => crate::columns::fit(self, c),
@@ -771,6 +775,7 @@ impl App {
             (VK_D, true, false, false) => crate::shell::duplicate(self),
             (VK_D, true, true, false) => panes::toggle(self),
             (VK_DELETE, false, s, false) => crate::shell::delete(self, s),
+            (VK_INSERT, false, false, false) => crate::dups::insert(self),
             (VK_F2, false, false, false) => crate::win::begin_rename(self),
             (VK_K, true, false, false) => crate::palette::open(self),
             (VK_K, true, true, false) => panes::send(self, false),

@@ -101,6 +101,9 @@ pub(super) fn place_menu(app: &mut App, to: Loc, eject: bool, side: Option<usize
             if !gone && crate::usage::offered(app, p) {
                 append(m, C_USAGE, "Co zabírá místo", overview, true);
             }
+            if !gone && crate::dups::offered(app, p) {
+                append(m, C_DUPS, "Najít duplicity", matches!(to, Loc::Duplicates(_)), true);
+            }
         }
         match &loc {
             Loc::Search { .. } if side.is_some() => append(m, C_REMOVE_SEARCH, "Odebrat z postranního panelu", false, own),
@@ -149,6 +152,12 @@ pub(super) fn place_menu(app: &mut App, to: Loc, eject: bool, side: Option<usize
             C_USAGE => {
                 if let Some(p) = loc.folder() {
                     crate::usage::open(app, p.to_path_buf());
+                }
+            }
+            C_DUPS if matches!(to, Loc::Duplicates(_)) => app.go(loc),
+            C_DUPS => {
+                if let Some(p) = loc.folder() {
+                    crate::dups::open(app, p.to_path_buf());
                 }
             }
             C_COPY_PATH if !address.is_empty() => {

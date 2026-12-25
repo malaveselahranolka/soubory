@@ -111,6 +111,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Vlastnosti složky", "", Act::Own(cmd::PROPS)),
     ("Otevřít umístění souboru", "", Act::Own(cmd::REVEAL)),
     (USAGE, "", Act::F(crate::usage::from_palette)),
+    (DUPS, "", Act::F(crate::dups::from_palette)),
     ("Který program tuto položku používá…", "", Act::F(crate::shell::ask_selected)),
     ("Sdílet…", "", Act::F(crate::share::share)),
     ("Zabalit do ZIP", "", Act::Own(cmd::PACK)),
@@ -120,16 +121,17 @@ const COMMANDS: &[(&str, &str, Act)] = &[
 ];
 
 const USAGE: &str = "Co zabírá místo";
+const DUPS: &str = "Najít duplicity";
 const TO_BIN: &str = "Přesunout do koše";
 const UNSHELVE: &str = "Odebrat z poličky";
 
-/// The commands that do something here: a picker has one pane and measures nothing.
+/// The commands that do something here: a picker has one pane, measures nothing and searches for none.
 fn offered(app: &App, name: &str, act: &Act) -> bool {
     match act {
         Act::Own(cmd::SPLIT) => app.pick.is_none(),
         Act::Own(cmd::PANE_COPY | cmd::PANE_MOVE) => app.pick.is_none() && crate::panes::other(app).is_some(),
         _ if name == UNSHELVE => app.tab().loc == Loc::Shelf,
-        _ => app.pick.is_none() || name != USAGE && !name.contains("poličk"),
+        _ => app.pick.is_none() || ![USAGE, DUPS].contains(&name) && !name.contains("poličk"),
     }
 }
 

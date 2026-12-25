@@ -78,6 +78,10 @@ pub fn cli(args: &[String]) -> i32 {
     if let Some(stage) = arg(args, "--usage-demo") {
         crate::usage::demo(&mut app, stage);
     }
+    // Files of the same contents: fixed ones, in these states (dups::demo).
+    if let Some(stage) = arg(args, "--dups-demo") {
+        crate::dups::demo(&mut app, stage);
+    }
     if let Some(s) = arg(args, "--shelf") {
         crate::win::dev::shelve(&mut app, s);
         app.status_note = None;
