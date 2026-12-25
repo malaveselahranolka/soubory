@@ -208,9 +208,22 @@ impl Drop for Child {
     }
 }
 
+/// `FM_FAKE_HANG_READ=<part of a path>`: the drive of such files lists its folders, but opens none of
+/// them for 20 s. With `FM_FAKE_STUCK` it stopped only when the process already read one.
+#[cfg(debug_assertions)]
+pub fn maybe_fake_hang(p: &Path) {
+    if std::env::var("FM_FAKE_HANG_READ").is_ok_and(|v| !v.is_empty() && p.to_string_lossy().contains(&v)) {
+        std::thread::sleep(Duration::from_secs(20));
+    }
+}
+
 /// Opens a file to lend it ([`Child::lend_open`]), if it still has the size and date that fm knows,
 /// if it knows any. Never fetches one that is only online. The caller has asked `fsys::hung`.
 pub fn open(path: &Path, known: Option<(u64, u64)>) -> Result<File, Refused> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("FM_FAKE_STUCK").is_none() {
+        maybe_fake_hang(path);
+    }
     let online = |attrs| fm_fs::attrs::is_cloud_placeholder(attrs);
     let now = std::fs::symlink_metadata(path)?;
     if online(now.file_attributes()) {

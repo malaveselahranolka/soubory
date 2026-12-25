@@ -1589,6 +1589,34 @@ pub fn list_guarded(dir: &Path, show_hidden: bool, opened: bool) -> std::io::Res
     r
 }
 
+/// Asks the drive of the file `p` whether it still answers, for whoever waited in vain for what another
+/// process reads there: only what fm lists and probes itself tells [`hung`]. Waits until that is known,
+/// [`HUNG_AFTER`] at most, so not on the UI thread.
+pub fn ask_drive(p: &Path) {
+    use std::{io::Read, os::windows::fs::{MetadataExt, OpenOptionsExt}};
+    let read = |p: &Path, _| {
+        // An operation of fm's works with it: nobody waits for its preview.
+        let Some(_held) = crate::preview::hold(p, None) else { return Ok(Vec::new()) };
+        #[cfg(debug_assertions)]
+        crate::helper::maybe_fake_hang(p);
+        // Never fetches one that is only online.
+        if !fm_fs::attrs::is_cloud_placeholder(std::fs::metadata(p)?.file_attributes()) {
+            // Its beginning, from the drive itself: Windows remembers folders and what was read last.
+            #[repr(align(4096))]
+            struct Block([u8; 4096]);
+            let mut b = Box::new(Block([0; 4096]));
+            _ = std::fs::File::options().read(true).custom_flags(FILE_FLAG_NO_BUFFERING.0).open(p)?.read(&mut b.0)?;
+        }
+        Ok(Vec::new())
+    };
+    list_dir_timed_with(dir_tracker(), p, false, HUNG_AFTER, HUNG_AFTER, read, |late| {
+        if late.result.is_err_and(|e| device_error(&e)) {
+            mark_dead(&late.path);
+        }
+        post_hub(crate::win::WM_APP_KNOWN, KNOWN_ANSWER);
+    });
+}
+
 /// A listing that is not a folder (Recents, a tag), made on a worker and delivered the same way.
 pub fn list_place(hwnd: usize, id: u64, wait: bool, list: impl FnOnce() -> Vec<Entry> + Send + 'static) -> ListOutcome {
     let wait = if wait { DIR_DEADLINE } else { Duration::ZERO };

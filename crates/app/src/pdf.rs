@@ -418,6 +418,8 @@ impl Pages {
     pub fn state(&self) -> &'static str {
         if self.busy.is_some() {
             "drawing"
+        } else if self.waits() {
+            "waits"
         } else if self.settled {
             "drawn"
         } else {
@@ -699,6 +701,9 @@ impl Reader {
                     let again = !late && ends < DEATHS && (page.is_none() || used || matches!(f, Fault::Ended));
                     if again {
                         continue;
+                    }
+                    if late {
+                        fsys::ask_drive(&job.path);
                     }
                     let why = if late { preview::silent(&job.path, preview::STUCK) } else { DAMAGED };
                     self.deaths += matches!(f, Fault::Died { .. }) as u8;

@@ -765,7 +765,11 @@ impl Player {
         if self.silent > if self.meta.is_none() { START } else { ANSWER } {
             crate::prefs::log(&format!("the player does not answer: {}", self.job.path.display()));
             self.run.leave();
-            tell(&self.job, self.run.n, Said::Silent);
+            let (job, n) = (self.job.clone(), self.run.n);
+            std::thread::spawn(move || {
+                crate::fsys::ask_drive(&job.path);
+                tell(&job, n, Said::Silent);
+            });
         }
         true
     }

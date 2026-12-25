@@ -702,6 +702,16 @@ impl Preview {
         self.seat();
     }
 
+    /// Its reader has said nothing for too long, and that comes as its answer. The drive is asked first,
+    /// for it may be the one that does not answer ([`Preview::came`]).
+    fn silence(&self) {
+        let (id, generation, path) = (self.id, self.generation, self.path.clone());
+        std::thread::spawn(move || {
+            fsys::ask_drive(&path);
+            post(id, generation, What::Made(Content::Stuck.into()));
+        });
+    }
+
     /// Gives up a handler that takes too long. True while there is something to watch.
     fn tick(&mut self) -> bool {
         let Some(h) = &self.host else { return false };
@@ -1288,6 +1298,10 @@ fn read_one(j: &Job) -> Made {
         },
         Way::Link | Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
     };
+    // Whoever still waits hears whose fault it is.
+    if matches!(m.content, Content::Stuck) && j.wanted() {
+        fsys::ask_drive(&j.path);
+    }
     // Undo may bring it back.
     let gone = m.content.failed().is_some() && !fsys::hung(&j.path) && std::fs::symlink_metadata(&j.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     if gone { cannot(GONE) } else { m }
@@ -1356,10 +1370,10 @@ pub fn watch() -> bool {
     each(|p| {
         let was = std::mem::discriminant(&p.content);
         if late.iter().any(|j| j.id == p.id && j.generation == p.generation) {
-            p.made(Content::Stuck.into());
+            p.silence();
         }
-        if p.pages.as_ref().is_some_and(Pages::stuck) {
-            p.made(Content::Stuck.into());
+        if p.pages.take_if(|g| g.stuck()).is_some() {
+            p.silence();
         }
         let drawing = p.pages.as_ref().is_some_and(Pages::at_work);
         busy |= drawing || p.pages.as_ref().is_some_and(Pages::waits);
