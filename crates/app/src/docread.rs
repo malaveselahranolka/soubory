@@ -272,6 +272,7 @@ impl Line {
 
     /// `head`: the depth of a heading, from 1. Its letters are heavy already.
     fn para(mut self, head: Option<u8>, mark: String, level: usize) -> Para {
+        let mark = short(mark);
         self.text.truncate(self.text.trim_end().len());
         let end = self.text.len();
         self.spans.retain_mut(|s| {
@@ -287,6 +288,15 @@ impl Line {
         }
         p
     }
+}
+
+/// What the file writes once and many others name: a format, the mark of a list. Office has none
+/// that is longer, and a copy of it is made for each of them.
+fn short(mut s: String) -> String {
+    if let Some((i, _)) = s.char_indices().nth(255) {
+        s.truncate(i);
+    }
+    s
 }
 
 /// Puts the mark of a list item in front of its text.
@@ -436,8 +446,9 @@ impl Level {
 }
 
 /// The number, or the mark, of the next item on `level`. `count` are the numbers reached so far.
-fn number(levels: &[Level], count: &mut [Option<i64>; 9], level: usize) -> String {
-    let Some(l) = levels.get(level) else { return String::new() };
+fn number<L: std::borrow::Borrow<Level>>(levels: &[L], count: &mut [Option<i64>; 9], level: usize) -> String {
+    let get = |k: usize| -> Option<&Level> { Some(levels.get(k)?.borrow()) };
+    let Some(l) = get(level) else { return String::new() };
     let level = level.min(8);
     count[level] = Some(count[level].map_or(l.start, |n| n.saturating_add(1)));
     count[level + 1..].fill(None);
@@ -455,7 +466,7 @@ fn number(levels: &[Level], count: &mut [Option<i64>; 9], level: usize) -> Strin
         };
         rest = &after[1..];
         // A level above that has had no item yet counts as begun.
-        let Some(of) = levels.get(k) else { continue };
+        let Some(of) = get(k) else { continue };
         out += &in_format(*count[k].get_or_insert(of.start), if l.plain { "" } else { &of.format });
     }
     out + rest

@@ -382,6 +382,30 @@ fn a_large_book_ends_at_its_limits() {
     assert!(r.cells[1].over == 4 && r.cells[1].text.len() < 310 && d.tables[0].widths[6] > 110.0);
 }
 
+/// What is written once and named by thousands is there once, and no longer than Office has it.
+#[test]
+fn long_formats_and_marks_are_not_copied() {
+    let long = "x".repeat(1 << 20);
+    let styles = format!(r#"<styleSheet><numFmts><numFmt numFmtId="164" formatCode="0\{long}"/></numFmts><cellXfs>{}</cellXfs></styleSheet>"#, r#"<xf numFmtId="164"/>"#.repeat(1000));
+    let f = sheet::formats(&styles, &Stop::new(&|| true, LONG));
+    assert_eq!((f.styles.len(), f.code(999).len()), (1000, 255));
+    // In a list of Word each item has the mark, in the numbering each list its levels.
+    let level = format!(r#"<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="{long}%1"/></w:lvl>"#);
+    let nums: String = (1..=5000).map(|n| format!(r#"<w:num w:numId="{n}"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="{n}"/></w:lvlOverride></w:num>"#)).collect();
+    let numbering = format!("<w:numbering><w:abstractNum w:abstractNumId=\"0\">{level}</w:abstractNum>{nums}</w:numbering>");
+    let text = format!("<w:document><w:body>{}</w:body></w:document>", (1..=1000).map(|n| format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="{n}"/></w:numPr></w:pPr><w:r><w:t>a</w:t></w:r></w:p>"#)).collect::<String>());
+    let b = package(&[("_rels/.rels", &rels(&[("rId1", "officeDocument", "word/document.xml")])), ("word/document.xml", &text), ("word/_rels/document.xml.rels", &rels(&[("rId2", "numbering", "numbering.xml")])), ("word/numbering.xml", &numbering)]);
+    let d = open(b).unwrap();
+    assert!(d.pieces.len() >= 1000 && letters(&d).0 < TEXT, "{:?}", letters(&d));
+    // The same in the forms of OpenDocument and PowerPoint.
+    let auto = format!(r#"<text:list-style style:name="L"><text:list-level-style-number text:level="1" style:num-prefix="{long}" style:num-suffix="." style:num-format="1"/></text:list-style><text:list-style style:name="B"><text:list-level-style-bullet text:level="1" text:bullet-char="{long}"/></text:list-style>"#);
+    let list = |style: &str| format!(r#"<text:list text:style-name="{style}">{}</text:list>"#, "<text:list-item><text:p>a</text:p></text:list-item>".repeat(500));
+    let d = open(odf(&auto, &format!("<office:text>{}{}</office:text>", list("L"), list("B")))).unwrap();
+    assert!(d.pieces.len() >= 1000 && letters(&d).0 < TEXT, "{:?}", letters(&d));
+    let d = open(pptx(&[("", shape("", &format!(r#"<a:p><a:pPr><a:buChar char="{long}"/></a:pPr><a:r><a:t>a</a:t></a:r></a:p>"#)))])).unwrap();
+    assert!(letters(&d).0 < 2000);
+}
+
 #[test]
 fn damaged_books_do_no_harm() {
     let s = r#"<cols><col min="1" max="99999999999"/><col min="0" max="0" width="-5"/></cols><sheetData><row r="1"><c r="A1" t="s"><v>1</v></c><c r="ZZZZZZZZZ1"><v>1</v></c><c r="1"><v>x</v></c></row></sheetData><mergeCells><mergeCell ref="A1:XFD1048576"/><mergeCell ref="B2:A1"/></mergeCells>"#;

@@ -143,7 +143,7 @@ impl Odf<'_> {
                     let (before, after) = (x.attr("num-prefix").unwrap_or_default(), x.attr("num-suffix").unwrap_or_default());
                     if kind.ends_with("bullet") || kind.ends_with("image") {
                         l.format = "bullet".into();
-                        l.text = x.attr("bullet-char").map_or("•".into(), |c| symbols(&c, ""));
+                        l.text = x.attr("bullet-char").map_or("•".into(), |c| short(symbols(&c, "")));
                     } else {
                         l.format = match x.attr("num-format").as_deref() {
                             Some("a") => "lowerLetter",
@@ -156,7 +156,7 @@ impl Odf<'_> {
                         .into();
                         let from = (n + 1).saturating_sub(x.num::<usize>("display-levels").unwrap_or(1)).max(1);
                         let numbers = if l.format == "none" { String::new() } else { (from..=n).map(|k| format!("%{k}")).collect::<Vec<_>>().join(".") };
-                        l.text = before + &numbers + &after;
+                        l.text = short(before + &numbers + &after);
                     }
                     if levels.len() < n {
                         levels.resize(n, Level::default());

@@ -3,6 +3,7 @@
 use super::*;
 use crate::xml::Event;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 /// Text as Word and PowerPoint write it: they differ in what a paragraph says about itself.
 pub(super) trait Text {
@@ -144,7 +145,8 @@ fn properties(x: &mut Xml, has: &mut Has) {
 struct List {
     /// The numbers go on through all lists made after one pattern.
     pattern: String,
-    levels: Vec<Level>,
+    /// Shared with its pattern: a file may have a hundred thousand lists after one.
+    levels: Vec<Rc<Level>>,
     /// Levels that begin anew with this list.
     anew: Vec<usize>,
 }
@@ -207,7 +209,7 @@ impl Word<'_> {
     fn read_lists(&mut self, text: &str) {
         #[derive(Default)]
         struct Pattern {
-            levels: Vec<Level>,
+            levels: Vec<Rc<Level>>,
             /// A list style: the pattern that is it, and those that only name it.
             is: Option<String>,
             like: Option<String>,
@@ -234,7 +236,7 @@ impl Word<'_> {
                     Event::Open("lvlOverride") => at = x.num::<usize>("ilvl").unwrap_or(0),
                     Event::Open("startOverride") => {
                         if let Some(v) = l.levels.get_mut(at) {
-                            v.start = x.num("val").unwrap_or(1);
+                            Rc::make_mut(v).start = x.num("val").unwrap_or(1);
                             l.anew.push(at);
                         }
                     }
@@ -242,9 +244,9 @@ impl Word<'_> {
                         let k = x.num::<usize>("ilvl").unwrap_or(0).min(8);
                         let levels = if what == "num" { &mut l.levels } else { &mut p.levels };
                         if levels.len() <= k {
-                            levels.resize(k + 1, Level::default());
+                            levels.resize(k + 1, Rc::default());
                         }
-                        levels[k] = level(&mut x);
+                        levels[k] = Rc::new(level(&mut x));
                     }
                     _ => {}
                 }
@@ -303,9 +305,9 @@ fn level(x: &mut Xml) -> Level {
     while let Some(e) = x.within(d) {
         match e {
             Event::Open("start") => l.start = x.num("val").unwrap_or(0),
-            Event::Open("numFmt") => l.format = x.attr("val").unwrap_or_default(),
-            Event::Open("lvlText") => l.text = x.attr("val").unwrap_or_default(),
-            Event::Open("pStyle") => l.style = x.attr("val"),
+            Event::Open("numFmt") => l.format = short(x.attr("val").unwrap_or_default()),
+            Event::Open("lvlText") => l.text = short(x.attr("val").unwrap_or_default()),
+            Event::Open("pStyle") => l.style = x.attr("val").map(short),
             Event::Open("isLgl") => l.plain = x.on("val"),
             Event::Open("lvlPicBulletId") => picture = true,
             Event::Open("rPr") => font = run(x).font,

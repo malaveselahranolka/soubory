@@ -203,11 +203,18 @@ fn place(s: &str) -> Option<(usize, usize)> {
 }
 
 /// How the cells' numbers are written.
-struct Formats {
-    /// The code of the format for each style.
-    codes: Vec<String>,
+pub(super) struct Formats {
+    /// The number of the format for each style, and the codes of those the book has of its own.
+    pub styles: Vec<u32>,
+    own: HashMap<u32, String>,
     /// Days are counted from 1904.
     mac: bool,
+}
+
+impl Formats {
+    pub fn code(&self, style: usize) -> &str {
+        self.styles.get(style).map_or("", |id| self.own.get(id).map_or_else(|| known(*id), |c| c))
+    }
 }
 
 pub(super) fn read<F: Read + Seek>(pack: &mut Pack<F>, main: &str, x: &mut Xml) -> Result<Doc, Fail> {
@@ -215,7 +222,7 @@ pub(super) fn read<F: Read + Seek>(pack: &mut Pack<F>, main: &str, x: &mut Xml) 
     let part = |kind: &str| links.iter().find(|l| l.is(kind)).map(|l| l.target.as_str());
     let styles = pack.aside(part("styles"));
     let stop = pack.stop;
-    let mut formats = Formats { codes: codes(&styles, stop), mac: false };
+    let mut formats = formats(&styles, stop);
     let mut sheets: Vec<Sheet> = Vec::new();
     while let Some(e) = x.next() {
         match e {
@@ -380,37 +387,35 @@ fn cell(x: &mut Xml, f: &Formats, col: usize) -> Option<SheetCell> {
         _ if value.is_empty() && !formula.is_empty() => (format!("={formula}"), false),
         ("s", _) => return value.trim().parse().ok().map(|n| SheetCell { shared: Some(n), ..SheetCell::new(col, String::new(), false) }),
         ("b", Some(n)) => (if n == 0.0 { "NEPRAVDA" } else { "PRAVDA" }.into(), false),
-        ("" | "n", Some(n)) => (shown(n, f.codes.get(style).map_or("", |c| c), f.mac), true),
+        ("" | "n", Some(n)) => (shown(n, f.code(style), f.mac), true),
         _ => (value, kind == "d"),
     };
     (!text.trim().is_empty()).then(|| SheetCell::new(col, text, right))
 }
 
-/// The format of each cell style.
-fn codes(text: &str, stop: &Stop) -> Vec<String> {
+pub(super) fn formats(text: &str, stop: &Stop) -> Formats {
     let go = || stop.go();
     let mut x = Xml::new(text, &go);
-    let (mut own, mut codes) = (HashMap::new(), Vec::new());
+    let mut f = Formats { styles: Vec::new(), own: HashMap::new(), mac: false };
     while let Some(e) = x.next() {
         match e {
             Event::Open("numFmt") => {
                 if let (Some(id), Some(code)) = (x.num::<u32>("numFmtId"), x.attr("formatCode")) {
-                    own.insert(id, code);
+                    f.own.insert(id, short(code));
                 }
             }
             Event::Open("cellXfs") => {
                 let d = x.depth();
                 while let Some(e) = x.within(d) {
                     if let Event::Open("xf") = e {
-                        let id = x.num("numFmtId").unwrap_or(0);
-                        codes.push(own.get(&id).cloned().unwrap_or_else(|| known(id).into()));
+                        f.styles.push(x.num("numFmtId").unwrap_or(0));
                     }
                 }
             }
             _ => {}
         }
     }
-    codes
+    f
 }
 
 /// Formats that have only a number in the file. The dates are the Czech ones, as Excel shows them.
