@@ -471,7 +471,10 @@ impl Player {
                 self.meta = Some(Meta { long: number(0), w: whole(8), h: whole(12), sound: b.get(16).is_some_and(|t| t & 2 != 0) });
                 if first && self.from > 0.0 {
                     self.seek(self.from, true);
-                    self.ask("play");
+                    // Not when it was paused meanwhile.
+                    if self.playing {
+                        self.ask("play");
+                    }
                 }
                 self.seat();
             }
