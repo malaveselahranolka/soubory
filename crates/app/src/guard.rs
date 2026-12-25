@@ -26,15 +26,15 @@ thread_local! {
 thread_local! {
     /// The commands this thread runs. Out of their closures, where a crash would keep them for good
     /// and fm would never end again.
-    static RUNS: std::cell::RefCell<Vec<crate::win::OpGuard>> = const { std::cell::RefCell::new(Vec::new()) };
+    static RUNS: std::cell::RefCell<Vec<Box<dyn std::any::Any>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// `op` until this is dropped or the thread crashes, whichever comes first.
+/// `op` (what holds fm meanwhile) until this is dropped or the thread crashes, whichever comes first.
 pub struct Run(());
 
 impl Run {
-    pub fn new(op: crate::win::OpGuard) -> Run {
-        RUNS.with_borrow_mut(|r| r.push(op));
+    pub fn new(op: impl std::any::Any) -> Run {
+        RUNS.with_borrow_mut(|r| r.push(Box::new(op)));
         Run(())
     }
 }

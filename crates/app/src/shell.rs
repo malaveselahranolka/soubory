@@ -363,12 +363,18 @@ pub fn open_path(hwnd: HWND, path: &Path) {
 pub fn open_together(hwnd: HWND, paths: Vec<PathBuf>) {
     let (owner, op) = (hwnd.0 as isize, crate::win::Launch::new());
     host::run(move |own| unsafe {
+        let _op = crate::guard::Run::new(op);
+        #[cfg(debug_assertions)]
+        host::fake_crash("FM_FAKE_CRASH_COMMAND");
+        if cfg!(debug_assertions) && std::env::var_os("FM_FAKE_OPEN").is_some() {
+            return crate::prefs::log(&format!("open {} together", paths.len()));
+        }
         let Some(cm) = item_cm(own, &paths) else { return };
         let Ok(m) = CreatePopupMenu() else { return };
         if cm.QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, CMF_DEFAULTONLY).is_ok() {
             let id = GetMenuDefaultItem(m, 0, GMDI_USEDISABLED);
             if (SHELL_FIRST..=SHELL_LAST).contains(&id) {
-                op.call(|| invoke_with(&cm, HWND(owner as *mut c_void), id - SHELL_FIRST, paths[0].parent(), None, (false, false)));
+                crate::win::opening(|| invoke_with(&cm, HWND(owner as *mut c_void), id - SHELL_FIRST, paths[0].parent(), None, (false, false)));
             }
         }
         let _ = DestroyMenu(m);

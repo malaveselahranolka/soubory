@@ -28,7 +28,7 @@ mod launch;
 mod watch;
 pub use edits::*;
 pub use full::*;
-pub use launch::Launch;
+pub use launch::{Launch, opening};
 pub use watch::*;
 
 pub const WM_APP_FS: u32 = WM_APP + 10;
@@ -135,14 +135,14 @@ unsafe extern "system" fn proc_ref_qi(this: *mut c_void, iid: *const windows::co
 unsafe extern "system" fn proc_ref_add(this: *mut c_void) -> u32 {
     // In OPS first, and out of it last: launch.rs compares the two.
     let n = OPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u32 + 1;
-    if launch::taken(this) {
+    if !launch::taken(this) {
         SHELL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     n
 }
 
 unsafe extern "system" fn proc_ref_release(this: *mut c_void) -> u32 {
-    if launch::given_back(this) {
+    if !launch::given_back(this) {
         SHELL.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
     ops_release()
@@ -152,6 +152,12 @@ static SHELL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0
 
 /// How many threads of the shell's hold this process for work (not for a file they opened).
 pub fn shell_threads() -> i32 {
+    shell_working() + launch::others()
+}
+
+/// Those of them that certainly do: from here a wait for new ones counts. One in doubt may be over, and
+/// its end would pass for that of a new one.
+pub fn shell_working() -> i32 {
     // Tests have no window that offered it.
     #[cfg(test)]
     launch::offer();
