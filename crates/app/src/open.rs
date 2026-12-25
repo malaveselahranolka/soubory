@@ -104,12 +104,22 @@ pub fn place(p: &Path) -> Option<Loc> {
     if !asks(p) {
         None
     } else if has_ext(p, &["lnk"]) {
-        crate::shell::link_folder(p).map(Loc::Folder)
+        linked(p).map(Loc::Folder)
     } else if is_image(p) {
         mount(p).map(Loc::Folder)
     } else {
         as_folder(p)
     }
+}
+
+/// The folder a shortcut leads to, also when it was renamed or moved since (Windows does not know that
+/// of a folder on a server). A disk that says nothing in time is waited for by the folder itself.
+fn linked(p: &Path) -> Option<PathBuf> {
+    let (dir, lnk) = (crate::shell::link_folder(p)?, p.to_path_buf());
+    let to = dir.clone();
+    // (A stick may have another letter now.)
+    let now = move || if matches!(crate::droptarget::folder_there(&to), Ok(false) | Err(15)) { crate::shell::link_moved(&lnk).filter(|d| d.is_dir()) } else { None };
+    if crate::fsys::hung(&dir) || crate::fsys::is_remote(&dir) { Some(dir) } else { crate::bg::within(crate::shell::DRAG_WAIT, now).flatten().or(Some(dir)) }
 }
 
 fn act(app: &mut App, what: Vec<What>, tabs: bool) {

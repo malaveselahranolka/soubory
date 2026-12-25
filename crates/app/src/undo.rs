@@ -189,6 +189,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
     }
+    crate::follow::done(app.as_deref_mut(), &d.report.facts);
     match d.goal {
         Goal::New => {
             let (lost, facts) = (lost(&d.report), d.facts);

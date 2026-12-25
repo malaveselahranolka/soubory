@@ -24,9 +24,11 @@ use windows::{
 pub(crate) mod dev;
 mod edits;
 mod full;
+mod launch;
 mod watch;
 pub use edits::*;
 pub use full::*;
+pub use launch::Launch;
 pub use watch::*;
 
 pub const WM_APP_FS: u32 = WM_APP + 10;
@@ -73,7 +75,7 @@ fn ops_add() {
 
 fn ops_release() -> u32 {
     let left = OPS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) - 1;
-    if left == 0 {
+    if left == 0 || launch::only_openings(left) {
         let hub = HWND(HUB_ANY.load(std::sync::atomic::Ordering::SeqCst) as *mut c_void);
         unsafe {
             let _ = PostMessageW(Some(hub), WM_APP_OPS_IDLE, WPARAM(0), LPARAM(0));
@@ -130,35 +132,30 @@ unsafe extern "system" fn proc_ref_qi(this: *mut c_void, iid: *const windows::co
     windows::Win32::Foundation::E_NOINTERFACE
 }
 
-unsafe extern "system" fn proc_ref_add(_: *mut c_void) -> u32 {
-    SHELL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    OPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u32 + 1
+unsafe extern "system" fn proc_ref_add(this: *mut c_void) -> u32 {
+    // In OPS first, and out of it last: launch.rs compares the two.
+    let n = OPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u32 + 1;
+    if launch::taken(this) {
+        SHELL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    n
 }
 
-unsafe extern "system" fn proc_ref_release(_: *mut c_void) -> u32 {
-    SHELL.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+unsafe extern "system" fn proc_ref_release(this: *mut c_void) -> u32 {
+    if launch::given_back(this) {
+        SHELL.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
     ops_release()
 }
 
 static SHELL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// How many threads of the shell's hold this process.
+/// How many threads of the shell's hold this process for work (not for a file they opened).
 pub fn shell_threads() -> i32 {
     // Tests have no window that offered it.
     #[cfg(test)]
-    register_proc_ref();
+    launch::offer();
     SHELL.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Offers [`PROC_REF`] to shell threads started in this process.
-fn register_proc_ref() {
-    let raw = &PROC_REF as *const ProcRef as *mut c_void;
-    unsafe {
-        // Borrowed: SHSetInstanceExplorer keeps the pointer without a reference of its own.
-        if let Some(unk) = windows::core::IUnknown::from_raw_borrowed(&raw) {
-            windows::Win32::UI::Shell::SHSetInstanceExplorer(unk);
-        }
-    }
 }
 
 /// Hub timer that coalesces a burst of drive notifications (one USB stick sends several).
@@ -559,7 +556,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         ) {
             HUB.with(|c| c.set(h.0 as isize));
             HUB_ANY.store(h.0 as isize, std::sync::atomic::Ordering::SeqCst);
-            register_proc_ref();
+            launch::offer();
             watch_drives(h);
             let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(h);
             crate::shell::clipboard_changed();
@@ -690,12 +687,15 @@ static PENDING: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new
 
 
 /// The process ends once no window is left, unless resident; a copy or move still running keeps
-/// it (windowless) until it ends.
+/// it (windowless) until it ends, a file being opened only for a while.
 fn quit_if_done() {
-    if windows().is_empty()
-        && OPS.load(std::sync::atomic::Ordering::SeqCst) == 0
-        && !RESIDENT.load(std::sync::atomic::Ordering::SeqCst)
-    {
+    if windows().is_empty() && !RESIDENT.load(std::sync::atomic::Ordering::SeqCst) {
+        if let Some(d) = launch::stays(ASKED.load(std::sync::atomic::Ordering::SeqCst)) {
+            if d < std::time::Duration::MAX {
+                unsafe { SetTimer(Some(hub()), launch::TIMER_LAUNCH, d.as_millis() as u32 + 1, None) };
+            }
+            return;
+        }
         // A handed-over line not opened yet opens first (its window then ends the process).
         let Ok(p) = PENDING.lock() else { return };
         if !p.is_empty() {
@@ -710,6 +710,9 @@ fn quit_if_done() {
 /// Set (under the PENDING lock) once the message loop is ending: the door turns launches away.
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The user or an installer told fm to end.
+static ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// "Ukončit Soubory": every window closes and the process ends (a resident one too).
 pub fn quit_all(_: &mut App) {
     quit_everything();
@@ -717,6 +720,7 @@ pub fn quit_all(_: &mut App) {
 
 fn quit_everything() {
     RESIDENT.store(false, std::sync::atomic::Ordering::SeqCst);
+    ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
     crate::session::end(false);
     let open = windows();
     for &h in &open {
@@ -1208,6 +1212,11 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 crate::shell::clipboard_changed();
                 Some(LRESULT(0))
             }
+            WM_TIMER if w.0 == launch::TIMER_LAUNCH => {
+                let _ = KillTimer(Some(hwnd), launch::TIMER_LAUNCH);
+                quit_if_done();
+                Some(LRESULT(0))
+            }
             WM_APP_OPS_IDLE => {
                 quit_if_done();
                 Some(LRESULT(0))
@@ -1273,7 +1282,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 None
             }
             WM_QUERYENDSESSION => Some(LRESULT(
-                (l.0 as u32 & ENDSESSION_CLOSEAPP == 0 || OPS.load(std::sync::atomic::Ordering::SeqCst) == 0) as isize,
+                (l.0 as u32 & ENDSESSION_CLOSEAPP == 0 || launch::stays(true).is_none()) as isize,
             )),
             WM_ENDSESSION => {
                 // Logging off, shutting down, or Restart Manager closing the app: save, then end

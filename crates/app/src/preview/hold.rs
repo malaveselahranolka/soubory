@@ -36,9 +36,11 @@ struct Book {
     held: Vec<Held>,
     away: Vec<Set>,
     missing: Vec<(u64, PathBuf)>,
+    /// Folders that are watched for changes: their key, and what ends the watch.
+    watched: Vec<(u64, String, Box<dyn Fn() + Send>)>,
 }
 
-static BOOK: Mutex<Book> = Mutex::new(Book { next: 0, held: Vec::new(), away: Vec::new(), missing: Vec::new() });
+static BOOK: Mutex<Book> = Mutex::new(Book { next: 0, held: Vec::new(), away: Vec::new(), missing: Vec::new(), watched: Vec::new() });
 static FREED: Condvar = Condvar::new();
 
 fn book() -> MutexGuard<'static, Book> {
@@ -60,6 +62,11 @@ fn above(key: &str, has: impl Fn(&str) -> bool) -> Option<&str> {
 }
 
 impl Book {
+    /// An operation has it, or a folder above it.
+    fn taken(&self, key: &str) -> bool {
+        self.away.iter().any(|a| above(key, |k| a.paths.contains_key(k)).is_some())
+    }
+
     fn refuses(&mut self, key: &str) -> bool {
         let mut any = false;
         for a in &mut self.away {
@@ -135,6 +142,7 @@ pub fn let_go<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Away {
     let mut b = book();
     b.next += 1;
     let id = b.next;
+    let watched = b.watched.iter().filter(|w| above(&w.1, |k| paths.contains_key(k)).is_some()).map(|w| w.2()).count();
     let (mut asked, mut free) = (HashSet::new(), Vec::new());
     for h in &mut b.held {
         if let Some(k) = above(&h.key, |k| paths.contains_key(k)) {
@@ -151,7 +159,35 @@ pub fn let_go<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Away {
         let b = book();
         drop(FREED.wait_timeout_while(b, LIMIT, |b| b.held.iter().any(|h| above(&h.key, |k| asked.contains(k)).is_some())));
     }
+    if watched > 0 {
+        drop(FREED.wait_timeout_while(book(), LIMIT, |b| b.watched.iter().any(|w| b.taken(&w.1))));
+    }
     Away(id)
+}
+
+/// A folder is watched for changes until this is dropped.
+#[must_use]
+pub struct Watched(u64);
+
+/// Before a folder is watched: Windows renames and moves no folder while one inside it is. None: an
+/// operation of fm's works with it, or with one above it. `end` has the watch end soon.
+pub fn watch(dir: &Path, end: impl Fn() + Send + 'static) -> Option<Watched> {
+    let key = key(dir);
+    let mut b = book();
+    if b.taken(&key) {
+        return None;
+    }
+    b.next += 1;
+    let id = b.next;
+    b.watched.push((id, key, Box::new(end)));
+    Some(Watched(id))
+}
+
+impl Drop for Watched {
+    fn drop(&mut self) {
+        book().watched.retain(|w| w.0 != self.0);
+        FREED.notify_all();
+    }
 }
 
 impl Drop for Away {

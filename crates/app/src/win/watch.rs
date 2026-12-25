@@ -169,8 +169,12 @@ fn start(hwnd: HWND, dir: PathBuf, again: bool) {
     WATCHES.with(|v| v.borrow_mut().push((hwnd.0 as isize, w)));
 }
 
+/// How often a watch asks whether the operation of fm's that has its folder is over.
+const OPERATION: Duration = Duration::from_millis(250);
+
 /// The watch thread. A folder that cannot be watched (deleted, the server dropped the connection)
-/// is tried again, less and less often, and listed when it is back.
+/// is tried again, less and less often, and listed when it is back. While fm itself renames, moves
+/// or deletes the folder or one above it, it is not watched: Windows would refuse that.
 fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn Fn()) {
     let w = crate::fsys::wide_path(dir);
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -181,10 +185,25 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
     let mut missed = again;
     let mut pause = Duration::from_secs(1);
     let stopped = |d: Duration| unsafe { WaitForSingleObject(stop.0, d.as_millis() as u32) } == WAIT_OBJECT_0;
+    let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else { return };
+    let taken = Arc::new(StopEvent(ev));
     loop {
+        let held = crate::preview::watch(dir, {
+            let taken = taken.clone();
+            move || {
+                let _ = unsafe { SetEvent(taken.0) };
+            }
+        });
         // A dying drive is left alone until it answers somebody who asks for it.
-        let ch = if crate::fsys::hung(dir) { None } else { unsafe { FindFirstChangeNotificationW(PCWSTR(w.as_ptr()), false, filter) }.ok() };
+        let ch = if held.is_none() || crate::fsys::hung(dir) { None } else { unsafe { FindFirstChangeNotificationW(PCWSTR(w.as_ptr()), false, filter) }.ok() };
         missed |= armed.up();
+        if held.is_none() {
+            missed = true;
+            if stopped(OPERATION) {
+                return;
+            }
+            continue;
+        }
         let Some(ch) = ch else {
             missed = true;
             if stopped(pause) {
@@ -197,10 +216,12 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
             changed();
         }
         let armed_at = Instant::now();
+        let mut lent = false;
         let over = loop {
-            let r = unsafe { WaitForMultipleObjects(&[stop.0, ch], false, INFINITE) };
+            let r = unsafe { WaitForMultipleObjects(&[stop.0, ch, taken.0], false, INFINITE) };
+            lent = r == WAIT_EVENT(WAIT_OBJECT_0.0 + 2);
             if r != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
-                break true;
+                break !lent;
             }
             changed();
             if unsafe { FindNextChangeNotification(ch) }.is_err() {
@@ -210,10 +231,14 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
         unsafe {
             let _ = FindCloseChangeNotification(ch);
         }
+        drop(held);
         if over {
             return;
         }
         missed = true;
+        if lent {
+            continue;
+        }
         // One that fails right after arming would spin.
         if armed_at.elapsed() < Duration::from_secs(5) {
             pause = (pause * 2).min(Duration::from_secs(60));

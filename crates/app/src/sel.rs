@@ -173,6 +173,9 @@ impl<T: Clone> History<T> {
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = &T> {
         self.back.iter().chain(self.fwd.iter().rev())
     }
+    pub fn all(&mut self) -> impl Iterator<Item = &mut T> {
+        self.back.iter_mut().chain(&mut self.fwd)
+    }
     /// `n` steps from `current` as far as there are any; None when there is none.
     pub fn travel(&mut self, back: bool, n: usize, current: T) -> Option<T> {
         let mut at = None;

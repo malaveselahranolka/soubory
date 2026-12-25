@@ -1,6 +1,7 @@
 //! Steps of `--dev-keys` for the address, search and tabs (scripts/dev): keys and text go to the
 //! field that has the focus in this thread, clicks through the window's own mouse handlers.
-//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `lost`, `look:glass:dark`, `free?`, `objects`, `dpi:144[:same]`.
+//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `lost`, `look:glass:dark`, `free?`, `objects`, `dpi:144[:same]`,
+//! `quit` (as `fm --quit` does it), `closeapp?` (an installer's question).
 use super::*;
 
 fn key_named(k: &str) -> Option<VIRTUAL_KEY> {
@@ -104,12 +105,23 @@ pub fn place(app: &mut App, s: &str) {
 }
 
 pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
+    #[cfg(debug_assertions)]
+    if super::launch::dev(step) {
+        return true;
+    }
     // Negative: from the right or the bottom edge.
     let (w, h) = (app.w, app.h);
     let from = |v: f32, all: f32| if v < 0.0 { all + v } else { v };
     let point = |s: &str| s.split_once(':').and_then(|(x, y)| Some((from(x.parse().ok()?, w), from(y.parse().ok()?, h))));
     if let Some(combo) = step.strip_prefix("edit:") {
         press(focused(app), combo);
+    } else if step == "quit" {
+        unsafe {
+            let _ = PostMessageW(Some(hub()), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+        }
+    } else if step == "closeapp?" {
+        let yes = unsafe { SendMessageW(hub(), WM_QUERYENDSESSION, None, Some(LPARAM(ENDSESSION_CLOSEAPP as isize))) }.0 == 1;
+        *log += &format!("closeapp {}\n", if yes { "ano" } else { "ne" });
     } else if let Some(t) = step.strip_prefix("text:") {
         let w = wide(t);
         unsafe {

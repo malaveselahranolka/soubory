@@ -96,7 +96,7 @@ fn app_path(name: &str) -> Option<PathBuf> {
 pub fn start(hwnd: HWND, file: &str, args: &str, dir: Option<&Path>, admin: bool) {
     let (file, args) = (wide(file), wide(args));
     let dir = dir.map(|d| wide(&d.to_string_lossy()));
-    let owner = hwnd.0 as isize;
+    let (owner, op) = (hwnd.0 as isize, crate::win::Launch::new());
     std::thread::spawn(move || unsafe {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
@@ -112,7 +112,7 @@ pub fn start(hwnd: HWND, file: &str, args: &str, dir: Option<&Path>, admin: bool
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        let _ = ShellExecuteExW(&mut info);
+        let _ = op.call(|| ShellExecuteExW(&mut info));
         if com {
             CoUninitialize();
         }

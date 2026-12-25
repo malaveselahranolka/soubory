@@ -531,7 +531,7 @@ fn linked(p: PathBuf, there: impl Fn(&Path) -> std::result::Result<bool, u32> + 
 
 /// Whether there is a folder at `dir`: only what the disk itself says about it counts as a no. Err:
 /// there is no way to the disk, and why.
-fn folder_there(dir: &Path) -> std::result::Result<bool, u32> {
+pub fn folder_there(dir: &Path) -> std::result::Result<bool, u32> {
     match std::fs::metadata(dir) {
         Ok(m) => Ok(m.is_dir()),
         Err(e) => crate::fsys::Ways::default().blocked(dir).map_or(Ok(!matches!(e.raw_os_error(), Some(2 | 3))), Err),

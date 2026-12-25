@@ -366,6 +366,23 @@ pub fn record(app: &App) {
     later(app.hwnd);
 }
 
+/// Folders are somewhere else now (follow.rs) and are shown there as they were. A picker does not save it.
+pub fn moved(ways: &crate::follow::Ways, save: bool) {
+    STORE.with(|s| {
+        let mut s = s.borrow_mut();
+        let to = |k: &String| ways.path(Path::new(k)).map(|p| (k.clone(), p.to_string_lossy().to_lowercase()));
+        let hits: Vec<(String, String)> = s.places.keys().filter(|k| !k.starts_with(':')).filter_map(to).filter(|(a, b)| a != b).collect();
+        let looks: Vec<_> = hits.into_iter().filter_map(|(a, b)| Some((b, s.places.remove(&a)?))).collect();
+        s.changed |= save && !looks.is_empty();
+        if s.changed
+            && let Some(&h) = crate::win::windows().first()
+        {
+            later(h);
+        }
+        s.places.extend(looks);
+    });
+}
+
 fn later(hwnd: HWND) {
     if !hwnd.is_invalid() {
         unsafe {

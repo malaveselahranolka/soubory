@@ -288,6 +288,52 @@ pub fn refresh(app: &mut App) {
     }
 }
 
+/// Folders are somewhere else now (follow.rs): they stay open there, with what is open in them. Under a
+/// place of the sidebar that went away itself nothing changes, for its row keeps the old path.
+pub fn follow(app: &mut App, ways: &crate::follow::Ways) {
+    if !app.prefs.side_tree {
+        return;
+    }
+    let mut any = false;
+    let mut to = |p: PathBuf| match ways.path(&p) {
+        Some(n) => {
+            any = true;
+            n
+        }
+        None => p,
+    };
+    for (root, open) in &mut app.tree.open {
+        if ways.path(root).is_none() {
+            *open = std::mem::take(open).into_iter().map(&mut to).collect();
+        }
+    }
+    app.tree.kids = std::mem::take(&mut app.tree.kids).into_iter().map(|(p, k)| (to(p), k)).collect();
+    for (dir, k) in &mut app.tree.kids {
+        let Some(dirs) = &mut k.dirs else { continue };
+        dirs.retain_mut(|kid| {
+            let Some(n) = ways.path(&kid.path) else { return true };
+            any = true;
+            if let Some(name) = n.file_name().filter(|_| n.file_name() != kid.path.file_name()) {
+                kid.label = name.to_string_lossy().into_owned();
+            }
+            kid.path = n;
+            kid.path.parent() == Some(&**dir)
+        });
+    }
+    if any {
+        // The row in focus is found again by its new path.
+        for r in &mut app.side_rows {
+            if let Row::Item { loc, twig: Twig { root: Some(root), .. }, .. } = r
+                && ways.path(root).is_none()
+            {
+                ways.loc(loc);
+            }
+        }
+        regrow(app);
+        refresh(app);
+    }
+}
+
 /// The folder on show changed on disk.
 pub fn folder_changed(app: &mut App) {
     if app.prefs.side_tree

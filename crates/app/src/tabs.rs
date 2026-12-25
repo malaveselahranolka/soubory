@@ -25,6 +25,11 @@ thread_local! {
     static CLOSED: RefCell<Vec<(usize, Vec<Tab>)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// `f` for every tab that was closed and can come back; whether it was true for one.
+pub fn each_closed(mut f: impl FnMut(&mut Tab) -> bool) -> bool {
+    CLOSED.with(|c| c.borrow_mut().iter_mut().flat_map(|c| &mut c.1).fold(false, |any, t| f(t) | any))
+}
+
 struct Strip {
     /// Where tabs show (they may reach past it on both sides).
     area: Rect,
