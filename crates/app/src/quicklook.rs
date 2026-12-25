@@ -347,19 +347,15 @@ pub fn follow(app: &mut App) {
         return;
     }
     let Some((path, entry, index)) = current_item(app) else { return };
-    let same = QL.with(|q| {
-        q.borrow().as_ref().map(|ql| {
-            let e = &ql.entry;
-            let content = e.size == entry.size && e.modified == entry.modified;
-            // In place only for a folder (its size arrived) or an item that just moved; a file
-            // whose size or date changed is previewed again.
-            (ql.path == path && (entry.is_dir || content), ql.index == index && content && e.sized == entry.sized)
-        })
+    let hidden = app.prefs.show_hidden;
+    let same = with_ql(|ql| {
+        ql.view.hidden = hidden;
+        (ql.view.has(&path, &entry), ql.index == index && (ql.entry.size, ql.entry.sized) == (entry.size, entry.sized))
     });
     match same {
         Some((true, true)) => {}
         // The same item moved (a re-sort) or its folder size arrived: no reload, the preview
-        // keeps playing.
+        // keeps playing. Else it changed, or the user wants to see other items of a folder.
         Some((true, false)) => {
             with_ql(|ql| {
                 ql.index = index;

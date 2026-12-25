@@ -299,6 +299,8 @@ pub struct Preview {
     moved: bool,
     /// The user has hidden items shown.
     pub hidden: bool,
+    /// What a folder was read with ([`Preview::with`]).
+    listed: (bool, bool),
     /// Largest side of a decoded picture; 0: pictures are left to thumbnails.
     max_px: u32,
     bmp: Option<ID2D1Bitmap>,
@@ -346,6 +348,7 @@ impl Preview {
             missing: None,
             moved: false,
             hidden: false,
+            listed: (false, false),
             max_px,
             bmp: None,
             flow: Flow::default(),
@@ -366,10 +369,22 @@ impl Preview {
         self.window = window;
     }
 
+    /// Which items of a folder are shown: hidden ones, and Windows' own files.
+    fn with(&self) -> (bool, bool) {
+        (self.hidden, fsys::SHOW_PROTECTED.load(SeqCst))
+    }
+
+    /// Whether `path` is shown as it is now. The size of a folder says nothing about that, it is
+    /// counted later; which items the user wants to see does.
+    pub fn has(&self, path: &Path, e: &Entry) -> bool {
+        let same = |o: &Entry| (o.is_dir, o.modified, o.attrs) == (e.is_dir, e.modified, e.attrs) && (e.is_dir || o.size == e.size);
+        self.path == path && self.entry.as_ref().is_some_and(same) && (!e.is_dir || self.listed == self.with())
+    }
+
     /// Shows `path`; nothing happens when it is shown already and has not changed.
     pub fn show(&mut self, path: &Path, e: &Entry) {
         HUB.store(crate::win::hub().0 as isize, SeqCst);
-        if self.path == path && self.entry.as_ref().is_some_and(|o| o.size == e.size && o.modified == e.modified && o.attrs == e.attrs) {
+        if self.has(path, e) {
             return;
         }
         // Playing goes on while the file grows (a download, a recording).
@@ -385,6 +400,7 @@ impl Preview {
         }
         self.path = path.to_path_buf();
         self.entry = Some(e.clone());
+        self.listed = self.with();
         self.start();
     }
 
@@ -1741,6 +1757,32 @@ pub(crate) mod tests {
             p.no_thumbnail();
             assert_eq!((p.why(), p.state()), (reason, reason.unwrap_or("icon")), "{name}");
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The list of what is in a folder is read again once that may have changed, and not because its
+    /// size was counted.
+    #[test]
+    fn a_folder_that_changed_is_read_again() {
+        let d = std::env::temp_dir().join(format!("fm-again-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("složka")).unwrap();
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        let mut again = |hidden: bool, name: &str, e: Entry| {
+            let was = p.stamp();
+            p.hidden = hidden;
+            p.show(&d.join(name), &e);
+            p.stamp() > was
+        };
+        let dir = Entry { is_dir: true, modified: 5, attrs: 0x10, ..entry("složka", 0) };
+        assert!(again(false, "složka", dir.clone()) && !again(false, "složka", dir.clone()));
+        let sized = Entry { size: 9, sized: true, ..dir };
+        assert!(!again(false, "složka", sized.clone()), "only its size is known now");
+        let newer = Entry { modified: 6, ..sized };
+        assert!(again(false, "složka", newer.clone()), "something was added");
+        assert!(again(true, "složka", newer.clone()) && !again(true, "složka", newer), "hidden items are shown");
+        let file = Entry { modified: 5, attrs: 0x20, ..entry("a.txt", 4) };
+        assert!(again(true, "a.txt", file.clone()) && !again(false, "a.txt", file.clone()), "a file has none");
+        assert!(again(false, "a.txt", Entry { size: 5, ..file }));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
