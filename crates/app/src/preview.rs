@@ -1625,8 +1625,10 @@ fn decode(path: &Path, max: u32) -> Option<Picture> {
         scaler.Initialize(&frame, sw, sh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
         let mut src: IWICBitmapSource = scaler.cast().ok()?;
         if let Some(t) = orientation {
+            // It asks for the rows of its source again and again: a photo of 12 megapixels took minutes.
+            let kept = wic.CreateBitmapFromSource(&src, WICBitmapCacheOnLoad).ok()?;
             let rot = wic.CreateBitmapFlipRotator().ok()?;
-            rot.Initialize(&src, t).ok()?;
+            rot.Initialize(&kept, t).ok()?;
             src = rot.cast().ok()?;
         }
         let conv = wic.CreateFormatConverter().ok()?;
