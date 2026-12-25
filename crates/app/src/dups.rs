@@ -2476,6 +2476,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_fitted_column_shows_the_whole_advice() {
+        let d = copies("fit");
+        let mut app = opened(&d);
+        let w = app.gfx().unwrap().measure(advice(app.tab(), 0), Font::Body);
+        assert!(w > 60.0);
+        crate::columns::fit(&mut app, SortKey::Advice);
+        let now = app.tab().cols.iter().find(|c| c.0 == SortKey::Advice).unwrap().1;
+        // (The painter leaves 8 on both sides.)
+        assert!(now >= w + 16.0 && now < w + 40.0, "{now} for {w}");
+    }
+
     /// Groups past the limit wait for their turn, and nothing is done to what is not on show.
     #[test]
     fn a_thousand_groups_at_most() {
