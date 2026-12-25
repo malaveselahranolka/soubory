@@ -163,7 +163,11 @@ pub fn turn(path: &Path, quarters: u8, back: Back) -> Result<Turned, No> {
         let _alone = alone(size.map_or(0, png::Size::bytes));
         all(&mut old, &mut bytes)?;
         match png::turn(&bytes, quarters) {
-            Ok(new) if same_picture(&bytes, &new, quarters) == Some(true) => Some(New { bytes: new, format: Format::Png, white: false, first: false }),
+            Ok(new) => match same_picture(&bytes, &new, quarters) {
+                Ok(true) => Some(New { bytes: new, format: Format::Png, white: false, first: false }),
+                Err(No::Large) => return Err(No::Large),
+                _ => None,
+            },
             Err(png::No::Several) => return Err(No::Several),
             Err(png::No::Large) => return Err(No::Large),
             _ => None,
@@ -513,27 +517,27 @@ fn read_out(s: &IStream) -> windows::core::Result<Vec<u8>> {
 }
 
 /// Whether Windows' reader sees in `new` the picture of `old` turned right by `quarters`: the same
-/// kind of pixels, the same palette, every pixel. None: it cannot tell.
-fn same_picture(old: &[u8], new: &[u8], quarters: u8) -> Option<bool> {
-    let wic = factory().ok()?;
+/// kind of pixels, the same palette, every pixel. An error: it cannot tell.
+fn same_picture(old: &[u8], new: &[u8], quarters: u8) -> Result<bool, No> {
+    let wic = factory()?;
     let stored = |bytes: &[u8]| unsafe {
-        let (_, frame) = first_frame(&wic, bytes).ok()?;
-        let layout = frame.GetPixelFormat().ok()?;
-        let kind: IWICPixelFormatInfo = wic.CreateComponentInfo(&layout).ok()?.cast().ok()?;
+        let (_, frame) = first_frame(&wic, bytes)?;
+        let layout = frame.GetPixelFormat()?;
+        let kind: IWICPixelFormatInfo = wic.CreateComponentInfo(&layout)?.cast()?;
         let (mut w, mut h) = (0, 0);
-        frame.GetSize(&mut w, &mut h).ok()?;
-        let size = png::Size { w: w as usize, h: h as usize, bits: kind.GetBitsPerPixel().ok()? as usize };
-        let mut px = png::zeroes(size.bytes())?;
-        frame.CopyPixels(std::ptr::null(), (size.bytes() / size.h) as u32, &mut px).ok()?;
-        let (palette, mut colours, mut n) = (wic.CreatePalette().ok()?, [0; 256], 0);
+        frame.GetSize(&mut w, &mut h)?;
+        let size = png::Size { w: w as usize, h: h as usize, bits: kind.GetBitsPerPixel()? as usize };
+        let mut px = png::zeroes(size.bytes()).ok_or(No::Large)?;
+        frame.CopyPixels(std::ptr::null(), (size.bytes() / size.h) as u32, &mut px)?;
+        let (palette, mut colours, mut n) = (wic.CreatePalette()?, [0; 256], 0);
         if frame.CopyPalette(&palette).is_ok() {
-            palette.GetColors(&mut colours, &mut n).ok()?;
+            palette.GetColors(&mut colours, &mut n)?;
         }
-        Some((layout, size, px, n, colours))
+        Ok::<_, No>((layout, size, px, n, colours))
     };
     let (a, b) = (stored(old)?, stored(new)?);
-    let (size, px) = png::turn_pixels(a.1, &a.2, quarters)?;
-    Some((a.0, size, px, a.3, a.4) == b)
+    let (size, px) = png::turn_pixels(a.1, &a.2, quarters).ok_or(No::Large)?;
+    Ok((a.0, size, px, a.3, a.4) == b)
 }
 
 #[cfg(test)]
@@ -750,16 +754,16 @@ pub(crate) mod tests {
         let old = png::tests::file(s, 8, 3, &px, &palette(0), &[]);
         let (size, turned) = png::turn_pixels(s, &px, 1).unwrap();
         let new = |px: &[u8], v, colour| png::tests::file(size, 8, colour, px, &if colour == 3 { palette(v) } else { Vec::new() }, &[]);
-        assert_eq!(same_picture(&old, &new(&turned, 0, 3), 1), Some(true));
-        assert_eq!(same_picture(&old, &new(&turned, 0, 3), 3), Some(false));
-        assert_eq!(same_picture(&old, &new(&turned, 1, 3), 1), Some(false));
-        assert_eq!(same_picture(&old, &new(&turned, 0, 0), 1), Some(false));
+        assert_eq!(same_picture(&old, &new(&turned, 0, 3), 1), Ok(true));
+        assert_eq!(same_picture(&old, &new(&turned, 0, 3), 3), Ok(false));
+        assert_eq!(same_picture(&old, &new(&turned, 1, 3), 1), Ok(false));
+        assert_eq!(same_picture(&old, &new(&turned, 0, 0), 1), Ok(false));
         for at in 0..turned.len() {
             let mut other = turned.clone();
             other[at] ^= 1;
-            assert_eq!(same_picture(&old, &new(&other, 0, 3), 1), Some(false), "pixel {at}");
+            assert_eq!(same_picture(&old, &new(&other, 0, 3), 1), Ok(false), "pixel {at}");
         }
-        assert_eq!(same_picture(&old, b"\x89PNG no more", 1), None);
+        assert_eq!(same_picture(&old, b"\x89PNG no more", 1), Err(No::Unread));
     }
 
     #[test]
@@ -945,6 +949,53 @@ pub(crate) mod tests {
         let head = |w: u32, h: u32| [b"\x89PNG\r\n\x1a\n", &png::tests::block(b"IHDR", &[&w.to_be_bytes()[..], &h.to_be_bytes(), &[1, 0, 0, 0, 0]].concat())[..]].concat();
         assert_eq!(turn(&d.file("a.png", &head(92_000, 92_000)), 1, None).err(), Some(No::Large));
         assert_eq!(turn(&d.file("a.png", &head(20_000, 20_000)), 1, None).err(), Some(No::Unread));
+    }
+
+    /// Where the memory runs out, wherever that is, the picture stays as it is and fm goes on. (The
+    /// limit is for a whole process, so this test starts itself once more.)
+    #[test]
+    fn little_memory_ends_nothing() {
+        use windows::Win32::System::{JobObjects::*, ProcessStatus::*, Threading::GetCurrentProcess};
+        const FILE: &str = "FM_TEST_LITTLE_MEMORY";
+        let Some(p) = std::env::var_os(FILE).map(PathBuf::from) else {
+            let d = Dir::new("little-memory");
+            let s = png::Size { w: 600, h: 350, bits: 64 };
+            let p = d.file("a.png", &png::tests::file(s, 16, 6, &png::tests::pixels(s), &[], &[]));
+            let out = crate::helper::quiet(&std::env::current_exe().unwrap().to_string_lossy()).args(["--exact", "picture::tests::little_memory_ends_nothing", "--nocapture"]).env(FILE, &p).output().unwrap();
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.status.success(), "{:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+            return;
+        };
+        com();
+        let was = std::fs::read(&p).unwrap();
+        let (mut large, mut made) = (0, 0);
+        unsafe {
+            let job = CreateJobObjectW(None, None).unwrap();
+            AssignProcessToJobObject(job, GetCurrentProcess()).unwrap();
+            let limit = |bytes: usize| {
+                let mut l = JOBOBJECT_EXTENDED_LIMIT_INFORMATION { ProcessMemoryLimit: bytes, ..Default::default() };
+                l.BasicLimitInformation.LimitFlags = if bytes > 0 { JOB_OBJECT_LIMIT_PROCESS_MEMORY } else { JOB_OBJECT_LIMIT(0) };
+                SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const l).cast(), size_of_val(&l) as u32).unwrap();
+            };
+            // Everything that is loaded only once is there.
+            turn(&p, 1, None).unwrap();
+            for mb in (1..16).step_by(2) {
+                std::fs::write(&p, &was).unwrap();
+                let mut now = PROCESS_MEMORY_COUNTERS::default();
+                GetProcessMemoryInfo(GetCurrentProcess(), &mut now, size_of_val(&now) as u32).unwrap();
+                limit(now.PagefileUsage + (mb << 20));
+                let r = turn(&p, 1, None);
+                limit(0);
+                match r {
+                    Ok(_) => made += 1,
+                    Err(e) => {
+                        assert_eq!((e, std::fs::read(&p).unwrap() == was), (No::Large, true), "{mb} MB");
+                        large += 1;
+                    }
+                }
+            }
+        }
+        assert!(large > 3 && made > 0, "{large} times too little, {made} times enough");
     }
 
     #[test]
