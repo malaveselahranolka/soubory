@@ -1056,6 +1056,18 @@ fn parse_info(d: &[u8]) -> Option<(PathBuf, u64)> {
     Some((PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&units[..end])), when))
 }
 
+/// The steps of Ctrl+Z and those of Ctrl+Y, the next one first: what each knows of its items, by their names.
+#[cfg(test)]
+pub fn stacks() -> [Vec<Vec<String>>; 2] {
+    let n = |p: &Path| if crate::tags::binned(p) { "koš".to_string() } else { ops::name(p) };
+    let fact = |f: &Fact| match f {
+        Fact::Moved(a, b) | Fact::Recycled(a, b) => format!("{} > {}", n(a), n(b)),
+        f => format!("+ {}", n(at(f))),
+    };
+    let all = |s: &[Step]| s.iter().rev().map(|s| s.facts.iter().map(fact).collect()).collect();
+    S.with_borrow(|s| [all(&s.undo), all(&s.redo)])
+}
+
 /// What tests have put into the user's bin (`$R…`).
 #[cfg(test)]
 pub static BINNED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());

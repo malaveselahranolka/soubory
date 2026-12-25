@@ -930,7 +930,7 @@ fn into_bin(items: &[Item]) -> Report {
                 })?;
                 let put = || unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) };
                 #[cfg(test)]
-                let put = || tests::PUT.with_borrow(|f| f.as_ref().map_or_else(put, |f| Items::default().get(&f(&it.src, n))));
+                let put = || tests::PUT.with_borrow(|f| f.as_ref().and_then(|f| f(&it.src, n)).map_or_else(put, |to| Items::default().get(&to?)));
                 let made = put();
                 let bin = made.as_ref().ok().and_then(path_of).map(|p| long_form(&p));
                 // Before the other version takes the name, or the shell takes that one for gone.

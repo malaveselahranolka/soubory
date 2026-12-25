@@ -518,6 +518,7 @@ fn what_the_bin_does_not_take_is_never_deleted_instead() {
     assert!(matches!(&r.facts[..], [Fact::Recycled(p, bin)] if *p == a && there(bin)), "{r:?}");
 }
 
+type Put = dyn Fn(&Path, u64) -> Option<Result<PathBuf>>;
 thread_local! {
     /// What is in the bin and how much it may hold, for a test (None: nobody can tell). The real one is
     /// the user's.
@@ -526,8 +527,9 @@ thread_local! {
     pub(crate) static BINLESS: Cell<bool> = const { Cell::new(false) };
     /// What the user presses in a dialog, and does meanwhile.
     pub(crate) static ANSWER: RefCell<Option<Box<dyn FnMut() -> i32>>> = const { RefCell::new(None) };
-    /// What goes into the bin (and its bytes) goes there instead: it says where.
-    pub(crate) static PUT: RefCell<Option<Box<dyn Fn(&Path, u64) -> PathBuf>>> = const { RefCell::new(None) };
+    /// What goes into the bin (and its bytes) goes there instead, or nowhere: it says where, or why not. None: it
+    /// goes into the bin all the same.
+    pub(crate) static PUT: RefCell<Option<Box<Put>>> = const { RefCell::new(None) };
     static FRESH: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     pub(crate) static PATIENCE: Cell<Duration> = const { Cell::new(Duration::from_secs(600)) };
     /// The next question is "Zkusit znovu" and hears yes, once this is done; what it said.
@@ -1054,7 +1056,7 @@ impl Fake {
                 *u = (u.0 + n, u.1 || u.0 + n > room);
                 let to = dir.join(p.file_name().unwrap());
                 std::fs::rename(p, &to).unwrap();
-                to
+                Some(Ok(to))
             })));
             begin();
             let r = run(h, files);
