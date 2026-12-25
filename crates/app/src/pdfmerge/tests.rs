@@ -744,7 +744,7 @@ fn links_forms_and_layers_go_along() {
     for kind in [Kind::Table, Kind::Stream(9)] {
         let b = document(kind, &rich(), "/Root 1 0 R");
         let (new, notes) = merged(&[("prvni", &b), ("druhy \u{17e}lu\u{165}", &b)]);
-        assert_eq!(notes, vec![vec!["EmbeddedFiles", "Sig"]; 2]);
+        assert_eq!(notes, vec![vec!["CO", "EmbeddedFiles", "Sig"]; 2]);
         same_pages(&d, &[b.clone(), b.clone()], &new);
         let mut s = Shown::open(&d.file("a.pdf", &new)).unwrap();
         // The hidden layer stays hidden in both, the other one is seen.
@@ -1188,6 +1188,155 @@ fn fields_that_no_form_lists_show_their_own_value() {
     assert!(dark[0] > dark[2] && dark[2] > dark[1], "{dark:?}");
 }
 
+/// What a form says for all its fields holds for those too that it does not list, or lists nowhere.
+#[test]
+fn a_field_that_no_form_lists_keeps_what_its_form_says() {
+    let d = Dir::new("defaults");
+    let (font, sub) = ("/Type/Font/Subtype/Type1/BaseFont", "/FontDescriptor<</Type/FontDescriptor/FontName/ABCDEF+X/Flags 4>>");
+    let form = |form: &str, base: &str, own: &str, more: &str| {
+        let b = [
+            &format!("<</Type/Catalog/Pages 2 0 R/AcroForm<<{form}/DR<</Font<</F1 8 0 R>>>>>>>>")[..],
+            "<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 300 300]>>",
+            "<</Type/Page/Parent 2 0 R/Annots[4 0 R 5 0 R 6 0 R]>>",
+            &format!("<</Type/Annot/Subtype/Widget/FT/Tx/T(a)/V(Jan)/Rect[20 20 280 90]/F 4{own}/P 3 0 R>>"),
+            &format!("<</Type/Annot/Subtype/Widget/FT/Tx/T(b)/V(Petr)/Rect[20 110 280 180]/F 4/DA(/F1 20 Tf 1 0 0 rg)/Q 1{more}>>"),
+            "<</Type/Annot/Subtype/Widget/Parent 7 0 R/Rect[20 200 280 290]/F 4>>",
+            "<</FT/Tx/T(c)/V(Pavel)/Kids[6 0 R]>>",
+            &format!("<<{font}/{base}>>"),
+        ];
+        document(Kind::Table, &b.map(text), "/Root 1 0 R")
+    };
+    let own = form("/Fields[4 0 R 5 0 R 7 0 R]/DA(/F1 40 Tf 0 g)", &format!("ABCDEF+X{sub}"), "", "");
+    let none = form("/Fields[]/DA(0 0 1 rg /F1 40 Tf)/Q 2", "Courier", "", "");
+    let some = form("/Fields[5 0 R]/DA(/F1 30 Tf 0 g)/Q 1", "Times-Roman", "", "");
+    for files in [vec![&none], vec![&own, &none, &some], vec![&some, &own, &none], vec![&none, &some, &own]] {
+        let (new, _) = merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>());
+        same_pages(&d, &files.iter().map(|b| b.to_vec()).collect::<Vec<_>>(), &new);
+        let (mut p, pages) = inside(&new);
+        for (page, file) in pages.iter().zip(&files) {
+            let base = if *file == &own { "/ABCDEF+X" } else if *file == &none { "/Courier" } else { "/Times-Roman" };
+            for n in 0..3 {
+                assert_eq!(font_of(&mut p, page, n), base, "{n}");
+            }
+        }
+    }
+    // Whether the viewer is to draw the fields counts for them too.
+    let anew = form("/Fields[]/NeedAppearances true", "Courier", "", "");
+    for (files, all) in [(vec![&anew, &anew], true), (vec![&anew, &none], false), (vec![&none, &anew], false)] {
+        let (new, left) = merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>());
+        assert_eq!(inside(&new).0.root("AcroForm.NeedAppearances"), all.to_string());
+        for (file, left) in files.iter().zip(left) {
+            assert_eq!(left.contains(&"NeedAppearances"), !all && *file == &anew);
+        }
+    }
+    // A form without a field does not count.
+    let mut b = book();
+    b[0] = text("<</Pages 2 0 R/AcroForm<</Fields[]>>>>");
+    let (new, left) = merged(&[("a", &anew), ("b", &document(Kind::Table, &b, "/Root 1 0 R"))]);
+    assert_eq!((inside(&new).0.root("AcroForm.NeedAppearances"), left), ("true".into(), vec![vec![]; 2]));
+}
+
+/// The font that a viewer finds for note `n` of a page: by its DA, or that of a field above it.
+fn font_of(p: &mut Inside, page: &str, n: usize) -> String {
+    let mut at = p.at(page.as_bytes(), &format!("Annots.{n}"));
+    while p.at(at.as_bytes(), "DA").is_empty() {
+        at = p.at(at.as_bytes(), "Parent");
+        assert!(!at.is_empty(), "no DA");
+    }
+    let da = meant(p.at(at.as_bytes(), "DA").as_bytes());
+    let mut l = Lex(&da, 0);
+    let font = std::iter::from_fn(|| Some(l.token()).filter(|t| !t.is_empty())).find(|t| t[0] == b'/').map(name).unwrap();
+    p.root(&format!("AcroForm.DR.Font.{}.BaseFont", String::from_utf8(font).unwrap()))
+}
+
+/// A field may name a font that its form does not have. It does not get the one of another file, but for
+/// the fonts that viewers know by their names.
+#[test]
+fn a_font_that_a_form_does_not_have_is_not_that_of_another_file() {
+    let form = |fonts: &str, da: &str| {
+        let b = [
+            &format!("<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[4 0 R]/DR<</Font<<{fonts}>>>>>>>>")[..],
+            "<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 300 300]>>",
+            "<</Type/Page/Parent 2 0 R/Annots[4 0 R]>>",
+            &format!("<</Type/Annot/Subtype/Widget/FT/Tx/T(a)/V(Jan)/Rect[20 100 280 180]/F 4/DA({da})/P 3 0 R>>"),
+        ];
+        document(Kind::Table, &b.map(text), "/Root 1 0 R")
+    };
+    let font = |name: &str, base: &str| format!("/{name}<</Type/Font/Subtype/Type1/BaseFont/{base}>>");
+    let (da, own) = ("/F1 12 Tf 0 g", "ABCDEF+X/FontDescriptor<</Type/FontDescriptor/Flags 4>>");
+    let (with, without, none) = (form(&font("F1", own), da), form(&font("G", "Courier"), da), form("", da));
+    let zapf = [form(&font("ZaDb", "ZapfDingbats"), "/ZaDb 0 Tf"), form("", "/ZaDb 0 Tf")];
+    for files in [vec![&with, &without, &none], vec![&without, &with, &none, &with], vec![&none, &without, &with]] {
+        let (mut p, pages) = inside(&merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>()).0);
+        for (page, file) in pages.iter().zip(&files) {
+            assert_eq!(font_of(&mut p, page, 0), if *file == &with { "/ABCDEF+X" } else { "" });
+        }
+        assert_eq!(dict(p.root("AcroForm.DR.Font").as_bytes()).len(), if files.contains(&&without) { 2 } else { 1 });
+    }
+    for files in [[&zapf[0], &zapf[1]], [&zapf[1], &zapf[0]]] {
+        let (mut p, pages) = inside(&merged(&files.map(|b| ("a", &b[..]))).0);
+        for page in pages {
+            assert_eq!((font_of(&mut p, &page, 0), p.at(page.as_bytes(), "Annots.0.DA")), ("/ZapfDingbats".into(), "(/ZaDb 0 Tf)".into()));
+        }
+    }
+}
+
+/// A font that every viewer has is another one when its code gives it other letters, as Czech forms do.
+#[test]
+fn a_standard_font_with_letters_of_its_own_stays() {
+    let form = |coded: &str| {
+        let b = [
+            &format!("<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[4 0 R]/DR<</Font<</Helv<</Type/Font/Subtype/Type1/BaseFont/Helvetica{coded}>>>>>>>>>>")[..],
+            "<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 300 300]>>",
+            "<</Type/Page/Parent 2 0 R/Annots[4 0 R]>>",
+            "<</Type/Annot/Subtype/Widget/FT/Tx/T(a)/V(Jan)/Rect[20 100 280 180]/F 4/DA(/Helv 12 Tf 0 g)/P 3 0 R>>",
+            "<</Type/Encoding/Differences[232/ccaron 248/rcaron]>>",
+        ];
+        document(Kind::Table, &b.map(text), "/Root 1 0 R")
+    };
+    let (plain, win) = (form(""), form("/Encoding/WinAnsiEncoding"));
+    let (czech, same, other) = (form("/Encoding 5 0 R"), form("/Name/Helv/Encoding<</Type/Encoding/Differences[232/ccaron 248/rcaron]>>"), form("/Encoding<</Differences[232/egrave]>>"));
+    for files in [vec![&win, &czech], vec![&czech, &win], vec![&plain, &czech, &win, &same, &other, &czech, &plain]] {
+        let (mut p, pages) = inside(&merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>()).0);
+        for (page, file) in pages.iter().zip(&files) {
+            let da = meant(p.at(page.as_bytes(), "Annots.0.DA").as_bytes());
+            let font = String::from_utf8(name(Lex(&da, 0).token())).unwrap();
+            let want = if [&czech, &same].contains(file) { "/ccaron" } else if *file == &other { "/egrave" } else { "" };
+            assert_eq!(p.root(&format!("AcroForm.DR.Font.{font}.Encoding.Differences.1")), want, "{font}");
+        }
+        assert_eq!(dict(p.root("AcroForm.DR.Font").as_bytes()).len(), if files.len() == 2 { 2 } else { 3 });
+    }
+}
+
+/// A little file must not become gigabytes before the last check refuses them, neither on the disk nor in memory.
+#[test]
+fn what_would_be_too_large_is_not_written() {
+    let with = |notes: String, da: &str| {
+        let mut b = rich();
+        b[2] = text(&format!("<</Type/Page/Parent 2 0 R/Annots[{notes}]>>"));
+        b.extend([text(&format!("({da})")), text("<</Type/Font/Subtype/Type1/BaseFont/Courier>>")]);
+        b[8] = text("<</Fields[]/DR<</Font<</F 31 0 R>>>>>>");
+        document(Kind::Table, &b, "/Root 1 0 R")
+    };
+    let first = document(Kind::Table, &rich(), "/Root 1 0 R");
+    let add = |b: Vec<u8>, at: u64| {
+        let mut doc = Doc::new(io::sink(), 2).unwrap();
+        doc.add(&mut Pdf::open(first.clone(), GO).unwrap(), 0, "a").unwrap();
+        doc.at = doc.at.max(at);
+        doc.add(&mut Pdf::open(b, GO).unwrap(), 1, "b")
+    };
+    let small = with("10 0 R".into(), "/F 12 Tf");
+    assert_eq!(add(small.clone(), 0), Ok(()));
+    assert_eq!(add(small, 2 * ALL_MAX as u64 - 999), Err(large("the new file")));
+    // Fields that say how they are written in the same long words: they pay for what becomes of these.
+    let mut p = Pdf::open(with("<</Subtype/Widget/Rect[0 0 9 9]/DA 30 0 R>>".repeat(9), &"/F ".repeat(100_000)), GO).unwrap();
+    p.budget = 9 << 20;
+    let mut doc = Doc::new(io::sink(), 2).unwrap();
+    doc.add(&mut Pdf::open(first, GO).unwrap(), 0, "a").unwrap();
+    let r = doc.add(&mut p, 1, "b");
+    assert_eq!(r, Err(large("too much work")), "{} MB for 9", doc.at >> 20);
+}
+
 /// The gate believes [`built`] where the engine is restless, so it has to see every kind of change.
 #[test]
 fn a_change_of_a_piece_is_seen() {
@@ -1248,7 +1397,7 @@ fn it_is_whole_and_replaces_nothing() {
     let steps = std::cell::RefCell::new(Vec::new());
     let made = write(&[a.clone(), b.clone(), a.clone()], &there, &|i, n, name| steps.borrow_mut().push(format!("{i}/{n} {name}")), GO).unwrap();
     assert_eq!(steps.into_inner(), ["0/3 a.pdf", "1/3 Podpis\u{e1}n.pdf", "2/3 a.pdf"]);
-    assert_eq!(made.left, [(1, "EmbeddedFiles"), (1, "Sig")].into());
+    assert_eq!(made.left, [(1, "CO"), (1, "EmbeddedFiles"), (1, "Sig")].into());
     assert_eq!(made.path, d.0.join("Slou\u{10d}en\u{e9} (2).pdf"));
     assert_eq!(std::fs::read(&there).unwrap(), b"mine");
     assert_eq!(look(&made.path, GO), Ok(12));

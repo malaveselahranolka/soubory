@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map:
 use std::io::{self, BufWriter, Read, Write};
 use std::{fs::File, hash::Hasher, ops::Range, os::windows::fs::MetadataExt, path::Path, path::PathBuf, time::Duration};
 
+mod forms;
 mod notes;
 mod parts;
 mod pictures;
@@ -445,7 +446,7 @@ impl<'s> Pdf<'s> {
         let row = of("Columns", 1).saturating_mul(pixel).div_ceil(8);
         match of("Predictor", 1) {
             1 => Ok(b),
-            10..=15 if (1..=b.len() as u64).contains(&row) => Ok(unfilter(&b, row as usize, (pixel / 8).max(1) as usize)),
+            10..=15 if (1..=b.len() as u64).contains(&row) => Ok(parts::unfilter(&b, row as usize, (pixel / 8).max(1) as usize)),
             _ => Err(Unfit(BAD, "a predictor")),
         }
     }
@@ -492,21 +493,6 @@ impl<'s> Pdf<'s> {
     }
 }
 
-/// Undoes PNG's filters: each row says how it differs from the one above.
-fn unfilter(b: &[u8], row: usize, pixel: usize) -> Vec<u8> {
-    let mut out = vec![0; row];
-    for line in b.chunks_exact(row + 1) {
-        for (i, v) in line[1..].iter().enumerate() {
-            let (up, left) = (out[out.len() - row], if i < pixel { 0 } else { out[out.len() - pixel] });
-            let corner = if i < pixel { 0 } else { out[out.len() - row - pixel] };
-            let nearest = [left, up, corner].into_iter().min_by_key(|v| (left as i32 + up as i32 - corner as i32 - *v as i32).abs());
-            let add = [0, left, up, ((left as u16 + up as u16) / 2) as u8, nearest.unwrap_or(0)];
-            out.push(v.wrapping_add(add.get(line[0] as usize).copied().unwrap_or(0)));
-        }
-    }
-    out.split_off(row)
-}
-
 /// Object 1 is the catalog, 2 the page tree, 3 the bookmarks; those of the files follow, then the
 /// fields above their forms.
 struct Doc<W: Write> {
@@ -518,14 +504,14 @@ struct Doc<W: Write> {
     trees: String,
     pages: usize,
     forms: String,
-    /// By name, with their [`Pdf::print`], for viewers look for those of all fields in one place.
-    fonts: BTreeMap<Vec<u8>, (Vec<u8>, u64)>,
+    /// By name, for viewers look for those of all fields in one place.
+    fonts: BTreeMap<Vec<u8>, forms::Font>,
     /// From which page on the pages are numbered how, and whether that is more than 1 to the last.
     labels: (BTreeMap<usize, Vec<u8>>, bool),
     /// What the catalog says of colours for print, and the print of that while all files say the same, or 0.
     colours: (Vec<u8>, u64),
-    /// All forms want their fields drawn anew by the viewer, which does it for all or none.
-    fill: bool,
+    /// All files with fields want them drawn anew by the viewer, which does it for all or none.
+    fill: Option<bool>,
     /// All, those not to be seen, and rules by which some are seen only on paper.
     layers: [Vec<u8>; 3],
     left: BTreeSet<(usize, &'static str)>,
@@ -534,8 +520,11 @@ struct Doc<W: Write> {
     own: HashSet<u32>,
     order: Vec<u32>,
     names: [HashMap<Vec<u8>, Vec<u8>>; 2],
-    /// What fonts of its form are called now, when another font had their name.
-    called: HashMap<Vec<u8>, Vec<u8>>,
+    /// What follows the names of its fonts now, when another font had them.
+    called: HashMap<Vec<u8>, String>,
+    /// What its form says for all fields, by the key, and whether there are any on its pages.
+    for_all: Vec<(&'static str, Vec<u8>)>,
+    fields: bool,
     /// Its objects' new numbers. True: a page, a note on it, a field, a bookmark or a list of them.
     new: HashMap<u32, (u32, bool)>,
     queue: VecDeque<u32>,
@@ -545,13 +534,16 @@ struct Doc<W: Write> {
 
 impl<W: Write> Doc<W> {
     fn new(to: W, files: usize) -> Res<Doc<W>> {
-        let (left, file, own, order, names, called, new, queue, more, layers, fonts, labels) = Default::default();
-        let mut d = Doc { to, at: 0, places: vec![0; 4 + 2 * files], files, trees: String::new(), pages: 0, forms: String::new(), fonts, labels, colours: Default::default(), fill: true, layers, left, file, own, order, names, called, new, queue, more };
+        let (left, file, own, order, names, called, new, queue, more, layers, fonts) = Default::default();
+        let (labels, colours, fill, for_all, fields) = Default::default();
+        let mut d = Doc { to, at: 0, places: vec![0; 4 + 2 * files], files, trees: String::new(), pages: 0, forms: String::new(), fonts, labels, colours, fill, layers, left, file, own, order, names, called, for_all, fields, new, queue, more };
         d.write(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n").map(|_| d)
     }
 
     fn write(&mut self, b: &[u8]) -> Res<()> {
         self.at += b.len() as u64;
+        // The last check would not read more, and a little file may lead here.
+        must(self.at <= 2 * ALL_MAX as u64, Unfit(LARGE, "the new file"))?;
         Ok(self.to.write_all(b)?)
     }
 
@@ -592,7 +584,10 @@ impl<W: Write> Doc<W> {
     /// list of them, may stand written out.
     fn whole(&mut self, pdf: &mut Pdf, raw: &[u8], more: &[u8], linked: bool) -> Res<Vec<u8>> {
         if raw.starts_with(b"<<") {
-            return self.entries(pdf, raw, more, linked);
+            // A field below none of ours, for the form does not list it, says itself what holds for all.
+            let alone = linked && more.is_empty() && get(raw, "Parent").is_empty() && matches!(get(raw, "Subtype"), b"" | b"/Widget");
+            let more = self.for_all.iter().filter(|w| alone && get(raw, w.0).is_empty()).fold(more.to_vec(), |m, w| [m, w.1.clone()].concat());
+            return self.entries(pdf, raw, &more, linked);
         }
         let Some(list) = raw.strip_prefix(b"[").filter(|_| linked) else { return Ok(self.value(raw, linked)) };
         let (mut t, mut l) = (b"[".to_vec(), Lex(list, 0));
@@ -632,12 +627,10 @@ impl<W: Write> Doc<W> {
                     self.left.insert((self.file, "Sig"));
                     continue;
                 }
-                b"DA" if linked && !self.called.is_empty() => {
-                    let text = meant(&pdf.real(v)?);
-                    let mut l = Lex(&text, 0);
-                    let words = std::iter::from_fn(|| Some(l.token()).filter(|t| !t.is_empty()));
-                    let new = words.flat_map(|t| [self.called.get(&name(t)).filter(|_| t[0] == b'/').map_or(t, |n| n), b" "].concat());
-                    format!("<{}>", new.map(|b| format!("{b:02X}")).collect::<String>()).into()
+                b"DA" if linked => self.styled(pdf, v)?,
+                b"Subtype" if linked => {
+                    self.fields |= v == b"/Widget";
+                    self.value(v, false)
                 }
                 b"Annots" | b"Kids" | b"Parent" | b"Popup" | b"IRT" | b"First" | b"Last" | b"Next" | b"Prev" if linked => self.whole(pdf, v, b"", true)?,
                 _ => self.value(v, false),
@@ -680,7 +673,8 @@ impl<W: Write> Doc<W> {
     /// Copies a document.
     fn add(&mut self, pdf: &mut Pdf, i: usize, title: &str) -> Res<()> {
         let (pages, root) = (pdf.pages()?, pdf.catalog.clone());
-        (self.file, self.own, self.order, self.called, self.new, self.more) = (i, pages.iter().copied().collect(), pages.clone(), HashMap::new(), HashMap::new(), HashMap::new());
+        (self.file, self.own, self.order, self.new, self.more) = (i, pages.iter().copied().collect(), pages.clone(), HashMap::new(), HashMap::new());
+        (self.called, self.for_all, self.fields) = Default::default();
         self.names = [HashMap::new(), dict(&pdf.find(&root, "Dests")?).into_iter().map(|(k, v)| (name(k), v.to_vec())).collect()];
         let names = pdf.find(&root, "Names")?;
         for (_, leaf) in pdf.leaves(get(&names, "Dests"))? {
@@ -712,45 +706,7 @@ impl<W: Write> Doc<W> {
         let mark = self.entries(pdf, &marks, format!("{mark}/Type null/Count -{count}").as_bytes(), true)?;
         self.put(4 + i as u32, &[&mark])?;
         let form = pdf.find(&root, "AcroForm")?;
-        // Two copies of one form would share what is filled in: each gets a field above its own.
-        let (above, mut kids, fields) = ((4 + self.files + i) as u32, Vec::new(), pdf.find(&form, "Fields")?);
-        let parent = format!("/Parent {above} 0 R").into_bytes();
-        let fonts = if array(&fields).is_empty() { Vec::new() } else { pdf.find(&form, "DR").and_then(|r| pdf.find(&r, "Font"))? };
-        for (k, v) in dict(&fonts) {
-            // Fonts that every viewer has are known by their names, which is worth more than how they are coded.
-            let font = pdf.real(v)?;
-            let known = get(&font, "Subtype") == b"/Type1" && get(&font, "FontDescriptor").is_empty();
-            let (was, print) = (name(k), pdf.print(if known { get(&font, "BaseFont") } else { v })?);
-            pdf.burn(100 * self.fonts.len())?;
-            let end = (1..).map(|n| if n == 1 { String::new() } else { format!("-{n}") }).find(|end| self.fonts.get(&[&was, end.as_bytes()].concat()).is_none_or(|f| f.1 == print)).unwrap_or_default();
-            let (new, v) = ([k, end.as_bytes()].concat(), self.value(v, false));
-            self.fonts.entry(name(&new)).or_insert(([&new[..], &v].concat(), print));
-            self.called.extend((!end.is_empty()).then_some((was, new)));
-        }
-        for f in array(&fields) {
-            let (mut top, mut up) = (Vec::new(), f.to_vec());
-            // Some lists name what lies below another field too, whose words count for it.
-            for _ in 0..DEPTH_MAX {
-                let o = pdf.real(&up)?;
-                if !o.starts_with(b"<<") || get(&o, "Type").starts_with(b"/Page") {
-                    break;
-                }
-                (top, up) = (up, get(&o, "Parent").to_vec());
-            }
-            match reference(&top) {
-                Some(n) if self.more.insert(n, parent.clone()).is_some() => {}
-                _ => kids.extend(self.whole(pdf, &top, &parent, true)?),
-            }
-        }
-        if !kids.is_empty() {
-            let more = [format!("/XFA null/SigFlags null/CO null/DR null/NeedAppearances null/Fields null/T({above})/Kids[").as_bytes(), &kids, b"]"].concat();
-            let t = self.entries(pdf, &form, &more, true)?;
-            self.put(above, &[&t])?;
-            self.forms += &format!("{above} 0 R ");
-            let anew = pdf.find(&form, "NeedAppearances")? == b"true";
-            self.fill &= anew;
-            self.left.extend(anew.then_some((i, "NeedAppearances")));
-        }
+        self.add_form(pdf, &form)?;
         let layers = pdf.find(&root, "OCProperties")?;
         let (all, view) = (pdf.find(&layers, "OCGs")?, pdf.find(&layers, "D")?);
         // All may be off but those that are on.
@@ -774,6 +730,11 @@ impl<W: Write> Doc<W> {
             let (begin, end) = if o.1.is_some() { ("stream\n", "\nendstream") } else { ("", "") };
             self.put(n, &[&t, begin.as_bytes(), &pdf.b[data], end.as_bytes()])?;
         }
+        if self.fields {
+            let anew = pdf.find(&form, "NeedAppearances")? == b"true";
+            self.fill = Some(anew && self.fill != Some(false));
+            self.left.extend(anew.then_some((i, "NeedAppearances")));
+        }
         let files = pdf.leaves(get(&names, "EmbeddedFiles"))?.iter().any(|l| !matches!(get(&l.1, "Names"), b"" | b"[]" | b"[ ]"));
         self.left.extend((files || !get(&root, "AF").is_empty()).then_some((i, "EmbeddedFiles")));
         let base = pdf.find(&root, "URI").and_then(|u| pdf.find(&u, "Base"))?;
@@ -783,12 +744,13 @@ impl<W: Write> Doc<W> {
 
     fn finish(&mut self) -> Res<()> {
         let Doc { files, trees, pages, forms, fonts, labels, colours, fill, layers, left, .. } = &mut *self;
-        left.retain(|l| !(*fill && l.1 == "NeedAppearances" || !colours.0.is_empty() && l.1 == "OutputIntents"));
+        let fill = *fill == Some(true);
+        left.retain(|l| !(fill && l.1 == "NeedAppearances" || !colours.0.is_empty() && l.1 == "OutputIntents"));
         let (tree, marks) = (format!("<</Type/Pages/Count {pages}/Kids[{trees}]>>"), format!("<</Type/Outlines/Count {files}/First 4 0 R/Last {} 0 R>>", 3 + *files));
         let mut root = [&b"<</Type/Catalog/Pages 2 0 R/Outlines 3 0 R"[..], &colours.0].concat();
         let list: Vec<u8> = labels.0.iter().flat_map(|(n, how)| [format!(" {n}").as_bytes(), how].concat()).collect();
         root.extend(if labels.1 { [b"/PageLabels<</Nums[", &list[..], b"]>>"].concat() } else { Vec::new() });
-        root.extend(format!("/AcroForm<</NeedAppearances {}/Fields[{forms}]/DR<</Font<<", *fill && !forms.is_empty()).bytes());
+        root.extend(format!("/AcroForm<</NeedAppearances {}/Fields[{forms}]/DR<</Font<<", fill).bytes());
         fonts.values().for_each(|f| root.extend(&f.0));
         root.extend([b">>>>>>/OCProperties<</OCGs[", &layers[0][..], b"]/D<</Order[", &layers[0], b"]/OFF[", &layers[1], b"]/AS[", &layers[2], b"]>>>>>>"].concat());
         self.put(1, &[&root])?;

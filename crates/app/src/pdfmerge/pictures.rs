@@ -1,16 +1,16 @@
 //! Pictures as pages of the new document, by Windows' decoders, so the thread needs COM.
-use super::parts::{is_cut, jpeg, png};
+use super::parts::{CUT, check, jpeg, png};
 use super::*;
 use windows::Win32::Graphics::Imaging::*;
-use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
+use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STREAM_SEEK_CUR, STREAM_SEEK_SET};
+use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::core::{GUID, PWSTR, w};
 
 /// A4 in points, upright.
 const PAPER: (f32, f32) = (595.28, 841.89);
 /// Of one picture. All pages of a TIFF may have a hundred times as many: a thick book, scanned well.
 const PIXELS_MAX: u64 = 400_000_000;
-const CUT: Failed = Unfit(BAD, "a cut picture");
 
 impl From<windows::core::Error> for Failed {
     fn from(_: windows::core::Error) -> Failed {
@@ -31,7 +31,7 @@ pub fn pages(b: &[u8]) -> Res<usize> {
 
 /// The decoder, which reads from `b` as long as it lives, the format, and how many pages it makes.
 fn decoder(b: &[u8]) -> Res<(IWICImagingFactory, IWICBitmapDecoder, GUID, u32)> {
-    must(!is_cut(b), CUT)?;
+    check(b)?;
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let s = wic.CreateStream()?;
@@ -96,7 +96,8 @@ fn packed(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, photo: bool, 
         // It works out inks by their profile.
         let c = wic.CreateFormatConverter()?;
         c.Initialize(frame, &from, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let out = CreateStreamOnHGlobal(Default::default(), true)?;
+        // (One on an HGLOBAL is copied whole with each piece that is written.)
+        let out = SHCreateMemStream(None).ok_or(Unfit(LARGE, "memory"))?;
         let file = wic.CreateEncoder(if photo { &GUID_ContainerFormatJpeg } else { &GUID_ContainerFormatPng }, std::ptr::null())?;
         file.Initialize(&out, WICBitmapEncoderNoCache)?;
         let (mut page, mut how) = (None, None);
@@ -148,7 +149,7 @@ impl<W: Write> Doc<W> {
             let frame = unsafe { d.GetFrame(n)? };
             let (w, h) = size(&frame)?;
             pixels += w as u64 * h as u64;
-            must(pixels <= 100 * PIXELS_MAX && self.at <= 2 * ALL_MAX as u64, Unfit(LARGE, "pixels"))?;
+            must(pixels <= 100 * PIXELS_MAX, Unfit(LARGE, "pixels"))?;
             let own = if is_jpeg { jpeg(b).ok_or(CUT)? } else { Default::default() };
             if own.1 > 0 {
                 // What goes in has to be a picture, to its end.
@@ -161,8 +162,9 @@ impl<W: Write> Doc<W> {
                 space = format!("[/ICCBased {} 0 R]", self.object(&format!("/N {colours}/Alternate{space}"), &[&p])?);
             }
             let how = if photo { "/DCTDecode".into() } else { format!("/FlateDecode/DecodeParms<</Predictor 15/Colors {colours}/BitsPerComponent {bits}/Columns {w}>>") };
-            let data = if photo { vec![&data[..]] } else { png(&data).ok_or(CUT)? };
-            let image = self.object(&format!("/Type/XObject/Subtype/Image/Width {w}/Height {h}/ColorSpace{space}/BitsPerComponent {bits}/Filter{how}"), &data)?;
+            let mut parts = Vec::new();
+            if photo { parts.push(&data[..]) } else { png(&data, |p| parts.push(p)).ok_or(CUT)? }
+            let image = self.object(&format!("/Type/XObject/Subtype/Image/Width {w}/Height {h}/ColorSpace{space}/BitsPerComponent {bits}/Filter{how}"), &parts)?;
             // Mirrored first, then turned to the right, as Windows means it.
             let turn = crate::picture::orientation(&frame).filter(|_| is_jpeg).unwrap_or_default().0 as usize;
             let (across, up) = if turn & 1 == 1 { (h as f32, w as f32) } else { (w as f32, h as f32) };

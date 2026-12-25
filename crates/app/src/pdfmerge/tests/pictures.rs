@@ -13,7 +13,7 @@ type Page<'a> = (GUID, u32, u32, &'a [u8]);
 type More<'a> = &'a dyn Fn(&IWICImagingFactory, &IWICBitmapFrameEncode);
 
 /// A file as Windows writes it. `more` adds what it says about itself.
-fn file(kind: &GUID, pages: &[Page], more: More) -> Vec<u8> {
+pub fn file(kind: &GUID, pages: &[Page], more: More) -> Vec<u8> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
         let out = CreateStreamOnHGlobal(Default::default(), true).unwrap();
@@ -54,10 +54,10 @@ fn palette(colours: &'static [[u8; 4]]) -> impl Fn(&IWICImagingFactory, &IWICBit
 }
 
 /// Red, green, blue and light grey, as they lie in memory: the blue part first.
-const QUARTERS: [[u8; 3]; 4] = [[0, 0, 220], [0, 200, 0], [220, 0, 0], [200, 200, 200]];
+pub const QUARTERS: [[u8; 3]; 4] = [[0, 0, 220], [0, 200, 0], [220, 0, 0], [200, 200, 200]];
 
 /// Pixels of which each quarter is one of these.
-fn quarters<const N: usize>(w: u32, h: u32, of: [[u8; N]; 4]) -> Vec<u8> {
+pub fn quarters<const N: usize>(w: u32, h: u32, of: [[u8; N]; 4]) -> Vec<u8> {
     (0..h).flat_map(|y| (0..w).flat_map(move |x| of[usize::from(y >= h / 2) * 2 + usize::from(x >= w / 2)])).collect()
 }
 
@@ -206,6 +206,27 @@ fn by_hand(mac: bool) -> Vec<u8> {
         far.extend(values.iter().filter(|_| values.len() > 1).flat_map(|v| number(*v, 4)));
     }
     [if mac { b"MM" } else { b"II" }, &number(42, 2)[..], &number(8, 4), &list, &number(0, 4), &far, &quarters(64, 32, [[0], [90], [255], [7]])].concat()
+}
+
+/// A TIFF of these pages: what each says, in whole numbers, and its data in one strip.
+fn tiff(pages: &[(&[(u16, u32)], &[u8])]) -> Vec<u8> {
+    let mut b = b"II*\0\x08\0\0\0".to_vec();
+    for (i, (said, data)) in pages.iter().enumerate() {
+        let at = (b.len() + 2 + 12 * (said.len() + 2) + 4) as u32;
+        let mut said = [said, &[(273, at), (279, data.len() as u32)][..]].concat();
+        said.sort();
+        b.extend((said.len() as u16).to_le_bytes());
+        // (Only the old mark of a small copy has to be a short number.)
+        b.extend(said.iter().flat_map(|(tag, v)| [&tag.to_le_bytes()[..], &[4 - (*tag == 255) as u8, 0, 1, 0, 0, 0], &v.to_le_bytes()].concat()));
+        b.extend(if i + 1 < pages.len() { at + data.len() as u32 } else { 0 }.to_le_bytes());
+        b.extend(*data);
+    }
+    b
+}
+
+/// What a TIFF says of a grey page of one strip, and more.
+fn grey_page(w: u32, h: u32, more: &[(u16, u32)]) -> Vec<(u16, u32)> {
+    [&[(256, w), (257, h), (258, 8), (259, 1), (262, 1), (277, 1), (278, h)], more].concat()
 }
 
 /// A texture of blocks of one colour, and again half as large.
@@ -414,6 +435,106 @@ fn a_tiff_has_pages_and_an_animation_one_picture() {
     }
 }
 
+/// Cameras and programs put a small copy behind a picture, which may still show what was cut off since,
+/// and some a mask. (It is Windows' decoder that leaves out what is marked so.)
+#[test]
+fn a_small_copy_in_a_tiff_is_no_page() {
+    com();
+    let d = Dir::new("copies");
+    let (large, small) = (quarters(64, 32, [[0], [90], [255], [7]]), [50; 16 * 8]);
+    let (page, mask) = (grey_page(64, 32, &[]), [(254, 4), (256, 64), (257, 32), (258, 1), (259, 1), (262, 4), (277, 1), (278, 32)]);
+    let copy = |more: &[(u16, u32)]| grey_page(16, 8, more);
+    let bits = bits(64, 32);
+    for (kind, only) in [(copy(&[(254, 1)]), 1), (copy(&[(254, 3)]), 1), (copy(&[(255, 2)]), 1), (copy(&[]), 2)] {
+        for (pages, n) in [(vec![(&page[..], &large[..]), (&kind, &small)], only), (vec![(&kind, &small), (&page, &large)], only), (vec![(&page, &large), (&kind, &small), (&mask, &bits), (&page, &large), (&kind, &small)], 2 * only)] {
+            let b = tiff(&pages);
+            assert_eq!(look(&d.file("a.tif", &b), GO), Ok(n), "{kind:?}");
+            let (new, sizes, some) = alone(&b).unwrap();
+            assert_eq!((sizes.len(), some, inside(&new).1.len()), (2 * n, false, n));
+            assert_eq!((0..n).filter(|n| pixels(&new, *n).0 == large).count(), pages.iter().filter(|p| p.1 == &large[..]).count());
+        }
+    }
+}
+
+/// Each time that a JPEG goes over its pixels takes as long as all of them do, though a few bytes say
+/// it, and nobody could stop that.
+#[test]
+fn a_jpeg_that_never_comes_to_its_end_is_refused() {
+    com();
+    let d = Dir::new("passes");
+    let b = hex(JPEG[0]);
+    let (end, own) = (b.len() - 2, super::super::parts::jpeg(&b).unwrap().2);
+    let last = b.windows(2).rposition(|w| w == b"\xFF\xDA").unwrap();
+    let passes = |n: usize| [&b[..end], &b[last..end].repeat(n - own), &b[end..]].concat();
+    let many = large("passes");
+    assert!(alone(&passes(100)).is_ok());
+    assert_eq!((look(&d.file("a.jpg", &passes(101)), GO), alone(&passes(101)).unwrap_err()), (Err(many), many));
+    // What lies behind the picture is not gone over.
+    assert!(alone(&[&b[..], &b[last..end].repeat(200)].concat()).is_ok());
+    // One in a TIFF, which need not have an end.
+    let page = |jpeg: u32| [(256, 64), (257, 32), (258, 8), (259, jpeg), (262, 6), (277, 3), (278, 32)];
+    for (n, jpeg, r) in [(100, 7, Ok(())), (101, 7, Err(many)), (101, 6, Err(many)), (101, 1, Ok(()))] {
+        let data = passes(n);
+        assert_eq!(super::super::parts::check(&tiff(&[(&page(jpeg), &data[..data.len() - 2])])), r, "{n} {jpeg}");
+    }
+}
+
+/// A HEIC as phones write it: tiles below the picture, which is not the first thing in the file and is
+/// to be turned. Whoever reads it anew gets it upright.
+#[test]
+fn a_photo_of_a_phone_stands_upright_and_whole() {
+    com();
+    let d = Dir::new("phone");
+    let of = |w: u32, h: u32| quarters(w, h, QUARTERS.map(|c| [c[0], c[1], c[2], 255]));
+    let (kind, format, some) = (&GUID_ContainerFormatHeif, GUID_WICPixelFormat32bppBGR, of(64, 32));
+    let large = file(kind, &[(format, 2100, 1500, &of(2100, 1500))], &plain);
+    assert!(holds(&large, b"grid"));
+    // To the left, by quarters. (Behind what describes the picture there is some room.)
+    for (turn, want) in [(1, [1, 3, 0, 2]), (2, [3, 2, 1, 0]), (3, [2, 0, 3, 1])] {
+        let mut b = large.clone();
+        let at = |b: &[u8], name: &[u8]| b.windows(4).position(|w| w == name).unwrap() - 4;
+        let length = |b: &[u8], i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize;
+        for (name, more) in [(b"ipco", 9), (b"ipma", 1), (b"iprp", 10), (b"meta", 10), (b"free", -10)] {
+            let i = at(&b, name);
+            let n = length(&b, i) as i32 + more;
+            b[i..i + 4].copy_from_slice(&n.to_be_bytes());
+        }
+        let (list, whom) = (at(&b, b"ipco"), at(&b, b"ipma"));
+        let (mut i, mut n) = (list + 8, 1);
+        while i < whom {
+            (i, n) = (i + length(&b, i), n + 1);
+        }
+        // The grid is the last one of those that have something.
+        let (mut i, end) = (whom + 16, whom + length(&b, whom) - 1);
+        while i + 3 + (b[i + 2] as usize) < end {
+            i += 3 + b[i + 2] as usize;
+        }
+        b[i + 2] += 1;
+        b.insert(end, 0x80 | n as u8);
+        b.splice(whom..whom, [0, 0, 0, 9, b'i', b'r', b'o', b't', turn]);
+        let i = at(&b, b"free");
+        b.drain(i + 8..i + 18);
+        let (new, sizes, _) = alone(&b).unwrap();
+        assert_eq!(sizes[0] < sizes[1], turn != 2);
+        let mut s = Shown::open(&d.file("new.pdf", &new)).unwrap();
+        let (w, h) = if turn == 2 { (841.0, 595.0) } else { (595.0, 841.0) };
+        let colours = seen(&mut s, 0, w * 0.9, h * 0.9);
+        // (Windows' encoder makes the green a little lighter.)
+        assert!(colours.iter().zip(want).all(|(c, q)| (0..3).all(|i| c[i].abs_diff(QUARTERS[q][i]) < 50)), "{turn} {colours:?}");
+    }
+    for n in [1, 9, 99, 999, large.len() / 2] {
+        assert!(alone(&large[..large.len() - n]).is_err(), "{n}");
+    }
+    // Which one is the picture is told apart from their order.
+    let mut two = file(kind, &[(format, 64, 32, &some), (format, 128, 64, &of(128, 64))], &plain);
+    for (n, width) in [(1, b"/Width 64/"), (2, &b"/Width 128"[..10].try_into().unwrap())] {
+        let i = two.windows(4).position(|w| w == b"pitm").unwrap();
+        two[i + 8..i + 10].copy_from_slice(&[0, n]);
+        let (new, _, some) = alone(&two).unwrap();
+        assert!(some && holds(&new, width), "{n}");
+    }
+}
+
 /// All of these pictures: what they are, and what they are cut or damaged from.
 fn every() -> Vec<(&'static str, Vec<u8>)> {
     let mut all: Vec<_> = exact().into_iter().map(|e| (e.0, e.1)).collect();
@@ -491,7 +612,7 @@ fn pictures_and_documents_make_one_file() {
     let pdf = d.file("a.pdf", &document(Kind::Table, &rich(), "/Root 1 0 R"));
     let (jpg, gif) = (d.file("F\u{e9}rie 1.JPG", &photo(640, 480)), d.file("b.gif", &file(&GUID_ContainerFormatGif, &[(GUID_WICPixelFormat8bppIndexed, 9, 9, &[0; 81]), (GUID_WICPixelFormat8bppIndexed, 9, 9, &[1; 81])], &palette(&[[0, 0, 220, 255], [0, 200, 0, 255]]))));
     let made = write(&[jpg.clone(), pdf, gif, jpg.clone()], &d.0.join("new.pdf"), &no_step, GO).unwrap();
-    assert_eq!(made.left, [(1, "EmbeddedFiles"), (1, "Sig"), (2, "Frames")].into());
+    assert_eq!(made.left, [(1, "CO"), (1, "EmbeddedFiles"), (1, "Sig"), (2, "Frames")].into());
     assert_eq!((look(&made.path, GO), look(&jpg, GO)), (Ok(5), Ok(1)));
     let (mut p, pages) = inside(&std::fs::read(&made.path).unwrap());
     for (i, (page, next)) in [(0, "5 0 R"), (1, "6 0 R"), (3, "7 0 R"), (4, "")].into_iter().enumerate() {
@@ -553,10 +674,10 @@ fn no_colours_for_print_beside_a_picture() {
 #[test]
 fn what_stays_out_is_said_in_words() {
     use super::super::notes::note;
-    let source = [include_str!("../../pdfmerge.rs"), include_str!("../pictures.rs")].concat();
-    let words = ["EmbeddedFiles", "Frames", "NeedAppearances", "OutputIntents", "Sig", "SubmitForm", "URI"];
+    let source = [include_str!("../../pdfmerge.rs"), include_str!("../forms.rs"), include_str!("../pictures.rs")].concat();
+    let words = ["CO", "EmbeddedFiles", "Frames", "NeedAppearances", "OutputIntents", "Sig", "SubmitForm", "URI"];
     // Each place that notes something down names one of them.
-    assert_eq!(source.matches("self.left.").count(), 6);
+    assert_eq!(source.matches("self.left.").count(), 7);
     for word in words {
         assert!(source.contains(&format!("\"{word}\"")), "{word}");
         assert_eq!(note(word, "a.pdf").is_some_and(|n| n.contains("„a.pdf“") && n.ends_with('.')), word != "OutputIntents", "{word}");
