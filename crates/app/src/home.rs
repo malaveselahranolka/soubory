@@ -100,6 +100,9 @@ pub fn follow(app: &mut App) {
         }
         let first = app.prefs.folders_first;
         let (mut v, given) = entries(app);
+        if let Some(f) = crate::pick::filter_of(app) {
+            v.retain(|e| crate::pick::shows(&f, e));
+        }
         let t = app.tab();
         if !t.ranked() {
             crate::listsort::Order::of(t, first).sort(&mut v, &t.dir());
@@ -162,7 +165,7 @@ fn read() -> Vec<Entry> {
     crate::shell::recent_items(RECENT)
 }
 
-/// Tests never see what the user opened: only the files they name (`tests::recent`), on this thread.
+/// Tests never see what the user opened: only the files they name (`tests::page`), on this thread.
 #[cfg(test)]
 fn read() -> Vec<Entry> {
     tests::FILES.with(|f| fsys::entries_of(f.borrow().iter().take(RECENT).cloned().collect()))
