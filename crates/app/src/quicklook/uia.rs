@@ -74,7 +74,7 @@ pub fn range(v: &Preview, p: Part) -> Option<(f64, f64, f64)> {
 pub fn id(p: Part) -> [i32; 2] {
     match p {
         Part::Link(n) => [1, n as i32],
-        p => [0, [Part::Doc, Part::Play, Part::Seek, Part::Mute, Part::Volume, Part::Plain, Part::ZoomOut, Part::Fit, Part::ZoomIn, Part::Open].iter().position(|x| *x == p).unwrap_or(99) as i32],
+        p => [0, [Part::Doc, Part::Play, Part::Seek, Part::Mute, Part::Volume, Part::Plain, Part::ZoomOut, Part::Fit, Part::ZoomIn, Part::Open, Part::TurnLeft, Part::TurnRight, Part::Crop, Part::Frame, Part::CropCancel, Part::CropSave].iter().position(|x| *x == p).unwrap_or(99) as i32],
     }
 }
 
@@ -83,7 +83,8 @@ pub fn id(p: Part) -> [i32; 2] {
 impl Ql {
     /// Everything below the window, in the order of Tab.
     fn all(&self) -> Vec<(Part, Rect)> {
-        self.view.all().into_iter().chain(bar(self).buttons).collect()
+        let frame = self.crop.as_ref().map(|c| (Part::Frame, self.on().map_or(Rect::default(), |on| c.rect(on))));
+        frame.into_iter().chain(self.view.all()).chain(bar(self).buttons).collect()
     }
 
     /// The file, where it is in the folder, and all that the window says about it.
@@ -228,7 +229,9 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
         Ok(OPTIONS)
     }
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> { crate::health::guard(|| {
-        if self.view(|v, p| has(v, p, pattern))? { Ok(Node { hwnd: self.hwnd, of: self.of }.into()) } else { none() }
+        // The frame of a crop is no button: it says where it is.
+        let can = |v: &Preview, p| if p == Part::Frame { pattern == UIA_ValuePatternId } else { has(v, p, pattern) };
+        if self.view(can)? { Ok(Node { hwnd: self.hwnd, of: self.of }.into()) } else { none() }
     }) }
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> { crate::health::guard(|| {
         self.live(|ql, _, _| {
@@ -236,6 +239,9 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             Ok(match id {
                 UIA_IsKeyboardFocusablePropertyId => VARIANT::from(ring(ql).contains(&p)),
                 UIA_HasKeyboardFocusPropertyId => VARIANT::from(unsafe { GetFocus() } == ql.hwnd && ql.focused() == Some(p)),
+                UIA_IsEnabledPropertyId if p == Part::CropSave => VARIANT::from(ql.saves()),
+                UIA_ControlTypePropertyId if p == Part::Frame => VARIANT::from(UIA_CustomControlTypeId.0),
+                UIA_LocalizedControlTypePropertyId if p == Part::Frame => VARIANT::from("rámeček"),
                 _ => property(&ql.view, p, id),
             })
         })
@@ -330,7 +336,8 @@ impl IValueProvider_Impl for Node_Impl {
         Err(not_now())
     }
     fn Value(&self) -> Result<BSTR> { crate::health::guard(|| {
-        Ok(BSTR::from(self.view(text)?.unwrap_or_default()))
+        let words = self.live(|ql, _, _| Ok(ql.crop.as_ref().filter(|_| self.of.0 == Part::Frame).map(Crop::value).or_else(|| text(&ql.view, self.of.0))));
+        Ok(BSTR::from(words?.unwrap_or_default()))
     }) }
     fn IsReadOnly(&self) -> Result<BOOL> {
         Ok(true.into())
@@ -394,7 +401,7 @@ enum Action {
 pub fn act(l: LPARAM) {
     let (what, a) = *unsafe { Box::from_raw(l.0 as *mut (Of, Action)) };
     let p = what.0;
-    let there = with_ql(|ql| ql.pressed.is_none() && !ql.view.pressed() && ql.all().iter().any(|x| of(ql, x.0) == what));
+    let there = with_ql(|ql| ql.pressed.is_none() && !ql.view.pressed() && !ql.crop.as_ref().is_some_and(Crop::pressed) && ql.all().iter().any(|x| of(ql, x.0) == what));
     if there != Some(true) {
         return;
     }
@@ -444,12 +451,28 @@ struct Seen {
     name: String,
     page: Option<(usize, usize)>,
     note: String,
+    /// What came of a turn or a crop, and where the frame of a crop is.
+    said: String,
+    frame: String,
+    /// How the picture of this file stands ([`Ql::stand`]).
+    stand: (PathBuf, u8),
     parts: Vec<(Of, Value)>,
     focus: Option<Of>,
 }
 
 thread_local! {
     static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
+}
+
+/// A picture that turns looks the same to who does not see it. Nothing of another file.
+fn turned(was: &(PathBuf, u8), is: &(PathBuf, u8)) -> Option<&'static str> {
+    match (is.1 + 4 - was.1) % 4 {
+        _ if was.0 != is.0 => None,
+        1 => Some("Otočeno doprava"),
+        2 => Some("Otočeno o 180 stupňů"),
+        3 => Some("Otočeno doleva"),
+        _ => None,
+    }
 }
 
 /// After every paint: tells listening clients what changed. Outside `with_ql`, for raising an event
@@ -463,6 +486,9 @@ pub fn after_paint(hwnd: HWND) {
         name: if ql.quiet || ql.view.returns() { String::new() } else { ql.tells() },
         page: ql.view.flow.page_now(),
         note: note(ql),
+        said: ql.said.as_ref().map_or(String::new(), |s| s.0.clone()),
+        frame: ql.crop.as_ref().map_or(String::new(), Crop::value),
+        stand: (ql.path.clone(), ql.stand()),
         parts: ql.all().iter().map(|p| (of(ql, p.0), ql.view.value(p.0))).collect(),
         focus: ql.focused().filter(|_| unsafe { GetFocus() } == ql.hwnd).map(|p| of(ql, p)),
     });
@@ -480,6 +506,7 @@ pub fn after_paint(hwnd: HWND) {
         now.note = prev.as_ref().map(|p| p.note.clone()).unwrap_or_default();
         now.path = prev.as_ref().map(|p| p.path.clone()).unwrap_or_default();
     }
+    let (words, frame, stand) = (now.said.clone(), now.frame.clone(), now.stand.clone());
     let (told, page, note) = (now.path.clone(), now.page, now.note.clone());
     let (parts, focus) = (now.parts.iter().map(|p| p.0).collect::<Vec<_>>(), now.focus);
     let values: Vec<(Of, Value, Value)> = prev
@@ -510,6 +537,15 @@ pub fn after_paint(hwnd: HWND) {
                 _ => {}
             }
         }
+        // (Where the frame begins is read with the focus.)
+        if prev.frame != frame && !prev.frame.is_empty() && !frame.is_empty() {
+            say(&frame);
+        }
+        if prev.said != words && !words.is_empty() {
+            say(&words);
+        } else if let Some(way) = turned(&prev.stand, &stand) {
+            say(way);
+        }
         for (o, old, new) in values {
             let bit = |v: &Value| VARIANT::from(if *v == Value::Toggle(true) { ToggleState_On.0 } else { ToggleState_Off.0 });
             let _ = match (&old, &new) {
@@ -526,6 +562,40 @@ pub fn after_paint(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is pressed is heard, and nothing when the turn has only got into the file.
+    #[test]
+    fn a_turn_is_told() {
+        let (mut ql, _) = super::super::tests::painted();
+        ql.path = PathBuf::from(r"C:\fm-uia\a.jpg");
+        let mut was = (ql.path.clone(), ql.stand());
+        let mut heard = |ql: &Ql| {
+            let is = (ql.path.clone(), ql.stand());
+            turned(&std::mem::replace(&mut was, is.clone()), &is)
+        };
+        let press = |ql: &Ql, q| turn::press(&ql.path, q);
+        press(&ql, 1);
+        assert_eq!(heard(&ql), Some("Otočeno doprava"));
+        // Two before the next frame.
+        press(&ql, 1);
+        press(&ql, 1);
+        assert_eq!(heard(&ql), Some("Otočeno o 180 stupňů"));
+        press(&ql, 3);
+        assert_eq!((heard(&ql), heard(&ql)), (Some("Otočeno doleva"), None));
+        // Written, as `over` has it.
+        assert_eq!(turn::begin(), [(ql.path.clone(), 2)]);
+        QL.with(|q| *q.borrow_mut() = Some(Box::new(ql)));
+        super::super::over(HWND::default(), crate::actions::Act::Turn(2), std::path::Path::new(r"C:\fm-uia\a.jpg"), true, None, None, "");
+        let mut ql = *QL.with(|q| q.borrow_mut().take()).unwrap();
+        assert_eq!((heard(&ql), ql.stand()), (None, 2));
+        // Taken back with Ctrl+Z, and another file.
+        press(&ql, 1);
+        heard(&ql);
+        turn::forget(&ql.path);
+        assert_eq!(heard(&ql), Some("Otočeno doleva"));
+        (ql.path, ql.stands) = (PathBuf::from(r"C:\fm-uia\b.jpg"), 0);
+        assert_eq!(heard(&ql), None);
+    }
 
     /// The tree over a document with a link: names and order, what each can do, a link that belongs
     /// to another file, and a call while the state is away.

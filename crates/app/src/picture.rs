@@ -209,13 +209,20 @@ pub struct Job {
     pub side: Option<u32>,
     /// ... and of that this part.
     pub crop: Option<WICRect>,
+    /// It was chosen in the file as it was then.
+    pub was: Option<Stamp>,
     /// None: whichever keeps the picture as it is.
     pub format: Option<Format>,
 }
 
 /// The picture of the file for a new one.
 pub fn made_of(path: &Path, job: &Job) -> Result<New, No> {
-    let bytes = whole(&mut Old::open(path, false)?)?;
+    let mut old = Old::open(path, false)?;
+    if job.was.is_some() && job.was != old.stamp().ok() {
+        return Err(No::Changed);
+    }
+    let bytes = whole(&mut old)?;
+    drop(old);
     let animated = png::animated(&bytes);
     unsafe {
         let wic = factory()?;
@@ -1095,6 +1102,14 @@ pub(crate) mod tests {
         let jpg = d.file("b.jpg", &to(Format::Jpg));
         assert_eq!(said(&jpg, &names), was);
         assert_eq!(said(&jpg, &[ORIENTATION])[0], "");
+        // Of a crop too, and nothing that would show what was cut away.
+        let whole = b"\xFF\xD8\xFFthe whole picture, small";
+        let mut with = std::fs::read(&p).unwrap();
+        with.splice(2..2, [&[0xFF, 0xE3, 0, whole.len() as u8 + 2][..], whole].concat());
+        std::fs::write(&p, &with).unwrap();
+        let crop = made_of(&p, &Job { crop: Some(WICRect { X: 5, Y: 5, Width: 40, Height: 40 }), ..Default::default() }).unwrap();
+        assert!(crop.format == Format::Jpg && !crop.bytes.windows(whole.len()).any(|w| w == whole));
+        assert_eq!(said(&d.file("c.jpg", &crop.bytes), &names), was);
         // It has no place for where that was.
         let png = said(&d.file("b.png", &to(Format::Png)), &names);
         assert_eq!((&png[1..6], &png[11..]), (&was[1..6], &was[11..]));

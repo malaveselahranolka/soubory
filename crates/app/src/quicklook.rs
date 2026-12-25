@@ -1,14 +1,18 @@
 //! Quick Look (Space): a floating preview window that follows the selection of the window that
 //! opened it. What it shows comes from `preview.rs`; cloud placeholders are never read: they show
 //! the cached thumbnail or the icon and say how to download them.
+use crate::actions::{self, Act, Look};
 use crate::app::{App, View};
 use crate::fsys::{self, Entry, wide};
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font, Gfx};
 use crate::phosphor::{Ico, Weight};
 use crate::preview::{Content, Part, Preview, Value};
+use crate::swap::Stamp;
 use crate::theme::Theme;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use crop::Crop;
+use turn::Then;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
@@ -22,15 +26,24 @@ use windows::{
     core::*,
 };
 
+mod crop;
+mod turn;
 pub mod uia;
 
 const BAR_H: f32 = 44.0;
+/// Around a picture.
+const PAD: (f32, f32) = (16.0, 16.0);
 /// The player's controls, below the picture.
 const STRIP_H: f32 = 44.0;
 /// The next frame when the content is still being read (`load`).
 const TIMER_LOADING: usize = 1;
+/// Turns are written once nothing was pressed for so long.
+const TIMER_TURN: usize = 2;
+const REST: u32 = 600;
+/// What was said in the bar goes.
+const TIMER_SAID: usize = 3;
 /// The next try after a frame that did not reach the window.
-const TIMER_LOST: usize = 2;
+const TIMER_LOST: usize = 4;
 
 struct Ql {
     hwnd: HWND,
@@ -39,7 +52,7 @@ struct Ql {
     gfx: Gfx,
     rt: Option<ID2D1HwndRenderTarget>,
     /// A frame was on the window since it is open.
-    painted: bool,
+    drawn: bool,
     view: Preview,
     /// TIMER_LOADING is on: what is painted meanwhile may be over in a moment.
     quiet: bool,
@@ -57,6 +70,26 @@ struct Ql {
     theme: Theme,
     /// fm draws this item's icon (decided where it was opened).
     own: Option<crate::fileicons::Own>,
+    /// The picture may be turned and cropped.
+    edits: bool,
+    crop: Option<Crop>,
+    /// It is to be cropped, as soon as it is here.
+    crops: bool,
+    /// The file is to be opened, as soon as the picture is turned in it.
+    opens: bool,
+    /// How fm has left the file, when it has turned or made it. For a picture that was not read since.
+    left: Option<Stamp>,
+    /// By so many quarters it was turned in the file while it was on show.
+    stands: u8,
+    /// The copy or the crop on show was made from this file. True: it stands for the row of that one,
+    /// for its own is not in the list, or not yet.
+    from: Option<(PathBuf, bool)>,
+    /// What came of the last turn or crop, and whether that is bad news.
+    said: Option<(String, bool)>,
+    /// It has been painted where it can be seen, and goes after a while.
+    seen: bool,
+    /// It came of an undo and names its file, so it stays when that brings another one on show.
+    names: bool,
 }
 
 thread_local! {
@@ -154,7 +187,8 @@ impl Ql {
     fn new(hwnd: HWND, gfx: Gfx, entry: Entry, theme: Theme) -> Ql {
         let view = Preview::new(hwnd, false, 2560);
         let (path, index, size, scale) = (PathBuf::new(), (1, 1), (0.0, 0.0), 1.0);
-        Ql { hwnd, owner: HWND::default(), gfx, rt: None, painted: false, view, quiet: false, path, entry, index, size, scale, hover: None, pressed: None, focus: None, theme, own: None }
+        let (hover, pressed, focus, own, crop, left, from, said) = Default::default();
+        Ql { hwnd, owner: HWND::default(), gfx, rt: None, drawn: false, view, quiet: false, path, entry, index, size, scale, hover, pressed, focus, theme, own, edits: false, crop, crops: false, opens: false, left, stands: 0, from, said, seen: false, names: false }
     }
 
     /// The frame in the theme's colours. The glass look brings its opaque tokens, not real glass:
@@ -205,6 +239,21 @@ impl Ql {
         }
     }
 
+    fn show(&mut self, path: PathBuf, entry: Entry) {
+        let title = wide(&entry.name);
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR(title.as_ptr()));
+        }
+        self.place_host();
+        self.view.ground = self.theme.card;
+        self.view.show(&path, &entry);
+        // Beside a player there is less room.
+        self.place_host();
+        self.path = path;
+        self.entry = entry;
+        self.changed();
+    }
+
     /// The place for a handler's preview: all below the bar.
     fn place_host(&mut self) {
         let (mut rc, s) = (RECT::default(), self.scale);
@@ -248,10 +297,16 @@ pub fn with_preview(f: &mut dyn FnMut(&mut Preview) -> bool) {
 }
 
 pub fn close() {
+    leave(OWNER.get());
+}
+
+/// Closes it, then writes the turns: what is said of them meets a window `to` that can show it.
+fn leave(to: HWND) {
     OWNER.set(HWND::default());
     if let Some(ql) = QL.with(|q| q.borrow_mut().take()) {
         destroy(ql);
     }
+    write_for(to);
 }
 
 /// Closes it when its file is on the drive `root` ("E:\\"), which is to be removed.
@@ -270,7 +325,9 @@ pub fn dev(what: &str) -> String {
     if what == "place" {
         return with_ql(|ql| {
             let bar: Vec<Part> = bar(ql).buttons.iter().map(|b| b.0).collect();
-            format!("focus {:?} hover {:?} {} | {bar:?} | „{}“", ql.focused(), ql.hover, ql.view.dev(), middle_text(ql))
+            let crop = ql.crop.as_ref().map_or(String::new(), |c| format!(" | crop {}", c.value()));
+            let said = ql.said.as_ref().map_or(String::new(), |s| format!(" | said {}", s.0));
+            format!("focus {:?} hover {:?} {} | {bar:?} | „{}“{crop}{said}", ql.focused(), ql.hover, ql.view.dev(), middle_text(ql))
         })
         .unwrap_or_default();
     }
@@ -339,7 +396,7 @@ pub fn pause(window: HWND) {
 /// `window` is closing: a preview it opened goes with it.
 pub fn owner_closed(window: HWND) {
     if OWNER.get() == window {
-        close();
+        leave(crate::win::windows().into_iter().find(|&w| w != window).unwrap_or(window));
     }
 }
 
@@ -366,7 +423,13 @@ pub fn follow(app: &mut App) {
     let hidden = app.prefs.show_hidden;
     let same = with_ql(|ql| {
         ql.view.hidden = hidden;
-        (ql.view.has(&path, &entry), ql.index == index && (ql.entry.size, ql.entry.sized) == (entry.size, entry.sized))
+        if ql.path == path {
+            // A copy has a row of its own by now.
+            _ = ql.from.as_mut().is_some_and(|f| std::mem::take(&mut f.1));
+        }
+        // Its row says so before the operation is over, and then the picture is read again anyway.
+        let ours = ql.path == path && turn::writing(&path) || ql.from.as_ref().is_some_and(|(p, stands)| *stands && *p == path);
+        (ours || ql.view.has(&path, &entry), ours || ql.index == index && (ql.entry.size, ql.entry.sized) == (entry.size, entry.sized))
     });
     match same {
         Some((true, true)) => {}
@@ -384,25 +447,25 @@ pub fn follow(app: &mut App) {
 }
 
 fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
-    let (own, hidden) = (crate::paint::own_icon(app, &entry), app.prefs.show_hidden);
+    let (own, hidden, edits) = (crate::paint::own_icon(app, &entry), app.prefs.show_hidden, actions::in_look(app, index.0 - 1));
     crate::media::soon(app, &path, &entry);
-    with_ql(|ql| {
-        let title = wide(&entry.name);
-        unsafe {
-            let _ = SetWindowTextW(ql.hwnd, PCWSTR(title.as_ptr()));
+    let other = with_ql(|ql| {
+        let other = ql.path != path;
+        if other {
+            (ql.crop, ql.crops, ql.opens, ql.left, ql.stands, ql.from) = Default::default();
+            if !ql.names {
+                ql.said = None;
+            }
         }
-        ql.place_host();
-        ql.view.ground = ql.theme.card;
         ql.view.hidden = hidden;
-        ql.view.show(&path, &entry);
-        // Beside a player there is less room.
-        ql.place_host();
-        ql.path = path;
-        ql.entry = entry;
-        ql.own = own;
-        ql.index = index;
-        ql.changed();
+        (ql.own, ql.edits, ql.index) = (own, edits, index);
+        ql.show(path, entry);
+        other
     });
+    // Only now: what is said of the picture that was left is not for this window any more.
+    if other == Some(true) {
+        write();
+    }
 }
 
 /// The next or previous item in the folder's order. Up and down in a grid go by rows, as there.
@@ -415,6 +478,308 @@ fn step(app: &mut App, vk: VIRTUAL_KEY) {
         app.reveal_focus();
     }
     app.invalidate();
+}
+
+// ---- turning and cropping ----------------------------------------------------------------------------
+
+/// Writes the turns that were pressed, before anything leaves the picture.
+fn write() {
+    let Some(owner) = with_ql(|ql| ql.owner) else { return };
+    write_for(owner);
+}
+
+fn write_for(owner: HWND) {
+    for (path, quarters) in turn::begin() {
+        actions::look(owner, Act::Turn(quarters), path);
+    }
+}
+
+/// Opens the file, once the picture is turned in it.
+fn go_on() {
+    let ready = |ql: &mut Ql| (!turn::busy(&ql.path) && std::mem::take(&mut ql.opens)).then(|| (ql.hwnd, ql.path.clone()));
+    if let Some((h, path)) = with_ql(ready).flatten() {
+        let app = unsafe { crate::win::app_of(OWNER.get()).as_mut() };
+        close();
+        open_shown(app, h, &path);
+    }
+}
+
+/// Saves the crop, or has that wait for the turn. It is cut out of the picture that is on show now: of
+/// the file as it was read, or as fm has left it since.
+fn save() {
+    let job = with_ql(|ql| {
+        let was = ql.view.image().and_then(|p| p.was).or(ql.left);
+        let c = ql.crop.as_mut().filter(|c| !c.whole())?;
+        c.saving = true;
+        Some((ql.owner, c.wic(), was, ql.path.clone()))
+    });
+    let Some((owner, part, was, path)) = job.flatten() else { return };
+    if turn::then(&path, Then::Save(part)) {
+        write();
+    } else {
+        actions::look(owner, Act::Crop(part, was), path);
+    }
+}
+
+/// What has waited for a turn of `path`, which is over now and has left the file like this.
+pub fn after(app: &mut App, path: PathBuf, left: Option<Stamp>, then: Then) {
+    match then {
+        Then::Save(part) => actions::look(app.hwnd, Act::Crop(part, left), path),
+        Then::Undo(back) => undo(app, back),
+    }
+}
+
+fn undo(app: &mut App, back: bool) {
+    let was = app.status_note.take();
+    if back { crate::undo::undo(app) } else { crate::undo::redo(app) }
+    // Why it does not even begin.
+    match &app.status_note {
+        Some(n) => _ = with_ql(|ql| ql.say_of_undo(&n.text, n.bad)),
+        None => app.status_note = was,
+    }
+}
+
+/// „Oříznout…“ in the menu of the selection.
+pub fn crop(app: &mut App) {
+    if OWNER.get() == app.hwnd {
+        if let Some((path, ..)) = current_item(app) {
+            chosen(app, &path);
+        }
+        follow(app);
+    } else {
+        close();
+        open(app);
+    }
+    let hwnd = with_ql(|ql| {
+        (ql.crops, ql.hover) = (true, None);
+        ql.invalidate();
+        ql.hwnd
+    });
+    write();
+    if let Some(h) = hwnd {
+        unsafe {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(h);
+        }
+    }
+}
+
+/// The user asks for `path` itself: the copy or the crop that stands for its row makes way.
+pub fn chosen(app: &mut App, path: &Path) {
+    if OWNER.get() == app.hwnd && with_ql(|ql| ql.from.take_if(|f| f.1 && f.0 == path).is_some()) == Some(true) {
+        app.invalidate();
+    }
+}
+
+/// A crop of `path` waits for its turn.
+pub fn saves(path: &Path) -> bool {
+    turn::saves(path)
+}
+
+/// A turn or a crop of `path` for Quick Look over `owner` is over. `new`: the file that came of it;
+/// `left`: how that one is now, or the one that was turned. Comes back with what has waited for it.
+pub fn over(owner: HWND, act: Act, path: &Path, done: bool, new: Option<(PathBuf, Entry)>, left: Option<Stamp>, text: &str) -> (Look, Option<Then>) {
+    let turned = if let Act::Turn(q) = act { Some(q) } else { None };
+    let (rest, then) = if turned.is_some() { turn::over(path, done, new.as_ref().map(|n| &*n.0)) } else { Default::default() };
+    let here = with_ql(|ql| {
+        if ql.owner != owner || ql.path != path {
+            return false;
+        }
+        // The frame goes with a crop that is saved, and with a turn that never came about.
+        if turned.is_some() != done {
+            ql.crop = None;
+        } else if let Some(c) = ql.crop.as_mut().filter(|_| turned.is_none()) {
+            c.saving = false;
+        }
+        if done {
+            (ql.left, ql.stands) = (left, (ql.stands + turned.unwrap_or(0)) % 4);
+        }
+        match (new, turned) {
+            (Some((p, e)), _) => {
+                ql.from = Some((ql.from.take().filter(|f| f.1).map_or_else(|| path.to_path_buf(), |f| f.0), true));
+                ql.show(p, e);
+            }
+            (None, Some(q)) if done => ql.view.written(q),
+            _ => {
+                (ql.crops, ql.opens) = (false, false);
+                ql.view.anew();
+                ql.changed();
+            }
+        }
+        if !text.is_empty() {
+            ql.say(text, !done);
+        }
+        ql.soon(if ql.opens || saves(&ql.path) { 10 } else { REST });
+        true
+    });
+    match here {
+        Some(true) => return (Look::Here, then),
+        // Nobody looks at it any more.
+        _ if rest => write_for(owner),
+        _ => {}
+    }
+    (if here.is_some() { Look::Elsewhere } else { Look::Closed }, then)
+}
+
+/// An undo or a redo in the window `app` is over: it says so here as well, for this window lies over
+/// that one. The file on show may be the one that it took away: the one it was made from is next.
+pub fn undone(app: &mut App, text: &str, bad: bool, r: &crate::shell::ops::Report) {
+    if OWNER.get() != app.hwnd {
+        return;
+    }
+    let gone = |p: &Path| r.facts.iter().any(|f| matches!(f, crate::shell::ops::Fact::Recycled(a, _) if a == p));
+    let from = with_ql(|ql| {
+        ql.say_of_undo(text, bad);
+        ql.from.take_if(|_| gone(&ql.path))
+    });
+    if let Some((from, false)) = from.flatten() {
+        crate::shell::show(app, vec![from], false);
+    }
+}
+
+impl Ql {
+    /// A timer of the window; an offscreen render has none.
+    fn after(&self, timer: usize, ms: u32) {
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                SetTimer(Some(self.hwnd), timer, ms, None);
+            }
+        }
+    }
+
+    fn let_loose(&mut self) {
+        if let Some(c) = &mut self.crop {
+            c.up();
+        }
+    }
+
+    fn soon(&self, ms: u32) {
+        self.after(TIMER_TURN, ms);
+    }
+
+    fn say(&mut self, text: &str, bad: bool) {
+        (self.said, self.names, self.seen) = (Some((text.to_string(), bad)), false, false);
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SAID);
+        }
+        self.invalidate();
+    }
+
+    /// The window was painted. A minimised one shows nothing, and a hidden one does not come here.
+    fn painted(&mut self) {
+        if let Some((_, bad)) = self.said.as_ref().filter(|_| !self.seen && !unsafe { IsIconic(self.hwnd) }.as_bool()) {
+            self.after(TIMER_SAID, if *bad { 9000 } else { 4000 });
+            self.seen = true;
+        }
+    }
+
+    /// How the picture stands, seen from how it did when it came.
+    fn stand(&self) -> u8 {
+        (self.stands + turn::wanted(&self.path)) % 4
+    }
+
+    fn say_of_undo(&mut self, text: &str, bad: bool) {
+        self.say(text, bad);
+        self.names = true;
+    }
+
+    /// A picture that can be turned and cropped is on show, or will be in a moment.
+    fn picture(&self) -> bool {
+        self.edits && (self.view.image().is_some() || self.view.returns())
+    }
+
+    /// The picture as it is to be seen now: turned as was pressed, with the frame of a crop that fits.
+    fn settle_picture(&mut self) {
+        if !self.edits {
+            return;
+        }
+        self.view.turn_to(turn::wanted(&self.path));
+        let Some(full) = self.view.image().map(|p| p.full) else {
+            // Being read, or it cannot be.
+            if !self.view.returns() {
+                (self.crop, self.crops, self.opens) = (None, false, false);
+                // Nobody has seen what would be turned.
+                turn::forget(&self.path);
+            }
+            return;
+        };
+        if std::mem::take(&mut self.crops) && self.crop.is_none() || self.crop.as_ref().is_some_and(|c| !c.is_of(full)) {
+            self.crop = Some(Crop::new(full));
+            self.focus = Some(Part::Frame);
+        }
+    }
+
+    /// Where the picture lies while it is cropped. None: it is being read, and its frame has no place.
+    fn on(&self) -> Option<Rect> {
+        self.view.image().map(|_| self.view.fitted(areas(self).0, PAD, self.scale))
+    }
+
+    /// The button went down below the bar.
+    fn hold(&mut self, x: f32, y: f32) {
+        let on = self.on();
+        match (&mut self.crop, on) {
+            (Some(c), Some(on)) if y >= BAR_H && !c.saving => c.down(on, x, y),
+            (Some(_), _) => {}
+            (None, _) => self.view.down(x, y),
+        }
+    }
+
+    /// The pointer moved; true when the frame of the crop went with it.
+    fn drag(&mut self, x: f32, y: f32, ratio: bool) -> bool {
+        let Some(on) = self.on() else { return false };
+        self.crop.as_mut().is_some_and(|c| c.drag(on, x, y, ratio))
+    }
+
+    /// One of the buttons for a picture.
+    fn edit(&mut self, p: Part) -> After {
+        self.invalidate();
+        match p {
+            // (A crop that waits to be saved was drawn on the picture as it stands.)
+            Part::TurnLeft | Part::TurnRight if self.picture() && !turn::saves(&self.path) => {
+                turn::press(&self.path, if p == Part::TurnRight { 1 } else { 3 });
+                self.soon(REST);
+            }
+            Part::Crop if self.picture() => {
+                self.crops = true;
+                self.settle_picture();
+                return After::Write;
+            }
+            Part::CropCancel => {
+                if self.crop.as_ref().is_some_and(|c| c.saving) {
+                    turn::unsave(&self.path);
+                }
+                (self.crop, self.focus) = (None, None);
+            }
+            Part::CropSave if self.saves() => return After::Save,
+            _ => {}
+        }
+        After::Nothing
+    }
+
+    /// „Uložit výřez“ has something to save.
+    fn saves(&self) -> bool {
+        self.crop.as_ref().is_some_and(|c| !c.whole() && !c.saving) && !turn::saves(&self.path)
+    }
+
+    /// While a picture is cropped all keys are for that, so that none closes the window or goes on to
+    /// another file with the frame.
+    fn crop_key(&mut self, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> After {
+        let focus = self.focused();
+        let Some(c) = self.crop.as_mut() else { return After::Nothing };
+        match vk {
+            VK_TAB if !ctrl => self.tab(shift),
+            VK_ESCAPE => return self.edit(Part::CropCancel),
+            VK_SPACE | VK_RETURN if matches!(focus, Some(Part::CropCancel | Part::CropSave)) => return focus.map_or(After::Nothing, |p| self.edit(p)),
+            VK_RETURN => return self.edit(Part::CropSave),
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if !c.saving => c.arrow(vk, ctrl, shift),
+            VK_A if ctrl && !c.saving => c.all(),
+            _ => {}
+        }
+        self.invalidate();
+        After::Nothing
+    }
 }
 
 /// The content below the bar, and the strip of a player's controls below that.
@@ -431,7 +796,8 @@ fn areas_in(w: f32, h: f32, media: bool) -> (Rect, Rect) {
 // ---- the bar ---------------------------------------------------------------------------------------
 
 /// What stands in the bar: the counter at the left, unless the bar is too narrow, one text in the
-/// middle, and the buttons in the order of Tab, each group 8 px from the next.
+/// middle, and the buttons in the order of Tab, each group 8 px from the next. While a picture is
+/// cropped the text stands at the left, before two buttons.
 struct Bar {
     counter: bool,
     middle: Rect,
@@ -440,14 +806,16 @@ struct Bar {
 
 /// `plain`: the width of „Prostý text“, where it has something to switch. When the text in the
 /// middle has less than 80 px, one group after another gives way; the keys work all the same.
-fn bar_in(w: f32, mut plain: Option<f32>, mut zooms: bool) -> Bar {
+/// `edits`: the buttons for a picture, before which the text itself gives way, and then the counter.
+fn bar_in(w: f32, mut plain: Option<f32>, mut zooms: bool, mut edits: bool) -> Bar {
     let open = Rect::new(w - 16.0 - 84.0, (BAR_H - 28.0) / 2.0, 84.0, 28.0);
     let mut counter = true;
     loop {
         let mut buttons = vec![(Part::Open, open)];
         let mut x = open.x;
         let zoom = [(Part::ZoomIn, 32.0), (Part::Fit, 52.0), (Part::ZoomOut, 32.0)];
-        for group in [zooms.then_some(&zoom[..]), plain.map(|w| (Part::Plain, w)).as_ref().map(std::slice::from_ref)].into_iter().flatten() {
+        let edit = [(Part::Crop, 32.0), (Part::TurnRight, 32.0), (Part::TurnLeft, 32.0)];
+        for group in [edits.then_some(&edit[..]), zooms.then_some(&zoom[..]), plain.map(|w| (Part::Plain, w)).as_ref().map(std::slice::from_ref)].into_iter().flatten() {
             x -= 8.0;
             for &(p, w) in group {
                 x -= w;
@@ -456,8 +824,17 @@ fn bar_in(w: f32, mut plain: Option<f32>, mut zooms: bool) -> Bar {
         }
         buttons.reverse();
         let left = if counter { 120.0 } else { 16.0 };
-        let middle = Rect::new(left, 0.0, (x - 16.0 - left).max(0.0), BAR_H);
-        if middle.w < 80.0 {
+        let mut middle = Rect::new(left, 0.0, (x - 16.0 - left).max(0.0), BAR_H);
+        if middle.w < 80.0 && edits {
+            middle.w = 0.0;
+            if counter && x < left {
+                counter = false;
+                continue;
+            } else if x < 16.0 {
+                edits = false;
+                continue;
+            }
+        } else if middle.w < 80.0 {
             if zooms {
                 zooms = false;
                 continue;
@@ -472,19 +849,33 @@ fn bar_in(w: f32, mut plain: Option<f32>, mut zooms: bool) -> Bar {
     }
 }
 
+/// The widths of „Zrušit“ and „Uložit výřez“.
+fn crop_bar(w: f32, cancel: f32, save: f32) -> Bar {
+    let at = |r: f32, w: f32| Rect::new(r - w, (BAR_H - 28.0) / 2.0, w, 28.0);
+    let save = at(w - 16.0, save);
+    let cancel = at(save.x - 8.0, cancel);
+    let middle = Rect::new(16.0, 0.0, (cancel.x - 32.0).max(0.0), BAR_H);
+    Bar { counter: false, middle, buttons: vec![(Part::CropCancel, cancel), (Part::CropSave, save)] }
+}
+
 fn bar(ql: &Ql) -> Bar {
+    let wide = |p: Part| ql.gfx.measure(&ql.view.label(p).0, Font::Small).ceil() + 28.0;
+    if ql.crop.is_some() {
+        return crop_bar(ql.size.0, wide(Part::CropCancel), wide(Part::CropSave));
+    }
     let plain = ql.view.plain().then(|| ql.gfx.measure(&ql.view.label(Part::Plain).0, Font::Small).ceil() + 20.0);
-    bar_in(ql.size.0, plain, ql.view.zooms())
+    bar_in(ql.size.0, plain, ql.view.zooms(), ql.edits && (ql.view.image().is_some() || ql.view.returns()))
 }
 
 /// Tab's way round the window.
 fn ring(ql: &Ql) -> Vec<Part> {
-    ql.view.parts().into_iter().chain(bar(ql).buttons).map(|p| p.0).collect()
+    let buttons = bar(ql).buttons.into_iter().filter(|b| b.0 != Part::CropSave || ql.saves());
+    ql.crop.iter().map(|_| Part::Frame).chain(ql.view.parts().into_iter().chain(buttons).map(|p| p.0)).collect()
 }
 
 impl Ql {
     fn at(&self, x: f32, y: f32) -> Option<Part> {
-        bar(self).buttons.into_iter().find(|b| b.1.contains(x, y)).map(|b| b.0).or_else(|| self.view.at(x, y))
+        bar(self).buttons.into_iter().find(|b| b.1.contains(x, y)).map(|b| b.0).or_else(|| self.crop.as_ref().and_then(|_| self.on()?.contains(x, y).then_some(Part::Frame))).or_else(|| self.view.at(x, y))
     }
 
     /// What has the keyboard, while it is there.
@@ -509,15 +900,31 @@ enum After {
     Close,
     /// Another file.
     Step,
+    /// The turns that were pressed.
+    Write,
+    /// The crop.
+    Save,
+    /// The last thing fm did (true), or once more what was undone.
+    Undo(bool),
 }
 
 impl Ql {
     /// The control in focus comes first, then the content, then the window.
     fn key(&mut self, vk: VIRTUAL_KEY, ctrl: bool, shift: bool) -> After {
+        self.settle_picture();
+        if self.crop.is_some() {
+            return self.crop_key(vk, ctrl, shift);
+        }
         let focus = self.focused();
         match (vk, focus) {
             (VK_TAB, _) if !ctrl => self.tab(shift),
             (VK_SPACE | VK_RETURN, Some(p)) if p != Part::Doc => return After::Press(p),
+            (VK_R, _) if !ctrl && self.edits => return self.edit(if shift { Part::TurnLeft } else { Part::TurnRight }),
+            (VK_C, _) if !ctrl && !shift && self.edits => return self.edit(Part::Crop),
+            // Not in a file yet: nothing to undo.
+            (VK_Z, _) if ctrl && !shift && self.edits && (turn::unsave(&self.path) || turn::forget(&self.path)) => {}
+            (VK_Z, _) if ctrl && self.edits => return After::Undo(!shift),
+            (VK_Y, _) if ctrl && !shift && self.edits => return After::Undo(false),
             (VK_ESCAPE, Some(_)) => self.focus = None,
             _ if !ctrl && !shift && focus.is_some_and(|p| self.view.key_on(p, vk)) || self.view.key(vk, ctrl, shift) => {}
             (VK_ESCAPE | VK_SPACE, _) => return After::Close,
@@ -532,15 +939,61 @@ impl Ql {
 
 /// A button of the bar or a control of the content.
 fn press(p: Part) {
-    if p != Part::Open {
-        with_ql(|ql| {
+    let after = with_ql(|ql| match p {
+        Part::Open => After::Press(p),
+        Part::TurnLeft | Part::TurnRight | Part::Crop | Part::Frame | Part::CropCancel | Part::CropSave => ql.edit(p),
+        p => {
             ql.view.press(p);
             ql.invalidate();
-        });
-    } else if let Some((h, path)) = with_ql(|ql| (ql.hwnd, ql.path.clone())) {
-        let app = unsafe { crate::win::app_of(OWNER.get()).as_mut() };
-        close();
-        open_shown(app, h, &path);
+            After::Nothing
+        }
+    });
+    if let Some(a) = after {
+        run(a);
+    }
+}
+
+/// What a key or a button asked for, outside of the state.
+fn run(a: After) {
+    match a {
+        After::Nothing | After::Step => {}
+        After::Press(p) if p != Part::Open => press(p),
+        After::Close => close(),
+        After::Write => write(),
+        After::Press(_) => {
+            with_ql(|ql| ql.opens = true);
+            write();
+            go_on();
+        }
+        After::Save => save(),
+        After::Undo(back) => {
+            if with_ql(|ql| turn::then(&ql.path, Then::Undo(back))) == Some(true) {
+                write();
+            } else if let Some(app) = unsafe { crate::win::app_of(OWNER.get()).as_mut() } {
+                undo(app, back);
+            }
+        }
+    }
+}
+
+/// WM_KEYDOWN. `again`: the key has been down since before.
+fn down(vk: VIRTUAL_KEY, (ctrl, shift, alt): (bool, bool, bool), again: bool) {
+    // The Enter that saved a crop must not open it, nor the Esc that left one close the window. AltGr
+    // comes as Ctrl with Alt.
+    if again && matches!(vk, VK_RETURN | VK_ESCAPE | VK_SPACE) || alt && matches!(vk, VK_Z | VK_Y) {
+        return;
+    }
+    match with_ql(|ql| ql.key(vk, ctrl, shift)) {
+        // Moves the selection in the main window, and the preview at once: the next key may be here
+        // before that window paints.
+        Some(After::Step) => {
+            if let Some(app) = unsafe { crate::win::app_of(OWNER.get()).as_mut() } {
+                step(app, vk);
+                follow(app);
+            }
+        }
+        Some(a) => run(a),
+        None => {}
     }
 }
 
@@ -607,11 +1060,15 @@ fn failed(ql: &mut Ql) -> bool {
 }
 
 fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
+    ql.settle_picture();
     let (w, h) = ql.size;
     let top = Rect::new(0.0, 0.0, w, BAR_H);
     let (area, strip) = areas(ql);
     c.fill(Rect::new(0.0, BAR_H, w, h - BAR_H), t.card);
     draw_content(ql, c, t, area);
+    if let (Some(crop), Some(on)) = (&ql.crop, ql.on()) {
+        crop.draw(c, on);
+    }
     let focus = ql.focused();
     ql.view.draw_strip(c, t, strip, (ql.hover, focus));
     // After the content, which says how large it is now.
@@ -625,13 +1082,36 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
     for &(p, b) in &bar.buttons {
         draw_button(ql, c, t, p, b);
     }
-    c.text(&middle_text(ql), bar.middle, Font::Small, t.ink3, Align::Center);
-    if let Some(p) = focus {
+    draw_words(ql, c, t, bar.middle);
+    if let Some(p) = focus.filter(|p| *p != Part::Frame) {
         match bar.buttons.iter().find(|b| b.0 == p) {
+            // Around it, as in a sheet: on the button itself it would be blue on blue.
+            Some(b) if b.0 == Part::CropSave => c.round_stroke(b.1.inset(-3.0, -3.0), t.round(9.0, b.1.h + 6.0), t.focus, 2.0),
             Some(b) => c.round_stroke(b.1.inset(1.0, 1.0), t.round(5.0, b.1.h - 2.0), t.focus, 1.5),
             None => ql.view.ring(c, t, p),
         }
     }
+}
+
+/// The text in the middle of the bar. What was just said stands there too, and below the bar when it is
+/// too long for that: none of it may be cut.
+fn draw_words(ql: &Ql, c: &mut Canvas, t: &Theme, middle: Rect) {
+    let align = if ql.crop.is_some() { Align::Start } else { Align::Center };
+    let said = ql.said.as_ref().map(|(text, bad)| (text, if *bad { t.danger } else { t.ink }));
+    if let Some((text, ink)) = said.filter(|s| c.measure(s.0, Font::Small) <= middle.w) {
+        return c.text(text, middle, Font::Small, ink, align);
+    }
+    match &ql.crop {
+        Some(crop) => c.text(&crop.title(), middle, Font::Small, t.ink, align),
+        None => c.text(&middle_text(ql), middle, Font::Small, t.ink3, align),
+    }
+    let Some((said, ink)) = said else { return };
+    let w = ql.size.0 - 32.0;
+    let h = c.g.measure_wrapped(said, Font::Small, w).ceil();
+    let line = Rect::new(0.0, BAR_H, ql.size.0, h + 16.0);
+    c.fill(line, t.chrome);
+    c.hline(0.0, line.w, line.b() - 1.0 / c.scale, t.edge);
+    c.text_wrapped(said, Rect::new(16.0, BAR_H + 7.0, w, h + 2.0), Font::Small, ink, Align::Center);
 }
 
 /// The second line of the card: why there is nothing to see, or what plays.
@@ -677,7 +1157,7 @@ fn with_host(address: String, fits: &dyn Fn(&str) -> bool) -> String {
 
 /// What the tooltip says: of a link its whole address, where the middle of the bar has no room for it.
 fn tip(ql: &Ql) -> Option<String> {
-    let p = ql.hover.filter(|_| ql.pressed.is_none())?;
+    let p = ql.hover.filter(|p| ql.pressed.is_none() && *p != Part::Frame)?;
     ql.view.tip(p).filter(|t| !matches!(p, Part::Link(_)) || ql.gfx.measure(t, Font::Small) > bar(ql).middle.w)
 }
 
@@ -694,11 +1174,17 @@ fn draw_button(ql: &Ql, c: &mut Canvas, t: &Theme, p: Part, b: Rect) {
         c.round_stroke(b, r, t.edge, 0.0);
         return c.text("Otevřít", b, Font::Small, t.ink, Align::Center);
     }
+    if matches!(p, Part::CropCancel | Part::CropSave) {
+        return draw_crop_button(ql, c, t, p, b);
+    }
     let ink = crate::paint::toggle(c, t, b, ql.view.value(p) == Value::Toggle(true), hot);
     if hot && ql.pressed == Some(p) {
         c.round(b, r, t.press);
     }
     match p {
+        Part::TurnLeft => c.icon(Ico::ArrowCounterClockwise, Weight::Bold, b, 16.0, ink),
+        Part::TurnRight => c.icon(Ico::ArrowClockwise, Weight::Bold, b, 16.0, ink),
+        Part::Crop => c.icon(Ico::Crop, Weight::Bold, b, 16.0, ink),
         Part::ZoomOut => c.icon(Ico::Minus, Weight::Bold, b, 14.0, ink),
         Part::ZoomIn => c.icon(Ico::Plus, Weight::Bold, b, 14.0, ink),
         Part::Fit => c.text(&ql.view.percent().unwrap_or_default(), b, Font::Small, ink, Align::Center),
@@ -706,8 +1192,27 @@ fn draw_button(ql: &Ql, c: &mut Canvas, t: &Theme, p: Part, b: Rect) {
     }
 }
 
+/// „Zrušit“ as „Otevřít“ is, „Uložit výřez“ as the main button of a sheet.
+fn draw_crop_button(ql: &Ql, c: &mut Canvas, t: &Theme, p: Part, b: Rect) {
+    let (hot, down, r) = (ql.hover == Some(p), ql.pressed == Some(p), t.round(6.0, b.h));
+    let name = ql.view.label(p).0;
+    if p == Part::CropSave && ql.saves() {
+        c.round(b, r, t.accent);
+        if hot {
+            c.round(b, r, crate::theme::Color { a: if down { 0.22 } else { 0.12 }, ..t.on_accent });
+        }
+        return c.text(&name, b, Font::Small, t.on_accent, Align::Center);
+    }
+    let off = p == Part::CropSave;
+    c.round(b, r, if hot && !off { t.press } else { t.field });
+    // (All other inks are the same one in high contrast.)
+    let grey = if t.mode == crate::theme::Mode::HighContrast { t.ink4 } else { t.ink3 };
+    c.round_stroke(b, r, if off && t.mode == crate::theme::Mode::HighContrast { grey } else { t.edge }, 0.0);
+    c.text(&name, b, Font::Small, if off { grey } else { t.ink }, Align::Center);
+}
+
 fn draw_content(ql: &mut Ql, c: &mut Canvas, t: &Theme, area: Rect) {
-    let pad = if matches!(ql.view.content, Content::Flow(_)) { (24.0, 16.0) } else { (16.0, 16.0) };
+    let pad = if matches!(ql.view.content, Content::Flow(_)) { (24.0, 16.0) } else { PAD };
     if ql.view.draw(c, t, area, pad) || matches!(ql.view.content, Content::Handler) {
         // Always there when there is more: this window is for reading.
         for b in ql.view.bars() {
@@ -741,13 +1246,14 @@ fn draw_content(ql: &mut Ql, c: &mut Canvas, t: &Theme, area: Rect) {
 }
 
 /// `--render --quicklook file`: all that is inside the window, once the file is read. `keys`, one
-/// after the other as in `--dev-keys` („tab,ctrl+end“), and where the pointer is.
+/// after the other as in `--dev-keys` („tab,ctrl+end“; „say:“ or „fail:“ and what the bar says), and where the pointer is.
 pub fn render(app: &mut App, out: &std::path::Path, file: &std::path::Path, keys: &str, pointer: Option<(f32, f32)>) -> windows::core::Result<()> {
     let entry = fsys::entry_of(file).ok_or_else(windows::core::Error::from_thread)?;
     let mut ql = Ql::new(HWND::default(), Gfx::new()?, entry, app.theme.clone());
     (ql.size, ql.scale, ql.index, ql.path) = ((app.w, app.h), app.scale, (3, 12), file.to_path_buf());
     ql.own = crate::fileicons::own_in(&mut app.icons, &ql.entry, file.parent().unwrap_or(file), false);
     ql.view.show(file, &ql.entry);
+    ql.edits = !ql.entry.is_placeholder() && actions::is_picture(file);
     let (g, t) = (Gfx::new()?, app.theme.clone());
     // Where things are is known after a frame.
     let frame = |ql: &mut Ql| g.render_png(out, app.w, app.h, app.scale, |c| draw(ql, c, &t));
@@ -756,6 +1262,8 @@ pub fn render(app: &mut App, out: &std::path::Path, file: &std::path::Path, keys
         if let Some((vk, ctrl, shift, _)) = crate::win::dev::combo(k) {
             ql.key(vk, ctrl, shift);
             frame(&mut ql)?;
+        } else if let Some((how, text)) = k.split_once(':') {
+            ql.say(text, how == "fail");
         }
     }
     ql.hover = pointer.and_then(|(x, y)| ql.at(x, y));
@@ -810,7 +1318,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(hwnd, &mut ps);
-                with_ql(|ql| ql.painted |= paint(ql));
+                with_ql(|ql| {
+                    if paint(ql) {
+                        ql.drawn = true;
+                        ql.painted();
+                    }
+                });
                 let _ = EndPaint(hwnd, &ps);
                 uia::after_paint(hwnd);
                 LRESULT(0)
@@ -819,7 +1332,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             // (PrintWindow) asks for it too, and would find nothing else.
             WM_ERASEBKGND => {
                 with_ql(|ql| {
-                    if !ql.painted {
+                    if !ql.drawn {
                         let mut rc = RECT::default();
                         let _ = GetClientRect(hwnd, &mut rc);
                         let b = CreateSolidBrush(crate::win::colorref(ql.theme.card));
@@ -868,6 +1381,30 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
+            // (On while something is being written: what was pressed meanwhile is next. And while the
+            // picture is being read, which may turn out to be none.)
+            WM_TIMER if w.0 == TIMER_TURN => {
+                let (writing, unread) = with_ql(|ql| (turn::writing(&ql.path), ql.view.returns())).unwrap_or_default();
+                if !writing && !unread {
+                    let _ = KillTimer(Some(hwnd), TIMER_TURN);
+                }
+                if !unread {
+                    write();
+                }
+                go_on();
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == TIMER_SAID => {
+                let _ = KillTimer(Some(hwnd), TIMER_SAID);
+                with_ql(|ql| ql.said = None);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            // The user turns to something else, maybe to do something with the picture there.
+            WM_ACTIVATE if w.0 & 0xFFFF == WA_INACTIVE as usize => {
+                write();
+                DefWindowProcW(hwnd, msg, w, l)
+            }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let notches = ((w.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 let mut p = POINT { x: (l.0 & 0xFFFF) as i16 as i32, y: ((l.0 >> 16) & 0xFFFF) as i16 as i32 };
@@ -889,7 +1426,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 with_ql(|ql| {
                     let (x, y) = (x / ql.scale, y / ql.scale);
                     let hover = ql.at(x, y);
-                    if ql.view.drag(x, y) || hover != ql.hover {
+                    if ql.drag(x, y, crate::win::mods().1) || ql.view.drag(x, y) || hover != ql.hover {
                         ql.invalidate();
                     }
                     if hover != ql.hover {
@@ -924,6 +1461,30 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 SetCursor(LoadCursorW(None, IDC_HAND).ok());
                 LRESULT(1)
             }
+            WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT => {
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                let _ = ScreenToClient(hwnd, &mut p);
+                let shape = with_ql(|ql| {
+                    let (x, y) = (p.x as f32 / ql.scale, p.y as f32 / ql.scale);
+                    let c = ql.crop.as_ref().filter(|c| y >= BAR_H && !c.saving)?;
+                    Some(match c.hold(ql.on()?, x, y) {
+                        crop::Hold::Inside => IDC_SIZEALL,
+                        crop::Hold::Outside => IDC_CROSS,
+                        crop::Hold::Edge(0, _) => IDC_SIZENS,
+                        crop::Hold::Edge(_, 0) => IDC_SIZEWE,
+                        crop::Hold::Edge(a, b) if a == b => IDC_SIZENWSE,
+                        crop::Hold::Edge(..) => IDC_SIZENESW,
+                    })
+                });
+                match shape.flatten() {
+                    Some(shape) => {
+                        SetCursor(LoadCursorW(None, shape).ok());
+                        LRESULT(1)
+                    }
+                    None => DefWindowProcW(hwnd, msg, w, l),
+                }
+            }
             // The focus stays where Tab put it.
             WM_LBUTTONDOWN => {
                 let (x, y) = ((l.0 & 0xFFFF) as i16 as f32, ((l.0 >> 16) & 0xFFFF) as i16 as f32);
@@ -932,7 +1493,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     let (x, y) = (x / ql.scale, y / ql.scale);
                     ql.pressed = bar(ql).buttons.into_iter().find(|b| b.1.contains(x, y)).map(|b| b.0);
                     if ql.pressed.is_none() {
-                        ql.view.down(x, y);
+                        ql.hold(x, y);
                     }
                     ql.invalidate();
                 });
@@ -943,6 +1504,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let hit = with_ql(|ql| {
                     let (x, y) = (x / ql.scale, y / ql.scale);
                     ql.view.up(x, y);
+                    ql.let_loose();
                     ql.invalidate();
                     ql.pressed.take().filter(|p| ql.at(x, y) == Some(*p))
                 });
@@ -956,23 +1518,12 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 with_ql(|ql| {
                     ql.pressed = None;
                     ql.view.let_loose();
+                    ql.let_loose();
                 });
                 LRESULT(0)
             }
             WM_KEYDOWN => {
-                let vk = VIRTUAL_KEY(w.0 as u16);
-                let (ctrl, shift, _) = crate::win::mods();
-                match with_ql(|ql| ql.key(vk, ctrl, shift)) {
-                    Some(After::Press(p)) => press(p),
-                    Some(After::Close) => close(),
-                    // Moves the selection in the main window; the preview follows.
-                    Some(After::Step) => {
-                        if let Some(app) = crate::win::app_of(OWNER.get()).as_mut() {
-                            step(app, vk);
-                        }
-                    }
-                    Some(After::Nothing) | None => {}
-                }
+                down(VIRTUAL_KEY(w.0 as u16), crate::win::mods(), l.0 & 1 << 30 != 0);
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -1002,7 +1553,7 @@ mod tests {
         let zoom = [Part::ZoomOut, Part::Fit, Part::ZoomIn];
         for w in [200.0, 300.0, 420.0, 1200.0] {
             for (plain, zooms) in [(None, false), (Some(82.0), false), (None, true), (Some(82.0), true)] {
-                let b = bar_in(w, plain, zooms);
+                let b = bar_in(w, plain, zooms, false);
                 let what = format!("{w} {plain:?} {zooms}: {:?}", b.buttons);
                 assert_eq!(b.buttons.last(), Some(&(Part::Open, Rect::new(w - 100.0, 8.0, 84.0, 28.0))), "{what}");
                 // The counter, the text and the buttons, from left to right, clear of one another.
@@ -1023,9 +1574,15 @@ mod tests {
                 assert!(b.middle.w >= 80.0 || !b.counter, "{what}");
             }
         }
-        assert!(bar_in(1200.0, Some(82.0), true).buttons.len() == 5 && bar_in(420.0, Some(82.0), true).buttons.len() == 2);
+        assert!(bar_in(1200.0, Some(82.0), true, false).buttons.len() == 5 && bar_in(420.0, Some(82.0), true, false).buttons.len() == 2);
+        // For a picture the text gives way first, then the counter, and the three buttons last.
+        for (w, text, counter, edits) in [(900.0, true, true, true), (419.0, false, true, true), (324.0, false, true, true), (300.0, false, false, true), (220.0, false, false, true), (219.0, true, false, false)] {
+            let b = bar_in(w, None, false, true);
+            assert_eq!((b.middle.w > 0.0, b.counter, b.buttons.len() == 4), (text, counter, edits), "{w}");
+            assert!(b.buttons[0].1.x >= 16.0 && b.buttons.last().unwrap().1.r() <= w - 15.99, "{w}");
+        }
         // As it always was, without anything to press but the one button.
-        assert_eq!(bar_in(900.0, None, false).middle, Rect::new(120.0, 0.0, 664.0, BAR_H));
+        assert_eq!(bar_in(900.0, None, false, false).middle, Rect::new(120.0, 0.0, 664.0, BAR_H));
     }
 
     /// Quick Look over the sample document, 900 by 500, painted once.
@@ -1042,7 +1599,7 @@ mod tests {
     }
 
     /// Its pixels, four bytes each.
-    fn frame(ql: &mut Ql, g: &Gfx) -> Vec<u8> {
+    pub(super) fn frame(ql: &mut Ql, g: &Gfx) -> Vec<u8> {
         let out = std::env::temp_dir().join(format!("fm-ql-{}-{:?}.png", std::process::id(), std::thread::current().id()));
         let (t, (w, h)) = (ql.theme.clone(), ql.size);
         g.render_png(&out, w, h, 1.0, |c| draw(ql, c, &t)).unwrap();
@@ -1169,7 +1726,7 @@ mod tests {
         let ringed = frame(&mut ql, &g);
         ql.focus = None;
         assert!(ringed != frame(&mut ql, &g), "a text that scrolls has one");
-        ql.view.content = Content::Image { w: 2, h: 2, data: vec![255; 16] };
+        ql.view.content = Content::Image(crate::preview::Picture { w: 2, h: 2, data: vec![255; 16], ..Default::default() });
         let bare = frame(&mut ql, &g);
         for p in [Part::Doc, Part::Link(0), Part::ZoomIn] {
             ql.focus = Some(p);
@@ -1342,3 +1899,7 @@ mod tests {
         assert_eq!(areas_in(800.0, 60.0, true).0.h, 0.0);
     }
 }
+
+#[cfg(test)]
+#[path = "quicklook/edit_tests.rs"]
+mod edit_tests;

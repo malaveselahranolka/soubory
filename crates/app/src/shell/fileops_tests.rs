@@ -1370,7 +1370,7 @@ fn doors_of_the_home_page() {
     crate::panes::open(&mut b.app, Loc::Folder(dst));
     let before = b.tree();
     type Door = fn(&mut App);
-    let doors: [(&str, Door); 19] = [
+    let doors: [(&str, Door); 20] = [
         ("Delete", |a| assert!(a.key(VK_DELETE, false, false, false))),
         ("Shift+Delete", |a| assert!(a.key(VK_DELETE, false, true, false))),
         ("Ctrl+X", |a| assert!(a.key(VK_X, true, false, false))),
@@ -1388,6 +1388,7 @@ fn doors_of_the_home_page() {
         ("picture size", |a| run_command(a, C_RESIZE)),
         ("picture JPG", |a| run_command(a, C_TO_JPG)),
         ("picture PNG", |a| run_command(a, C_TO_PNG)),
+        ("picture crop", |a| run_command(a, C_CROP)),
         ("cut", |a| verb_on_selection(a, "cut")),
         ("Ctrl+D", |a| assert!(a.key(VK_D, true, false, false))),
     ];

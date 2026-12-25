@@ -287,6 +287,7 @@ impl App {
                     crate::win::slow_press(self, i, x, y);
                 }
                 self.focus = Focus::Content;
+                crate::quicklook::chosen(self, &self.tab().path_of(i));
                 let was = self.tab().sel.is(i);
                 // A selected row carries the selection from anywhere, as in Explorer.
                 let band = (!was && !self.on_name(i, x)).then(|| if ctrl || shift { self.tab().sel.indices() } else { Vec::new() });
