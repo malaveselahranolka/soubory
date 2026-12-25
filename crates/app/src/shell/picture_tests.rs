@@ -388,6 +388,32 @@ fn places_without_files_of_their_own_offer_no_quick_actions() {
     }
 }
 
+/// A search lists what is in the Bin as ordinary files: a new file would lie among them unseen, and a
+/// turned one would come back turned. (On a drive that is not there: nothing of a real Bin is touched.)
+#[test]
+fn what_is_in_the_bin_is_no_picture_to_work_with() {
+    let mut b = Bench::new("pic-binned");
+    let disk = fsys::free_drive(0);
+    for (name, offered) in [("a.jpg", true), (r"$Recycle.Bin\S-1-5-21-1\$RAB12CD.jpg", false), (r"$Recycle.Bin\S-1-5-21-1\$RAB12CE\a.jpg", false), (r"$Recycle.Bin\S-1-5-21-1\$IAB12CD.jpg", false)] {
+        let p = disk.join(name);
+        for loc in [Loc::Search { text: "jpg".into(), scope: None }, Loc::Usage { dir: disk.clone(), files: true }] {
+            let row = |p: PathBuf| fsys::Entry { full: Some(p), attrs: 0x20, ..crate::app::tests::test_entry("a.jpg") };
+            let rows = vec![row(disk.join("b.jpg")), row(p.clone())];
+            let t = b.app.tab_mut();
+            (t.loc, t.sel, t.entries) = (loc.clone(), crate::sel::Selection::new(2), rows);
+            t.sel.select_all();
+            assert_eq!(!crate::actions::rows(&b.app).is_empty(), offered, "{loc:?} {}", p.display());
+            if !offered {
+                for c in C_TURN_RIGHT..=C_TO_PNG {
+                    b.note();
+                    run_command(&mut b.app, c);
+                    assert_eq!((b.note().as_str(), b.app.resize.is_none()), ("Nejdřív vyberte obrázky.", true), "{loc:?}");
+                }
+            }
+        }
+    }
+}
+
 /// Nothing is asked of a disk that does not answer, also when only a link leads there.
 #[test]
 fn pictures_on_a_silent_disk_are_left_alone() {

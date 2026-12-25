@@ -45,11 +45,12 @@ fn is(p: &Path, f: Format) -> bool {
 /// Files to work with, and whether each is only online.
 pub type Files = Vec<(PathBuf, bool)>;
 
-/// The selected files, when every one of them is a picture on a disk.
+/// The selected files, when every one of them is a picture on a disk. What is in the Bin (a search
+/// lists it) is none: a new file would lie there unseen, and one brought back would be turned.
 fn pictures(app: &App) -> Option<Files> {
     crate::shellns::selected_files(app)?;
     let t = app.tab();
-    let one = |i: usize| (!t.entries[i].is_dir && is_picture(&t.path_of(i))).then(|| (t.path_of(i), fm_fs::attrs::is_cloud_placeholder(t.entries[i].attrs)));
+    let one = |i: usize| (!t.entries[i].is_dir && is_picture(&t.path_of(i)) && !crate::tags::binned(&t.path_of(i))).then(|| (t.path_of(i), fm_fs::attrs::is_cloud_placeholder(t.entries[i].attrs)));
     t.sel.indices().into_iter().map(one).collect()
 }
 
@@ -188,6 +189,29 @@ fn mine(p: &Path) -> Option<Mine> {
         drop(TURNING.1.wait_timeout(now, Duration::from_millis(100)));
     }
     None
+}
+
+/// What began earlier, with its files by their keys.
+type Before = Vec<(Arc<progress::Op>, BTreeSet<String>)>;
+
+fn before() -> Before {
+    let keys = |o: &progress::Op| o.sources().iter().filter(|p| !crate::fsys::hung(p)).map(|p| swap::key(p)).collect();
+    progress::own_before().into_iter().map(|o| (o.clone(), keys(&o))).collect()
+}
+
+/// Waits for all of an earlier run that has the file too, not only for its turn: a file can be turned
+/// back only in the order it was turned, and the steps lie in the order in which the runs end.
+fn after(before: &Before, p: &Path, say: impl Fn(&str)) {
+    if before.is_empty() {
+        return;
+    }
+    let key = swap::key(p);
+    for (op, _) in before.iter().filter(|b| b.1.contains(&key)) {
+        while op.pending() && !progress::stopped() {
+            say(&format!("čeká, až doběhne {}", op.what));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
 
 impl Drop for Mine {
