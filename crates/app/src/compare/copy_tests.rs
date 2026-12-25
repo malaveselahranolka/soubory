@@ -1038,6 +1038,25 @@ fn every_version_that_waits_in_the_folder_is_named() {
     }
 }
 
+/// Some files of the step go the other way while one waits: the note says that this one does.
+#[test]
+fn the_other_way_says_which_version_still_waits() {
+    for goes in [false, true] {
+        crate::undo::forget_steps();
+        let (t, mut app) = some(&format!("still{goes}"), &["a.txt", "b.txt"]);
+        let open = stuck(&t, if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
+        crate::undo::undo(&mut app);
+        crate::undo::redo(&mut app);
+        open.lock().unwrap().clear();
+        let waits = if goes { "„a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: používá ji jiný program" } else { "druhá verze „a.txt“ je teď ve složce jako „~fm-a.txt“" };
+        assert_eq!(said(&app), format!("Opakováno jen zčásti: kopírování 2 položek ({waits})"));
+        assert!(app.status_note.as_ref().unwrap().bad);
+        crate::undo::undo(&mut app);
+        assert_eq!(texts(&t), ["a.txt", "b.txt"].map(|n| (n.to_string(), "stará".to_string())), "{}", said(&app));
+        assert_eq!(said(&app), "Vráceno: kopírování 2 položek");
+    }
+}
+
 /// With many of them their number is said.
 #[test]
 fn many_versions_that_wait_in_the_folder_are_counted() {
@@ -1121,9 +1140,7 @@ fn whatever_is_in_use_no_version_and_no_name_is_lost() {
                 all.sort();
                 assert_eq!(all, ["nová verze", "stará"], "{n}\n{log}");
                 assert!(is.contains_key(n) || is.contains_key(&waits), "{n}\n{log}");
-                // (Beside what the other stack has.)
-                let its = steps[!back as usize].iter().flatten().any(|f| f.contains(n));
-                assert!(!its || !is.contains_key(&waits) || said(&app).contains(&waits) || said(&app).contains("stejně tak"), "{n}\n{log}");
+                assert!(steps[!back as usize].is_empty() || !is.contains_key(&waits) || said(&app).contains(&waits) || said(&app).contains("stejně tak"), "{n}\n{log}");
             }
             assert!(crate::undo::stacks().iter().all(|s| s.len() < 2), "{:?}\n{log}", crate::undo::stacks());
             given_up = said(&app).contains("Znovu se to už zkoušet nebude");
@@ -1225,6 +1242,7 @@ fn the_only_version_left_gets_the_name() {
             assert_eq!(said(&app), format!("Vráceno: {A} („a.txt“ je teď „a (2).txt“, to jméno už tu bylo)"));
             continue;
         }
+        assert_eq!(said(&app), format!("Vráceno: {A}"));
         again(&mut app);
         after(&t, &app, false, files, &format!("Zopakovat se nepodařilo: {A} (1 položka zůstává, druhá verze už v koši není)"), [&[], &[]]);
     }

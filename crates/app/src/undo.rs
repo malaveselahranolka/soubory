@@ -245,15 +245,14 @@ fn finish(d: Done, asking: Option<&mut App>) {
             }
         }
         Goal::Back(back, step) => {
-            let whole = d.kept.facts.is_empty() && d.report.failed.is_empty() && (d.kept.why.is_empty() || !d.report.facts.is_empty() || !d.report.nuked.is_empty());
             beside.facts = d.kept.begun(&step);
             let got = |f: &Fact| if let Fact::Moved(bin, to) = f { Some(Fact::Moved(step.waits.get(&ops::key(bin))?.to.clone(), to.clone())) } else { None };
             beside.facts.extend(d.report.facts.iter().filter_map(got));
-            let text = settle_back(back, step, &d.report, d.kept);
+            let (text, good) = settle_back(back, step, &d.report, d.kept);
             // The window that asked, or else the one that has the operation now.
             let mut heir = if app.is_none() { window(home.0 as isize) } else { None };
             if let Some(a) = app.as_deref_mut().or(heir.as_deref_mut()) {
-                if whole { a.note(&text) } else { a.fail(&text) }
+                if good { a.note(&text) } else { a.fail(&text) }
             }
         }
     }
@@ -442,37 +441,36 @@ impl Kept {
         let new = self.waits.iter().filter(|(k, b)| was.waits.get(*k).is_none_or(|w| w.its != b.its));
         new.map(|(k, b)| Fact::Moved(b.its.as_ref().map_or_else(|| k.into(), |i| i.0.clone()), b.to.clone())).collect()
     }
-
-    /// Which file waits under which name, for the note.
-    fn waiting(&self) -> Vec<String> {
-        let one = |f: &Fact| {
-            let Fact::Recycled(was, bin) = f else { return None };
-            let (b, was) = (self.waits.get(&ops::key(bin))?, ops::name(was));
-            Some(match b.stuck.filter(|_| b.its.is_some()) {
-                Some(hr) => format!("„{was}“ je teď „{}“, přejmenovat ji nešlo: {}", ops::name(&b.to), ops::reason(hr)),
-                None => format!("druhá verze „{was}“ je teď ve složce jako „{}“", ops::name(&b.to)),
-            })
-        };
-        let mut all: Vec<String> = self.facts.iter().filter_map(one).collect();
-        let more = all.len().saturating_sub(2);
-        all.truncate(2);
-        all.extend((more > 0).then(|| format!("stejně tak {}", ops::items(more))));
-        all
-    }
 }
 
-/// After an undo or redo: what really happened goes to the other stack, what did not stays here.
-fn settle_back(back: bool, step: Step, r: &Report, kept: Kept) -> String {
+/// Which file of a step waits under which name, for the note.
+fn waiting(facts: &[Fact], waits: &HashMap<String, Back>) -> Vec<String> {
+    let one = |f: &Fact| {
+        let Fact::Recycled(was, bin) = f else { return None };
+        let (b, was) = (waits.get(&ops::key(bin))?, ops::name(was));
+        Some(match b.stuck {
+            Some(hr) => format!("„{was}“ je teď „{}“, přejmenovat ji nešlo: {}", ops::name(&b.to), ops::reason(hr)),
+            None => format!("druhá verze „{was}“ je teď ve složce jako „{}“", ops::name(&b.to)),
+        })
+    };
+    let mut all: Vec<String> = facts.iter().filter_map(one).collect();
+    let more = all.len().saturating_sub(2);
+    all.truncate(2);
+    all.extend((more > 0).then(|| format!("stejně tak {}", ops::items(more))));
+    all
+}
+
+/// After an undo or redo: what really happened goes to the other stack, what did not stays here. What the note
+/// says, and whether that is good news.
+fn settle_back(back: bool, step: Step, r: &Report, kept: Kept) -> (String, bool) {
     let some = !r.facts.is_empty();
     let done = some || !r.nuked.is_empty() || !kept.begun(&step).is_empty();
     // Nothing at all went back: the step waits for one more try (a file may only be open now),
     // then it goes, or it would stand in front of all the older ones for ever.
     let in_vain = !kept.facts.is_empty() && !done && !r.cancelled;
     let dropped = in_vain && step.tried && !kept.nameless;
-    let whole = r.failed.is_empty() && kept.facts.is_empty();
-    let mut notes = kept.waiting();
-    let why = !kept.why.is_empty();
-    notes.extend(kept.why.into_iter().take(2));
+    let mut notes = waiting(&kept.facts, &kept.waits);
+    let mut whole = r.failed.is_empty() && kept.facts.is_empty();
     let next = S.with(|s| {
         let mut s = s.borrow_mut();
         let Stacks { undo, redo } = &mut *s;
@@ -494,8 +492,15 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Kept) -> String {
                 to.push(Step { facts: r.facts.clone(), tried: false, other: r.other.clone(), waits: HashMap::new(), ..step.clone() });
             }
         }
+        // A file may wait there meanwhile.
+        if let Some(s) = to.last().filter(|s| s.id == step.id && !s.waits.is_empty()) {
+            notes.extend(waiting(&s.facts, &s.waits));
+            whole = false;
+        }
         from.last().map(|s| s.what.clone())
     });
+    let why = !kept.why.is_empty();
+    notes.extend(kept.why.into_iter().take(2));
     let all = if back { "Vráceno" } else { "Opakováno" };
     let part = if back { "Vráceno jen zčásti" } else { "Opakováno jen zčásti" };
     let head = match (done, whole) {
@@ -514,7 +519,8 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Kept) -> String {
         (_, Some(n)) if back => format!(". Další Ctrl+Z vrátí {n}."),
         (_, Some(n)) => format!(". Další Ctrl+Y zopakuje {n}."),
     };
-    if notes.is_empty() { format!("{head}: {}{skip}", step.what) } else { format!("{head}: {} ({}){skip}", step.what, notes.join(", ")) }
+    let text = if notes.is_empty() { format!("{head}: {}{skip}", step.what) } else { format!("{head}: {} ({}){skip}", step.what, notes.join(", ")) };
+    (text, whole && (!why || done))
 }
 
 // ---- taking facts back ---------------------------------------------------------------------------
@@ -914,7 +920,8 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<(&[&Fact], &Late)>, came:
         } else if let Some(text) = away(&item.src, &mut ways) {
             kept.push((*f).clone());
             blocked.get_or_insert(text);
-        } else {
+        } else if out.other.get(&ops::key(&item.src)).is_none_or(|o| !came.borrow().contains_key(&ops::key(o))) {
+            // (Else the other version waits here and gets the name.)
             gone.push(match f {
                 Fact::Recycled(a, _) => a,
                 Fact::Moved(_, b) => b,
