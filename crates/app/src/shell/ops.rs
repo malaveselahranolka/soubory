@@ -114,9 +114,9 @@ pub struct Report {
     /// It went only because of what was looked at right before it. Taken back, it cannot be done again
     /// without that: Ctrl+Y does not offer it.
     pub once: bool,
-    /// Versions of a file that lie under another name than the one they are for: their `key` and that of the
-    /// name. Undo takes one of two away only while it has the other.
-    pub beside: HashMap<String, String>,
+    /// The two versions of each exchanged file, by the `key` of the place where one lies the place of the other,
+    /// in the bin or not. Undo takes one of two away only while it has the other.
+    pub other: HashMap<String, PathBuf>,
 }
 
 /// The size of a file and when it was written.
@@ -142,6 +142,12 @@ impl Report {
         self.no_bin.extend(r.no_bin);
         self.torn.extend(r.torn);
         self.half.extend(r.half);
+    }
+
+    /// Two versions of one file, where they lie (`other`).
+    pub fn pair(&mut self, a: &Path, b: &Path) {
+        self.other.insert(key(a), b.to_path_buf());
+        self.other.insert(key(b), a.to_path_buf());
     }
 
     /// The folder `d` is gone, and `to`, which this operation has made, has all that was in it and nothing else
@@ -198,6 +204,8 @@ const NO_BIN: i32 = 0xA027_0001_u32 as i32;
 thread_local! {
     /// See [`only_if`].
     static ONLY_IF: RefCell<Option<Box<dyn Fn(&Path) -> bool>>> = const { RefCell::new(None) };
+    /// See [`run_exchange`].
+    static BACK: RefCell<Option<Box<dyn Fn(&Path, &Path) -> bool>>> = const { RefCell::new(None) };
 }
 
 /// `f` deletes only what `ok` agrees to at the very moment, after every question and with every new
@@ -784,6 +792,15 @@ pub fn run_binned(owner: HWND, items: Vec<Item>) -> Report {
     r
 }
 
+/// [`run_binned`] for files that have another version in the bin: right after each is in (from, to), `back` brings
+/// that one, so that the bin may be emptied at any time. When it says no, the file is put back too.
+pub fn run_exchange(owner: HWND, items: Vec<Item>, back: impl Fn(&Path, &Path) -> bool + 'static) -> Report {
+    BACK.set(Some(Box::new(back)));
+    let r = run_binned(owner, items);
+    BACK.take();
+    r
+}
+
 /// Into the bin like [`run_binned`], for the old versions a comparison replaces: the shell's engine lets
 /// them push one another out of a full bin. What has no room there, or no bin, goes for good after a
 /// question that says so; after a no it stays.
@@ -909,8 +926,12 @@ fn into_bin(items: &[Item]) -> Report {
         match one() {
             Ok(Some(bin)) => {
                 fileops::notify(&it.src, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
-                r.facts.push(Fact::Recycled(it.src.clone(), bin));
                 disk.1 = patience();
+                if !BACK.with_borrow(|back| back.as_ref().is_none_or(|back| back(&it.src, &bin))) && crate::undo::put_back(&bin, &it.src) {
+                    r.skipped += 1;
+                    continue;
+                }
+                r.facts.push(Fact::Recycled(it.src.clone(), bin));
             }
             // (It was still being read.)
             Err(e) if e.code().0 == IGNORED && progress::cancelled() => {

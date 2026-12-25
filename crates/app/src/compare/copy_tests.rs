@@ -624,6 +624,144 @@ fn versions_of_other_names_belong_together_too() {
     }
 }
 
+/// Eight exchanged files, copied by the operation `app` can undo.
+fn eight(tag: &str) -> (Own, App) {
+    let t = Own::new(tag);
+    for i in 0..8 {
+        t.0.file(LEFT, &format!("a{i}.txt"), "nová verze", 0.0);
+        t.0.file(RIGHT, &format!("a{i}.txt"), "stará", 50.0);
+    }
+    let app = app();
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    assert!(t.all(RIGHT).values().all(|v| v.0 == "nová verze"), "{}", said(&app));
+    (t, app)
+}
+
+/// Taken back (or done again) in two parts, because the first one was cancelled. With the bin emptied since,
+/// each file still has the version that is there.
+#[test]
+fn a_way_back_in_two_parts_keeps_the_versions_together() {
+    for redo in [false, true] {
+        let (t, mut app) = eight(&format!("parts{redo}"));
+        let (there, back): (fn(&mut App), fn(&mut App)) = if redo { (crate::undo::redo, crate::undo::undo) } else { (crate::undo::undo, crate::undo::redo) };
+        if redo {
+            back(&mut app);
+        }
+        progress::tests::cancel_next(|done, _| done >= 3);
+        there(&mut app);
+        // Not even now is there a file with no version.
+        assert_eq!(t.all(RIGHT).len(), 8, "{}", said(&app));
+        there(&mut app);
+        let half = t.all(RIGHT);
+        assert!(half.len() == 8 && half.values().all(|v| v.0 == if redo { "nová verze" } else { "stará" }), "{half:?} {}", said(&app));
+        crate::undo::empty_bin_of(&long_form(&t.0.0));
+        for _ in 0..2 {
+            back(&mut app);
+            assert_eq!(t.all(RIGHT), half, "{redo} {}", said(&app));
+        }
+    }
+}
+
+/// The bin emptied in the middle of the undo, in a pause: neither version is missing for that.
+#[test]
+fn a_bin_emptied_in_the_middle_of_an_undo_costs_no_file() {
+    let (t, mut app) = eight("middle");
+    let (root, mut n) = (long_form(&t.0.0), 0);
+    progress::hook_next(move |_| {
+        n += 1;
+        if n == 4 {
+            crate::undo::empty_bin_of(&root);
+        }
+    });
+    crate::undo::undo(&mut app);
+    let is = t.all(RIGHT);
+    let of = |text: &str| is.values().filter(|v| v.0 == text).count();
+    assert_eq!((of("stará"), of("nová verze")), (3, 5), "{is:?} {}", said(&app));
+    assert_eq!(said(&app), "Vráceno: kopírování 8 položek (5 položek zůstává, druhé verze už v koši nejsou, trvale odstraněno, opakovat to nepůjde)");
+    // The three that came back are the only ones now.
+    assert_eq!(crate::undo::next(true), None);
+    crate::undo::redo(&mut app);
+    assert_eq!(t.all(RIGHT), is, "{}", said(&app));
+}
+
+/// A folder listed in the middle of the undo looks for tagged files that came out of the bin (`trace`): the old
+/// ones have their tags already.
+#[test]
+fn a_listing_in_the_middle_of_an_undo_takes_no_tags_away() {
+    let t = Own::new("tags");
+    let p: Vec<PathBuf> = (0..4).map(|i| long_form(&t.p(RIGHT, &format!("a{i}.txt")))).collect();
+    for i in 0..4 {
+        t.0.file(LEFT, &format!("a{i}.txt"), "nová verze", 0.0);
+        t.0.file(RIGHT, &format!("a{i}.txt"), "stará", 50.0);
+    }
+    crate::tags::add(&p, 2);
+    let mut app = app();
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    let masks = || p.iter().map(|p| crate::tags::mask(p)).collect::<Vec<_>>();
+    assert_eq!(masks(), [0b100; 4]);
+    // Then also with the bin emptied: the tags of what was thrown out are not those of what came back.
+    for (step, emptied) in [(crate::undo::undo as fn(&mut App), false), (crate::undo::redo, false), (crate::undo::undo, true)] {
+        let (mut n, root) = (0, long_form(&t.0.0));
+        progress::hook_next(move |_| {
+            n += 1;
+            if n == 3 {
+                emptied.then(|| crate::undo::empty_bin_of(&root));
+                crate::trace::sweep();
+            }
+        });
+        step(&mut app);
+        assert_eq!(masks(), [0b100; 4], "{}", said(&app));
+    }
+    crate::tags::clear(&p);
+}
+
+/// A program has an old version open in the bin: its new one stays in its place, and the next Ctrl+Z has both.
+#[test]
+fn a_new_version_stays_while_the_old_one_cannot_come_back() {
+    let (t, mut app) = eight("noway");
+    let p = long_form(&t.p(RIGHT, "a3.txt"));
+    let bin = crate::undo::BINNED.lock().unwrap().iter().find(|b| crate::undo::info_record(b).is_some_and(|r| long_form(&r.0) == p)).cloned().unwrap();
+    let used = held(&bin);
+    crate::undo::undo(&mut app);
+    drop(used);
+    let is = t.all(RIGHT);
+    assert!(is.len() == 8 && is.iter().all(|(n, v)| v.0 == if n == "a3.txt" { "nová verze" } else { "stará" }), "{is:?} {}", said(&app));
+    crate::undo::undo(&mut app);
+    let is = t.all(RIGHT);
+    assert!(is.len() == 8 && is.values().all(|v| v.0 == "stará"), "{is:?} {}", said(&app));
+}
+
+/// An old version that comes back under the name another exchanged file had is not taken for one of that.
+#[test]
+fn a_version_under_the_name_of_another_file_is_still_its_own() {
+    let t = Own::new("names");
+    // The name Windows gives to a file whose own is taken.
+    let (from, to) = (t.p(LEFT, r"zkouska\a.txt"), t.p(RIGHT, "a.txt"));
+    t.0.file(LEFT, r"zkouska\a.txt", "x", 0.0);
+    t.0.file(RIGHT, "a.txt", "x", 0.0);
+    let r = ops::run_back(HWND::default(), ops::Kind::Move, vec![Item::onto(&from, &to)]);
+    let other = ops::name(&r.made[0]);
+    std::fs::remove_file(&r.made[0]).unwrap();
+    std::fs::remove_dir(t.p(LEFT, "zkouska")).unwrap();
+    for name in ["a.txt", &other] {
+        t.0.file(LEFT, name, "nová verze", 0.0);
+        t.0.file(RIGHT, name, &format!("stará {name}"), 50.0);
+    }
+    let mut app = app();
+    progress::hook_next(move |_| {
+        let theirs = to.clone();
+        BETWEEN.set(Some(Box::new(move || std::fs::write(theirs, "cizí").unwrap())));
+    });
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    crate::undo::undo(&mut app);
+    let texts = |t: &Own| t.all(RIGHT).into_iter().map(|(n, v)| (n, v.0)).collect::<Vec<_>>();
+    let had = texts(&t);
+    assert!(had.len() == 3 && ["a.txt", &other].iter().all(|n| had.iter().any(|f| f.1 == format!("stará {n}"))), "{had:?} {}", said(&app));
+    crate::undo::empty_bin_of(&long_form(&t.0.0));
+    crate::undo::redo(&mut app);
+    assert_eq!(texts(&t), had, "{}", said(&app));
+}
+
 /// The way forward: the old versions are back, and the new ones are gone from the bin.
 #[test]
 fn a_redo_after_the_bin_was_emptied_leaves_the_version_that_is_there() {
