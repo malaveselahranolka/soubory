@@ -429,8 +429,8 @@ fn undo_waits_for_the_disk_of_the_pictures() {
     fsys::hangs(&silent, false);
 }
 
-/// New files are taken back exactly as copies are, also when the bin is full: by Windows' engine as any
-/// deletion, for the originals are there.
+/// New files are taken back the way copies are: by Windows' engine as any deletion, for the originals are
+/// there. `run_binned`, for what is the only one there is, would leave them in this bin without room.
 #[test]
 fn new_pictures_go_back_as_copies_do() {
     let mut b = Bench::new("pic-bin");
@@ -477,16 +477,39 @@ fn a_preview_shows_a_turned_picture_whatever_its_row_says() {
     assert!(!told(&mut looks[1]));
 }
 
-/// The operation says which files it reads, and has no kind: so a deletion of them (the Bin, duplicates,
-/// a move) waits for it, see `takes_from` in progress.rs.
+/// The operation says which files it reads, and has no kind.
 #[test]
 fn others_know_which_pictures_are_worked_with() {
-    let mut b = Bench::new("pic-queue");
+    let mut b = Bench::new("pic-plan");
     let p = b.put("a.bmp", &a_bmp());
     for c in [C_TURN_RIGHT, C_TO_PNG] {
         let (tx, rx) = std::sync::mpsc::channel();
         crate::progress::hook_next(move |o| tx.send(o.sources()).unwrap());
         assert_ne!(run(&mut b, &["a.bmp"], c), "Nejdřív vyberte obrázky.");
         assert_eq!(rx.recv().unwrap(), [p.clone()]);
+    }
+}
+
+/// So what takes them away (the Bin, duplicates, a move) waits until they are done, and a copy that runs
+/// beside does not.
+#[test]
+fn what_takes_the_pictures_away_waits_for_them() {
+    use crate::progress::{self, Plan};
+    let p = PathBuf::from(r"C:\fotky\a.jpg");
+    let begin = |plan| progress::begin(HWND::default(), "zkouška".into(), None, plan);
+    for (kind, waits) in [(Kind::Copy, false), (Kind::Recycle, true), (Kind::Move, true), (Kind::Delete, true)] {
+        let pictures = begin(Plan { sources: vec![p.clone()], ..Default::default() });
+        let (op, its) = (begin(Plan::default()), p.clone());
+        let theirs = op.clone();
+        let t = std::thread::spawn(move || progress::work(&theirs, |_| progress::ready(kind, &[Item::new(its)])));
+        if waits {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!t.is_finished(), "{kind:?}");
+            progress::work(&pictures, |_| ());
+        }
+        t.join().unwrap();
+        for o in [&pictures, &op] {
+            progress::end(o);
+        }
     }
 }

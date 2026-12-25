@@ -282,7 +282,7 @@ fn run(seed: u64, steps: usize) {
         let place = places[dice.roll(places.len())].clone();
         let dir = Path::new(DIRS[dice.roll(3)]).to_path_buf();
         // Something is on the shelf before anything happens.
-        let what = if i < 2 { 12 } else { dice.roll(16) };
+        let what = if i < 2 { 12 } else { dice.roll(17) };
         match what {
             0..=2 => {
                 let mut its = vec![some, there[dice.roll(there.len())].clone()];
@@ -362,6 +362,12 @@ fn run(seed: u64, steps: usize) {
                     w.own.retain(|x| Some(*x) != n);
                     w.log.push(format!("off the shelf: {}", p.display()));
                     w.not_as_it_was();
+                }
+            }
+            16 => {
+                if w.disk[&some] != 0 {
+                    let now = std::time::SystemTime::UNIX_EPOCH;
+                    w.does(format!("turn {}", some.display()), None, |_, facts, _| facts.push(Fact::Turned { path: some, quarters: 1, stamp: (1, now), before: now }));
                 }
             }
             9 | 10 | 15 => w.back(0),
