@@ -1,6 +1,7 @@
 //! Comparing two panes: what differs between two folders, subfolders included. This file is the part
 //! without a window: how two items compare, what the walk of both trees finds, what a pane says about
 //! its rows and what may be copied from it.
+use crate::content::{self, Facts, Verdict};
 use crate::fsys::{self, Entry};
 use fm_index::CancelToken;
 use rayon::prelude::*;
@@ -127,6 +128,8 @@ pub struct Found {
     pub much: bool,
     /// A drive does not answer.
     pub silent: bool,
+    /// The contents are being read: so many bytes of so many.
+    pub reading: Option<(u64, u64)>,
     /// Why the two cannot be compared after all.
     pub refused: Option<&'static str>,
 }
@@ -371,6 +374,28 @@ pub struct Walk {
     pub roots: [PathBuf; 2],
     pub token: CancelToken,
     pub found: Arc<Mutex<Found>>,
+    /// Files of one size are read too, all of them.
+    pub content: bool,
+    /// What the last reading found out that times and sizes do not say.
+    known: Arc<Mutex<Known>>,
+}
+
+/// By [`key`]: whether the contents are the same, and the files that were read.
+type Known = HashMap<String, (bool, [Facts; 2])>;
+
+/// Two files of one size: their contents may say something else than their times.
+struct Twins {
+    /// As it stands without that: `Same` or `Newer`.
+    was: Diff,
+    /// The size of one.
+    size: u64,
+}
+
+/// From the thread that reads the files.
+enum Read {
+    More(u64),
+    /// Of the next pair; None: it could not be read.
+    Known(Option<(bool, [Facts; 2])>),
 }
 
 pub fn at(root: &Path, rel: &Path) -> PathBuf {
@@ -422,12 +447,14 @@ struct Level {
     folder: Folder,
     /// The folders both sides have, and whether they are hidden.
     deeper: Vec<(PathBuf, bool)>,
+    pairs: Vec<Twins>,
 }
 
 /// Windows' own, in the root of a drive: nobody's files.
 const NOT_OURS: [&str; 2] = ["$recycle.bin", "system volume information"];
 
-fn level(roots: &[PathBuf; 2], rel: &Path, hidden: bool, both: [&[Entry]; 2], fat: bool) -> Level {
+/// `wants`: the files whose contents are looked at, by [`key`].
+fn level(roots: &[PathBuf; 2], rel: &Path, hidden: bool, both: [&[Entry]; 2], fat: bool, wants: &dyn Fn(&str) -> bool) -> Level {
     let mut out = Level::default();
     let mut names: BTreeMap<String, [Option<&Entry>; 2]> = BTreeMap::new();
     // Two names of one folder that only differ in case: which one belongs to which is not known.
@@ -455,8 +482,18 @@ fn level(roots: &[PathBuf; 2], rel: &Path, hidden: bool, both: [&[Entry]; 2], fa
         }
         let Some(e) = pair[if matches!(kind, Kind::Only(RIGHT) | Kind::Newer(RIGHT)) { RIGHT } else { LEFT }].or(pair[RIGHT]) else { continue };
         let (rel, hidden) = (rel.join(&e.name), hidden || there().any(Entry::is_hidden));
+        let diff = Diff { rel: rel.clone(), kind, dir, size: if dir { 0 } else { e.size }, online: (!dir && e.is_placeholder()) as usize, hidden };
+        // A file that is only in the cloud is never opened.
+        if let ([Some(l), Some(r)], false, Kind::Same | Kind::Newer(_)) = (pair, dir, kind)
+            && l.size == r.size
+            && !l.is_placeholder()
+            && !r.is_placeholder()
+            && wants(&key(&rel))
+        {
+            out.pairs.push(Twins { was: diff.clone(), size: e.size });
+        }
         if kind != Kind::Same {
-            out.diffs.push(Diff { rel, kind, dir, size: if dir { 0 } else { e.size }, online: (!dir && e.is_placeholder()) as usize, hidden });
+            out.diffs.push(diff);
         } else if dir {
             dirs.insert(hash(&k));
             out.deeper.push((rel, hidden));
@@ -483,7 +520,12 @@ fn on_fat(p: &Path) -> bool {
 
 impl Walk {
     pub fn new(roots: [PathBuf; 2]) -> Walk {
-        Walk { roots, token: CancelToken::new(), found: Default::default() }
+        Walk { roots, token: CancelToken::new(), found: Default::default(), content: false, known: Default::default() }
+    }
+
+    /// The same two folders anew.
+    pub fn anew(&self, content: bool) -> Walk {
+        Walk { content, known: self.known.clone(), ..Walk::new(self.roots.clone()) }
     }
 
     pub fn found(&self) -> MutexGuard<'_, Found> {
@@ -504,13 +546,15 @@ impl Walk {
         let listers = self.roots.clone().map(Lister::new);
         let mut told = Instant::now();
         let mut queue = VecDeque::from([(PathBuf::new(), false)]);
+        let known: HashSet<String> = self.known.lock().unwrap().keys().cloned().collect();
+        let mut pairs = Vec::new();
         while let Some((rel, hidden)) = queue.pop_front() {
             // Both at once.
             listers.iter().for_each(|l| drop(l.ask.send(rel.clone())));
             let Some(left) = self.take(&listers[LEFT], &rel, &mut told, &mut tell) else { return };
             let Some(right) = self.take(&listers[RIGHT], &rel, &mut told, &mut tell) else { return };
             let l = match (&left, &right) {
-                (Some(l), Some(r)) => level(&self.roots, &rel, hidden, [l, r], fat),
+                (Some(l), Some(r)) => level(&self.roots, &rel, hidden, [l, r], fat, &|k| self.content || known.contains(k)),
                 _ => Level { diffs: vec![Diff { rel: rel.clone(), kind: Kind::Unread, dir: true, size: 0, online: 0, hidden }], ..Default::default() },
             };
             let mut f = self.found();
@@ -524,6 +568,10 @@ impl Walk {
                 return;
             }
             queue.extend(l.deeper);
+            pairs.extend(l.pairs);
+        }
+        if !self.read(pairs, &mut told, &mut tell) {
+            return;
         }
         self.found().judged = true;
         // How much there is in the folders of one side.
@@ -549,6 +597,80 @@ impl Walk {
             }
         }
         self.found().done = true;
+    }
+
+    /// Reads the contents of `pairs`, or only makes sure that nobody wrote to them since they were read.
+    /// False: nobody wants to know any more, or there are too many differences.
+    fn read(&self, pairs: Vec<Twins>, told: &mut Instant, tell: &mut impl FnMut()) -> bool {
+        let known = self.known.lock().unwrap().clone();
+        if self.content {
+            self.found().reading = Some((0, pairs.iter().map(|p| p.size).sum()));
+            tell();
+        }
+        let (tx, got) = channel();
+        let (token, content) = (self.token.clone(), self.content);
+        let files: Vec<([PathBuf; 2], Option<(bool, [Facts; 2])>)> = pairs.iter().map(|p| ([LEFT, RIGHT].map(|s| at(&self.roots[s], &p.was.rel)), known.get(&key(&p.was.rel)).cloned())).collect();
+        // On a thread of its own, which a drive may keep for as long as it likes.
+        std::thread::spawn(move || {
+            for (paths, before) in files {
+                let verdict = if content { same_content(&paths, &token, |n| drop(tx.send(Read::More(n)))) } else { before.filter(|b| facts(&paths).is_some_and(|f| f == b.1)) };
+                if token.is_cancelled() || tx.send(Read::Known(verdict)).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut last = Instant::now();
+        for p in pairs {
+            let verdict = loop {
+                if self.token.is_cancelled() {
+                    return false;
+                }
+                if told.elapsed() > TELL_EVERY {
+                    *told = Instant::now();
+                    tell();
+                }
+                match got.recv_timeout(Duration::from_millis(100)) {
+                    Ok(n) => {
+                        last = Instant::now();
+                        self.found().silent = false;
+                        match n {
+                            Read::More(n) => self.found().reading.iter_mut().for_each(|r| r.0 += n),
+                            Read::Known(v) => break v,
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) if last.elapsed() > SILENT => self.found().silent = true,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break None,
+                }
+            };
+            let k = key(&p.was.rel);
+            let mut f = self.found();
+            match (&verdict, p.was.kind) {
+                (Some((false, _)), Kind::Same) => drop(f.diffs.insert(k.clone(), Diff { kind: Kind::Content, ..p.was })),
+                (Some((true, _)), Kind::Newer(_)) => {
+                    f.diffs.remove(&k);
+                    let (dir, name) = k.rsplit_once('\\').unwrap_or(("", &k));
+                    if let Some(dir) = f.folders.get_mut(dir) {
+                        Arc::make_mut(&mut dir.files).insert(hash(name));
+                    }
+                }
+                // Asked for its content, it cannot be called the same.
+                (None, Kind::Same) if self.content => drop(f.diffs.insert(k.clone(), Diff { kind: Kind::Unread, ..p.was })),
+                _ => {
+                    self.known.lock().unwrap().remove(&k);
+                    continue;
+                }
+            }
+            if f.diffs.len() > MOST {
+                (f.much, f.done) = (true, true);
+                return false;
+            }
+            if let Some(v) = verdict {
+                self.known.lock().unwrap().insert(k, v);
+            }
+        }
+        self.found().reading = None;
+        true
     }
 
     /// The answer about `rel`. Some(None): it cannot be read. None: nobody wants to know any more.
@@ -585,6 +707,23 @@ impl Walk {
             }
         }
     }
+}
+
+/// The files as they are now; None when one cannot be read.
+fn facts(paths: &[PathBuf; 2]) -> Option<[Facts; 2]> {
+    let [Ok(a), Ok(b)] = [LEFT, RIGHT].map(|s| content::open(&paths[s])) else { return None };
+    Some([a.facts, b.facts])
+}
+
+/// Whether two files of one size have the same content; None when that could not be found out.
+fn same_content(paths: &[PathBuf; 2], token: &CancelToken, more: impl FnMut(u64)) -> Option<(bool, [Facts; 2])> {
+    let [Ok(a), Ok(b)] = [LEFT, RIGHT].map(|s| content::open(&paths[s])) else { return None };
+    let same = match content::same_bytes(&a, &b, token, more) {
+        Verdict::Same => true,
+        Verdict::Different => false,
+        _ => return None,
+    };
+    Some((same, [a.facts, b.facts]))
 }
 
 mod copy;

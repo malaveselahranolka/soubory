@@ -1,6 +1,6 @@
 //! The comparison in a window without a screen.
 use super::*;
-use crate::columns::Col;
+use crate::fsys::SortKey as Col;
 use crate::compare::tests::Trees;
 
 /// Both folders of `t` open side by side, the left one in use.

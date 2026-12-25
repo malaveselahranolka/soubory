@@ -134,7 +134,11 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
     let (there, gone): (Vec<_>, Vec<_>) = ready.iter().partition(|s| ops::there(&s.old));
     let missing: HashSet<String> = gone.iter().map(|s| ops::key(&s.old)).collect();
     // Where there is no bin it asks before anything goes for good; after a no the old one stays.
-    let b = if there.is_empty() { Report::default() } else { ops::run(owner, ops::Kind::Recycle, there.iter().map(|s| Item::new(&s.old)).collect()) };
+    let items = there.iter().map(|s| Item::new(&s.old));
+    #[cfg(test)]
+    let items = items.filter(|i| !NO.with_borrow(|no| no.contains(&i.src)));
+    let items: Vec<Item> = items.collect();
+    let b = if items.is_empty() { Report::default() } else { ops::run(owner, ops::Kind::Recycle, items) };
     let binned: HashSet<String> = b.facts.iter().filter_map(|f| if let Fact::Recycled(p, _) = f { Some(ops::key(p)) } else { None }).collect();
     let nuked: HashSet<String> = b.nuked.iter().map(|p| ops::key(p)).collect();
     // Undo goes backwards: the new versions leave before the old ones come back.
@@ -175,7 +179,9 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
 #[cfg(test)]
 thread_local! {
     /// What another program does between the bin and the new version's taking its place.
-    pub(super) static BETWEEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static BETWEEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// Old versions with no bin about which the user said no: the engine leaves them alone then.
+    static NO: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Deletes a copy of ours that is not needed. False: it may still be there.

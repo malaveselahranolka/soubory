@@ -276,24 +276,15 @@ fn what_changed_since_the_walk_is_asked_again() {
     assert_eq!((o.copied, o.kept, o.changed), (3, 0, 4));
 }
 
-/// The old version is too big for the bin (as where there is none) and the question whether to delete
-/// it for good hears no, as every question does here.
+/// Where there is no bin the operation asks whether to delete for good. Nobody can answer here, so what
+/// a no leaves is simulated: the file. (The questions themselves: `ops_tests.rs`.)
 #[test]
 fn a_no_to_deleting_for_good_leaves_the_old_version_and_copies_the_rest() {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
     let t = mixed("nobin");
-    let f = std::fs::File::create(t.p(RIGHT, "novy.txt")).unwrap();
-    let h = HANDLE(f.as_raw_handle());
-    unsafe {
-        windows::Win32::System::IO::DeviceIoControl(h, 0x900C4, None, 0, None, 0, None, None).unwrap(); // FSCTL_SET_SPARSE
-        SetFilePointerEx(h, 4000 << 30, None, FILE_BEGIN).unwrap();
-        SetEndOfFile(h).unwrap();
-    }
-    drop(f);
-    t.0.touch(RIGHT, "novy.txt", 50.0);
     let was = t.all(RIGHT);
-    let (r, o) = go(&t, t.plan(LEFT), never);
+    NO.set(vec![t.p(RIGHT, "novy.txt")]);
+    let (r, o) = run(HWND::default(), &t.roots(), LEFT, &t.plan(LEFT));
+    NO.take();
     t.safe(&was, &r, &[]);
     assert_eq!(t.all(RIGHT)["novy.txt"], was["novy.txt"]);
     assert_eq!((o.copied, o.kept, r.nuked.len()), (6, 1, 0), "{r:?}");

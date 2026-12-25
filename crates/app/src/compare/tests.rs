@@ -180,7 +180,7 @@ fn the_same_folders_are_the_same_only_when_all_could_be_read() {
     let t = Trees::new("same");
     t.both(r"a\b\c.txt", "x");
     let w = t.walk();
-    assert_eq!((w.found().diffs.len(), w.found().counts(LEFT)), (0, Counts::default()));
+    assert!(w.found().diffs.is_empty());
     assert_eq!(w.found().marks(Path::new(""), RIGHT).of("A"), Mark::Same);
     // Nobody may list this one (the owner still may change that again).
     let icacls = |args: &[&str]| assert!(crate::helper::quiet("icacls").arg(t.root(RIGHT).join(r"a\b")).args(args).output().unwrap().status.success());
@@ -191,7 +191,7 @@ fn the_same_folders_are_the_same_only_when_all_could_be_read() {
     assert_eq!(w.found().counts(LEFT), Counts { unsure: 1, ..Default::default() });
     let top = w.found().marks(Path::new(""), LEFT);
     assert_eq!(top.of("a"), Mark::Unread);
-    assert!(w.found().plan(LEFT).is_empty() && w.found().plan(RIGHT).is_empty());
+    assert_eq!([taken(&w, LEFT), taken(&w, RIGHT)], [vec![], vec![]] as [Vec<String>; 2]);
 }
 
 #[test]
@@ -284,4 +284,55 @@ fn a_row_says_it_in_words() {
     assert_eq!([Mark::Here.spoken(LEFT), Mark::Newer.spoken(LEFT), Mark::Older.spoken(RIGHT)], ["jen vlevo", "novější než vpravo", "starší než vlevo"]);
     assert!(all.windows(2).all(|m| m[0].rank() < m[1].rank()));
     assert_eq!(all.iter().filter(|m| m.differs()).count(), 7);
+}
+
+#[test]
+fn contents_say_more_than_times() {
+    let t = Trees::new("content");
+    // The same by time and size, but not inside; and another time over the same content.
+    for (side, text) in [(LEFT, "abcd"), (RIGHT, "abXd")] {
+        t.file(side, r"spolu\tajne.txt", text, 0.0);
+    }
+    t.file(LEFT, "jen cas.txt", "x", 0.0);
+    t.file(RIGHT, "jen cas.txt", "x", 500.0);
+    t.file(LEFT, "novejsi.txt", "ab", 0.0);
+    t.file(RIGHT, "novejsi.txt", "cd", 500.0);
+    t.both("stejny.txt", "x");
+    t.both("prazdny.txt", "");
+    let by_time = [("jen cas.txt".to_string(), Kind::Newer(LEFT)), ("novejsi.txt".to_string(), Kind::Newer(LEFT))];
+    let by_content = [("novejsi.txt".to_string(), Kind::Newer(LEFT)), (r"spolu\tajne.txt".to_string(), Kind::Content)];
+    let w = t.walk();
+    assert_eq!(kinds(&w), by_time);
+    let read = w.anew(true);
+    let mut seen = Vec::new();
+    read.run(|| seen.extend(read.found().reading));
+    assert_eq!(kinds(&read), by_content);
+    assert!(matches!(&*read.found(), Found { reading: None, done: true, .. }));
+    assert_eq!(seen, [(0, 4 + 1 + 2 + 1)]);
+    assert_eq!(taken(&read, LEFT), ["novejsi.txt"]);
+    let mark = |w: &Walk, rel: &str, name: &str| w.found().marks(Path::new(rel), LEFT).of(name);
+    assert_eq!([mark(&read, "", "jen cas.txt"), mark(&read, "", "stejny.txt"), mark(&read, "spolu", "tajne.txt")], [Mark::Same, Mark::Same, Mark::Content]);
+    // The next walk by times alone does not forget it, as long as nobody writes to the files.
+    let after = read.anew(false);
+    after.run(|| {});
+    assert_eq!(kinds(&after), by_content);
+    t.file(RIGHT, r"spolu\tajne.txt", "abcd", 0.0);
+    t.touch(RIGHT, "jen cas.txt", 400.0);
+    let after = after.anew(false);
+    after.run(|| {});
+    assert_eq!(kinds(&after), by_time);
+}
+
+#[test]
+fn a_file_whose_content_cannot_be_read_is_not_called_the_same() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = Trees::new("noread");
+    t.both("zamceny.txt", "x");
+    let _held = std::fs::File::options().read(true).share_mode(0).open(t.root(RIGHT).join("zamceny.txt")).unwrap();
+    let w = t.walk();
+    assert!(w.found().diffs.is_empty());
+    let read = w.anew(true);
+    read.run(|| {});
+    assert_eq!(kinds(&read), [("zamceny.txt".to_string(), Kind::Unread)]);
+    assert_eq!(read.found().counts(LEFT).unsure, 1);
 }
