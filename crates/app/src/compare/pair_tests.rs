@@ -82,7 +82,7 @@ fn a_comparison_shows_marks_and_leaves_no_trace() {
 fn what_cannot_be_compared_is_refused() {
     let t = two("refuse");
     let mut app = window(&t);
-    let mut says = |app: &mut App, l: Loc, r: Loc| {
+    let says = |app: &mut App, l: Loc, r: Loc| {
         app.go(l);
         panes::with_pane(app, 1, |a| a.go(r));
         toggle(app);
