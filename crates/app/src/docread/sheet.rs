@@ -623,13 +623,12 @@ fn decimal(v: f64, bits: &[Bit]) -> String {
         }
         out.push(',');
         out.push_str(&frac[..keep.min(frac.len())]);
-    } else if back.is_empty() {
-        out.push('0');
     }
     for b in &bits[last + 1..] {
         say(b, &mut out);
     }
-    out.trim().into()
+    // Zero without a place that shows it is what stands around it („-“ in bookkeeping), or a zero.
+    if out.trim().is_empty() { "0".into() } else { out.trim().into() }
 }
 
 fn say(b: &Bit, out: &mut String) {
