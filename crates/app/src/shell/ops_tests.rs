@@ -705,7 +705,7 @@ fn the_bin_is_asked_again_in_a_long_operation() {
 #[test]
 fn nothing_goes_into_the_bin_of_a_disk_that_hangs() {
     let _ = Dir::new("hangs");
-    let dead = fsys::free_drive(2);
+    let dead = fsys::free_drive(6);
     fsys::mark_dead(&dead);
     let p = dead.join("a.txt");
     let r = run_binned(HWND::default(), vec![Item::new(&p)]);

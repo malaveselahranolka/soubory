@@ -845,24 +845,11 @@ impl Bins {
     }
 }
 
-/// How many bytes the bin of a disk has in it, and how many it may have. None: that is not known, or the
-/// bin takes nothing.
+/// How many bytes the bin of a disk has in it, and how many it may have. None: not known, or nothing.
 #[cfg(not(test))]
 fn bin_room(disk: &str) -> Option<(u64, u64)> {
     let root = drive_of(disk)?;
-    let own = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", disk.strip_prefix(r"\\?\Volume")?.trim_end_matches('\\'));
-    let set = |name| number(HKEY_CURRENT_USER, &own, name);
-    let mut off = set(w!("NukeOnDelete"))?;
-    let mut percent = None;
-    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
-        let policy = |name| number(hive, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", name);
-        off = off.max(policy(w!("NoRecycleFiles"))?);
-        percent = policy(w!("RecycleBinSize"))?.into_iter().chain(percent).min();
-    }
-    if off.is_some_and(|n| n != 0) {
-        return None;
-    }
-    let max = limit(fsys::disk_space_raw(&root).ok()?.0, set(w!("MaxCapacity"))?, percent);
+    let max = bin_limit(disk, fsys::disk_space_raw(&root).ok()?.0)?;
     let mut q = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
     match unsafe { SHQueryRecycleBinW(PCWSTR(fsys::wide_os(&root).as_ptr()), &mut q) } {
         Ok(()) => Some((q.i64Size.try_into().ok()?, max)),
@@ -872,15 +859,32 @@ fn bin_room(disk: &str) -> Option<(u64, u64)> {
     }
 }
 
+/// How many bytes the bin of a disk of `size` bytes may have. None: that cannot be read, or it takes
+/// nothing.
+#[cfg(not(test))]
+fn bin_limit(disk: &str, size: u64) -> Option<u64> {
+    let own = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", disk.strip_prefix(r"\\?\Volume")?.trim_end_matches('\\'));
+    let set = |name| number(HKEY_CURRENT_USER, &own, name);
+    let mut off = set(w!("NukeOnDelete"))?;
+    let mut percent = None;
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let policy = |name| number(hive, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", name);
+        off = off.max(policy(w!("NoRecycleFiles"))?);
+        percent = policy(w!("RecycleBinSize"))?.into_iter().chain(percent).min();
+    }
+    let mb = set(w!("MaxCapacity"))?;
+    (off.unwrap_or(0) == 0).then(|| limit(size, mb, percent))
+}
+
 /// The bin on this computer is the user's: tests say themselves how full it is.
 #[cfg(test)]
 fn bin_room(_: &str) -> Option<(u64, u64)> {
     tests::BIN.get()
 }
 
-/// How many bytes the bin of a disk of `size` bytes may have: the user's setting (`mb`), or where Windows
-/// has written none down a twentieth of the disk. (Windows takes a tenth of the first 40 GB and a twentieth
-/// of the rest, so never less.) Not more than the administrator allows, in `percent` of the disk.
+/// The limit of a bin: the user's setting (`mb`), or where Windows has written none down a twentieth of the
+/// disk (`size`; Windows takes a tenth of the first 40 GB and a twentieth of the rest, so never less). Not
+/// more than the administrator allows, in `percent` of the disk.
 fn limit(size: u64, mb: Option<u32>, percent: Option<u32>) -> u64 {
     let max = mb.map_or(size / 20, |mb| (mb as u64) << 20);
     percent.map_or(max, |p| max.min((size as u128 * p as u128 / 100) as u64))
