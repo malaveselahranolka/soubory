@@ -8,6 +8,7 @@ use crate::groups::GroupKey;
 use crate::layout::{COL_W, INSET, row_h};
 use crate::sel::Selection;
 use crate::theme::{Color, Theme};
+use crate::viewstore::Look;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,8 @@ pub struct Pane {
     pub place: Option<Loc>,
     /// What the place is sorted by, where no folder can be: it has that again on the way back.
     order: Option<(SortKey, bool)>,
+    /// How it was left, where it does not open like that by itself: a picker remembers nothing.
+    kept: Option<Kept>,
     pub entries: Vec<Entry>,
     pub sel: Selection,
     pub scroll: f32,
@@ -41,7 +44,7 @@ pub struct Pane {
 
 impl Pane {
     pub fn new(dir: PathBuf) -> Pane {
-        Pane { dir, place: None, order: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, link: false, took: Duration::ZERO, want: None }
+        Pane { dir, place: None, order: None, kept: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, link: false, took: Duration::ZERO, want: None }
     }
 
     pub fn loc(&self) -> Loc {
@@ -83,6 +86,13 @@ impl Pane {
         self.icon_idx = vec![i32::MIN; n];
         self.scroll = self.scroll.clamp(0.0, (column_height(n) - app.lay.body.h).max(0.0));
     }
+}
+
+/// Groups, their direction and the list's columns: each column has its own, unlike the order.
+type Kept = (GroupKey, Option<bool>, crate::columns::Set);
+
+fn kept(l: Look) -> Kept {
+    (l.group, l.group_asc, l.cols)
 }
 
 /// By name instead of what only a place is sorted by.
@@ -348,6 +358,7 @@ fn take_active(app: &mut App) -> Pane {
     // The answer for a place goes to a tab that is there: asked for again on the way back.
     let asked = place.is_some() && (t.req.take().is_some_and(|r| r.id != 0) | std::mem::take(&mut t.stale));
     Pane {
+        kept: Some(kept(Look::of(t))).filter(|k| *k != kept(crate::viewstore::look(&t.loc))),
         dir: t.dir(),
         order: Some((t.sort, t.asc)).filter(|by| place.is_some() && crate::columns::only_in_places(by.0)),
         place,
@@ -390,11 +401,9 @@ fn set_active(app: &mut App, p: Pane) {
     let own = crate::viewstore::own_order(&p.dir);
     t.shared = own.map(|_| others);
     (t.sort, t.asc) = own.unwrap_or(others);
+    (t.group, t.group_asc, t.cols) = p.kept.unwrap_or_else(|| kept(crate::viewstore::look(&loc)));
     if loc.gives_groups() {
-        (t.group, t.group_asc) = (GroupKey::Given, None);
-    } else if t.group == GroupKey::Given {
-        let kept = crate::viewstore::look(&loc);
-        (t.group, t.group_asc) = (kept.group, kept.group_asc);
+        t.group = GroupKey::Given;
     }
     t.loc = loc;
     t.entries = p.entries;

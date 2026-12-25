@@ -722,4 +722,75 @@ pub(crate) mod tests {
         assert_eq!((app.tab().sort, app.tab().asc), (SortKey::Size, false));
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    /// Nor does a folder take over those of the one before it, and nothing foreign is remembered.
+    #[test]
+    fn groups_of_a_folder_do_not_go_on_into_the_next_column() {
+        let (root, a, mut app) = into_a("col-deep", |app| std::fs::create_dir(app.tab().path_of(0).join("b")).unwrap());
+        app.set_group(GroupKey::Kind);
+        select(&mut app, "b");
+        crate::views::sync_columns(&mut app);
+        assert!(crate::views::column_right(&mut app, false));
+        let b = Loc::Folder(a.folder().unwrap().join("b"));
+        assert_eq!((&app.tab().loc, app.tab().group), (&b, GroupKey::None));
+        app.sort_by(SortKey::Size, false);
+        assert_eq!([&a, &b].map(|l| crate::viewstore::look(l).group), [GroupKey::Kind, GroupKey::None]);
+        assert!(crate::views::column_left(&mut app));
+        assert_eq!(app.tab().group, GroupKey::Kind);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The same for a place that can be grouped as a folder can.
+    #[test]
+    fn groups_of_a_folder_do_not_come_back_to_the_shelf() {
+        let (root, dirs, _) = made("col-shelf", &["a"], &[]);
+        let mut app = page(&[], &[]);
+        crate::shelf::add(&mut app, dirs, 1);
+        app.go(Loc::Shelf);
+        app.set_view(View::Columns);
+        select(&mut app, "a");
+        crate::views::sync_columns(&mut app);
+        assert!(crate::views::column_right(&mut app, false));
+        app.set_group(GroupKey::Kind);
+        assert!(crate::views::column_left(&mut app));
+        app.set_view(View::List);
+        assert_eq!((app.tab().group, crate::viewstore::look(&Loc::Shelf).group), (GroupKey::None, GroupKey::None));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_columns_of_a_list_stay_with_its_place() {
+        let set = |c: SortKey| vec![(SortKey::Name, 300.0), (c, 90.0)];
+        let (root, a, mut app) = into_a("col-set", |app| {
+            app.tab_mut().cols = set(SortKey::Location);
+            crate::viewstore::record(app);
+        });
+        app.sort_by(SortKey::Size, false);
+        assert_eq!((&app.tab().cols, crate::viewstore::look(&a).cols), (&vec![], vec![]));
+        // The folder has its own now.
+        app.tab_mut().cols = set(SortKey::Kind);
+        crate::viewstore::record(&app);
+        assert!(crate::views::column_left(&mut app));
+        assert_eq!(app.tab().cols, set(SortKey::Location));
+        assert!(crate::views::column_right(&mut app, true));
+        assert_eq!(app.tab().cols, set(SortKey::Kind));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A picker remembers nothing for later: what was changed in a column is there on the way back.
+    #[test]
+    fn a_picker_gives_a_column_back_as_it_was_left() {
+        let set = vec![(SortKey::Name, 300.0), (SortKey::Location, 90.0)];
+        let (root, _, mut app) = into_a("col-pick", |app| {
+            app.pick = Some(crate::pick::Picker::offline(Default::default()));
+            app.tab_mut().cols = set.clone();
+        });
+        assert_eq!(app.tab().cols, vec![]);
+        app.set_group(GroupKey::Kind);
+        assert!(crate::views::column_left(&mut app));
+        assert_eq!((app.tab().group, &app.tab().cols), (GroupKey::Given, &set));
+        assert!(crate::views::column_right(&mut app, true));
+        assert_eq!((app.tab().group, &app.tab().cols), (GroupKey::Kind, &vec![]));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
