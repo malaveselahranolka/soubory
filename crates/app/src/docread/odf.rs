@@ -11,6 +11,8 @@ struct Named {
     bold: Option<bool>,
     italic: Option<bool>,
     right: Option<bool>,
+    /// A paragraph, or the columns of a table.
+    rtl: Option<bool>,
     /// A sheet or a slide that is not shown, letters that are not.
     hidden: bool,
     /// Of a column, in pixels.
@@ -119,13 +121,18 @@ impl Odf<'_> {
                 let family = x.attr("family").unwrap_or_default();
                 let mut s = Named { parent: x.attr("parent-style-name").map(|p| format!("{family}/{p}")), ..Default::default() };
                 while let Some(e) = x.within(d) {
+                    if let Event::Open("paragraph-properties" | "table-properties") = e {
+                        // („page“ says nothing.)
+                        s.rtl = x.attr("writing-mode").and_then(|w| if w.starts_with("rl") { Some(true) } else { w.starts_with("lr").then_some(false) });
+                    }
                     match e {
                         Event::Open("text-properties") => {
                             s.bold = x.attr("font-weight").map(|w| w == "bold" || w.parse::<u32>().is_ok_and(|n| n >= 600));
                             s.italic = x.attr("font-style").map(|w| w != "normal");
                             s.hidden |= x.attr("display").as_deref() == Some("none");
                         }
-                        Event::Open("paragraph-properties") => s.right = x.attr("text-align").map(|a| matches!(a.as_str(), "end" | "right")),
+                        // The end of its lines.
+                        Event::Open("paragraph-properties") => s.right = x.attr("text-align").map(|a| a == "end" || a == if s.rtl == Some(true) { "left" } else { "right" }),
                         Event::Open("table-properties") => s.hidden = x.attr("display").as_deref() == Some("false"),
                         Event::Open("drawing-page-properties") => s.hidden = x.attr("visibility").as_deref() == Some("hidden"),
                         Event::Open("table-column-properties") => s.width = x.attr("column-width").map_or(0.0, |w| pixels(&w)),
@@ -143,7 +150,7 @@ impl Odf<'_> {
                     let (before, after) = (x.attr("num-prefix").unwrap_or_default(), x.attr("num-suffix").unwrap_or_default());
                     if kind.ends_with("bullet") || kind.ends_with("image") {
                         l.format = "bullet".into();
-                        l.text = x.attr("bullet-char").map_or("•".into(), |c| symbols(&c, ""));
+                        l.text = x.attr("bullet-char").map_or("•".into(), |c| short(symbols(&c, "")));
                     } else {
                         l.format = match x.attr("num-format").as_deref() {
                             Some("a") => "lowerLetter",
@@ -156,7 +163,7 @@ impl Odf<'_> {
                         .into();
                         let from = (n + 1).saturating_sub(x.num::<usize>("display-levels").unwrap_or(1)).max(1);
                         let numbers = if l.format == "none" { String::new() } else { (from..=n).map(|k| format!("%{k}")).collect::<Vec<_>>().join(".") };
-                        l.text = before + &numbers + &after;
+                        l.text = short(before + &numbers + &after);
                     }
                     if levels.len() < n {
                         levels.resize(n, Level::default());
@@ -248,7 +255,9 @@ impl Odf<'_> {
         let numbered = !(x.attr("is-list-header").is_some() && x.on("is-list-header"));
         let title = self.chain("paragraph", style.clone()).any(|s| s.0 == "paragraph/Title");
         let right = self.chain("paragraph", style.clone()).find_map(|s| s.1.right).unwrap_or(false);
+        let rtl = self.chain("paragraph", style.clone()).find_map(|s| s.1.rtl);
         let by = self.dress("paragraph", style);
+        let hidden = by.2;
         // Where a stretch with a style of its own began, and what was before it.
         let mut within: Vec<(usize, (bool, bool, bool))> = vec![(0, (by.0.unwrap_or(false), by.1.unwrap_or(false), by.2))];
         let mut line = Line::default();
@@ -281,7 +290,6 @@ impl Odf<'_> {
                 Event::Open("tab") => line.space('\t'),
                 Event::Open("line-break") => line.space('\n'),
                 Event::Text(t) => {
-                    self.stop.took(0, t.len());
                     let mut s = String::with_capacity(t.len());
                     for c in t.chars() {
                         let white = matches!(c, ' ' | '\t' | '\r' | '\n');
@@ -294,6 +302,12 @@ impl Odf<'_> {
                 }
                 _ => {}
             }
+        }
+        self.stop.took(0, line.text.len());
+        // Nothing of it is shown, so it takes no number either.
+        if hidden && line.text.trim().is_empty() {
+            out.pieces.append(&mut frames);
+            return right;
         }
         let head = outline.or(title.then_some(1)).filter(|_| !line.text.trim().is_empty());
         let (mark, level) = match item {
@@ -320,7 +334,7 @@ impl Odf<'_> {
                 _ => (String::new(), 0),
             },
         };
-        put(out.pieces, line.para(head, mark, if head.is_some() { 0 } else { level }));
+        put(out.pieces, Para { rtl, ..line.para(head, mark, if head.is_some() { 0 } else { level }) });
         out.pieces.append(&mut frames);
         right
     }
@@ -331,7 +345,8 @@ impl Odf<'_> {
 
     /// A table within a text or on a slide.
     fn table(&mut self, x: &mut Xml, out: &mut Out, deep: usize) {
-        let (mut g, mut row) = (Grid::default(), Cells::default());
+        let rtl = self.chain("table", x.attr("style-name")).find_map(|s| s.1.rtl).unwrap_or(false);
+        let (mut g, mut row) = (Grid { rtl, ..Default::default() }, Cells::default());
         let (d, mut head) = (x.depth(), None);
         while let Some(e) = x.within(d) {
             if head.is_some_and(|h| h > x.depth()) {
@@ -352,7 +367,22 @@ impl Odf<'_> {
                     let (over, n) = (times(x, "number-columns-spanned") - 1, times(x, "number-columns-repeated").min(COLUMNS));
                     let mut cell = Vec::new();
                     let right = self.blocks(x, &mut Out { pieces: &mut cell, tables: &mut *out.tables }, deep, None);
-                    (0..n).for_each(|_| row.push(cell.clone(), over, right));
+                    // What is written once counts as often as it is shown.
+                    let size = |p: &Piece| match p {
+                        Piece::Text(p) => p.text.len(),
+                        Piece::Row(r) => r.cells.iter().map(|c| c.text.len()).sum(),
+                        _ => 0,
+                    };
+                    let size = cell.iter().map(size).sum();
+                    for k in 0..n {
+                        if k > 0 {
+                            self.stop.took(0, size);
+                            if !self.stop.go() {
+                                break;
+                            }
+                        }
+                        row.push(cell.clone(), over, right);
+                    }
                 }
                 Event::Open("covered-table-cell") => {
                     row.blank(times(x, "number-columns-repeated"));
@@ -367,21 +397,26 @@ impl Odf<'_> {
 
     /// None: a hidden one.
     fn sheet(&mut self, x: &mut Xml) -> Option<Sheet> {
-        if x.attr("style-name").is_some_and(|n| self.chain("table", Some(n)).any(|s| s.1.hidden)) {
+        if self.chain("table", x.attr("style-name")).any(|s| s.1.hidden) {
             x.skip();
             return None;
         }
-        let mut s = Sheet { name: x.attr("name").unwrap_or_default(), usual: 85.0, ..Default::default() };
+        let rtl = self.chain("table", x.attr("style-name")).find_map(|s| s.1.rtl).unwrap_or(false);
+        let mut s = Sheet { name: x.attr("name").unwrap_or_default(), usual: 85.0, rtl, ..Default::default() };
         let folded = |x: &Xml| matches!(x.attr("visibility").as_deref(), Some("collapse" | "filter"));
         let (d, mut cols, mut row) = (x.depth(), 0, 0);
         while let Some(e) = x.within(d) {
             match e {
+                Event::Open("shapes") => {
+                    s.drawing = true;
+                    x.skip();
+                }
                 Event::Open(n) if beside(x, n) => x.skip(),
                 Event::Open("table-column") => {
                     let all = cols..=cols + times(x, "number-columns-repeated") - 1;
                     cols = all.end() + 1;
                     if folded(x) {
-                        s.hidden.push(all);
+                        sheet::hide(&mut s.hidden, all);
                     } else if let w @ 1.0.. = self.width(x) {
                         s.widths.push((all, w));
                     }
@@ -391,13 +426,16 @@ impl Odf<'_> {
                     let first = row + 1;
                     row += n;
                     if folded(x) {
-                        s.hidden_rows.push(first..=row);
-                        x.skip();
+                        sheet::hide(&mut s.hidden_rows, first..=row);
+                        let d = x.depth();
+                        while let Some(e) = x.within(d) {
+                            s.folded |= matches!(e, Event::Open("p"));
+                        }
                         continue;
                     }
                     let cells = self.cells(x, first, &mut s);
                     // As many as are shown and one more, which tells that there are more.
-                    for k in 0..n {
+                    for k in 0..n.min(sheet::ROWS + 1) {
                         let same = cells.iter().map(|c| SheetCell::new(c.col, c.text.clone(), c.right)).collect::<Vec<_>>();
                         if same.is_empty() {
                             break;
@@ -425,9 +463,14 @@ impl Odf<'_> {
             if let over @ 1.. = times(x, "number-columns-spanned") - 1 {
                 s.joined.insert((row, col), over);
             }
-            // One column more than is shown tells that there are more.
-            if covered || col > sheet::COLS {
+            if covered {
                 x.skip();
+            } else if col >= sheet::COLS {
+                // Only whether there are more columns than are shown.
+                let (d, seen) = (x.depth(), !s.hides(col));
+                while let Some(e) = x.within(d) {
+                    s.more_cols |= seen && matches!(e, Event::Open("p"));
+                }
             } else {
                 let (mut cell, mut tables) = (Vec::new(), Vec::new());
                 self.blocks(x, &mut Out { pieces: &mut cell, tables: &mut tables }, DEEP - 1, None);

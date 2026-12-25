@@ -11,7 +11,7 @@ use crate::theme::Theme;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use windows::{
     Win32::{
@@ -176,6 +176,13 @@ impl Ql {
         }
     }
 
+    /// Another file, or the same one read again: a link of that number is another one now.
+    fn settle(&mut self) {
+        if self.view.fresh() {
+            [&mut self.hover, &mut self.pressed, &mut self.focus].into_iter().for_each(|p| _ = p.take_if(|p| matches!(p, Part::Link(_))));
+        }
+    }
+
     /// The content changed. Most files are read and most operations done in a moment: what was
     /// shown stays that long instead of blinking. A renamed file is gone until the list has it.
     fn changed(&mut self) {
@@ -240,7 +247,7 @@ pub fn close() {
 
 /// Closes it when its file is on the drive `root` ("E:\\"), which is to be removed.
 pub fn close_on(root: &str) {
-    if with_ql(|ql| crate::fsys::root_key(&ql.path).as_deref() == Some(root)) == Some(true) {
+    if with_ql(|ql| crate::links::on(&ql.path, root)) == Some(true) {
         close();
     }
 }
@@ -347,19 +354,15 @@ pub fn follow(app: &mut App) {
         return;
     }
     let Some((path, entry, index)) = current_item(app) else { return };
-    let same = QL.with(|q| {
-        q.borrow().as_ref().map(|ql| {
-            let e = &ql.entry;
-            let content = e.size == entry.size && e.modified == entry.modified;
-            // In place only for a folder (its size arrived) or an item that just moved; a file
-            // whose size or date changed is previewed again.
-            (ql.path == path && (entry.is_dir || content), ql.index == index && content && e.sized == entry.sized)
-        })
+    let hidden = app.prefs.show_hidden;
+    let same = with_ql(|ql| {
+        ql.view.hidden = hidden;
+        (ql.view.has(&path, &entry), ql.index == index && (ql.entry.size, ql.entry.sized) == (entry.size, entry.sized))
     });
     match same {
         Some((true, true)) => {}
         // The same item moved (a re-sort) or its folder size arrived: no reload, the preview
-        // keeps playing.
+        // keeps playing. Else it changed, or the user wants to see other items of a folder.
         Some((true, false)) => {
             with_ql(|ql| {
                 ql.index = index;
@@ -526,14 +529,21 @@ fn press(p: Part) {
             ql.invalidate();
         });
     } else if let Some((h, path)) = with_ql(|ql| (ql.hwnd, ql.path.clone())) {
-        // As Enter in the list: a folder or an archive opens in the window it is shown in.
-        let app = unsafe { crate::win::app_of(OWNER.get()).as_mut() }.filter(|a| a.pick.is_none());
-        let row = app.as_ref().and_then(|a| current_item(a)).filter(|c| c.0 == path).map(|c| c.2.0 - 1);
+        let app = unsafe { crate::win::app_of(OWNER.get()).as_mut() };
         close();
-        match (app, row) {
-            (Some(app), Some(i)) => app.open(i, false),
-            _ => crate::shell::open_path(h, &path),
-        }
+        open_shown(app, h, &path);
+    }
+}
+
+/// As Enter in the list: a folder or an archive opens in the window it is shown in, and a picker
+/// picks the file.
+pub fn open_shown(app: Option<&mut App>, h: HWND, path: &Path) {
+    let row = app.as_ref().and_then(|a| current_item(a)).filter(|c| c.0 == path).map(|c| c.2.0 - 1);
+    match (app, row) {
+        (Some(app), Some(i)) => app.open(i, false),
+        // The list has gone on. No picker starts a program, its host waits for a file.
+        (Some(app), None) if app.pick.is_some() => {}
+        _ => crate::shell::open_path(h, path),
     }
 }
 
@@ -592,6 +602,7 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
 fn note(ql: &Ql) -> String {
     match ql.view.content {
         Content::Flow(_) | Content::Image { .. } | Content::Handler => "",
+        Content::Cloud if ql.entry.is_dir => "Složka je jen v OneDrivu. Její obsah se načte, až ji otevřete.",
         Content::Cloud => "Soubor je jen v OneDrivu. Tlačítkem Otevřít ho stáhnete.",
         Content::Loading => "Načítá se…",
         Content::Media => return ql.view.says().unwrap_or_default(),
@@ -607,9 +618,31 @@ fn note(ql: &Ql) -> String {
 fn middle_text(ql: &Ql) -> String {
     let link = |p: Option<Part>| p.filter(|p| matches!(p, Part::Link(_))).and_then(|p| ql.view.tip(p));
     if let Some(address) = link(ql.hover).or_else(|| link(ql.focused())) {
-        return address;
+        let w = bar(ql).middle.w;
+        return with_host(address, &|s| ql.gfx.measure(s, Font::Small) <= w);
     }
     facts(ql)
+}
+
+/// An address for a line that cuts what does not fit at its end: the server is never what is cut.
+/// Of a name too long itself the end stays, for that says whose it is.
+fn with_host(address: String, fits: &dyn Fn(&str) -> bool) -> String {
+    let from = address.find("://").map_or(0, |i| i + 3);
+    let end = address[from..].find(['/', '?', '#']).map_or(address.len(), |i| from + i);
+    let rest = address[end..].chars().next().map_or(String::new(), |c| format!("{c}…"));
+    if fits(&address) || fits(&format!("{}{rest}", &address[..end])) {
+        return address;
+    }
+    let starts: Vec<usize> = address[from..end].char_indices().map(|c| from + c.0).collect();
+    let tail = |i: usize| format!("…{}{rest}", &address[i..end]);
+    let k = starts.partition_point(|&i| !fits(&tail(i)));
+    starts.get(k).map_or(address.clone(), |&i| tail(i))
+}
+
+/// What the tooltip says: of a link its whole address, where the middle of the bar has no room for it.
+fn tip(ql: &Ql) -> Option<String> {
+    let p = ql.hover.filter(|_| ql.pressed.is_none())?;
+    ql.view.tip(p).filter(|t| !matches!(p, Part::Link(_)) || ql.gfx.measure(t, Font::Small) > bar(ql).middle.w)
 }
 
 fn facts(ql: &Ql) -> String {
@@ -718,7 +751,10 @@ impl Drop for Away {
 /// window call sends meanwhile find nothing instead of a borrowed cell.
 fn with_ql<R>(f: impl FnOnce(&mut Ql) -> R) -> Option<R> {
     let mut ql = Away(QL.with(|q| q.borrow_mut().take()));
-    ql.0.as_mut().map(|ql| f(ql))
+    ql.0.as_mut().map(|ql| {
+        ql.settle();
+        f(ql)
+    })
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -817,8 +853,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let _ = KillTimer(Some(hwnd), crate::tooltip::TIMER_TIP);
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                // The middle of the bar shows a link's address already.
-                let tip = with_ql(|ql| Some((ql.view.tip(ql.hover.filter(|p| ql.pressed.is_none() && !matches!(p, Part::Link(_)))?)?, ql.scale, ql.theme.is_dark()))).flatten();
+                let tip = with_ql(|ql| Some((tip(ql)?, ql.scale, ql.theme.is_dark()))).flatten();
                 if let Some((text, scale, dark)) = tip.filter(|_| WindowFromPoint(pt) == hwnd) {
                     crate::tooltip::show_in(hwnd, scale, dark, &text, pt);
                 }
@@ -1012,6 +1047,88 @@ mod tests {
         assert_eq!((ql.key(VK_ESCAPE, false, false), ql.focus), (After::Nothing, None));
         assert_eq!(ql.key(VK_ESCAPE, false, false), After::Close);
         assert_eq!((ql.key(VK_DOWN, false, false), ql.key(VK_RETURN, false, false)), (After::Step, After::Press(Part::Open)));
+    }
+
+    /// A paragraph was cut within a link: Tab goes on from it.
+    #[test]
+    fn tab_goes_past_a_link_over_two_pieces() {
+        let (mut ql, g) = painted();
+        ql.size.1 = 3000.0;
+        let doc = || crate::markdown::read(&crate::flow::tests::link_over_a_cut()).unwrap();
+        ql.view.content = Content::Flow(doc());
+        ql.view.flow.set(doc());
+        frame(&mut ql, &g);
+        let mut round = Vec::new();
+        for _ in 0..4 {
+            ql.key(VK_TAB, false, false);
+            round.push(ql.focus);
+        }
+        assert_eq!(round, [Some(Part::Link(0)), Some(Part::Link(1)), Some(Part::Open), None]);
+    }
+
+    #[test]
+    fn what_is_only_in_the_cloud_is_called_what_it_is() {
+        let (mut ql, _) = painted();
+        ql.view.content = Content::Cloud;
+        assert!(note(&ql).starts_with("Soubor je jen v OneDrivu."));
+        ql.entry.is_dir = true;
+        assert!(note(&ql).starts_with("Složka je jen v OneDrivu."));
+    }
+
+    /// The keyboard was on a link and another file came, or the same one again: Enter opens the
+    /// file, not whatever has that number now.
+    #[test]
+    fn a_link_loses_the_focus_with_its_text() {
+        let (mut ql, g) = painted();
+        ql.settle();
+        ql.focus = Some(Part::Link(0));
+        ql.settle();
+        assert_eq!(ql.key(VK_RETURN, false, false), After::Press(Part::Link(0)));
+        (ql.hover, ql.pressed) = (ql.focus, ql.focus);
+        ql.view.forget_file();
+        frame(&mut ql, &g);
+        QL.with(|q| *q.borrow_mut() = Some(Box::new(ql)));
+        assert_eq!(with_ql(|ql| (ql.key(VK_RETURN, false, false), ql.hover, ql.pressed)), Some((After::Press(Part::Open), None, None)));
+        // The content and the bar are the same parts in every file.
+        with_ql(|ql| {
+            ql.focus = Some(Part::Doc);
+            ql.view.forget_file();
+        });
+        assert_eq!(with_ql(|ql| ql.focus), Some(Some(Part::Doc)));
+        QL.with(|q| q.borrow_mut().take());
+    }
+
+    /// Whose the address is can always be read, and the tooltip has all that the bar has no room for.
+    #[test]
+    fn a_long_address_shows_its_server() {
+        let short = |a: &str, n: usize| with_host(a.into(), &|s| s.chars().count() <= n);
+        for (a, n, want) in [
+            ("https://a.cz/b", 14, "https://a.cz/b"),
+            // Cut at the end by the drawing.
+            ("https://a.cz/dlouhá/cesta", 14, "https://a.cz/dlouhá/cesta"),
+            ("https://banka.cz.dlouhé.utocnik.example/b", 20, "…é.utocnik.example/…"),
+            ("https://banka.cz@utocnik.example/", 19, "…@utocnik.example/…"),
+            ("https://banka.cz.utocnik.example", 16, "…utocnik.example"),
+            ("mailto:nekdo@dlouhe-jmeno.example?subject=a", 16, "…jmeno.example?…"),
+            ("https://a.cz", 1, "https://a.cz"),
+        ] {
+            assert_eq!(short(a, n), want, "{a} in {n}");
+        }
+        let (mut ql, g) = painted();
+        let long = format!("https://ucet.banka.cz.prihlaseni.{}.utocnik.example/vstup", "x".repeat(150));
+        let mut doc = crate::flow::sample();
+        doc.links[0] = long.clone();
+        ql.view.flow.set(doc);
+        ql.size.0 = 560.0;
+        frame(&mut ql, &g);
+        ql.hover = Some(Part::Link(0));
+        let said = middle_text(&ql);
+        assert!(said.starts_with('…') && said.ends_with(".utocnik.example/…") && ql.gfx.measure(&said, Font::Small) <= bar(&ql).middle.w, "{said}");
+        assert_eq!(tip(&ql), Some(long));
+        // One that fits stands in the bar already.
+        ql.view.flow.set(crate::flow::sample());
+        frame(&mut ql, &g);
+        assert_eq!((middle_text(&ql).as_str(), tip(&ql)), ("https://example.test/navod", None));
     }
 
     #[test]

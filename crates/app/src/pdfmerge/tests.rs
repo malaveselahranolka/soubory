@@ -604,7 +604,7 @@ impl Shown {
         let m = std::fs::symlink_metadata(&self.path).ok()?;
         let lent = self.child.lend(&self.path, m.file_size(), m.last_write_time()).ok()?;
         let (status, b) = self.child.ask(&format!("page {} {n} {w} {h} 0 0 {w} {h}", lent.handle()), LONG, || true).ok()?;
-        (status == 0).then(|| (w as usize, b[8..].to_vec()))
+        (status == 0).then(|| (w as usize, b[8..b.len() - 8].to_vec()))
     }
 
     /// The colour (blue, green, red) of a point of a page, in points from its lower left corner.

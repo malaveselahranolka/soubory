@@ -544,7 +544,7 @@ pub fn uses(root: &Path) -> Option<String> {
     let drive = fsys::root_key(root)?;
     all().iter().find_map(|o| {
         let s = o.lock();
-        s.plan.drives().contains(&drive).then(|| words::in_use(s.plan.kind))
+        s.plan.sources.iter().chain(&s.plan.target).any(|p| crate::links::on(p, &drive)).then(|| words::in_use(s.plan.kind))
     })
 }
 

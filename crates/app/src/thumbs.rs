@@ -112,6 +112,9 @@ fn pool(hub: HWND) -> Pool<Key, (Option<Img>, bool)> {
         if crate::fsys::hung(&k.path) {
             return (None, true);
         }
+        if let Some(why) = crate::links::barred(&k.path) {
+            return (None, why == crate::preview::NO_DRIVE);
+        }
         (load(&k.path, k.px, k.placeholder, k.icon), false)
     };
     Pool::new(2, |k| k.path.as_path(), work, move |key, (img, unavailable)| unsafe {

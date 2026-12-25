@@ -103,16 +103,16 @@ pub fn write(items: &[PathBuf], target: &Path, step: &dyn Fn(usize, usize, &str)
 /// Windows' own engine, in its process.
 fn engine() -> io::Result<Child> {
     #[cfg(test)]
-    return Child::start_exe(&crate::helper::fm_beside_tests(), "--read-pdf", Some(2 << 30));
+    return Child::start_exe(&crate::helper::fm_beside_tests(), "--read-pdf", Some(2 << 30), crate::pdf::PICTURE);
     #[cfg(not(test))]
-    Child::start("--read-pdf", Some(2 << 30))
+    Child::start("--read-pdf", Some(2 << 30), crate::pdf::PICTURE)
 }
 
 /// Width and height of each page, as Windows' engine sees them.
 fn sizes(windows: &mut Child, path: &Path, stopped: Stopped) -> Res<Vec<f32>> {
     let m = std::fs::symlink_metadata(path).or(Err(Unfit(BAD, "the disk")))?;
     let lent = windows.lend(path, m.file_size(), m.last_write_time()).or(Err(Unfit(BAD, "the disk")))?;
-    let answer = windows.ask(&format!("open {}", lent.handle()), Duration::from_secs(600), || !stopped());
+    let answer = windows.ask(&format!("all {}", lent.handle()), Duration::from_secs(600), || !stopped());
     must(!stopped(), Failed::Stopped)?;
     let b = answer.ok().filter(|a| a.0 == 0).ok_or(Unfit(BAD, "Windows cannot open it"))?.1;
     Ok(b.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())

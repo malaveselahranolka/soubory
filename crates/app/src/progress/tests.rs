@@ -990,6 +990,11 @@ fn what_others_are_told_while_something_runs() {
     }
     assert_eq!(uses(Path::new(r"C:\")), None);
     end(&op);
+    // Also what lies behind a link to it.
+    let (_d, link) = crate::links::tests::elsewhere("uses");
+    let op = begin(HWND::default(), "kopírování „a“".into(), None, Plan { kind: Some(Kind::Copy), sources: vec![r"E:\a".into()], target: Some(link.join("b")) });
+    assert!(uses(Path::new(r"N:\")).is_some() && uses(Path::new(r"M:\")).is_none());
+    end(&op);
     assert_eq!(uses(Path::new(r"E:\")), None);
 }
 

@@ -368,20 +368,24 @@ fn step(app: &mut App, back: bool) {
     }
     let (facts, of) = (step.facts.clone(), step.of.clone());
     let op = progress::begin(app.hwnd, step.what.clone(), Some(back), Plan::default());
-    let after: After = Box::new(|app, r| {
-        let Some(app) = app.filter(|a| !a.busy()) else { return };
-        // What is back is selected, so that its preview is back too.
-        let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) = f { Some(b.clone()) } else { None }).collect();
-        let pane = crate::panes::with_folder(app, back.first().and_then(|p| p.parent()));
-        if pane.is_some() {
-            crate::shell::show(app, back, false);
-        }
-        if pane != Some(app.cur) {
-            app.reload(None);
-        }
-    });
+    let since = Instant::now();
+    let after: After = Box::new(move |app, r| select_back(app, r, since));
     if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse(h, &facts, &of), after, MOMENT) {
         finish(*d, Some(app));
+    }
+}
+
+/// What an undo or a redo that began at `since` put back is selected, so that its preview is back
+/// too. Not when it took long: the user is at something else, and Delete would go to these files.
+pub fn select_back(app: Option<&mut App>, r: &Report, since: Instant) {
+    let Some(app) = app.filter(|a| !a.busy()) else { return };
+    let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) = f { Some(b.clone()) } else { None }).collect();
+    let pane = crate::panes::with_folder(app, back.first().and_then(|p| p.parent())).filter(|_| since.elapsed() < crate::shell::SOON);
+    if pane.is_some() {
+        crate::shell::show(app, back, false);
+    }
+    if pane != Some(app.cur) {
+        app.reload(None);
     }
 }
 

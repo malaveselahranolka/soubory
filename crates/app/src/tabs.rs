@@ -339,14 +339,13 @@ pub fn cancel(app: &mut App) {
 /// Takes the card of tab `i` out of a window that keeps others.
 fn take(app: &mut App, i: usize) -> Vec<Tab> {
     crate::win::end_rename(app);
-    let mut card = panes::remove(app, i);
+    let mut card = app.take_tab(i);
     for t in &mut card {
         // Listings under way come back to this window: the other one asks anew.
         t.stale |= t.loading || t.req.is_some();
         (t.req, t.pending_list, t.pending_order, t.again, t.waiting) = (None, None, None, false, false);
         crate::views::forget_requests(t);
     }
-    app.after_tab_switch();
     card
 }
 

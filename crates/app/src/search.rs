@@ -888,7 +888,7 @@ pub fn stop_walks_on(root: &str) {
 
 fn stop_walk(t: &mut Tab, root: &str) {
     let Some(s) = crate::views::places(t).find_map(|l| if let Loc::Search { scope, .. } = l { scope.clone() } else { None }) else { return };
-    if fsys::root_key(&s).as_deref() != Some(root) {
+    if !crate::links::on(&s, root) {
         return;
     }
     if let Some(r) = &mut t.find.running
@@ -1240,6 +1240,21 @@ fn run_listing(app: &mut App, text: &str, scope: Option<&Path>) {
 mod tests {
     use super::*;
     use crate::app::View;
+
+    /// The walk has folders open on the drive the link leads to.
+    #[test]
+    fn a_walk_behind_a_link_ends_with_its_drive() {
+        let (_d, link) = crate::links::tests::elsewhere("walk");
+        let mut app = App::new(Loc::Computer);
+        let t = app.tab_mut();
+        t.loc = Loc::Search { text: "x".into(), scope: Some(link.join("a")) };
+        let token = CancelToken::new();
+        t.find.running = Some(Running { token: token.clone(), generation: 1, walk: Some(Walk::default()) });
+        stop_walk(t, r"M:\");
+        assert!(!token.is_cancelled());
+        stop_walk(t, r"N:\");
+        assert!(token.is_cancelled());
+    }
 
     #[test]
     fn an_answer_goes_to_the_pane_that_searched() {

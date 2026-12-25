@@ -11,14 +11,15 @@ use crate::fsys;
 use crate::geom::Rect;
 use crate::gfx::{Align, Canvas, Font};
 use crate::helper::{Child, Frame, Refused};
-use crate::preview::{self, Content, Job, Step, What, post};
+use crate::preview::{self, Job, Step, What, post};
 use crate::theme::{Color, Theme, rgb};
 pub use engine::serve;
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ops::Range,
     os::windows::fs::MetadataExt,
+    path::Path,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -55,9 +56,20 @@ const IDLE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 const REST: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 5 });
 /// A drive that takes longer to open a file does not hold up the next one.
 const HELD_UP: Duration = Duration::from_secs(2);
-/// So many times the process may crash or hang over one document.
+/// So many times the process may crash or hang over a document of which nothing is shown, or end
+/// before one request is done.
 const DEATHS: u8 = 3;
+/// A file that another program has to itself is asked for again for so long before that is said.
+const SHUT: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 1 });
 const MEMORY: usize = 2 << 30;
+/// The sharp part of a page over the largest screens, with room to spare.
+pub(crate) const PICTURE: u32 = 256 << 20;
+
+const MANY: &str = "Dokument má přes 100 000 stran, tolik jich náhled nezobrazí. Otevřete ho v jeho programu.";
+
+/// Over a page that is shown in another size than it should be.
+const BLURRED: &str = "Ostřejší obraz strany nelze zobrazit.";
+const CIPHER: &str = "Dokument je zašifrovaný způsobem, který náhled nezná. Otevřete ho v jeho programu.";
 
 /// On paper, which is white in every theme.
 const INK: Color = rgb(0x5C5C5C);
@@ -76,9 +88,10 @@ impl Answer {
 
 enum Got {
     Sizes(Vec<(f32, f32)>),
-    Page(Wish, Vec<u8>),
-    /// This page cannot be drawn.
-    Bad(usize),
+    /// With its pixels, and as large as the page really is.
+    Page(Wish, Vec<u8>, (f32, f32)),
+    /// This was not drawn: why, "" without a reason of its own, and whether that may pass.
+    Bad(Wish, String, bool),
     /// Given up, because it was scrolled past.
     Passed,
     /// Only in the cloud by now.
@@ -116,6 +129,21 @@ struct Shot {
     bmp: Option<ID2D1Bitmap>,
 }
 
+/// A drawing that did not come. Nothing else is held back for it, not of its page either.
+struct Bad {
+    of: Wish,
+    why: String,
+    /// When it is asked for again, each time later. None: it would fail again.
+    again: Option<Instant>,
+    tries: u32,
+}
+
+impl Bad {
+    fn due(&self) -> bool {
+        self.again.is_some_and(|t| Instant::now() >= t)
+    }
+}
+
 /// A page as it stands in the view: enlarged to so many pixels, of which these can be seen.
 #[derive(Clone, Copy, Debug)]
 struct Seen {
@@ -132,7 +160,7 @@ pub struct Pages {
     now: Option<Reader>,
     sizes: Vec<(f32, f32)>,
     shots: Vec<Shot>,
-    bad: HashSet<usize>,
+    bad: Vec<Bad>,
     /// Since when a page has been an empty sheet.
     blank: HashMap<usize, Instant>,
     /// In the frame being painted.
@@ -141,6 +169,8 @@ pub struct Pages {
     busy: Option<usize>,
     /// Nothing was needed at the last frame.
     settled: bool,
+    /// When something in view that has failed is asked for again.
+    again: Option<Instant>,
 }
 
 thread_local! {
@@ -163,7 +193,7 @@ impl Pages {
     }
 
     fn new(job: Job, desk: Arc<Desk>, now: Option<Reader>) -> Pages {
-        Pages { desk, job, now, sizes: Vec::new(), shots: Vec::new(), bad: HashSet::new(), blank: HashMap::new(), seen: Vec::new(), busy: None, settled: false }
+        Pages { desk, job, now, sizes: Vec::new(), shots: Vec::new(), bad: Vec::new(), blank: HashMap::new(), seen: Vec::new(), busy: None, settled: false, again: None }
     }
 
     fn start(job: Job, say: impl Fn(&Job, Got) + Send + 'static) -> Pages {
@@ -200,14 +230,20 @@ impl Pages {
                 self.bad.clear();
                 return Step::Sizes(v);
             }
-            Got::Page(of, px) => {
+            Got::Page(of, px, paper) => {
                 self.busy = None;
+                // Opening did not get as far, and it is drawn in the shape of another one.
+                if self.sizes.get(of.n).is_some_and(|s| *s != paper) {
+                    self.sizes[of.n] = paper;
+                    self.bad.retain(|b| b.of != of);
+                    return Step::Sizes(self.sizes.clone());
+                }
                 self.shots.retain(|s| s.of.n != of.n || s.of.whole() != of.whole());
                 self.shots.push(Shot { of, px, bmp: None });
             }
-            Got::Bad(n) => {
+            Got::Bad(of, why, passes) => {
                 self.busy = None;
-                self.bad.insert(n);
+                self.failed(of, why, passes);
             }
             Got::Passed => self.busy = None,
             Got::Online => return Step::Cloud,
@@ -215,6 +251,13 @@ impl Pages {
             Got::Locked => return Step::Last(LOCKED.into()),
         }
         Step::Repaint
+    }
+
+    fn failed(&mut self, of: Wish, why: String, passes: bool) {
+        let tries = self.bad.iter().find(|b| b.of == of).map_or(0, |b| b.tries);
+        self.bad.retain(|b| b.of != of);
+        let again = passes.then(|| Instant::now() + Duration::from_secs(1 << tries.min(5)));
+        self.bad.push(Bad { of, why, again, tries: tries + 1 });
     }
 
     /// Page `n` (from 0) in `r`; only what is inside `clip` can be seen.
@@ -228,26 +271,33 @@ impl Pages {
         let seen = Seen { n, w, h, view };
         self.seen.push(seen);
         if let Some(mut reader) = self.now.take() {
-            while !self.bad.contains(&n)
-                && let Some(got) = seen.lacks(&self.shots).and_then(|w| reader.answer(&self.desk, &self.job, Todo::Page(w)))
-            {
-                self.accept(Answer(got));
-            }
+            while let Some(got) = seen.lacks(&self.shots, &self.bad).and_then(|w| reader.answer(&self.desk, &self.job, Todo::Page(w)))
+                && let Step::Repaint | Step::Sizes(_) = self.accept(Answer(got))
+            {}
             self.now = Some(reader);
         }
         c.fill(r, rgb(0xFFFFFF));
         c.push_clip(r);
         let exact = self.shots.iter().any(|s| s.of.n == n && s.of.whole() && s.of.as_large_as(w, h));
-        let mut drawn = false;
+        let (mut drawn, mut lost) = (false, Vec::new());
         // The sharp cut-out over the rough whole.
         for whole in [true, false] {
             // One of another enlargement would lie over the right picture.
             for s in self.shots.iter_mut().filter(|s| s.of.n == n && s.of.whole() == whole && (whole || !exact)) {
                 if s.bmp.is_none() {
                     let [l, t, r, b] = s.of.part;
-                    s.bmp = c.bitmap_from_bgra(r - l, b - t, &std::mem::take(&mut s.px));
+                    s.bmp = c.bitmap_from_bgra(r - l, b - t, &s.px);
+                    s.px = Vec::new();
+                    // Only now it has come: the graphics card may refuse it again and again.
+                    if s.bmp.is_some() {
+                        self.bad.retain(|b| b.of != s.of);
+                    }
                 }
-                let Some(b) = &s.bmp else { continue };
+                let Some(b) = &s.bmp else {
+                    // The graphics card has no room for it, now.
+                    lost.push(s.of);
+                    continue;
+                };
                 // Its own size, or stretched until the right one comes.
                 let (kx, ky) = if s.of.as_large_as(w, h) { (1.0 / c.scale, 1.0 / c.scale) } else { (r.w / s.of.w as f32, r.h / s.of.h as f32) };
                 let [x0, y0, x1, y1] = s.of.part.map(|v| v as f32);
@@ -255,17 +305,38 @@ impl Pages {
                 drawn = true;
             }
         }
+        for of in lost {
+            self.shots.retain(|s| s.of != of);
+            self.failed(of, String::new(), true);
+        }
+        // What was asked for in vain, of that which would show more.
+        let why = seen.wants(&self.shots).into_iter().flatten().filter(|w| !drawn || w.as_large_as(seen.w, seen.h)).find_map(|w| seen.why(&self.bad, w));
+        let [x0, y0, x1, y1] = view.map(|v| v as f32 / c.scale);
+        let sheet = Rect::new(r.x + x0, r.y + y0, x1 - x0, y1 - y0);
         if drawn {
             self.blank.remove(&n);
+            if why.is_some() {
+                let wide = (c.measure(BLURRED, Font::Small) + 24.0).min(sheet.w);
+                let chip = Rect::new(sheet.cx() - wide / 2.0, sheet.b() - 40.0, wide, 28.0);
+                c.round(chip, 4.0, rgb(0xFFFFFF));
+                c.round_stroke(chip, 4.0, INK, 0.0);
+                c.text(BLURRED, chip, Font::Small, INK, Align::Center);
+            }
         } else {
             let since = *self.blank.entry(n).or_insert_with(Instant::now);
-            let text = match self.bad.contains(&n) {
-                true => format!("Stranu {} nelze zobrazit.", n + 1),
-                false if since.elapsed() >= SLOW => "Načítá se…".into(),
-                false => String::new(),
+            let text = match why {
+                Some(why) if why.is_empty() => format!("Stranu {} nelze zobrazit.", n + 1),
+                Some(why) => why,
+                None if self.desk.lock().held_up(OPENING) => preview::silent(&self.job.path, "Načítá se…").into(),
+                None if since.elapsed() >= SLOW => "Načítá se…".into(),
+                None => String::new(),
             };
-            let [l, t, r1, b] = view.map(|v| v as f32 / c.scale);
-            c.text(&text, Rect::new(r.x + l, r.y + (t + b) / 2.0 - 10.0, r1 - l, 20.0), Font::Small, INK, Align::Center);
+            if c.measure(&text, Font::Small) <= sheet.w {
+                c.text(&text, Rect::new(sheet.x, sheet.cy() - 10.0, sheet.w, 20.0), Font::Small, INK, Align::Center);
+            } else {
+                let h = c.g.measure_wrapped(&text, Font::Small, sheet.w - 16.0);
+                c.text_wrapped(&text, Rect::new(sheet.x + 8.0, sheet.cy() - h / 2.0, sheet.w - 16.0, h + 2.0), Font::Small, INK, Align::Center);
+            }
         }
         c.pop_clip();
         c.round_stroke(r, 0.0, t.edge, 0.0);
@@ -279,6 +350,11 @@ impl Pages {
         self.blank.retain(|n, _| near.contains(n));
         if self.now.is_some() {
             return;
+        }
+        let (shots, bad) = (&self.shots, &self.bad);
+        self.again = seen.iter().flat_map(|s| s.wants(shots).into_iter().flatten().filter_map(move |w| s.again(bad, w))).min();
+        if self.again.is_some() {
+            crate::win::watch_pools();
         }
         let need = self.need(seen, &shown);
         self.settled = need.is_none();
@@ -296,22 +372,22 @@ impl Pages {
     /// The picture most needed: of a page in view without any, of one in view in another size, of
     /// the next page, of the one before.
     fn need(&self, mut seen: Vec<Seen>, shown: &Range<usize>) -> Option<Wish> {
-        seen.retain(|s| !self.bad.contains(&s.n));
         // The page that fills most of the view comes first.
         seen.sort_by_key(|s| std::cmp::Reverse(u64::from(s.view[2] - s.view[0]) * u64::from(s.view[3] - s.view[1])));
-        let blank = seen.iter().find(|s| !self.shots.iter().any(|x| x.of.n == s.n && x.of.whole()));
-        if let Some(w) = blank.or(seen.iter().find(|s| s.lacks(&self.shots).is_some())).and_then(|s| s.lacks(&self.shots)) {
+        let lacks = |s: &Seen| s.lacks(&self.shots, &self.bad);
+        let blank = |s: &&Seen| !self.shots.iter().any(|x| x.of.n == s.n && x.of.whole());
+        if let Some(w) = seen.iter().filter(blank).find_map(lacks).or_else(|| seen.iter().find_map(lacks)) {
             return Some(w);
         }
         // Pixels for each DIP of paper, by the longer side: that is closer.
         let s = seen.first()?;
         let (w, h) = *self.sizes.get(s.n)?;
         let k = if w > h { s.w as f32 / w } else { s.h as f32 / h };
-        [Some(shown.end), shown.start.checked_sub(1)].into_iter().flatten().filter(|n| !self.bad.contains(n)).find_map(|n| {
+        [Some(shown.end), shown.start.checked_sub(1)].into_iter().flatten().find_map(|n| {
             let (w, h) = *self.sizes.get(n)?;
             // Only what a page in view lacks first: none of it is seen, so no part is sharper.
             let all = Seen { n, w: ((w * k).round() as u32).max(1), h: ((h * k).round() as u32).max(1), view: [0; 4] };
-            all.lacks(&self.shots).filter(Wish::whole)
+            lacks(&all).filter(Wish::whole)
         })
     }
 
@@ -325,18 +401,25 @@ impl Pages {
     /// while that it is being drawn.
     pub fn at_work(&self) -> bool {
         let w = self.desk.lock();
-        w.at_work || w.todo.is_some()
+        w.at_work || w.todo.is_some() || self.again.is_some_and(|t| Instant::now() >= t)
     }
 
-    /// The drive does not even open the file.
+    /// Something in view has failed and will be asked for again.
+    pub fn waits(&self) -> bool {
+        self.again.is_some()
+    }
+
+    /// The drive does not even open the file, and nothing is shown of it.
     pub fn stuck(&self) -> bool {
-        self.desk.lock().held_up(OPENING)
+        self.sizes.is_empty() && self.desk.lock().held_up(OPENING)
     }
 
     /// `--dev-keys`.
     pub fn state(&self) -> &'static str {
         if self.busy.is_some() {
             "drawing"
+        } else if self.waits() {
+            "waits"
         } else if self.settled {
             "drawn"
         } else {
@@ -373,19 +456,46 @@ impl Seen {
         (whole(((w * k) as u32).max(1), ((h * k) as u32).max(1)), Some(Wish { n: self.n, w: self.w, h: self.h, part }))
     }
 
-    /// What is to be drawn next for it: any picture at all, the sharp part, the right size.
-    fn lacks(&self, shots: &[Shot]) -> Option<Wish> {
+    /// The sharp part `w` lies over all that can be seen.
+    fn covered(&self, w: &Wish) -> bool {
+        let [l, t, r, b] = self.view;
+        w.as_large_as(self.w, self.h) && w.part[0] <= l && w.part[1] <= t && w.part[2] >= r && w.part[3] >= b
+    }
+
+    /// What there is no picture of, the most needed first: any at all, the sharp part, the right size.
+    fn wants(&self, shots: &[Shot]) -> [Option<Wish>; 2] {
         let (all, part) = self.plan();
         let mut mine = shots.iter().map(|s| &s.of).filter(|w| w.n == self.n);
-        let Some(whole) = mine.clone().find(|w| w.whole()) else { return Some(all) };
-        let [l, t, r, b] = self.view;
-        let covers = |w: &Wish| w.as_large_as(self.w, self.h) && w.part[0] <= l && w.part[1] <= t && w.part[2] >= r && w.part[3] >= b;
-        match part {
-            None => (!whole.as_large_as(self.w, self.h)).then_some(all),
-            Some(p) if !mine.any(covers) => Some(p),
+        let whole = mine.clone().find(|w| w.whole());
+        let other = whole.is_none_or(|w| match part {
+            None => !w.as_large_as(self.w, self.h),
             // Under the sharp part it may be larger than it has to be.
-            Some(_) => (whole.w * 10 < all.w * 9).then_some(all),
-        }
+            Some(_) => w.w * 10 < all.w * 9,
+        });
+        let (all, part) = (Some(all).filter(|_| other), part.filter(|_| !mine.any(|w| self.covered(w))));
+        if whole.is_none() { [all, part] } else { [part, all] }
+    }
+
+    /// The drawings that did not come and would have been what `w` is for.
+    fn failures<'a>(&self, bad: &'a [Bad], w: Wish) -> impl Iterator<Item = &'a Bad> + use<'a> {
+        let me = *self;
+        bad.iter().filter(move |b| b.of.n == w.n && if w.whole() { b.of.whole() && b.of.as_large_as(w.w, w.h) } else { me.covered(&b.of) })
+    }
+
+    /// Why `w` did not come: what was said last.
+    fn why(&self, bad: &[Bad], w: Wish) -> Option<String> {
+        self.failures(bad, w).last().map(|b| b.why.clone())
+    }
+
+    /// When `w` is asked for again: once all of them are due, as in [`Seen::lacks`]. None: nothing
+    /// failed, or it would fail again.
+    fn again(&self, bad: &[Bad], w: Wish) -> Option<Instant> {
+        self.failures(bad, w).map(|b| b.again).reduce(|a, b| a.zip(b).map(|(a, b)| a.max(b)))?
+    }
+
+    /// What is to be drawn next for it.
+    fn lacks(&self, shots: &[Shot], bad: &[Bad]) -> Option<Wish> {
+        self.wants(shots).into_iter().flatten().find(|w| self.failures(bad, *w).all(Bad::due))
     }
 }
 
@@ -489,15 +599,21 @@ struct Reader {
     generation: u64,
     /// Size and date of the file when it was opened first.
     known: Option<(u64, u64)>,
-    /// The window has the sizes of its pages.
+    /// The window has the sizes of its pages, and a picture of one.
     told: bool,
+    shown: bool,
+    /// Pages of it that cost a process.
     deaths: u8,
+    /// The process has drawn before.
+    used: bool,
 }
 
 /// Why a request brought nothing.
 enum Fault {
-    /// It ends the preview; the sentence is for the user, "" for none.
+    /// The sentence is for the user, "" for none.
     Why(String),
+    /// The file cannot be read.
+    Unread(std::io::Error),
     Online,
     /// Another file is there now, or this one was written to.
     Changed,
@@ -506,6 +622,8 @@ enum Fault {
     Passed,
     /// The process crashed, or took too long.
     Died { late: bool },
+    /// It says that it cannot draw the page.
+    Refused,
     /// It was gone already, so the page asked for is not to blame.
     Ended,
 }
@@ -519,32 +637,51 @@ impl Reader {
     /// What `todo` brought. None: nobody waits for it.
     fn answer(&mut self, desk: &Desk, job: &Job, todo: Todo) -> Option<Got> {
         if self.generation != job.generation {
-            (self.generation, self.open, self.known, self.told, self.deaths) = (job.generation, false, None, false, 0);
+            (self.generation, self.open, self.known, self.told, self.shown, self.deaths) = (job.generation, false, None, false, false, 0);
         }
+        let wish = if let Todo::Page(w) = todo { Some(w) } else { None };
+        // Processes that ended meanwhile, and since when somebody else has the file to himself.
+        let (mut ends, mut shut) = (0, None);
         while job.wanted() {
             // Opened again after a rest or a crash: what the process had open went with it.
-            let page = if let Todo::Page(w) = todo { Some(w).filter(|_| self.open) } else { None };
+            let page = wish.filter(|_| self.open);
             let fault = match (self.request(desk, job, page), page) {
                 (Ok((engine::OK, b)), Some(w)) => match picture(b, &w) {
-                    Some(px) => return Some(Got::Page(w, px)),
-                    None => nonsense(),
-                },
-                (Ok(_), Some(w)) => return Some(Got::Bad(w.n)),
-                (Ok((engine::OK, b)), None) => match sizes(&b) {
-                    Some(v) => {
-                        self.open = true;
-                        if !std::mem::replace(&mut self.told, true) {
-                            return Some(Got::Sizes(v));
-                        }
-                        continue;
+                    Some((px, paper)) => {
+                        (self.used, self.shown) = (true, true);
+                        return Some(Got::Page(w, px, paper));
                     }
                     None => nonsense(),
                 },
-                (Ok((status, b)), None) => return Some(refused(status, &b)),
+                (Ok((engine::UNREAD, b)), _) if self.told => Fault::Unread(code(&b)),
+                (Ok(_), Some(_)) => Fault::Refused,
+                (Ok((engine::OK, _)), None) if self.told => {
+                    self.open = true;
+                    continue;
+                }
+                (Ok((engine::OK, b)), None) => match sizes(&b) {
+                    Some(v) => {
+                        (self.open, self.told) = (true, true);
+                        return Some(Got::Sizes(v));
+                    }
+                    None => nonsense(),
+                },
+                // It was opened before: this process is to blame.
+                (Ok(_), None) if self.told => Fault::Refused,
+                (Ok((status, b)), None) => return Some(refused(&job.path, status, &b)),
                 (Err(f), _) => f,
             };
             match fault {
-                Fault::Why(s) => return Some(Got::Failed(s)),
+                // Somebody saves it or backs it up.
+                Fault::Unread(e) if e.raw_os_error() == Some(32) && shut.get_or_insert_with(Instant::now).elapsed() < SHUT => std::thread::sleep(Duration::from_millis(50)),
+                Fault::Unread(e) => {
+                    // The engine keeps what it made of the document without it.
+                    self.open = false;
+                    // A place on the disk that cannot be read stays so.
+                    let passes = !matches!(e.raw_os_error(), Some(23 | 27));
+                    return Some(self.without(wish, preview::reason(&job.path, &e), passes));
+                }
+                Fault::Why(why) => return Some(self.without(wish, why, true)),
                 Fault::Online => return Some(Got::Online),
                 Fault::Quiet => return None,
                 Fault::Passed => return Some(Got::Passed),
@@ -553,21 +690,42 @@ impl Reader {
                     // Somebody may be writing it.
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                f @ (Fault::Died { .. } | Fault::Ended) => {
+                f @ (Fault::Died { .. } | Fault::Ended | Fault::Refused) => {
+                    // Also one that only refused: it may be out of memory or have lost its device.
+                    let used = std::mem::take(&mut self.used);
                     self.lose();
-                    self.deaths += 1;
+                    ends += 1;
                     let late = matches!(f, Fault::Died { late: true });
-                    // An opening that hangs would hang again.
-                    if self.deaths == DEATHS || late && page.is_none() {
-                        return Some(Got::Failed(if late { preview::STUCK } else { DAMAGED }.into()));
+                    // What hangs would hang again. A page is not to blame for what another one did
+                    // to the process, nor for its end before.
+                    let again = !late && ends < DEATHS && (page.is_none() || used || matches!(f, Fault::Ended));
+                    if again {
+                        continue;
                     }
-                    if let (Some(w), Fault::Died { .. }) = (page, f) {
-                        return Some(Got::Bad(w.n));
+                    if late {
+                        fsys::ask_drive(&job.path);
                     }
+                    let why = if late { preview::silent(&job.path, preview::STUCK) } else { DAMAGED };
+                    self.deaths += matches!(f, Fault::Died { .. }) as u8;
+                    // While nothing of the document is shown another way may show more.
+                    if !self.told || !self.shown && self.deaths == DEATHS {
+                        return Some(Got::Failed(why.into()));
+                    }
+                    let drive = why == preview::NO_DRIVE;
+                    return Some(self.without(wish, if drive { why.into() } else { String::new() }, drive || page.is_none()));
                 }
             }
         }
         None
+    }
+
+    /// What is asked for does not come. All else that is shown of the document stays, unless its
+    /// file is gone or fm itself is at work with it.
+    fn without(&self, wish: Option<Wish>, why: String, passes: bool) -> Got {
+        match wish {
+            Some(w) if self.told && why != preview::GONE && why != preview::BUSY => Got::Bad(w, why, passes),
+            _ => Got::Failed(why),
+        }
     }
 
     /// Lends the file for one request: a page, or opening the document.
@@ -592,7 +750,7 @@ impl Reader {
             // Debug builds: the process is told to hang where FM_FAKE_STUCK names the file, or one
             // of its pages („a.pdf\\strana 3“).
             p if crate::pool::fakes_stuck(&p.map_or(job.path.clone(), |w| job.path.join(format!("strana {}", w.n + 1)))) => "hang".into(),
-            None => format!("open {file}"),
+            None => format!("{} {file}", if self.told { "again" } else { "open" }),
             Some(Wish { n, w, h, part: [l, t, r, b] }) => format!("page {file} {n} {w} {h} {l} {t} {r} {b}"),
         };
         let taken = Arc::new(AtomicBool::new(false));
@@ -647,12 +805,12 @@ impl Reader {
     /// key held down there would never be one.
     fn start(&mut self, desk: &Desk) -> Result<(), Fault> {
         #[cfg(not(test))]
-        let made = Child::start("--read-pdf", Some(MEMORY));
+        let made = Child::start("--read-pdf", Some(MEMORY), PICTURE);
         #[cfg(test)]
-        let made = Child::start_exe(&crate::helper::fm_beside_tests(), "--read-pdf", Some(MEMORY));
+        let made = Child::start_exe(&crate::helper::fm_beside_tests(), "--read-pdf", Some(MEMORY), PICTURE);
         let mut child = made.map_err(|e| {
             log(&format!("does not start: {e}"));
-            Fault::Why(String::new())
+            Fault::Why(preview::FAILED.into())
         })?;
         let start = Instant::now();
         if child.ask("ready", OPENING, || !desk.lock().over).is_err() {
@@ -661,7 +819,7 @@ impl Reader {
             }
             let late = start.elapsed() >= OPENING;
             log(&format!("cannot work (exit code {:#x}, too long: {late})", child.exit_code().unwrap_or(0)));
-            return Err(Fault::Why(if late { preview::STUCK } else { "" }.into()));
+            return Err(Fault::Why(if late { preview::STUCK } else { preview::FAILED }.into()));
         }
         #[cfg(test)]
         {
@@ -683,12 +841,11 @@ fn log(what: &str) {
 }
 
 fn lend(child: &Child, job: &Job, known: &mut Option<(u64, u64)>) -> Result<crate::helper::Lent, Fault> {
-    let unread = |e: &std::io::Error| Fault::Why(if e.kind() == std::io::ErrorKind::NotFound { preview::GONE.into() } else { said(preview::unread(e)) });
     let (size, date) = match *known {
         Some(k) => k,
         // Not the list's: that one may come from the index, or have none.
         None => {
-            let m = std::fs::symlink_metadata(&job.path).map_err(|e| unread(&e))?;
+            let m = std::fs::symlink_metadata(&job.path).map_err(Fault::Unread)?;
             if m.is_file() && m.file_size() == 0 {
                 return Err(Fault::Why(preview::EMPTY.into()));
             }
@@ -698,24 +855,26 @@ fn lend(child: &Child, job: &Job, known: &mut Option<(u64, u64)>) -> Result<crat
     let lent = child.lend(&job.path, size, date).map_err(|e| match e {
         Refused::Online => Fault::Online,
         Refused::Changed => Fault::Changed,
-        Refused::Unread(e) => unread(&e),
+        Refused::Unread(e) => Fault::Unread(e),
         Refused::Ended => Fault::Ended,
     })?;
     *known = Some((size, date));
     Ok(lent)
 }
 
-fn said(m: preview::Made) -> String {
-    if let Content::Cannot(why) = m.content { why } else { String::new() }
+/// The error that came with [`engine::UNREAD`].
+fn code(payload: &[u8]) -> std::io::Error {
+    std::io::Error::from_raw_os_error(payload.try_into().map_or(0, i32::from_le_bytes))
 }
 
 /// Why it was not opened.
-fn refused(status: u8, payload: &[u8]) -> Got {
-    Got::Failed(match (status, payload.try_into().map(i32::from_le_bytes)) {
-        (engine::PASSWORD, _) => return Got::Locked,
+fn refused(path: &Path, status: u8, payload: &[u8]) -> Got {
+    Got::Failed(match status {
+        engine::PASSWORD => return Got::Locked,
         // The type's handler may know it.
-        (engine::ENCRYPTED, _) => LOCKED.into(),
-        (engine::UNREAD, Ok(code)) => said(preview::unread(&std::io::Error::from_raw_os_error(code))),
+        engine::ENCRYPTED => CIPHER.into(),
+        engine::MANY => MANY.into(),
+        engine::UNREAD => preview::reason(path, &code(payload)),
         _ => DAMAGED.into(),
     })
 }
@@ -729,20 +888,24 @@ fn sizes(b: &[u8]) -> Option<Vec<(f32, f32)>> {
         let k = (PAPER / w.max(h)).min(1.0);
         Some(((w * k).max(1.0), (h * k).max(1.0)))
     };
+    if b.len() > engine::PAGES as usize * 8 {
+        return None;
+    }
     let v: Option<Vec<_>> = b.chunks(8).map(|b| if b.len() == 8 { one(b) } else { None }).collect();
     v.filter(|v| !v.is_empty())
 }
 
-/// The pixels of an answer to `of`.
-fn picture(mut b: Vec<u8>, of: &Wish) -> Option<Vec<u8>> {
+/// The pixels of an answer to `of`, and the size of the page.
+fn picture(mut b: Vec<u8>, of: &Wish) -> Option<(Vec<u8>, (f32, f32))> {
     let side = |k: usize| Some(u32::from_le_bytes(b.get(k..k + 4)?.try_into().ok()?));
     let [l, t, r, bottom] = of.part;
     let (w, h) = (side(0)?, side(4)?);
-    if (w, h) != (r - l, bottom - t) || b.len() as u64 != 8 + u64::from(w) * u64::from(h) * 4 {
+    if (w, h) != (r - l, bottom - t) || b.len() as u64 != 16 + u64::from(w) * u64::from(h) * 4 {
         return None;
     }
+    let paper = sizes(&b.split_off(b.len() - 8))?[0];
     b.drain(..8);
-    Some(b)
+    Some((b, paper))
 }
 
 #[cfg(test)]
@@ -821,9 +984,12 @@ mod tests {
             assert_eq!(sizes(&b(bad)), None, "{bad:?}");
         }
         assert_eq!(sizes(&[1; 13]), None);
+        // The window lays out every one of them.
+        assert_eq!([0, 1].map(|more| sizes(&b(&[5.0, 5.0]).repeat(engine::PAGES as usize + more)).map(|v| v.len())), [Some(100_000), None]);
         let of = Wish { n: 0, w: 100, h: 100, part: [10, 20, 12, 23] };
-        let answer = |w: u32, h: u32, n: usize| [&w.to_le_bytes()[..], &h.to_le_bytes(), &vec![7; n]].concat();
-        assert_eq!(picture(answer(2, 3, 24), &of), Some(vec![7; 24]));
+        let answer = |w: u32, h: u32, n: usize| [&w.to_le_bytes()[..], &h.to_le_bytes(), &vec![7; n], &b(&[10.0, 40_000.0])].concat();
+        assert_eq!(picture(answer(2, 3, 24), &of), Some((vec![7; 24], (5.0, 20_000.0))));
+        assert_eq!(picture([&answer(2, 3, 24)[..36], &[255; 4]].concat(), &of), None);
         for bad in [answer(2, 3, 23), answer(2, 3, 25), answer(2, 3, 0), answer(3, 2, 24), answer(1 << 30, 1 << 30, 0), vec![2, 0, 0], Vec::new()] {
             assert_eq!(picture(bad, &of), None);
         }
@@ -846,17 +1012,17 @@ mod tests {
 
         // First anything, then the sharp part, and that again only when it is left.
         let mut shots = Vec::new();
-        assert_eq!(near.lacks(&shots), Some(all));
+        assert_eq!(near.lacks(&shots, &[]), Some(all));
         shots.push(shot(all));
-        assert_eq!(near.lacks(&shots), part);
+        assert_eq!(near.lacks(&shots, &[]), part);
         shots.push(shot(part.unwrap()));
-        assert_eq!(near.lacks(&shots), None);
-        assert_eq!(Seen { view: [4100, 5100, 5300, 5900], ..near }.lacks(&shots), None);
-        assert!(Seen { view: [4400, 5000, 5600, 5800], ..near }.lacks(&shots).is_some());
+        assert_eq!(near.lacks(&shots, &[]), None);
+        assert_eq!(Seen { view: [4100, 5100, 5300, 5900], ..near }.lacks(&shots, &[]), None);
+        assert!(Seen { view: [4400, 5000, 5600, 5800], ..near }.lacks(&shots, &[]).is_some());
         // Its edges snapped to pixels otherwise is no reason, another size is.
         let shots = [shot(whole(3, 1200, 1697))];
-        assert_eq!(Seen { w: 1201, h: 1696, ..a4 }.lacks(&shots), None);
-        assert_eq!(Seen { w: 1210, h: 1711, ..a4 }.lacks(&shots), Some(whole(3, 1210, 1711)));
+        assert_eq!(Seen { w: 1201, h: 1696, ..a4 }.lacks(&shots, &[]), None);
+        assert_eq!(Seen { w: 1210, h: 1711, ..a4 }.lacks(&shots, &[]), Some(whole(3, 1210, 1711)));
     }
 
     #[test]
@@ -875,7 +1041,7 @@ mod tests {
         let near = vec![Seen { n: 2, w: 400, h: 400, view: [0, 0, 400, 390] }, Seen { n: 4, w: 400, h: 400, view: [0, 0, 400, 10] }];
         assert_eq!(p.need(near.clone(), &(2..5)).unwrap().n, 4);
         // One that failed is not asked for again.
-        p.bad.insert(4);
+        p.accept(Answer(bad(p.need(near.clone(), &(2..5)).unwrap())));
         assert_eq!(p.need(near, &(2..5)).unwrap().n, 2);
     }
 
@@ -890,17 +1056,17 @@ mod tests {
         for n in [0, 1] {
             // The next one is drawn ahead.
             p.frame(0);
-            let Ok(Got::Page(w, px)) = rx.recv_timeout(LONG) else { panic!() };
+            let Ok(Got::Page(w, px, paper)) = rx.recv_timeout(LONG) else { panic!() };
             assert_eq!((w, px.len()), (whole(n, 100, 100), 40_000));
             assert!(px[90 * 400 + 40..][..4] == [0, 0, 0, 255] && px[..4] == [255; 4]);
-            p.accept(Answer(Got::Page(w, px)));
+            p.accept(Answer(Got::Page(w, px, paper)));
         }
         p.frame(0);
         assert_eq!(p.state(), "drawn");
         // It ended after a while. The document is opened again for a page, and nobody is told.
         std::thread::sleep(IDLE + Duration::from_secs(1));
         p.frame(4);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 4));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == 4));
         // The thread, and with it the process, ends with the preview.
         let desk = Arc::downgrade(&p.desk);
         next_job(&j, None);
@@ -973,7 +1139,7 @@ mod tests {
         drop(away);
         p.busy = None;
         p.frame(1);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 1));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == 1));
     }
 
     #[test]
@@ -987,7 +1153,7 @@ mod tests {
         assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Sizes(v)) if v.len() == 7));
         p.busy = None;
         p.frame(6);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 6));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == 6));
         // Gone.
         std::fs::remove_file(&p.job.path).unwrap();
         p.busy = None;
@@ -1004,25 +1170,57 @@ mod tests {
         }
     }
 
+    /// Kills every process that has the file for page `n`, until something is said of it.
+    fn crash(p: &mut Pages, rx: &Receiver<Got>, n: usize) -> Got {
+        draw_slowly(p, n);
+        let mut last = 0;
+        loop {
+            let (id, has) = p.desk.lock().child;
+            if has && id != last {
+                kill(p);
+                last = id;
+            }
+            if let Ok(got) = rx.recv_timeout(Duration::from_millis(20)) {
+                return got;
+            }
+        }
+    }
+
     #[test]
-    fn a_crash_costs_one_page_and_three_the_preview() {
+    fn a_crash_costs_one_page_and_never_what_is_shown() {
         let d = Dir::new("crash");
         let (mut p, rx) = slow_page(&d);
-        kill(&p);
-        let Ok(got @ Got::Bad(0)) = rx.recv_timeout(LONG) else { panic!() };
-        p.accept(Answer(got));
-        p.frame(1);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 1));
+        // More of them than end the preview of a document that shows nothing.
+        for (bad, next) in [(0, 1), (2, 4), (3, 1), (0, 4)] {
+            let got = crash(&mut p, &rx, bad);
+            assert!(matches!(&got, Got::Bad(w, why, _) if w.n == bad && why.is_empty()), "{bad}");
+            p.accept(Answer(got));
+            p.frame(next);
+            assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == next));
+            (p.busy, p.bad) = (None, Vec::new());
+        }
         // Killed between two pages it is only started again: the page is not to blame.
-        p.busy = None;
         kill(&p);
         std::thread::sleep(Duration::from_millis(500));
-        p.frame(4);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 4));
-        p.busy = None;
-        draw_slowly(&mut p, 2);
-        kill(&p);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Failed(why)) if why == DAMAGED));
+        p.frame(1);
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == 1));
+    }
+
+    /// A document of which nothing can be shown is left to the type's next way.
+    #[test]
+    fn three_crashes_and_nothing_shown_end_the_preview() {
+        let d = Dir::new("crashes");
+        let (mut p, rx) = slow_page(&d);
+        for n in [0, 2, 3] {
+            let got = crash(&mut p, &rx, n);
+            if n == 3 {
+                assert!(matches!(got, Got::Failed(why) if why == DAMAGED));
+                break;
+            }
+            assert!(matches!(&got, Got::Bad(w, ..) if w.n == n));
+            p.accept(Answer(got));
+            p.busy = None;
+        }
     }
 
     /// The page under way was scrolled past: another one does not wait for it.
@@ -1035,7 +1233,7 @@ mod tests {
         let Ok(got @ Got::Passed) = rx.recv_timeout(LONG) else { panic!() };
         p.accept(Answer(got));
         p.frame(4);
-        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, _)) if w.n == 4));
+        assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Page(w, ..)) if w.n == 4));
     }
 
     #[test]
@@ -1053,9 +1251,189 @@ mod tests {
         p.seen = vec![seen(2)];
         p.ask(2..3);
         assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Failed(why)) if why == preview::GONE));
-        let why = |status, code: i32| if let Got::Failed(why) = refused(status, &code.to_le_bytes()) { why } else { String::new() };
-        assert!(matches!(refused(engine::PASSWORD, &[]), Got::Locked) && why(engine::ENCRYPTED, 0) == LOCKED);
+        let why = |status, code: i32| if let Got::Failed(why) = refused(Path::new("a.pdf"), status, &code.to_le_bytes()) { why } else { String::new() };
+        assert!(matches!(refused(Path::new("a.pdf"), engine::PASSWORD, &[]), Got::Locked) && why(engine::MANY, 0) == MANY);
+        // It may open without any password: nobody is sent to look for one.
+        assert!(!why(engine::ENCRYPTED, 0).contains("heslem") && why(engine::ENCRYPTED, 0).contains("zašifrovaný"));
         assert!(why(engine::UNREAD, 21).starts_with("Soubor nelze přečíst: "));
+    }
+
+    fn bad(w: Wish) -> Got {
+        Got::Bad(w, String::new(), false)
+    }
+
+    /// Reads on this thread, as offscreen, and what one page brought.
+    fn reader(p: PathBuf) -> (Reader, Job) {
+        let (mut r, j) = (Reader::default(), job(p));
+        assert!(matches!(r.answer(&Desk::default(), &j, Todo::Open), Some(Got::Sizes(_))));
+        (r, j)
+    }
+
+    fn draw(r: &mut Reader, j: &Job, w: Wish) -> Got {
+        r.answer(&Desk::default(), j, Todo::Page(w)).unwrap()
+    }
+
+    /// Another program has the file to itself for a moment, to save it or to back it up.
+    #[test]
+    fn a_file_in_use_for_a_moment_is_asked_for_again() {
+        let d = Dir::new("in-use");
+        let f = d.file("a.pdf", &many(3));
+        let for_a_moment = || {
+            let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::File::options().read(true), 0).open(&f).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(held);
+            })
+        };
+        let free = for_a_moment();
+        let (mut r, j) = reader(f.clone());
+        free.join().unwrap();
+        let free = for_a_moment();
+        assert!(matches!(draw(&mut r, &j, whole(1, 100, 100)), Got::Page(w, ..) if w.n == 1));
+        free.join().unwrap();
+    }
+
+    /// One that is out of memory or has lost its device says of every page that it cannot be drawn.
+    #[test]
+    fn a_spoilt_process_does_not_spoil_the_pages() {
+        let d = Dir::new("spoilt");
+        let (mut r, j) = reader(d.file("a.pdf", &many(3)));
+        assert!(matches!(draw(&mut r, &j, whole(0, 100, 100)), Got::Page(..)));
+        r.child.as_mut().unwrap().ask("spoil", LONG, || true).unwrap();
+        assert!(matches!(draw(&mut r, &j, whole(1, 100, 100)), Got::Page(..)));
+        // A page that is broken itself is one in a new process too, and the next one comes.
+        assert!(matches!(draw(&mut r, &j, whole(7, 100, 100)), Got::Bad(..)));
+        assert!(matches!(draw(&mut r, &j, whole(2, 100, 100)), Got::Page(..)));
+    }
+
+    /// Another program has a part of the file to itself: the pages before it stay, and the one it is
+    /// in comes when it can be read.
+    #[test]
+    fn a_page_that_cannot_be_read_is_asked_for_again() {
+        use std::os::windows::io::AsRawHandle;
+        let d = Dir::new("locked");
+        let long = format!("{QUARTER}\n{}", "0 0 m 1 1 l n ".repeat(60_000));
+        let b = pdf(&[(200, 200, QUARTER), (200, 200, &long)], "");
+        let f = d.file("a.pdf", &b);
+        let (mut p, rx) = start(&job(f.clone()));
+        let Ok(Got::Sizes(v)) = rx.recv_timeout(LONG) else { panic!() };
+        p.accept(Answer(Got::Sizes(v)));
+        let held = std::fs::File::options().read(true).write(true).open(&f).unwrap();
+        unsafe { windows::Win32::Storage::FileSystem::LockFile(windows::Win32::Foundation::HANDLE(held.as_raw_handle()), b.len() as u32 / 2, 0, 50, 0).unwrap() };
+        p.frame(1);
+        let got = rx.recv_timeout(LONG).unwrap();
+        assert!(matches!(got, Got::Bad(..)));
+        p.accept(Answer(got));
+        drop(held);
+        let t = Instant::now();
+        loop {
+            assert!(t.elapsed() < LONG);
+            p.frame(1);
+            let Ok(got) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
+            if matches!(got, Got::Page(w, ..) if w.n == 1) {
+                break;
+            }
+            assert!(!matches!(got, Got::Failed(_)));
+            p.accept(Answer(got));
+        }
+    }
+
+    /// The graphics card has no room for it now: that is no empty sheet for good.
+    #[test]
+    fn a_picture_that_gets_no_bitmap_is_asked_for_again() {
+        let mut p = Pages::new(job(PathBuf::from("a.pdf")), Default::default(), None);
+        p.sizes = vec![(100.0, 100.0)];
+        p.shots.push(Shot { of: whole(0, 100, 100), px: vec![0; 10], bmp: None });
+        let r = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let (d, t) = (Dir::new("no-bitmap"), Theme::light(&crate::theme::AccentPalette::default()));
+        crate::gfx::Gfx::new().unwrap().render_png(&d.0.join("a.png"), 100.0, 100.0, 1.0, |c| p.page(c, &t, 0, r, r)).unwrap();
+        assert!(p.shots.is_empty() && p.bad.len() == 1);
+        p.ask(0..1);
+        assert!(p.waits() && !p.at_work() && p.busy.is_none());
+        p.bad[0].again = Some(Instant::now());
+        p.frame(0);
+        assert!(p.at_work() && p.busy == Some(0));
+        // Later each time.
+        for n in 1..9 {
+            let of = p.bad[0].of;
+            p.accept(Answer(Got::Bad(of, String::new(), true)));
+            assert_eq!((p.bad.len(), p.bad[0].tries), (1, n + 1));
+            assert!(!p.bad[0].due() && p.bad[0].again.unwrap() <= Instant::now() + Duration::from_secs(32));
+        }
+        // Also when the process draws it well each time.
+        let of = p.bad[0].of;
+        let comes = |p: &mut Pages, px| {
+            p.bad[0].again = Some(Instant::now());
+            p.accept(Answer(Got::Page(of, vec![0; px], (100.0, 100.0))));
+            crate::gfx::Gfx::new().unwrap().render_png(&d.0.join("a.png"), 100.0, 100.0, 1.0, |c| p.page(c, &t, 0, r, r)).unwrap();
+        };
+        p.bad[0].tries = 1;
+        for n in 1..4 {
+            comes(&mut p, 10);
+            assert_eq!((p.bad.len(), p.bad[0].tries), (1, n + 1));
+            assert!(p.bad[0].again.unwrap() > Instant::now() + Duration::from_secs((1 << n) - 1));
+        }
+        // Once there is one it has never failed.
+        comes(&mut p, 40_000);
+        assert!(p.bad.is_empty() && p.shots[0].bmp.is_some());
+    }
+
+    /// As it scrolls a page is asked for a pixel larger or smaller. What the older failure says of the
+    /// same drawing does not count any more: the page would be painted anew for ever.
+    #[test]
+    fn the_last_failure_says_whether_and_when() {
+        for (passes, waits) in [(false, false), (true, true)] {
+            let mut p = Pages::new(job(PathBuf::from("a.pdf")), Default::default(), None);
+            p.sizes = vec![(100.0, 100.0)];
+            p.accept(Answer(Got::Bad(whole(0, 100, 100), "old".into(), true)));
+            p.bad[0].again = Some(Instant::now());
+            p.accept(Answer(Got::Bad(whole(0, 101, 101), "new".into(), passes)));
+            p.frame(0);
+            assert_eq!((p.waits(), p.at_work(), p.busy), (waits, false, None));
+            assert_eq!(seen(0).why(&p.bad, whole(0, 100, 100)), Some("new".into()));
+        }
+    }
+
+    /// While something of the document is shown, a drive that hangs does not take it away.
+    #[test]
+    fn a_drive_that_hangs_leaves_what_is_shown() {
+        let mut p = Pages::new(job(PathBuf::from("a.pdf")), Default::default(), None);
+        p.desk.lock().lending = Instant::now().checked_sub(OPENING);
+        assert!(p.stuck());
+        p.accept(Answer(Got::Sizes(vec![(100.0, 100.0)])));
+        assert!(!p.stuck());
+    }
+
+    /// Opening a long document on a slow drive does not get to the size of every page.
+    #[test]
+    fn a_page_of_another_size_is_laid_out_anew() {
+        let mut p = Pages::new(job(PathBuf::from("a.pdf")), Default::default(), None);
+        p.accept(Answer(Got::Sizes(vec![(100.0, 100.0); 3])));
+        p.shots.push(shot(whole(0, 100, 100)));
+        // It was drawn in the wrong shape: nothing of that is shown, and what there is stays.
+        let sizes = vec![(100.0, 100.0), (100.0, 50.0), (100.0, 100.0)];
+        assert!(matches!(p.accept(Answer(Got::Page(whole(1, 100, 100), vec![0; 40_000], (100.0, 50.0)))), Step::Sizes(v) if v == sizes));
+        assert_eq!(p.shots.iter().map(|s| s.of.n).collect::<Vec<_>>(), [0]);
+        assert_eq!(p.need(vec![Seen { n: 1, w: 100, h: 50, view: [0, 0, 100, 50] }], &(1..2)), Some(whole(1, 100, 50)));
+        assert!(matches!(p.accept(Answer(Got::Page(whole(1, 100, 50), vec![0; 20_000], (100.0, 50.0)))), Step::Repaint));
+        assert_eq!(p.shots.len(), 2);
+    }
+
+    /// Enlarged it cannot be drawn: that is no reason to lose the page as it was.
+    #[test]
+    fn only_what_failed_is_missing() {
+        let mut p = Pages::new(job(PathBuf::from("a.pdf")), Default::default(), None);
+        p.sizes = vec![(100.0, 100.0)];
+        let (far, near) = (Seen { n: 0, w: 1000, h: 1000, view: [0, 0, 1000, 800] }, Seen { n: 0, w: 9000, h: 9000, view: [4000, 4000, 5000, 4800] });
+        let all = whole(0, 1000, 1000);
+        p.shots.push(shot(all));
+        let part = p.need(vec![near], &(0..1)).unwrap();
+        assert!(!part.whole());
+        p.accept(Answer(bad(part)));
+        // Scrolled away and back.
+        p.shots.clear();
+        assert_eq!(p.need(vec![far], &(0..1)), Some(all));
     }
 
     /// A drive that does not answer costs one thread, not the previews after it.

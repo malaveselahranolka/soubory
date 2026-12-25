@@ -16,7 +16,7 @@ use crate::player::Player;
 use crate::pool::Pool;
 use crate::scroll::{self, Area, Bar};
 use crate::theme::{Color, Theme};
-pub use hold::{Hold, hold, let_go, released};
+pub use hold::{Hold, away, hold, let_go, released};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -186,10 +186,16 @@ pub const GONE: &str = "Soubor tu už není.";
 pub const EMPTY: &str = "Soubor je prázdný.";
 pub const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
+/// It changes faster than it can be opened.
+pub const WRITTEN: &str = "Soubor se právě zapisuje.";
+/// The reader gave up on it, or there is none: its process does not start.
+pub const FAILED: &str = "Náhled nelze zobrazit. Soubor můžete otevřít v jeho programu.";
 
 /// A way to show what is in a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Way {
+    /// Not one yet: the file is a link, and it is asked first where that leads.
+    Link,
     Folder,
     Picture,
     Player,
@@ -282,6 +288,8 @@ pub struct Preview {
     generation: u64,
     /// The same for the readers, which ask it from their threads.
     newest: Arc<AtomicU64>,
+    /// The process that reads documents for it, one after the other.
+    docs: Arc<crate::docread::Desk>,
     path: PathBuf,
     entry: Option<Entry>,
     pub content: Content,
@@ -299,6 +307,10 @@ pub struct Preview {
     moved: bool,
     /// The user has hidden items shown.
     pub hidden: bool,
+    /// What a folder was read with ([`Preview::with`]).
+    listed: (bool, bool),
+    /// The reading whose links the window knows ([`Preview::fresh`]).
+    seen: u64,
     /// Largest side of a decoded picture; 0: pictures are left to thumbnails.
     max_px: u32,
     bmp: Option<ID2D1Bitmap>,
@@ -335,6 +347,7 @@ impl Preview {
             composed,
             generation: 0,
             newest: Default::default(),
+            docs: Default::default(),
             path: PathBuf::new(),
             entry: None,
             content: Content::Nothing,
@@ -346,6 +359,8 @@ impl Preview {
             missing: None,
             moved: false,
             hidden: false,
+            listed: (false, false),
+            seen: 0,
             max_px,
             bmp: None,
             flow: Flow::default(),
@@ -366,10 +381,22 @@ impl Preview {
         self.window = window;
     }
 
+    /// Which items of a folder are shown: hidden ones, and Windows' own files.
+    fn with(&self) -> (bool, bool) {
+        (self.hidden, fsys::SHOW_PROTECTED.load(SeqCst))
+    }
+
+    /// Whether `path` is shown as it is now. The size of a folder says nothing about that, it is
+    /// counted later; which items the user wants to see does.
+    pub fn has(&self, path: &Path, e: &Entry) -> bool {
+        let same = |o: &Entry| (o.is_dir, o.modified, o.attrs) == (e.is_dir, e.modified, e.attrs) && (e.is_dir || o.size == e.size);
+        self.path == path && self.entry.as_ref().is_some_and(same) && (!e.is_dir || self.listed == self.with())
+    }
+
     /// Shows `path`; nothing happens when it is shown already and has not changed.
     pub fn show(&mut self, path: &Path, e: &Entry) {
         HUB.store(crate::win::hub().0 as isize, SeqCst);
-        if self.path == path && self.entry.as_ref().is_some_and(|o| o.size == e.size && o.modified == e.modified && o.attrs == e.attrs) {
+        if self.has(path, e) {
             return;
         }
         // Playing goes on while the file grows (a download, a recording).
@@ -385,6 +412,7 @@ impl Preview {
         }
         self.path = path.to_path_buf();
         self.entry = Some(e.clone());
+        self.listed = self.with();
         self.start();
     }
 
@@ -408,8 +436,10 @@ impl Preview {
 
     /// Lets go of a file on the drive `root` ("E:\\"), which is to be removed.
     pub fn leave(&mut self, root: &str) {
-        if fsys::root_key(&self.path).as_deref() == Some(root) {
+        if crate::links::on(&self.path, root) {
             self.clear();
+            // At once: a reader may take a moment more for a file that is only passed over.
+            self.newest.store(u64::MAX, SeqCst);
         }
     }
 
@@ -435,15 +465,22 @@ impl Preview {
 
     fn start(&mut self) {
         let Some(e) = &self.entry else { return };
+        let link = !e.is_dir && crate::links::is(e);
         self.left = ways(e);
         self.left.reverse();
+        if link && !self.left.is_empty() {
+            self.left.push(Way::Link);
+        }
         if e.is_placeholder() {
             self.content = Content::Cloud;
-        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() && !(e.attrs == 0 && e.shell.is_none()) {
-            // (Not a row of which only the path is known, fsys::entries_of: `read` finds out.)
+        } else if e.size == 0 && !e.is_dir && !self.left.is_empty() && !(e.attrs == 0 && e.shell.is_none()) && !link {
+            // (Not a row of which only the path is known, fsys::entries_of, nor a link, which has no
+            // size of its own: `read` finds out.)
             self.content = Content::Cannot(EMPTY.into());
         } else if hold::away(&self.path) {
             self.content = Content::Cannot(BUSY.into());
+        } else if !self.left.is_empty() && fsys::hung(&self.path) {
+            self.content = Content::Cannot(NO_DRIVE.into());
         } else {
             self.next();
         }
@@ -468,13 +505,17 @@ impl Preview {
 
     /// Takes what a way brought. True when it failed: its reason is kept, if it says more than
     /// those before.
-    fn came(&mut self, m: Made) -> bool {
+    fn came(&mut self, mut m: Made) -> bool {
+        // Whoever tried: neither the file nor its reader is to blame for a drive that is silent.
+        if m.content.failed().is_some() && fsys::hung(&self.path) {
+            m = cannot(NO_DRIVE);
+        }
         if !m.note.is_empty() {
             self.note = m.note;
         }
         let failed = m.content.failed();
         if let Some(n) = failed {
-            let last = matches!(&m.content, Content::Cannot(why) if why == BUSY || why == GONE);
+            let last = matches!(&m.content, Content::Cannot(why) if [BUSY, GONE, NO_DRIVE, crate::links::SERVER].contains(&why.as_str()));
             if last {
                 self.left.clear();
             }
@@ -494,7 +535,7 @@ impl Preview {
 
     fn job(&self, way: Way) -> Option<Job> {
         let (id, generation, path, entry) = (self.id, self.generation, self.path.clone(), self.entry.clone()?);
-        Some(Job { id, generation, path, entry, max_px: self.max_px, hidden: self.hidden, newest: self.newest.clone(), way })
+        Some(Job { id, generation, path, entry, max_px: self.max_px, hidden: self.hidden, newest: self.newest.clone(), docs: self.docs.clone(), way })
     }
 
     fn begin(&mut self, way: Way) -> Made {
@@ -659,6 +700,16 @@ impl Preview {
             p.put(r);
         }
         self.seat();
+    }
+
+    /// Its reader has said nothing for too long, and that comes as its answer. The drive is asked first,
+    /// for it may be the one that does not answer ([`Preview::came`]).
+    fn silence(&self) {
+        let (id, generation, path) = (self.id, self.generation, self.path.clone());
+        std::thread::spawn(move || {
+            fsys::ask_drive(&path);
+            post(id, generation, What::Made(Content::Stuck.into()));
+        });
     }
 
     /// Gives up a handler that takes too long. True while there is something to watch.
@@ -1142,6 +1193,7 @@ pub struct Job {
     pub hidden: bool,
     /// The preview's newest generation.
     newest: Arc<AtomicU64>,
+    pub docs: Arc<crate::docread::Desk>,
     way: Way,
 }
 
@@ -1205,8 +1257,20 @@ fn send(a: Arrived) {
 }
 
 fn read(j: &Job) -> Made {
+    safely(|| read_one(j))
+}
+
+/// A reader that panics has an answer too: the preview would wait for ever.
+fn safely(read: impl FnOnce() -> Made) -> Made {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| cannot(FAILED))
+}
+
+fn read_one(j: &Job) -> Made {
     if fsys::hung(&j.path) {
         return cannot(NO_DRIVE);
+    }
+    if j.way == Way::Link {
+        return crate::links::barred(&j.path).map_or(Content::Icon.into(), cannot);
     }
     // Not `wanted` any more, unless the preview asked for something else meanwhile.
     let (newest, mine) = (j.newest.clone(), j.generation);
@@ -1215,14 +1279,13 @@ fn read(j: &Job) -> Made {
     };
     let Some(_held) = hold(&j.path, Some(Box::new(stop))) else { return cannot(BUSY) };
     crate::pool::maybe_fake_stuck(&j.path);
-    if j.entry.size == 0 && std::fs::metadata(&j.path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+    if j.entry.size == 0 && !j.entry.is_dir && std::fs::metadata(&j.path).is_ok_and(|m| m.is_file() && m.len() == 0) {
         return cannot(EMPTY);
     }
     let m = match j.way {
         Way::Folder => crate::listing::folder(j),
         Way::Archive => crate::listing::archive(j),
-        Way::Office => crate::docread::read(j),
-        Way::Filter => crate::contents::old_text(j),
+        Way::Office | Way::Filter => crate::docread::read(j),
         Way::Text => read_text(j),
         Way::Picture => match std::fs::File::open(&j.path) {
             Err(e) => unread(&e),
@@ -1233,10 +1296,14 @@ fn read(j: &Job) -> Made {
                 Some((w, h, data)) => Content::Image { w, h, data }.into(),
             },
         },
-        Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
+        Way::Link | Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
     };
+    // Whoever still waits hears whose fault it is.
+    if matches!(m.content, Content::Stuck) && j.wanted() {
+        fsys::ask_drive(&j.path);
+    }
     // Undo may bring it back.
-    let gone = m.content.failed().is_some() && std::fs::symlink_metadata(&j.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let gone = m.content.failed().is_some() && !fsys::hung(&j.path) && std::fs::symlink_metadata(&j.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     if gone { cannot(GONE) } else { m }
 }
 
@@ -1248,6 +1315,22 @@ pub fn cannot(why: impl Into<String>) -> Made {
 pub fn unread(e: &std::io::Error) -> Made {
     // The reasons speak of an item, „položka“.
     cannot(format!("Soubor nelze přečíst: {}.", crate::app::io_reason(e).replace("používá ji", "používá ho")))
+}
+
+/// The same as a sentence, for those who read in another process (pdf.rs, player.rs). Whose fault it
+/// is gets decided here: the file is not damaged when its drive or another program is in the way.
+pub fn reason(path: &Path, e: &std::io::Error) -> String {
+    match unread(e).content {
+        _ if fsys::hung(path) => NO_DRIVE.into(),
+        _ if e.kind() == std::io::ErrorKind::NotFound => GONE.into(),
+        Content::Cannot(why) => why,
+        _ => String::new(),
+    }
+}
+
+/// Nothing came for too long: `why`, unless the drive does not answer.
+pub fn silent(path: &Path, why: &'static str) -> &'static str {
+    if fsys::hung(path) { NO_DRIVE } else { why }
 }
 
 /// WM_APP_PREVIEW in the hub: to the preview it is for.
@@ -1286,16 +1369,17 @@ pub fn watch() -> bool {
     let (late, mut busy) = READERS.with(|r| r.borrow().as_ref().map_or((Vec::new(), false), |p| (p.give_up(crate::pool::LIMIT), !p.idle())));
     each(|p| {
         let was = std::mem::discriminant(&p.content);
-        if let Some(j) = late.iter().find(|j| j.id == p.id && j.generation == p.generation) {
-            p.made(if fsys::hung(&j.path) { cannot(NO_DRIVE) } else { Content::Stuck.into() });
+        if late.iter().any(|j| j.id == p.id && j.generation == p.generation) {
+            p.silence();
         }
-        if p.pages.as_ref().is_some_and(Pages::stuck) {
-            p.made(if fsys::hung(&p.path) { cannot(NO_DRIVE) } else { Content::Stuck.into() });
+        if p.pages.take_if(|g| g.stuck()).is_some() {
+            p.silence();
         }
         let drawing = p.pages.as_ref().is_some_and(Pages::at_work);
-        busy |= drawing;
+        busy |= drawing || p.pages.as_ref().is_some_and(Pages::waits);
         busy |= p.tick();
         busy |= p.player.as_mut().is_some_and(Player::tick);
+        busy |= p.docs.rest(matches!(p.way, Some(Way::Office | Way::Filter)));
         drawing || was != std::mem::discriminant(&p.content)
     });
     // Handlers left behind by a closed preview while they were at work.
@@ -1469,7 +1553,7 @@ pub(crate) mod tests {
 
     pub fn job(path: PathBuf) -> Job {
         let entry = crate::app::tests::test_entry(&path.file_name().unwrap().to_string_lossy());
-        Job { id: 1, generation: 1, path, entry, max_px: 2560, hidden: false, newest: Arc::new(AtomicU64::new(1)), way: Way::Text }
+        Job { id: 1, generation: 1, path, entry, max_px: 2560, hidden: false, newest: Arc::new(AtomicU64::new(1)), docs: Default::default(), way: Way::Text }
     }
 
     /// What the same preview shows after `j`; None: it is closed.
@@ -1482,6 +1566,13 @@ pub(crate) mod tests {
     fn pieces(m: Made) -> Vec<(Look, String)> {
         let Content::Flow(d) = m.content else { panic!("not a text") };
         d.pieces.into_iter().map(|p| if let Piece::Text(p) = p { (p.look, p.text) } else { panic!() }).collect()
+    }
+
+    /// Without an answer the preview would say that it is reading for ever.
+    #[test]
+    fn a_reader_that_panics_has_an_answer() {
+        assert!(matches!(safely(|| panic!("for a test")).content, Content::Cannot(why) if why == FAILED));
+        assert!(matches!(safely(|| cannot(BUSY)).content, Content::Cannot(why) if why == BUSY));
     }
 
     #[test]
@@ -1594,10 +1685,34 @@ pub(crate) mod tests {
         let mut p = quick("není tu.pdf", 9);
         p.start();
         assert!(p.pages.is_none() && p.why() == Some(GONE) && p.missing.is_some());
+        // An empty file is known from the list, a link to one is not.
+        for (attrs, why) in [(0x20, EMPTY), (0x420 | crate::overlay::LINK, GONE)] {
+            let mut p = quick("není tu.pdf", 0);
+            p.entry.as_mut().unwrap().attrs = attrs;
+            p.start();
+            assert_eq!(p.why(), Some(why));
+        }
         // Only the password would help: the handler does not get its turn.
         (p.left, p.pages) = (vec![Way::Handler], Some(Pages::open(job("není tu.pdf".into()), true).0));
         p.accept(Arrived { id: p.id, generation: p.generation, what: What::Page(crate::pdf::Answer::locked()) });
         assert!(p.left.is_empty() && p.why().is_some_and(|w| w.contains("heslem")));
+    }
+
+    /// The reading of a document may go on for a while when it is only passed over.
+    #[test]
+    fn a_drive_that_is_removed_ends_what_is_read_from_it() {
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        (p.path, p.entry) = (PathBuf::from(r"Q:\a.docx"), Some(entry("a.docx", 9)));
+        p.renew();
+        let j = p.job(Way::Office).unwrap();
+        p.leave("R:\\");
+        assert!(j.wanted());
+        p.leave("Q:\\");
+        assert!(j.over() && p.job(Way::Office).is_none());
+        // What is shown after that is read again.
+        (p.path, p.entry) = (PathBuf::from(r"R:\a.docx"), Some(entry("a.docx", 9)));
+        p.renew();
+        assert!(p.job(Way::Office).unwrap().wanted() && !j.over());
     }
 
     #[test]
@@ -1697,6 +1812,69 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The file is on the drive its folder leads to, and that one waits for it.
+    #[test]
+    fn a_drive_that_is_removed_gets_back_what_was_read_through_a_link() {
+        let d = crate::links::tests::Dir::new("away");
+        let link = d.0.join("jinam");
+        crate::links::tests::junction(&link, r"N:\nic");
+        assert!(crate::links::leaves(&link));
+        let file = link.join("a.mp3");
+        let held = hold(&file, None).unwrap();
+        let mut p = quick("a.mp3", 9);
+        p.path = file;
+        assert!(!released(r"N:\", Duration::ZERO) && released(r"M:\", Duration::ZERO));
+        drop(held);
+        assert!(released(r"N:\", Duration::ZERO));
+        p.leave(r"M:\");
+        assert!(p.entry.is_some());
+        p.leave(r"N:\");
+        assert!(p.entry.is_none());
+    }
+
+    /// As a file looks that OneDrive has only online.
+    pub fn offline(p: &Path) {
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+        unsafe { SetFileAttributesW(&windows::core::HSTRING::from(p.as_os_str()), FILE_ATTRIBUTE_OFFLINE).unwrap() };
+    }
+
+    /// Whoever reads a file, the same thing in its way is said in the same words.
+    #[test]
+    fn one_reason_has_one_sentence() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let d = crate::links::tests::Dir::new("why");
+        let readers = ["a.docx", "a.doc", "a.zip", "a.pdf", "a.txt", "a.png"];
+        let shown = |dir: &Path, name: &str| {
+            let mut p = Preview::new(HWND::default(), false, 2560);
+            p.show(&dir.join(name), &Entry { attrs: 0x20, ..entry(name, 5) });
+            p.why().unwrap_or(p.state()).to_string()
+        };
+        let all = |dir: &Path| readers.map(|n| shown(dir, n));
+        assert_eq!(all(&d.0), readers.map(|_| GONE));
+        // (The .doc begins as one: what does not is a web page with a wrong name, for all fm knows.)
+        readers.iter().for_each(|n| std::fs::write(d.0.join(n), if *n == "a.doc" { b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1nic" } else { &b"nic z toho"[..] }).unwrap());
+        assert_eq!(all(&d.0), ["Dokument nelze přečíst. Může být poškozený.", "Dokument nelze přečíst. Může být poškozený.", "Archiv nelze přečíst. Může být poškozený.", "Dokument nelze přečíst. Může být poškozený.", "text", BAD_PICTURE]);
+        let held = readers.map(|n| std::fs::OpenOptions::new().read(true).share_mode(0).open(d.0.join(n)).unwrap());
+        assert_eq!(all(&d.0), readers.map(|_| "Soubor nelze přečíst: používá ho jiný program."));
+        drop(held);
+        // Moved to the cloud since it was listed.
+        for n in ["a.docx", "a.doc", "a.zip", "a.pdf"] {
+            offline(&d.0.join(n));
+            assert_eq!(shown(&d.0, n), "cloud", "{n}");
+        }
+        // Its drive went silent: the same, whether that was known or a reader found out. No other way
+        // is tried, a handler of the type would only hang too.
+        fsys::pretend_dead(r"P:\");
+        assert_eq!(all(Path::new(r"P:\")), readers.map(|_| NO_DRIVE));
+        for c in [Content::Icon, Content::Stuck, Content::Internet, Content::Cannot("Něco jiného.".into())] {
+            let mut p = quick("a.docx", 5);
+            (p.path, p.left) = (r"P:\a.docx".into(), vec![Way::Handler]);
+            p.made(c.into());
+            assert_eq!((p.why(), p.left.len()), (Some(NO_DRIVE), 0));
+        }
+    }
+
     #[test]
     fn what_cannot_be_read_says_why() {
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -1741,6 +1919,53 @@ pub(crate) mod tests {
             p.no_thumbnail();
             assert_eq!((p.why(), p.state()), (reason, reason.unwrap_or("icon")), "{name}");
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Neither a folder nor a file behind a link to a server is read for being selected. And the
+    /// size of a link says nothing of the file.
+    #[test]
+    fn a_link_is_not_the_file_it_leads_to() {
+        use crate::links::{SERVER, tests::{Dir, NOWHERE, junction}};
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let d = Dir::new("preview");
+        let shows = |name: &str, is_dir| {
+            let mut p = Preview::new(HWND::default(), false, 2560);
+            p.show(&d.0.join(name), &Entry { is_dir, attrs: 0x420 | crate::overlay::LINK, ..entry(name, 0) });
+            p.state().to_string()
+        };
+        for (name, is_dir) in [("složka", true), ("a.txt", false), ("a.png", false), ("a.mp4", false), ("a.pdf", false), ("a.zip", false), ("a.docx", false)] {
+            junction(&d.0.join(name), NOWHERE);
+            assert_eq!(shows(name, is_dir), SERVER, "{name}");
+        }
+        std::fs::write(d.0.join("b.txt"), "text").unwrap();
+        std::fs::write(d.0.join("c.txt"), "").unwrap();
+        assert_eq!([shows("b.txt", false), shows("c.txt", false)], ["text", EMPTY]);
+    }
+
+    /// The list of what is in a folder is read again once that may have changed, and not because its
+    /// size was counted.
+    #[test]
+    fn a_folder_that_changed_is_read_again() {
+        let d = std::env::temp_dir().join(format!("fm-again-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("složka")).unwrap();
+        let mut p = Preview::new(HWND::default(), false, 2560);
+        let mut again = |hidden: bool, name: &str, e: Entry| {
+            let was = p.stamp();
+            p.hidden = hidden;
+            p.show(&d.join(name), &e);
+            p.stamp() > was
+        };
+        let dir = Entry { is_dir: true, modified: 5, attrs: 0x10, ..entry("složka", 0) };
+        assert!(again(false, "složka", dir.clone()) && !again(false, "složka", dir.clone()));
+        let sized = Entry { size: 9, sized: true, ..dir };
+        assert!(!again(false, "složka", sized.clone()), "only its size is known now");
+        let newer = Entry { modified: 6, ..sized };
+        assert!(again(false, "složka", newer.clone()), "something was added");
+        assert!(again(true, "složka", newer.clone()) && !again(true, "složka", newer), "hidden items are shown");
+        let file = Entry { modified: 5, attrs: 0x20, ..entry("a.txt", 4) };
+        assert!(again(true, "a.txt", file.clone()) && !again(false, "a.txt", file.clone()), "a file has none");
+        assert!(again(false, "a.txt", Entry { size: 5, ..file }));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

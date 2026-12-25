@@ -1,9 +1,8 @@
 //! Word, Excel, PowerPoint and OpenDocument read by fm itself, where no preview handler does it:
 //! the words and how they are arranged, not how they look. All of it is safe Rust with hard
-//! limits, for it runs in fm's own process on files from anywhere. Nothing outside the package is
-//! ever followed: no linked picture, no address.
+//! limits, and it runs in a process of its own (host.rs), for the files are from anywhere. Nothing
+//! outside the package is ever followed: no linked picture, no address.
 use crate::flow::{Doc, Look, Para, Piece, Row, Style, Table};
-use crate::preview::{Content, Job, Made, cannot, unread};
 use crate::xml::Xml;
 use crate::zip::{Bad, Zip};
 use std::cell::Cell;
@@ -11,47 +10,42 @@ use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::time::{Duration, Instant};
 
+mod host;
 mod odf;
 mod sheet;
 mod slides;
+pub mod wire;
 mod word;
 
+pub use host::{BROKEN, Desk, NONE, PASSWORD, READ, answer, child, old_type, read};
+#[cfg(test)]
+pub use host::paragraphs;
+
 pub const LOCKED: &str = "Dokument je chráněný heslem. Otevřete ho v jeho programu.";
-pub const DAMAGED: &str = "Dokument je poškozený nebo neúplný, náhled nelze zobrazit.";
+pub const DAMAGED: &str = "Dokument nelze přečíst. Může být poškozený.";
 pub const NO_TEXT: &str = "V dokumentu není žádný text.";
 pub const SIMPLE: &str = "zjednodušený náhled";
 pub const MORE: &str = "Náhled tu končí, dokument pokračuje.";
 
-/// Two threads read for all windows: what is there after this time is shown.
-const TIME: Duration = Duration::from_secs(3);
+/// What is there after this time is shown.
+const TIME: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 3 });
 /// One part of the package, unpacked.
 const PART: usize = 8 << 20;
-pub const PIECES: usize = 3000;
+const PIECES: usize = 3000;
 const TEXT: usize = 512 << 10;
+/// So much text is laid out as a whole.
+const STRETCH: usize = 4000;
 /// Tables in tables, lists, frames in frames: each level is a call in a call, so the text of deeper
 /// ones is read as if they were not there.
 const DEEP: usize = 8;
 /// Columns of a table; [`Row::right`] has a bit for each.
 const COLUMNS: usize = 63;
 
-pub fn read(j: &Job) -> Made {
-    let doc = std::fs::File::open(&j.path).map_err(|e| Bad::Unread(e).into()).and_then(|f| document(f, &Stop::new(&|| j.wanted(), TIME)));
-    match doc {
-        Ok(doc) => Made { content: Content::Flow(doc), note: SIMPLE.into() },
-        Err(Fail::Zip(Bad::Unread(e))) => unread(&e),
-        Err(Fail::Zip(Bad::Damaged)) => cannot(DAMAGED),
-        Err(Fail::Zip(Bad::Locked)) => cannot(LOCKED),
-        Err(Fail::Old) => crate::contents::old_text(j),
-        Err(Fail::Empty) => cannot(NO_TEXT),
-        Err(Fail::Late) => Content::Stuck.into(),
-    }
-}
-
 #[derive(Debug)]
 enum Fail {
     Zip(Bad),
-    /// An old document under a new name.
-    Old,
+    /// Windows has no filter for the old type.
+    Unknown,
     Empty,
     /// The time was up before there was anything to show.
     Late,
@@ -92,25 +86,21 @@ impl<'a> Stop<'a> {
     fn took(&self, pieces: usize, text: usize) {
         self.pieces.set(self.pieces.get() + pieces);
         self.text.set(self.text.get().saturating_add(text));
+        // One text that is larger than all that is shown was cut ([`Line::push`]), and nothing may
+        // follow it that would be asked for.
+        if text > TEXT {
+            self.more.set(true);
+        }
     }
 }
 
 /// The package, whatever its file is called: a renamed document is read as what it is.
-fn document(mut file: impl Read + Seek, stop: &Stop) -> Result<Doc, Fail> {
-    let mut head = Vec::new();
-    file.by_ref().take(8).read_to_end(&mut head)?;
-    if head.starts_with(OLD) {
-        return Err(match old_kind(&mut file) {
-            Some("") => Bad::Locked.into(),
-            Some(_) => Fail::Old,
-            None => Bad::Damaged.into(),
-        });
-    }
+fn document(file: impl Read + Seek, stop: &Stop) -> Result<Doc, Fail> {
     let mut pack = Pack { zip: Zip::open(file)?, stop };
     if pack.aside(Some("META-INF/manifest.xml")).contains("encryption-data") {
         return Err(Bad::Locked.into());
     }
-    let mut doc = if pack.zip.has("content.xml") {
+    let doc = if pack.zip.has("content.xml") {
         odf::read(&mut pack)?
     } else {
         let main = pack.links("")?.into_iter().find(|l| l.is("officeDocument")).ok_or(Bad::Damaged)?.target;
@@ -133,6 +123,11 @@ fn document(mut file: impl Read + Seek, stop: &Stop) -> Result<Doc, Fail> {
         stop.more.set(stop.more.get() || cut);
         doc
     };
+    ended(doc, stop)
+}
+
+/// The document as far as it was read, and whether it goes on.
+fn ended(mut doc: Doc, stop: &Stop) -> Result<Doc, Fail> {
     if doc.pieces.len() > PIECES {
         doc.pieces.truncate(PIECES);
         stop.more.set(true);
@@ -151,7 +146,7 @@ const OLD: &[u8] = &[0xD0, 0xCF, 0x11, 0xE0];
 
 /// What is in a file of the old format, by the names in its directory: the extension of an old
 /// document, "" for a new one with a password, which Office puts into such a file.
-pub fn old_kind(mut file: impl Read + Seek) -> Option<&'static str> {
+fn old_kind(mut file: impl Read + Seek) -> Option<&'static str> {
     const KINDS: [(&str, &str); 5] = [("EncryptedPackage", ""), ("WordDocument", "doc"), ("Workbook", "xls"), ("Book", "xls"), ("PowerPoint Document", "ppt")];
     let mut at = |place: u64, n: usize| {
         let mut b = vec![0; n];
@@ -253,6 +248,8 @@ struct Line {
 impl Line {
     fn push(&mut self, s: &str, bold: bool, italic: bool) {
         let from = self.text.len();
+        // A little more than a whole document may have, so that `Stop` ends it with this paragraph.
+        let s = &s[..s.floor_char_boundary((TEXT + 4).saturating_sub(from))];
         self.text.push_str(if from == 0 { s.trim_start() } else { s });
         for style in [bold.then_some(Style::Bold), italic.then_some(Style::Italic)].into_iter().flatten() {
             // Word cuts a sentence into many runs.
@@ -272,6 +269,7 @@ impl Line {
 
     /// `head`: the depth of a heading, from 1. Its letters are heavy already.
     fn para(mut self, head: Option<u8>, mark: String, level: usize) -> Para {
+        let mark = short(mark);
         self.text.truncate(self.text.trim_end().len());
         let end = self.text.len();
         self.spans.retain_mut(|s| {
@@ -289,6 +287,15 @@ impl Line {
     }
 }
 
+/// What the file writes once and many others name: a format, the mark of a list. Office has none
+/// that is longer, and a copy of it is made for each of them.
+fn short(mut s: String) -> String {
+    if let Some((i, _)) = s.char_indices().nth(255) {
+        s.truncate(i);
+    }
+    s
+}
+
 /// Puts the mark of a list item in front of its text.
 fn into_text(p: &mut Para) {
     if p.mark.is_empty() {
@@ -300,12 +307,12 @@ fn into_text(p: &mut Para) {
 }
 
 /// Adds a paragraph, in stretches short enough to be laid out whole.
-pub fn put(out: &mut Vec<Piece>, mut p: Para) {
-    const MAX: usize = 4000;
-    while p.text.len() > MAX {
-        let mut at = (0..=MAX).rev().find(|&i| p.text.is_char_boundary(i)).unwrap_or(0);
-        at = p.text[..at].rfind(char::is_whitespace).filter(|&i| i > MAX / 2).unwrap_or(at);
-        let mut rest = Para { text: p.text.split_off(at), mark: String::new(), ..p.clone() };
+fn put(out: &mut Vec<Piece>, mut p: Para) {
+    while p.text.len() > STRETCH {
+        let mut at = (0..=STRETCH).rev().find(|&i| p.text.is_char_boundary(i)).unwrap_or(0);
+        at = p.text[..at].rfind(char::is_whitespace).filter(|&i| i > STRETCH / 2).unwrap_or(at);
+        // The rest may begin with a word of the other direction.
+        let mut rest = Para { rtl: Some(p.from_right()), text: p.text.split_off(at), mark: String::new(), ..p.clone() };
         rest.spans = p.spans.iter().filter(|s| s.0.end > at).map(|s| (s.0.start.max(at) - at..s.0.end - at, s.1)).collect();
         p.spans.retain(|s| s.0.start < at);
         p.spans.iter_mut().for_each(|s| s.0.end = s.0.end.min(at));
@@ -325,6 +332,8 @@ pub fn put(out: &mut Vec<Piece>, mut p: Para) {
 struct Grid {
     widths: Vec<f32>,
     rows: Vec<Cells>,
+    /// Its first column is at the right.
+    rtl: bool,
 }
 
 #[derive(Default)]
@@ -371,15 +380,48 @@ impl Grid {
         let mean = if have == 0 { 1.0 } else { sum / have as f32 };
         // A column with words is never so narrow that each letter would stand alone.
         let words = |k: usize| self.rows.iter().any(|r| r.cells.get(k).is_some_and(|c| !c.is_empty()));
-        let widths = self.widths.iter().enumerate().map(|(k, &w)| if known(w) { w.min(1e6).max(if words(k) { mean / 4.0 } else { mean / 40.0 }) } else { mean }).collect();
+        let mut widths: Vec<f32> = self.widths.iter().enumerate().map(|(k, &w)| if known(w) { w.min(1e6).max(if words(k) { mean / 4.0 } else { mean / 40.0 }) } else { mean }).collect();
+        if self.rtl {
+            widths.reverse();
+        }
         tables.push(Table { widths, fit: true });
         let table = (tables.len() - 1).min(u16::MAX as usize) as u16;
-        out.extend(self.rows.into_iter().map(|r| {
-            let mut cells: Vec<Para> = r.cells.into_iter().zip(&r.over).map(|(c, &over)| Para { over: over as u8, ..flat(c) }).collect();
-            cells.resize(n, Para::default());
-            Piece::Row(Row { table, cells, head: r.head, right: r.right })
-        }));
+        for mut r in self.rows {
+            // A cell is laid out whole too: a long one goes on in further rows.
+            let mut rows = vec![vec![Para::default(); n]];
+            for (k, cell) in r.cells.into_iter().enumerate() {
+                let (mut parts, p) = (Vec::new(), flat(cell));
+                if p.text.len() > STRETCH && p.rtl.is_none() && p.from_right() {
+                    // `put` says so by `rtl` in what follows, and then the right is where lines begin.
+                    r.right &= !(1 << k);
+                }
+                put(&mut parts, p);
+                rows.resize(rows.len().max(parts.len()), vec![Para::default(); n]);
+                for (row, part) in rows.iter_mut().zip(parts) {
+                    if let Piece::Text(p) = part {
+                        row[k] = p;
+                    }
+                }
+            }
+            for mut cells in rows {
+                cells.iter_mut().zip(&r.over).for_each(|(c, &over)| c.over = over as u8);
+                let row = Row { table, cells, head: r.head, right: r.right };
+                out.push(Piece::Row(if self.rtl { mirrored(row) } else { row }));
+            }
+        }
     }
+}
+
+/// The row of a table that begins at the right. A cell that reaches over others starts where they end.
+fn mirrored(r: Row) -> Row {
+    let n = r.cells.len();
+    let mut m = Row { cells: vec![Para::default(); n], right: 0, ..r };
+    for (k, p) in r.cells.into_iter().enumerate().filter(|c| !c.1.text.is_empty()) {
+        let at = n - 1 - (k + p.over as usize).min(n - 1);
+        m.right |= (r.right >> k & 1) << at;
+        m.cells[at] = p;
+    }
+    m
 }
 
 /// What stands in one cell as one paragraph.
@@ -392,6 +434,9 @@ fn flat(cell: Vec<Piece>) -> Para {
             all.text.push_str(gap);
         }
         let at = all.text.len();
+        if at == 0 {
+            all.rtl = p.rtl;
+        }
         if matches!(p.look, Look::H1 | Look::H2 | Look::H3) {
             p.spans = vec![(0..p.text.len(), Style::Bold)];
         }
@@ -436,8 +481,9 @@ impl Level {
 }
 
 /// The number, or the mark, of the next item on `level`. `count` are the numbers reached so far.
-fn number(levels: &[Level], count: &mut [Option<i64>; 9], level: usize) -> String {
-    let Some(l) = levels.get(level) else { return String::new() };
+fn number<L: std::borrow::Borrow<Level>>(levels: &[L], count: &mut [Option<i64>; 9], level: usize) -> String {
+    let get = |k: usize| -> Option<&Level> { Some(levels.get(k)?.borrow()) };
+    let Some(l) = get(level) else { return String::new() };
     let level = level.min(8);
     count[level] = Some(count[level].map_or(l.start, |n| n.saturating_add(1)));
     count[level + 1..].fill(None);
@@ -455,7 +501,7 @@ fn number(levels: &[Level], count: &mut [Option<i64>; 9], level: usize) -> Strin
         };
         rest = &after[1..];
         // A level above that has had no item yet counts as begun.
-        let Some(of) = levels.get(k) else { continue };
+        let Some(of) = get(k) else { continue };
         out += &in_format(*count[k].get_or_insert(of.start), if l.plain { "" } else { &of.format });
     }
     out + rest

@@ -3,7 +3,7 @@ use crate::fileicons::{Own, category, own_at};
 use crate::flow::{Doc, Line, Look, Para, Piece};
 use crate::fsys::{self, Entry};
 use crate::helper::{Borrowed, Child, Refused};
-use crate::preview::{Content, Job, Made, cannot, unread};
+use crate::preview::{Content, FAILED, Job, Made, WRITTEN, cannot, unread};
 use crate::search::thousands;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_void};
@@ -28,7 +28,7 @@ pub fn folder(j: &Job) -> Made {
 
 /// The pane has room for the counts only, and what is wrong with a folder is said when it opens.
 fn inside(dir: &Path, hidden: bool, pane: bool) -> Made {
-    let mut list = match fsys::list_guarded(dir, hidden) {
+    let mut list = match fsys::list_guarded(dir, hidden, false) {
         Ok(v) => v,
         Err(_) if pane => return Content::Icon.into(),
         Err(e) => return cannot(crate::app::describe_io(&e)),
@@ -94,14 +94,15 @@ const UNPACKED: &str = "Velikost se zjistí až po rozbalení.";
 /// may write nowhere and gets the one file open.
 pub fn archive(j: &Job) -> Made {
     let start = Instant::now();
-    let Ok(mut child) = Child::start("--list-archive", Some(MEMORY)) else { return refused(Why::Unable) };
+    // (With the last name, which may go past it.)
+    let Ok(mut child) = Child::start("--list-archive", Some(MEMORY), (BYTES + (1 << 20)) as u32) else { return cannot(FAILED) };
     // The size and date of now: those of the list may be from the index.
     let lent = std::fs::symlink_metadata(&j.path).map_err(Refused::from).and_then(|m| child.lend(&j.path, m.file_size(), m.last_write_time()));
     let lent = match lent {
         Ok(l) => l,
         Err(Refused::Online) => return Content::Cloud.into(),
         Err(Refused::Unread(e)) => return unread(&e),
-        Err(Refused::Changed) => return unread(&std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION.0 as i32)),
+        Err(Refused::Changed) => return cannot(WRITTEN),
         Err(Refused::Ended) => return refused(Why::Broken),
     };
     // Only of these is a file without any names in it whole. Else a damaged one would look like an
@@ -324,7 +325,7 @@ pub fn serve() -> i32 {
 }
 
 /// Gives up the right to write anywhere the user can: the integrity of a page in a browser.
-fn lower() -> windows::core::Result<()> {
+pub fn lower() -> windows::core::Result<()> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT | TOKEN_QUERY, &mut token)?;
@@ -483,7 +484,8 @@ impl Lib {
                     return Ok(vec![SINGLE]);
                 }
             }
-            return Err(a.why(false));
+            // Out of time the first read fails, whatever is in the file.
+            return if Instant::now() >= until { Ok(vec![PART]) } else { Err(a.why(false)) };
         }
         let mut out = vec![0];
         for n in 0.. {
@@ -544,26 +546,37 @@ impl Drop for Reader<'_> {
     }
 }
 
-/// A name as text: no longer than a path can be, and nothing in it that moves the cursor.
+/// A name as text: no longer than a path can be, and nothing in it that moves the cursor or turns
+/// the reading around („a<RLO>fdp.exe“ would look like „aexe.pdf“).
 fn readable(name: PCWSTR) -> String {
     if name.is_null() {
         return "\u{FFFD}".into();
     }
     let w = unsafe { name.as_wide() };
     let w = &w[..w.len().min(32767)];
-    utf8_in_oem(w).unwrap_or_else(|| String::from_utf16_lossy(w)).replace(|c: char| c.is_control(), "\u{FFFD}")
+    utf8_in(CP_OEMCP, w).unwrap_or_else(|| String::from_utf16_lossy(w)).replace(|c: char| c.is_control() || turns(c), "\u{FFFD}")
+}
+
+/// Not seen itself, it orders the letters around it from right to left or back.
+pub fn turns(c: char) -> bool {
+    matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// macOS and Linux write UTF-8 into a ZIP and do not say so: read by the old page, each letter with
-/// an accent is two signs. Back in that page the bytes tell.
-fn utf8_in_oem(w: &[u16]) -> Option<String> {
-    if w.iter().all(|&c| c < 0x80) {
+/// an accent is two signs. Back in that page the bytes tell. A few letters with an accent may be
+/// valid UTF-8 by chance („ěž“ of the Czech page is one letter of Arabic): they stay, for UTF-8 gives
+/// signs that are no letters, or in other scripts long rows of them. (A row of Greek or Cyrillic
+/// letters is a word of such a page.)
+fn utf8_in(page: u32, w: &[u16]) -> Option<String> {
+    let name = String::from_utf16_lossy(w);
+    let mut words = name.split(|c: char| c.is_ascii());
+    if words.all(|w| (w.chars().count() < 4 || w.chars().all(|c| c >= '\u{370}')) && w.chars().all(char::is_alphabetic)) {
         return None;
     }
     unsafe {
         let mut lossy = BOOL(0);
         let mut b = vec![0; w.len() * 2];
-        let n = WideCharToMultiByte(CP_OEMCP, WC_NO_BEST_FIT_CHARS, w, Some(&mut b), PCSTR::null(), Some(&mut lossy));
+        let n = WideCharToMultiByte(page, WC_NO_BEST_FIT_CHARS, w, Some(&mut b), PCSTR::null(), Some(&mut lossy));
         b.truncate(n.max(0) as usize);
         String::from_utf8(b).ok().filter(|s| !lossy.as_bool() && !s.is_empty())
     }
@@ -729,7 +742,7 @@ mod tests {
     #[test]
     fn names_are_read_by_their_page_and_shown_as_they_are() {
         let d = dir("names");
-        let names: [(&[u8], u16); 9] = [
+        let names: [(&[u8], u16); 12] = [
             // é in every page of the command line in Europe, then UTF-8 that says so and does not.
             (b"\x82.txt", 0),
             ("Příloha č. 1 😀.txt".as_bytes(), 0x800),
@@ -740,15 +753,57 @@ mod tests {
             (b"/abs//z", 0),
             (b"a\x01b\x1B\n", 0),
             (b"plain.txt", 0),
+            // Two letters with a hook that are a letter of Arabic in UTF-8.
+            ("Soutěž.txt".as_bytes(), 0x800),
+            // What turns the reading around makes a picture of a program.
+            ("a\u{202E}fdp.exe".as_bytes(), 0x800),
+            ("b\u{2067}\u{61C}c".as_bytes(), 0x800),
         ];
         let b = list(&d, "a.zip", &zip(&names)).unwrap();
         let (v, _, note) = rows(shown(&b, "a.zip", false));
         let mut v: Vec<&str> = v.iter().map(|l| l.split_once('|').unwrap().0).collect();
         v.sort();
-        let mut want = vec!["é.txt", "Příloha č. 1 😀.txt", "Žluťoučký kůň.txt", "C:", "  x", "..", "  x", "  ..", "    y", "abs", "  z", "a\u{FFFD}b\u{FFFD}\u{FFFD}", "plain.txt"];
+        let mut want = vec!["é.txt", "Příloha č. 1 😀.txt", "Žluťoučký kůň.txt", "C:", "  x", "..", "  x", "  ..", "    y", "abs", "  z", "a\u{FFFD}b\u{FFFD}\u{FFFD}", "plain.txt", "Soutěž.txt", "a\u{FFFD}fdp.exe", "b\u{FFFD}\u{FFFD}c"];
         want.sort();
         assert_eq!(v, want);
-        assert!(note.starts_with("4 složky, 9 souborů, po rozbalení "), "{note}");
+        assert!(note.starts_with("4 složky, 12 souborů, po rozbalení "), "{note}");
+    }
+
+    /// By the page a Czech Windows has; [`readable`] asks this one for its own.
+    #[test]
+    fn letters_of_the_old_page_are_not_taken_for_utf_8() {
+        let read = |name: &str| utf8_in(852, &name.encode_utf16().collect::<Vec<_>>());
+        for kept in ["Soutěž", "děčko", "Ďábelská věž, běž", "oběť", "šíč", "plain", "příliš žluťoučký kůň"] {
+            assert_eq!(read(kept), None, "{kept}");
+        }
+        // What the page makes of UTF-8: signs of a frame, or whole words of nothing but letters with marks.
+        let page = |s: &str| {
+            let b: Vec<u8> = s.bytes().collect();
+            let mut w = vec![0; b.len()];
+            let n = unsafe { MultiByteToWideChar(852, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), &b, Some(&mut w)) };
+            String::from_utf16_lossy(&w[..n as usize])
+        };
+        for name in ["Žluťoučký kůň", "é", "Soutěž", "Souteˇz\u{30C}", "Привет", "你好", "Ελλάδα"] {
+            assert_eq!(read(&page(name)).as_deref(), Some(name), "{}", page(name));
+        }
+    }
+
+    /// Where the page is Cyrillic each word is a long row of letters, some of them valid UTF-8 by
+    /// chance. What UTF-8 of any other script but Chinese looks like there has signs of a frame.
+    #[test]
+    fn words_of_a_cyrillic_page_are_not_taken_for_utf_8() {
+        let read = |name: &str| utf8_in(866, &name.encode_utf16().collect::<Vec<_>>());
+        for kept in ["фонтан.jpg", "самсон", "сапсан", "шалфей", "Привет, мир"] {
+            assert_eq!(read(kept), None, "{kept}");
+        }
+        for name in ["Привет", "Žluťoučký kůň", "é"] {
+            let b: Vec<u8> = name.bytes().collect();
+            let mut w = vec![0; b.len()];
+            let n = unsafe { MultiByteToWideChar(866, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), &b, Some(&mut w)) };
+            assert_eq!(read(&String::from_utf16_lossy(&w[..n as usize])).as_deref(), Some(name));
+        }
+        // The American page has some Greek letters among the Latin ones: „πüéπüäπüå“.
+        assert_eq!(utf8_in(437, &"πüéπüäπüå".encode_utf16().collect::<Vec<_>>()).as_deref(), Some("あいう"));
     }
 
     #[test]
@@ -807,6 +862,21 @@ mod tests {
         start.extend(crc(&index).to_le_bytes());
         let b = [&b"7z\xBC\xAF\x27\x1C\0\x04"[..], &crc(&start).to_le_bytes(), &start, &[7; 16], &index].concat();
         assert_eq!(list(&d, "a.7z", &b), Err(Why::Names));
+        // Two that 7-Zip 26.02 made of složka/č.txt and b.txt: with the names encrypted, and without.
+        let hex = |s: &str| s.as_bytes().chunks(2).map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap()).collect::<Vec<u8>>();
+        let names = hex(
+            "377abcaf271c0004e6a623fa90000000000000003d00000000000000e2ae0c94433a4a2a8ef4a6e582ba2f0c949f03b811c299e1ef48514e552e81dbbf8ab928dbcb58f3392a51821af09498c5d6c16a\
+            a18e17d0635a9007e0e3b1ac59e4f3d34b6e61d596e80ca3c5437b19e4e899833e5ca842fea7a526c9e63c567d72e787a9f1f0d2fe5a581b145781f8fc7727db4553a3d3f5aacf9e99e0dede6fcb750b\
+            552885859a9dbbc2c07c2a902e26d2501706100109808000070b0100022406f1070112530f51cad3d505d18906ce98be4c8561304223030101055d0010000001000c7680960a015d2993140000",
+        );
+        assert_eq!(list(&d, "b.7z", &names), Err(Why::Names));
+        let content = hex(
+            "377abcaf271c000466c7039185000000000000002100000000000000799f5b8c270402680dd07e7b95b938d06d3ab1e70000813307ae0fcef2b20c07b0c3daf75f458a98484af7d4a053e9636d0f63c0\
+            a8969e78e4cc65fce948a046ff3931e84f5904a5cdeca7f2c54c47af4234ef3861c0b64264c19d3abfd8798bba38fd84672d6349ff6dc9cb860bbaad1124f4717a1ab7cccc3beb4f0f1288dc4769c554\
+            5c64fa060017061001097500070b01000123030101055d001000000c80960a015e733b0b0000",
+        );
+        let (v, _, note) = rows(shown(&list(&d, "c.7z", &content).unwrap(), "", false));
+        assert_eq!((v.len(), note.as_str()), (3, "1 složka, 2 soubory, po rozbalení 7 bajtů"), "{v:?}");
     }
 
     /// tar.exe is built on the same library, so what it packs is what it reads.
@@ -875,8 +945,7 @@ mod tests {
         let b = read(&p, false, later()).unwrap();
         assert_eq!((b[0], b.len()), (PART, 1 + ENTRIES * 14));
         // No time at all: nothing to show and nothing wrong with the archive.
-        let b = read(&p, false, Instant::now());
-        assert!(b == Ok(vec![PART]) || b == Err(Why::Broken), "{b:?}");
+        assert_eq!([false, true].map(|single| read(&p, single, Instant::now())), [Ok(vec![PART]), Ok(vec![PART])]);
         assert!(matches!(shown(&[PART], "", false).content, Content::Stuck));
     }
 }

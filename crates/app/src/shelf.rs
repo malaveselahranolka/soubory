@@ -11,7 +11,7 @@ use crate::app::{App, Focus, Hit, Loc};
 use crate::panes;
 use crate::shell::items_text;
 use crate::shell::ops::{Fact, Report, key, same};
-use crate::tags::{at, binned};
+use crate::tags::{at, binned, doubtful_bin, real_bin};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
@@ -19,6 +19,7 @@ use std::{
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering::SeqCst},
+    time::Duration,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -127,6 +128,21 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     a.parent().map(key) == b.parent().map(key)
 }
 
+/// How long the UI thread waits for a disk. (The machine that runs the tests may be busy for minutes.)
+const ANSWER: Duration = Duration::from_millis(if cfg!(test) { 60_000 } else { 300 });
+
+/// Which bins are Windows' own. A copy of one, in the backup of an old disk, is a folder like any
+/// other. Each is asked for once; where the disk does not answer it is what its name says.
+#[derive(Default)]
+struct Bins(HashMap<String, bool>);
+
+impl Bins {
+    fn have(&mut self, p: &Path) -> bool {
+        let Some(bin) = doubtful_bin(p) else { return binned(p) };
+        *self.0.entry(key(&bin)).or_insert_with(|| crate::fsys::hung(&bin) || crate::bg::within(ANSWER, move || real_bin(&bin)).unwrap_or(true))
+    }
+}
+
 impl Item {
     fn new(p: &Path) -> Item {
         Item { now: Place { on: true, at: Some(p.into()) }, home: p.into(), done: Vec::new(), undone: Vec::new() }
@@ -162,7 +178,7 @@ impl Item {
     /// leaves the item where it is, as not there. Else it goes where the file at its place is moved: into
     /// the bin, and with a move from the shelf (`leaves`), it leaves, and out of the bin it comes back when
     /// it returns to its folder. False: it is gone for good.
-    fn follow(&mut self, op: u64, back: Option<bool>, ways: &Ways, leaves: bool) -> bool {
+    fn follow(&mut self, op: u64, back: Option<bool>, ways: &Ways, leaves: bool, bins: &mut Bins) -> bool {
         let mut i = 0;
         while let Some(here) = self.now.at.clone() {
             let Some(j) = ways.next(&here, i) else { return true };
@@ -185,10 +201,10 @@ impl Item {
                 // not there; but one that undo takes away because fm had made it leaves.
                 (None, None) if self.now.on && (leaves || back == Some(true)) => false,
                 (None, None) => continue,
-                (None, Some(to)) if self.now.on => !leaves && !binned(to),
+                (None, Some(to)) if self.now.on => !leaves && !bins.have(to),
                 // It may have got another name, the old one being taken. (Of what moved, not of the item
                 // somewhere inside.)
-                (None, Some(to)) => binned(from) && self.home.ancestors().nth(tail.components().count()).is_some_and(|home| same_folder(to, home)),
+                (None, Some(to)) => bins.have(from) && self.home.ancestors().nth(tail.components().count()).is_some_and(|home| same_folder(to, home)),
             };
             self.put_down(op, back, Place { on, at: w.to.map(|to| at(to, tail)) }, false);
         }
@@ -225,8 +241,8 @@ impl Shelf {
     /// What operation number `op` did, or its undo (`back`: true) or redo (false). `restored`: what Windows
     /// took out of the bin (from, to), `gone`: what was deleted for good, which no facts say.
     fn follow(&mut self, op: u64, back: Option<bool>, facts: &[Fact], restored: &[(PathBuf, PathBuf)], gone: &[PathBuf]) {
-        let (ways, leaving) = (Ways::of(facts, restored, gone), std::mem::take(&mut self.leaving));
-        self.items.retain_mut(|i| i.follow(op, back, &ways, i.now.on && i.is_at(&leaving)));
+        let (ways, leaving, mut bins) = (Ways::of(facts, restored, gone), std::mem::take(&mut self.leaving), Bins::default());
+        self.items.retain_mut(|i| i.follow(op, back, &ways, i.now.on && i.is_at(&leaving), &mut bins));
         self.settle();
     }
 
@@ -485,9 +501,9 @@ pub fn lay_out(app: &mut App) {
 }
 
 /// What the shelf takes: a file or a folder at a path. No drive, nothing in the Bin, in an archive
-/// or on a phone.
+/// or on a phone. This is asked while files are dragged, so where only the disk knows [`add`] asks it.
 fn fits(p: &Path) -> bool {
-    p.is_absolute() && p.parent().is_some() && !binned(p)
+    p.is_absolute() && p.parent().is_some() && (!binned(p) || doubtful_bin(p).is_some())
 }
 
 /// Whether any of these can be put on the shelf.
@@ -517,6 +533,8 @@ pub fn add(app: &mut App, mut paths: Vec<PathBuf>, asked: usize) {
         let real = crate::bg::within(crate::shell::DRAG_WAIT, move || given.iter().map(|p| crate::shell::long_form(p)).collect());
         paths = real.unwrap_or(paths);
     }
+    let mut bins = Bins::default();
+    paths.retain(|p| !bins.have(p));
     let (n, not) = (paths.len(), asked - paths.len());
     if n == 0 {
         return app.fail("Na poličku lze dát jen soubory a složky na disku.");
@@ -603,7 +621,7 @@ fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool) {
 
 /// An operation on these things of the shelf's begins. Its end goes into what is returned: what was
 /// moved leaves the shelf (`follow` comes right after it).
-fn at_work(paths: Vec<PathBuf>, moving: bool) -> impl FnOnce(Option<&mut App>, &Report) + Send + use<> {
+pub(crate) fn at_work(paths: Vec<PathBuf>, moving: bool) -> impl FnOnce(Option<&mut App>, &Report) + Send + use<> {
     let run = RUNNING.with(Arc::clone);
     move |app, _| {
         drop(run);

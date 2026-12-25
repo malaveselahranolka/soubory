@@ -1025,7 +1025,7 @@ impl App {
                             fsys::list_place(hwnd, id, wait, move || fsys::entries_kept(paths))
                         }
                         Loc::Duplicates(_) | Loc::Home => fsys::ListOutcome::Ready(Ok(Vec::new())),
-                        _ => fsys::list_dir_timed(&p, show_hidden, hwnd, id, wait, move || armed.wait()),
+                        _ => fsys::list_dir_timed(&p, show_hidden, hwnd, id, wait, true, move || armed.wait()),
                     };
                     match out {
                         fsys::ListOutcome::Ready(res) => {
@@ -1392,7 +1392,7 @@ impl App {
             self.invalidate();
             return;
         }
-        crate::player::stop();
+        crate::player::stop(self.hwnd);
         let at = panes::card(&self.tabs, self.cur).end;
         self.cur = panes::insert(self, at, vec![new]);
         self.reload(None);
@@ -1406,8 +1406,22 @@ impl App {
             return;
         }
         crate::tabs::closing(self, i);
-        panes::remove(self, i);
-        self.after_tab_switch();
+        self.take_tab(i);
+    }
+
+    /// Takes the card of tab `i` out of a window that keeps others. When it is not the open one,
+    /// that goes on as it is, with what plays in it.
+    pub fn take_tab(&mut self, i: usize) -> Vec<Tab> {
+        let open = panes::start(&self.tabs, i) == panes::start(&self.tabs, self.cur);
+        let gone = panes::remove(self, i);
+        if open {
+            self.after_tab_switch();
+        } else {
+            crate::session::touch();
+            self.relayout();
+            self.invalidate();
+        }
+        gone
     }
 
     /// The card of tab `i` opens, in the half that was used last.
@@ -1424,7 +1438,7 @@ impl App {
     }
 
     pub fn after_tab_switch(&mut self) {
-        crate::player::stop();
+        crate::player::stop(self.hwnd);
         self.bring_up();
         crate::win::sync_search_field(self);
         self.relayout();
@@ -2039,7 +2053,7 @@ pub fn waiting_text(t: &Tab) -> (&'static str, &'static str) {
         return ("Načítání…", if far { SLOW } else { "" });
     };
     let waited = t.since.map_or(Duration::ZERO, |s| s.elapsed()).max(if t.waiting { fsys::stuck_for(p) } else { Duration::ZERO });
-    waiting_for(waited, fsys::is_remote(p))
+    waiting_for(waited, crate::links::remote(p))
 }
 
 pub fn waiting_for(waited: Duration, remote: bool) -> (&'static str, &'static str) {
@@ -2066,6 +2080,7 @@ pub fn describe_io(e: &std::io::Error) -> String {
         Some(21) => "Zařízení není připravené.".into(),
         Some(53) | Some(67) => "Síťové umístění není dostupné.".into(),
         Some(crate::placebar::LOCKED) => "Jednotku zamkl nástroj BitLocker.".into(),
+        Some(crate::links::UNOPENED) => crate::links::SERVER.into(),
         Some(86) | Some(1326) | Some(1327) | Some(1331) => "Server vyžaduje jméno a heslo.".into(),
         Some(1460) => "Jednotka neodpovídá. Odpojte ji a zkuste ji připojit znovu.".into(),
         Some(code) => format!("Složku nelze otevřít: {}.", crate::shell::ops::reason(windows::core::HRESULT::from_win32(code as u32))),

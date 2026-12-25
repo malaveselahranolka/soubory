@@ -584,6 +584,16 @@ fn what_an_undo_brings_back_is_selected() {
     b.select(&["c.txt"]);
     b.undo();
     assert_eq!(picked(&b), ["c.txt"]);
+    // It took so long that something else was selected meanwhile: the next key is meant for that. What
+    // came back is in the list all the same.
+    b.app.go(crate::app::Loc::Folder(b.root.clone()));
+    b.select(&["b.txt"]);
+    let late = b.w("late.txt", "l");
+    let r = Report { facts: vec![Fact::Moved(b.p("cil/late.txt"), late)], ..Default::default() };
+    crate::undo::select_back(Some(&mut b.app), &r, Instant::now().checked_sub(SOON).unwrap());
+    assert_eq!((picked(&b), b.app.tab().entries.iter().any(|e| e.name == "late.txt")), (vec!["b.txt".to_string()], true));
+    crate::undo::select_back(Some(&mut b.app), &r, Instant::now());
+    assert_eq!(picked(&b), ["late.txt"]);
 }
 
 /// A deleted folder may be opened by its path. What is renamed or moved in it is no deleted item of
