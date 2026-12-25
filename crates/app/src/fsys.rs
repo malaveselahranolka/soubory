@@ -1441,12 +1441,12 @@ where
                 id,
                 tracker: tracker_owned,
             };
-            // Links may lead to another drive: that one is read, step by step.
-            let mut free = true;
-            let end = links::follow(&dir_owned, |k| {
+            // The links are read first, each on the drive it is on, and may lead to another one.
+            let mut free = root_key(&dir_owned).is_none_or(|k| guard.move_to(&k, hung_after));
+            let end = if free { links::follow(&dir_owned, |k| {
                 free = guard.move_to(k, hung_after);
                 free
-            });
+            }) } else { None };
             if free && end.is_none_or(|k| guard.move_to(&k, hung_after)) {
                 lister(&dir_owned, show_hidden)
             } else {
@@ -1604,8 +1604,8 @@ fn post_listed(hwnd: usize, listed: DirListed) {
     }
 }
 
-/// True when the drive or share that `p` is read from ([`links::key`]) has a probe or folder listing running for at least 3 s, or its
-/// drive stalled and then failed (DEAD).
+/// True when the drive or share that `p` is read from ([`links::key`]) has a probe or folder listing
+/// running for at least 3 s, or the drive stalled and then failed (DEAD).
 pub fn hung(p: &Path) -> bool {
     links::key(p).is_some_and(|k| silent(&k))
 }
@@ -2283,6 +2283,11 @@ mod tests {
         open.send(()).unwrap();
         assert!(rx.recv_timeout(LONG).unwrap());
         assert!(!tracker.has_active(r"O:\") && !tracker.has_active(&here));
+        // Nor the other way round: the drive the link itself is on hangs, and O: is not to blame.
+        tracker.map.lock().unwrap().insert(here.clone(), vec![(0, Instant::now().checked_sub(HUNG_AFTER).unwrap())]);
+        let third = list_dir_timed_with(&tracker, &there, false, LONG, HUNG_AFTER, |_, _| Ok(Vec::new()), |_| {});
+        assert!(matches!(third, ListOutcome::Ready(Err(e)) if e.raw_os_error() == Some(1460)));
+        assert!(!tracker.has_active(r"O:\"));
 
         // The same for a list of items from everywhere.
         dir_tracker().map.lock().unwrap().insert(r"O:\".into(), vec![(0, Instant::now().checked_sub(HUNG_AFTER).unwrap())]);
