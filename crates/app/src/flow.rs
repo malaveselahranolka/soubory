@@ -1194,6 +1194,15 @@ mod tests {
         assert!(r.cells[0].spans.iter().all(|s| s.0.start < s.0.end && s.0.end <= WHOLE) && r.cells[0].spans.len() == WHOLE / 8 + 1);
     }
 
+    /// What this thread had of the processor: other programs do not count.
+    fn worked() -> std::time::Duration {
+        use windows::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentThread, GetThreadTimes}};
+        let mut t = [FILETIME::default(); 4];
+        let [made, ended, kernel, user] = &mut t;
+        unsafe { GetThreadTimes(GetCurrentThread(), made, ended, kernel, user).unwrap() };
+        std::time::Duration::from_nanos(t[2..].iter().map(|t| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64).sum::<u64>() * 100)
+    }
+
     /// Whatever a reader or a helper process gives: the window's thread takes it in and paints it at
     /// two widths, at both ends, in a time that grows no faster than the document.
     #[test]
@@ -1220,7 +1229,7 @@ mod tests {
             ("a long name, number and mark", of(vec![Piece::File(Line { icon: Own::Folder(None), name: long.clone(), size: long.clone(), level: 0 }), Piece::Text(Para { mark: long.clone(), level: 1, ..cell("a") })])),
         ];
         for (name, doc) in docs {
-            let start = std::time::Instant::now();
+            let start = worked();
             let mut f = Flow::default();
             f.set(doc);
             // No text is long, and nothing is left out without a word about it.
@@ -1247,8 +1256,10 @@ mod tests {
                 s.draw(&mut f, w, 500.0);
                 f.links_shown();
             }
-            eprintln!("{name}: {:?}", start.elapsed());
-            assert!(start.elapsed() < std::time::Duration::from_secs(300), "{name}: {:?}", start.elapsed());
+            let took = worked() - start;
+            eprintln!("{name}: {took:?}");
+            // Under half a second; with one walk through all pieces for each of them, minutes.
+            assert!(took.as_secs() < 30, "{name}: {took:?}");
         }
     }
 
