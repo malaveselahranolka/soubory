@@ -148,6 +148,11 @@ impl Child {
         self.proc.end();
     }
 
+    /// Known without asking it: its output ends with it.
+    pub fn ended(&self) -> bool {
+        self.proc.state().ended
+    }
+
     pub fn id(&self) -> u32 {
         unsafe { GetProcessId(self.proc.handle()) }
     }

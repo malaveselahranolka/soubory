@@ -137,10 +137,7 @@ impl Desk {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        // Not cut short for a file nobody waits for any more: with an arrow key held down there would
-        // never be a process.
-        let works = |c: &mut Child| c.ask("ready", START, || !j.over()).is_ok();
-        if !k.child.as_mut().is_some_and(works) {
+        if k.child.as_ref().is_none_or(Child::ended) {
             // Before the new one: never two at a time.
             k.child = None;
             let start = Instant::now();
@@ -148,7 +145,9 @@ impl Desk {
                 log(&format!("does not start: {e}"));
                 cannot(FAILED)
             })?;
-            if !works(&mut child) {
+            // Not cut short for a file nobody waits for any more: with an arrow key held down there
+            // would never be a process.
+            if child.ask("ready", START, || !j.over()).is_err() {
                 if j.over() {
                     return Err(Content::Stuck.into());
                 }
