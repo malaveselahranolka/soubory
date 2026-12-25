@@ -496,7 +496,8 @@ impl App {
                 crate::resize::click(self, code)
             }
             Hit::Merge(code) => {
-                self.eat_dblclk = true;
+                // Quick clicks on the other buttons each move the row.
+                self.eat_dblclk = matches!(code, crate::actions::merge::C_CANCEL | crate::actions::merge::C_OK);
                 crate::actions::merge::click(self, code)
             }
             Hit::Settings(code) => crate::settings::click(self, code),
@@ -689,7 +690,8 @@ impl App {
         }
         self.kb = true;
         crate::win::slow_off();
-        if vk == VK_ESCAPE && crate::progress::view::close(self) {
+        if vk == VK_ESCAPE && (crate::progress::view::close(self) || self.status_note.take_if(|n| n.kept).is_some()) {
+            self.invalidate();
             return true;
         }
         if crate::focus::key(self, vk, ctrl, shift, alt) {

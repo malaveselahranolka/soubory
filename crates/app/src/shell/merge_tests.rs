@@ -247,21 +247,17 @@ fn files_that_are_only_online_are_asked_about() {
 fn a_silent_drive() {
     let mut b = bench("merge-silent");
     opened(&mut b, &["a.pdf", "d.pdf", "f.pdf"]);
-    let now = std::time::Instant::now();
-    // One with a password was heard of as well.
-    let m = b.app.merge.as_mut().unwrap();
-    (m.rows[1].is, m.heard) = (Is::Loading, now.checked_sub(merge::PATIENCE).unwrap());
-    merge::load(&mut b.app);
-    let m = b.app.merge.as_ref().unwrap();
-    assert!(m.rows[1].is == Is::Out("zabezpečené") && m.heard >= now);
-    // (Heard in the future: this machine may be busy for longer than the patience lasts.)
-    for (heard, breaks, says) in [(now + 100 * merge::PATIENCE, 5, "12 stránek"), (now.checked_sub(merge::PATIENCE).unwrap(), usize::MAX, "nejde přečíst")] {
+    // One that was silent to the end is not waited for again, until something was read from it: also a file
+    // with a password.
+    let drive = crate::links::key(&b.root).unwrap();
+    for (row, silent, breaks, says, after) in [(0, false, 2, "1 z 3, a.pdf, 12 stránek", false), (0, true, 1, "1 z 3, a.pdf, 12 stránek", false), (0, true, usize::MAX, "1 z 3, a.pdf, nejde přečíst", true), (1, true, 0, "2 z 3, d.pdf, zabezpečené", false)] {
         let m = b.app.merge.as_mut().unwrap();
-        (m.rows[0].is, m.heard) = (Is::Loading, heard);
+        m.rows[row].is = Is::Loading;
+        m.silent = silent.then(|| drive.clone()).into_iter().collect();
         fsys::HANGS.set(breaks);
         merge::load(&mut b.app);
         fsys::HANGS.set(0);
-        assert_eq!(said(&b)[0], format!("1 z 3, a.pdf, {says}"));
+        assert_eq!((said(&b)[row].as_str(), !b.app.merge.as_ref().unwrap().silent.is_empty()), (says, after));
     }
     press(&mut b, &[(VK_ESCAPE, false)]);
     let far = PathBuf::from(r"V:\");
@@ -382,17 +378,22 @@ fn a_download_is_part_of_the_progress() {
     use windows::Win32::Storage::FileSystem::*;
     let mut b = bench("merge-download");
     let p = b.p("b.bmp");
-    let mark = |a: FILE_FLAGS_AND_ATTRIBUTES| {
-        let w = fsys::wide(&p.to_string_lossy());
-        unsafe { SetFileAttributesW(windows::core::PCWSTR(w.as_ptr()), a) }.unwrap();
-    };
+    let w = fsys::wide(&p.to_string_lossy());
+    let mark = move |a: FILE_FLAGS_AND_ATTRIBUTES| unsafe { SetFileAttributesW(windows::core::PCWSTR(w.as_ptr()), a) }.unwrap();
     let steps = [false, true].map(|far| {
         mark(if far { FILE_ATTRIBUTE_OFFLINE } else { FILE_ATTRIBUTE_NORMAL });
         b.select(&["b.bmp"]);
         ANSWER.set(far.then_some(("1 soubor je jen v cloudu. Stáhnout ho a pokračovat?", true)));
         let (tx, rx) = std::sync::mpsc::channel();
-        crate::progress::hook_next(move |_| drop(tx.send(())));
+        let mark = mark.clone();
+        // (The download takes the mark away.)
+        crate::progress::hook_next(move |_| {
+            mark(FILE_ATTRIBUTE_NORMAL);
+            tx.send(()).unwrap();
+        });
         run_command(&mut b.app, C_TO_PDF);
+        assert!(b.p("b.pdf").exists() && b.note().is_empty());
+        std::fs::remove_file(b.p("b.pdf")).unwrap();
         rx.iter().count()
     });
     assert_eq!(steps[1], steps[0] + 1);

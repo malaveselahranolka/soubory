@@ -1026,6 +1026,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Batch, UIA_NamePropertyId) => VARIANT::from("Hromadné přejmenování"),
             (Kind::Resize, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Resize, UIA_NamePropertyId) => VARIANT::from(app.resize.as_ref().map(|r| r.title()).unwrap_or_default().as_str()),
+            (Kind::Merge, UIA_HelpTextPropertyId) => VARIANT::from(app.merge.as_ref().map(|m| m.line()).unwrap_or_default().as_str()),
             (Kind::Resize, UIA_HelpTextPropertyId) => VARIANT::from(app.resize.as_ref().map(|r| r.line()).unwrap_or_default().as_str()),
             (Kind::Merge, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Merge, UIA_NamePropertyId) => VARIANT::from(app.merge.as_ref().map(|m| m.title()).unwrap_or_default().as_str()),

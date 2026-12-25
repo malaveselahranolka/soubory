@@ -123,6 +123,9 @@ pub struct Note {
     pub kept: bool,
 }
 
+/// The longest time that a timer takes: weeks.
+const KEPT: u32 = i32::MAX as u32;
+
 /// A place in a tab's history, as it was left.
 #[derive(Clone)]
 pub struct Step {
@@ -1675,6 +1678,11 @@ impl App {
         self.show_note(s, true, 9000);
     }
 
+    /// Something is not as the user may think, and nobody will say it again.
+    pub fn keep(&mut self, s: &str) {
+        self.show_note(s, true, KEPT);
+    }
+
     /// Asked by everything that changes the selected files: true, with the reason on screen, where
     /// the place only shows them.
     pub fn refuses(&mut self) -> bool {
@@ -1684,7 +1692,7 @@ impl App {
     }
 
     fn show_note(&mut self, s: &str, bad: bool, ms: u32) {
-        self.status_note = (!s.is_empty()).then(|| Note { text: s.to_string(), bad, at: Instant::now(), kept: false });
+        self.status_note = (!s.is_empty()).then(|| Note { text: s.to_string(), bad, at: Instant::now(), kept: ms == KEPT });
         crate::win::arm_note_timer(self, ms);
         self.invalidate();
     }
