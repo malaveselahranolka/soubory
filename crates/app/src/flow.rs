@@ -305,7 +305,8 @@ impl Flow {
         self.least = doc.tables.iter().map(|t| vec![0.0; if t.fit { t.widths.len() } else { 0 }]).collect();
         for p in &doc.pieces {
             let Piece::Row(r) = p else { continue };
-            for (c, least) in r.cells.iter().zip(self.least.get_mut(r.table as usize).into_iter().flatten()) {
+            // (A cell over several columns says nothing about one of them.)
+            for (c, least) in r.cells.iter().zip(self.least.get_mut(r.table as usize).into_iter().flatten()).filter(|c| c.0.over == 0) {
                 // Wide letters of 13 px. A very long word may break: it would leave nothing to the others.
                 let word = c.text.split_whitespace().map(|w| w.chars().count()).max().unwrap_or(0).min(20);
                 *least = least.max(word as f32 * 7.2 + 2.0 * CELL.0);
@@ -1105,6 +1106,11 @@ mod tests {
         }
         // On one line instead of three; more columns than there are count as the rest of them.
         assert!(heights[0] > heights[1] + 20.0, "{heights:?}");
+        // Its long word does not widen the column it starts in.
+        let mut f = Flow::default();
+        let rows = [vec![cell("Nejneobhospodařovávatelnějšími", 1), cell("", 0)], vec![cell("a", 0), cell("b", 0)]];
+        f.set(Doc { pieces: rows.map(|cells| Piece::Row(Row { cells, ..Default::default() })).to_vec(), tables: vec![Table { widths: vec![1.0, 1.0], fit: true }], ..Default::default() });
+        assert!(f.least[0][0] == f.least[0][1], "{:?}", f.least);
     }
 
     #[test]
