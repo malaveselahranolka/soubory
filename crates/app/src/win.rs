@@ -185,6 +185,7 @@ const EDIT_PATH: usize = 102;
 const EDIT_BATCH_A: usize = 103;
 const EDIT_BATCH_B: usize = 104;
 const EDIT_PALETTE: usize = 105;
+const EDIT_SIDE: usize = 106;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditKind {
@@ -194,6 +195,8 @@ enum EditKind {
     BatchA,
     BatchB,
     Palette,
+    /// The resize sheet's number.
+    Side,
 }
 
 struct Edit {
@@ -1640,6 +1643,13 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             }
             batch_fields(app);
             app.invalidate();
+        } else if let Some(side) = step.strip_prefix("resize:") {
+            // resize:SIDE opens the sheet on the selection and types the number.
+            crate::resize::open(app);
+            if let Some((h, _)) = edit_of(app.hwnd, EditKind::Side).filter(|_| !side.is_empty()) {
+                let w = wide(side);
+                let _ = unsafe { SetWindowTextW(h, PCWSTR(w.as_ptr())) };
+            }
         } else if crate::devlist::step(app, step, &mut log) || crate::tree::dev(app, step, &mut log) {
         } else if step == "longest" {
             let (ms, msg) = longest.replace((0, 0));
@@ -2754,6 +2764,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         app.invalidate();
                     }
                 }
+                if id == EDIT_SIDE && code == EN_CHANGE {
+                    if let Some((h, _)) = edit_of(app.hwnd, EditKind::Side) {
+                        crate::resize::typed(app, edit_text(h));
+                    }
+                }
                 if id == EDIT_PALETTE && code == EN_CHANGE {
                     if let Some((h, _)) = edit_of(app.hwnd, EditKind::Palette) {
                         let t = edit_text(h);
@@ -2899,7 +2914,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::uia::forget(hwnd);
                 crate::droptarget::revoke(hwnd);
                 stop_watch(hwnd);
-                for k in [EditKind::Search, EditKind::Rename, EditKind::Path, EditKind::Palette, EditKind::BatchA, EditKind::BatchB] {
+                for k in [EditKind::Search, EditKind::Rename, EditKind::Path, EditKind::Palette, EditKind::BatchA, EditKind::BatchB, EditKind::Side] {
                     destroy_edit(hwnd, k);
                 }
                 crate::search::forget(hwnd);

@@ -1073,7 +1073,7 @@ fn refused(tag: &str, command: impl Fn(&mut App)) {
         }
     }
     assert_eq!(b.tree(), before);
-    assert_eq!((crate::undo::next(true), b.app.batch.is_none()), (None, true));
+    assert_eq!((crate::undo::next(true), b.app.batch.is_none(), b.app.resize.is_none()), (None, true, true));
 }
 
 #[test]
@@ -1096,6 +1096,13 @@ fn door_verbs_of_windows() {
 fn door_rename() {
     // What a field already open does at its end: win/edits.rs.
     refused("door-rename", crate::win::begin_rename);
+}
+
+#[test]
+fn door_pictures() {
+    for c in C_TURN_RIGHT..=C_TO_PNG {
+        refused(&format!("door-picture-{c}"), |app| run_command(app, c));
+    }
 }
 
 #[test]
@@ -1314,12 +1321,15 @@ fn door_item_menu() {
     let out = |v: &[&str]| changes.iter().filter(|c| v.contains(c)).count();
     // Files, files with a drive, a phone with a drive. "Kopírovat" of a drive is refused there.
     for (files, paths) in [(true, true), (false, true), (false, false)] {
-        let v = menus::own_verbs(files, true, paths);
+        let v = menus::own_verbs(files, true, paths, false);
         assert_eq!((out(v), v.contains(&"copy")), (changes.len(), true));
         // fm's own rows need a path.
         assert_eq!(["properties", "copyaspath"].map(|s| v.contains(&s)), [paths; 2]);
     }
-    assert_eq!([(true, true), (false, true)].map(|(files, paths)| out(menus::own_verbs(files, false, paths))), [4, 0]);
+    assert_eq!([(true, true), (false, true)].map(|(files, paths)| out(menus::own_verbs(files, false, paths, false))), [4, 0]);
+    // Pictures: turning is fm's own (actions.rs), Windows' shortcut stays.
+    let v = menus::own_verbs(true, false, true, true);
+    assert_eq!((out(v), v.contains(&"rotate90"), v.contains(&"rotate270"), v.contains(&"link")), (6, true, true, false));
     let (mut b, places) = doors_bench("door-menu");
     let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
     let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];
@@ -1356,7 +1366,7 @@ fn doors_of_the_home_page() {
     crate::panes::open(&mut b.app, Loc::Folder(dst));
     let before = b.tree();
     type Door = fn(&mut App);
-    let doors: [(&str, Door); 14] = [
+    let doors: [(&str, Door); 19] = [
         ("Delete", |a| assert!(a.key(VK_DELETE, false, false, false))),
         ("Shift+Delete", |a| assert!(a.key(VK_DELETE, false, true, false))),
         ("Ctrl+X", |a| assert!(a.key(VK_X, true, false, false))),
@@ -1369,6 +1379,11 @@ fn doors_of_the_home_page() {
         ("the menu's shortcut", |a| assert!(own_verb(a, "link", &a.tab().selected_paths()))),
         ("turn left", |a| assert!(own_verb(a, "rotate270", &a.tab().selected_paths()))),
         ("turn right", |a| assert!(own_verb(a, "rotate90", &a.tab().selected_paths()))),
+        ("picture right", |a| run_command(a, C_TURN_RIGHT)),
+        ("picture left", |a| run_command(a, C_TURN_LEFT)),
+        ("picture size", |a| run_command(a, C_RESIZE)),
+        ("picture JPG", |a| run_command(a, C_TO_JPG)),
+        ("picture PNG", |a| run_command(a, C_TO_PNG)),
         ("cut", |a| verb_on_selection(a, "cut")),
         ("Ctrl+D", |a| assert!(a.key(VK_D, true, false, false))),
     ];
@@ -1389,7 +1404,7 @@ fn doors_of_the_home_page() {
         verb_on_selection(&mut b.app, "copy");
         assert_eq!(b.note(), if picked.contains(&"Data (Q:)") { "Tyto položky nejsou soubory na disku." } else { "" }, "{picked:?}");
         assert_eq!(crate::shellns::selected_files(&b.app).is_some(), !picked.contains(&"Data (Q:)"), "{picked:?}");
-        assert_eq!((b.tree(), crate::undo::next(true), b.app.batch.is_none(), crate::win::renaming(&b.app)), (before.clone(), None, true, false), "{picked:?}");
+        assert_eq!((b.tree(), crate::undo::next(true), b.app.batch.is_none() && b.app.resize.is_none(), crate::win::renaming(&b.app)), (before.clone(), None, true, false), "{picked:?}");
     }
 }
 

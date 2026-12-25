@@ -74,6 +74,9 @@ pub enum Fact {
     DirGone(PathBuf),
     /// In the bin as this very `$R…` file.
     Recycled(PathBuf, PathBuf),
+    /// A picture turned in its file, to the right by so many quarters: its size and time since then,
+    /// and the time before.
+    Turned { path: PathBuf, quarters: u8, stamp: (u64, std::time::SystemTime), before: std::time::SystemTime },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -114,6 +114,8 @@ pub enum What {
     Gone(HashSet<String>),
     /// It is done; whether they are still there.
     Back(HashMap<String, bool>),
+    /// It has turned these pictures.
+    Changed(HashSet<PathBuf>),
     /// „Prostý text“ was switched.
     Plain,
     /// The user has set how loud it plays.
@@ -600,7 +602,7 @@ impl Preview {
             What::Made(m) => return self.made(m),
             What::Page(a) => self.pages.as_mut().map(|p| p.accept(a)),
             What::Player(e) => self.player.as_mut().map(|p| p.accept(e)),
-            What::Gone(_) | What::Back(_) | What::Plain | What::Loudness => None,
+            What::Gone(_) | What::Back(_) | What::Changed(_) | What::Plain | What::Loudness => None,
         };
         if matches!(step, Some(Step::Last(_))) {
             self.left.clear();
@@ -645,6 +647,13 @@ impl Preview {
             }
         }
         was
+    }
+
+    /// The file is another one now, whatever its row says.
+    fn anew(&mut self) -> bool {
+        self.reset();
+        self.start();
+        true
     }
 
     /// Something else is about to be shown: worth a moment, instead of blinking.
@@ -1256,6 +1265,14 @@ fn send(a: Arrived) {
     }
 }
 
+/// fm has turned these pictures. Their rows may still have the old times, where nothing watches them
+/// (results of a search), so whoever shows one of them reads it once more.
+pub fn changed(paths: &HashSet<&Path>) {
+    if !paths.is_empty() {
+        send(Arrived { id: 0, generation: 0, what: What::Changed(paths.iter().map(|p| p.to_path_buf()).collect()) });
+    }
+}
+
 fn read(j: &Job) -> Made {
     safely(|| read_one(j))
 }
@@ -1339,6 +1356,7 @@ pub fn arrived(l: LPARAM) {
     match &a.what {
         What::Gone(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some() && p.gone()),
         What::Back(paths) => return each(|p| hold::part_of(&p.path, |k| paths.get(k)).is_some_and(|&there| p.back(there))),
+        What::Changed(paths) => return each(|p| paths.contains(&p.path) && p.anew()),
         What::Plain => return each(Preview::reread),
         What::Loudness => return crate::player::save_loudness(),
         _ => {}
@@ -1750,13 +1768,16 @@ pub(crate) mod tests {
     }
 
     /// Gives `p` what operations have to say (there is no hub: it waits in this thread's queue).
-    fn told(p: &mut Preview) -> bool {
+    pub fn told(p: &mut Preview) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW};
         let (mut m, mut any) = (MSG::default(), false);
         while unsafe { PeekMessageW(&mut m, None, WM_APP_PREVIEW, WM_APP_PREVIEW, PM_REMOVE) }.as_bool() {
             let a = *unsafe { Box::from_raw(m.lParam.0 as *mut Arrived) };
             if let What::Back(paths) = &a.what {
                 any |= hold::part_of(&p.path, |k| paths.get(k)).is_some_and(|&there| p.back(there));
+            }
+            if let What::Changed(paths) = &a.what {
+                any |= paths.contains(&p.path) && p.anew();
             }
         }
         any
