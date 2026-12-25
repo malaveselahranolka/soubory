@@ -1253,7 +1253,7 @@ fn door_selected_files() {
 fn door_item_menu() {
     // Windows' own rows come later and are taken out by their verbs: elsewhere these stay.
     assert!(menus::OWN_ITEM.ends_with(&["link", "rotate90", "rotate270"]));
-    assert!(menus::OWN_SHELL.ends_with(&["link"]), "with a drive among them");
+    assert!(menus::OWN_SHELL.ends_with(&["link", "cut", "copy", "delete", "rename"]), "with a drive among them");
     let (mut b, places) = doors_bench("door-menu");
     let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
     let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];

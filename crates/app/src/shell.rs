@@ -387,6 +387,7 @@ pub fn properties(app: &mut App) {
         app.fail(HUNG);
         return;
     }
+    note_left_out(app);
     match paths.len() {
         0 if app.tab().sel.count() > 0 => {
             // The Bin's row among what takes up space.
@@ -418,6 +419,13 @@ fn note_missing(app: &mut App, used: usize, asked: usize, away: Option<u32>) {
         app.fail(&why.map_or("Vybrané položky tu už nejsou.".into(), |w| format!("Vybrané položky nejde přečíst: {w}.")));
     } else if used < asked {
         app.fail(&format!("Použito {} z {asked}, ostatní {}.", ops::items(used), why.map_or("tu už nejsou".into(), |w| format!("nejde přečíst: {w}"))));
+    }
+}
+
+/// A phone selected with files does not go along with them.
+fn note_left_out(app: &mut App) {
+    if let Some(s) = crate::shellns::left_out(app) {
+        app.note(&s);
     }
 }
 
@@ -532,7 +540,7 @@ fn terminal(exe: &str, dir: &Path) -> std::process::Command {
 /// Tags live in one store for all windows: every window showing a tag place or grouped by tags
 /// lists again (background tabs do it when shown).
 pub fn can_tag(app: &App) -> bool {
-    app.tab().sel.count() > 0 && !matches!(app.tab().loc, crate::app::Loc::Shell { .. })
+    crate::shellns::selected_files(app).is_some()
 }
 
 /// The palette's tag commands, as the item menu's.
@@ -576,7 +584,10 @@ pub fn drag_out(app: &mut App, i: usize) {
     }
     let dobj = match crate::shellns::selection(app) {
         Some(crate::shellns::Sel::Ids(ids)) => crate::shellns::ui_object::<IDataObject>(app.hwnd, &ids),
-        Some(crate::shellns::Sel::Paths(p)) => files_to_drag(app, p),
+        Some(crate::shellns::Sel::Paths(p)) => {
+            note_left_out(app);
+            files_to_drag(app, p)
+        }
         None => None,
     };
     let shelf = app.tab().loc == Loc::Shelf;

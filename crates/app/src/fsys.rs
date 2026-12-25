@@ -54,6 +54,11 @@ pub(crate) fn root_key(p: &Path) -> Option<String> {
     }
 }
 
+/// `X:\`: a drive with a letter. (A share has no parent folder either.)
+pub fn is_letter(p: &Path) -> bool {
+    p.parent().is_none() && root_key(p).is_some_and(|k| !k.starts_with('\\'))
+}
+
 /// FM_FAKE_EXTERNAL=D: makes the drive look like one on a USB cable; "Vysunout" then only
 /// pretends (removal.rs).
 #[cfg(debug_assertions)]
@@ -254,6 +259,10 @@ impl Entry {
     /// Tells the item apart from the others of its list: its path, or its name in a folder.
     pub fn id(&self) -> &std::ffi::OsStr {
         self.full.as_deref().map_or(std::ffi::OsStr::new(&self.name), Path::as_os_str)
+    }
+    /// No path, only a shell ID (a phone, a file in a ZIP).
+    pub fn id_only(&self) -> bool {
+        self.full.is_none() && self.shell.is_some()
     }
     pub fn path_in(&self, dir: &Path) -> PathBuf {
         self.full.clone().unwrap_or_else(|| dir.join(&self.name))

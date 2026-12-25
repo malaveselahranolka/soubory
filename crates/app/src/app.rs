@@ -359,7 +359,7 @@ impl Tab {
         self.sel
             .indices()
             .into_iter()
-            .filter(|&i| !self.bin_row(i))
+            .filter(|&i| !self.bin_row(i) && !self.entries[i].id_only())
             .map(|i| self.path_of(i))
             .collect()
     }

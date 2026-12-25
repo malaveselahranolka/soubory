@@ -263,9 +263,12 @@ pub(super) const OWN_ITEM: &[&str] = &[
     "link", "rotate90", "rotate270",
 ];
 /// In "Tento počítač" and in a shell place (a phone, a ZIP) the shell says what its items can do.
-/// The first is fm's own only for what has a path ("Vlastnosti" of a drive), the last is left out
-/// only where the items are only shown.
-pub(super) const OWN_SHELL: &[&str] = &["properties", "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete", "link"];
+/// The first is fm's own only for what has a path ("Vlastnosti" of a drive), those from "link" on
+/// are left out only where the items are only shown: they change them, or are refused there.
+pub(super) const OWN_SHELL: &[&str] = &[
+    "properties", "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "undelete",
+    "link", "cut", "copy", "delete", "rename",
+];
 /// A folder's background.
 const OWN_FOLDER: &[&str] = &[
     "paste", "refresh", "properties", "view", "arrange", "groupby", "new", "opennewwindow", "opennewtab", "pintohome", "unpinfromhome",
@@ -411,7 +414,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         }
         tidy_separators(m);
         let flags = CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU | if shift { CMF_EXTENDEDVERBS } else { 0 };
-        let without = if files { &OWN_ITEM[..OWN_ITEM.len() - 3 * !shows as usize] } else { &OWN_SHELL[paths.is_empty() as usize..OWN_SHELL.len() - !shows as usize] };
+        let without = if files { &OWN_ITEM[..OWN_ITEM.len() - 3 * !shows as usize] } else { &OWN_SHELL[paths.is_empty() as usize..OWN_SHELL.len() - 5 * !shows as usize] };
         let slots = if hung {
             Vec::new()
         } else {
