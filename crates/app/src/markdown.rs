@@ -172,7 +172,7 @@ impl Reader {
                 let low = text.trim_start().to_ascii_lowercase();
                 // Without its end such a block takes the rest of the file with it. More likely somebody
                 // writes about the tag: it is shown as it stands there.
-                if [("<script", "</script"), ("<style", "</style"), ("<!--", "-->")].iter().any(|(tag, end)| low.starts_with(tag) && !low.contains(end)) {
+                if [("<script", "</script"), ("<style", "</style"), ("<!--", "-->"), ("<![cdata[", "]]>"), ("<!", ">")].iter().any(|(tag, end)| low.starts_with(tag) && !low.contains(end)) {
                     self.text(text.trim());
                 } else {
                     self.html(&text, true);
@@ -463,7 +463,9 @@ mod tests {
         // Markdown: shown as it is written.
         is("úvod\n\n<script> vloží skript.\n\n# Další\n\n- konec\n", &["Body |úvod", "Body |<script> vloží skript.\n\n# Další\n\n- konec"]);
         is("<STYLE>\na\n", &["Body |<STYLE>\na"]);
-        is("<!-- začíná komentář.\n\nkonec", &["Body |<!-- začíná komentář.\n\nkonec"]);
+        for all in ["<!-- začíná komentář.\n\nkonec", "<!DOCTYPE uvozuje stránku.\n\nkonec", "<![CDATA[ > a\n\nkonec", "<?php začíná kód."] {
+            is(all, &[&format!("Body |{all}")]);
+        }
         is("<script>\nlet a;\n</script>\n<!-- b -->\n\nkonec", &["Body |konec"]);
         // What began in it goes on behind it.
         is("a <script>dlouhý *b</script> žluťoučký kůň* c", &["Body |a  žluťoučký kůň c { žluťoučký kůň Italic}"]);
