@@ -1100,7 +1100,7 @@ fn door_rename() {
 
 #[test]
 fn door_pictures() {
-    for c in C_TURN_RIGHT..=C_TO_PNG {
+    for c in (C_TURN_RIGHT..=C_TO_PNG).chain([C_MERGE, C_TO_PDF]) {
         refused(&format!("door-picture-{c}"), |app| run_command(app, c));
     }
 }
@@ -1366,7 +1366,7 @@ fn doors_of_the_home_page() {
     crate::panes::open(&mut b.app, Loc::Folder(dst));
     let before = b.tree();
     type Door = fn(&mut App);
-    let doors: [(&str, Door); 19] = [
+    let doors: [(&str, Door); 21] = [
         ("Delete", |a| assert!(a.key(VK_DELETE, false, false, false))),
         ("Shift+Delete", |a| assert!(a.key(VK_DELETE, false, true, false))),
         ("Ctrl+X", |a| assert!(a.key(VK_X, true, false, false))),
@@ -1384,6 +1384,8 @@ fn doors_of_the_home_page() {
         ("picture size", |a| run_command(a, C_RESIZE)),
         ("picture JPG", |a| run_command(a, C_TO_JPG)),
         ("picture PNG", |a| run_command(a, C_TO_PNG)),
+        ("merge", |a| run_command(a, C_MERGE)),
+        ("picture PDF", |a| run_command(a, C_TO_PDF)),
         ("cut", |a| verb_on_selection(a, "cut")),
         ("Ctrl+D", |a| assert!(a.key(VK_D, true, false, false))),
     ];
@@ -1404,7 +1406,7 @@ fn doors_of_the_home_page() {
         verb_on_selection(&mut b.app, "copy");
         assert_eq!(b.note(), if picked.contains(&"Data (Q:)") { "Tyto položky nejsou soubory na disku." } else { "" }, "{picked:?}");
         assert_eq!(crate::shellns::selected_files(&b.app).is_some(), !picked.contains(&"Data (Q:)"), "{picked:?}");
-        assert_eq!((b.tree(), crate::undo::next(true), b.app.batch.is_none() && b.app.resize.is_none(), crate::win::renaming(&b.app)), (before.clone(), None, true, false), "{picked:?}");
+        assert_eq!((b.tree(), crate::undo::next(true), b.app.batch.is_none() && b.app.resize.is_none() && b.app.merge.is_none(), crate::win::renaming(&b.app)), (before.clone(), None, true, false), "{picked:?}");
     }
 }
 

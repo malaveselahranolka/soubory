@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{E_FAIL, HWND};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::core::HRESULT;
@@ -27,6 +27,8 @@ pub struct Merge {
     fetch: bool,
     /// Ends the reading once the sheet is gone; also tells this sheet from the next one.
     stop: Arc<AtomicBool>,
+    /// When a file was last read, for [`patient`].
+    heard: Instant,
 }
 
 pub struct Row {
@@ -183,7 +185,7 @@ pub fn open(app: &mut App) {
     // Closes an open rename or path field (their focus loss does it).
     crate::win::focus_window(app);
     let rows = items.into_iter().map(|(path, _)| Row { path, is: Is::Loading }).collect();
-    app.merge = Some(Merge { rows, picked: 0, scroll: 0.0, focus: Control::List, fetch, stop: Arc::default() });
+    app.merge = Some(Merge { rows, picked: 0, scroll: 0.0, focus: Control::List, fetch, stop: Arc::default(), heard: Instant::now() });
     app.invalidate();
     load(app);
 }
@@ -194,15 +196,25 @@ fn allowed(app: &App, items: &Files) -> Option<bool> {
     (far == 0 || ask(app, &far_question(far))).then_some(far > 0)
 }
 
+/// Waits for the drive of `p` while it does not answer: a busy one may only take a break, and a file must
+/// not stay out for that. Nothing was heard of it since `heard`.
+fn patient(p: &Path, heard: Instant, stopped: &dyn Fn() -> bool) {
+    const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
+    while crate::fsys::hung(p) && heard.elapsed() < PATIENCE && !stopped() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Reads the next row, and then the one after it: a large file is all in memory meanwhile.
-fn load(app: &mut App) {
+pub fn load(app: &mut App) {
     let Some(m) = &app.merge else { return };
     let Some(r) = m.rows.iter().find(|r| r.is == Is::Loading) else { return };
-    let (path, of, fetch, stop, mine) = (r.path.clone(), r.path.clone(), m.fetch, m.stop.clone(), m.stop.clone());
+    let (path, of, fetch, stop, mine, heard) = (r.path.clone(), r.path.clone(), m.fetch, m.stop.clone(), m.stop.clone(), m.heard);
     let read = move || {
         let stopped = || stop.load(Relaxed);
-        // One that does not answer must not hold up the rows from other drives.
+        // One that never answers must not hold up the rows from other drives.
         crate::fsys::ask_drive(&path);
+        patient(&path, heard, &stopped);
         if fetch {
             download(&path, &stopped);
         }
@@ -211,6 +223,9 @@ fn load(app: &mut App) {
     };
     crate::bg::run(app, read, move |app, seen| {
         let Some(m) = app.merge.as_mut().filter(|m| Arc::ptr_eq(&m.stop, &mine)) else { return };
+        if seen.is_ok() {
+            m.heard = Instant::now();
+        }
         // The user may have moved it.
         if let Some(r) = m.rows.iter_mut().find(|r| r.path == of) {
             r.is = match seen {
@@ -388,7 +403,7 @@ fn work(owner: HWND, job: &Job) -> (Report, Told) {
         }
         Err((_, Failed::Stopped)) => {
             // So many files read are no result: „Zastaveno.“ is all there is to say.
-            progress::step(0, job.items.len(), "");
+            progress::step(0, 0, "");
             (Report { cancelled: true, ..Default::default() }, Ok(Vec::new()))
         }
         Err((i, e)) => {
@@ -408,7 +423,15 @@ fn write(job: &Job, dir: &Path) -> Result<pdfmerge::Made, (usize, Failed)> {
     if ops::there(&dir.join("bez práv")) {
         return Err((job.items.len(), Failed::Target(5)));
     }
-    pdfmerge::write(&job.items, &dir.join(&job.name), &progress::step, &progress::stopped)
+    let step = |i: usize, all: usize, name: &str| {
+        progress::step(i, all, name);
+        #[cfg(test)]
+        if i == 1 && ops::there(&dir.join("dost")) {
+            progress::tests::cancel_mine();
+        }
+        patient(&job.items[i], Instant::now(), &progress::stopped);
+    };
+    pdfmerge::write(&job.items, &dir.join(&job.name), &step, &progress::stopped)
 }
 
 /// Why there is no new file.
@@ -590,5 +613,69 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         let font = if code == C_OK { Font::BodyStrong } else { Font::Body };
         c.text(name, at, font, if default { t.on_accent } else if can { t.ink } else { t.ink4 }, Align::Center);
         ring(c, on, at, r6);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job() -> Job {
+        Job { what: String::new(), title: String::new(), dir: r"C:\x".into(), name: "x.pdf".into(), items: vec![r"C:\x\a.pdf".into(), r"C:\x\b.pdf".into()], fetch: false }
+    }
+
+    #[test]
+    fn what_went_wrong_is_said() {
+        let bad = "nejde přečíst";
+        for (i, e, text) in [
+            (0, Failed::Unfit("zabezpečené", "Encrypt"), "PDF se nepodařilo vytvořit: „a.pdf“ – zabezpečené."),
+            // Whichever file it was that was too much.
+            (1, Failed::Unfit("příliš velké", "all files"), "PDF se nepodařilo vytvořit: soubory jsou dohromady příliš velké."),
+            (1, Failed::Target(112), "PDF se nepodařilo vytvořit: na disku není dost místa."),
+            (2, Failed::Target(39), "PDF se nepodařilo vytvořit: na disku není dost místa."),
+            (2, Failed::Target(5), "PDF se nepodařilo vytvořit: chybí oprávnění."),
+            (2, Failed::Unfit(bad, "the new file"), "PDF se nepodařilo vytvořit."),
+        ] {
+            assert_eq!(reason(&job(), i, e), text);
+        }
+    }
+
+    /// Later the next key is meant for something else, so the name does not open for it.
+    #[test]
+    fn what_took_long_is_only_told() {
+        let d = crate::swap::tests::Dir::new("merge-late");
+        let made = d.file("nový.pdf", b"");
+        d.file("starý.txt", b"");
+        let mut app = App::new(crate::app::Loc::Folder(d.0.clone()));
+        app.offscreen = true;
+        app.reload(None);
+        let r = Report { made: vec![made], ..Default::default() };
+        let late = Instant::now().checked_sub(shell::SOON).unwrap();
+        let some = |n: usize| Ok((1..=n).map(|k| format!("{k}.")).collect());
+        for (told, since, note, picked) in [
+            (Err("Ne.".into()), Instant::now(), "Ne.", None),
+            (some(0), late, "Vytvořeno „nový.pdf“.", None),
+            (some(3), late, "Vytvořeno „nový.pdf“. 1. 2. 3.", None),
+            (some(3), Instant::now(), "1. 2. 3.", Some("nový.pdf")),
+            (some(40), Instant::now(), "1. 2. A ještě 38 upozornění.", Some("nový.pdf")),
+        ] {
+            app.tab_mut().sel.clear();
+            over(Some(&mut app), &r, &told, since);
+            assert_eq!((app.status_note.take().unwrap().text.as_str(), app.tab().focused_name().as_deref()), (note, picked));
+        }
+        // The window is gone: there is nobody to tell.
+        over(None, &r, &some(1), late);
+    }
+
+    /// Esc, a merge and a closed window all end the reading.
+    #[test]
+    fn the_reading_ends_with_the_sheet() {
+        let mut app = App::new(crate::app::Loc::Folder(r"C:\x".into()));
+        app.offscreen = true;
+        let stop = Arc::<AtomicBool>::default();
+        app.merge = Some(Merge { rows: vec![Row { path: r"C:\x\a.pdf".into(), is: Is::Loading }], picked: 0, scroll: 0.0, focus: Control::List, fetch: false, stop: stop.clone(), heard: Instant::now() });
+        close(&mut app);
+        assert!(stop.load(Relaxed));
+        assert_eq!(pdfmerge::look(Path::new(r"C:\x\a.pdf"), &|| true), Err(Failed::Unfit("nejde přečíst", "the disk")));
     }
 }
