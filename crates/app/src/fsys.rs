@@ -777,15 +777,22 @@ pub fn drives_changed() {
     DEAD.lock().unwrap().clear();
 }
 
-/// The drive under a folder went away: its letter is gone, or its disc is out.
+/// The drive under a folder, its own or the one a link leads to, went away: its letter is gone, or
+/// its disc is out.
 pub fn gone(p: &Path) -> bool {
-    let Some(k) = root_key(p).filter(|k| k.len() == 3) else { return false };
+    root_key(p).is_some_and(|k| left(&k)) || links::key(p).is_some_and(|k| left(&k))
+}
+
+fn left(k: &str) -> bool {
+    if k.len() != 3 {
+        return false;
+    }
     if unsafe { GetLogicalDrives() } & (1 << (k.as_bytes()[0] - b'A')) == 0 {
         return true;
     }
-    let w = wide(&k);
+    let w = wide(k);
     let disc = unsafe { GetDriveTypeW(PCWSTR(w.as_ptr())) } == 5;
-    disc && snapshot().done_total(&k) == Some(0)
+    disc && snapshot().done_total(k) == Some(0)
 }
 
 fn fallback_root_label(root: &str, kind: u32) -> String {
@@ -2462,6 +2469,20 @@ mod tests {
         let mut ways = Ways::default();
         assert_eq!([link.join("a.txt"), d.0.join("a.txt")].map(|p| ways.blocked(&p)), [Some(15), None]);
         assert_eq!(list_dir_raw(&link, |_| true).unwrap_err().raw_os_error(), Some(15));
+    }
+
+    /// A tab behind the link leaves with the drive, also when it was not fm that ejected it.
+    #[test]
+    fn a_drive_that_is_out_is_gone_behind_a_link_too() {
+        use crate::app::Loc;
+        let (d, link) = crate::links::tests::elsewhere("gone");
+        assert_eq!([&link, &link.join("a"), Path::new(r"N:\"), &d.0].map(gone), [true, true, true, false]);
+        for (dir, left) in [(link.join("a"), true), (d.0.clone(), false)] {
+            let mut app = crate::app::App::new(Loc::Folder(dir));
+            app.offscreen = true;
+            crate::win::follow_drives_in(&mut app, gone);
+            assert_eq!(app.tab().loc == Loc::Computer, left);
+        }
     }
 
     #[test]

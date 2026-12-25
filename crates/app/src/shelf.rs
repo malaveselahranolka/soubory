@@ -688,10 +688,11 @@ pub fn drag_ends(d: &IDataObject, moved: bool) {
     }
 }
 
-/// Not there any more, while its drive is: an unplugged one takes nothing off the shelf.
+/// Not there any more, while its drive is, also one a link leads to: an unplugged one takes nothing off
+/// the shelf.
 fn moved_off(p: &Path) -> bool {
     let lost = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    !crate::fsys::hung(p) && lost(p) && p.ancestors().last().is_some_and(|root| root.exists())
+    !crate::fsys::hung(p) && lost(p) && p.ancestors().last().is_some_and(|root| root.exists()) && crate::links::key(p).is_none_or(|k| Path::new(&k).exists())
 }
 
 /// „Vyprázdnit poličku“.
@@ -806,6 +807,9 @@ mod tests {
         assert!(moved_off(&dir.join("fm-neni").join("a.txt")) && !moved_off(&dir));
         let free = (b'A'..=b'Z').map(|c| PathBuf::from(format!(r"{}:\", c as char))).find(|r| !r.exists()).unwrap();
         assert!(!moved_off(&free.join("a.txt")));
+        // Nor does one behind a link that is.
+        let (_d, link) = crate::links::tests::elsewhere("shelf");
+        assert!(!moved_off(&link.join("a.txt")));
     }
 
     #[test]
