@@ -62,6 +62,8 @@ fn sentence(p: Problem, codec: &str) -> String {
 thread_local! {
     /// For all players: in percent, and whether they are silent. Kept in the settings.
     static LOUD: Cell<(f32, bool)> = const { Cell::new((100.0, false)) };
+    /// How loud it was before it was turned down to nothing.
+    static HEARD: Cell<f32> = const { Cell::new(50.0) };
 }
 
 fn volume() -> f32 {
@@ -70,6 +72,11 @@ fn volume() -> f32 {
 
 fn muted() -> bool {
     LOUD.get().1
+}
+
+/// Nothing is heard, whichever of the two it is.
+fn silent() -> bool {
+    muted() || volume() == 0.0
 }
 
 /// As it was saved, or as the user sets it.
@@ -589,7 +596,7 @@ impl Player {
             let ico = match p {
                 Part::Play if self.on() => Ico::Pause,
                 Part::Play => Ico::Play,
-                Part::Mute if muted() || volume() == 0.0 => Ico::SpeakerX,
+                Part::Mute if silent() => Ico::SpeakerX,
                 Part::Mute => Ico::SpeakerHigh,
                 Part::Seek => {
                     slider(c, t, r, self.at / self.long(), hot || focus == Some(p), ink);
@@ -622,7 +629,7 @@ impl Player {
         match p {
             Part::Seek => Value::Range { at: self.at, max: self.long(), step: SKIP, text: format!("{} z {}", clock(self.at), clock(self.long())) },
             Part::Volume => Value::Range { at: volume() as f64, max: 100.0, step: LOUDER as f64, text: format!("{:.0} %", volume()) },
-            Part::Mute => Value::Toggle(muted()),
+            Part::Mute => Value::Toggle(silent()),
             _ => Value::Button,
         }
     }
@@ -631,7 +638,7 @@ impl Player {
     pub fn label(&self, p: Part) -> (String, &'static str) {
         let (name, key) = match p {
             Part::Play => (if self.on() { "Pozastavit" } else { "Přehrát" }, "K"),
-            Part::Mute => (if muted() { "Zapnout zvuk" } else { "Ztlumit" }, "M"),
+            Part::Mute => (if silent() { "Zapnout zvuk" } else { "Ztlumit" }, "M"),
             Part::Seek => ("Pozice", ""),
             _ => ("Hlasitost", ""),
         };
@@ -650,7 +657,7 @@ impl Player {
                 self.ask("play");
             }
             Part::Mute => {
-                set_loudness(volume(), !muted());
+                set_loudness(if volume() == 0.0 { HEARD.get() } else { volume() }, !silent());
                 self.loud(true);
             }
             _ => {}
@@ -807,6 +814,9 @@ pub fn faked() -> Option<String> {
 
 /// Has the hub save how loud it plays.
 fn keep() {
+    if volume() > 0.0 {
+        HEARD.set(volume());
+    }
     #[cfg(test)]
     tests::KEPT.with(|k| k.set(k.get() + 1));
     post(0, 0, What::Loudness);
