@@ -380,7 +380,12 @@ fn stop(app: &mut App) {
 
 /// The drive `root` is about to be removed: nothing here holds it any more.
 pub fn leave_drive(app: &mut App, root: &str) {
-    if let Some(p) = app.compare.as_mut().filter(|p| p.roots.iter().any(|r| crate::links::on(r, root))) {
+    leave(app, |r| crate::links::on(r, root));
+}
+
+/// The same for any drive that `left`.
+pub fn leave(app: &mut App, left: impl Fn(&Path) -> bool) {
+    if let Some(p) = app.compare.as_mut().filter(|p| p.roots.iter().any(|r| left(r))) {
         p.halt();
         p.state = State::Stopped;
     }

@@ -235,6 +235,12 @@ fn a_walk_behind_a_link_stops_with_its_drive() {
         leave_drive(&mut app, root);
         assert_eq!((app.compare.as_ref().unwrap().walk.token.is_cancelled(), text(&app) == "Zastaveno, F5 porovná znovu"), (over, over), "{root}");
     }
+    // Pulled out without a word.
+    toggle(&mut app);
+    toggle(&mut app);
+    app.compare.as_mut().unwrap().roots[LEFT] = link.join("a");
+    crate::win::follow_drives_in(&mut app, crate::fsys::gone);
+    assert!(app.compare.as_ref().unwrap().walk.token.is_cancelled());
 }
 
 #[test]
