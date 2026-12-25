@@ -59,6 +59,8 @@ const HELD_UP: Duration = Duration::from_secs(2);
 const DEATHS: u8 = 3;
 const MEMORY: usize = 2 << 30;
 
+const CIPHER: &str = "Dokument je zašifrovaný způsobem, který náhled nezná. Otevřete ho v jeho programu.";
+
 /// On paper, which is white in every theme.
 const INK: Color = rgb(0x5C5C5C);
 
@@ -714,7 +716,7 @@ fn refused(status: u8, payload: &[u8]) -> Got {
     Got::Failed(match (status, payload.try_into().map(i32::from_le_bytes)) {
         (engine::PASSWORD, _) => return Got::Locked,
         // The type's handler may know it.
-        (engine::ENCRYPTED, _) => LOCKED.into(),
+        (engine::ENCRYPTED, _) => CIPHER.into(),
         (engine::UNREAD, Ok(code)) => said(preview::unread(&std::io::Error::from_raw_os_error(code))),
         _ => DAMAGED.into(),
     })
@@ -1054,7 +1056,9 @@ mod tests {
         p.ask(2..3);
         assert!(matches!(rx.recv_timeout(LONG), Ok(Got::Failed(why)) if why == preview::GONE));
         let why = |status, code: i32| if let Got::Failed(why) = refused(status, &code.to_le_bytes()) { why } else { String::new() };
-        assert!(matches!(refused(engine::PASSWORD, &[]), Got::Locked) && why(engine::ENCRYPTED, 0) == LOCKED);
+        assert!(matches!(refused(engine::PASSWORD, &[]), Got::Locked));
+        // It may open without any password: nobody is sent to look for one.
+        assert!(!why(engine::ENCRYPTED, 0).contains("heslem") && why(engine::ENCRYPTED, 0).contains("zašifrovaný"));
         assert!(why(engine::UNREAD, 21).starts_with("Soubor nelze přečíst: "));
     }
 
