@@ -34,6 +34,8 @@ pub struct Merge {
 pub struct Row {
     pub path: PathBuf,
     pub is: Is,
+    /// Known once it was read.
+    pub size: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -103,6 +105,10 @@ impl Row {
 impl Merge {
     pub fn title(&self) -> String {
         format!("Sloučit do PDF: {}", files(self.rows.len()))
+    }
+
+    pub fn line(&self) -> String {
+        String::new()
     }
 
     /// Those that can be merged, in their order, or why it cannot be done yet.
@@ -186,7 +192,7 @@ pub fn open(app: &mut App) {
     let Some(fetch) = allowed(app, &items) else { return };
     // Closes an open rename or path field (their focus loss does it).
     crate::win::focus_window(app);
-    let rows = items.into_iter().map(|(path, _)| Row { path, is: Is::Loading }).collect();
+    let rows = items.into_iter().map(|(path, _)| Row { path, is: Is::Loading, size: 0 }).collect();
     app.merge = Some(Merge { rows, picked: 0, scroll: 0.0, focus: Control::List, fetch, stop: Arc::default(), heard: Instant::now() });
     app.invalidate();
     load(app);
@@ -213,8 +219,14 @@ pub fn load(app: &mut App) {
     let Some(m) = &app.merge else { return };
     let Some(r) = m.rows.iter().find(|r| r.is == Is::Loading) else { return };
     let (path, of, fetch, stop, mine, heard) = (r.path.clone(), r.path.clone(), m.fetch, m.stop.clone(), m.stop.clone(), m.heard);
+    #[cfg(test)]
+    let stuck = tests::STUCK.take();
     let read = move || {
         let stopped = || stop.load(Relaxed);
+        #[cfg(test)]
+        if stuck {
+            std::thread::sleep(Duration::from_secs(20));
+        }
         // One that never answers must not hold up the rows from other drives.
         crate::fsys::ask_drive(&path);
         patient(&path, heard, &stopped);
@@ -433,6 +445,7 @@ fn write(job: &Job, dir: &Path) -> Result<pdfmerge::Made, (usize, Failed)> {
         #[cfg(test)]
         if i == 1 && ops::there(&dir.join("dost")) {
             progress::tests::cancel_mine();
+            crate::fsys::HANGS.set(if ops::there(&dir.join("ticho")) { usize::MAX } else { 0 });
         }
         patient(&job.items[i], Instant::now(), &progress::stopped);
     };
@@ -623,8 +636,13 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// The read of the next row never ends.
+        pub static STUCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     fn job() -> Job {
         Job { what: String::new(), title: String::new(), dir: r"C:\x".into(), name: "x.pdf".into(), items: vec![r"C:\x\a.pdf".into(), r"C:\x\b.pdf".into()], fetch: false }
@@ -642,6 +660,7 @@ mod tests {
             (2, Failed::Target(5), "PDF se nepodařilo vytvořit: chybí oprávnění."),
             (2, Failed::Unfit("příliš velké", "the new file"), "PDF se nepodařilo vytvořit: bylo by příliš velké."),
             (2, Failed::Unfit(bad, "the new file"), "PDF se nepodařilo vytvořit."),
+            (2, Failed::Unfit(bad, "the drive"), "PDF se nepodařilo vytvořit: jednotka neodpovídá."),
         ] {
             assert_eq!(reason(&job(), i, e), text);
         }
@@ -674,6 +693,16 @@ mod tests {
         over(None, &r, &some(1), late, true);
     }
 
+    /// Its window has closed meanwhile: one that is left says what went wrong or stays out.
+    #[test]
+    fn how_it_ended_is_said_in_a_window_that_is_left() {
+        let mut app = Box::new(App::new(crate::app::Loc::Computer));
+        app.offscreen = true;
+        crate::win::stand_in(&mut app);
+        over(None, &Report::default(), &Err("Ne.".into()), Instant::now(), true);
+        assert_eq!(app.status_note.take().map(|n| (n.text, n.bad)), Some(("Ne.".into(), true)));
+    }
+
     /// Two at once in one folder: each gets a file of its own.
     #[test]
     fn a_second_merge_meanwhile() {
@@ -698,9 +727,13 @@ mod tests {
         let mut app = App::new(crate::app::Loc::Folder(r"C:\x".into()));
         app.offscreen = true;
         let stop = Arc::<AtomicBool>::default();
-        app.merge = Some(Merge { rows: vec![Row { path: r"C:\x\a.pdf".into(), is: Is::Loading }], picked: 0, scroll: 0.0, focus: Control::List, fetch: false, stop: stop.clone(), heard: Instant::now() });
+        app.merge = Some(Merge { rows: vec![Row { path: r"C:\x\a.pdf".into(), is: Is::Loading, size: 0 }], picked: 0, scroll: 0.0, focus: Control::List, fetch: false, stop: stop.clone(), heard: Instant::now() });
         close(&mut app);
         assert!(stop.load(Relaxed));
-        assert_eq!(pdfmerge::look(Path::new(r"C:\x\a.pdf"), &|| true), Err(Failed::Unfit("nejde přečíst", "the disk")));
+        // Of a large file no more than its first block is read: to its end it would be no PDF.
+        let d = crate::swap::tests::Dir::new("merge-end");
+        let (large, asked) = (d.file("a.pdf", &vec![b' '; 5 << 20]), std::cell::Cell::new(0));
+        assert_eq!(pdfmerge::look(&large, &|| asked.replace(asked.get() + 1) == 0), Err(Failed::Stopped));
+        assert_eq!(asked.get(), 1);
     }
 }

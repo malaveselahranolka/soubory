@@ -96,7 +96,7 @@ fn the_files_are_merged_as_they_are_ordered_and_undo_takes_the_new_one_away() {
     press(&mut b, &[(VK_RETURN, false)]);
     let name = format!("{}.pdf", ops::name(&b.root));
     let new = b.p(&name);
-    assert_eq!((b.app.merge.is_none(), b.note().as_str(), b.picked()), (true, "Přílohy souboru „c.pdf“ se nepřenesly.", vec![name]));
+    assert_eq!((b.app.merge.is_none(), b.note().as_str(), b.picked()), (true, "V PDF chybí 2 soubory: „d.pdf“ (zabezpečené) a „e.pdf“ (nejde přečíst).\nPřílohy souboru „c.pdf“ se nepřenesly.", vec![name]));
     assert_eq!(pages(&new), 3 + 1 + 12 + 1);
     // Its bookmarks are the names of the files, in their order.
     let text = std::fs::read(&new).unwrap();
@@ -156,8 +156,13 @@ fn files_that_change_meanwhile() {
     opened(&mut b, &["a.pdf", "c.pdf", "f.pdf"]);
     b.put("f.pdf", &pdf(5, "", ""));
     std::fs::remove_file(b.p("c.pdf")).unwrap();
-    press(&mut b, &[(VK_RETURN, false)]);
+    press(&mut b, &[(VK_END, false), (VK_UP, true), (VK_UP, true), (VK_RETURN, false)]);
     assert_eq!(b.note(), "PDF se nepodařilo vytvořit: „c.pdf“ – nejde přečíst.");
+    // The order that the user made is not lost with it.
+    assert!(b.app.merge.is_some(), "the sheet is back");
+    assert_eq!(said(&b), ["1 z 3, f.pdf, 3 stránky", "2 z 3, a.pdf, 12 stránek", "3 z 3, c.pdf, nejde přečíst"]);
+    assert_eq!((merge::focused(&b.app), b.app.merge.as_ref().unwrap().line().as_str()), (Some(merge::C_ROW + 2), "1 soubor zůstane mimo"));
+    press(&mut b, &[(VK_ESCAPE, false)]);
     assert_eq!((b.names(), crate::undo::next(true)), (["a.pdf", "b.bmp", "d.pdf", "e.pdf", "f.pdf"].map(String::from).to_vec(), None));
     opened(&mut b, &["a.pdf", "f.pdf"]);
     b.put("f.pdf", &pdf(6, "", ""));
@@ -298,6 +303,142 @@ fn a_stopped_merge_leaves_nothing() {
     // Whoever deletes one of them meanwhile waits for it.
     assert_eq!(rx.recv().unwrap(), [b.p("a.pdf"), b.p("f.pdf")]);
     assert_eq!((b.names().len(), crate::undo::next(true)), (7, None));
+}
+
+/// Cancelled while a drive is silent: that is no fault of the file that was to be read next.
+#[test]
+fn a_merge_stopped_at_a_silent_drive() {
+    let mut b = bench("merge-stop-silent");
+    opened(&mut b, &["a.pdf", "f.pdf"]);
+    b.w("dost", "");
+    b.w("ticho", "");
+    press(&mut b, &[(VK_RETURN, false)]);
+    assert_eq!((b.note().as_str(), b.app.merge.is_none()), ("Zastaveno.", true));
+}
+
+/// What stays out is also said where its row is out of sight, before the merge and after it.
+#[test]
+fn what_stays_out_of_a_long_list_is_said() {
+    let mut b = Bench::new("merge-out");
+    for k in 0..30 {
+        b.put(&format!("{k:02}.pdf"), &pdf(1, "", if k == 20 { LOCKED } else { "" }));
+    }
+    let names: Vec<String> = (0..30).map(|k| format!("{k:02}.pdf")).collect();
+    let names: Vec<_> = names.iter().map(|n| &**n).collect();
+    opened(&mut b, &names[..20]);
+    assert_eq!(b.app.merge.as_ref().unwrap().line(), "");
+    press(&mut b, &[(VK_ESCAPE, false)]);
+    opened(&mut b, &names);
+    let m = b.app.merge.as_mut().unwrap();
+    assert_eq!((m.line().as_str(), m.title().as_str()), ("1 soubor zůstane mimo", "Sloučit do PDF: 30 souborů"));
+    let was: Vec<_> = m.rows.iter().map(|r| r.is).collect();
+    for (n, line) in [(3, "3 soubory zůstanou mimo"), (5, "5 souborů zůstane mimo")] {
+        m.rows[..n - 1].iter_mut().for_each(|r| r.is = Is::Out("portfolio"));
+        assert_eq!(m.line(), line);
+    }
+    m.rows.iter_mut().zip(was).for_each(|(r, is)| r.is = is);
+    press(&mut b, &[(VK_RETURN, false)]);
+    let n = b.app.status_note.clone().unwrap();
+    // It is there until somebody has read it, however long the merge took.
+    assert_eq!((n.text.as_str(), n.bad, n.kept), ("V PDF chybí „20.pdf“ (zabezpečené).", true, true));
+    assert!(b.app.key(VK_ESCAPE, false, false, false) && b.app.status_note.is_none());
+    // One that only passes by leaves Esc to the list.
+    b.app.note("Hotovo");
+    b.app.key(VK_ESCAPE, false, false, false);
+    assert!(b.app.status_note.is_some());
+}
+
+/// One sentence for all files with the same loss, and every one of them is named.
+#[test]
+fn what_got_lost_is_said_of_every_file() {
+    let mut b = Bench::new("merge-lost");
+    let names = ["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf"];
+    names.iter().for_each(|n| drop(b.put(n, &pdf(1, ATTACHED, ""))));
+    opened(&mut b, &names);
+    press(&mut b, &[(VK_RETURN, false)]);
+    let n = b.app.status_note.clone().unwrap();
+    assert_eq!((n.text.as_str(), n.kept), ("Přílohy 5 souborů se nepřenesly: „a.pdf“, „b.pdf“, „c.pdf“, „d.pdf“ a „e.pdf“.", true));
+}
+
+/// Together they are more than the engine takes: that is known before the merge.
+#[test]
+fn files_that_are_too_large_together() {
+    let mut b = bench("merge-large");
+    opened(&mut b, &["a.pdf", "f.pdf", "c.pdf"]);
+    let ok = |b: &Bench| (merge::control(&b.app, merge::C_OK).unwrap().on, b.app.merge.as_ref().unwrap().line());
+    assert_eq!(b.app.merge.as_ref().unwrap().rows[0].size, std::fs::metadata(b.p("a.pdf")).unwrap().len());
+    let two = |b: &mut Bench, last: u64| b.app.merge.as_mut().unwrap().rows.iter_mut().zip([1 << 29, (1 << 29) - 1000, last]).for_each(|(r, n)| r.size = n);
+    two(&mut b, 1000);
+    assert_eq!(ok(&b), (true, String::new()));
+    two(&mut b, 1001);
+    assert_eq!(ok(&b), (false, "Příliš velké, nejvýš 1 GB".into()));
+    press(&mut b, &[(VK_RETURN, false)]);
+    assert_eq!((b.note().as_str(), b.app.merge.is_some()), ("Soubory jsou dohromady příliš velké, sloučit jde nejvýš 1 GB.", true));
+}
+
+/// A download can take minutes: it has to be seen, and there has to be a way to cancel it.
+#[test]
+fn a_download_is_part_of_the_progress() {
+    use windows::Win32::Storage::FileSystem::*;
+    let mut b = bench("merge-download");
+    let p = b.p("b.bmp");
+    let mark = |a: FILE_FLAGS_AND_ATTRIBUTES| {
+        let w = fsys::wide(&p.to_string_lossy());
+        unsafe { SetFileAttributesW(windows::core::PCWSTR(w.as_ptr()), a) }.unwrap();
+    };
+    let steps = [false, true].map(|far| {
+        mark(if far { FILE_ATTRIBUTE_OFFLINE } else { FILE_ATTRIBUTE_NORMAL });
+        b.select(&["b.bmp"]);
+        ANSWER.set(far.then_some(("1 soubor je jen v cloudu. Stáhnout ho a pokračovat?", true)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::progress::hook_next(move |_| drop(tx.send(())));
+        run_command(&mut b.app, C_TO_PDF);
+        rx.iter().count()
+    });
+    assert_eq!(steps[1], steps[0] + 1);
+}
+
+/// The disk stops in the middle of a file: the rows behind it are read all the same.
+#[test]
+fn a_read_that_never_ends_costs_only_its_row() {
+    let mut b = bench("merge-stuck");
+    merge::tests::STUCK.set(true);
+    opened(&mut b, &["a.pdf", "c.pdf", "f.pdf"]);
+    assert_eq!(said(&b), ["1 z 3, a.pdf, nejde přečíst", "2 z 3, c.pdf, 1 stránka", "3 z 3, f.pdf, 3 stránky"]);
+    assert!(merge::control(&b.app, merge::C_OK).unwrap().on);
+}
+
+/// Enter on a focused button presses that button, as Space does.
+#[test]
+fn enter_presses_the_button_with_the_keyboard() {
+    for key in [VK_SPACE, VK_RETURN] {
+        let mut b = bench("merge-enter");
+        opened(&mut b, &["a.pdf", "c.pdf", "f.pdf"]);
+        let first = |b: &Bench| said(b).first().map(|s| s[7..12].to_string());
+        press(&mut b, &[(VK_DOWN, false), (VK_TAB, false), (key, false)]);
+        assert_eq!(first(&b).as_deref(), Some("c.pdf"));
+        // It is at the top already: nothing happens.
+        press(&mut b, &[(key, false)]);
+        assert_eq!(first(&b).as_deref(), Some("c.pdf"));
+        press(&mut b, &[(VK_TAB, false), (key, false)]);
+        assert_eq!(first(&b).as_deref(), Some("a.pdf"));
+        press(&mut b, &[(VK_TAB, false), (VK_TAB, false), (key, false)]);
+        assert!(b.app.merge.is_none() && b.p(&format!("{}.pdf", ops::name(&b.root))).exists());
+    }
+}
+
+/// Quick clicks each move the row (win.rs drops the second press of a pair when told so); on what closes
+/// the sheet the second one must not reach the list below.
+#[test]
+fn only_a_button_that_closes_the_sheet_eats_a_double_click() {
+    let mut b = bench("merge-clicks");
+    for (code, eats) in [(merge::C_DOWN, false), (merge::C_UP, false), (merge::C_ROW + 1, false), (merge::C_CANCEL, true), (merge::C_OK, true)] {
+        opened(&mut b, &["a.pdf", "f.pdf"]);
+        b.app.eat_dblclk = false;
+        b.app.activate(Hit::Merge(code));
+        assert_eq!(b.app.eat_dblclk, eats, "{code}");
+        merge::close(&mut b.app);
+    }
 }
 
 #[test]

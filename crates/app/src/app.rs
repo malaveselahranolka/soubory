@@ -119,6 +119,8 @@ pub struct Note {
     pub text: String,
     pub bad: bool,
     pub at: Instant,
+    /// Something the user has to read: no time takes it away, only a click or Esc.
+    pub kept: bool,
 }
 
 /// A place in a tab's history, as it was left.
@@ -1682,7 +1684,7 @@ impl App {
     }
 
     fn show_note(&mut self, s: &str, bad: bool, ms: u32) {
-        self.status_note = (!s.is_empty()).then(|| Note { text: s.to_string(), bad, at: Instant::now() });
+        self.status_note = (!s.is_empty()).then(|| Note { text: s.to_string(), bad, at: Instant::now(), kept: false });
         crate::win::arm_note_timer(self, ms);
         self.invalidate();
     }
