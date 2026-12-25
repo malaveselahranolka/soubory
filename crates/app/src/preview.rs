@@ -186,6 +186,8 @@ pub const GONE: &str = "Soubor tu už není.";
 pub const EMPTY: &str = "Soubor je prázdný.";
 pub const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
+/// The reader gave up on it.
+const FAILED: &str = "Náhled nelze zobrazit. Soubor můžete otevřít v jeho programu.";
 
 /// A way to show what is in a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1205,6 +1207,15 @@ fn send(a: Arrived) {
 }
 
 fn read(j: &Job) -> Made {
+    safely(|| read_one(j))
+}
+
+/// A reader that panics has an answer too: the preview would wait for ever.
+fn safely(read: impl FnOnce() -> Made) -> Made {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|_| cannot(FAILED))
+}
+
+fn read_one(j: &Job) -> Made {
     if fsys::hung(&j.path) {
         return cannot(NO_DRIVE);
     }
@@ -1482,6 +1493,13 @@ pub(crate) mod tests {
     fn pieces(m: Made) -> Vec<(Look, String)> {
         let Content::Flow(d) = m.content else { panic!("not a text") };
         d.pieces.into_iter().map(|p| if let Piece::Text(p) = p { (p.look, p.text) } else { panic!() }).collect()
+    }
+
+    /// Without an answer the preview would say that it is reading for ever.
+    #[test]
+    fn a_reader_that_panics_has_an_answer() {
+        assert!(matches!(safely(|| panic!("for a test")).content, Content::Cannot(why) if why == FAILED));
+        assert!(matches!(safely(|| cannot(BUSY)).content, Content::Cannot(why) if why == BUSY));
     }
 
     #[test]
