@@ -202,6 +202,38 @@ fn word_lists_have_the_numbers_of_the_page() {
 }
 
 #[test]
+fn what_a_recorded_change_took_away_is_not_there() {
+    let gone = |mark: &str, l: u8, text: &str| format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{l}"/><w:numId w:val="1"/></w:numPr><w:rPr>{mark}</w:rPr></w:pPr><w:del w:id="2"><w:r><w:delText>{text}</w:delText></w:r></w:del></w:p>"#);
+    let i = |t: &str| p("", Some((1, 0)), t);
+    let body = [i("a"), gone(r#"<w:del w:id="1" w:author="x"/>"#, 0, "b"), i("c"), gone(r#"<w:rPr/><w:moveFrom w:id="1"/>"#, 0, "d"), i("e"), gone("<w:b/>", 0, "jen text")];
+    assert_eq!(read_lines(docx(&body.concat())), [">1. a", ">2. c", ">3. e", ">4. "]);
+    let tr = |props: &str, cells: &[&str]| format!("<w:tr><w:trPr>{props}</w:trPr>{}</w:tr>", cells.iter().map(|c| format!("<w:tc><w:tcPr/>{}</w:tc>", if c.is_empty() { "<w:p/>".into() } else { i(c) })).collect::<String>());
+    let rows = [tr("", &["a", "b"]), tr(r#"<w:del w:id="5" w:author="x"/>"#, &["pryč", "taky"]), tr(r#"<w:ins w:id="6"/>"#, &["c", "d"])];
+    assert_eq!(read_lines(docx(&format!("<w:tbl>{}</w:tbl>", rows.concat()))), ["0|1. a|2. b", "0|3. c|4. d"]);
+    let cells = |gone: &str| format!("<w:tr><w:tc><w:tcPr/>{}</w:tc><w:tc><w:tcPr>{gone}</w:tcPr>{}</w:tc><w:tc><w:tcPr/>{}</w:tc></w:tr>", p("", None, "x"), p("", None, "y"), p("", None, "z"));
+    assert_eq!(read_lines(docx(&format!("<w:tbl>{}{}</w:tbl>", cells(""), cells(r#"<w:cellDel w:id="7"/>"#)))), ["0|x|y|z", "0|x|z|"]);
+}
+
+#[test]
+fn hidden_by_a_style_is_hidden_too() {
+    let r = |props: &str, text: &str| format!(r#"<w:r><w:rPr>{props}</w:rPr><w:t xml:space="preserve">{text}</w:t></w:r>"#);
+    let body = [
+        format!("<w:p>{}{}{}{}</w:p>", r("", "vidět "), r(r#"<w:rStyle w:val="Skryt"/>"#, "TAJNÉ"), r(r#"<w:rStyle w:val="Skryt2"/>"#, "TAKY"), r(r#"<w:rStyle w:val="Skryt"/><w:vanish w:val="0"/>"#, "přece")),
+        p("SkrytOdst", Some((1, 0)), "skrytý odstavec"),
+        p("", Some((1, 0)), "první"),
+        format!(r#"<w:p><w:pPr><w:pStyle w:val="SkrytOdst"/></w:pPr>{}</w:p>"#, r(r#"<w:vanish w:val="false"/>"#, "odkrytý")),
+    ];
+    let own = r#"<w:style w:type="character" w:styleId="Skryt"><w:name w:val="Skryté"/><w:rPr><w:vanish/></w:rPr></w:style><w:style w:type="character" w:styleId="Skryt2"><w:basedOn w:val="Skryt"/></w:style><w:style w:type="paragraph" w:styleId="SkrytOdst"><w:rPr><w:vanish/></w:rPr></w:style></w:styles>"#;
+    let text = format!("{HEAD}<w:document><w:body>{}</w:body></w:document>", body.concat());
+    let styles = STYLES.replace("</w:styles>", own);
+    let b = package(&[("_rels/.rels", &rels(&[("rId1", "officeDocument", "word/document.xml")])), ("word/document.xml", &text), ("word/_rels/document.xml.rels", &rels(&[("rId1", "styles", "styles.xml"), ("rId2", "numbering", "numbering.xml")])), ("word/styles.xml", &styles), ("word/numbering.xml", &lists())]);
+    assert_eq!(read_lines(b), ["vidět přece", ">1. první", "odkrytý"]);
+    let auto = r#"<style:style style:name="PH" style:family="paragraph"><style:text-properties text:display="none"/></style:style><text:list-style style:name="L"><text:list-level-style-number text:level="1" style:num-suffix="." style:num-format="1"/></text:list-style>"#;
+    let items = r#"<text:list-item><text:p>a</text:p></text:list-item><text:list-item><text:p text:style-name="PH">skrytý</text:p></text:list-item><text:list-item><text:p>b</text:p></text:list-item>"#;
+    assert_eq!(read_lines(odf(auto, &format!(r#"<office:text><text:list text:style-name="L">{items}</text:list></office:text>"#))), [">1. a", ">2. b"]);
+}
+
+#[test]
 fn word_tables_frames_and_pictures() {
     let c = |props: &str, inner: &str| format!("<w:tc><w:tcPr><w:tcW w:w=\"100\" w:type=\"dxa\"/>{props}</w:tcPr>{inner}</w:tc>");
     let t = |text: &str| p("", None, text);

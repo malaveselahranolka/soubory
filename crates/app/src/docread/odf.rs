@@ -249,6 +249,7 @@ impl Odf<'_> {
         let title = self.chain("paragraph", style.clone()).any(|s| s.0 == "paragraph/Title");
         let right = self.chain("paragraph", style.clone()).find_map(|s| s.1.right).unwrap_or(false);
         let by = self.dress("paragraph", style);
+        let hidden = by.2;
         // Where a stretch with a style of its own began, and what was before it.
         let mut within: Vec<(usize, (bool, bool, bool))> = vec![(0, (by.0.unwrap_or(false), by.1.unwrap_or(false), by.2))];
         let mut line = Line::default();
@@ -295,6 +296,11 @@ impl Odf<'_> {
             }
         }
         self.stop.took(0, line.text.len());
+        // Nothing of it is shown, so it takes no number either.
+        if hidden && line.text.trim().is_empty() {
+            out.pieces.append(&mut frames);
+            return right;
+        }
         let head = outline.or(title.then_some(1)).filter(|_| !line.text.trim().is_empty());
         let (mark, level) = match item {
             Some(i) => {
