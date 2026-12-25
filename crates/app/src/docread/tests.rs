@@ -339,7 +339,7 @@ fn a_sheet_without_a_table_says_why() {
     let why = |s: &str| read_lines(xlsx("", &[("a", "", s.into())], STRINGS))[1..].to_vec();
     assert_eq!(why("<sheetData/>"), ["! List je prázdný."]);
     assert_eq!(why("<sheetData/><drawing r:id=\"rId1\"/>"), ["! V listu je jen graf nebo obrázek."]);
-    assert_eq!(why(r#"<sheetData><row r="1"><c r="AF1"><v>1</v></c></row></sheetData>"#), ["! V prvních 30 sloupcích nic není, list pokračuje."]);
+    assert_eq!(why(r#"<sheetData><row r="1"><c r="AF1"><v>1</v></c></row></sheetData>"#), ["! V prvních 30 sloupcích není nic vidět, list pokračuje."]);
     assert_eq!(why(r#"<sheetData><row r="1" hidden="1"><c r="A1"><v>1</v></c></row></sheetData>"#), ["! Obsah listu je skrytý."]);
     assert_eq!(why(r#"<sheetData><row r="1" hidden="1"/></sheetData>"#), ["! List je prázdný."]);
     assert_eq!(why(r#"<cols><col min="1" max="2" hidden="1"/></cols><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData>"#), ["! Obsah listu je skrytý."]);
@@ -349,7 +349,7 @@ fn a_sheet_without_a_table_says_why() {
     assert_eq!(why("<table:shapes><draw:frame/></table:shapes><table:table-row/>"), ["! V listu je jen graf nebo obrázek."]);
     assert_eq!(why(&format!("<table:table-row table:visibility=\"collapse\">{cell}</table:table-row>")), ["! Obsah listu je skrytý."]);
     assert_eq!(why(&format!("<table:table-column table:visibility=\"collapse\"/><table:table-row>{cell}</table:table-row>")), ["! Obsah listu je skrytý."]);
-    assert_eq!(why(&format!("<table:table-row><table:table-cell table:number-columns-repeated=\"40\"/>{cell}</table:table-row>")), ["! V prvních 30 sloupcích nic není, list pokračuje."]);
+    assert_eq!(why(&format!("<table:table-row><table:table-cell table:number-columns-repeated=\"40\"/>{cell}</table:table-row>")), ["! V prvních 30 sloupcích není nic vidět, list pokračuje."]);
 }
 
 /// A text that could not be found shows that there is one.
@@ -446,6 +446,10 @@ fn excel_numbers_look_as_their_format_says() {
         for v in [0.0, -1.5, 1e15, 46380.5, f64::MAX, f64::MIN_POSITIVE] {
             n(v, code);
         }
+    }
+    // More places than a number can have.
+    for code in [format!("0.{}E+0", "0".repeat(70_000)), format!("0.{}", "0".repeat(70_000)), "0".repeat(70_000)] {
+        assert!(n(1.0, &code).len() < 100_000, "{}", &code[..9]);
     }
     assert_eq!([0, 25, 26, 701, 702, 16383].map(sheet::letters), ["A", "Z", "AA", "ZZ", "AAA", "XFD"]);
 }

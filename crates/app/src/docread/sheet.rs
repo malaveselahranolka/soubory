@@ -26,6 +26,9 @@ pub(super) struct Sheet {
     pub joined: HashMap<(usize, usize), usize>,
     pub more_rows: bool,
     pub more_cols: bool,
+    /// Something is there that a table does not show.
+    pub folded: bool,
+    pub drawing: bool,
 }
 
 /// A row with something in it.
@@ -71,6 +74,7 @@ impl Sheet {
     /// Adds a row; false when there are enough of them. Only what lies in the shown columns stays.
     pub fn add(&mut self, number: usize, mut cells: Vec<SheetCell>) -> bool {
         self.more_cols |= cells.iter().any(|c| c.col >= COLS && !self.hides(c.col));
+        self.folded |= cells.iter().any(|c| self.hides(c.col));
         cells.retain(|c| c.col < COLS && !self.hides(c.col));
         if cells.is_empty() {
             return true;
@@ -87,12 +91,19 @@ impl Sheet {
         self.hidden.iter().any(|h| h.contains(&col))
     }
 
-    pub fn put(self, doc: &mut Doc) {
+    /// `all`: whatever it has was read.
+    pub fn put(self, doc: &mut Doc, all: bool) {
         doc.pieces.push(Piece::Text(Para::new(Look::H2, one_line(self.name.clone()))));
         let note = |s: String| Piece::Text(Para::new(Look::Note, s));
         if self.rows.is_empty() {
-            doc.pieces.push(note("List je prázdný.".into()));
-            return;
+            let why = match () {
+                _ if !all || self.more_rows => return,
+                _ if self.more_cols => format!("V prvních {COLS} sloupcích není nic vidět, list pokračuje."),
+                _ if self.drawing => "V listu je jen graf nebo obrázek.".into(),
+                _ if self.folded => "Obsah listu je skrytý.".into(),
+                _ => "List je prázdný.".into(),
+            };
+            return doc.pieces.push(note(why));
         }
         let last = self.rows.iter().flat_map(|r| &r.cells).map(|c| c.col).max().unwrap_or(0);
         let cols: Vec<usize> = (0..=last).filter(|&c| !self.hides(c)).collect();
@@ -167,7 +178,7 @@ pub(super) fn put_all(sheets: Vec<Sheet>, stop: &Stop) -> Doc {
             left > 0
         });
         let cut = s.rows.len() < n;
-        s.put(&mut doc);
+        s.put(&mut doc, !cut && !stop.cut.get());
         if cut {
             stop.more.set(true);
             break;
@@ -236,6 +247,7 @@ pub(super) fn read<F: Read + Seek>(pack: &mut Pack<F>, main: &str, x: &mut Xml) 
                     cells(&text, &formats, &mut s, stop);
                     if cut && !s.more_rows {
                         stop.more.set(true);
+                        s.more_rows = s.rows.is_empty();
                     }
                 } else if link.is("chartsheet") {
                     s.rows.push(SheetRow { number: 1, cells: vec![SheetCell::new(0, "[graf]".into(), false)] });
@@ -326,6 +338,7 @@ fn cells(text: &str, f: &Formats, s: &mut Sheet, stop: &Stop) {
     let mut row = 0;
     while let Some(e) = x.next() {
         match e {
+            Event::Open("drawing") => s.drawing = true,
             Event::Open("sheetFormatPr") => s.usual = x.num("defaultColWidth").map_or(64.0, pixels),
             Event::Open("col") => {
                 let Some(from) = x.num::<usize>("min").and_then(|c| c.checked_sub(1)) else { continue };
@@ -340,7 +353,10 @@ fn cells(text: &str, f: &Formats, s: &mut Sheet, stop: &Stop) {
                 row = x.num("r").filter(|&r| r > row).unwrap_or(row.saturating_add(1));
                 if x.attr("hidden").is_some() && x.on("hidden") {
                     hide(&mut s.hidden_rows, row..=row);
-                    x.skip();
+                    let d = x.depth();
+                    while let Some(e) = x.within(d) {
+                        s.folded |= matches!(e, Event::Open("v" | "is"));
+                    }
                     continue;
                 }
                 let (d, mut v, mut col) = (x.depth(), Vec::new(), 0);

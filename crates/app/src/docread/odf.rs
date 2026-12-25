@@ -391,6 +391,10 @@ impl Odf<'_> {
         let (d, mut cols, mut row) = (x.depth(), 0, 0);
         while let Some(e) = x.within(d) {
             match e {
+                Event::Open("shapes") => {
+                    s.drawing = true;
+                    x.skip();
+                }
                 Event::Open(n) if beside(x, n) => x.skip(),
                 Event::Open("table-column") => {
                     let all = cols..=cols + times(x, "number-columns-repeated") - 1;
@@ -407,7 +411,10 @@ impl Odf<'_> {
                     row += n;
                     if folded(x) {
                         sheet::hide(&mut s.hidden_rows, first..=row);
-                        x.skip();
+                        let d = x.depth();
+                        while let Some(e) = x.within(d) {
+                            s.folded |= matches!(e, Event::Open("p"));
+                        }
                         continue;
                     }
                     let cells = self.cells(x, first, &mut s);
