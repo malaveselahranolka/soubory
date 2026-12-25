@@ -197,7 +197,7 @@ fn is_dir(p: &Path) -> bool {
 // ---- what the engine reports ---------------------------------------------------------------------
 
 const PENDING: i32 = 0x0027_000B; // asked about later, reported again then
-const IGNORED: i32 = 0x0027_0005; // the user skipped it
+pub const IGNORED: i32 = 0x0027_0005; // the user skipped it
 /// Written down for an item the engine would have deleted for good. A code of our own (the
 /// customer bit), which nothing else in an operation says.
 const NO_BIN: i32 = 0xA027_0001_u32 as i32;
@@ -205,7 +205,7 @@ thread_local! {
     /// See [`only_if`].
     static ONLY_IF: RefCell<Option<Box<dyn Fn(&Path) -> bool>>> = const { RefCell::new(None) };
     /// See [`run_exchange`].
-    static BACK: RefCell<Option<Box<dyn Fn(&Path, &Path) -> bool>>> = const { RefCell::new(None) };
+    static BACK: RefCell<Option<Box<dyn Fn(&Path) -> Result<End>>>> = const { RefCell::new(None) };
 }
 
 /// `f` deletes only what `ok` agrees to at the very moment, after every question and with every new
@@ -797,9 +797,12 @@ pub fn run_binned(owner: HWND, items: Vec<Item>) -> Report {
     r
 }
 
-/// [`run_binned`] for files that have another version in the bin: right after each is in (from, to), `back` brings
-/// that one, so that the bin may be emptied at any time. When it says no, the file is put back too.
-pub fn run_exchange(owner: HWND, items: Vec<Item>, back: impl Fn(&Path, &Path) -> bool + 'static) -> Report {
+/// Told where in the bin the file is now, or that it is not there. Returns how many bytes have left the bin.
+pub type End = Box<dyn FnOnce(Option<&Path>) -> u64>;
+
+/// [`run_binned`] for files that have another version in the bin: right before each goes, `back` brings that one
+/// beside it, and its `End` gives it the place. So the folder always has one of them. After an error the file stays.
+pub fn run_exchange(owner: HWND, items: Vec<Item>, back: impl Fn(&Path) -> Result<End> + 'static) -> Report {
     BACK.set(Some(Box::new(back)));
     let r = run_binned(owner, items);
     BACK.take();
@@ -912,30 +915,32 @@ fn into_bin(items: &[Item]) -> Report {
                     binless.extend(disks);
                     return Err(Error::from_hresult(BIN_NOT_FOUND));
                 }
+                let end = BACK.with_borrow(|back| back.as_ref().map(|back| back(&it.src)).transpose())?;
                 let put = || unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) };
                 #[cfg(test)]
                 let put = || tests::PUT.with_borrow(|f| f.as_ref().map_or_else(put, |f| Items::default().get(&f(&it.src, n))));
                 let made = put();
+                let bin = made.as_ref().ok().and_then(path_of).map(|p| long_form(&p));
+                let left = end.map_or(0, |end| end(bin.as_deref()));
                 // (Through a link to another disk nobody knows which of the two it is.)
                 if let (Err(e), [only]) = (&made, &disks[..]) && e.code() == BIN_NOT_FOUND {
                     binless.insert(only.clone());
                 }
-                let made = made?;
+                made?;
                 theirs.iter_mut().for_each(|b| b.has(n));
-                let made = path_of(&made).map(|p| long_form(&p));
+                // (Here too: not known which of two.)
+                if let [b] = &mut theirs[..] {
+                    b.gave(left);
+                }
                 #[cfg(test)]
-                crate::undo::BINNED.lock().unwrap().extend(made.clone());
-                return made.map(Some).ok_or(E_FAIL.into());
+                crate::undo::BINNED.lock().unwrap().extend(bin.clone());
+                return bin.map(Some).ok_or(E_FAIL.into());
             }
         };
         match one() {
             Ok(Some(bin)) => {
                 fileops::notify(&it.src, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
                 disk.1 = patience();
-                if !BACK.with_borrow(|back| back.as_ref().is_none_or(|back| back(&it.src, &bin))) && crate::undo::put_back(&bin, &it.src) {
-                    r.skipped += 1;
-                    continue;
-                }
                 r.facts.push(Fact::Recycled(it.src.clone(), bin));
             }
             // (It was still being read.)
@@ -1046,6 +1051,12 @@ impl Bin {
     fn has(&mut self, n: u64) {
         if let Some(b) = &mut self.room {
             b.0 = b.0.saturating_add(n);
+        }
+    }
+
+    fn gave(&mut self, n: u64) {
+        if let Some(b) = &mut self.room {
+            b.0 = b.0.saturating_sub(n);
         }
     }
 }

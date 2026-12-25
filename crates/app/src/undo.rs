@@ -468,6 +468,8 @@ fn follow(other: &mut HashMap<String, PathBuf>, facts: &[Fact]) {
 
 /// Old versions that came back at once (their place in the bin), to where, and the place of the new one there.
 type Came = Rc<RefCell<HashMap<String, (PathBuf, PathBuf)>>>;
+/// Versions whose other one turned out to be gone.
+type Late = Rc<RefCell<HashSet<String>>>;
 
 /// Reverses `facts`, last first. Returns what was done (as facts of its own, for the way
 /// forward), the facts that still hold, and why. `of`, `other`: see [`Step`].
@@ -485,7 +487,7 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf], other: HashMap<String, P
     };
     let mut rev: Vec<&Fact> = facts.iter().rev().filter(|f| !is_of(f, &lone, &out.other)).collect();
     // Those of which that turned out later: the bin may be emptied while its disk is waited for, or in a pause.
-    let late: Rc<RefCell<HashSet<String>>> = Rc::default();
+    let late = Late::default();
     let came = Came::default();
     let mut i = 0;
     while i < rev.len() {
@@ -543,14 +545,14 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf], other: HashMap<String, P
                 };
                 let run = &rev[i..i + n];
                 if to_bin {
-                    let (other, late) = (out.other.clone(), late.clone());
+                    let (other, gone) = (out.other.clone(), late.clone());
                     let has_other = move |p: &Path| {
                         let k = ops::key(p);
                         let there = other.get(&k).is_none_or(|o| is_there(o, p));
-                        late.borrow_mut().extend((!there).then_some(k));
+                        gone.borrow_mut().extend((!there).then_some(k));
                         there
                     };
-                    ops::only_if(has_other, || run_back(owner, run, Some(&rev[i + n..]), &came, &mut out, &mut kept, &mut why));
+                    ops::only_if(has_other, || run_back(owner, run, Some((&rev[i + n..], &late)), &came, &mut out, &mut kept, &mut why));
                 } else {
                     run_back(owner, run, None, &came, &mut out, &mut kept, &mut why);
                 }
@@ -655,38 +657,53 @@ fn is_ours(bin: &Path, was: &Path) -> bool {
     ops::there(bin) && info_record(bin).is_none_or(|(p, _)| ops::same(&crate::shell::long_form(&p), was))
 }
 
-/// For `ops::run_exchange`: brings the other version of a file out of the bin, one of `rest`.
-fn bring_back(owner: HWND, rest: &[&Fact], other: &HashMap<String, PathBuf>, came: &Came) -> impl Fn(&Path, &Path) -> bool + 'static {
+/// For `ops::run_exchange`: brings the other version of a file out of the bin, one of `rest`. It waits beside the
+/// file until that has gone; when that stays, it goes back.
+fn bring_back(rest: &[&Fact], other: &HashMap<String, PathBuf>, came: &Came, late: &Late) -> impl Fn(&Path) -> windows::core::Result<ops::End> + 'static {
     let of = |f: &&Fact| if let Fact::Recycled(was, bin) = f { Some((ops::key(other.get(&ops::key(bin))?), (bin.clone(), was.clone()))) } else { None };
     let old: HashMap<String, (PathBuf, PathBuf)> = rest.iter().filter_map(of).collect();
-    let came = came.clone();
-    move |p, its| {
-        let Some((bin, was)) = old.get(&ops::key(p)) else { return true };
-        if !is_ours(bin, was) {
-            return false;
+    let (came, late) = (came.clone(), late.clone());
+    // At once: a listing meanwhile would find the old one out of the bin by itself (`trace`).
+    let tags = |a: &Path, b: &Path| if crate::tags::mask(a) != 0 { crate::tags::moved(&[(a.to_path_buf(), b.to_path_buf())]) };
+    move |p| {
+        let Some((bin, was)) = old.get(&ops::key(p)).cloned() else { return Ok(Box::new(|_| 0)) };
+        if !is_ours(&bin, &was) {
+            late.borrow_mut().insert(ops::key(p));
+            return Err(HRESULT(ops::IGNORED).into());
         }
-        let tagged = crate::tags::under(&[bin.clone()]);
-        let to = if crate::shell::rename_raw(bin, was).is_ok() {
-            Some(was.clone())
-        } else {
-            // Its name is taken, or it needs more than a rename.
-            let r = progress::regardless(|| ops::run_back(owner, Kind::Move, vec![Item::onto(bin, was)]));
-            r.facts.into_iter().find_map(|f| if let Fact::Moved(_, to) = f { Some(to) } else { None })
-        };
-        let Some(to) = to else { return false };
-        // At once: a listing meanwhile would find the old one out of the bin by itself (`trace`).
-        if crate::tags::mask(p) != 0 {
-            crate::tags::moved(&[(p.to_path_buf(), its.to_path_buf())]);
-        }
-        crate::tags::came_back(tagged.iter().map(|t| (bin.clone(), to.clone(), t.2)).collect());
-        came.borrow_mut().insert(ops::key(bin), (to, its.to_path_buf()));
-        true
+        let size = std::fs::symlink_metadata(&bin).map_or(0, |m| m.len());
+        let (dir, name) = (was.parent().unwrap_or(&was).to_path_buf(), ops::name(&was));
+        let waits = crate::shell::aside(&dir, &name);
+        crate::shell::rename_raw(&bin, &waits)?;
+        tags(&bin, &waits);
+        let (p, came) = (p.to_path_buf(), came.clone());
+        Ok(Box::new(move |its| {
+            // (Gone, and nobody knows where: then the old one is all there is.)
+            let its = its.or_else(|| (!ops::there(&p) && ops::there(&dir)).then_some(&*p));
+            if its.is_none() && crate::compare::patiently(|| crate::shell::rename_raw(&waits, &bin).is_ok()) {
+                tags(&waits, &bin);
+                return 0;
+            }
+            let mut to = waits.clone();
+            if let Some(its) = its {
+                tags(&p, its);
+                // Its name, or the next free one. (In the worst case it keeps the one it has.)
+                crate::compare::patiently(|| {
+                    let new = crate::shell::rename_raw(&waits, &was).map(|_| was.clone()).ok().or_else(|| crate::shell::settle(&waits, &dir, &name).ok());
+                    new.map(|new| to = new).is_some()
+                });
+                tags(&waits, &to);
+            }
+            drop_record(&bin);
+            came.borrow_mut().insert(ops::key(&bin), (to, its.unwrap_or(&p).to_path_buf()));
+            size
+        }))
     }
 }
 
 /// `to_bin`: these came out of the bin and are the only ones there are, or have another version there, which
-/// is among those facts that are still to come. `came`: what is back already.
-fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<&[&Fact]>, came: &Came, out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
+/// is among those facts that are still to come, or turns out to be gone. `came`: what is back already.
+fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<(&[&Fact], &Late)>, came: &Came, out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
     let mut asked: Vec<(&Fact, Item)> = Vec::new();
     let mut gone: Vec<&Path> = Vec::new();
     let (mut items, mut back) = (Vec::new(), Vec::new());
@@ -749,7 +766,7 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<&[&Fact]>, came: &Came, o
     let kind = if matches!(run[0], Fact::Created(_)) { Kind::Recycle } else { Kind::Move };
     let tagged = if from_bin { crate::tags::under(&asked.iter().map(|a| a.1.src.clone()).collect::<Vec<_>>()) } else { Vec::new() };
     let mut r = match to_bin {
-        Some(rest) => ops::run_exchange(owner, items, bring_back(owner, rest, &out.other, came)),
+        Some((rest, late)) => ops::run_exchange(owner, items, bring_back(rest, &out.other, came, late)),
         None if items.is_empty() => Report::default(),
         None => ops::run_back(owner, kind, items),
     };

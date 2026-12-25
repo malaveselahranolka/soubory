@@ -731,6 +731,140 @@ fn a_new_version_stays_while_the_old_one_cannot_come_back() {
     assert!(is.len() == 8 && is.values().all(|v| v.0 == "stará"), "{is:?} {}", said(&app));
 }
 
+/// Exchanged, and undone too with `back`: which way it goes next, and the way after that.
+type Way = fn(&mut App);
+fn one(tag: &str, back: bool) -> (Own, App, [Way; 2]) {
+    let t = Own::new(tag);
+    t.0.file(LEFT, "a.txt", "nová verze", 0.0);
+    t.0.file(RIGHT, "a.txt", "stará", 50.0);
+    let mut app = app();
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    if back {
+        crate::undo::undo(&mut app);
+    }
+    let ways: [Way; 2] = [crate::undo::undo, crate::undo::redo];
+    (t, app, if back { [ways[1], ways[0]] } else { ways })
+}
+
+/// The version in the folder was deleted since: the other one takes its place, and is the only one from then on.
+#[test]
+fn a_version_in_the_place_of_a_deleted_one_is_the_only_one() {
+    for back in [false, true] {
+        let (t, mut app, [go, again]) = one(&format!("only{back}"), back);
+        std::fs::remove_file(t.p(RIGHT, "a.txt")).unwrap();
+        go(&mut app);
+        let is = t.all(RIGHT);
+        assert_eq!(is["a.txt"].0, if back { "nová verze" } else { "stará" }, "{}", said(&app));
+        again(&mut app);
+        assert_eq!(t.all(RIGHT), is, "{}", said(&app));
+        assert!(said(&app).ends_with("(1 položka zůstává, druhá verze už v koši není)"), "{}", said(&app));
+    }
+}
+
+/// Both are gone: nothing is said to stay.
+#[test]
+fn a_file_with_no_version_left_is_not_said_to_stay() {
+    for back in [false, true] {
+        let (t, mut app, [go, _]) = one(&format!("none{back}"), back);
+        std::fs::remove_file(t.p(RIGHT, "a.txt")).unwrap();
+        crate::undo::empty_bin_of(&long_form(&t.0.0));
+        go(&mut app);
+        let head = if back { "Zopakovat se nepodařilo" } else { "Vrátit se nepodařilo" };
+        assert_eq!(said(&app), format!("{head}: kopírování „a.txt“ („a.txt“ tu už není, „a.txt“ už v koši není)"));
+    }
+}
+
+/// How many messages the next operation shows.
+fn messages() -> Arc<Mutex<usize>> {
+    let n = Arc::new(Mutex::new(0));
+    let its = n.clone();
+    progress::hook_next(move |_| {
+        let its = its.clone();
+        ops::tests::ANSWER.set(Some(Box::new(move || {
+            *its.lock().unwrap() += 1;
+            0
+        })));
+    });
+    n
+}
+
+/// Nothing may be made in the folder any more, but deleted: a new version goes only when the old one can come.
+#[test]
+fn an_undo_into_a_folder_that_takes_no_files_costs_none() {
+    let (t, mut app) = eight("nofiles");
+    let was = t.all(RIGHT);
+    let icacls = |args: &[&str]| assert!(crate::helper::quiet("icacls").arg(t.p(RIGHT, "")).args(args).output().unwrap().status.success());
+    icacls(&["/deny", "*S-1-1-0:(WD)"]);
+    let n = messages();
+    crate::undo::undo(&mut app);
+    let (is, text) = (t.all(RIGHT), said(&app));
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    assert_eq!((is, *n.lock().unwrap()), (was, 1), "{text}");
+    assert!(text.starts_with("Vrátit se nepodařilo: kopírování 8 položek („a") && text.ends_with("chybí oprávnění)"), "{text}");
+    crate::undo::undo(&mut app);
+    let is = t.all(RIGHT);
+    assert!(is.len() == 8 && is.values().all(|v| v.0 == "stará"), "{is:?} {}", said(&app));
+}
+
+/// Old versions somebody has open in the bin are told together, with the reason.
+#[test]
+fn what_keeps_old_versions_in_the_bin_is_said_once() {
+    let (t, mut app) = eight("once");
+    let bins = crate::undo::BINNED.lock().unwrap().clone();
+    let used = [2, 5].map(|i| {
+        let p = long_form(&t.p(RIGHT, &format!("a{i}.txt")));
+        held(bins.iter().find(|b| crate::undo::info_record(b).is_some_and(|r| long_form(&r.0) == p)).unwrap())
+    });
+    let n = messages();
+    crate::undo::undo(&mut app);
+    assert_eq!(*n.lock().unwrap(), 1, "{}", said(&app));
+    assert_eq!(said(&app), "Vráceno jen zčásti: kopírování 8 položek („a5.txt“: používá ji jiný program, „a2.txt“: používá ji jiný program)");
+    let is = t.all(RIGHT);
+    assert!(is.len() == 8 && is.iter().all(|(n, v)| v.0 == if ["a2.txt", "a5.txt"].contains(&&**n) { "nová verze" } else { "stará" }), "{is:?}");
+    // „Zkusit znovu“, once the other program is done.
+    let mut used = Some(used);
+    progress::hook_next(move |_| used.take().into_iter().for_each(|u| ops::next_answer(move || drop(u))));
+    crate::undo::undo(&mut app);
+    let is = t.all(RIGHT);
+    assert!(is.len() == 8 && is.values().all(|v| v.0 == "stará"), "{is:?} {}", said(&app));
+    assert_eq!(said(&app), "Vráceno: kopírování 8 položek");
+}
+
+/// A new version that is in use stays, and the old one is in the bin as before, with its tags and its note.
+#[test]
+fn an_old_version_goes_back_into_the_bin_when_the_new_one_stays() {
+    let (t, mut app, _) = one("goback", false);
+    let p = long_form(&t.p(RIGHT, "a.txt"));
+    let bin = crate::undo::BINNED.lock().unwrap().iter().find(|b| crate::undo::info_record(b).is_some_and(|r| long_form(&r.0) == p)).cloned().unwrap();
+    crate::tags::add(&[bin.clone()], 3);
+    let (was, used) = (t.all(RIGHT), held(&p));
+    crate::undo::undo(&mut app);
+    drop(used);
+    assert_eq!(t.all(RIGHT), was, "{}", said(&app));
+    assert_eq!((std::fs::read_to_string(&bin).unwrap().as_str(), crate::undo::info_record(&bin).is_some(), crate::tags::mask(&bin)), ("stará", true, 0b1000));
+    crate::undo::undo(&mut app);
+    assert_eq!((t.all(RIGHT)["a.txt"].0.as_str(), crate::tags::mask(&p)), ("stará", 0b1000), "{}", said(&app));
+    crate::tags::clear(&[p]);
+}
+
+/// What came out of the bin has given its room back, for Windows too, which counts the notes.
+#[test]
+fn old_versions_that_leave_the_bin_make_room_for_the_new_ones() {
+    let (t, mut app) = eight("room");
+    let (root, notes) = (long_form(&t.0.0), Arc::new(Mutex::new(0)));
+    let its = notes.clone();
+    progress::hook_next(move |_| {
+        // Eight of 6 bytes are there, and eight of 11 are to come.
+        ops::bin_holds(48, 94);
+        let bins = crate::undo::BINNED.lock().unwrap();
+        *its.lock().unwrap() += bins.iter().filter(|b| !ops::there(b) && crate::undo::info_record(b).is_some_and(|r| long_form(&r.0).starts_with(&root))).count();
+    });
+    crate::undo::undo(&mut app);
+    let is = t.all(RIGHT);
+    assert!(is.len() == 8 && is.values().all(|v| v.0 == "stará"), "{is:?} {}", said(&app));
+    assert_eq!(*notes.lock().unwrap(), 0);
+}
+
 /// An old version that comes back under the name another exchanged file had is not taken for one of that.
 #[test]
 fn a_version_under_the_name_of_another_file_is_still_its_own() {
