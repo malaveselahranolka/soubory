@@ -14,6 +14,7 @@ mod bg;
 mod brand;
 mod cloud;
 mod commands;
+mod content;
 mod contents;
 mod columns;
 mod compare;
