@@ -873,10 +873,9 @@ fn arrived(app: &mut App, id: u64, s: &Arc<Shared>) {
     if !app.tabs.iter().any(mine) {
         return;
     }
-    let next = way(app, id, s);
     let mut n = s.now();
     let Some(f) = n.end.take() else {
-        n.way = Some(next);
+        n.way = Some(way(app, id, s));
         drop(n);
         return app.invalidate();
     };
@@ -951,7 +950,8 @@ pub fn after_operation(app: &mut App) {
 /// Looks for the files of the list, where that is due.
 fn check(app: &mut App) {
     let id = app.tab().id;
-    let Some(f) = app.tab_mut().dups.found.as_mut().filter(|f| std::mem::take(&mut f.due)) else { return };
+    let Some(f) = app.tab_mut().dups.found.as_mut().filter(|f| f.due) else { return };
+    f.due = false;
     let files: Vec<(PathBuf, u64, u64)> = f.classes.iter().flat_map(|c| &c.files).map(|f| (f.path().to_path_buf(), f.facts.size, f.facts.written)).collect();
     let root = f.root.clone();
     let work = move || {
@@ -1420,6 +1420,7 @@ pub fn demo(app: &mut App, stage: &str) {
         _ => None,
     };
     f.count();
+    let hwnd = app.hwnd.0 as isize;
     let t = app.tab_mut();
     t.loc = Loc::Duplicates(root);
     crate::viewstore::enter(t, false);
@@ -1431,9 +1432,11 @@ pub fn demo(app: &mut App, stage: &str) {
     t.dups = State::default();
     t.dups.found = at.is_none().then_some(f);
     if let Some(at) = at {
-        let s = Shared::default();
-        (s.now().at, s.now().silent) = (at, stage == "silent");
-        t.dups.job = Some(Job { s: Arc::new(s), hwnd: app.hwnd.0 as isize });
+        let s = Arc::<Shared>::default();
+        let mut n = s.now();
+        (n.at, n.silent) = (at, stage == "silent");
+        drop(n);
+        t.dups.job = Some(Job { s, hwnd });
     }
     if stage == "ticked" {
         mark(app);
@@ -1549,7 +1552,8 @@ mod tests {
         let d = Dir::new("none");
         let s = Shared::default();
         search(&d.0.join("není"), false, &s);
-        assert_eq!((s.now().error, s.now().over), (Some(3), true));
+        let n = s.now();
+        assert_eq!((n.error, n.over), (Some(3), true));
     }
 
     #[test]

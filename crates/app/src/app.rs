@@ -335,6 +335,7 @@ impl Tab {
             pending_order: None,
             sorted_no: 0,
             usage: Default::default(),
+            dups: Default::default(),
             changed: None,
         }
     }
