@@ -101,6 +101,14 @@ fn one_child_answers_request_after_request() {
     assert!(ask(&mut c, "a\nid").is_err());
 }
 
+/// The folder a process runs in cannot be renamed or deleted, nor its drive removed. A child's is
+/// Windows' own, wherever fm was started.
+#[test]
+fn a_child_holds_no_folder_of_the_user() {
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    assert_eq!(ask(&mut child(), "folder").unwrap().to_lowercase(), system.to_str().unwrap().to_lowercase());
+}
+
 #[test]
 fn a_crash_costs_only_the_child() {
     let mut c = child();
