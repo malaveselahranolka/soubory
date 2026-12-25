@@ -1122,7 +1122,9 @@ fn rewalk_worker<S: DirSource>(
 ///   That is why it works on a copy, and the write lock is held only to exchange the two;
 /// - nobody else changes the index: whoever does (the watcher, the listings of a first walk) holds
 ///   `apply_mu`, which is held here from the copy to the exchange. What the watcher heard of before
-///   is in the new index when it comes (`during_walk`), what it hears of later waits for it;
+///   is in the new index when it comes (`during_walk`), what it hears of later waits for it. One gap
+///   is older than this: a folder moved here during the walk and renamed again before it is listed
+///   below stays empty until the next walk (`renames_resolved_in_index`);
 /// - a stop (`cancel`) before the exchange leaves the index as the watcher kept it.
 ///
 /// For that long there are three indexes in memory, some 100 bytes an entry each.
@@ -2047,6 +2049,77 @@ mod tests {
             assert_eq!(idx.lookup("R:\\right\\d0\\now.txt").is_some(), !stop);
             assert!(!stop || listing(&idx) == before);
         }
+    }
+
+    /// A disk whose folders hold what the function says.
+    struct Folders<F: Fn(&str) -> &'static [(&'static str, u64)]>(F);
+
+    impl<F: Fn(&str) -> &'static [(&'static str, u64)] + Send + Sync> crate::win::watcher::WatcherFs for Folders<F> {
+        fn resolve_long_leaf(&self, _: &str) -> Option<String> {
+            None
+        }
+
+        fn list_dir_children(&self, dir: &str) -> Vec<crate::win::watcher::AddedChild> {
+            (self.0)(dir).iter().map(|&(name, id)| crate::win::watcher::AddedChild { name: name.into(), meta: meta(ARC, id), reparse_tag: 0 }).collect()
+        }
+    }
+
+    /// The walk missed a folder, and it is renamed while that walk is merged: only the index that has
+    /// it no longer says that its contents have to be read.
+    #[test]
+    fn a_rename_during_a_merge_is_looked_up_in_the_index_it_changes() {
+        const LONG: Duration = Duration::from_secs(300);
+        let disk = |with: bool| {
+            let mut idx = Index::new();
+            let r = idx.add_root("R:\\");
+            idx.set_file_id(r, 1);
+            if with {
+                let d = idx.insert(r, "d", meta(DIRECTORY, 50));
+                idx.insert(d, "in.txt", meta(ARC, 51));
+            }
+            idx
+        };
+        let (index, apply, denied) = (Arc::new(RwLock::new(disk(true))), Arc::new(Mutex::new(())), Arc::new(RwLock::new(DeniedFilter::default())));
+        let co = coord(true);
+        capture_during_walk(&co.0, &[rec(NotifyAction::Added, "new", 60, 1, DIRECTORY)]);
+        let (merging, at) = mpsc::sync_channel(0);
+        let (go, wait) = mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (looked, has_looked) = mpsc::channel();
+        let looked = Mutex::new(looked);
+        thread::scope(|s| {
+            s.spawn(|| {
+                let fs = Folders(|_: &str| {
+                    merging.send(()).unwrap();
+                    wait.lock().unwrap().recv().unwrap();
+                    &[]
+                });
+                apply_rewalk_result("R:\\", &index, &apply, &denied, &co.0, disk(false), &WalkFoldersReport::default(), true, false, &fs, &AtomicBool::new(false))
+            });
+            at.recv_timeout(LONG).expect("the merge lists the new folder");
+            s.spawn(|| {
+                let mut state = crate::win::watcher::WatcherBatchState::default();
+                state.pending_batch = vec![
+                    rec(NotifyAction::RenamedOldName, "d", 50, 1, DIRECTORY),
+                    rec(NotifyAction::RenamedNewName, "e", 50, 1, DIRECTORY),
+                    rec(NotifyAction::Added, "last", 61, 1, DIRECTORY),
+                ];
+                let fs = Folders(|dir: &str| match dir {
+                    "R:\\e" => &[("in.txt", 51)],
+                    _ => {
+                        _ = looked.lock().unwrap().send(());
+                        &[]
+                    }
+                });
+                state.flush("R:\\", &index, &apply, &denied, true, &fs, &|_| {}, &|_, _| {});
+            });
+            // Whoever looks now sees the index as it was.
+            _ = has_looked.recv_timeout(Duration::from_secs(1));
+            go.send(()).unwrap();
+        });
+        let idx = index.read().unwrap();
+        assert!(idx.lookup("R:\\last").is_some() && idx.lookup("R:\\d").is_none());
+        assert!(idx.lookup("R:\\e\\in.txt").is_some(), "{:?}", listing(&idx));
     }
 
     /// Walks of a big disk end one after another while it is searched and the watcher works.

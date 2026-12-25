@@ -742,9 +742,10 @@ pub(crate) fn replay_records_filtered(
 /// Indices of `RenamedNewName` records whose paired old name resolves in `idx` right now: those
 /// renames move the existing entry (subtree included), so their new path need not be listed.
 // shortcut: decided before the batch is applied; if an earlier record in the same batch (or a
-// merge between this read lock and the apply) makes the old name stop resolving, the rename falls
-// back to an add with no listing and the folder stays empty until the next walk. Upgrade by
-// re-listing such folders after the apply if this shows up in practice.
+// merge that begins between this read lock and the apply) makes the old name stop resolving, the
+// rename falls back to an add with no listing and the folder stays empty until the next walk. So
+// does one that was listed for its `Added` only after it had its next name. Upgrade by re-listing
+// such folders after the apply if this shows up in practice.
 pub(crate) fn renames_resolved_in_index(
     idx: &Index,
     root_id: EntryId,
@@ -1441,6 +1442,9 @@ impl WatcherBatchState {
         let needs_prefetch = batch_needs_prefetch(&coalesced);
 
         let prefetched = if needs_prefetch {
+            // A finished walk may be being put in place: the records go into the index it leaves, so
+            // that is the one to look into, not the one before.
+            drop(lock_or_recover(apply_mu));
             let denied_snap = read_or_recover(denied_filter).clone();
             let (hints, skip) = {
                 let rguard = read_or_recover(index);
