@@ -299,11 +299,15 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         Err(e) => c.text(e, p.line, Font::Small, t.danger, Align::Start),
         Ok(s) if s.is_empty() => {}
         Ok(s) => {
-            // A long name is cut, never the sizes.
             let name = ops::name(r.first());
-            let w = (c.measure(&name, Font::Small).ceil() + 1.0).min(p.line.w - c.measure(&s, Font::Small).ceil() - 1.0).max(0.0);
-            c.text(&name, Rect::new(p.line.x, p.line.y, w, p.line.h), Font::Small, t.ink3, Align::Start);
-            c.text(&s, p.line.cut_left(w), Font::Small, t.ink3, Align::Start);
+            // A long name is cut, never the sizes.
+            let w = p.line.w - c.measure(&s, Font::Small).ceil() - 1.0;
+            if c.measure(&name, Font::Small) < w {
+                c.text(&format!("{name}{s}"), p.line, Font::Small, t.ink3, Align::Start);
+            } else {
+                c.text(&name, Rect::new(p.line.x, p.line.y, w, p.line.h), Font::Small, t.ink3, Align::Start);
+                c.text(&s, p.line.cut_left(w), Font::Small, t.ink3, Align::Start);
+            }
         }
     }
 

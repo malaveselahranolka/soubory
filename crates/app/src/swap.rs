@@ -24,15 +24,6 @@ pub struct Old {
 
 const CAN_BE_SET: u32 = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0 | FILE_ATTRIBUTE_PINNED.0 | FILE_ATTRIBUTE_UNPINNED.0;
 
-/// How the new file takes the name.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Way {
-    /// In one step of the file system, also while others read the old one.
-    AtOnce,
-    /// For volumes that do not know that (FAT, some servers): Windows removes the old one first.
-    Move,
-}
-
 /// Where a link leads; any other path stays as it is.
 fn real(path: &Path) -> io::Result<PathBuf> {
     if std::fs::symlink_metadata(path)?.file_type().is_symlink() { std::fs::canonicalize(path) } else { Ok(path.to_path_buf()) }
@@ -85,15 +76,16 @@ impl Old {
     /// Puts `new` in the place of the contents. The file keeps its attributes, rights, named streams
     /// and the time it was made. On an error it is as it was, and nothing is left beside it.
     pub fn replace(self, new: &[u8]) -> io::Result<()> {
-        self.replace_by(new, Way::AtOnce)
+        self.replace_by(new, true)
     }
 
-    fn replace_by(self, new: &[u8], way: Way) -> io::Result<()> {
+    /// Not `at_once`: as on volumes that do not know that step.
+    fn replace_by(self, new: &[u8], at_once: bool) -> io::Result<()> {
         if self.read_only()? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let new_file = self.beside()?;
-        let done = self.fill(&new_file, new).and_then(|_| self.put(&new_file, way));
+        let done = self.fill(&new_file, new).and_then(|_| self.put(&new_file, at_once));
         if done.is_err() {
             let _ = std::fs::remove_file(&new_file);
         }
@@ -141,13 +133,15 @@ impl Old {
         f.sync_all()
     }
 
-    fn put(self, new_file: &Path, way: Way) -> io::Result<()> {
+    /// The new file takes the name: in one step of the file system, also while others read the old one.
+    /// Where that is not known (FAT, some servers) Windows removes the old one first.
+    fn put(self, new_file: &Path, at_once: bool) -> io::Result<()> {
         step("now")?;
-        if way == Way::AtOnce {
+        if at_once {
             // The old file may be taken away from here on, but still not written to.
             let _still = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0).open(&self.path)?;
             drop(self.file);
-            match again(|| at_once(new_file, &self.path)) {
+            match again(|| take_name(new_file, &self.path)) {
                 // The file system (or the server) does not know this step.
                 Err(e) if matches!(e.raw_os_error(), Some(1 | 50 | 87 | 120)) => {}
                 r => return r,
@@ -172,7 +166,7 @@ fn again(f: impl Fn() -> io::Result<()>) -> io::Result<()> {
 }
 
 /// Gives the file `from` the name `to`, which another file has: that one is gone in the same moment.
-fn at_once(from: &Path, to: &Path) -> io::Result<()> {
+fn take_name(from: &Path, to: &Path) -> io::Result<()> {
     /// FILE_RENAME_FLAG_…
     const REPLACE_IF_EXISTS: u32 = 1;
     const POSIX_SEMANTICS: u32 = 2;
@@ -259,11 +253,12 @@ pub(crate) mod tests {
         }
     }
 
-    fn replace(p: &Path, new: &[u8], way: Way) -> io::Result<()> {
-        Old::open(p, false)?.replace_by(new, way)
+    fn replace(p: &Path, new: &[u8], at_once: bool) -> io::Result<()> {
+        Old::open(p, false)?.replace_by(new, at_once)
     }
 
-    const WAYS: [Way; 2] = [Way::AtOnce, Way::Move];
+    /// At once, and as on a volume that cannot.
+    const WAYS: [bool; 2] = [true, false];
 
     #[test]
     fn the_file_is_whole_at_every_step_and_after_every_failure() {
@@ -279,7 +274,7 @@ pub(crate) mod tests {
             })));
             replace(&p, b"new", way).unwrap();
             let steps: Vec<String> = seen.borrow().keys().cloned().collect();
-            assert_eq!(steps, if way == Way::AtOnce { &["at once", "copied", "half", "now", "written"][..] } else { &["copied", "half", "now", "written"] });
+            assert_eq!(steps, if way { &["at once", "copied", "half", "now", "written"][..] } else { &["copied", "half", "now", "written"] });
             assert!(seen.borrow().values().all(|b| b == b"the old picture"));
             assert_eq!((std::fs::read(&p).unwrap(), d.names()), (b"new".to_vec(), vec!["foto.png".to_string()]));
             // Each step fails once: with a full disk, a disk that is gone, a refusal.
@@ -305,7 +300,7 @@ pub(crate) mod tests {
         for code in [1, 50, 87, 120] {
             std::fs::write(&p, b"old").unwrap();
             AT.set(Some(Box::new(move |at| if at == "at once" { Err(io::Error::from_raw_os_error(code)) } else { Ok(()) })));
-            replace(&p, b"new", Way::AtOnce).unwrap();
+            replace(&p, b"new", true).unwrap();
             assert_eq!((std::fs::read(&p).unwrap(), d.names()), (b"new".to_vec(), vec!["foto.png".to_string()]));
         }
         // Held for a moment by a scanner: tried again.
@@ -316,7 +311,7 @@ pub(crate) mod tests {
             n.set(n.get() + (at == "at once") as i32);
             if at == "at once" && n.get() < 4 { Err(io::Error::from_raw_os_error(32)) } else { Ok(()) }
         })));
-        replace(&p, b"new", Way::AtOnce).unwrap();
+        replace(&p, b"new", true).unwrap();
         AT.set(None);
         assert_eq!((std::fs::read(&p).unwrap(), tries.get()), (b"new".to_vec(), 4));
     }
@@ -384,7 +379,7 @@ pub(crate) mod tests {
         // Somebody reads it who does not mind: they go on with the old contents.
         let p = d.file("foto.png", b"old");
         let mut other = OpenOptions::new().read(true).open(&p).unwrap();
-        replace(&p, b"new", Way::AtOnce).unwrap();
+        replace(&p, b"new", true).unwrap();
         let mut b = Vec::new();
         other.read_to_end(&mut b).unwrap();
         assert_eq!((b, std::fs::read(&p).unwrap()), (b"old".to_vec(), b"new".to_vec()));
@@ -433,6 +428,14 @@ pub(crate) mod tests {
         std::fs::remove_file(&p).unwrap();
         std::fs::create_dir(d.0.join("jinde")).unwrap();
         let p = d.file(r"jinde\foto.png", b"old");
+        // Through a linked folder, which anybody may make.
+        assert!(crate::helper::quiet("cmd").args(["/c", "mklink", "/J"]).arg(d.0.join("cesta")).arg(d.0.join("jinde")).output().unwrap().status.success());
+        for (way, new) in WAYS.into_iter().zip([b"one", b"two"]) {
+            replace(&d.0.join(r"cesta\foto.png"), new, way).unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), new);
+        }
+        assert_eq!(std::fs::read_dir(d.0.join("jinde")).unwrap().count(), 1);
+        std::fs::remove_dir(d.0.join("cesta")).unwrap();
         let link = d.0.join("odkaz.png");
         if let Err(e) = symlink_file(&p, &link) {
             // Without the developer mode only an administrator makes one.
@@ -495,7 +498,7 @@ pub(crate) mod tests {
                 if stop.load(SeqCst) || i >= 200 && looks.load(SeqCst) > 200 {
                     break;
                 }
-                replace(&p, &[i as u8; 5000], Way::AtOnce).unwrap();
+                replace(&p, &[i as u8; 5000], true).unwrap();
             }
             stop.store(true, SeqCst);
         });
@@ -506,7 +509,7 @@ pub(crate) mod tests {
     fn replacing_until_the_end() {
         let Some(p) = std::env::var_os("FM_TEST_REPLACE").map(PathBuf::from) else { return };
         for i in 0u32.. {
-            replace(&p, &vec![i as u8; 300_000], Way::AtOnce).unwrap();
+            replace(&p, &vec![i as u8; 300_000], true).unwrap();
         }
     }
 

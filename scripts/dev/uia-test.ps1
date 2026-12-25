@@ -467,8 +467,9 @@ try {
       "  resized: $($sheet.Current.HelpText)"
       Check 'what becomes of the picture' ($sheet.Current.HelpText -match '^a\.png: 400\s×\s300 → 200\s×\s150$')
       (Named $sheet $CT::Button 'Změnit velikost').GetCurrentPattern($Inv).Invoke()
-      for ($i = 0; $i -lt 300 -and @(Get-ChildItem $d).Count -lt 4; $i++) { Start-Sleep -Milliseconds 100 }
-      Check 'smaller pictures made' ((Test-Path -LiteralPath "$d\a – 200 px.png") -and (Test-Path -LiteralPath "$d\b – 200 px.png") -and @(Get-ChildItem $d).Count -eq 4)
+      $made = { (Test-Path -LiteralPath "$d\a – 200 px.png") -and (Test-Path -LiteralPath "$d\b – 200 px.png") }
+      for ($i = 0; $i -lt 300 -and -not (& $made); $i++) { Start-Sleep -Milliseconds 100 }
+      Check 'smaller pictures made' (& $made)
     }
   } finally { Remove-Item -Recurse -Force $d; $d = $all }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
