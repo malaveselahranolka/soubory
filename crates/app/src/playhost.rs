@@ -406,7 +406,7 @@ struct Host {
     /// Its picture has a surface.
     video: bool,
     playing: bool,
-    /// The position is being dragged; whether it played before.
+    /// The position is being dragged; whether it is to play then.
     dragged: Option<bool>,
     told: (Instant, f64),
     /// It knows what is in the file, and when it did something last.
@@ -527,7 +527,8 @@ impl Host {
         unsafe {
             if !exact {
                 if self.dragged.is_none() {
-                    self.dragged = Some(self.playing);
+                    // Not whether it does so yet: that is told later.
+                    self.dragged = Some(self.play);
                     e.Pause()?;
                 }
                 return e.SetCurrentTimeEx(to, MF_MEDIA_ENGINE_SEEK_MODE_APPROXIMATE);

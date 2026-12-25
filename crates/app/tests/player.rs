@@ -210,6 +210,27 @@ fn a_sound_plays_pauses_moves_and_ends() {
 }
 
 /// fm waits for an answer to each, also where nothing changes at once.
+/// Its length is known, so the position can be dragged, and it has only been told to play.
+#[test]
+fn a_drag_before_it_plays_lets_it_play() {
+    let d = Dir::new("early");
+    let mut p = Play::open(&d.file("ticho.wav", &wav(PCM, 30)));
+    p.meta();
+    p.say("play");
+    p.say("seek 1 0");
+    p.seconds(SOUGHT);
+    p.say("seek 2 1");
+    p.state(1);
+    // Paused meanwhile, it stays so.
+    p.say("seek 3 0");
+    p.say("pause");
+    p.state(0);
+    p.say("seek 4 1");
+    while p.seconds(SOUGHT) < 3.9 {}
+    p.say("play");
+    p.state(1);
+}
+
 #[test]
 fn play_and_pause_are_always_answered() {
     let d = Dir::new("answers");

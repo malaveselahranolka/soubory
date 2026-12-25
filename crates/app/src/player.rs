@@ -222,7 +222,8 @@ fn open(run: &Arc<Run>, j: &Job) -> Result<Option<Child>, Step> {
             // It is still being written: the list is behind.
             Err(Refused::Changed) if tries < 3 => {
                 use std::os::windows::fs::MetadataExt;
-                let m = std::fs::metadata(&j.path).map_err(|e| no(&reason(&j.path, &e)))?;
+                // Of a link itself, as `lend` takes them.
+                let m = std::fs::symlink_metadata(&j.path).map_err(|e| no(&reason(&j.path, &e)))?;
                 (size, modified, tries) = (m.file_size(), m.last_write_time(), tries + 1);
             }
             Err(Refused::Changed) => return Err(no(preview::WRITTEN)),
