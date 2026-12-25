@@ -234,6 +234,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
             let mut heir = if app.is_none() { window(home.0 as isize) } else { None };
             if let Some(a) = app.as_deref_mut().or(heir.as_deref_mut()) {
                 if whole { a.note(&text) } else { a.fail(&text) }
+                crate::quicklook::undone(a, &text, !whole, &d.report);
             }
         }
     }

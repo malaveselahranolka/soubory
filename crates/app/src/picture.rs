@@ -209,13 +209,20 @@ pub struct Job {
     pub side: Option<u32>,
     /// ... and of that this part.
     pub crop: Option<WICRect>,
+    /// It was chosen in the file as it was then.
+    pub was: Option<Stamp>,
     /// None: whichever keeps the picture as it is.
     pub format: Option<Format>,
 }
 
 /// The picture of the file for a new one.
 pub fn made_of(path: &Path, job: &Job) -> Result<New, No> {
-    let bytes = whole(&mut Old::open(path, false)?)?;
+    let mut old = Old::open(path, false)?;
+    if job.was.is_some() && job.was != old.stamp().ok() {
+        return Err(No::Changed);
+    }
+    let bytes = whole(&mut old)?;
+    drop(old);
     let animated = png::animated(&bytes);
     unsafe {
         let wic = factory()?;

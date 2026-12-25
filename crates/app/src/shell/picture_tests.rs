@@ -452,7 +452,7 @@ fn new_pictures_go_back_as_copies_do() {
 /// read again when it was turned, also in the other window, and back again.
 #[test]
 fn a_preview_shows_a_turned_picture_whatever_its_row_says() {
-    use crate::preview::{Content, Preview, tests::told};
+    use crate::preview::{Preview, tests::told};
     let mut b = Bench::new("pic-preview");
     let p = b.put("a.jpg", &jpeg(Some(1), 40, 24));
     let _ = b.put("b.jpg", &jpeg(Some(1), 40, 24));
@@ -460,7 +460,7 @@ fn a_preview_shows_a_turned_picture_whatever_its_row_says() {
     let row = b.app.tab().entries[0].clone();
     let mut looks = [Preview::new(HWND::default(), false, 2560), Preview::new(HWND::default(), false, 2560)];
     looks.iter_mut().for_each(|l| l.show(&p, &row));
-    let size = |l: &Preview| if let Content::Image { w, h, .. } = l.content { (w, h) } else { panic!("{}", l.state()) };
+    let size = |l: &Preview| if let Some(p) = l.image() { (p.w, p.h) } else { panic!("{}", l.state()) };
     assert_eq!(size(&looks[0]), (40, 24));
     run_command(&mut b.app, C_TURN_RIGHT);
     looks[0].show(&p, &row);

@@ -15,6 +15,7 @@ use crate::pdf::Pages;
 use crate::player::Player;
 use crate::pool::Pool;
 use crate::scroll::{self, Area, Bar};
+use crate::swap::Stamp;
 use crate::theme::{Color, Theme};
 pub use hold::{Hold, away, hold, let_go, released};
 use std::{
@@ -62,7 +63,7 @@ const PING_EVERY: u32 = 2000;
 pub enum Content {
     Nothing,
     Loading,
-    Image { w: u32, h: u32, data: Vec<u8> },
+    Image(Picture),
     /// Text, tables, a listing or pages, on their way to [`Preview::flow`].
     Flow(Doc),
     /// Video or sound; the player is made when it is to play.
@@ -77,6 +78,20 @@ pub enum Content {
     Internet,
     /// Why it cannot be shown, a whole sentence.
     Cannot(String),
+}
+
+/// A picture as it was read and stands on show.
+#[derive(Default)]
+pub struct Picture {
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u8>,
+    /// How large the one in the file is, standing as this one does.
+    pub full: (u32, u32),
+    /// The file it was read from. None: fm has turned it since, it is about to be read again.
+    pub was: Option<Stamp>,
+    /// Turned right here, and not in the file, by so many quarters.
+    pub turned: u8,
 }
 
 impl Content {
@@ -168,6 +183,13 @@ pub enum Part {
     Link(u16),
     /// Quick Look's „Otevřít“.
     Open,
+    /// Its buttons for a picture, and what they are while it is cropped.
+    TurnLeft,
+    TurnRight,
+    Crop,
+    Frame,
+    CropCancel,
+    CropSave,
 }
 
 /// The state of a [`Part`], for painting and for screen readers.
@@ -316,6 +338,8 @@ pub struct Preview {
     /// Largest side of a decoded picture; 0: pictures are left to thumbnails.
     max_px: u32,
     bmp: Option<ID2D1Bitmap>,
+    /// The picture on show is the one from before, its file is being read again.
+    rereads: bool,
     pub flow: Flow,
     pages: Option<Pages>,
     player: Option<Player>,
@@ -365,6 +389,7 @@ impl Preview {
             seen: 0,
             max_px,
             bmp: None,
+            rereads: false,
             flow: Flow::default(),
             pages: None,
             player: None,
@@ -406,16 +431,59 @@ impl Preview {
             self.entry = Some(e.clone());
             return;
         }
-        self.reset();
-        self.moved = self.entry.is_some() && self.path != path;
+        let other = self.path != path;
+        self.moved = self.entry.is_some() && other;
         // The same file again (it changed): stay where the reader was, e.g. a growing log.
-        if self.path != path {
+        if other {
+            self.content = Content::Nothing;
             self.flow = Flow::default();
         }
         self.path = path.to_path_buf();
         self.entry = Some(e.clone());
         self.listed = self.with();
-        self.start();
+        self.anew();
+    }
+
+    /// The picture on show.
+    pub fn image(&self) -> Option<&Picture> {
+        if let Content::Image(p) = &self.content { Some(p) } else { None }
+    }
+
+    /// The picture on show is what the file holds now, as far as anybody has said.
+    pub fn settled(&self) -> bool {
+        !self.rereads && self.image().is_some_and(|p| p.was.is_some())
+    }
+
+    /// Shows the picture turned right by so many quarters from how it is in the file.
+    pub fn turn_to(&mut self, quarters: u8) {
+        let Content::Image(p) = &mut self.content else { return };
+        let q = (quarters + 4 - p.turned) % 4;
+        if q == 0 {
+            return;
+        }
+        let size = crate::png::Size { w: p.w as usize, h: p.h as usize, bits: 32 };
+        let Some((to, data)) = crate::png::turn_pixels(size, &p.data, q) else { return };
+        (p.w, p.h, p.data, p.turned) = (to.w as u32, to.h as u32, data, quarters % 4);
+        if q % 2 == 1 {
+            p.full = (p.full.1, p.full.0);
+        }
+        self.bmp = None;
+    }
+
+    /// The file is turned by so many quarters now, as the picture here already was.
+    pub fn written(&mut self, quarters: u8) {
+        if let Content::Image(p) = &mut self.content {
+            (p.turned, p.was) = ((p.turned + 4 - quarters % 4) % 4, None);
+        }
+    }
+
+    /// Where the picture lies in `area`: whole, and never enlarged.
+    pub fn fitted(&self, area: Rect, pad: (f32, f32), scale: f32) -> Rect {
+        let (w, h) = self.image().map_or((1.0, 1.0), |p| (p.w as f32 / scale, p.h as f32 / scale));
+        let inner = area.inset(pad.0, pad.1);
+        let k = (inner.w / w).min(inner.h / h).min(1.0);
+        // (Of a very wide one a line is left.)
+        inner.center((w * k).max(1.0 / scale), (h * k).max(1.0 / scale)).snap(scale)
     }
 
     /// The pane has no thumbnail for its picture: the reader finds out why.
@@ -453,7 +521,7 @@ impl Preview {
 
     fn reset(&mut self) {
         self.renew();
-        self.bmp = None;
+        (self.bmp, self.rereads) = (None, false);
         self.content = Content::Nothing;
         (self.pages, self.player, self.grab, self.missing) = (None, None, None, None);
         (self.way, self.why, self.bare) = (None, Content::Icon, false);
@@ -515,6 +583,7 @@ impl Preview {
         if !m.note.is_empty() {
             self.note = m.note;
         }
+        (self.bmp, self.rereads) = (None, false);
         let failed = m.content.failed();
         if let Some(n) = failed {
             let last = matches!(&m.content, Content::Cannot(why) if [BUSY, GONE, NO_DRIVE, crate::links::SERVER].contains(&why.as_str()));
@@ -629,6 +698,9 @@ impl Preview {
         if open {
             self.reset();
             self.content = Content::Cannot(BUSY.into());
+        } else if self.rereads {
+            // Its answer does not count any more: `back` has it read once more.
+            self.renew();
         }
         open
     }
@@ -636,7 +708,7 @@ impl Preview {
     /// The operation is done. A renamed one is `there` under another name, which the list brings.
     /// One that was gone may be there again after a later one, by undo.
     fn back(&mut self, there: bool) -> bool {
-        let was = self.why() == Some(BUSY) || there && self.missing.is_some();
+        let was = self.why() == Some(BUSY) || self.rereads || there && self.missing.is_some();
         if was {
             self.reset();
             if there {
@@ -649,10 +721,15 @@ impl Preview {
         was
     }
 
-    /// The file is another one now, whatever its row says.
-    fn anew(&mut self) -> bool {
+    /// The file is another one now, whatever its row says. A picture stays until the new one is there.
+    pub fn anew(&mut self) -> bool {
+        let old = self.image().is_some().then(|| (std::mem::replace(&mut self.content, Content::Nothing), self.bmp.take()));
         self.reset();
         self.start();
+        if let (Some(old), Content::Loading) = (old, &self.content) {
+            (self.content, self.bmp) = old;
+            self.rereads = true;
+        }
         true
     }
 
@@ -756,15 +833,12 @@ impl Preview {
     pub fn draw(&mut self, c: &mut Canvas, t: &Theme, area: Rect, pad: (f32, f32)) -> bool {
         self.picture = area;
         match &self.content {
-            Content::Image { w, h, data } => {
+            Content::Image(p) => {
                 if self.bmp.is_none() {
-                    self.bmp = c.bitmap_from_bgra(*w, *h, data);
+                    self.bmp = c.bitmap_from_bgra(p.w, p.h, &p.data);
                 }
                 if let Some(b) = &self.bmp {
-                    let (bw, bh) = (*w as f32 / c.scale, *h as f32 / c.scale);
-                    let inner = area.inset(pad.0, pad.1);
-                    let k = (inner.w / bw).min(inner.h / bh).min(1.0);
-                    c.bitmap(b, inner.center(bw * k, bh * k).snap(c.scale), 1.0);
+                    c.bitmap(b, self.fitted(area, pad, c.scale), 1.0);
                 }
                 true
             }
@@ -829,7 +903,7 @@ impl Preview {
         match &self.content {
             Content::Nothing => "nothing",
             Content::Loading => "loading",
-            Content::Image { .. } => "image",
+            Content::Image(_) => "image",
             Content::Flow(_) => "text",
             Content::Handler => "handler",
             Content::Icon => "icon",
@@ -1306,11 +1380,12 @@ fn read_one(j: &Job) -> Made {
         Way::Text => read_text(j),
         Way::Picture => match std::fs::File::open(&j.path) {
             Err(e) => unread(&e),
-            Ok(_) => match decode_image(&j.path, j.max_px) {
-                None => cannot(BAD_PICTURE),
+            // (The time first: who saves over it while it is read has made another file.)
+            Ok(f) => match (f.metadata().and_then(|m| Ok((m.len(), m.modified()?))).ok(), decode(&j.path, j.max_px)) {
+                (_, None) => cannot(BAD_PICTURE),
                 // Only asked whether it can be read.
-                Some(_) if j.in_pane() => Content::Icon.into(),
-                Some((w, h, data)) => Content::Image { w, h, data }.into(),
+                (_, Some(_)) if j.in_pane() => Content::Icon.into(),
+                (was, Some(p)) => Content::Image(Picture { was, ..p }).into(),
             },
         },
         Way::Link | Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
@@ -1532,6 +1607,10 @@ fn cp1250(b: &[u8]) -> String {
 
 /// Decodes the first frame, applies EXIF orientation, scales to fit `max` px, premultiplied BGRA.
 pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
+    decode(path, max).map(|p| (p.w, p.h, p.data))
+}
+
+fn decode(path: &Path, max: u32) -> Option<Picture> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let w = wide(&path.to_string_lossy());
@@ -1556,7 +1635,8 @@ pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
         conv.GetSize(&mut ow, &mut oh).ok()?;
         let mut data = vec![0u8; (ow * oh * 4) as usize];
         conv.CopyPixels(std::ptr::null(), ow * 4, &mut data).ok()?;
-        Some((ow, oh, data))
+        let lies = orientation.is_some_and(|t| t.0 & WICBitmapTransformRotate90.0 != 0);
+        Some(Picture { w: ow, h: oh, data, full: if lies { (fh, fw) } else { (fw, fh) }, ..Default::default() })
     }
 }
 

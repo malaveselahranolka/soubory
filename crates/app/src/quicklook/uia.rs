@@ -74,7 +74,7 @@ pub fn range(v: &Preview, p: Part) -> Option<(f64, f64, f64)> {
 pub fn id(p: Part) -> [i32; 2] {
     match p {
         Part::Link(n) => [1, n as i32],
-        p => [0, [Part::Doc, Part::Play, Part::Seek, Part::Mute, Part::Volume, Part::Plain, Part::ZoomOut, Part::Fit, Part::ZoomIn, Part::Open].iter().position(|x| *x == p).unwrap_or(99) as i32],
+        p => [0, [Part::Doc, Part::Play, Part::Seek, Part::Mute, Part::Volume, Part::Plain, Part::ZoomOut, Part::Fit, Part::ZoomIn, Part::Open, Part::TurnLeft, Part::TurnRight, Part::Crop, Part::Frame, Part::CropCancel, Part::CropSave].iter().position(|x| *x == p).unwrap_or(99) as i32],
     }
 }
 
@@ -83,7 +83,8 @@ pub fn id(p: Part) -> [i32; 2] {
 impl Ql {
     /// Everything below the window, in the order of Tab.
     fn all(&self) -> Vec<(Part, Rect)> {
-        self.view.all().into_iter().chain(bar(self).buttons).collect()
+        let frame = self.crop.as_ref().map(|c| (Part::Frame, c.rect(self.on())));
+        frame.into_iter().chain(self.view.all()).chain(bar(self).buttons).collect()
     }
 
     /// The file, where it is in the folder, and all that the window says about it.
@@ -228,7 +229,9 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
         Ok(OPTIONS)
     }
     fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> { crate::health::guard(|| {
-        if self.view(|v, p| has(v, p, pattern))? { Ok(Node { hwnd: self.hwnd, of: self.of }.into()) } else { none() }
+        // The frame of a crop is no button: it says where it is.
+        let can = |v: &Preview, p| if p == Part::Frame { pattern == UIA_ValuePatternId } else { has(v, p, pattern) };
+        if self.view(can)? { Ok(Node { hwnd: self.hwnd, of: self.of }.into()) } else { none() }
     }) }
     fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> Result<VARIANT> { crate::health::guard(|| {
         self.live(|ql, _, _| {
@@ -236,6 +239,9 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             Ok(match id {
                 UIA_IsKeyboardFocusablePropertyId => VARIANT::from(ring(ql).contains(&p)),
                 UIA_HasKeyboardFocusPropertyId => VARIANT::from(unsafe { GetFocus() } == ql.hwnd && ql.focused() == Some(p)),
+                UIA_IsEnabledPropertyId if p == Part::CropSave => VARIANT::from(ql.saves()),
+                UIA_ControlTypePropertyId if p == Part::Frame => VARIANT::from(UIA_CustomControlTypeId.0),
+                UIA_LocalizedControlTypePropertyId if p == Part::Frame => VARIANT::from("rámeček"),
                 _ => property(&ql.view, p, id),
             })
         })
@@ -330,7 +336,8 @@ impl IValueProvider_Impl for Node_Impl {
         Err(not_now())
     }
     fn Value(&self) -> Result<BSTR> { crate::health::guard(|| {
-        Ok(BSTR::from(self.view(text)?.unwrap_or_default()))
+        let words = self.live(|ql, _, _| Ok(ql.crop.as_ref().filter(|_| self.of.0 == Part::Frame).map(Crop::value).or_else(|| text(&ql.view, self.of.0))));
+        Ok(BSTR::from(words?.unwrap_or_default()))
     }) }
     fn IsReadOnly(&self) -> Result<BOOL> {
         Ok(true.into())
@@ -444,6 +451,9 @@ struct Seen {
     name: String,
     page: Option<(usize, usize)>,
     note: String,
+    /// What came of a turn or a crop, and where the frame of a crop is.
+    said: String,
+    frame: String,
     parts: Vec<(Of, Value)>,
     focus: Option<Of>,
 }
@@ -463,6 +473,8 @@ pub fn after_paint(hwnd: HWND) {
         name: if ql.quiet || ql.view.returns() { String::new() } else { ql.tells() },
         page: ql.view.flow.page_now(),
         note: note(ql),
+        said: ql.said.as_ref().map_or(String::new(), |s| s.0.clone()),
+        frame: ql.crop.as_ref().map_or(String::new(), Crop::value),
         parts: ql.all().iter().map(|p| (of(ql, p.0), ql.view.value(p.0))).collect(),
         focus: ql.focused().filter(|_| unsafe { GetFocus() } == ql.hwnd).map(|p| of(ql, p)),
     });
@@ -480,6 +492,7 @@ pub fn after_paint(hwnd: HWND) {
         now.note = prev.as_ref().map(|p| p.note.clone()).unwrap_or_default();
         now.path = prev.as_ref().map(|p| p.path.clone()).unwrap_or_default();
     }
+    let (words, frame) = (now.said.clone(), now.frame.clone());
     let (told, page, note) = (now.path.clone(), now.page, now.note.clone());
     let (parts, focus) = (now.parts.iter().map(|p| p.0).collect::<Vec<_>>(), now.focus);
     let values: Vec<(Of, Value, Value)> = prev
@@ -509,6 +522,13 @@ pub fn after_paint(hwnd: HWND) {
                 Some((i, n)) if prev.page != page => say(&format!("strana {i} z {n}")),
                 _ => {}
             }
+        }
+        // (Where the frame begins is read with the focus.)
+        if prev.frame != frame && !prev.frame.is_empty() && !frame.is_empty() {
+            say(&frame);
+        }
+        if prev.said != words && !words.is_empty() {
+            say(&words);
         }
         for (o, old, new) in values {
             let bit = |v: &Value| VARIANT::from(if *v == Value::Toggle(true) { ToggleState_On.0 } else { ToggleState_Off.0 });
