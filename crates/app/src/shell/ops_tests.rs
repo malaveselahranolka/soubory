@@ -414,9 +414,9 @@ fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_wri
     let from = d.w("src/a.log", "new");
     let to = d.p("dst/a.log");
     let shell = |p: &Path| Items::default().get(p).unwrap();
-    let work = std::cell::Cell::new(5);
+    let (work, old) = (Cell::new(5), Cell::new("old one"));
     let ended = |answer: i32, writes: &str, cancelled: bool| {
-        d.w("dst/a.log", "old one");
+        d.w("dst/a.log", old.get());
         let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false });
         let says = sink.to_interface::<IFileOperationProgressSink>();
         let (i, dir) = (shell(&from), shell(&d.p("dst")));
@@ -438,11 +438,15 @@ fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_wri
         (r.torn.len(), r.half.len())
     };
     const CANCEL: i32 = 0x8027_0000_u32 as i32;
+    const SHUT: i32 = 0x8027_0028_u32 as i32;
     let source = std::fs::File::options().write(true).open(&from).unwrap();
     source.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1 << 30)).unwrap();
-    // Skipped, also with a file that is as long as the new one (a database).
+    // Skipped, also with a file that is as long as the new one all the time (a database).
     assert_eq!(ended(IGNORED, "old one and more", false), (0, 0));
+    assert_eq!(ended(IGNORED, "", false), (0, 0));
+    old.set("def");
     assert_eq!(ended(IGNORED, "abc", false), (0, 0));
+    old.set("old one");
     // Cancelled in the question, and before it came to it.
     assert_eq!(ended(CANCEL, "old one and more", true), (0, 0));
     assert_eq!(ended(PENDING, "old one and more", true), (0, 0));
@@ -452,9 +456,47 @@ fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_wri
     assert_eq!(ended(E_FAIL.0, "", false), (0, 1));
     // It failed, and the user cancelled at a later file.
     assert_eq!(ended(E_FAIL.0, "", true), (0, 1));
-    // Skipped in the window about an error: the engine had worked on it.
-    work.set(7);
+    // It failed before the engine wrote anything: what is there is its program's.
+    assert_eq!(ended(E_FAIL.0, "old one and more", false), (0, 0));
+    assert_eq!(ended(SHUT, "abc", false), (0, 0));
+    assert_eq!(ended(SHUT, "old one and more", true), (0, 0));
+    // Skipped in the window about an error. The engine counts whole megabytes only, a small file is
+    // written over before that; it has the size of the new one then.
     assert_eq!(ended(IGNORED, "ne\0", false), (0, 1));
+    assert_eq!(ended(IGNORED, "ne\0", true), (0, 1));
+    // The count says that it had worked on it. (The disk is full: any size.)
+    work.set(7);
+    for (how, cancelled) in [(IGNORED, false), (IGNORED, true), (CANCEL, true), (E_FAIL.0, true)] {
+        assert_eq!(ended(how, "n", cancelled), (0, 1), "{how:x} {cancelled}");
+    }
+}
+
+/// The real engine and a log that nobody else may write to or delete, while its program writes on:
+/// it was not touched. A small file that was written over in part, whatever became of the operation, was.
+#[test]
+fn a_file_the_engine_could_not_open_is_not_called_half_written() {
+    use std::io::Write;
+    let d = Dir::new("shut");
+    let (_, log) = (d.w("src/a.log", "new"), d.w("dst/a.log", "old"));
+    std::fs::write(d.p("src/b.bin"), vec![7u8; 64 << 20]).unwrap();
+    let (small, over) = (d.w("src/c.txt", &"new".repeat(9000)), d.w("dst/c.txt", "old"));
+    std::fs::File::options().write(true).open(&small).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1 << 30)).unwrap();
+    let (_held, lock) = (open(&over, false, 3), std::fs::File::open(&small).unwrap());
+    unsafe { LockFile(HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&lock)), 20000, 0, 9, 0).unwrap() };
+    let mut program = open(&log, true, 1);
+    let over_now = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let its = over_now.clone();
+    let writes = std::thread::spawn(move || {
+        while !its.load(std::sync::atomic::Ordering::SeqCst) {
+            program.write_all(b"a line of the log\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let r = run(HWND::default(), Kind::Copy, into(&d, &["src/a.log", "src/c.txt", "src/b.bin"], "dst"));
+    over_now.store(true, std::sync::atomic::Ordering::SeqCst);
+    writes.join().unwrap();
+    assert_eq!((r.failed.len(), r.torn.len(), there(&d.p("dst/b.bin"))), (2, 0, true), "{r:?}");
+    assert_eq!(r.half.iter().map(|h| &h.0).collect::<Vec<_>>(), [&over], "{r:?}");
 }
 
 /// `p` opened as another program has it: what it lets others do meanwhile.
@@ -474,6 +516,46 @@ fn what_the_bin_does_not_take_is_never_deleted_instead() {
     assert!(there(&big) && there(&x) && there(&d.p("X/in/v.bin")), "{r:?}");
     assert_eq!((&r.no_bin, r.nuked.len(), r.failed.len()), (&vec![big, d.p("X")], 0, 0));
     assert!(matches!(&r.facts[..], [Fact::Recycled(p, bin)] if *p == a && there(bin)), "{r:?}");
+}
+
+thread_local! {
+    /// What is in the bin and how much it may hold, for a test. The real one is the user's.
+    pub(super) static BIN: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+/// A bin that gets too full throws out its oldest things for good: other ones, and then also what undo
+/// has put there a moment ago. So what does not fit beside all that stays, also in the next undo.
+#[test]
+fn what_no_longer_fits_beside_the_others_in_the_bin_stays() {
+    let d = Dir::new("room");
+    let (a, b, c) = (d.w("a.bin", &"a".repeat(30)), d.w("b.bin", &"b".repeat(31)), d.w("c.txt", &"c".repeat(20)));
+    let inside = d.w("X/in/x.bin", &"x".repeat(35));
+    BIN.set(Some((40, 100)));
+    let r = run_binned(HWND::default(), [&a, &b, &d.p("X"), &c].map(Item::new).to_vec());
+    assert!(!there(&a) && there(&b) && there(&inside) && !there(&c), "{r:?}");
+    assert_eq!((&r.no_bin, r.facts.len(), r.nuked.len(), r.failed.len()), (&vec![b.clone(), d.p("X")], 2, 0, 0));
+    BIN.set(Some((90, 100)));
+    let r = run_binned(HWND::default(), vec![Item::new(&b)]);
+    assert!(there(&b) && r.no_bin == [b.clone()], "{r:?}");
+    // The user has emptied it.
+    BIN.set(Some((0, 100)));
+    let r = run_binned(HWND::default(), vec![Item::new(&b), Item::new(d.p("X"))]);
+    assert_eq!((there(&b), there(&inside), r.facts.len()), (false, false, 2), "{r:?}");
+}
+
+/// What the bin has thrown out all the same is not said to be in it.
+#[test]
+fn what_is_not_in_the_bin_any_more_is_called_gone() {
+    let d = Dir::new("fellout");
+    let (a, b) = (d.w("a.txt", "a"), d.w("b.txt", "b"));
+    let mut r = into_bin(&[&a, &b].map(Item::new));
+    let Fact::Recycled(_, bin) = r.facts[0].clone() else { panic!("{r:?}") };
+    std::fs::remove_file(&bin).unwrap();
+    // On a disk that was taken out nobody knows.
+    let far = Fact::Recycled(crate::fsys::free_drive(0).join("c.txt"), crate::fsys::free_drive(0).join(r"$Recycle.Bin\S-1\$Rc.txt"));
+    r.facts.push(far.clone());
+    fell_out(&mut r);
+    assert!(r.nuked == [a] && r.facts.len() == 2 && matches!(&r.facts[0], Fact::Recycled(p, _) if *p == b) && r.facts[1] == far, "{r:?}");
 }
 
 /// Nor on a later try, when the program that had the file open has made it too big meanwhile.

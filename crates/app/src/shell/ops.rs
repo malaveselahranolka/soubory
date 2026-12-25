@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::time::{Duration, Instant};
+#[cfg(not(test))]
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::*;
 use windows_core::implement;
 
@@ -167,6 +169,7 @@ const NO_BIN: i32 = 0xA027_0001_u32 as i32;
 /// would give up the whole operation).
 const LEAVE_IT: HRESULT = HRESULT(0x8027_0002_u32 as i32);
 const TO_BIN: u32 = 0x80; // TSF_DELETE_RECYCLE_IF_POSSIBLE
+const NO_ROOM: HRESULT = HRESULT(0x8027_0037_u32 as i32); // COPYENGINE_E_RECYCLE_SIZE_TOO_BIG
 
 fn is_cancel(hr: i32) -> bool {
     matches!(hr as u32, 0x8027_0000 | 0x8027_0001 | 0x8007_04C7 | 0x8000_4004)
@@ -201,8 +204,8 @@ struct Sink {
     /// Source as the engine writes it -> its real path, target, what the target was, folder.
     open: RefCell<HashMap<PathBuf, (PathBuf, Option<PathBuf>, Option<u32>, bool)>>,
     events: RefCell<Vec<Event>>,
-    /// Files in the way of a copy or a move that is not finished: what they were like, the source,
-    /// and whether it failed (and was not cancelled). By the place, one source may go to two.
+    /// Files in the way of a copy or a move that is not finished: what they were like (None: it did not
+    /// touch them), the source, and whether it surely wrote to them. By the place, one source may go to two.
     replacing: RefCell<HashMap<PathBuf, (Option<Stamp>, PathBuf, bool)>>,
     /// The engine's count of its work, before the item it is at and now.
     work: Cell<(u32, u32)>,
@@ -212,6 +215,19 @@ struct Sink {
     refused: RefCell<HashSet<String>>,
     /// Windows asks before anything goes for good.
     warns: bool,
+}
+
+/// Whether the engine wrote to a file it did not replace after all, when its count of work says nothing:
+/// that moves with whole megabytes. But the file has the size of the new one at once (or none, when there
+/// is no room for it). After a skip that may be a file as long as the new one that its own program wrote to.
+fn wrote(hr: i32, was: Option<Stamp>, now: Option<Stamp>, new: Option<Stamp>) -> bool {
+    let (Some(was), Some(now)) = (was, now) else { return false };
+    match hr {
+        IGNORED => now.0 != was.0 && new.is_some_and(|n| n.0 == now.0),
+        // It could not open it.
+        _ if matches!(hr as u32, 0x8027_0022 | 0x8027_0028) => false,
+        _ => now != was && (now.0 == 0 || new.is_none_or(|n| n.0 == now.0)),
+    }
 }
 
 fn fs_path(i: &Ref<IShellItem>) -> Option<PathBuf> {
@@ -249,15 +265,18 @@ impl Sink {
     fn post(&self, i: &Ref<IShellItem>, hr: HRESULT, made: &Ref<IShellItem>) {
         let Some(raw) = fs_path(i) else { return };
         let (src, want, before, dir) = self.open.borrow().get(&raw).cloned().unwrap_or((raw, None, None, false));
-        // One asked about later: the next Pre… says what it is like then. One that is skipped may have
-        // lost the old file (after an error). What is in it is a matter of ours only when the engine
-        // did some work on it: otherwise whoever has it open wrote on while the question stood.
+        // One asked about later: the next Pre… says what it is like then. One that failed, or was skipped
+        // (after an error too), is a matter of ours only when the engine wrote to it: otherwise whoever
+        // has it open writes on, while a question stands and later. So it is looked at right now.
         if let Some(w) = &want {
             let mut replacing = self.replacing.borrow_mut();
+            let worked = self.work.get().0 != self.work.get().1;
             match replacing.get_mut(w) {
-                Some(r) if hr.is_err() => r.2 = !is_cancel(hr.0),
-                Some(r) if hr.0 == IGNORED && self.work.get().0 == self.work.get().1 => r.0 = None,
-                Some(_) if hr.0 == IGNORED => {}
+                Some(r) if is_cancel(hr.0) => r.2 = worked,
+                Some(r) if hr.is_err() || hr.0 == IGNORED => {
+                    r.2 = worked || wrote(hr.0, r.0, stamp(w), stamp(&r.1));
+                    r.0 = r.0.filter(|_| r.2);
+                }
                 _ => drop(replacing.remove(w)),
             }
         }
@@ -648,16 +667,16 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     r
 }
 
-/// Which files that were to be replaced (what they were like, and the source) are gone or half written.
+/// Which files that were to be replaced (as in `Sink::replacing`) are gone or half written.
 fn left_over(r: &mut Report, replacing: HashMap<PathBuf, (Option<Stamp>, PathBuf, bool)>) {
-    for (p, (was, src, failed)) in replacing {
+    for (p, (was, src, wrote)) in replacing {
         match stamp(&p) {
             // (Not when the whole place is gone, a stick that was taken out.)
             None if !there(&p) && p.parent().is_some_and(there) => r.torn.push(p),
             // The whole new file has the time of its source; a stick knows it to two seconds. (The engine
             // gives the file its new size before it writes. With another one after a cancel the question
-            // was still open, and whoever has the file open wrote to it, unless this file failed.)
-            Some(now) if was.is_some_and(|w| w != now) && stamp(&src).is_none_or(|s| if s.0 == now.0 { s.1.abs_diff(now.1) > 20_000_000 } else { failed || !r.cancelled }) => r.half.push((p, now)),
+            // was still open, and whoever has the file open wrote to it, unless the engine did for sure.)
+            Some(now) if was.is_some_and(|w| w != now) && stamp(&src).is_none_or(|s| if s.0 == now.0 { s.1.abs_diff(now.1) > 20_000_000 } else { wrote || !r.cancelled }) => r.half.push((p, now)),
             _ => {}
         }
     }
@@ -691,15 +710,30 @@ pub fn run_back(owner: HWND, kind: Kind, items: Vec<Item>) -> Report {
 /// Into the bin or not at all, for what must not be lost: undo of what came out of the bin (each is
 /// the only one there is). What the bin does not take stays where it is and comes back in `no_bin`.
 pub fn run_binned(owner: HWND, items: Vec<Item>) -> Report {
-    settle(owner, Kind::Recycle, items, Ask::IntoBin)
+    let mut r = settle(owner, Kind::Recycle, items, Ask::IntoBin);
+    fell_out(&mut r);
+    r
+}
+
+/// What the bin has thrown out again to make room (`into_bin` does not let it come to that, as far as it
+/// can tell) is not in it.
+fn fell_out(r: &mut Report) {
+    let (out, facts) = std::mem::take(&mut r.facts).into_iter().partition(|f| matches!(f, Fact::Recycled(_, bin) if !there(bin) && bin.parent().is_some_and(there)));
+    r.facts = facts;
+    let out: Vec<Fact> = out;
+    r.nuked.extend(out.into_iter().filter_map(|f| if let Fact::Recycled(p, _) = f { Some(p) } else { None }));
 }
 
 /// The shell's engine puts a thing into the bin with one call, and when that refuses (too big, too long
 /// a path, no bin here) it deletes it with another. Only the first one is made here, so no refusal and
 /// no later try turns into a deletion, and no question of Windows is answered for the user. No
 /// administrator either, his process would be the engine again: what lacks the rights stays too.
+///
+/// A bin that gets too full throws out its oldest things for good: others, and in the end what has just
+/// been put there. So nothing goes in that has no room beside what is in it.
 fn into_bin(items: &[Item]) -> Report {
     let mut r = Report::default();
+    let mut bins: HashMap<Option<PathBuf>, (u64, u64)> = HashMap::new();
     let mut srcs = Items::default();
     // The folder they are in now, and what takes them out of it.
     let mut from: Option<(&Path, ITransferSource)> = None;
@@ -714,6 +748,13 @@ fn into_bin(items: &[Item]) -> Report {
             // The bin looks at the size first: no file may grow after that. (A folder with an open file
             // in it does not move at all.)
             let _held = if dir { None } else { Some(hold(&it.src)?) };
+            let disk = disk_root(&it.src);
+            // (What cannot be counted, a folder nobody may read whole, is left to Windows.)
+            let n = size(&it.src, &mut { Duration::MAX });
+            let bin = bins.entry(disk.clone()).or_insert_with(|| disk.as_deref().map_or((0, u64::MAX), bin_room));
+            if bin.0.saturating_add(n.unwrap_or(0)) > bin.1 {
+                return Err(Error::from_hresult(NO_ROOM));
+            }
             let item = srcs.get(&it.src)?;
             let parent = it.src.parent().unwrap_or(&it.src);
             let take = match &from {
@@ -722,6 +763,10 @@ fn into_bin(items: &[Item]) -> Report {
             };
             from = Some((parent, take.clone()));
             let made = unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32)? };
+            match n {
+                Some(n) => bin.0 += n,
+                None => drop(bins.remove(&disk)),
+            }
             path_of(&made).map(|p| long_form(&p)).ok_or(E_FAIL.into())
         };
         match one() {
@@ -735,6 +780,31 @@ fn into_bin(items: &[Item]) -> Report {
         }
     }
     r
+}
+
+/// How many bytes the bin of the disk with this root has in it, and how many it may have: the user's
+/// setting, or a twentieth of the disk, the least Windows takes, where it has written none down.
+#[cfg(not(test))]
+fn bin_room(root: &Path) -> (u64, u64) {
+    let w = fsys::wide_path(root);
+    let mut q = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    let used = unsafe { SHQueryRecycleBinW(PCWSTR(w.as_ptr()), &mut q) }.map_or(0, |_| q.i64Size as u64);
+    let set = || -> Option<u64> {
+        let mut id = [0u16; 64];
+        unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(w.as_ptr()), &mut id).ok()? };
+        let id = fsys::from_wide(&id);
+        let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", id.strip_prefix(r"\\?\Volume")?.trim_end_matches('\\'));
+        let (mut mb, mut n) = (0u32, 4);
+        unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(wide(&key).as_ptr()), w!("MaxCapacity"), RRF_RT_REG_DWORD, None, Some((&raw mut mb).cast()), Some(&mut n)) }.ok().ok()?;
+        Some((mb as u64) << 20)
+    };
+    (used, set().or_else(|| Some(fsys::disk_space_raw(root).ok()?.0 / 20)).unwrap_or(u64::MAX))
+}
+
+/// The bin on this computer is the user's: tests say themselves how full it is.
+#[cfg(test)]
+fn bin_room(_: &Path) -> (u64, u64) {
+    tests::BIN.get().unwrap_or((0, u64::MAX))
 }
 
 /// Nobody writes to the file while this is open. It can still be moved.
@@ -858,7 +928,7 @@ fn size(p: &Path, left: &mut Duration) -> Option<u64> {
     }
     let (mut sum, mut todo, start) = (Some(0), vec![p.to_path_buf()], Instant::now());
     while let (Some(n), Some(d)) = (&mut sum, todo.pop()) {
-        let Some(list) = fsys::list_dir(&d, true).ok().filter(|_| start.elapsed() < *left) else {
+        let Some(list) = fsys::list_all(&d).ok().filter(|_| start.elapsed() < *left) else {
             sum = None;
             break;
         };
