@@ -19,9 +19,11 @@ enum Kind {
     Both,
     /// A stream whose rows are filtered by PNG's rule of this number, and objects in streams.
     Stream(u8),
+    /// The same, with nothing packed or filtered: here damage gets into the table and the objects.
+    Bare,
 }
 
-const KINDS: [Kind; 8] = [Kind::Table, Kind::Both, Kind::Stream(9), Kind::Stream(0), Kind::Stream(1), Kind::Stream(2), Kind::Stream(3), Kind::Stream(4)];
+const KINDS: [Kind; 9] = [Kind::Table, Kind::Both, Kind::Bare, Kind::Stream(9), Kind::Stream(0), Kind::Stream(1), Kind::Stream(2), Kind::Stream(3), Kind::Stream(4)];
 
 fn object(n: usize, text: &[u8]) -> Vec<u8> {
     [format!("{n} 0 obj\n").as_bytes(), text, b"\nendobj\n"].concat()
@@ -84,9 +86,9 @@ fn append(mut b: Vec<u8>, kind: Kind, objects: &[(usize, Vec<u8>)], trailer: &st
             rows.push((*n, [2, size, i]));
         }
         let text = [head.as_bytes(), &body].concat();
-        let how = format!("/Type/ObjStm/N {}/First {}/Filter/FlateDecode       ", packed.len(), head.len());
+        let how = format!("/Type/ObjStm/N {}/First {}", packed.len(), head.len());
         rows.push((size, [1, b.len(), 0]));
-        b.extend(object(size, &stream(&how, &compress_to_vec_zlib(&text, 6))));
+        b.extend(object(size, &if kind == Kind::Bare { stream(&how, &text) } else { stream(&format!("{how}/Filter/FlateDecode       "), &compress_to_vec_zlib(&text, 6)) }));
     }
     rows.sort();
     let at = b.len();
@@ -102,9 +104,9 @@ fn append(mut b: Vec<u8>, kind: Kind, objects: &[(usize, Vec<u8>)], trailer: &st
     let data: Vec<u8> = rows.iter().flat_map(|(_, r)| [r[0] as u8, (r[1] >> 16) as u8, (r[1] >> 8) as u8, r[1] as u8, r[2] as u8]).collect();
     let index: String = rows.iter().map(|r| format!("{} 1 ", r.0)).collect();
     let by = if let Kind::Stream(by) = kind { by } else { 2 };
-    let how = format!("/Type/XRef/W[1 3 1]/Index[{index}]/Size {}/Filter[/FlateDecode]/DecodeParms[<</Predictor 12/Columns 5>>]", size + 2);
-    let both = kind == Kind::Both;
-    b.extend(object(size + 1, &stream(&format!("{how}{}", if both { "" } else { trailer }), &compress_to_vec_zlib(&filtered(&data, 5, by), 6))));
+    let how = format!("/Type/XRef/W[1 3 1]/Index[{index}]/Size {}", size + 2);
+    let (both, packing) = (kind == Kind::Both, "/Filter[/FlateDecode]/DecodeParms[<</Predictor 12/Columns 5>>]");
+    b.extend(object(size + 1, &if kind == Kind::Bare { stream(&format!("{how}{trailer}"), &data) } else { stream(&format!("{how}{packing}{}", if both { "" } else { trailer }), &compress_to_vec_zlib(&filtered(&data, 5, by), 6)) }));
     let mut start = at;
     if both {
         start = b.len();
@@ -577,7 +579,7 @@ fn pages_look_as_they_did() {
     wrong[2] = text("<</Type/Pages/Parent 2 0 R/Count 7/Kids[5 0 R 6 0 R]/Rotate 90>>");
     let files: Vec<_> = KINDS.iter().map(|k| document(*k, &book(), "/Root 1 0 R")).chain([document(Kind::Table, &wrong, "/Root 1 0 R")]).collect();
     let (new, notes) = merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>());
-    assert_eq!(notes, [(false, false); 9]);
+    assert_eq!(notes, [(false, false); 10]);
     same_pages(&d, &files, &new);
     // And once more from the result.
     let (again, _) = merged(&[("a", &new), ("b", &new)]);
@@ -848,6 +850,7 @@ fn real_documents_stay_as_they_were() {
             eprintln!("{first} to {}: {counts:#?}", i + 1);
         }
     }
+    counts.insert("different programs that wrote them".into(), PROGRAMS.lock().unwrap().len());
     eprintln!("in all {first} to {}: {counts:#?}", first + done);
     let of = |what: &str| counts.get(what).copied().unwrap_or(0);
     for never in ["a panic", "a page looks different", "other pages", "the result was not deleted", "the source changed"] {
@@ -1073,11 +1076,31 @@ fn meant(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Only how many they are is told.
+static PROGRAMS: std::sync::Mutex<BTreeSet<Vec<u8>>> = std::sync::Mutex::new(BTreeSet::new());
+
 /// What there is in a document that a merge has to deal with: how many of each kind.
 fn kinds(p: &mut Pdf) -> Res<Vec<(String, usize)>> {
     p.budget = usize::MAX;
     let (root, pages) = (p.catalog.clone(), p.pages()?);
     let mut all = Vec::new();
+    // How it says where its objects are, and which program wrote it, for a count of how many.
+    let start = p.b.windows(9).rposition(|w| w == b"startxref").and_then(|i| int(Lex(&p.b, i + 9).token()));
+    let (mut next, mut seen, mut program) = (start, HashSet::new(), Vec::new());
+    while let Some(at) = next.filter(|at| seen.insert(*at)) {
+        let is_table = p.lex(at).token() == b"xref";
+        let (trailer, rows) = p.section(at)?;
+        all.push((if is_table { "tables" } else { "tables in a stream" }.into(), 1));
+        all.extend(rows.iter().any(|r| matches!(r.1, Some((1.., _)))).then_some(("tables with objects in streams".into(), 1)));
+        all.extend((!get(&trailer, "XRefStm").is_empty()).then_some(("tables for old and new readers".into(), 1)));
+        if program.is_empty() {
+            let info = p.find(&trailer, "Info")?;
+            program = [meant(&p.find(&info, "Creator")?), meant(&p.find(&info, "Producer")?)].concat();
+        }
+        next = int(get(&trailer, "Prev"));
+    }
+    all.extend((seen.len() > 1).then_some(("documents: changed later or in parts".into(), 1)));
+    PROGRAMS.lock().unwrap().insert(program);
     let form = p.find(&root, "AcroForm")?;
     let (names, layers) = (p.find(&root, "Names")?, p.find(&root, "OCProperties")?);
     let view = p.find(&layers, "D")?;
