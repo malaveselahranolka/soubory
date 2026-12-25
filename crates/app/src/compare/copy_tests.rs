@@ -1,0 +1,327 @@
+//! Whatever happens while differences are copied: every old version is in its place, or in the
+//! Recycle Bin with the new one in its place, and nothing of fm's own is left behind.
+use super::*;
+use crate::app::Loc;
+use crate::compare::tests::Trees;
+use crate::compare::{LEFT, RIGHT};
+use crate::shell::long_form;
+use std::collections::BTreeMap;
+
+/// Takes what the test has put into the bin out of it again.
+struct Own(Trees);
+
+impl Own {
+    fn new(tag: &str) -> Own {
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        Own(Trees::new(&format!("copy-{tag}")))
+    }
+
+    fn p(&self, side: usize, rel: &str) -> PathBuf {
+        self.0.root(side).join(rel)
+    }
+
+    fn roots(&self) -> [PathBuf; 2] {
+        [LEFT, RIGHT].map(|s| self.0.root(s))
+    }
+
+    fn plan(&self, side: usize) -> Vec<Diff> {
+        self.0.walk().found().plan(side)
+    }
+
+    /// Everything on one side: names, contents and times.
+    fn all(&self, side: usize) -> BTreeMap<String, (String, u64)> {
+        let root = self.0.root(side);
+        let (mut v, mut todo) = (BTreeMap::new(), vec![root.clone()]);
+        while let Some(d) = todo.pop() {
+            for e in fsys::list_all(&d).unwrap() {
+                let (p, name) = (d.join(&e.name), d.join(&e.name).strip_prefix(&root).unwrap().to_string_lossy().into_owned());
+                let text = if e.is_dir || e.size > 1 << 20 { format!("{} B", e.size) } else { std::fs::read_to_string(&p).unwrap() };
+                // The time of a folder is that of its last change, which undo makes too.
+                v.insert(name, (text, if e.is_dir { 0 } else { e.modified }));
+                if e.is_dir {
+                    todo.push(p);
+                }
+            }
+        }
+        v
+    }
+
+    /// What must hold after every end, `was` being the target before; `left`: the names under which
+    /// new versions wait.
+    fn safe(&self, was: &BTreeMap<String, (String, u64)>, r: &Report, left: &[&str]) {
+        assert!(r.replaced.is_empty() && r.torn.is_empty() && r.half.is_empty(), "{r:?}");
+        let is = self.all(RIGHT);
+        for (name, old) in was {
+            if is.get(name) == Some(old) {
+                continue;
+            }
+            let bin = r.facts.iter().find_map(|f| if let Fact::Recycled(p, b) = f { ops::same(p, &long_form(&self.p(RIGHT, name))).then_some(b) } else { None });
+            let bin = bin.unwrap_or_else(|| panic!("„{name}“ is neither here nor in the bin: {is:?} {r:?}"));
+            assert_eq!(std::fs::read_to_string(bin).unwrap(), old.0, "{name}");
+        }
+        let ours: Vec<&str> = is.keys().map(|k| k.rsplit('\\').next().unwrap()).filter(|n| n.starts_with("~fm-")).collect();
+        assert_eq!(ours, left);
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        crate::undo::empty_bin_of(&long_form(&self.0.0));
+    }
+}
+
+/// Newer files, missing files and folders, and all that must stay as it is.
+fn mixed(tag: &str) -> Own {
+    let t = Own::new(tag);
+    for (rel, age) in [("novy.txt", 0.0), (r"spolu\novy.txt", 0.0), (r"spolu\hluboko\Zpráva.docx", 5.0)] {
+        t.0.file(LEFT, rel, "nová verze", age);
+        t.0.file(RIGHT, rel, "stará", 50.0);
+    }
+    for rel in ["chybi.txt", r"spolu\hluboko\chybi.txt", r"cela\a\b.txt"] {
+        t.0.file(LEFT, rel, "jen vlevo", 7.0);
+    }
+    t.0.dir(LEFT, "prazdna");
+    t.0.both("stejny.txt", "x");
+    // Never copied from the left.
+    t.0.file(LEFT, "starsi.txt", "starší vlevo", 90.0);
+    t.0.file(RIGHT, "starsi.txt", "novější vpravo", 0.0);
+    t.0.file(LEFT, "velikost.txt", "1", 0.0);
+    t.0.file(RIGHT, "velikost.txt", "22", 0.0);
+    t.0.file(LEFT, "druh", "soubor", 0.0);
+    t.0.dir(RIGHT, "druh");
+    t.0.file(RIGHT, r"spolu\jen vpravo.txt", "zůstane", 0.0);
+    t
+}
+
+/// `run` on this thread as an operation the user cancels when `cancel` says so.
+fn go(t: &Own, plan: Vec<Diff>, cancel: impl Fn(u64, u64) -> bool + Send + 'static) -> (Report, Outcome) {
+    let (roots, out) = (t.roots(), Arc::new(Mutex::new(Outcome::default())));
+    let its = out.clone();
+    let (_, r) = progress::tests::as_operation(cancel, move |h| {
+        let (r, o) = run(h, &roots, LEFT, &plan);
+        *its.lock().unwrap() = o;
+        r
+    });
+    let o = out.lock().unwrap().clone();
+    (r, o)
+}
+
+fn never(_: u64, _: u64) -> bool {
+    false
+}
+
+#[test]
+fn missing_and_newer_items_go_there_and_one_undo_brings_all_back() {
+    let t = mixed("whole");
+    let was = [t.all(LEFT), t.all(RIGHT)];
+    let tagged = long_form(&t.p(RIGHT, r"spolu\novy.txt"));
+    let fresh = long_form(&t.p(LEFT, r"spolu\novy.txt"));
+    crate::tags::add(&[tagged.clone()], 2);
+    crate::tags::add(&[tagged.clone()], 4);
+    let masks = || [crate::tags::mask(&tagged), crate::tags::mask(&fresh)];
+    let mut app = App::new(Loc::Computer);
+    app.offscreen = true;
+    let roots = t.roots().map(|r| long_form(&r));
+    let plan = t.plan(LEFT);
+    let names: Vec<String> = plan.iter().map(|d| d.rel.to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["cela", "chybi.txt", "novy.txt", "prazdna", r"spolu\hluboko\chybi.txt", r"spolu\hluboko\Zpráva.docx", r"spolu\novy.txt"]);
+    start(&app, roots.clone(), LEFT, plan);
+    let copied = t.all(RIGHT);
+    assert_eq!(t.all(LEFT), was[0]);
+    for (name, text) in [("novy.txt", "nová verze"), (r"spolu\novy.txt", "nová verze"), (r"spolu\hluboko\Zpráva.docx", "nová verze"), ("chybi.txt", "jen vlevo"), (r"cela\a\b.txt", "jen vlevo"), ("starsi.txt", "novější vpravo"), ("velikost.txt", "22"), (r"spolu\jen vpravo.txt", "zůstane")] {
+        assert_eq!(copied[name].0, text, "{name}");
+    }
+    assert!(copied.contains_key("prazdna") && copied.contains_key("druh") && copied.len() == was[1].len() + 6, "{copied:?}");
+    assert!(copied.keys().all(|k| !k.contains("~fm-")));
+    // Nothing left to copy, and what was copied reads as the same.
+    assert!(t.plan(LEFT).is_empty());
+    assert_eq!(masks(), [0b10100, 0]);
+    for _ in 0..2 {
+        crate::undo::undo(&mut app);
+        assert_eq!([t.all(LEFT), t.all(RIGHT)], was, "{:?}", app.status_note.as_ref().map(|n| &n.text));
+        assert_eq!(masks(), [0b10100, 0]);
+        crate::undo::redo(&mut app);
+        assert_eq!([t.all(LEFT), t.all(RIGHT)], [was[0].clone(), copied.clone()], "{:?}", app.status_note.as_ref().map(|n| &n.text));
+        assert_eq!(masks(), [0b10100, 0]);
+    }
+    crate::tags::clear(&[tagged.clone()]);
+}
+
+#[test]
+fn the_report_and_the_words_say_what_was_done() {
+    let t = mixed("words");
+    let was = t.all(RIGHT);
+    let (r, o) = go(&t, t.plan(LEFT), never);
+    t.safe(&was, &r, &[]);
+    // The old versions are the first facts, so that undo comes to them last.
+    let kinds: Vec<bool> = r.facts.iter().map(|f| matches!(f, Fact::Recycled(..))).collect();
+    assert_eq!(kinds, [true, true, true, false, false, false, false, false, false, false]);
+    assert_eq!((o.copied, o.kept, o.changed), (7, 0, 0));
+    assert_eq!(o.note(false), ("Zkopírováno 7 položek.".into(), false));
+    let o = Outcome { copied: 13, kept: 2, ..Default::default() };
+    assert_eq!(o.note(false).0, "Zkopírováno 13 položek. 2 starší verze zůstaly beze změny.");
+    let o = Outcome { copied: 1, kept: 5, changed: 1, ..Default::default() };
+    assert_eq!(o.note(true).0, "Zrušeno. Zkopírována 1 položka. Vrátíte je Ctrl+Z. 5 starších verzí zůstalo beze změny. 1 položka se mezitím změnila a zůstala, jak je.");
+}
+
+#[test]
+fn a_cancel_leaves_old_versions_or_new_ones_with_the_old_in_the_bin() {
+    // Before the first, among the copies, and among those on their way to the bin.
+    for (tag, upto) in [("c0", 0), ("c1", 1), ("c20", 20), ("c39", 39), ("c40", 40)] {
+        let t = Own::new(tag);
+        for i in 0..20 {
+            t.0.file(LEFT, &format!("novy{i}.txt"), "nová verze", 0.0);
+            t.0.file(RIGHT, &format!("novy{i}.txt"), "stará", 50.0);
+            t.0.file(LEFT, &format!(r"spolu\chybi{i}.txt"), "jen vlevo", 0.0);
+        }
+        t.0.dir(RIGHT, "spolu");
+        let was = t.all(RIGHT);
+        let (r, o) = go(&t, t.plan(LEFT), move |done, _| done >= upto);
+        t.safe(&was, &r, &[]);
+        let is = t.all(RIGHT);
+        let new = is.iter().filter(|(k, v)| k.starts_with("novy") && v.0 == "nová verze").count();
+        assert_eq!((new, o.kept), (20 - o.kept, 20 - new), "{tag}: {o:?}");
+        assert_eq!(o.copied, new + is.keys().filter(|k| k.starts_with(r"spolu\")).count(), "{tag}: {o:?}");
+        assert!(r.cancelled || o.copied == 40, "{tag}: {r:?}");
+        eprintln!("{tag}: copied {} kept {} cancelled {}", o.copied, o.kept, r.cancelled);
+    }
+}
+
+/// Opened as a program has it that lets nobody delete it.
+fn held(p: &Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::File::options().read(true).share_mode(1).open(p).unwrap()
+}
+
+#[test]
+fn an_old_version_in_use_stays_and_the_others_are_exchanged() {
+    let t = mixed("locked");
+    // Its copy is read-only, like the source.
+    let mut readonly = std::fs::metadata(t.p(LEFT, "novy.txt")).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(t.p(LEFT, "novy.txt"), readonly.clone()).unwrap();
+    let was = t.all(RIGHT);
+    let used = held(&t.p(RIGHT, "novy.txt"));
+    let (r, o) = go(&t, t.plan(LEFT), never);
+    drop(used);
+    #[allow(clippy::permissions_set_readonly_false)]
+    readonly.set_readonly(false);
+    std::fs::set_permissions(t.p(LEFT, "novy.txt"), readonly).unwrap();
+    t.safe(&was, &r, &[]);
+    let is = t.all(RIGHT);
+    assert_eq!((is["novy.txt"].0.as_str(), is[r"spolu\novy.txt"].0.as_str()), ("stará", "nová verze"));
+    assert_eq!((o.copied, o.kept, o.note(false).0.as_str()), (6, 1, "Zkopírováno 6 položek. 1 starší verze zůstala beze změny."));
+}
+
+/// The disk fails near the end of a big file.
+#[test]
+fn a_file_that_cannot_be_read_to_its_end_leaves_the_old_version() {
+    use std::os::windows::io::AsRawHandle;
+    let t = Own::new("diskerror");
+    for rel in ["velky.bin", "maly.txt"] {
+        t.0.file(LEFT, rel, "nová verze", 0.0);
+        t.0.file(RIGHT, rel, "stará", 50.0);
+    }
+    std::fs::write(t.p(LEFT, "velky.bin"), vec![7u8; 64 << 20]).unwrap();
+    t.0.touch(LEFT, "velky.bin", 0.0);
+    let was = t.all(RIGHT);
+    let plan = t.plan(LEFT);
+    assert_eq!(plan.len(), 2);
+    let f = std::fs::File::open(t.p(LEFT, "velky.bin")).unwrap();
+    unsafe { windows::Win32::Storage::FileSystem::LockFile(windows::Win32::Foundation::HANDLE(f.as_raw_handle()), 48 << 20, 0, 1 << 20, 0).unwrap() };
+    let (r, o) = go(&t, plan, never);
+    drop(f);
+    t.safe(&was, &r, &[]);
+    let is = t.all(RIGHT);
+    assert_eq!((is["velky.bin"].0.as_str(), is["maly.txt"].0.as_str()), ("stará", "nová verze"));
+    assert_eq!((o.copied, o.kept, r.failed.len()), (1, 1, 1));
+}
+
+/// Somebody makes a file of the same name in the moment between the bin and the new version.
+#[test]
+fn a_name_taken_in_between_keeps_all_three_files() {
+    let t = Own::new("taken");
+    t.0.file(LEFT, "a.txt", "nová verze", 0.0);
+    t.0.file(RIGHT, "a.txt", "stará", 50.0);
+    let was = t.all(RIGHT);
+    let (name, roots) = (t.p(RIGHT, "a.txt"), t.roots());
+    let theirs = name.clone();
+    BETWEEN.set(Some(Box::new(move || std::fs::write(theirs, "cizí").unwrap())));
+    let (r, o) = run(HWND::default(), &roots, LEFT, &t.plan(LEFT));
+    assert_eq!(std::fs::read_to_string(&name).unwrap(), "cizí");
+    std::fs::remove_file(&name).unwrap();
+    t.safe(&was, &r, &["~fm-a.txt"]);
+    assert_eq!(std::fs::read_to_string(t.p(RIGHT, "~fm-a.txt")).unwrap(), "nová verze");
+    assert_eq!((o.copied, o.kept, &o.stuck), (0, 0, &vec![t.p(RIGHT, "~fm-a.txt")]));
+    assert_eq!(o.note(false), ("Zkopírováno 0 položek. Nová verze zůstala jako „~fm-a.txt“, přejmenovat ji nešlo, původní je v koši.".into(), true));
+}
+
+#[test]
+fn what_changed_since_the_walk_is_asked_again() {
+    let t = mixed("since");
+    let plan = t.plan(LEFT);
+    // The old version was worked on, one is the same by now, a missing one came, a source went.
+    t.0.file(RIGHT, "novy.txt", "právě upravená", 0.0);
+    t.0.touch(LEFT, "novy.txt", 30.0);
+    t.0.touch(RIGHT, r"spolu\novy.txt", 1.5);
+    t.0.file(RIGHT, "chybi.txt", "cizí", 0.0);
+    std::fs::remove_file(t.p(LEFT, r"spolu\hluboko\chybi.txt")).unwrap();
+    let was = t.all(RIGHT);
+    let (r, o) = go(&t, plan, never);
+    t.safe(&was, &r, &[]);
+    let is = t.all(RIGHT);
+    for name in ["novy.txt", r"spolu\novy.txt", "chybi.txt"] {
+        assert_eq!(is[name], was[name], "{name}");
+    }
+    assert_eq!((o.copied, o.kept, o.changed), (3, 0, 4));
+}
+
+/// The old version is too big for the bin (as where there is none) and the question whether to delete
+/// it for good hears no, as every question does here.
+#[test]
+fn a_no_to_deleting_for_good_leaves_the_old_version_and_copies_the_rest() {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::*};
+    let t = mixed("nobin");
+    let f = std::fs::File::create(t.p(RIGHT, "novy.txt")).unwrap();
+    let h = HANDLE(f.as_raw_handle());
+    unsafe {
+        windows::Win32::System::IO::DeviceIoControl(h, 0x900C4, None, 0, None, 0, None, None).unwrap(); // FSCTL_SET_SPARSE
+        SetFilePointerEx(h, 4000 << 30, None, FILE_BEGIN).unwrap();
+        SetEndOfFile(h).unwrap();
+    }
+    drop(f);
+    t.0.touch(RIGHT, "novy.txt", 50.0);
+    let was = t.all(RIGHT);
+    let (r, o) = go(&t, t.plan(LEFT), never);
+    t.safe(&was, &r, &[]);
+    assert_eq!(t.all(RIGHT)["novy.txt"], was["novy.txt"]);
+    assert_eq!((o.copied, o.kept, r.nuked.len()), (6, 1, 0), "{r:?}");
+}
+
+/// Files that look like fm's own but are the user's.
+#[test]
+fn names_like_ours_are_not_touched() {
+    let t = Own::new("names");
+    for rel in ["a.txt", "a (2).txt"] {
+        t.0.file(LEFT, rel, &format!("nová {rel}"), 0.0);
+        t.0.file(RIGHT, rel, "stará", 50.0);
+    }
+    t.0.file(RIGHT, "~fm-a.txt", "uživatelův", 0.0);
+    let was = t.all(RIGHT);
+    let (r, o) = go(&t, t.plan(LEFT), never);
+    t.safe(&was, &r, &["~fm-a.txt"]);
+    let is = t.all(RIGHT);
+    assert_eq!([&is["a.txt"].0, &is["a (2).txt"].0, &is["~fm-a.txt"].0], ["nová a.txt", "nová a (2).txt", "uživatelův"]);
+    assert_eq!((o.copied, is.len()), (2, 3));
+}
+
+#[test]
+fn a_folder_that_cannot_be_reached_is_said() {
+    let out = crate::fsys::free_drive(0).join("x");
+    let t = Own::new("away");
+    t.0.file(LEFT, "a.txt", "x", 0.0);
+    let (r, o) = run(HWND::default(), &[t.0.root(LEFT), out], LEFT, &t.plan(LEFT));
+    assert!(r.facts.is_empty() && r.failed.len() == 1);
+    assert_eq!(o.note(false), ("Zkopírovat se nepodařilo: jednotka není připojená.".into(), true));
+}

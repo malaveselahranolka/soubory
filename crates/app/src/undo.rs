@@ -173,7 +173,9 @@ fn finish(d: Done, asking: Option<&mut App>) {
     }
     // In the bin an item keeps its tags under its name there: a new file at the old path starts
     // without them, and they come back with the item, from wherever it is brought back.
-    let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter_map(|f| if let Fact::Moved(a, b) | Fact::Recycled(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
+    // (What an undo recycled has them already, `run_back`.)
+    let new = matches!(d.goal, Goal::New);
+    let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter(|f| new || matches!(f, Fact::Moved(..))).filter_map(tagged_move).collect();
     crate::tags::moved(&moved);
     crate::tags::gone(&d.report.nuked);
     let back = if let Goal::Back(back, _) = &d.goal { Some(*back) } else { None };
@@ -487,6 +489,11 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
     (out, kept, why)
 }
 
+/// From where to where an item took its tags.
+fn tagged_move(f: &Fact) -> Option<(PathBuf, PathBuf)> {
+    if let Fact::Moved(a, b) | Fact::Recycled(a, b) = f { Some((a.clone(), b.clone())) } else { None }
+}
+
 fn same_kind(a: &Fact, b: &Fact) -> bool {
     match (a, b) {
         (Fact::Moved(x, y), Fact::Moved(first, _)) => x.parent() != y.parent() && goes_to_bin(x) == goes_to_bin(first),
@@ -611,6 +618,8 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
         let dir = first.ancestors().skip(1).find(|d| left.iter().all(|p| p.starts_with(d))).unwrap_or(first);
         why.push(format!("{what} odsud do koše {goes}, {stays} v „{}“", dir.display()));
     }
+    // Now, before an older version comes back to the same path with tags of its own.
+    crate::tags::moved(&r.facts.iter().filter(|f| matches!(f, Fact::Recycled(..))).filter_map(tagged_move).collect::<Vec<_>>());
     let mut ways = Ways::default();
     for (i, (f, item)) in asked.iter().enumerate() {
         let done = r.facts.iter().find_map(|d| match d {

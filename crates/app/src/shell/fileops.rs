@@ -15,7 +15,7 @@ pub fn nothing_after() -> After {
 }
 
 /// "přesun „a.txt“", "kopírování 3 položek": an operation's name in notes, first case.
-fn what(verb: &str, paths: &[PathBuf]) -> String {
+pub(crate) fn what(verb: &str, paths: &[PathBuf]) -> String {
     match paths {
         [p] => format!("{verb} „{}“", ops::name(p)),
         v => format!("{verb} {} položek", v.len()),

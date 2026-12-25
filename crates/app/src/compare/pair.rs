@@ -530,3 +530,7 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     *app.scope_rects.borrow_mut() = vec![l.more];
     c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
 }
+
+#[cfg(test)]
+#[path = "pair_tests.rs"]
+mod tests;

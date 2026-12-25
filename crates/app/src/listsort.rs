@@ -137,7 +137,8 @@ pub fn sort_in(entries: &mut [Entry], dir: &Path, key: SortKey, ascending: bool,
     }
     // The column first. Text of which there is little becomes a rank; every location its own key.
     let nums: Vec<u64> = match key {
-        SortKey::Name | SortKey::Location => Vec::new(),
+        // (What was compared has an order of its own: `Order::sort`.)
+        SortKey::Name | SortKey::Location | SortKey::Compare => Vec::new(),
         SortKey::Modified => entries.iter().map(|e| e.modified).collect(),
         SortKey::Created => entries.iter().map(|e| e.created).collect(),
         // Folders carry their size once the index has reported it (0 until then).

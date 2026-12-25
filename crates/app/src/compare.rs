@@ -587,6 +587,7 @@ impl Walk {
     }
 }
 
+mod copy;
 mod pair;
 pub use pair::*;
 
