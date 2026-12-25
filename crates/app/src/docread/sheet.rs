@@ -383,8 +383,9 @@ fn cell(x: &mut Xml, f: &Formats, col: usize) -> Option<SheetCell> {
     let number = value.trim().parse::<f64>().ok().filter(|n| n.is_finite());
     let (text, right) = match (kind.as_str(), number) {
         ("inlineStr", _) => (own.unwrap_or(value), false),
-        // A program that wrote the formula did not count it: better than an empty cell.
-        _ if value.is_empty() && !formula.is_empty() => (format!("={formula}"), false),
+        // A program that wrote the formula did not count it: better than an empty cell. One whose
+        // result is an empty text says so.
+        _ if value.is_empty() && !formula.is_empty() && kind != "str" => (format!("={formula}"), false),
         ("s", _) => return value.trim().parse().ok().map(|n| SheetCell { shared: Some(n), ..SheetCell::new(col, String::new(), false) }),
         ("b", Some(n)) => (if n == 0.0 { "NEPRAVDA" } else { "PRAVDA" }.into(), false),
         ("" | "n", Some(n)) => (shown(n, f.code(style), f.mac), true),
