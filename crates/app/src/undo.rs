@@ -201,6 +201,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     crate::usage::changed(&d.report);
     let turned = d.report.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(&**path) } else { None }).collect();
     crate::thumbs::forget(&turned);
+    crate::media::forget(&turned);
     crate::preview::changed(&turned);
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
