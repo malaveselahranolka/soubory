@@ -688,11 +688,12 @@ pub fn drag_ends(d: &IDataObject, moved: bool) {
     }
 }
 
-/// Not there any more, while its drive is, also one a link leads to: an unplugged one takes nothing off
-/// the shelf.
+/// Not there any more, while the drive its folder is on is, also one a link leads to: an unplugged one
+/// takes nothing off the shelf. Where the item itself led, if it was a link, does not matter.
 fn moved_off(p: &Path) -> bool {
     let lost = |p: &Path| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    !crate::fsys::hung(p) && lost(p) && p.ancestors().last().is_some_and(|root| root.exists()) && crate::links::key(p).is_none_or(|k| Path::new(&k).exists())
+    let Some(dir) = p.parent() else { return false };
+    !crate::fsys::hung(dir) && lost(p) && p.ancestors().last().is_some_and(|root| root.exists()) && crate::links::place(dir).is_none_or(|k| Path::new(&k).exists())
 }
 
 /// „Vyprázdnit poličku“.
@@ -810,6 +811,23 @@ mod tests {
         // Nor does one behind a link that is.
         let (_d, link) = crate::links::tests::elsewhere("shelf");
         assert!(!moved_off(&link.join("a.txt")));
+        // The link itself was on a drive that is there.
+        std::fs::remove_dir(&link).unwrap();
+        assert!(moved_off(&link));
+    }
+
+    /// Nor does it matter to a link itself that what it leads to does not answer.
+    #[test]
+    fn a_link_to_a_silent_drive_can_be_moved() {
+        let d = crate::links::tests::Dir::new("shelf-silent");
+        let (link, far) = (d.0.join("odkaz"), crate::fsys::free_drive(8));
+        crate::links::tests::junction(&link, &far.to_string_lossy());
+        assert!(crate::links::leaves(&link));
+        std::fs::remove_dir(&link).unwrap();
+        crate::fsys::hangs(&far, true);
+        let off = [&link, &link.join("a.txt")].map(|p| moved_off(p));
+        crate::fsys::hangs(&far, false);
+        assert_eq!(off, [true, false]);
     }
 
     #[test]
