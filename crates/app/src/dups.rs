@@ -813,6 +813,8 @@ fn start(app: &mut App) {
     }
     let d = &mut app.tab_mut().dups;
     (d.job, d.leaves) = (Some(Job { s: s.clone(), hwnd }), false);
+    // The bar with "Zastavit" is there from now on.
+    app.relayout();
     let worker = s.clone();
     crate::bg::run(app, move || run(root, hidden, downloads, &worker), move |app, ()| arrived(app, id, &s));
 }
@@ -927,6 +929,8 @@ pub fn ask_again(app: &mut App) {
     LAST.with(|l| l.borrow_mut().take_if(|f| f.root == root));
     let t = app.tab_mut();
     (t.dups.job, t.dups.found, t.loaded_dir) = (None, None, None);
+    // (Not left to `list`, which would take over what another tab has.)
+    start(app);
 }
 
 /// The drive is about to be removed: the search on it ends with what it has found.
@@ -1216,7 +1220,9 @@ fn words(t: &Tab) -> Vec<String> {
     match (&t.dups.job, &t.dups.found) {
         (Some(j), _) => vec![going_on(&j.s.now())],
         (None, Some(f)) => match f.halt() {
-            Some(s) => vec![format!("{s} {}", f.summary()), s],
+            Some(s) if f.groups > 0 => vec![format!("{s} {}", f.summary()), s],
+            // (Of what was not compared nobody knows.)
+            Some(s) => vec![s],
             None => vec![f.summary()],
         },
         _ => Vec::new(),
@@ -1229,6 +1235,7 @@ pub fn status(t: &Tab) -> String {
     if let Some(f) = t.dups.found.as_ref().filter(|_| t.dups.job.is_none()) {
         for (what, n) in [("jen online", f.online), ("nepřečteno", f.unread)] {
             if n > 0 {
+                s.truncate(s.trim_end_matches('.').len());
                 s += &format!(", {what}: {}", thousands(n));
             }
         }
@@ -2147,7 +2154,7 @@ mod tests {
             t
         };
         assert_eq!(status(&f(None)), "Žádné duplicity, jen online: 214, nepřečteno: 3");
-        assert_eq!(status(&f(Some("14,2 z 86 GB"))), "Zastaveno. Porovnáno 14,2 z 86 GB. Žádné duplicity, jen online: 214, nepřečteno: 3");
+        assert_eq!(status(&f(Some("14,2 z 86 GB"))), "Zastaveno. Porovnáno 14,2 z 86 GB, jen online: 214, nepřečteno: 3");
         assert_eq!(empty(&f(None)), ("Žádné duplicity", "Soubory od 1 MB, bez složek Windows a programů.".into()));
         assert_eq!(empty(&f(Some(""))).0, "Hledání je zastavené");
         LAST.with(|l| l.take());
