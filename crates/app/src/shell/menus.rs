@@ -26,6 +26,8 @@ pub(super) struct Shown {
     own: Vec<isize>,
     /// The extensions stopped answering.
     silent: std::cell::Cell<bool>,
+    /// The place only shows its items (Loc::only_shows).
+    shows: bool,
 }
 
 fn shown() -> Option<Rc<Shown>> {
@@ -86,6 +88,16 @@ fn text_of(m: HMENU, k: i32) -> String {
     let mut buf = [0u16; 260];
     let n = unsafe { GetMenuStringW(m, k as u32, Some(&mut buf), MF_BYPOSITION) }.max(0) as usize;
     String::from_utf16_lossy(&buf[..n]).split('\t').next().unwrap_or("").replace('&', "").to_lowercase()
+}
+
+/// „Odeslat“ of the menu `top` has just been filled as `m`: a ZIP would lie beside the items.
+fn send_without_zip(top: HMENU, m: HMENU) {
+    let sends = |k| info_of(top, k, MIIM_SUBMENU).is_some_and(|i| i.hSubMenu == m) && ["odeslat", "send to"].contains(&&*text_of(top, k));
+    if (0..count(top)).any(sends) {
+        for k in (0..count(m)).rev().filter(|&k| text_of(m, k).contains("zip")) {
+            let _ = unsafe { DeleteMenu(m, k as u32, MF_BYPOSITION) };
+        }
+    }
 }
 
 /// The view's own submenus in a folder's background menu; they carry no verb.
@@ -174,6 +186,9 @@ pub fn menu_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Op
     }
     if msg == WM_INITMENUPOPUP && !own {
         let m = HMENU(wparam.0 as *mut c_void);
+        if s.shows {
+            send_without_zip(HMENU(s.host.shown as *mut c_void), m);
+        }
         if count(m) == 0 {
             append(m, 0, if s.silent.get() { "Nabídka rozšíření neodpovídá" } else { "Žádné položky" }, false, false);
         }
@@ -211,7 +226,7 @@ pub(super) fn track_shell(app: &mut App, m: HMENU, pt: POINT, align: TRACK_POPUP
     };
     id.set(host.id());
     host.shown = m.0 as isize;
-    let s = Rc::new(Shown { host, slots: without, verbs: RefCell::default(), own, silent: false.into() });
+    let s = Rc::new(Shown { host, slots: without, verbs: RefCell::default(), own, silent: false.into(), shows: app.tab().loc.only_shows() });
     let late = match s.host.take(WAIT_MS) {
         Some(f) => {
             s.merge(f);
@@ -976,6 +991,20 @@ pub fn save_search(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_that_only_shows_sends_into_no_zip() {
+        unsafe {
+            let m = CreatePopupMenu().unwrap();
+            let (send, other) = (submenu(m, "&Odeslat"), submenu(m, "7-Zip"));
+            for s in [send, other] {
+                ["Dokumenty", "Komprimovaná složka (metoda ZIP)", "Příjemce pošty"].iter().enumerate().for_each(|(i, t)| append(s, 10 + i as u32, t, false, true));
+                send_without_zip(m, s);
+            }
+            assert_eq!([send, other].map(|s| (0..count(s)).map(|k| info_of(s, k, MIIM_ID).unwrap().wID).collect::<Vec<_>>()), [vec![10, 12], vec![10, 11, 12]]);
+            let _ = DestroyMenu(m);
+        }
+    }
 
     #[test]
     fn a_submenu_of_eight_is_no_separator() {

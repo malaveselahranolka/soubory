@@ -288,6 +288,52 @@ pub fn refresh(app: &mut App) {
     }
 }
 
+/// Folders are somewhere else now (follow.rs): they stay open there, with what is open in them. Under a
+/// place of the sidebar that went away itself nothing changes, for its row keeps the old path.
+pub fn follow(app: &mut App, ways: &crate::follow::Ways) {
+    if !app.prefs.side_tree {
+        return;
+    }
+    let mut any = false;
+    let mut to = |p: PathBuf| match ways.path(&p) {
+        Some(n) => {
+            any = true;
+            n
+        }
+        None => p,
+    };
+    for (root, open) in &mut app.tree.open {
+        if ways.path(root).is_none() {
+            *open = std::mem::take(open).into_iter().map(&mut to).collect();
+        }
+    }
+    app.tree.kids = std::mem::take(&mut app.tree.kids).into_iter().map(|(p, k)| (to(p), k)).collect();
+    for (dir, k) in &mut app.tree.kids {
+        let Some(dirs) = &mut k.dirs else { continue };
+        dirs.retain_mut(|kid| {
+            let Some(n) = ways.path(&kid.path) else { return true };
+            any = true;
+            if let Some(name) = n.file_name().filter(|_| n.file_name() != kid.path.file_name()) {
+                kid.label = name.to_string_lossy().into_owned();
+            }
+            kid.path = n;
+            kid.path.parent() == Some(&**dir)
+        });
+    }
+    if any {
+        // The row in focus is found again by its new path.
+        for r in &mut app.side_rows {
+            if let Row::Item { loc, twig: Twig { root: Some(root), .. }, .. } = r
+                && ways.path(root).is_none()
+            {
+                ways.loc(loc);
+            }
+        }
+        regrow(app);
+        refresh(app);
+    }
+}
+
 /// The folder on show changed on disk.
 pub fn folder_changed(app: &mut App) {
     if app.prefs.side_tree
@@ -511,6 +557,7 @@ mod tests {
 
     /// An offscreen window (listings come at once) with `dir` among the favourites and the tree on.
     fn window(dir: &Path) -> App {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
         let mut app = App::new(Loc::Folder(dir.to_path_buf()));
         app.offscreen = true;
         (app.w, app.h) = (1100.0, 700.0);
@@ -603,6 +650,25 @@ mod tests {
         crate::prefs::change(&mut app, |p| p.side_tree = false);
         assert!(app.side_rows.iter().all(|r| !grown(r) && !matches!(r, Row::Item { twig, .. } if twig.open.is_some())));
         assert!(app.tree.kids.is_empty() && app.tree.open.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A folder that fm renames stays open with all that is open in it, the row in focus too.
+    #[test]
+    fn a_renamed_folder_stays_open() {
+        let d = scratch("renamed", &[r"m\in\deep", "z"]);
+        let mut app = window(&d);
+        for p in [d.clone(), d.join("m"), d.join(r"m\in")] {
+            let k = row(&app, &p);
+            fold(&mut app, k, true);
+        }
+        app.focus = Focus::Bar(Hit::SideRow(row(&app, &d.join(r"m\in"))));
+        let rename = |app: &mut App, a: &str, b: &str| crate::shell::rename(app, &d.join(a), b, |_, _, _, r| assert_eq!(r, Ok(())));
+        rename(&mut app, "m", "zz");
+        assert_eq!(under(&app), ["> z", "v zz", "  v in", "    > deep"]);
+        assert_eq!(app.focus, Focus::Bar(Hit::SideRow(row(&app, &d.join(r"zz\in")))));
+        crate::undo::undo(&mut app);
+        assert_eq!(under(&app), ["v m", "  v in", "    > deep", "> z"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

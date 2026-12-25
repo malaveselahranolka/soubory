@@ -260,7 +260,7 @@ fn fake_slow(name: &str) {
 
 /// Debug builds: an extension that crashes: a jump into the header of the library `name` says.
 #[cfg(debug_assertions)]
-fn fake_crash(name: &str) {
+pub(super) fn fake_crash(name: &str) {
     if let Some(dll) = std::env::var_os(name) {
         unsafe {
             let m = windows::Win32::System::LibraryLoader::LoadLibraryW(PCWSTR(wide(&dll.to_string_lossy()).as_ptr())).unwrap();

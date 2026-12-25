@@ -9,7 +9,7 @@ use crate::panes;
 use crate::shellns::ShellId;
 use crate::viewstore::Look;
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetForegroundWindow, SetTimer};
 
@@ -50,6 +50,8 @@ struct Kept {
     by_rank: bool,
     /// The right half of the card before it, and whether that half was used last.
     right: Option<bool>,
+    /// In Columns: the folder of the first one, when there are any to the left.
+    left: Option<PathBuf>,
 }
 
 pub(crate) fn place_text(loc: &Loc) -> String {
@@ -116,6 +118,10 @@ fn write_text(s: &Session) -> String {
             // A right half has a name of its own: a fm without panes passes over it.
             let (name, on) = k.right.map_or(("tab", String::new()), |on| ("pane", format!("/{}", on as u8)));
             t.push_str(&format!("{name}={look}/{}{on}\t{}\n", k.by_rank as u8, place_text(&k.loc)));
+            if let Some(p) = &k.left {
+                // (A fm that does not know it passes over the line.)
+                t.push_str(&format!("left={}\n", p.display()));
+            }
         }
     }
     t
@@ -141,8 +147,13 @@ fn read_text(text: &str) -> Session {
                 let Some(loc) = place_of(loc) else { continue };
                 let (how, on) = if name == "pane" { how.rsplit_once('/').unwrap_or((how, "")) } else { (how, "") };
                 let (look, rank) = how.rsplit_once('/').unwrap_or((how, ""));
-                w.tabs.push(Kept { loc, look: Look::read(look), by_rank: rank != "0", right: half.then_some(on == "1") });
+                w.tabs.push(Kept { loc, look: Look::read(look), by_rank: rank != "0", right: half.then_some(on == "1"), left: None });
                 left = !half;
+            }
+            Some(("left", v)) if !v.is_empty() => {
+                if let Some(k) = s.windows.last_mut().and_then(|w| w.tabs.last_mut()) {
+                    k.left = Some(v.into());
+                }
             }
             _ => {}
         }
@@ -213,7 +224,7 @@ fn save(open: bool) {
             let on = |k: usize| a.tabs[k].right.then(|| a.tabs[k - 1].right_on);
             // Duplicates open as the plain folder, so in its look.
             let look = |t: &Tab| if let Loc::Duplicates(p) = &t.loc { crate::viewstore::look(&Loc::Folder(p.clone())) } else { Look::of(t) };
-            let kept = |(k, t): (usize, &Tab)| Kept { loc: t.loc.clone(), look: Some(look(t)), by_rank: t.by_rank, right: on(k) };
+            let kept = |(k, t): (usize, &Tab)| Kept { loc: t.loc.clone(), look: Some(look(t)), by_rank: t.by_rank, right: on(k), left: first_column(t) };
             s.windows.push(Window { place: crate::prefs::placement(a), cur: panes::slot(&a.tabs, a.cur), tabs: a.tabs.iter().enumerate().map(kept).collect() });
         }
     });
@@ -290,6 +301,12 @@ fn restore(only_open: bool) -> Option<HWND> {
     last
 }
 
+/// The folder of the first column to the left; of a tab not shown yet, of the one it will have.
+fn first_column(t: &Tab) -> Option<PathBuf> {
+    let columns = if t.cols_left.is_empty() { t.chain.clone() } else { crate::views::left_dirs(t) };
+    columns.into_iter().next().filter(|_| t.view == View::Columns)
+}
+
 /// The tabs of a window, and which of them is open: the half used last of card `cur`.
 fn opened(kept: Vec<Kept>, cur: usize) -> (Vec<Tab>, usize) {
     let mut tabs: Vec<Tab> = Vec::new();
@@ -300,6 +317,10 @@ fn opened(kept: Vec<Kept>, cur: usize) -> (Vec<Tab>, usize) {
             None => crate::viewstore::enter(&mut t, false),
         }
         (t.by_rank, t.stale) = (k.by_rank, true);
+        if let (Some(first), Some(p)) = (k.left, t.loc.folder()) {
+            t.chain = p.ancestors().skip(1).take_while(|d| d.starts_with(&first)).map(Path::to_path_buf).collect();
+            t.chain.reverse();
+        }
         crate::search::landed(&mut t);
         if let (Some(on), Some(left)) = (k.right, tabs.last_mut()) {
             (t.right, left.right_on) = (true, on);
@@ -338,7 +359,7 @@ mod tests {
 
     fn kept(loc: Loc) -> Kept {
         let look = Look { view: View::Tiles, icon: 96.0, sort: SortKey::Location, asc: false, group: GroupKey::Kind, group_asc: Some(true), cols: vec![(SortKey::Name, 0.0), (SortKey::Size, 90.0)] };
-        Kept { loc, look: Some(look), by_rank: false, right: None }
+        Kept { loc, look: Some(look), by_rank: false, right: None, left: None }
     }
 
     /// Both halves of every card come back, the open card and its half in use too; a fm without
@@ -365,6 +386,45 @@ mod tests {
         let s = read_text("window=0,0,900,900,0,1\ntab=/1\ttag\t99\npane=/1/1\tcomputer\npane=/1/1\trecents\ntab=/1\trecents");
         let (tabs, cur) = opened(s.windows[0].tabs.clone(), 1);
         assert_eq!((tabs.len(), panes::count(&tabs), cur), (3, 2, 2));
+    }
+
+    /// The columns to the left of the open folder come back, those that were there and no others.
+    #[test]
+    fn the_columns_come_back() {
+        let d = std::env::temp_dir().join(format!("fm-session-columns-{}", std::process::id()));
+        std::fs::create_dir_all(d.join(r"a\b\c")).unwrap();
+        let mut app = App::new(Loc::Folder(d.clone()));
+        app.offscreen = true;
+        app.tab_mut().view = View::Columns;
+        app.reload(None);
+        for _ in 0..2 {
+            app.tab_mut().sel.select_only(0);
+            crate::views::sync_columns(&mut app);
+            assert!(crate::views::column_right(&mut app, true));
+        }
+        let columns = |t: &Tab| crate::views::left_dirs(t);
+        let was = vec![d.clone(), d.join("a")];
+        assert_eq!((columns(app.tab()), app.tab().loc.clone()), (was.clone(), Loc::Folder(d.join(r"a\b"))));
+        // Written and read twice: the second time the card was not shown in between.
+        let mut left = first_column(app.tab());
+        for _ in 0..2 {
+            let mut k = kept(app.tab().loc.clone());
+            (k.look.as_mut().unwrap().view, k.left) = (View::Columns, left);
+            let s = Session { open: true, windows: vec![Window { place: None, cur: 0, tabs: vec![k, kept(Loc::Computer)] }] };
+            let text = write_text(&s);
+            assert_eq!(read_text(&text), s);
+            // A fm that does not know the line passes over it.
+            assert_eq!(text.lines().filter(|l| l.starts_with("tab=")).count(), 2);
+            (app.tabs, app.cur) = opened(s.windows.into_iter().next().unwrap().tabs, 0);
+            left = first_column(app.tab());
+        }
+        app.after_tab_switch();
+        assert_eq!((columns(app.tab()), app.tab().cols_left[1].sel.first().map(|i| app.tab().cols_left[1].entries[i].name.clone())), (was, Some("b".to_string())));
+        // Not of a folder it does not lead to, and only in Columns.
+        let one = |left: &str| opened(vec![Kept { left: Some(left.into()), ..kept(Loc::Folder(r"X:\a\b".into())) }], 0).0.remove(0);
+        assert_eq!([r"X:\", r"X:\a", r"X:\b", r"X:\a\b"].map(|p| one(p).chain.len()), [2, 1, 0, 0]);
+        assert_eq!(first_column(&one(r"X:\")), None);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

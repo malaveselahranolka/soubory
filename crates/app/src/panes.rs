@@ -627,6 +627,30 @@ pub(crate) mod tests {
         (app, d)
     }
 
+    /// The mouse's Back and Forward go back where the pointer is, not where the keyboard is; beside the
+    /// panes in the one in use.
+    #[test]
+    fn the_side_buttons_act_under_the_pointer() {
+        let (mut app, d) = real("side");
+        let at = |app: &App| [0, 1].map(|k| app.tabs[k].loc.folder().unwrap().file_name().unwrap().to_string_lossy().into_owned());
+        app.go(Loc::Folder(d.clone()));
+        beside(&mut app, |app| app.go(Loc::Folder(d.clone())));
+        let root = d.file_name().unwrap().to_string_lossy().into_owned();
+        app.relayout();
+        let (left, right) = (app.lay.body, app.side.lay.body);
+        assert!(app.cur == 0 && right.x > left.x);
+        app.side_button(right.cx(), right.cy(), true);
+        assert_eq!((at(&app), app.cur), ([root.clone(), "b".into()], 1));
+        app.side_button(right.cx(), right.cy(), false);
+        assert_eq!(at(&app), [root.clone(), root.clone()]);
+        app.side_button(left.cx(), left.cy(), true);
+        assert_eq!((at(&app), app.cur), (["a".into(), root.clone()], 0));
+        // The sidebar belongs to neither.
+        app.side_button(4.0, 300.0, false);
+        assert_eq!((at(&app), app.cur), ([root.clone(), root], 0));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn serving_the_other_pane_leaves_everything_as_it_was() {
         let (mut app, d) = real("serve");

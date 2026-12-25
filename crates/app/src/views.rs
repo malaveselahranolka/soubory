@@ -124,6 +124,35 @@ pub fn left_dirs(t: &crate::app::Tab) -> Vec<PathBuf> {
     t.cols_left.iter().filter(|p| p.place.is_none()).map(|p| p.dir.clone()).collect()
 }
 
+/// The columns go on where their folders are now (follow.rs), each with its mark on the next one's new
+/// name. Those that do not lead to the open folder any more are built anew.
+pub fn follow(t: &mut crate::app::Tab, ways: &crate::follow::Ways, mut any: bool) -> bool {
+    for p in panes_mut(t) {
+        ways.rows(&p.dir, &p.sel, &mut p.entries);
+        ways.merged(&p.dir, &mut p.entries);
+        if let Some(n) = p.want.as_ref().and_then(|n| ways.item(&p.dir, n.as_ref())) {
+            p.want = Some(n.to_string_lossy().into_owned());
+        }
+        if let Some(l) = &mut p.place {
+            any |= ways.loc(l);
+        } else if let Some(d) = ways.path(&p.dir) {
+            // What was asked for at the old path has no answer.
+            (p.dir, p.req, p.waiting, p.due, any) = (d, 0, false, true, true);
+        }
+    }
+    if any {
+        let left = left_dirs(t);
+        let mut chain = left.clone();
+        crate::follow::lead(&mut chain, &t.loc);
+        if chain != left {
+            (t.cols_left, t.chain) = (Vec::new(), chain);
+        }
+        let folder = t.loc.folder();
+        t.col_right.take_if(|p| folder.is_some() && p.dir.parent() != folder);
+    }
+    any
+}
+
 /// Folders of the columns beside the active one, for the watch.
 pub fn pane_dirs(t: &crate::app::Tab) -> Vec<PathBuf> {
     t.cols_left.iter().chain(t.col_right.as_ref()).filter(|p| p.place.is_none() && !(p.due && p.since.is_some()) && !p.link).map(|p| p.dir.clone()).collect()

@@ -531,7 +531,7 @@ fn linked(p: PathBuf, there: impl Fn(&Path) -> std::result::Result<bool, u32> + 
 
 /// Whether there is a folder at `dir`: only what the disk itself says about it counts as a no. Err:
 /// there is no way to the disk, and why.
-fn folder_there(dir: &Path) -> std::result::Result<bool, u32> {
+pub fn folder_there(dir: &Path) -> std::result::Result<bool, u32> {
     match std::fs::metadata(dir) {
         Ok(m) => Ok(m.is_dir()),
         Err(e) => crate::fsys::Ways::default().blocked(dir).map_or(Ok(!matches!(e.raw_os_error(), Some(2 | 3))), Err),
@@ -1638,6 +1638,35 @@ mod tests {
             }
             assert!(a.exists() && bin.exists() && !o.0.join("cil").exists());
         }
+    }
+
+    /// Opened, it leads to its folder under another name and in another place, and is not rewritten. Not
+    /// into the bin, nor away from a new folder at the place it knows.
+    #[test]
+    fn a_shortcut_opens_its_folder_where_it_is_now() {
+        let o = Own::new("lnkopen");
+        let to = o.0.join("cil");
+        o.link(&to);
+        let lnk = o.0.join("cil – zástupce.lnk");
+        let was = std::fs::read(&lnk).unwrap();
+        let opened = || match crate::open::place(&lnk) {
+            Some(Loc::Folder(p)) => p,
+            _ => panic!("no folder"),
+        };
+        assert_eq!(opened(), to);
+        let mut now = to.clone();
+        for at in ["jinak", r"x\cil"] {
+            std::fs::create_dir_all(o.0.join("x")).unwrap();
+            std::fs::rename(&now, o.0.join(at)).unwrap();
+            now = o.0.join(at);
+            assert_eq!(opened(), now);
+        }
+        std::fs::create_dir(&to).unwrap();
+        assert_eq!(opened(), to);
+        std::fs::remove_dir(&to).unwrap();
+        o.deleted_dir("x/cil");
+        assert_eq!(opened(), to, "it says that it is not there");
+        assert_eq!(std::fs::read(&lnk).unwrap(), was);
     }
 
     /// A disk that is only waking up is no reason to refuse a drop: the operation waits for it.

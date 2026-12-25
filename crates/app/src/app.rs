@@ -125,20 +125,20 @@ pub struct Note {
 #[derive(Clone)]
 pub struct Step {
     pub loc: Loc,
-    at: At,
+    pub at: At,
     /// How it was shown, where the place itself opens otherwise: walked to in Columns, sorted results.
     look: Option<crate::viewstore::Look>,
     by_rank: bool,
     closed: std::collections::HashSet<String>,
     /// The columns to the left of it.
-    chain: Vec<PathBuf>,
+    pub chain: Vec<PathBuf>,
 }
 
 /// Where in a list the user was. Set back once the list is there (App::come_back).
 #[derive(Clone, Default)]
 pub struct At {
     /// The focused item: names repeat in search results and in the Recycle Bin.
-    item: Option<(Option<crate::shellns::ShellId>, std::ffi::OsString)>,
+    pub item: Option<(Option<crate::shellns::ShellId>, std::ffi::OsString)>,
     scroll: f32,
 }
 

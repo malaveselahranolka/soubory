@@ -27,6 +27,7 @@ mod dups;
 mod focus;
 mod filters;
 mod flow;
+mod follow;
 mod fsys;
 mod geom;
 mod gfx;

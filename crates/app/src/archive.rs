@@ -5,7 +5,7 @@ use crate::app::{App, Loc};
 use crate::progress::Plan;
 use crate::shell::ops::{Fact, Report};
 use crate::shellns::{self, ShellId};
-use crate::win::shell_threads;
+use crate::win::{shell_threads, shell_working};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -161,7 +161,7 @@ fn pack_into(owner: HWND, dir: &Path, name: &str, paths: &[PathBuf]) -> Outcome 
     let done = (|| {
         let data = crate::shell::data_object(owner, paths)?;
         let target = shellns::drop_target(owner, &ShellId::parse(&zip.to_string_lossy())?)?;
-        let before = shell_threads();
+        let before = shell_working();
         unsafe { shellns::put(&target, &data, false).ok()? };
         // Still empty: the user stopped it, or the shell has said what went wrong.
         Some(settled(&zip, before, || std::fs::metadata(&zip).is_ok_and(|m| m.len() > empty.len() as u64)))
@@ -206,7 +206,7 @@ fn stamp(zip: &Path) -> Option<(u64, std::time::SystemTime)> {
 /// items. `zip`: the archive the place is in. On a worker.
 pub(crate) fn hand_over(zip: Option<&Path>, put: impl FnOnce() -> bool) -> bool {
     let _turn = zip.map(|_| turn());
-    let (before, old) = (shell_threads(), zip.and_then(stamp));
+    let (before, old) = (shell_working(), zip.and_then(stamp));
     if !put() {
         return false;
     }
@@ -239,7 +239,7 @@ pub(crate) fn dropped(owner: HWND, files: Vec<PathBuf>, zip: PathBuf, (before, o
 type Before = (i32, Option<(u64, std::time::SystemTime)>);
 
 pub(crate) fn before(zip: &Path) -> Before {
-    (shell_threads(), stamp(zip))
+    (shell_working(), stamp(zip))
 }
 
 fn pump(ms: u32) {

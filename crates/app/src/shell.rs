@@ -345,9 +345,8 @@ pub fn open_path(hwnd: HWND, path: &Path) {
         }
         v.push(path.to_path_buf());
     }
-    let (path, owner, op) = (path.to_path_buf(), hwnd.0 as isize, crate::win::OpGuard::new());
+    let (path, owner, op) = (path.to_path_buf(), hwnd.0 as isize, crate::win::Launch::new());
     std::thread::spawn(move || unsafe {
-        let _op = op;
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         // The program started may come to the front.
         let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -362,7 +361,7 @@ pub fn open_path(hwnd: HWND, path: &Path) {
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
-        let _ = ShellExecuteExW(&mut sei);
+        let _ = op.call(|| ShellExecuteExW(&mut sei));
         OPENING.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != path);
         CoUninitialize();
     });
@@ -371,14 +370,20 @@ pub fn open_path(hwnd: HWND, path: &Path) {
 /// Several files of one type at once, through the default command of their menu: a player gets
 /// them as one playlist.
 pub fn open_together(hwnd: HWND, paths: Vec<PathBuf>) {
-    let owner = hwnd.0 as isize;
+    let (owner, op) = (hwnd.0 as isize, crate::win::Launch::new());
     host::run(move |own| unsafe {
+        let _op = crate::guard::Run::new(op);
+        #[cfg(debug_assertions)]
+        host::fake_crash("FM_FAKE_CRASH_COMMAND");
+        if cfg!(debug_assertions) && std::env::var_os("FM_FAKE_OPEN").is_some() {
+            return crate::prefs::log(&format!("open {} together", paths.len()));
+        }
         let Some(cm) = item_cm(own, &paths) else { return };
         let Ok(m) = CreatePopupMenu() else { return };
         if cm.QueryContextMenu(m, 0, SHELL_FIRST, SHELL_LAST, CMF_DEFAULTONLY).is_ok() {
             let id = GetMenuDefaultItem(m, 0, GMDI_USEDISABLED);
             if (SHELL_FIRST..=SHELL_LAST).contains(&id) {
-                invoke_with(&cm, HWND(owner as *mut c_void), id - SHELL_FIRST, paths[0].parent(), None, (false, false));
+                crate::win::opening(|| invoke_with(&cm, HWND(owner as *mut c_void), id - SHELL_FIRST, paths[0].parent(), None, (false, false)));
             }
         }
         let _ = DestroyMenu(m);
@@ -715,8 +720,9 @@ fn link_data(lnk: &Path, find: bool) -> Option<(PathBuf, u32)> {
         let mut buf = [0u16; 1024];
         let mut data = WIN32_FIND_DATAW::default();
         if find {
-            // A second at most.
-            sl.Resolve(HWND::default(), (SLR_NO_UI.0 | SLR_NOUPDATE.0 | SLR_NOSEARCH.0) as u32 | 1000 << 16).ok()?;
+            // A second at most (a test does not depend on how busy the machine is).
+            let ms: u32 = if cfg!(test) { 60_000 } else { 1000 };
+            sl.Resolve(HWND::default(), (SLR_NO_UI.0 | SLR_NOUPDATE.0 | SLR_NOSEARCH.0) as u32 | ms << 16).ok()?;
         }
         sl.GetPath(&mut buf, &mut data, 0).ok()?;
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);

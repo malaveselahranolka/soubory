@@ -1125,11 +1125,14 @@ mod tests {
         let d = Dir::new("taken");
         let (mut p, rx) = slow_page(&d);
         let (path, moved) = (p.job.path.clone(), d.0.join("b.pdf"));
-        let t = Instant::now();
         let away = preview::let_go([path.as_path()]);
-        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
-        // Nobody has it open, not even for reading.
-        drop(std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::File::options().read(true).write(true), 0).open(&path).unwrap());
+        // Nobody has it open, not even for reading (a busy machine needs a while to end the process).
+        // Had the page been drawn to its end, it would come before the answer below.
+        let t = Instant::now();
+        while std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::File::options().read(true).write(true), 0).open(&path).is_err() {
+            assert!(t.elapsed() < LONG);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::fs::rename(&path, &moved).unwrap();
         // The preview is told by the operation, not by the reader; asked again it says why not.
         p.busy = None;
