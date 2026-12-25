@@ -544,26 +544,36 @@ impl Drop for Reader<'_> {
     }
 }
 
-/// A name as text: no longer than a path can be, and nothing in it that moves the cursor.
+/// A name as text: no longer than a path can be, and nothing in it that moves the cursor or turns
+/// the reading around („a<RLO>fdp.exe“ would look like „aexe.pdf“).
 fn readable(name: PCWSTR) -> String {
     if name.is_null() {
         return "\u{FFFD}".into();
     }
     let w = unsafe { name.as_wide() };
     let w = &w[..w.len().min(32767)];
-    utf8_in_oem(w).unwrap_or_else(|| String::from_utf16_lossy(w)).replace(|c: char| c.is_control(), "\u{FFFD}")
+    utf8_in(CP_OEMCP, w).unwrap_or_else(|| String::from_utf16_lossy(w)).replace(|c: char| c.is_control() || turns(c), "\u{FFFD}")
+}
+
+/// Not seen itself, it orders the letters around it from right to left or back.
+pub fn turns(c: char) -> bool {
+    matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// macOS and Linux write UTF-8 into a ZIP and do not say so: read by the old page, each letter with
-/// an accent is two signs. Back in that page the bytes tell.
-fn utf8_in_oem(w: &[u16]) -> Option<String> {
-    if w.iter().all(|&c| c < 0x80) {
+/// an accent is two signs. Back in that page the bytes tell. A few letters with an accent may be
+/// valid UTF-8 by chance („ěž“ of the Czech page is one letter of Arabic): they stay, for UTF-8 gives
+/// signs that are no letters, or in other scripts long rows of them.
+fn utf8_in(page: u32, w: &[u16]) -> Option<String> {
+    let name = String::from_utf16_lossy(w);
+    let mut words = name.split(|c: char| c.is_ascii());
+    if words.all(|w| w.chars().count() < 4 && w.chars().all(char::is_alphabetic)) {
         return None;
     }
     unsafe {
         let mut lossy = BOOL(0);
         let mut b = vec![0; w.len() * 2];
-        let n = WideCharToMultiByte(CP_OEMCP, WC_NO_BEST_FIT_CHARS, w, Some(&mut b), PCSTR::null(), Some(&mut lossy));
+        let n = WideCharToMultiByte(page, WC_NO_BEST_FIT_CHARS, w, Some(&mut b), PCSTR::null(), Some(&mut lossy));
         b.truncate(n.max(0) as usize);
         String::from_utf8(b).ok().filter(|s| !lossy.as_bool() && !s.is_empty())
     }
@@ -729,7 +739,7 @@ mod tests {
     #[test]
     fn names_are_read_by_their_page_and_shown_as_they_are() {
         let d = dir("names");
-        let names: [(&[u8], u16); 9] = [
+        let names: [(&[u8], u16); 12] = [
             // é in every page of the command line in Europe, then UTF-8 that says so and does not.
             (b"\x82.txt", 0),
             ("Příloha č. 1 😀.txt".as_bytes(), 0x800),
@@ -740,15 +750,39 @@ mod tests {
             (b"/abs//z", 0),
             (b"a\x01b\x1B\n", 0),
             (b"plain.txt", 0),
+            // Two letters with a hook that are a letter of Arabic in UTF-8.
+            ("Soutěž.txt".as_bytes(), 0x800),
+            // What turns the reading around makes a picture of a program.
+            ("a\u{202E}fdp.exe".as_bytes(), 0x800),
+            ("b\u{2067}\u{61C}c".as_bytes(), 0x800),
         ];
         let b = list(&d, "a.zip", &zip(&names)).unwrap();
         let (v, _, note) = rows(shown(&b, "a.zip", false));
         let mut v: Vec<&str> = v.iter().map(|l| l.split_once('|').unwrap().0).collect();
         v.sort();
-        let mut want = vec!["é.txt", "Příloha č. 1 😀.txt", "Žluťoučký kůň.txt", "C:", "  x", "..", "  x", "  ..", "    y", "abs", "  z", "a\u{FFFD}b\u{FFFD}\u{FFFD}", "plain.txt"];
+        let mut want = vec!["é.txt", "Příloha č. 1 😀.txt", "Žluťoučký kůň.txt", "C:", "  x", "..", "  x", "  ..", "    y", "abs", "  z", "a\u{FFFD}b\u{FFFD}\u{FFFD}", "plain.txt", "Soutěž.txt", "a\u{FFFD}fdp.exe", "b\u{FFFD}\u{FFFD}c"];
         want.sort();
         assert_eq!(v, want);
-        assert!(note.starts_with("4 složky, 9 souborů, po rozbalení "), "{note}");
+        assert!(note.starts_with("4 složky, 12 souborů, po rozbalení "), "{note}");
+    }
+
+    /// By the page a Czech Windows has; [`readable`] asks this one for its own.
+    #[test]
+    fn letters_of_the_old_page_are_not_taken_for_utf_8() {
+        let read = |name: &str| utf8_in(852, &name.encode_utf16().collect::<Vec<_>>());
+        for kept in ["Soutěž", "děčko", "Ďábelská věž, běž", "oběť", "šíč", "plain", "příliš žluťoučký kůň"] {
+            assert_eq!(read(kept), None, "{kept}");
+        }
+        // What the page makes of UTF-8: signs of a frame, or whole words of nothing but letters with marks.
+        let page = |s: &str| {
+            let b: Vec<u8> = s.bytes().collect();
+            let mut w = vec![0; b.len()];
+            let n = unsafe { MultiByteToWideChar(852, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), &b, Some(&mut w)) };
+            String::from_utf16_lossy(&w[..n as usize])
+        };
+        for name in ["Žluťoučký kůň", "é", "Soutěž", "Souteˇz\u{30C}", "Привет", "你好", "Ελλάδα"] {
+            assert_eq!(read(&page(name)).as_deref(), Some(name), "{}", page(name));
+        }
     }
 
     #[test]
