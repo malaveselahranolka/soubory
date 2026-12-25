@@ -140,7 +140,9 @@ pub fn parts(app: &App) -> Parts {
     let b = app.lay.body;
     let n = app.merge.as_ref().map_or(0, |m| m.rows.len());
     let rest = PAD + 22.0 + 12.0 + 16.0 + ROW + PAD;
-    let list_h = (n.min(ROWS_MAX) as f32 * ROW + 2.0 * IN).min(app.h - 16.0 - rest).max(ROW + 2.0 * IN);
+    // Whole rows only: of a cut one just the accents would be seen.
+    let fit = ((app.h - 16.0 - rest - 2.0 * IN) / ROW).floor().max(1.0);
+    let list_h = fit.min(n.min(ROWS_MAX) as f32) * ROW + 2.0 * IN;
     let h = rest + list_h;
     // Beside a wide sidebar in a small window it goes over that too: it must stay readable.
     let w = W.min(app.w - 16.0);
@@ -665,6 +667,24 @@ mod tests {
         }
         // The window is gone: there is nobody to tell.
         over(None, &r, &some(1), late);
+    }
+
+    /// Two at once in one folder: each gets a file of its own.
+    #[test]
+    fn a_second_merge_meanwhile() {
+        let d = crate::swap::tests::Dir::new("merge-twice");
+        let jpg = crate::picture::tests::jpeg(None, 40, 24);
+        let job = Job { dir: d.0.clone(), items: vec![d.file("a.jpg", &jpg), d.file("b.jpg", &jpg)], ..job() };
+        let mut made = std::thread::scope(|s| {
+            let one = || {
+                let _com = crate::picture::tests::com();
+                write(&job, &job.dir).unwrap().path
+            };
+            [s.spawn(one), s.spawn(one)].map(|t| t.join().unwrap())
+        });
+        made.sort();
+        assert_eq!(made.map(|p| ops::name(&p)), ["x (2).pdf", "x.pdf"]);
+        assert_eq!(d.names(), ["a.jpg", "b.jpg", "x (2).pdf", "x.pdf"]);
     }
 
     /// Esc, a merge and a closed window all end the reading.

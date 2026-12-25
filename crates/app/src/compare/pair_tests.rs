@@ -103,7 +103,7 @@ fn what_cannot_be_compared_is_refused() {
 /// The quick actions work in a compared pane, and the marks follow what they did.
 #[test]
 fn pictures_are_turned_and_converted_in_a_compared_pane() {
-    use crate::shell::{C_TO_PNG, C_TURN_RIGHT, run_command};
+    use crate::shell::{C_TO_PDF, C_TO_PNG, C_TURN_RIGHT, run_command};
     let t = Trees::new("pictures");
     let jpg = crate::picture::tests::jpeg(Some(1), 40, 24);
     for side in [LEFT, RIGHT] {
@@ -141,6 +141,13 @@ fn pictures_are_turned_and_converted_in_a_compared_pane() {
     assert_eq!(note(&mut app), None);
     assert_eq!(marks(&mut app), [vec![row("a.jpg", "stejné"), row("a.png", "+ jen tady")], vec![row("a.jpg", "stejné")]]);
     assert!(app.compare.is_some() && !t.root(RIGHT).join("a.png").exists());
+    crate::undo::undo(&mut app);
+    assert_eq!(marks(&mut app), same);
+    app.tab_mut().sel.select_only(0);
+    note(&mut app);
+    run_command(&mut app, C_TO_PDF);
+    assert_eq!(note(&mut app), None);
+    assert_eq!(marks(&mut app), [vec![row("a.jpg", "stejné"), row("a.pdf", "+ jen tady")], vec![row("a.jpg", "stejné")]]);
     crate::undo::undo(&mut app);
     assert_eq!(marks(&mut app), same);
 }
