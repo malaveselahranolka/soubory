@@ -635,18 +635,29 @@ pub enum SortKey {
 
 /// Explorer's name order for the user's locale: case-insensitive, digits as numbers.
 pub fn name_cmp(a: &str, b: &str) -> Ordering {
-    let (wa, wb): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
-    let r = unsafe {
-        CompareStringEx(
-            PCWSTR::null(),
-            NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
-            &wa,
-            &wb,
-            None,
-            None,
-            None,
-        )
-    };
+    // Both as Windows wants them, and which name the second is. A search compares a million names
+    // with the same one: new strings each time were three quarters of the work.
+    thread_local!(static WIDE: RefCell<(Vec<u16>, Vec<u16>, String)> = RefCell::default());
+    let r = WIDE.with_borrow_mut(|(wa, wb, second)| {
+        wa.clear();
+        wa.extend(a.encode_utf16());
+        if second != b {
+            b.clone_into(second);
+            wb.clear();
+            wb.extend(b.encode_utf16());
+        }
+        unsafe {
+            CompareStringEx(
+                PCWSTR::null(),
+                NORM_IGNORECASE | SORT_DIGITSASNUMBERS,
+                wa,
+                wb,
+                None,
+                None,
+                None,
+            )
+        }
+    });
     match r {
         COMPARESTRING_RESULT(1) => Ordering::Less,
         COMPARESTRING_RESULT(3) => Ordering::Greater,
@@ -2012,6 +2023,34 @@ mod tests {
         assert_eq!(super::net_label("", "X:"), "Síťová jednotka (X:)");
         assert!(super::is_remote(std::path::Path::new(r"\\server\share\a")));
         assert!(!super::is_remote(std::path::Path::new("relative")));
+    }
+
+    /// [`name_cmp`] keeps strings between two calls; the order is that of new ones each time.
+    #[test]
+    fn a_name_compares_the_same_whatever_was_compared_before() {
+        let fresh = |a: &str, b: &str| {
+            let (wa, wb): (Vec<u16>, Vec<u16>) = (a.encode_utf16().collect(), b.encode_utf16().collect());
+            match unsafe { CompareStringEx(PCWSTR::null(), NORM_IGNORECASE | SORT_DIGITSASNUMBERS, &wa, &wb, None, None, None) }.0 {
+                1 => Ordering::Less,
+                3 => Ordering::Greater,
+                2 => a.cmp(b),
+                _ => a.to_lowercase().cmp(&b.to_lowercase()),
+            }
+        };
+        let long = "Příloha č. 7 ".repeat(40);
+        let names = [
+            "", "a", "A", "á", "a2", "a10", "a010", "a 2", "a-2", "a_2", "ab", "AB", "c", "C", "ch", "Ch", "CH", "cz", "č", "h", "ß", "ss", "x\u{301}", "ý", "İ", "i",
+            "Faktura 2.pdf", "faktura 2.pdf", "Faktura 02.pdf", "Faktura 10.pdf", "Žluťoučký kůň", "žluťoučký kůň", "北京.txt", "Пример", "\u{1F600}.png", "a\0b", "\u{200B}", "(kopie)", &long, &long[..long.len() - 1],
+        ];
+        for (i, a) in names.iter().enumerate() {
+            for (k, b) in names.iter().enumerate() {
+                assert_eq!(name_cmp(a, b), fresh(a, b), "{a:?} {b:?}");
+                assert_eq!(name_cmp(b, a), fresh(b, a), "{b:?} {a:?}");
+                // The same second name again, as a search asks.
+                let c = names[(i * 7 + k) % names.len()];
+                assert_eq!(name_cmp(c, a), fresh(c, a), "{c:?} {a:?}");
+            }
+        }
     }
 
     #[test]
