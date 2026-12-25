@@ -135,8 +135,13 @@ impl Ways {
     /// found" of both.
     pub fn blocked(&mut self, p: &Path) -> Option<u32> {
         let key = root_key(p)?;
-        *self.0.entry(key.clone()).or_insert_with(|| if hung(p) { Some(1460) } else { no_way(std::fs::metadata(format!("{}\\", key.trim_end_matches('\\'))).err()?.raw_os_error()? as u32, key.len() > 3) })
+        *self.0.entry(key.clone()).or_insert_with(|| if hung(p) { Some(1460) } else { root_says(&key) })
     }
+}
+
+/// Asks the root of a drive or a share (`root_key`): why there is no way to it, None when there is.
+fn root_says(key: &str) -> Option<u32> {
+    no_way(std::fs::metadata(format!("{}\\", key.trim_end_matches('\\'))).err()?.raw_os_error()? as u32, key.len() > 3)
 }
 
 /// What a root that cannot be read says of the way to it. (No access is an answer.)
@@ -544,7 +549,8 @@ fn list_dir_raw(dir: &Path, keep: impl Fn(u32) -> bool) -> std::io::Result<Vec<E
                 // BitLocker's "locked" is an HRESULT of its own, not a Win32 code.
                 let c = e.code().0;
                 let c = if c as u32 >> 16 == 0x8007 { c & 0xFFFF } else { c };
-                return Err(std::io::Error::from_raw_os_error(if c == 3 { Ways::default().blocked(dir).map_or(c, |w| w as i32) } else { c }));
+                // (Not by `Ways`: the disk has just answered, and this listing may count as one that waits.)
+                return Err(std::io::Error::from_raw_os_error(if c == 3 { root_key(dir).and_then(|k| root_says(&k)).map_or(c, |w| w as i32) } else { c }));
             }
         };
         loop {
@@ -1802,7 +1808,7 @@ pub fn disk_space(p: &Path) -> Option<(u64, u64)> {
     now
 }
 
-fn disk_space_raw(p: &Path) -> std::io::Result<(u64, u64)> {
+pub(crate) fn disk_space_raw(p: &Path) -> std::io::Result<(u64, u64)> {
     #[cfg(debug_assertions)]
     if fake_dead(p) {
         return Err(std::io::Error::from_raw_os_error(1117));
@@ -2242,6 +2248,19 @@ mod tests {
         let code = |p: &Path| list_dir(p, false).err().and_then(|e| e.raw_os_error());
         assert_eq!((code(&std::env::temp_dir().join("fm-neni")), code(&free_drive(3).join("a"))), (Some(3), Some(15)));
         assert_eq!([(2, true), (3, false), (5, true), (21, false), (67, true)].map(|(c, s)| no_way(c, s)), [Some(53), Some(15), None, Some(21), Some(67)]);
+    }
+
+    /// The listing that waited for the disk to wake up has its answer: the disk is not silent, also when
+    /// this very listing still counts as one that waits.
+    #[test]
+    fn a_disk_that_has_just_answered_is_not_silent() {
+        let p = free_drive(5).join("neni");
+        let key = root_key(&p).unwrap();
+        dir_tracker().map.lock().unwrap().insert(key.clone(), vec![(u64::MAX, Instant::now() - Duration::from_secs(60))]);
+        assert!(hung(&p));
+        let r = list_shown(&p, false);
+        dir_tracker().forget(&key);
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(15));
     }
 
     #[test]
