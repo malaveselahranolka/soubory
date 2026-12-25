@@ -570,7 +570,7 @@ pub fn turns(c: char) -> bool {
 fn utf8_in(page: u32, w: &[u16]) -> Option<String> {
     let name = String::from_utf16_lossy(w);
     let mut words = name.split(|c: char| c.is_ascii());
-    if words.all(|w| (w.chars().count() < 4 || w.chars().any(|c| c >= '\u{370}')) && w.chars().all(char::is_alphabetic)) {
+    if words.all(|w| (w.chars().count() < 4 || w.chars().all(|c| c >= '\u{370}')) && w.chars().all(char::is_alphabetic)) {
         return None;
     }
     unsafe {
@@ -802,6 +802,8 @@ mod tests {
             let n = unsafe { MultiByteToWideChar(866, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), &b, Some(&mut w)) };
             assert_eq!(read(&String::from_utf16_lossy(&w[..n as usize])).as_deref(), Some(name));
         }
+        // The American page has some Greek letters among the Latin ones: „πüéπüäπüå“.
+        assert_eq!(utf8_in(437, &"πüéπüäπüå".encode_utf16().collect::<Vec<_>>()).as_deref(), Some("あいう"));
     }
 
     #[test]
