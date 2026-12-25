@@ -114,6 +114,9 @@ pub struct Report {
     /// It went only because of what was looked at right before it. Taken back, it cannot be done again
     /// without that: Ctrl+Y does not offer it.
     pub once: bool,
+    /// Versions of a file that lie under another name than the one they are for: their `key` and that of the
+    /// name. Undo takes one of two away only while it has the other.
+    pub beside: HashMap<String, String>,
 }
 
 /// The size of a file and when it was written.

@@ -12,6 +12,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
@@ -40,6 +41,8 @@ struct Step {
     of: Vec<PathBuf>,
     /// Never done again (`Report::once`).
     once: bool,
+    /// See [`Report::beside`].
+    beside: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -200,7 +203,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
             let (lost, facts) = (lost(&d.report), d.facts);
             if !facts.is_empty() || lost.is_some() {
                 let of = d.op.sources().into_iter().filter(|p| crate::tags::binned(p)).collect();
-                push(Step { id, what: d.op.what.clone(), facts, lost, of, tried: false, once: d.report.once });
+                push(Step { id, what: d.op.what.clone(), facts, lost, of, tried: false, once: d.report.once, beside: d.report.beside.clone() });
             }
             if let Some(text) = progress::last_word(&d.op, &d.report) {
                 // A file that is missing now is no quiet news.
@@ -372,11 +375,11 @@ fn step(app: &mut App, back: bool) {
         app.fail(&format!("Nejde vrátit {} ({}).{next}", step.what, step.lost.as_deref().unwrap_or_default()));
         return;
     }
-    let (facts, of) = (step.facts.clone(), step.of.clone());
+    let (facts, of, beside) = (step.facts.clone(), step.of.clone(), step.beside.clone());
     let op = progress::begin(app.hwnd, step.what.clone(), Some(back), Plan::default());
     let since = Instant::now();
     let after: After = Box::new(move |app, r| select_back(app, r, since));
-    if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse(h, &facts, &of), after, MOMENT) {
+    if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse(h, &facts, &of, beside), after, MOMENT) {
         finish(*d, Some(app));
     }
 }
@@ -407,10 +410,10 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[Strin
         let Stacks { undo, redo } = &mut *s;
         let (from, to) = if back { (undo, redo) } else { (redo, undo) };
         if !kept.is_empty() && !dropped {
-            from.push(Step { id: step.id, what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: in_vain || step.tried && !some, once: step.once });
+            from.push(Step { id: step.id, what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: in_vain || step.tried && !some, once: step.once, beside: step.beside.clone() });
         }
         if some && !step.once {
-            to.push(Step { id: step.id, what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: false, once: false });
+            to.push(Step { id: step.id, what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: false, once: false, beside: r.beside.clone() });
         }
         from.last().map(|s| s.what.clone())
     });
@@ -439,27 +442,31 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[Strin
 // ---- taking facts back ---------------------------------------------------------------------------
 
 /// Reverses `facts`, last first. Returns what was done (as facts of its own, for the way
-/// forward), the facts that still hold, and why. `of`: see [`Step::of`].
-fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
-    let mut out = Report::default();
+/// forward), the facts that still hold, and why. `of`, `beside`: see [`Step`].
+fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf], beside: HashMap<String, String>) -> Outcome {
+    let mut out = Report { beside: beside.clone(), ..Default::default() };
     let mut kept: Vec<Fact> = Vec::new();
     let mut why: Vec<String> = Vec::new();
-    // The version there is the only one left where the other one is not in the bin any more: it stays.
-    let mut ways = Ways::default();
-    let mut lone: HashSet<String> = facts.iter().filter_map(|f| if let Fact::Recycled(p, bin) = f { Some(p).filter(|_| ways.blocked(bin).is_none() && !ops::there(bin)) } else { None }).map(|p| ops::key(p)).collect();
+    // The name a version is for.
+    let place = move |p: &Path| {
+        let k = ops::key(p);
+        beside.get(&k).cloned().unwrap_or(k)
+    };
     let there_now = |f: &Fact| match f {
-        Fact::Created(p) => Some(ops::key(p)),
-        Fact::Moved(a, p) if goes_to_bin(a) => Some(ops::key(p)),
+        Fact::Created(p) => Some(place(p)),
+        Fact::Moved(a, p) if goes_to_bin(a) => Some(place(p)),
         _ => None,
     };
+    // The version there is the only one left where the other one is not in the bin any more: it stays.
+    let mut ways = Ways::default();
+    let bins: HashMap<String, PathBuf> = facts.iter().filter_map(|f| if let Fact::Recycled(p, bin) = f { Some((place(p), bin.clone())) } else { None }).collect();
+    let mut lone: HashSet<String> = bins.iter().filter(|(_, bin)| ways.blocked(bin).is_none() && !ops::there(bin)).map(|(k, _)| k.clone()).collect();
     let now: HashSet<String> = facts.iter().filter_map(there_now).collect();
     lone.retain(|k| now.contains(k));
-    match lone.len() {
-        0 => {}
-        1 => why.push("1 položka zůstává, druhá verze už v koši není".into()),
-        n => why.push(format!("{} {}, druhé verze už v koši nejsou", ops::items(n), if n < 5 { "zůstávají" } else { "zůstává" })),
-    }
-    let rev: Vec<&Fact> = facts.iter().rev().filter(|f| !matches!(f, Fact::Recycled(p, _) if lone.contains(&ops::key(p))) && there_now(f).is_none_or(|k| !lone.contains(&k))).collect();
+    let is_of = |f: &Fact, set: &HashSet<String>| matches!(f, Fact::Recycled(p, _) if set.contains(&place(p))) || there_now(f).is_some_and(|k| set.contains(&k));
+    let rev: Vec<&Fact> = facts.iter().rev().filter(|f| !is_of(f, &lone)).collect();
+    // Those of which that turned out later: the bin may be emptied while its disk is waited for, or in a pause.
+    let late: Rc<RefCell<HashSet<String>>> = Rc::default();
     let mut i = 0;
     while i < rev.len() {
         if out.cancelled {
@@ -514,10 +521,32 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
                     Fact::Created(_) => of.iter().any(|p| !ops::there(p)) || rev[i..].iter().copied().chain(&kept).any(|f| matches!(f, Fact::Recycled(..))),
                     _ => false,
                 };
-                run_back(owner, &rev[i..i + n], to_bin, &mut out, &mut kept, &mut why);
+                let mut run = || run_back(owner, &rev[i..i + n], to_bin, &place, &mut out, &mut kept, &mut why);
+                if to_bin {
+                    let (place, bins, late) = (place.clone(), bins.clone(), late.clone());
+                    let other = move |p: &Path| {
+                        let k = place(p);
+                        let there = bins.get(&k).is_none_or(|bin| ops::there(bin));
+                        late.borrow_mut().extend((!there).then_some(k));
+                        there
+                    };
+                    ops::only_if(other, run);
+                } else {
+                    run();
+                }
                 i += n;
             }
         }
+    }
+    let mut late = late.take();
+    // (On a disk that is out it may still be there.)
+    let mut ways = Ways::default();
+    late.retain(|k| ways.blocked(&bins[k]).is_none());
+    kept.retain(|f| !is_of(f, &late));
+    match lone.len() + late.len() {
+        0 => {}
+        1 => why.insert(0, "1 položka zůstává, druhá verze už v koši není".into()),
+        n => why.insert(0, format!("{} {}, druhé verze už v koši nejsou", ops::items(n), if n < 5 { "zůstávají" } else { "zůstává" })),
     }
     kept.reverse();
     (out, kept, why)
@@ -595,16 +624,16 @@ fn swap_back(owner: HWND, run: &[&Fact], out: &mut Report, kept: &mut Vec<Fact>,
     out.facts.extend(r.facts);
 }
 
-/// `to_bin`: these came out of the bin and are the only ones there are.
-fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
+/// `to_bin`: these came out of the bin and are the only ones there are. `place`: the name a version is for.
+fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, place: &dyn Fn(&Path) -> String, out: &mut Report, kept: &mut Vec<Fact>, why: &mut Vec<String>) {
     let mut asked: Vec<(&Fact, Item)> = Vec::new();
     let mut gone: Vec<&Path> = Vec::new();
     let mut ways = Ways::default();
     let mut blocked = None;
     // What could not be taken away again keeps its place: what it had replaced waits with it.
-    let stay: HashSet<String> = kept.iter().filter_map(|f| if let Fact::Created(p) | Fact::Moved(_, p) = f { Some(ops::key(p)) } else { None }).collect();
+    let stay: HashSet<String> = kept.iter().filter_map(|f| if let Fact::Created(p) | Fact::Moved(_, p) = f { Some(place(p)) } else { None }).collect();
     for f in run {
-        if matches!(f, Fact::Recycled(a, _) if stay.contains(&ops::key(a))) {
+        if matches!(f, Fact::Recycled(a, _) if stay.contains(&place(a))) {
             kept.push((*f).clone());
             continue;
         }
@@ -677,6 +706,7 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
                 }
                 if let (Some(d), Some(n)) = (&item.dir, &item.name) {
                     if !ops::same(to, &d.join(n)) {
+                        out.beside.insert(ops::key(to), place(&d.join(n)));
                         why.push(format!("„{}“ je teď „{}“, to jméno už tu bylo", ops::name(Path::new(n)), ops::name(to)));
                     }
                 }
@@ -921,6 +951,38 @@ mod tests {
         assert_eq!(done(closed, vec![fact]), Some(("Vráceno jen zčásti: přesun 2 položek („a.txt“: soubor se používá)".into(), true)));
         assert_eq!(done(closed, vec![]), Some(("Vráceno: přesun 2 položek".into(), false)));
         assert_eq!(done(app.hwnd.0 as isize, vec![]), Some(("Vráceno: přesun 2 položek".into(), false)));
+    }
+
+    /// The disk was busy when Ctrl+Z asked whether the old version is still in the bin, and answers now.
+    #[test]
+    fn a_new_version_stays_when_the_old_one_is_gone_from_the_bin_of_a_busy_disk() {
+        struct Own(PathBuf);
+        impl Drop for Own {
+            fn drop(&mut self) {
+                empty_bin_of(&self.0);
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        let d = std::env::temp_dir().join(format!("fm-undo-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let d = Own(crate::shell::long_form(&d));
+        let p = d.0.join("a.txt");
+        for emptied in [false, true] {
+            std::fs::write(&p, "stará").unwrap();
+            let mut facts = ops::run_binned(HWND::default(), vec![Item::new(&p)]).facts;
+            assert_eq!(facts.len(), 1);
+            std::fs::write(&p, "nová").unwrap();
+            facts.push(Fact::Created(p.clone()));
+            if emptied {
+                empty_bin_of(&d.0);
+            }
+            crate::fsys::HANGS.set(1);
+            let (r, kept, why) = reverse(HWND::default(), &facts, &[], HashMap::new());
+            assert_eq!(crate::fsys::HANGS.get(), 0);
+            let (text, gone) = if emptied { ("nová", vec!["1 položka zůstává, druhá verze už v koši není".to_string()]) } else { ("stará", vec![]) };
+            assert_eq!((std::fs::read_to_string(&p).unwrap_or_default().as_str(), &why, kept.len()), (text, &gone, 0), "{r:?}");
+        }
     }
 
     fn app_note(h: HWND) -> Option<(String, bool)> {

@@ -252,6 +252,7 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
         };
         // Without the old one there is no way back: the new one stays on Ctrl+Z.
         if binned.contains_key(&k) || missing.contains(&k) {
+            r.beside.insert(ops::key(&place), k);
             r.facts.push(Fact::Created(place));
         } else {
             r.unsure |= !nuked.contains(&k);

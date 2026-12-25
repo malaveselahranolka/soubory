@@ -574,6 +574,56 @@ fn an_undo_after_the_bin_was_emptied_leaves_the_version_that_is_there() {
     assert_eq!(t.all(RIGHT), copied, "{}", said(&app));
 }
 
+/// Or while the undo waited, paused or for a disk: that is seen right before a new version goes.
+#[test]
+fn an_undo_during_which_the_bin_is_emptied_leaves_the_version_that_is_there() {
+    let t = mixed("emptying");
+    let mut app = app();
+    let was = t.all(RIGHT);
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    let copied = t.all(RIGHT);
+    let mut root = Some(long_form(&t.0.0));
+    progress::hook_next(move |_| root.take().into_iter().for_each(|r| crate::undo::empty_bin_of(&r)));
+    crate::undo::undo(&mut app);
+    let mut half = was.clone();
+    ["novy.txt", r"spolu\novy.txt", r"spolu\hluboko\Zpráva.docx"].iter().for_each(|n| drop(half.insert(n.to_string(), copied[*n].clone())));
+    assert_eq!(t.all(RIGHT), half, "{}", said(&app));
+    assert_eq!(said(&app), "Vráceno: kopírování 7 položek (3 položky zůstávají, druhé verze už v koši nejsou)");
+    assert_eq!(crate::undo::next(true), None);
+    crate::undo::redo(&mut app);
+    assert_eq!(t.all(RIGHT), copied, "{}", said(&app));
+}
+
+/// Also one that could not take the name of the old one, and an old one that came back under another name:
+/// the two belong together, whatever they are called.
+#[test]
+fn versions_of_other_names_belong_together_too() {
+    for redo in [false, true] {
+        let t = Own::new(&format!("stuck{redo}"));
+        t.0.file(LEFT, "a.txt", "nová verze", 0.0);
+        t.0.file(RIGHT, "a.txt", "stará", 50.0);
+        let (mut app, name) = (app(), t.p(RIGHT, "a.txt"));
+        // Somebody makes a file of that name in between.
+        progress::hook_next(move |_| {
+            let theirs = name.clone();
+            BETWEEN.set(Some(Box::new(move || std::fs::write(theirs, "cizí").unwrap())));
+        });
+        start(&app, t.roots(), LEFT, t.plan(LEFT));
+        let texts = |t: &Own| t.all(RIGHT).into_iter().map(|(n, v)| (n, v.0)).collect::<Vec<_>>();
+        assert_eq!(texts(&t), [("a.txt".into(), "cizí".into()), ("~fm-a.txt".into(), "nová verze".into())], "{}", said(&app));
+        if redo {
+            crate::undo::undo(&mut app);
+        }
+        let had = texts(&t);
+        // (Windows gives the old one a name in its own language.)
+        assert!(had.len() == 2 && (!redo || had.iter().any(|f| f.1 == "stará")), "{had:?} {}", said(&app));
+        crate::undo::empty_bin_of(&long_form(&t.0.0));
+        if redo { crate::undo::redo(&mut app) } else { crate::undo::undo(&mut app) };
+        assert_eq!(texts(&t), had, "{}", said(&app));
+        assert!(said(&app).ends_with("(1 položka zůstává, druhá verze už v koši není)"), "{}", said(&app));
+    }
+}
+
 /// The way forward: the old versions are back, and the new ones are gone from the bin.
 #[test]
 fn a_redo_after_the_bin_was_emptied_leaves_the_version_that_is_there() {
