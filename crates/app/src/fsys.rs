@@ -109,7 +109,7 @@ fn fake_dead(p: &Path) -> bool {
 /// fails every read only after a long retry, so for a while nothing reads it on its own; a drive
 /// event, F5 and going to a folder there ([`retry`]) ask it again.
 static DEAD: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
-const DEAD_FOR: Duration = Duration::from_secs(30);
+const DEAD_FOR: Duration = Duration::from_secs(if cfg!(test) { 600 } else { 30 });
 
 fn is_dead(key: &str) -> bool {
     DEAD.lock().unwrap().iter().any(|(k, at)| k == key && at.elapsed() < DEAD_FOR)
@@ -161,10 +161,12 @@ fn no_way(code: u32, server: bool) -> Option<u32> {
     }
 }
 
-/// A drive letter nothing has here, each test its own.
+/// A drive letter nothing has here, each test its own. (Looked for once: a drive that comes while the tests
+/// run would give two of them the same one.)
 #[cfg(test)]
 pub(crate) fn free_drive(n: usize) -> PathBuf {
-    ["J:\\", "K:\\", "L:\\", "M:\\", "N:\\", "P:\\", "T:\\", "U:\\", "W:\\"].iter().map(PathBuf::from).filter(|p| gone(p)).nth(n).unwrap()
+    static FREE: LazyLock<Vec<PathBuf>> = LazyLock::new(|| ["J:\\", "K:\\", "L:\\", "M:\\", "N:\\", "P:\\", "T:\\", "U:\\", "W:\\"].iter().map(PathBuf::from).filter(|p| gone(p)).collect());
+    FREE[n].clone()
 }
 
 /// The device itself failed (not ready, CRC, gone, I/O error…), as opposed to an answer about the
