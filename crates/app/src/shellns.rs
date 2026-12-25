@@ -411,6 +411,7 @@ pub fn selection(app: &App) -> Option<Sel> {
 
 /// What is selected and does not go along with the paths of the rest.
 pub fn left_out(app: &App) -> Option<String> {
+    let Sel::Paths(_) = selection(app)? else { return None };
     let t = app.tab();
     let names: Vec<&str> = t.sel.indices().into_iter().map(|i| &t.entries[i]).filter(|e| e.id_only()).map(|e| e.name.as_str()).collect();
     (!names.is_empty()).then(|| format!("Bez cesty na disku, vynecháno: {}.", names.join(", ")))
@@ -922,6 +923,7 @@ mod tests {
                     }
                     Sel::Ids(ids) => {
                         assert!(ids.iter().all(|i| i.parent() == ids[0].parent()), "{rows:?}");
+                        assert_eq!(left_out(&app), None, "{rows:?}");
                         Err(ids.len())
                     }
                 }
