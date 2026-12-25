@@ -1252,8 +1252,16 @@ fn door_selected_files() {
 #[test]
 fn door_item_menu() {
     // Windows' own rows come later and are taken out by their verbs: elsewhere these stay.
-    assert!(menus::OWN_ITEM.ends_with(&["link", "rotate90", "rotate270"]));
-    assert!(menus::OWN_SHELL.ends_with(&["link", "cut", "copy", "delete", "rename"]), "with a drive among them");
+    let changes = ["cut", "delete", "rename", "extract", "link", "rotate90", "rotate270"];
+    let out = |v: &[&str]| changes.iter().filter(|c| v.contains(c)).count();
+    // Files, files with a drive, a phone with a drive. "Kopírovat" of a drive is refused there.
+    for (files, paths) in [(true, true), (false, true), (false, false)] {
+        let v = menus::own_verbs(files, true, paths);
+        assert_eq!((out(v), v.contains(&"copy")), (changes.len(), true));
+        // fm's own rows need a path.
+        assert_eq!(["properties", "copyaspath"].map(|s| v.contains(&s)), [paths; 2]);
+    }
+    assert_eq!([(true, true), (false, true)].map(|(files, paths)| out(menus::own_verbs(files, false, paths))), [4, 0]);
     let (mut b, places) = doors_bench("door-menu");
     let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
     let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];
@@ -1291,7 +1299,7 @@ fn doors_of_the_home_page() {
     crate::panes::open(&mut b.app, Loc::Folder(dst));
     let before = b.tree();
     type Door = fn(&mut App);
-    let doors: [(&str, Door); 13] = [
+    let doors: [(&str, Door); 14] = [
         ("Delete", |a| assert!(a.key(VK_DELETE, false, false, false))),
         ("Shift+Delete", |a| assert!(a.key(VK_DELETE, false, true, false))),
         ("Ctrl+X", |a| assert!(a.key(VK_X, true, false, false))),
@@ -1305,6 +1313,7 @@ fn doors_of_the_home_page() {
         ("turn left", |a| assert!(own_verb(a, "rotate270", &a.tab().selected_paths()))),
         ("turn right", |a| assert!(own_verb(a, "rotate90", &a.tab().selected_paths()))),
         ("cut", |a| verb_on_selection(a, "cut")),
+        ("Ctrl+D", |a| assert!(a.key(VK_D, true, false, false))),
     ];
     let (file, any) = (DROPEFFECT_COPY | DROPEFFECT_LINK, DROPEFFECT_LINK);
     for (picked, drag) in [(&["sub"][..], any), (&["Data (Q:)"], any), (&["a.txt"], file), (&FILES, file), (&["sub", "one"], any), (&["sub", "Data (Q:)", "a.txt"], any)] {
@@ -1314,11 +1323,9 @@ fn doors_of_the_home_page() {
             assert_eq!(b.note(), Loc::Home.refusal().unwrap(), "{name} {picked:?}");
         }
         // A folder of its own to work in it has none.
-        for (door, says) in [(duplicate as Door, ""), (|a| assert!(a.key(VK_D, true, false, false)), ""), (new_folder, "Tady nelze vytvořit složku.")] {
-            b.pick(picked);
-            door(&mut b.app);
-            assert_eq!(b.note(), says, "{picked:?}");
-        }
+        b.pick(picked);
+        new_folder(&mut b.app);
+        assert_eq!(b.note(), "Tady nelze vytvořit složku.", "{picked:?}");
         b.pick(picked);
         assert_eq!(crate::shell::drag_effects(&b.app), drag, "{picked:?}");
         // A drive goes to no command for files, alone or among them; nor is it copied.

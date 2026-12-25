@@ -1072,7 +1072,7 @@ fn describe(app: &App, e: &crate::fsys::Entry) -> String {
     }
     // A drive: its kind, and in words what its bar shows.
     if let Some(p) = e.full.as_deref().filter(|_| app.tab().is_drive(e)) {
-        return [crate::facts::drive_kind(p).map(String::from), crate::facts::drive_text(p)].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        return [Some(crate::columns::text(e, fsys::SortKey::Kind)), crate::facts::drive_text(p)].into_iter().flatten().collect::<Vec<_>>().join(", ");
     }
     if e.size_known() {
         parts.push(crate::fsys::format_size(e.size));
@@ -1794,6 +1794,29 @@ mod tests {
         assert_eq!(focused(&app), Some(k.clone()));
         app.pane.play = None;
         assert_eq!((resolve(&app, &k), focused(&app)), (None, None));
+    }
+
+    /// A place in the network that leads into a share, and a drive that is not connected: Windows has
+    /// no word for their kind and nobody knows their space.
+    #[test]
+    fn a_drive_nothing_is_known_of_has_a_description() {
+        let (place, gone) = (std::env::temp_dir().join(r"filmy\2024"), crate::fsys::free_drive(0));
+        // Nor is a server asked, which would hold up the window: this computer's own share has a word.
+        assert_eq!(crate::facts::drive_kind(std::path::Path::new(r"\\localhost\C$\")), None);
+        let mut app = crate::home::tests::page(&[], &[]);
+        for loc in [crate::app::Loc::Home, crate::app::Loc::Computer] {
+            app.tab_mut().loc = loc.clone();
+            for p in [&place, &gone] {
+                let e = crate::home::drive("filmy".into(), p.clone());
+                app.tab_mut().given.of.insert(p.clone(), 1);
+                assert!(app.tab().is_drive(&e));
+                assert_eq!(describe(&app, &e), crate::columns::text(&e, fsys::SortKey::Kind), "{loc:?} {p:?}");
+                app.tab_mut().entries = vec![e];
+                app.tab_mut().sel = crate::sel::Selection::new(1);
+                app.tab_mut().sel.select_only(0);
+                assert!(!pane_text(&app).trim_end().ends_with(','), "{}", pane_text(&app));
+            }
+        }
     }
 
     #[test]

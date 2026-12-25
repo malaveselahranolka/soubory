@@ -415,6 +415,9 @@ pub fn new_folder_with_selection(app: &mut App) {
 
 /// Finder's Duplicate (Ctrl+D): "name - kopie.ext" next to the original, via the shell copy engine.
 pub fn duplicate(app: &mut App) {
+    if app.refuses() {
+        return;
+    }
     let paths = app.tab().selected_paths();
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         return;
