@@ -64,9 +64,9 @@ impl Look {
         let a = self.keys(keys);
         assert_eq!(a, [After::Undo(keys == "ctrl+z")]);
         undo(&mut self.app, keys == "ctrl+z");
-        let text = said();
+        // What is to be read once the picture from before is back.
         self.done();
-        text
+        said()
     }
 
     fn names(&self) -> Vec<String> {

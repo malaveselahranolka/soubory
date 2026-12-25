@@ -76,6 +76,8 @@ struct Ql {
     from: Option<(PathBuf, bool)>,
     /// What came of the last turn or crop, and whether that is bad news.
     said: Option<(String, bool)>,
+    /// It names its file, as after an undo, so it stays when another file comes on show.
+    names: bool,
 }
 
 thread_local! {
@@ -169,7 +171,7 @@ impl Ql {
         let view = Preview::new(hwnd, false, 2560);
         let (path, index, size, scale) = (PathBuf::new(), (1, 1), (0.0, 0.0), 1.0);
         let (hover, pressed, focus, own, crop, then, from, said) = Default::default();
-        Ql { hwnd, owner: HWND::default(), gfx, rt: None, view, quiet: false, path, entry, index, size, scale, hover, pressed, focus, theme, own, edits: false, crop, crops: false, then, from, said }
+        Ql { hwnd, owner: HWND::default(), gfx, rt: None, view, quiet: false, path, entry, index, size, scale, hover, pressed, focus, theme, own, edits: false, crop, crops: false, then, from, said, names: false }
     }
 
     /// The frame in the theme's colours. The glass look brings its opaque tokens, not real glass:
@@ -431,7 +433,10 @@ fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
     crate::media::soon(app, &path, &entry);
     with_ql(|ql| {
         if ql.path != path {
-            (ql.crop, ql.crops, ql.then, ql.from, ql.said) = Default::default();
+            (ql.crop, ql.crops, ql.then, ql.from) = Default::default();
+            if !ql.names {
+                ql.said = None;
+            }
         }
         ql.view.hidden = hidden;
         (ql.own, ql.edits, ql.index) = (own, edits, index);
@@ -579,6 +584,7 @@ pub fn undone(app: &mut App, text: &str, bad: bool, r: &crate::shell::ops::Repor
     let gone = |p: &Path| r.facts.iter().any(|f| matches!(f, crate::shell::ops::Fact::Recycled(a, _) if a == p));
     let from = with_ql(|ql| {
         ql.say(text, bad);
+        ql.names = true;
         ql.from.take_if(|_| gone(&ql.path))
     });
     if let Some((from, false)) = from.flatten() {
@@ -607,7 +613,7 @@ impl Ql {
     }
 
     fn say(&mut self, text: &str, bad: bool) {
-        self.said = Some((text.to_string(), bad));
+        (self.said, self.names) = (Some((text.to_string(), bad)), false);
         self.after(TIMER_SAID, if bad { 9000 } else { 4000 });
         self.invalidate();
     }
@@ -1050,8 +1056,10 @@ fn draw_crop_button(ql: &Ql, c: &mut Canvas, t: &Theme, p: Part, b: Rect) {
     }
     let off = p == Part::CropSave;
     c.round(b, r, if hot && !off { t.press } else { t.field });
-    c.round_stroke(b, r, t.edge, 0.0);
-    c.text(&name, b, Font::Small, if off { t.ink3 } else { t.ink }, Align::Center);
+    // (All other inks are the same one in high contrast.)
+    let grey = if t.mode == crate::theme::Mode::HighContrast { t.ink4 } else { t.ink3 };
+    c.round_stroke(b, r, if off && t.mode == crate::theme::Mode::HighContrast { grey } else { t.edge }, 0.0);
+    c.text(&name, b, Font::Small, if off { grey } else { t.ink }, Align::Center);
 }
 
 fn draw_content(ql: &mut Ql, c: &mut Canvas, t: &Theme, area: Rect) {
