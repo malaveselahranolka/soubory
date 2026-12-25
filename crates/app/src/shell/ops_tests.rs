@@ -623,3 +623,113 @@ fn a_folder_with_very_long_names_comes_back_from_the_bin() {
     let r = run_back(HWND::default(), Kind::Move, vec![Item::onto(bin, &x)]);
     assert_eq!((r.facts, std::fs::read_to_string(&f).unwrap()), (vec![Fact::Moved(bin.clone(), x)], "deep".to_string()));
 }
+
+/// The folder as a drive of its own, as `subst` makes one. Nobody else is told, and it goes with this.
+struct Subst(PathBuf, Vec<u16>);
+impl Subst {
+    fn new(dir: &Path) -> Subst {
+        // (None of those that other tests take for free.)
+        let root = ["V:\\", "Y:\\", "S:\\", "R:\\", "H:\\"].iter().map(PathBuf::from).find(|p| fsys::gone(p)).unwrap();
+        let s = Subst(root, fsys::wide_os(dir));
+        unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM, PCWSTR(s.drive().as_ptr()), PCWSTR(s.1.as_ptr())).unwrap() };
+        s
+    }
+    fn drive(&self) -> Vec<u16> {
+        fsys::wide(&self.0.to_str().unwrap()[..2])
+    }
+}
+impl Drop for Subst {
+    fn drop(&mut self) {
+        let _ = unsafe { DefineDosDeviceW(DDD_NO_BROADCAST_SYSTEM | DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, PCWSTR(self.drive().as_ptr()), PCWSTR(self.1.as_ptr())) };
+    }
+}
+
+#[test]
+fn tmp_which_bin() {
+    let d = Dir::new("tmpwhich");
+    for n in ["sub.txt", "subdir/x.txt", "verb.txt", "UPPER.txt", "j/junc.txt"] {
+        d.w(n, "x");
+    }
+    assert!(crate::helper::quiet("cmd").args(["/c", "mklink", "/J"]).arg(d.p("link")).arg(d.p("j")).output().unwrap().status.success());
+    let s = Subst::new(&d.0);
+    let its = [s.0.join("sub.txt"), s.0.join("subdir"), PathBuf::from(format!(r"\\?\{}", d.p("verb.txt").display())), PathBuf::from(d.p("UPPER.txt").to_str().unwrap().to_uppercase()), d.p("link/junc.txt")];
+    let r = into_bin(&its.map(Item::new));
+    for f in &r.facts {
+        if let Fact::Recycled(a, b) = f { println!("FACT {} -> {}...{} there {}", name(a), &b.display().to_string()[..18.min(b.display().to_string().len())], b.starts_with(&d.0), there(b)); }
+    }
+    println!("REST failed {:?} no_bin {:?} nuked {:?}", r.failed.iter().map(|f| (name(&f.src), f.hr as u32)).collect::<Vec<_>>(), r.no_bin.iter().map(|p| name(p)).collect::<Vec<_>>(), r.nuked);
+    println!("bin folder in own root: {}", there(&d.p("$RECYCLE.BIN")));
+    let _ = std::fs::remove_dir(d.p("link"));
+}
+
+/// What nobody can count has no room: the bin is not to throw out others for it.
+#[test]
+fn what_cannot_be_counted_whole_does_not_go_into_the_bin() {
+    let d = Dir::new("uncountable");
+    let (x, closed) = (d.p("X"), d.w("X/closed/in.txt", "x").parent().unwrap().to_path_buf());
+    let icacls = |p: &Path, args: &[&str]| assert!(crate::helper::quiet("icacls").arg(p).args(args).output().unwrap().status.success());
+    icacls(&closed, &["/deny", "*S-1-1-0:(RD)"]);
+    BIN.set(Some((40, 100)));
+    let r = run_binned(HWND::default(), vec![Item::new(&x)]);
+    let at = if let Some(Fact::Recycled(_, bin)) = r.facts.first() { bin.clone() } else { x.clone() };
+    icacls(&at.join("closed"), &["/remove:d", "*S-1-1-0"]);
+    assert_eq!((&r.no_bin, r.facts.len(), r.nuked.len(), r.failed.len(), there(&x)), (&vec![x.clone()], 0, 0, 0, true), "{r:?}");
+}
+
+/// A disk that does not answer: nothing is known, the item is neither gone nor in the bin.
+#[test]
+fn nothing_goes_into_the_bin_of_a_disk_that_hangs() {
+    let _ = Dir::new("hangs");
+    let dead = fsys::free_drive(2);
+    fsys::mark_dead(&dead);
+    let p = dead.join("a.txt");
+    let r = run_binned(HWND::default(), vec![Item::new(&p)]);
+    assert_eq!((r.no_bin, r.nuked.len(), r.facts.len(), r.failed.len()), (vec![p], 0, 0, 0));
+}
+
+/// One bin has one count, however the paths of its things are written.
+#[test]
+fn one_bin_is_counted_once_however_its_paths_are_written() {
+    let d = Dir::new("spelled");
+    // Over 240 bytes, but not too long for the bin.
+    let long = d.p(&format!("{}/{}", "ž".repeat(50), "š".repeat(50)));
+    std::fs::create_dir_all(&long).unwrap();
+    let s = Subst::new(&d.0);
+    let upper = |p: PathBuf| PathBuf::from(p.to_str().unwrap().to_uppercase());
+    let files = ["A.TXT", "B.TXT", "C.TXT", "D.TXT", "E.TXT"].map(|n| d.w(n, &"x".repeat(30)));
+    std::fs::rename(&files[1], long.join("B.TXT")).unwrap();
+    let its = [files[0].clone(), long.join("B.TXT"), upper(files[2].clone()), s.0.join("D.TXT"), PathBuf::from(format!(r"\\?\{}", files[4].display()))];
+    assert!(its[1].to_str().unwrap().len() > 240 && !super::long(&its[1]));
+    // Two have room, whichever they are.
+    for first in 0..its.len() {
+        let mut order = its.clone();
+        order.rotate_left(first);
+        BIN.set(Some((40, 100)));
+        let r = run_binned(HWND::default(), order.iter().map(Item::new).collect());
+        assert_eq!((r.facts.len(), r.no_bin.len(), r.nuked.len(), r.failed.len()), (2, 3, 0, 0), "{r:?}");
+        for f in &r.facts {
+            if let Fact::Recycled(p, bin) = f {
+                let r = run_back(HWND::default(), Kind::Move, vec![Item::onto(bin, p)]);
+                assert_eq!(r.facts.len(), 1, "{r:?}");
+            }
+        }
+    }
+}
+
+/// The user cancels while a folder is counted, or right before it goes.
+#[test]
+fn a_cancel_leaves_what_is_being_counted() {
+    let d = Dir::new("cancelcount");
+    d.w("X/in/a.txt", "a");
+    d.w("a.txt", "a");
+    // It is asked before each thing, for each folder in it, and at the end.
+    for (it, n) in [("a.txt", 2), ("X", 2), ("X", 3), ("X", 4)] {
+        let its = d.p(it);
+        let (_, r) = crate::progress::tests::as_operation(|_, _| false, move |_| {
+            crate::progress::tests::cancel_at(n);
+            into_bin(&[Item::new(its)])
+        });
+        assert!(there(&d.p(it)) && r.cancelled && r.no_bin.is_empty() && r.failed.is_empty() && r.facts.is_empty(), "{it} {n}: {r:?}");
+    }
+    assert!(there(&d.p("X/in/a.txt")));
+}

@@ -608,6 +608,8 @@ pub fn step(done: usize, total: usize, name: &str) {
 /// user has it paused.
 pub fn stopped() -> bool {
     let Some(op) = mine() else { return false };
+    #[cfg(test)]
+    tests::asked(&op);
     loop {
         {
             let mut s = op.lock();

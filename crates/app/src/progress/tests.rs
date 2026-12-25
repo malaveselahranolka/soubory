@@ -132,6 +132,19 @@ pub fn as_operation(cancel: impl Fn(u64, u64) -> bool + Send + 'static, f: impl 
     (op.lock().seen, r)
 }
 
+thread_local!(static ASKS: Cell<usize> = const { Cell::new(0) });
+
+/// The user cancels just before the `n`th time this thread's work asks whether to stop.
+pub fn cancel_at(n: usize) {
+    ASKS.set(n);
+}
+
+pub(super) fn asked(op: &Op) {
+    let n = ASKS.get();
+    ASKS.set(n.saturating_sub(1));
+    op.lock().cancel |= n == 1;
+}
+
 /// Until `f`, however slow the machine is.
 fn until(op: &Op, f: impl Fn(&State) -> bool) {
     let start = Instant::now();

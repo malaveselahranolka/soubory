@@ -698,6 +698,10 @@ pub fn sent(app: Option<&mut App>, done: &Report, sent: &[PathBuf]) {
 }
 
 #[cfg(test)]
+#[path = "shelf_model.rs"]
+mod model;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

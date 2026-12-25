@@ -281,6 +281,8 @@ impl Sink {
             }
         }
         let to = fs_path(made).map(|p| long_form(&p));
+        #[cfg(test)]
+        crate::undo::BINNED.lock().unwrap().extend(to.clone().filter(|p| crate::undo::deleted(p)));
         let hr = if self.refused.borrow_mut().remove(&key(&src)) { NO_BIN } else { hr.0 };
         self.events.borrow_mut().push(Event { src, want, before, to, dir, hr });
     }
@@ -767,7 +769,10 @@ fn into_bin(items: &[Item]) -> Report {
                 Some(n) => bin.0 += n,
                 None => drop(bins.remove(&disk)),
             }
-            path_of(&made).map(|p| long_form(&p)).ok_or(E_FAIL.into())
+            let made = path_of(&made).map(|p| long_form(&p));
+            #[cfg(test)]
+            crate::undo::BINNED.lock().unwrap().extend(made.clone());
+            made.ok_or(E_FAIL.into())
         };
         match one() {
             Ok(bin) => {
