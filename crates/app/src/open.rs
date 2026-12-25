@@ -118,7 +118,7 @@ fn linked(p: &Path) -> Option<PathBuf> {
     let (dir, lnk) = (crate::shell::link_folder(p)?, p.to_path_buf());
     let to = dir.clone();
     // (A stick may have another letter now.)
-    let now = move || if matches!(crate::droptarget::folder_there(&to), Ok(false) | Err(15)) { crate::shell::link_moved(&lnk).filter(|d| d.is_dir()) } else { None };
+    let now = move || if matches!(crate::droptarget::folder_there(&to), Ok(false) | Err(15)) { crate::shell::link_moved(&lnk).filter(|d| d.is_dir() && !crate::tags::binned(d)) } else { None };
     if crate::fsys::hung(&dir) || crate::fsys::is_remote(&dir) { Some(dir) } else { crate::bg::within(crate::shell::DRAG_WAIT, now).flatten().or(Some(dir)) }
 }
 

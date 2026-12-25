@@ -2640,16 +2640,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 LRESULT(0)
             }
             WM_XBUTTONUP => {
-                // A live left press or drag owns the list: Back/Forward would swap its rows.
-                // Under a sheet nothing moves.
-                if !matches!(app.drag, Drag::None) || app.sheet_open() {
-                    return LRESULT(1);
-                }
-                if (wparam.0 >> 16) & 0xFFFF == XBUTTON1 as usize {
-                    app.back();
-                } else {
-                    app.forward();
-                }
+                let (x, y) = xy(lparam, app.scale);
+                app.side_button(x, y, (wparam.0 >> 16) & 0xFFFF == XBUTTON1 as usize);
                 LRESULT(1)
             }
             WM_RBUTTONDOWN => {

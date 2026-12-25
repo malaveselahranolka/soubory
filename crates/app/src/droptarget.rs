@@ -1606,6 +1606,35 @@ mod tests {
         }
     }
 
+    /// Opened, it leads to its folder under another name and in another place, and is not rewritten. Not
+    /// into the bin, nor away from a new folder at the place it knows.
+    #[test]
+    fn a_shortcut_opens_its_folder_where_it_is_now() {
+        let o = Own::new("lnkopen");
+        let to = o.0.join("cil");
+        o.link(&to);
+        let lnk = o.0.join("cil – zástupce.lnk");
+        let was = std::fs::read(&lnk).unwrap();
+        let opened = || match crate::open::place(&lnk) {
+            Some(Loc::Folder(p)) => p,
+            _ => panic!("no folder"),
+        };
+        assert_eq!(opened(), to);
+        let mut now = to.clone();
+        for at in ["jinak", r"x\cil"] {
+            std::fs::create_dir_all(o.0.join("x")).unwrap();
+            std::fs::rename(&now, o.0.join(at)).unwrap();
+            now = o.0.join(at);
+            assert_eq!(opened(), now);
+        }
+        std::fs::create_dir(&to).unwrap();
+        assert_eq!(opened(), to);
+        std::fs::remove_dir(&to).unwrap();
+        o.deleted_dir("x");
+        assert_eq!(opened(), to, "it says that it is not there");
+        assert_eq!(std::fs::read(&lnk).unwrap(), was);
+    }
+
     /// A disk that is only waking up is no reason to refuse a drop: the operation waits for it.
     #[test]
     fn a_shortcut_to_a_slow_disk_takes_a_drop() {

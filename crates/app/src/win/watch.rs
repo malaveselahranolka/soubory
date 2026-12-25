@@ -409,6 +409,33 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Windows renames no folder while one inside it is watched: fm's own operation gets it, and the tab
+    /// that stood in there is watched where it is now.
+    #[test]
+    fn a_folder_with_a_watched_one_inside_can_be_renamed() {
+        use crate::app::Loc;
+        let (mut app, d) = crate::panes::tests::real("watch-rename");
+        std::fs::create_dir_all(d.join(r"a\sub")).unwrap();
+        app.hwnd = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.unwrap();
+        app.offscreen = false;
+        app.tabs[1].loc = Loc::Folder(d.join(r"a\sub"));
+        watch_current(&mut app);
+        let armed = |app: &App, dir: &Path| {
+            assert!(WATCHES.with(|v| v.borrow().iter().any(|(h, w)| *h == app.hwnd.0 as isize && w.dir == dir)));
+            armed_for(app.hwnd, dir).wait();
+        };
+        armed(&app, &d.join(r"a\sub"));
+        assert_eq!(crate::shell::rename_raw(&d.join("a"), &d.join("c")), Ok(()));
+        app.tabs[0].loc = Loc::Folder(d.join("c"));
+        app.tabs[1].loc = Loc::Folder(d.join(r"c\sub"));
+        watch_current(&mut app);
+        armed(&app, &d.join(r"c\sub"));
+        stop_watch(app.hwnd);
+        let _ = unsafe { DestroyWindow(app.hwnd) };
+        app.hwnd = HWND::default();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_steady_stream_of_changes_is_still_listed() {
         let ms = Duration::from_millis;

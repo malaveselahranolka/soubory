@@ -559,6 +559,17 @@ impl App {
         }
     }
 
+    /// The mouse's Back and Forward act on what is under the pointer, as in Windows: in the other pane
+    /// they make that one the one in use.
+    pub fn side_button(&mut self, x: f32, y: f32, back: bool) {
+        // A live left press or drag owns the list: Back/Forward would swap its rows.
+        // Under a sheet nothing moves.
+        if !matches!(self.drag, Drag::None) || self.sheet_open() || !panes::press(self, x, y) {
+            return;
+        }
+        if back { self.back() } else { self.forward() }
+    }
+
     pub fn right_click(&mut self, x: f32, y: f32, screen: POINT) {
         let mut h = self.hit(x, y);
         if matches!(h, Hit::Progress | Hit::ProgressBtn(..) | Hit::ProgressCard) {

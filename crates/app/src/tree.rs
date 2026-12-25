@@ -652,6 +652,25 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A folder that fm renames stays open with all that is open in it, the row in focus too.
+    #[test]
+    fn a_renamed_folder_stays_open() {
+        let d = scratch("renamed", &[r"m\in\deep", "z"]);
+        let mut app = window(&d);
+        for p in [d.clone(), d.join("m"), d.join(r"m\in")] {
+            let k = row(&app, &p);
+            fold(&mut app, k, true);
+        }
+        app.focus = Focus::Bar(Hit::SideRow(row(&app, &d.join(r"m\in"))));
+        let rename = |app: &mut App, a: &str, b: &str| crate::shell::rename(app, &d.join(a), b, |_, _, _, r| assert_eq!(r, Ok(())));
+        rename(&mut app, "m", "zz");
+        assert_eq!(under(&app), ["> z", "v zz", "  v in", "      deep"]);
+        assert_eq!(app.focus, Focus::Bar(Hit::SideRow(row(&app, &d.join(r"zz\in")))));
+        crate::undo::undo(&mut app);
+        assert_eq!(under(&app), ["v m", "  v in", "      deep", "> z"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn changes_on_disk_come_with_the_next_look_and_nothing_jumps() {
         let d = scratch("fresh", &["a", r"m\in", "z"]);
