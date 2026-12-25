@@ -815,7 +815,7 @@ fn facts(paths: &[PathBuf; 2]) -> Option<[Facts; 2]> {
 /// from the beginning after that.
 fn same_content(paths: &[PathBuf; 2], token: &CancelToken, mut more: impl FnMut(u64)) -> Option<(bool, [Facts; 2])> {
     let mut told = 0;
-    let (a, b, same) = loop {
+    let (same, facts) = loop {
         if token.is_cancelled() {
             return None;
         }
@@ -831,16 +831,16 @@ fn same_content(paths: &[PathBuf; 2], token: &CancelToken, mut more: impl FnMut(
             }
         });
         match verdict {
-            Verdict::Same => break (a, b, true),
-            Verdict::Different => break (a, b, false),
+            Verdict::Same => break (true, [a.facts, b.facts]),
+            Verdict::Different => break (false, [a.facts, b.facts]),
             Verdict::Stopped if !token.is_cancelled() => {}
             _ => return None,
         }
     };
     #[cfg(test)]
-    return Some((same, tests::by_volume(paths, [a.facts, b.facts])));
+    return Some((same, tests::by_volume(paths, facts)));
     #[cfg(not(test))]
-    Some((same, [a.facts, b.facts]))
+    Some((same, facts))
 }
 
 mod copy;

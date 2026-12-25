@@ -499,8 +499,12 @@ mod tests {
             let away = hold::let_go([&*above]);
             let t = early.unwrap_or_else(run);
             std::fs::remove_dir_all(&above).unwrap();
+            // (In the middle of its wait, not at the beginning.)
+            std::thread::sleep(OPERATION / 2);
+            let over = Instant::now();
             drop(away);
             until("it is listed", &|| told.load(SeqCst) == 1);
+            assert!(over.elapsed() >= OPERATION, "not before a window can say where it is now");
             // It is tried again and again now, without a hold on it in between.
             until("nobody waits for it", &|| {
                 (0..20).all(|_| {
