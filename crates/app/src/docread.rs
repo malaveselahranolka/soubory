@@ -22,7 +22,7 @@ pub use host::{BROKEN, Desk, NONE, PASSWORD, READ, answer, child, old_type, read
 pub use host::paragraphs;
 
 pub const LOCKED: &str = "Dokument je chráněný heslem. Otevřete ho v jeho programu.";
-pub const DAMAGED: &str = "Dokument je poškozený nebo neúplný, náhled nelze zobrazit.";
+pub const DAMAGED: &str = "Dokument nelze přečíst. Může být poškozený.";
 pub const NO_TEXT: &str = "V dokumentu není žádný text.";
 pub const SIMPLE: &str = "zjednodušený náhled";
 pub const MORE: &str = "Náhled tu končí, dokument pokračuje.";

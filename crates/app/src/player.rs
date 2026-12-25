@@ -162,7 +162,7 @@ enum Said {
     Frame(Frame),
     Surface(OwnedHandle),
     /// It did not come to playing, and why.
-    Failed(String),
+    Not(Step),
     /// The process is gone.
     End,
     /// It owes an answer for too long.
@@ -182,7 +182,7 @@ fn serve(run: &Arc<Run>, j: &Job, after: Duration, back: Sender<Do>, todo: Recei
     let mut child = match open(run, j) {
         Ok(Some(c)) => c,
         Ok(None) => return,
-        Err(why) => return tell(j, run.n, Said::Failed(why)),
+        Err(why) => return tell(j, run.n, Said::Not(why)),
     };
     let (said, job, n) = (child.frames(), j.clone(), run.n);
     std::thread::spawn(move || {
@@ -208,12 +208,13 @@ fn serve(run: &Arc<Run>, j: &Job, after: Duration, back: Sender<Do>, todo: Recei
 }
 
 /// A process that has begun to open the file; None when it is not wanted any more.
-fn open(run: &Arc<Run>, j: &Job) -> Result<Option<Child>, String> {
+fn open(run: &Arc<Run>, j: &Job) -> Result<Option<Child>, Step> {
+    let no = |why: &str| Step::Failed(why.into());
     if crate::fsys::hung(&j.path) {
-        return Err(NO_DRIVE.into());
+        return Err(no(NO_DRIVE));
     }
-    let held = hold(&j.path, None).ok_or(BUSY)?;
-    let mut child = Child::start("--play", None).map_err(|_| GONE)?;
+    let held = hold(&j.path, None).ok_or_else(|| no(BUSY))?;
+    let mut child = Child::start("--play", None).map_err(|_| no(preview::FAILED))?;
     let (mut size, mut modified, mut tries) = (j.entry.size, j.entry.modified, 0);
     let lent = loop {
         match child.lend(&j.path, size, modified) {
@@ -221,13 +222,13 @@ fn open(run: &Arc<Run>, j: &Job) -> Result<Option<Child>, String> {
             // It is still being written: the list is behind.
             Err(Refused::Changed) if tries < 3 => {
                 use std::os::windows::fs::MetadataExt;
-                let m = std::fs::metadata(&j.path).map_err(|e| reason(&j.path, &e))?;
+                let m = std::fs::metadata(&j.path).map_err(|e| no(&reason(&j.path, &e)))?;
                 (size, modified, tries) = (m.file_size(), m.last_write_time(), tries + 1);
             }
-            Err(Refused::Changed) => return Err("Soubor se právě zapisuje.".into()),
-            Err(Refused::Online) => return Err("Soubor je jen online, náhled ho nestahuje.".into()),
-            Err(Refused::Unread(e)) => return Err(reason(&j.path, &e)),
-            Err(Refused::Ended) => return Err(GONE.into()),
+            Err(Refused::Changed) => return Err(no(preview::WRITTEN)),
+            Err(Refused::Online) => return Err(Step::Cloud),
+            Err(Refused::Unread(e)) => return Err(no(&reason(&j.path, &e))),
+            Err(Refused::Ended) => return Err(no(GONE)),
         }
     };
     let handle = lent.handle();
@@ -457,7 +458,7 @@ impl Player {
                     return Step::Failed(GONE.into());
                 }
             },
-            Said::Failed(why) => return Step::Failed(why),
+            Said::Not(why) => return why,
             Said::Silent => return Step::Failed(preview::silent(&self.job.path, GONE).into()),
             // Another file plays now; or it crashed.
             Said::End if self.run.left() => {
@@ -1021,6 +1022,23 @@ mod tests {
         assert!(p.plays() && !run.left());
         p.leave("Q:\\");
         assert!(!p.plays() && run.left());
+    }
+
+    /// The same words as in the previews that read a file themselves.
+    #[test]
+    fn a_file_it_does_not_get_is_told_of_as_elsewhere() {
+        let d = crate::links::tests::Dir::new("play-why");
+        let path = d.0.join("a.mp3");
+        let said = || {
+            let mut j = preview::tests::to_play("a.mp3", true);
+            j.path = path.clone();
+            let p = Player::new(j.clone(), HWND::default(), Duration::from_secs(3600));
+            open(&p.run, &j).err().map(|s| if let Step::Failed(why) = s { why } else { "cloud".into() })
+        };
+        assert_eq!(said().as_deref(), Some(preview::GONE));
+        std::fs::write(&path, "0123456789").unwrap();
+        preview::tests::offline(&path);
+        assert_eq!(said().as_deref(), Some("cloud"));
     }
 
     #[test]

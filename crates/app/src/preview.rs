@@ -186,7 +186,9 @@ pub const GONE: &str = "Soubor tu už není.";
 pub const EMPTY: &str = "Soubor je prázdný.";
 pub const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
-/// The reader gave up on it.
+/// It changes faster than it can be opened.
+pub const WRITTEN: &str = "Soubor se právě zapisuje.";
+/// The reader gave up on it, or there is none: its process does not start.
 pub const FAILED: &str = "Náhled nelze zobrazit. Soubor můžete otevřít v jeho programu.";
 
 /// A way to show what is in a file.
@@ -477,6 +479,8 @@ impl Preview {
             self.content = Content::Cannot(EMPTY.into());
         } else if hold::away(&self.path) {
             self.content = Content::Cannot(BUSY.into());
+        } else if !self.left.is_empty() && fsys::hung(&self.path) {
+            self.content = Content::Cannot(NO_DRIVE.into());
         } else {
             self.next();
         }
@@ -501,13 +505,17 @@ impl Preview {
 
     /// Takes what a way brought. True when it failed: its reason is kept, if it says more than
     /// those before.
-    fn came(&mut self, m: Made) -> bool {
+    fn came(&mut self, mut m: Made) -> bool {
+        // Whoever tried: neither the file nor its reader is to blame for a drive that is silent.
+        if m.content.failed().is_some() && fsys::hung(&self.path) {
+            m = cannot(NO_DRIVE);
+        }
         if !m.note.is_empty() {
             self.note = m.note;
         }
         let failed = m.content.failed();
         if let Some(n) = failed {
-            let last = matches!(&m.content, Content::Cannot(why) if [BUSY, GONE, crate::links::SERVER].contains(&why.as_str()));
+            let last = matches!(&m.content, Content::Cannot(why) if [BUSY, GONE, NO_DRIVE, crate::links::SERVER].contains(&why.as_str()));
             if last {
                 self.left.clear();
             }
@@ -1281,7 +1289,7 @@ fn read_one(j: &Job) -> Made {
         Way::Link | Way::Player | Way::Pdf | Way::Handler => Content::Icon.into(),
     };
     // Undo may bring it back.
-    let gone = m.content.failed().is_some() && std::fs::symlink_metadata(&j.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let gone = m.content.failed().is_some() && !fsys::hung(&j.path) && std::fs::symlink_metadata(&j.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     if gone { cannot(GONE) } else { m }
 }
 
@@ -1347,11 +1355,11 @@ pub fn watch() -> bool {
     let (late, mut busy) = READERS.with(|r| r.borrow().as_ref().map_or((Vec::new(), false), |p| (p.give_up(crate::pool::LIMIT), !p.idle())));
     each(|p| {
         let was = std::mem::discriminant(&p.content);
-        if let Some(j) = late.iter().find(|j| j.id == p.id && j.generation == p.generation) {
-            p.made(if fsys::hung(&j.path) { cannot(NO_DRIVE) } else { Content::Stuck.into() });
+        if late.iter().any(|j| j.id == p.id && j.generation == p.generation) {
+            p.made(Content::Stuck.into());
         }
         if p.pages.as_ref().is_some_and(Pages::stuck) {
-            p.made(if fsys::hung(&p.path) { cannot(NO_DRIVE) } else { Content::Stuck.into() });
+            p.made(Content::Stuck.into());
         }
         let drawing = p.pages.as_ref().is_some_and(Pages::at_work);
         busy |= drawing || p.pages.as_ref().is_some_and(Pages::waits);
@@ -1790,14 +1798,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    #[test]
-    fn what_cannot_be_read_says_why() {
-        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        let d = std::env::temp_dir().join(format!("fm-why-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let why = |name: &str, size: u64| {
-            let mut p = Preview::new(HWND::default(), false, 2560);
-            p.show(&d.join(name), &Entry { attrs: 0x20, ..entry(name, size) });
     /// The file is on the drive its folder leads to, and that one waits for it.
     #[test]
     fn a_drive_that_is_removed_gets_back_what_was_read_through_a_link() {
@@ -1818,6 +1818,57 @@ pub(crate) mod tests {
         assert!(p.entry.is_none());
     }
 
+    /// As a file looks that OneDrive has only online.
+    pub fn offline(p: &Path) {
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+        unsafe { SetFileAttributesW(&windows::core::HSTRING::from(p.as_os_str()), FILE_ATTRIBUTE_OFFLINE).unwrap() };
+    }
+
+    /// Whoever reads a file, the same thing in its way is said in the same words.
+    #[test]
+    fn one_reason_has_one_sentence() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let d = crate::links::tests::Dir::new("why");
+        let readers = ["a.docx", "a.doc", "a.zip", "a.pdf", "a.txt", "a.png"];
+        let shown = |dir: &Path, name: &str| {
+            let mut p = Preview::new(HWND::default(), false, 2560);
+            p.show(&dir.join(name), &Entry { attrs: 0x20, ..entry(name, 5) });
+            p.why().unwrap_or(p.state()).to_string()
+        };
+        let all = |dir: &Path| readers.map(|n| shown(dir, n));
+        assert_eq!(all(&d.0), readers.map(|_| GONE));
+        // (The .doc begins as one: what does not is a web page with a wrong name, for all fm knows.)
+        readers.iter().for_each(|n| std::fs::write(d.0.join(n), if *n == "a.doc" { b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1nic" } else { &b"nic z toho"[..] }).unwrap());
+        assert_eq!(all(&d.0), ["Dokument nelze přečíst. Může být poškozený.", "Dokument nelze přečíst. Může být poškozený.", "Archiv nelze přečíst. Může být poškozený.", "Dokument nelze přečíst. Může být poškozený.", "text", BAD_PICTURE]);
+        let held = readers.map(|n| std::fs::OpenOptions::new().read(true).share_mode(0).open(d.0.join(n)).unwrap());
+        assert_eq!(all(&d.0), readers.map(|_| "Soubor nelze přečíst: používá ho jiný program."));
+        drop(held);
+        // Moved to the cloud since it was listed.
+        for n in ["a.docx", "a.doc", "a.zip", "a.pdf"] {
+            offline(&d.0.join(n));
+            assert_eq!(shown(&d.0, n), "cloud", "{n}");
+        }
+        // Its drive went silent: the same, whether that was known or a reader found out. No other way
+        // is tried, a handler of the type would only hang too.
+        fsys::pretend_dead(r"P:\");
+        assert_eq!(all(Path::new(r"P:\")), readers.map(|_| NO_DRIVE));
+        for c in [Content::Icon, Content::Stuck, Content::Internet, Content::Cannot("Něco jiného.".into())] {
+            let mut p = quick("a.docx", 5);
+            (p.path, p.left) = (r"P:\a.docx".into(), vec![Way::Handler]);
+            p.made(c.into());
+            assert_eq!((p.why(), p.left.len()), (Some(NO_DRIVE), 0));
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_read_says_why() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let d = std::env::temp_dir().join(format!("fm-why-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let why = |name: &str, size: u64| {
+            let mut p = Preview::new(HWND::default(), false, 2560);
+            p.show(&d.join(name), &Entry { attrs: 0x20, ..entry(name, size) });
             (p.why().map(str::to_string), p.state().to_string())
         };
         assert_eq!(why("nic.txt", 0).0.unwrap(), "Soubor je prázdný.");

@@ -799,7 +799,7 @@ impl Reader {
         let made = Child::start_exe(&crate::helper::fm_beside_tests(), "--read-pdf", Some(MEMORY));
         let mut child = made.map_err(|e| {
             log(&format!("does not start: {e}"));
-            Fault::Why(String::new())
+            Fault::Why(preview::FAILED.into())
         })?;
         let start = Instant::now();
         if child.ask("ready", OPENING, || !desk.lock().over).is_err() {
@@ -808,7 +808,7 @@ impl Reader {
             }
             let late = start.elapsed() >= OPENING;
             log(&format!("cannot work (exit code {:#x}, too long: {late})", child.exit_code().unwrap_or(0)));
-            return Err(Fault::Why(if late { preview::STUCK } else { "" }.into()));
+            return Err(Fault::Why(if late { preview::STUCK } else { preview::FAILED }.into()));
         }
         #[cfg(test)]
         {

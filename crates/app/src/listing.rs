@@ -3,7 +3,7 @@ use crate::fileicons::{Own, category, own_at};
 use crate::flow::{Doc, Line, Look, Para, Piece};
 use crate::fsys::{self, Entry};
 use crate::helper::{Borrowed, Child, Refused};
-use crate::preview::{Content, Job, Made, cannot, unread};
+use crate::preview::{Content, FAILED, Job, Made, WRITTEN, cannot, unread};
 use crate::search::thousands;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_void};
@@ -94,14 +94,14 @@ const UNPACKED: &str = "Velikost se zjistí až po rozbalení.";
 /// may write nowhere and gets the one file open.
 pub fn archive(j: &Job) -> Made {
     let start = Instant::now();
-    let Ok(mut child) = Child::start("--list-archive", Some(MEMORY)) else { return refused(Why::Unable) };
+    let Ok(mut child) = Child::start("--list-archive", Some(MEMORY)) else { return cannot(FAILED) };
     // The size and date of now: those of the list may be from the index.
     let lent = std::fs::symlink_metadata(&j.path).map_err(Refused::from).and_then(|m| child.lend(&j.path, m.file_size(), m.last_write_time()));
     let lent = match lent {
         Ok(l) => l,
         Err(Refused::Online) => return Content::Cloud.into(),
         Err(Refused::Unread(e)) => return unread(&e),
-        Err(Refused::Changed) => return unread(&std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION.0 as i32)),
+        Err(Refused::Changed) => return cannot(WRITTEN),
         Err(Refused::Ended) => return refused(Why::Broken),
     };
     // Only of these is a file without any names in it whole. Else a damaged one would look like an
