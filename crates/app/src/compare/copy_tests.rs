@@ -166,8 +166,9 @@ fn the_report_and_the_words_say_what_was_done() {
 
 #[test]
 fn a_cancel_leaves_old_versions_or_new_ones_with_the_old_in_the_bin() {
-    // Before the first, among the copies, and among those on their way to the bin.
-    for (tag, upto) in [("c0", 0), ("c1", 1), ("c20", 20), ("c39", 39), ("c40", 40)] {
+    // Before the first, among the 40 copies, after the last, and among the 20 on their way to the bin.
+    let mut partly = 0;
+    for (tag, all, upto) in [("c0", 40, 0), ("c1", 40, 1), ("c39", 40, 39), ("c40", 40, 40), ("b0", 20, 0), ("b1", 20, 1), ("b10", 20, 10), ("b20", 20, 20)] {
         let t = Own::new(tag);
         for i in 0..20 {
             t.0.file(LEFT, &format!("novy{i}.txt"), "nová verze", 0.0);
@@ -176,15 +177,17 @@ fn a_cancel_leaves_old_versions_or_new_ones_with_the_old_in_the_bin() {
         }
         t.0.dir(RIGHT, "spolu");
         let was = t.all(RIGHT);
-        let (r, o) = go(&t, t.plan(LEFT), move |done, _| done >= upto);
+        let (r, o) = go(&t, t.plan(LEFT), move |done, n| n == all && done >= upto);
         t.safe(&was, &r, &[]);
         let is = t.all(RIGHT);
         let new = is.iter().filter(|(k, v)| k.starts_with("novy") && v.0 == "nová verze").count();
         assert_eq!((new, o.kept), (20 - o.kept, 20 - new), "{tag}: {o:?}");
         assert_eq!(o.copied, new + is.keys().filter(|k| k.starts_with(r"spolu\")).count(), "{tag}: {o:?}");
         assert!(r.cancelled || o.copied == 40, "{tag}: {r:?}");
+        partly += (1..20).contains(&new) as usize;
         eprintln!("{tag}: copied {} kept {} cancelled {}", o.copied, o.kept, r.cancelled);
     }
+    assert!(partly > 0, "no cancel came among the exchanges");
 }
 
 /// Opened as a program has it that lets nobody delete it.
@@ -252,7 +255,7 @@ fn a_name_taken_in_between_keeps_all_three_files() {
     std::fs::remove_file(&name).unwrap();
     t.safe(&was, &r, &["~fm-a.txt"]);
     assert_eq!(std::fs::read_to_string(t.p(RIGHT, "~fm-a.txt")).unwrap(), "nová verze");
-    assert_eq!((o.copied, o.kept, &o.stuck), (0, 0, &vec![t.p(RIGHT, "~fm-a.txt")]));
+    assert_eq!((o.copied, o.kept, &o.stuck), (0, 0, &vec![long_form(&t.p(RIGHT, "~fm-a.txt"))]));
     assert_eq!(o.note(false), ("Zkopírováno 0 položek. Nová verze zůstala jako „~fm-a.txt“, přejmenovat ji nešlo, původní je v koši.".into(), true));
 }
 
@@ -299,12 +302,36 @@ fn names_like_ours_are_not_touched() {
         t.0.file(RIGHT, rel, "stará", 50.0);
     }
     t.0.file(RIGHT, "~fm-a.txt", "uživatelův", 0.0);
+    // And two that come with the same operation.
+    t.0.file(LEFT, "~fm-a (2).txt", "také", 0.0);
+    t.0.file(LEFT, "~fm-~fm-a (2).txt", "i ten", 0.0);
     let was = t.all(RIGHT);
     let (r, o) = go(&t, t.plan(LEFT), never);
-    t.safe(&was, &r, &["~fm-a.txt"]);
+    t.safe(&was, &r, &["~fm-a (2).txt", "~fm-a.txt", "~fm-~fm-a (2).txt"]);
     let is = t.all(RIGHT);
-    assert_eq!([&is["a.txt"].0, &is["a (2).txt"].0, &is["~fm-a.txt"].0], ["nová a.txt", "nová a (2).txt", "uživatelův"]);
-    assert_eq!((o.copied, is.len()), (2, 3));
+    assert_eq!(["a.txt", "a (2).txt", "~fm-a.txt", "~fm-a (2).txt", "~fm-~fm-a (2).txt"].map(|n| is[n].0.as_str()), ["nová a.txt", "nová a (2).txt", "uživatelův", "také", "i ten"]);
+    assert_eq!((o.copied, o.kept, is.len()), (4, 0, 5));
+}
+
+/// The engine reports real names: a folder opened by its short one must not confuse the two.
+#[test]
+fn a_folder_known_by_its_short_name_is_copied_too() {
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    let t = Own::new("dlouhejmenoslozky");
+    t.0.file(LEFT, "a.txt", "nová verze", 0.0);
+    t.0.file(RIGHT, "a.txt", "stará", 50.0);
+    let short = t.roots().map(|p| {
+        let mut buf = [0u16; 1024];
+        let n = unsafe { GetShortPathNameW(windows::core::PCWSTR(fsys::wide_os(&p).as_ptr()), Some(&mut buf)) } as usize;
+        PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+    });
+    if short == t.roots() {
+        return eprintln!("this disk has no short names");
+    }
+    let was = t.all(RIGHT);
+    let (r, o) = run(HWND::default(), &short, LEFT, &t.plan(LEFT));
+    t.safe(&was, &r, &[]);
+    assert_eq!((t.all(RIGHT)["a.txt"].0.as_str(), o.copied, o.kept), ("nová verze", 1, 0));
 }
 
 #[test]

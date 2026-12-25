@@ -49,6 +49,8 @@ fn now([src, to]: [&Path; 2], side: usize, fat: bool) -> (Kind, [Option<Entry>; 
 
 /// Copies `plan` from `roots[side]` to the other folder. The work of an operation, on its thread.
 pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Report, Outcome) {
+    // The engine reports real names, never short ones.
+    let roots = &roots.each_ref().map(|r| crate::shell::long_form(r));
     let (from, to) = (&roots[side], &roots[1 - side]);
     let mut out = Outcome::default();
     for root in roots {
@@ -59,6 +61,8 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
         }
     }
     let fat = roots.iter().any(|r| on_fat(r));
+    // Names of its own, even where a file to be copied is called like one of ours.
+    let theirs: HashSet<String> = plan.iter().map(|d| ops::key(&at(to, &d.rel))).collect();
     let (mut items, mut swaps, mut used) = (Vec::new(), Vec::new(), HashSet::new());
     for d in plan.iter().filter(|d| d.taken(side)) {
         if progress::cancelled() {
@@ -83,7 +87,7 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
         let mut name = old.name.clone();
         let tmp = loop {
             let p = crate::shell::aside(dir, &name);
-            if used.insert(ops::key(&p)) {
+            if !theirs.contains(&ops::key(&p)) && used.insert(ops::key(&p)) {
                 break p;
             }
             name = ops::name(&p);
@@ -156,16 +160,23 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
             out.litter.extend((!remove(&s.tmp)).then_some(s.tmp));
             continue;
         }
+        // Where only an administrator may rename, or a virus scan has the new file open, the engine does
+        // it, as with every rename. It does not replace either: it asks for another name.
         let put = crate::shell::rename_now(owner, &s.tmp, s.old.file_name().unwrap_or_default());
-        let place = if put.facts.is_empty() {
-            r.failed.extend(put.failed);
-            out.stuck.push(s.tmp.clone());
-            s.tmp
-        } else {
-            out.copied += 1;
-            out.tags.extend((mask != 0).then(|| (s.old.clone(), mask)));
-            r.made.push(s.old.clone());
-            s.old
+        let end = put.facts.iter().find_map(|f| if let Fact::Moved(_, to) = f { Some(to.clone()) } else { None });
+        r.failed.extend(put.failed);
+        let place = match end {
+            Some(p) if ops::same(&p, &s.old) => {
+                out.copied += 1;
+                out.tags.extend((mask != 0).then(|| (s.old.clone(), mask)));
+                r.made.push(s.old.clone());
+                s.old
+            }
+            p => {
+                let p = p.unwrap_or(s.tmp);
+                out.stuck.push(p.clone());
+                p
+            }
         };
         // Without the old one there is no way back: the new one stays on Ctrl+Z.
         if binned.contains(&k) || missing.contains(&k) {
