@@ -140,6 +140,7 @@ fn spawn(op: Arc<Op>, owner: HWND, goal: Goal, work: impl FnOnce(HWND) -> Outcom
     std::thread::spawn(move || unsafe {
         let _guard = guard;
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let began = Some(Instant::now());
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| progress::work(&op, work)));
         let (report, kept, why) = r.unwrap_or_else(|e| {
             crate::prefs::log(&format!("panic in a file operation: {}", crate::win::panic_text(&e)));
@@ -150,7 +151,7 @@ fn spawn(op: Arc<Op>, owner: HWND, goal: Goal, work: impl FnOnce(HWND) -> Outcom
         CoUninitialize();
         let facts = to_reverse(&report.facts);
         let disks = if matches!(goal, Goal::New) { disks(&facts) } else { HashMap::new() };
-        let done = Box::new(Done { owner, op, goal, report, facts, disks, kept, why, after });
+        let done = Box::new(Done { owner, op, goal, report: Report { began, ..report }, facts, disks, kept, why, after });
         let mut s = theirs.0.lock().unwrap();
         if s.late {
             let b = Box::into_raw(done);
@@ -215,7 +216,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
     }
-    crate::follow::done(app.as_deref_mut(), &d.report.facts);
+    crate::follow::done(app.as_deref_mut(), &d.report.facts, d.report.began);
     match d.goal {
         Goal::New => {
             let (lost, facts) = (lost(&d.report), d.facts);

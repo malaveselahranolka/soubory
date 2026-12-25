@@ -685,7 +685,7 @@ mod tests {
         crate::follow::done(Some(&mut app), &[
             crate::shell::ops::Fact::Moved(d.join(r"zakázky\1"), d.join(r"jiná\1")),
             crate::shell::ops::Fact::DirGone(d.join("zakázky")),
-        ]);
+        ], None);
         assert_eq!(app.prefs.favorites, [d.join("jiná")]);
         std::fs::remove_dir_all(&d).unwrap();
     }

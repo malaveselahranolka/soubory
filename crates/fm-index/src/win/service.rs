@@ -682,11 +682,12 @@ impl Service {
         Some(ids.iter().map(|&id| guard.by_file_id(id).is_some_and(|e| !guard.is_dir(e))).collect())
     }
 
-    /// Whether what is in the folder `path` stays out of the index (`node_modules`).
+    /// Whether the index has, or is to have, what is in the folder `path`, going by its name: it is on
+    /// one of its volumes and does not stay out (`node_modules`).
     #[must_use]
-    pub fn leaves_out(&self, path: &str) -> bool {
+    pub fn covers(&self, path: &str) -> bool {
         self.volume_of(path)
-            .is_some_and(|(vol, rel)| read_or_recover(&vol.denied).matches_rel_dir(rel))
+            .is_some_and(|(vol, rel)| !read_or_recover(&vol.denied).matches_rel_dir(rel))
     }
 
     /// The volume `path` lies on, and the path below its root.
