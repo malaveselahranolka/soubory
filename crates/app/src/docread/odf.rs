@@ -352,7 +352,22 @@ impl Odf<'_> {
                     let (over, n) = (times(x, "number-columns-spanned") - 1, times(x, "number-columns-repeated").min(COLUMNS));
                     let mut cell = Vec::new();
                     let right = self.blocks(x, &mut Out { pieces: &mut cell, tables: &mut *out.tables }, deep, None);
-                    (0..n).for_each(|_| row.push(cell.clone(), over, right));
+                    // What is written once counts as often as it is shown.
+                    let size = |p: &Piece| match p {
+                        Piece::Text(p) => p.text.len(),
+                        Piece::Row(r) => r.cells.iter().map(|c| c.text.len()).sum(),
+                        _ => 0,
+                    };
+                    let size = cell.iter().map(size).sum();
+                    for k in 0..n {
+                        if k > 0 {
+                            self.stop.took(0, size);
+                            if !self.stop.go() {
+                                break;
+                            }
+                        }
+                        row.push(cell.clone(), over, right);
+                    }
                 }
                 Event::Open("covered-table-cell") => {
                     row.blank(times(x, "number-columns-repeated"));

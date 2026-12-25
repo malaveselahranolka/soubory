@@ -68,6 +68,17 @@ fn read_lines(b: Vec<u8>) -> Vec<String> {
     lines(&open(b).unwrap())
 }
 
+/// All letters a preview would hold, and the longest paragraph of a table.
+fn letters(d: &Doc) -> (usize, usize) {
+    let all = |p: &Piece| match p {
+        Piece::Text(p) => vec![p.text.len() + p.mark.len()],
+        Piece::Row(r) => r.cells.iter().map(|c| c.text.len()).collect(),
+        _ => Vec::new(),
+    };
+    let long = |p: &Piece| if let Piece::Row(_) = p { all(p).into_iter().max().unwrap_or(0) } else { 0 };
+    (d.pieces.iter().flat_map(all).sum(), d.pieces.iter().map(long).max().unwrap_or(0))
+}
+
 // ---- Word ----------------------------------------------------------------------------------------
 
 /// As a Czech Word writes them: ids in Czech, names in English.
@@ -528,6 +539,30 @@ fn full_sheets_are_shown_as_far_as_said() {
     let v = read_lines(odf("", &format!("<office:spreadsheet>{body}</office:spreadsheet>")));
     let said = "! List pokračuje, zobrazeno je prvních 200 řádků a 30 sloupců.";
     assert_eq!((v.len(), v.iter().filter(|l| *l == said).count(), v.last().unwrap().as_str()), (3 * 203, 3, said));
+}
+
+#[test]
+fn repeated_cells_end_at_the_limits() {
+    let row = |more: &str, inner: &str| format!(r#"<table:table><table:table-row><table:table-cell{more}>{inner}</table:table-cell></table:table-row></table:table>"#);
+    for deep in [2, 7] {
+        let text = "a".repeat(1000);
+        let inner = (0..deep).fold(format!("<text:p>{text}</text:p>"), |inner, _| row(r#" table:number-columns-repeated="63""#, &inner));
+        let d = open(odf("", &format!("<office:text>{inner}</office:text>"))).unwrap();
+        assert!(letters(&d).0 < 2 * TEXT, "{deep}: {:?}", letters(&d));
+        assert_eq!(lines(&d).last().unwrap(), &format!("! {MORE}"));
+    }
+    let few = open(odf("", &format!("<office:text>{}</office:text>", row(r#" table:number-columns-repeated="3""#, "<text:p>a</text:p>")))).unwrap();
+    assert_eq!(lines(&few), ["0|a|a|a"]);
+}
+
+/// Rows that are repeated millions of times and never seen: that it ends is what is tested.
+#[test]
+fn repeated_rows_that_are_hidden_take_no_time() {
+    let row = r#"<table:table-row table:number-rows-repeated="16777216"><table:table-cell><text:p>x</text:p></table:table-cell></table:table-row>"#;
+    let one = |columns: &str| format!(r#"<office:spreadsheet><table:table table:name="a">{columns}{}</table:table></office:spreadsheet>"#, row.repeat(2000));
+    assert_eq!(read_lines(odf("", &one(r#"<table:table-column table:visibility="collapse"/>"#))).len(), 2);
+    // Hidden columns told one by one, more than a sheet has.
+    assert_eq!(read_lines(odf("", &one(&r#"<table:table-column table:visibility="collapse"/><table:table-column/>"#.repeat(50_000)))).len(), 2);
 }
 
 #[test]
