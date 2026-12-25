@@ -1,6 +1,8 @@
 use super::*;
 use miniz_oxide::deflate::compress_to_vec_zlib;
 
+mod pictures;
+
 const GO: Stopped = &|| false;
 
 fn bad(what: &'static str) -> Failed {
@@ -623,12 +625,11 @@ const RED: [u8; 3] = [0, 0, 255];
 /// The new document, and what of each file stays out.
 fn merged(files: &[(&str, &[u8])]) -> (Vec<u8>, Vec<Vec<&'static str>>) {
     let mut doc = Doc::new(Vec::new(), files.len()).unwrap();
-    let mut left = Vec::new();
     for (i, (title, b)) in files.iter().enumerate() {
         doc.add(&mut Pdf::open(b.to_vec(), GO).unwrap(), i, title).unwrap();
-        left.push(std::mem::take(&mut doc.left).into_iter().collect());
     }
     doc.finish().unwrap();
+    let left = (0..files.len()).map(|i| doc.left.iter().filter(|l| l.0 == i).map(|l| l.1).collect()).collect();
     (doc.to, left)
 }
 
@@ -743,7 +744,7 @@ fn links_forms_and_layers_go_along() {
     for kind in [Kind::Table, Kind::Stream(9)] {
         let b = document(kind, &rich(), "/Root 1 0 R");
         let (new, notes) = merged(&[("prvni", &b), ("druhy \u{17e}lu\u{165}", &b)]);
-        assert_eq!(notes, vec![vec!["EmbeddedFiles", "NeedAppearances", "Sig"]; 2]);
+        assert_eq!(notes, vec![vec!["EmbeddedFiles", "Sig"]; 2]);
         same_pages(&d, &[b.clone(), b.clone()], &new);
         let mut s = Shown::open(&d.file("a.pdf", &new)).unwrap();
         // The hidden layer stays hidden in both, the other one is seen.
@@ -941,17 +942,124 @@ fn fields_keep_what_the_one_above_them_says() {
 #[test]
 fn what_stays_out_is_told() {
     let root = "/Root 1 0 R";
-    let left = |b: &[Vec<u8>]| merged(&[("a", &document(Kind::Table, b, root))]).1.remove(0);
+    let plain = document(Kind::Table, &book(), root);
+    let left = |b: &[Vec<u8>]| merged(&[("a", &document(Kind::Table, b, root)), ("b", &plain)]).1.remove(0);
     assert_eq!(left(&book()), [""; 0]);
     let mut b = book();
     b[0] = text("<</Pages 2 0 R/PageLabels<</Nums[0<</S/r>>]>>/OutputIntents[<</S/GTS_PDFX>>]/URI<</Base(http://example.com/)>>/Lang(cs)>>");
-    assert_eq!(left(&b), ["OutputIntents", "PageLabels", "URI"]);
-    // Names are compared as they are written, in a link and in a bookmark.
-    for (i, t) in [(6, "<</Subtype/Link/Rect[0 0 9 9]/A<</S/GoTo/D<63696C>>>>>"), (5, "<</Subtype/Link/Rect[0 0 9 9]/Dest(c\\151l)>>"), (14, "<</Title(Kapitola)/Parent 14 0 R/Dest/ol#64>>")] {
-        let mut b = rich();
-        assert!(!left(&b).contains(&"Dests"));
-        b[i] = text(t);
-        assert!(left(&b).contains(&"Dests"), "{t}");
+    assert_eq!(left(&b), ["OutputIntents", "URI"]);
+    // Many files say that they have none.
+    b[0] = text("<</Pages 2 0 R/URI<</Base()>>>>");
+    assert_eq!(left(&b), [""; 0]);
+}
+
+/// A name is the same however it is written, in a link, in a bookmark and where the places are listed.
+#[test]
+fn links_by_name_find_their_place_however_it_is_written() {
+    let link = |to: &str| format!("<</Type/Annot/Subtype/Link/Rect[0 0 9 9]{to}>>");
+    for (cil, other) in [("(cil)", "<63696C>"), ("(cil)", "<63 69\n6c>"), ("(cil)", "(c\\151l)"), ("(cil)", "(c\\\r\nil)"), ("<63696c>", "(cil)"), ("(c\\151\\154)", "(\\143il)"), ("(a\\(b\\\\\\n)", "<6128625C0A>"), ("(a\r\nb)", "(a\\nb)"), ("(\\0531)", "(+1)"), ("(abc0)", "<6162633>")] {
+        for (old, name) in [("/old", "/ol#64"), ("/ol#64", "/old")] {
+            let mut b = rich();
+            b[0] = text(&format!("<</Pages 2 0 R/Outlines 14 0 R/Dests<<{old}[4 0 R/Fit]>>/Names<</Dests 12 0 R>>>>"));
+            b[12] = text(&format!("<</Names[{cil}<</D[4 0 R/XYZ 0 300 1]>>]>>"));
+            b[6] = text(&link(&format!("/A<</S/GoTo/D{other}>>")));
+            b[5] = text(&link(&format!("/Dest{other}")));
+            b[22] = text(&link(&format!("/Dest{name}")));
+            b[14] = text(&format!("<</Title(Kapitola)/Parent 14 0 R/Dest{other}>>"));
+            let b = document(Kind::Table, &b, "/Root 1 0 R");
+            let (new, _) = merged(&[("a", &b), ("b", &b)]);
+            let (mut p, pages) = inside(&new);
+            for i in [0, 1] {
+                let (one, two) = (pages[2 * i].as_bytes(), &pages[2 * i + 1]);
+                for way in ["Annots.0.Dest.0", "Annots.1.A.D.0", "Annots.3.Dest.0"] {
+                    assert_eq!(p.at(one, way), *two, "{cil} {other} {name} {way}");
+                }
+                assert_eq!(p.at(format!("{} 0 R", 4 + i).as_bytes(), "First.Dest.0"), *two);
+            }
+        }
+    }
+    // A name that both lists know is looked for in its own one; one that only the other knows is found there.
+    let mut b = rich();
+    b[0] = text("<</Pages 2 0 R/Dests<</a[3 0 R/Fit]/b[4 0 R/Fit]>>/Names<</Dests<</Names[(a)[4 0 R/Fit](c)[4 0 R/Fit]]>>>>>>");
+    for (i, to) in [(5, "/Dest/a"), (6, "/Dest(a)"), (7, "/Dest(b)"), (22, "/Dest/c"), (28, "/Dest(neni)")] {
+        b[i] = text(&link(to));
+    }
+    let (new, _) = merged(&[("a", &document(Kind::Table, &b, "/Root 1 0 R"))]);
+    let (mut p, pages) = inside(&new);
+    let to: Vec<_> = [0, 1, 2, 3, 6].iter().map(|n| p.at(pages[0].as_bytes(), &format!("Annots.{n}.Dest.0"))).collect();
+    assert_eq!(to, [&pages[0][..], &pages[1], &pages[1], &pages[1], ""]);
+}
+
+/// The numbers that a viewer shows for the pages; none when the document says nothing of them.
+fn labels(b: &[u8]) -> Vec<String> {
+    let (mut p, pages) = inside(b);
+    let (top, mut all) = (get(&p.0.catalog, "PageLabels").to_vec(), Vec::new());
+    if top.is_empty() {
+        return Vec::new();
+    }
+    for (_, leaf) in p.0.leaves(&top).unwrap() {
+        let list = p.0.find(&leaf, "Nums").unwrap();
+        all.extend(array(&list).chunks_exact(2).filter_map(|e| Some((int(e[0])? as usize, e[1].to_vec())).filter(|e| p.0.real(&e.1).unwrap().starts_with(b"<<"))));
+    }
+    all.sort_by_key(|e| e.0);
+    let said = |n: usize| {
+        let Some((from, how)) = all.iter().rfind(|e| e.0 <= n) else { return (n + 1).to_string() };
+        let number = p.at(how, "St").parse().unwrap_or(1) + n - from;
+        let kind = p.at(how, "S");
+        let number = if kind.is_empty() { String::new() } else { format!("{}{number}", kind.trim_start_matches("/D").trim_start_matches('/')) };
+        format!("{:?}{number}", String::from_utf8_lossy(&meant(p.at(how, "P").as_bytes()))).replace('"', "")
+    };
+    (0..pages.len()).map(said).collect()
+}
+
+#[test]
+fn pages_keep_their_own_numbers() {
+    let with = |labels: &str| {
+        let mut b = book();
+        b[0] = text(&format!("<</Pages 2 0 R/PageLabels {labels}>>"));
+        b.push(text("<</S/D/P(\\101-)/St 7>>"));
+        // (It has five pages. What is said of others must not reach those of the next file.)
+        b.push(text("<</Limits[2 9]/Nums[2 15 0 R 5<</S/r>>7<</S/r>>]>>"));
+        document(Kind::Table, &b, "/Root 1 0 R")
+    };
+    let (none, plain, own) = (document(Kind::Table, &book(), "/Root 1 0 R"), with("<</Nums[0<</S/D>>3<</S/D/St 4>>]>>"), with("<</Kids[<</Limits[0 0]/Nums[0<</S/r>>]>>16 0 R]>>"));
+    let of = |files: &[&Vec<u8>]| {
+        let new = merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>()).0;
+        // The list has to begin with the first page and go up.
+        let list = inside(&new).0.root("PageLabels.Nums");
+        let at: Vec<_> = array(list.as_bytes()).chunks_exact(2).map(|e| int(e[0]).unwrap()).collect();
+        assert!(at.is_empty() || at[0] == 0 && at.windows(2).all(|w| w[0] < w[1]), "{list}");
+        labels(&new)
+    };
+    // Pages counted from 1 to the last one are counted so in the new document too.
+    assert_eq!(of(&[&none, &plain, &none]), [""; 0]);
+    let (numbers, roman) = (["1", "2", "3", "4", "5"], ["r1", "r2", "A-7", "A-8", "A-9"]);
+    assert_eq!(of(&[&own]), roman);
+    assert_eq!(of(&[&none, &own, &plain, &own, &none]), [numbers, roman, numbers, roman, numbers].concat());
+    // The first pages may have been forgotten, and what is no list of numbers says nothing.
+    assert_eq!(of(&[&with("<</Nums[2<</S/r>>]>>")]), ["1", "2", "r1", "r2", "r3"]);
+    assert_eq!(of(&[&with("<</Nums[0 7 (x)<</S/r>>-1<</S/r>>1]>>")]), [""; 0]);
+    assert_eq!(of(&[&with("<</Nums[0<</P(obal)>>1<<>>2<</S/D/St 3>>]>>")]), ["obal", "", "3", "4", "5"]);
+}
+
+/// The colours meant for print hold for the whole document.
+#[test]
+fn colours_for_print_go_along_when_all_files_have_the_same() {
+    let with = |more: usize, id: &str, profile: &[u8]| {
+        let mut b = book();
+        // The same thing under another number.
+        b.extend((0..more).map(|_| text("null")));
+        b.push(stream("/N 4", profile));
+        b[0] = text(&format!("<</Pages 2 0 R/OutputIntents[<</S/GTS_PDFX/OutputConditionIdentifier({id})/DestOutputProfile {} 0 R>>]>>", b.len()));
+        document(Kind::Table, &b, "/Root 1 0 R")
+    };
+    let (a, same, id, profile, none) = (with(0, "FOGRA39", b"profil"), with(3, "FOGRA39", b"profil"), with(0, "FOGRA51", b"profil"), with(0, "FOGRA39", b"profi1"), document(Kind::Table, &book(), "/Root 1 0 R"));
+    for (files, kept) in [(vec![&a], true), (vec![&a, &same, &a], true), (vec![&a, &id], false), (vec![&profile, &a], false), (vec![&none, &a, &a], false), (vec![&a, &a, &none], false)] {
+        let (new, left) = merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>());
+        let (mut p, _) = inside(&new);
+        assert_eq!(p.root("OutputIntents.0.OutputConditionIdentifier"), if kept { "(FOGRA39)" } else { "" });
+        assert_eq!(new.windows(5).filter(|w| w == b"profi").count(), kept as usize, "one profile or none");
+        assert_eq!(left.iter().any(|l| l.contains(&"OutputIntents")), !kept, "{left:?}");
     }
 }
 
@@ -1008,6 +1116,78 @@ fn fields_look_as_they_did_beside_a_form_that_wants_them_drawn() {
     }
 }
 
+/// Forms that call different fonts by one name keep them all: also for what a viewer has to draw itself,
+/// and for what somebody types later.
+#[test]
+fn fonts_of_one_name_stay_apart() {
+    let d = Dir::new("fonts");
+    // The first field says itself how it is written, the second leaves it to the form.
+    let form = |font: &str, name: &str, own: &str, all: &str| {
+        let fonts = format!("<</{name} 6 0 R/G<</Type/Font/Subtype/Type1/BaseFont/Times-Roman>>>>");
+        let b = vec![
+            text(&format!("<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[4 0 R 5 0 R]/DA {all}/DR<</Font {fonts}>>>>>>")),
+            text("<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 300 300]>>"),
+            text("<</Type/Page/Parent 2 0 R/Annots[4 0 R 5 0 R]>>"),
+            text(&format!("<</Type/Annot/Subtype/Widget/FT/Tx/T(a)/V(Jan)/Rect[20 100 280 180]/F 4/DA {own}/P 3 0 R>>")),
+            text("<</Type/Annot/Subtype/Widget/FT/Tx/T(b)/V(Petr)/Rect[20 200 280 280]/F 4/P 3 0 R>>"),
+            text(&format!("<</Type/Font/Subtype/Type1/BaseFont/{font}>>")),
+        ];
+        document(Kind::Table, &b, "/Root 1 0 R")
+    };
+    let sans = form("Helvetica", "F", "(/F 40 Tf 0 g)", "(/F 40 Tf 0 g)");
+    let mono = form("Courier", "F", "<2F462034302054662030206720>", "(0 g /#46 40 Tf)");
+    let bold = form("Courier-Bold", "#46", "(/F 40 Tf 0 g)", "(/F 40 Tf 0 g)");
+    // How it is coded makes no other font of one that every viewer has.
+    let coded = form("Helvetica/Encoding/WinAnsiEncoding", "F", "(/F 40 Tf 0 g)", "(/F 40 Tf 0 g)");
+    for files in [vec![&sans, &mono], vec![&mono, &sans, &bold, &coded, &mono, &sans]] {
+        let (new, _) = merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>());
+        same_pages(&d, &files.iter().map(|b| b.to_vec()).collect::<Vec<_>>(), &new);
+        let (mut p, pages) = inside(&new);
+        for (page, file) in pages.iter().zip(&files) {
+            let base = if *file == &sans || *file == &coded { "/Helvetica" } else if *file == &mono { "/Courier" } else { "/Courier-Bold" };
+            // Fonts under their old names, which a viewer may find first.
+            assert_eq!(p.at(page.as_bytes(), "Annots.1.Parent.DR"), "");
+            for way in ["Annots.0.DA", "Annots.1.Parent.DA"] {
+                let da = meant(p.at(page.as_bytes(), way).as_bytes());
+                let (mut l, mut before) = (Lex(&da, 0), [&b""[..]; 2]);
+                while let t @ [_, ..] = l.token() {
+                    if t == b"Tf" {
+                        let font = String::from_utf8(name(before[0])).unwrap();
+                        assert_eq!((p.root(&format!("AcroForm.DR.Font.{font}.BaseFont")), before[1]), (base.into(), &b"40"[..]), "{way}");
+                    }
+                    before = [before[1], t];
+                }
+            }
+        }
+        // Each font is there once, also the one they share.
+        let fonts = p.root("AcroForm.DR.Font");
+        assert_eq!(dict(fonts.as_bytes()).len(), if files.len() == 2 { 3 } else { 4 }, "{fonts}");
+        assert_eq!(p.root("AcroForm.DR.Font.G.BaseFont"), "/Times-Roman");
+    }
+}
+
+/// Copies of a field that the form does not list have no field of their file above them.
+#[test]
+fn fields_that_no_form_lists_show_their_own_value() {
+    let d = Dir::new("unlisted");
+    let files = ["MMMM", "I", "MM"].map(|value| {
+        let field = format!("<</Type/Annot/Subtype/Widget/FT/Tx/T(a)/V({value})/Rect[20 100 280 180]/F 4/DA(/F 60 Tf 0 g)/P 3 0 R>>");
+        let b = [
+            "<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[]/DR<</Font<</F 5 0 R>>>>>>>>",
+            "<</Type/Pages/Count 1/Kids[3 0 R]/MediaBox[0 0 300 300]>>",
+            "<</Type/Page/Parent 2 0 R/Annots[4 0 R]>>",
+            &field,
+            "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+        ];
+        document(Kind::Table, &b.map(text), "/Root 1 0 R")
+    });
+    let (new, _) = merged(&files.each_ref().map(|b| ("a", &b[..])));
+    same_pages(&d, &files, &new);
+    let mut s = Shown::open(&d.file("new.pdf", &new)).unwrap();
+    let dark = [0, 1, 2].map(|n| s.page(n).unwrap().1.chunks(4).filter(|p| p[0] < 99).count());
+    assert!(dark[0] > dark[2] && dark[2] > dark[1], "{dark:?}");
+}
+
 /// The gate believes [`built`] where the engine is restless, so it has to see every kind of change.
 #[test]
 fn a_change_of_a_piece_is_seen() {
@@ -1054,8 +1234,7 @@ fn nothing_gets_lost_in_silence() {
     let mut b = rich();
     b[0] = text("<</Pages 2 0 R/Names<</EmbeddedFiles<</Names[]>>>>>>");
     let b = document(Kind::Table, &b, root);
-    // Its links by name lead nowhere, for the names are gone.
-    assert_eq!(merged(&[("a", &b), ("b", &b)]).1, vec![vec!["Dests", "Sig"]; 2]);
+    assert_eq!(merged(&[("a", &b), ("b", &b)]).1, vec![vec!["Sig"]; 2]);
 }
 
 fn no_step(_: usize, _: usize, _: &str) {}
@@ -1166,7 +1345,7 @@ fn real_documents_stay_as_they_were() {
     counts.insert("different programs that wrote them".into(), PROGRAMS.lock().unwrap().len());
     eprintln!("in all {first} to {}: {counts:#?}", first + done);
     let of = |what: &str| counts.get(what).copied().unwrap_or(0);
-    for never in ["a panic", "a page looks different", "other pages", "the result was not deleted", "the source changed"] {
+    for never in ["a panic", "a page looks different", "other pages", "other page numbers", "the result was not deleted", "the source changed"] {
         assert_eq!(of(never), 0);
     }
     // Where the engine is restless, only the pieces of a page can say that it is the same.
@@ -1213,6 +1392,12 @@ fn real_document(path: &Path, before: &[u8], new: &Path, draw: usize) -> Vec<(St
     for n in 0..pages {
         all.push(one(&built(&mut p, olds_numbers[n], &mut q, news[n], &map, &mut known).map_or_else(|e| format!("a page is built otherwise: {e}"), |_| "pages built of the same pieces".into())));
     }
+    // Without a list they are counted from 1.
+    let numbers = |b: &[u8], n: usize| Some(labels(b)).filter(|l| !l.is_empty()).unwrap_or_else(|| (1..=n).map(|n| n.to_string()).collect());
+    let (was, is) = (numbers(&p.b, pages), numbers(&b, pages + 2));
+    all.push((format!("documents with {}", if was.iter().zip(1..).all(|(l, n)| *l == n.to_string()) { "plain page numbers" } else { "page numbers of their own" }), 1));
+    let same = is[2..] == was || is.iter().zip(1..).all(|(l, n)| *l == n.to_string()) && was.iter().zip(1..).all(|(l, n)| *l == n.to_string());
+    all.extend((!same).then_some(one("other page numbers")));
     let _passing = passing(new, &b);
     let Ok(old) = &mut old else { return [all, vec![one("only we can read it")]].concat() };
     let Ok(mut new) = Shown::open(new) else { return [all, vec![one("other pages"), one("Windows does not open the result")]].concat() };
@@ -1364,46 +1549,6 @@ fn inherited(p: &mut Pdf, page: &[u8], key: &str) -> Vec<u8> {
         o = p.find(&o, "Parent").unwrap_or_default();
     }
     Vec::new()
-}
-
-/// A string as the text it stands for: `(\101)` and `<41>` are one.
-fn meant(raw: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    if let [b'<', hex @ .., b'>'] = raw {
-        let hex: Vec<u8> = hex.iter().filter_map(|c| (*c as char).to_digit(16).map(|d| d as u8)).collect();
-        return hex.chunks(2).map(|h| h[0] << 4 | h.get(1).unwrap_or(&0)).collect();
-    }
-    let [b'(', rest @ .., b')'] = raw else { return name(raw) };
-    let mut c = rest.iter().copied().peekable();
-    while let Some(b) = c.next() {
-        if b != b'\\' {
-            out.push(b);
-            continue;
-        }
-        match c.next() {
-            Some(d @ b'0'..=b'7') => {
-                let mut n = d as u32 - 48;
-                for _ in 0..2 {
-                    if let Some(d) = c.next_if(|d| (b'0'..=b'7').contains(d)) {
-                        n = n * 8 + d as u32 - 48;
-                    }
-                }
-                out.push(n as u8);
-            }
-            Some(b'\n') => {}
-            Some(b'\r') => drop(c.next_if_eq(&b'\n')),
-            Some(d) => out.push(match d {
-                b'n' => b'\n',
-                b'r' => b'\r',
-                b't' => b'\t',
-                b'b' => 8,
-                b'f' => 12,
-                d => d,
-            }),
-            None => {}
-        }
-    }
-    out
 }
 
 /// Only how many they are is told.
