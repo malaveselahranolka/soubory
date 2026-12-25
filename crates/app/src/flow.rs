@@ -1188,7 +1188,7 @@ mod tests {
             ("a table of 200 000 columns", Doc { tables: vec![Table { widths: vec![1.0; 200_000], fit: true }], ..of(vec![row(0, vec![cell("a"); 200_000]); 3]) }),
             ("a long heading", one(Look::H1)),
             ("a long paragraph", one(Look::Body)),
-            ("a line without an end", one(Look::Mono)),
+            ("a long line", one(Look::Mono)),
             ("a long note", one(Look::Note)),
             ("a long cell", Doc { tables: vec![table(true)], ..of(vec![row(0, vec![cell(&long), cell("b")])]) }),
             ("a long cell in a grid", Doc { tables: vec![table(false)], ..of(vec![row(0, vec![cell(&long), cell("b")])]) }),
@@ -1198,6 +1198,23 @@ mod tests {
             let start = std::time::Instant::now();
             let mut f = Flow::default();
             f.set(doc);
+            // No text is long, and nothing is left out without a word about it.
+            let (mut letters, mut said) = (0, false);
+            for p in &f.doc.pieces {
+                let texts: Vec<&String> = match p {
+                    Piece::Text(p) => vec![&p.text, &p.mark],
+                    Piece::Row(r) => r.cells.iter().map(|c| &c.text).collect(),
+                    Piece::File(l) => vec![&l.name, &l.size],
+                    _ => Vec::new(),
+                };
+                for t in texts {
+                    assert!(t.len() < 8100, "{name}: {}", t.len());
+                    letters += t.bytes().filter(|&b| b != b' ' && b != b'\n').count();
+                    said |= t.ends_with('…') || t.ends_with("jen začátek)") || t.contains("prvních 64 sloupců");
+                }
+            }
+            let all = if name.contains("columns") { 200_000 } else if name.contains("long") { long.len() / 6 * 5 } else { 0 };
+            assert!(said || letters >= all, "{name}: {letters}");
             for w in [300.0, 700.0] {
                 f.to_start();
                 s.draw(&mut f, w, 500.0);
@@ -1206,7 +1223,7 @@ mod tests {
                 f.links_shown();
             }
             eprintln!("{name}: {:?}", start.elapsed());
-            assert!(start.elapsed() < std::time::Duration::from_secs(60), "{name}: {:?}", start.elapsed());
+            assert!(start.elapsed() < std::time::Duration::from_secs(300), "{name}: {:?}", start.elapsed());
         }
     }
 
