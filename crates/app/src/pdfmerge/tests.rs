@@ -916,10 +916,10 @@ fn real_document(path: &Path, before: &[u8], new: &Path, draw: usize) -> Vec<(St
     let (mut p, mut q) = (Pdf::open(read(path, FILE_MAX, GO).unwrap(), GO).unwrap(), Pdf::open(b.clone(), GO).unwrap());
     let (mut all, mut known) = (vec![one("readable")], HashMap::new());
     all.extend(kinds(&mut p).unwrap_or(vec![one("what is in it cannot be counted")]));
-    let (olds, news) = (p.pages().unwrap(), q.pages().unwrap()[2..].to_vec());
-    let map: HashMap<u32, u32> = olds.iter().copied().zip(news.iter().copied()).collect();
+    let (olds_numbers, news) = (p.pages().unwrap(), q.pages().unwrap()[2..].to_vec());
+    let map: HashMap<u32, u32> = olds_numbers.iter().copied().zip(news.iter().copied()).collect();
     for n in 0..pages {
-        all.push(one(&built(&mut p, olds[n], &mut q, news[n], &map, &mut known).map_or_else(|e| format!("a page is built otherwise: {e}"), |_| "pages built of the same pieces".into())));
+        all.push(one(&built(&mut p, olds_numbers[n], &mut q, news[n], &map, &mut known).map_or_else(|e| format!("a page is built otherwise: {e}"), |_| "pages built of the same pieces".into())));
     }
     std::fs::write(new, b).unwrap();
     let Ok(old) = &mut old else { return [all, vec![one("only we can read it")]].concat() };
@@ -927,34 +927,39 @@ fn real_document(path: &Path, before: &[u8], new: &Path, draw: usize) -> Vec<(St
     if old.pages() != pages || new.pages() != pages + 2 || new.sizes[4..] != old.sizes {
         return [all, vec![one("other pages")]].concat();
     }
-    let (mut same, mut dark, mut restless, mut with) = (0, 0, 0, HashSet::new());
+    // The engine does not draw every page the same each time, so a second process draws the old
+    // document too: how often that one differs is how often a page differs without any merge.
+    let Ok(mut again) = Shown::open(path) else { return [all, vec![one("the old one opens only once")]].concat() };
+    let (mut same, mut dark, mut restless, mut control, mut with) = (0, 0, 0, 0, HashSet::new());
     for n in 0..pages.min(draw) {
-        let (a, b) = (old.page(n), new.page(n + 2));
+        let (a, b, c) = (old.page(n), new.page(n + 2), again.page(n));
+        control += (a != c) as usize;
         if a == b {
             *(if a.is_some() { &mut same } else { &mut dark }) += 1;
             continue;
         }
-        // The engine does not draw every page the same each time. How far are its pictures of the
-        // old one from each other, and how near does one of the new page come?
-        let old: Vec<_> = (0..6).map(|_| old.page(n)).chain([a]).collect();
-        let new: Vec<_> = (0..6).map(|_| new.page(n + 2)).chain([b]).collect();
-        let own = old.iter().flat_map(|a| old.iter().map(|b| apart(a, b))).max().unwrap();
-        let other = old.iter().flat_map(|a| new.iter().map(|b| apart(a, b))).min().unwrap();
-        if own == (0, 0) {
+        // How far are the pictures of the old one from each other, and how near does one of the new
+        // page come to them?
+        let olds: Vec<_> = (0..6).flat_map(|_| [old.page(n), again.page(n)]).chain([a, c]).collect();
+        let news: Vec<_> = (0..6).map(|_| new.page(n + 2)).chain([b]).collect();
+        let most = |v: &[Option<(usize, Vec<u8>)>]| v.iter().flat_map(|a| v.iter().map(|b| apart(a, b))).max().unwrap();
+        let (own, own_new) = (most(&olds), most(&news));
+        let other = olds.iter().flat_map(|a| news.iter().map(|b| apart(a, b))).min().unwrap();
+        let size = |n: u64| n.next_power_of_two();
+        if other > own {
             all.push(one("a page looks different"));
-            all.extend(facts(&mut p, olds[n]).into_iter().map(|f| (format!("such a page has {f}"), 1)));
+            all.push(one(&format!("such a page: up to {} bytes and {} levels, the old one by itself {} and {}, the new one by itself {} and {}", size(other.0), size(other.1), size(own.0), size(own.1), size(own_new.0), size(own_new.1))));
+            all.extend(facts(&mut p, olds_numbers[n]).into_iter().map(|f| (format!("such a page has {f}"), 1)));
             continue;
         }
         restless += 1;
-        with.extend(facts(&mut p, olds[n]));
-        all.push(one(match other {
-            (0, 0) => "restless: a picture of the new page is a picture of the old one",
-            _ if other <= own => "restless: the new page is as near as the pictures of the old one",
-            _ => "restless: the new page is further than the pictures of the old one",
-        }));
-        let size = |n: u64| n.next_power_of_two();
-        all.push(one(&format!("restless: up to {} bytes and {} of 255 levels apart in the old one, the new one {} and {}", size(own.0), size(own.1), size(other.0), size(other.1))));
+        with.extend(facts(&mut p, olds_numbers[n]));
+        all.push(one(if other == (0, 0) { "restless: a picture of the new page is a picture of the old one" } else { "restless: the new page is as near as the pictures of the old one" }));
+        all.extend((own == (0, 0)).then_some(one("restless: only pictures of the new page differed among themselves")));
+        all.push(one(&format!("restless: up to {} levels apart in the old one", size(own.1))));
+        all.push(one(&format!("restless: the new one nearest by {} bytes and {} levels", size(other.0), size(other.1))));
     }
+    all.push(("control: pages that two openings of the old document draw differently".into(), control));
     all.extend(with.into_iter().map(|f| (format!("documents with a restless page that has {f}"), 1)));
     all.extend([("pages alike".into(), same), ("pages Windows cannot draw".into(), dark), ("pages it draws otherwise each time".into(), restless), ("documents with those".into(), (restless > 0) as usize)]);
     all.push(("pages not drawn".into(), pages.saturating_sub(draw)));
