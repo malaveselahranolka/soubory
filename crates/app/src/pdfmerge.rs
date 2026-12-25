@@ -7,7 +7,7 @@ use crate::helper::Child;
 use crate::shell::{self, ops};
 use Failed::Unfit;
 use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, BufWriter, Read, Write};
 use std::{fs::File, ops::Range, os::windows::fs::MetadataExt, path::Path, path::PathBuf, time::Duration};
 
@@ -219,15 +219,13 @@ fn name(raw: &[u8]) -> Vec<u8> {
 
 /// Keys and values as they are written, no more than fit in memory; nothing when it is no dictionary.
 fn dict(raw: &[u8]) -> Vec<(&[u8], &[u8])> {
-    let mut l = Lex(raw, 0);
-    let is = l.token() == b"<<";
-    std::iter::from_fn(|| Some((l.token(), l.value()?)).filter(|e| is && e.0.starts_with(b"/"))).take(OBJECTS_MAX).collect()
+    let mut l = Lex(raw.strip_prefix(b"<<").unwrap_or_default(), 0);
+    std::iter::from_fn(|| Some((l.token(), l.value()?)).filter(|e| e.0.starts_with(b"/"))).take(OBJECTS_MAX).collect()
 }
 
 fn array(raw: &[u8]) -> Vec<&[u8]> {
-    let mut l = Lex(raw, 0);
-    let is = l.token() == b"[";
-    std::iter::from_fn(|| l.value().filter(|_| is)).take(OBJECTS_MAX).collect()
+    let mut l = Lex(raw.strip_prefix(b"[").unwrap_or_default(), 0);
+    std::iter::from_fn(|| l.value()).take(OBJECTS_MAX).collect()
 }
 
 /// What a dictionary says under a key. Empty when it says nothing: that is no value of any kind.
@@ -276,7 +274,6 @@ impl<'s> Pdf<'s> {
             next = int(get(&trailer, "Prev"));
             newest.get_or_insert(trailer);
         }
-        let trailer = newest.unwrap_or_default();
         // Neither the streams that objects lie in nor their lengths lie in one again.
         for stream in p.table.values().flatten().map(|at| at.0).filter(|n| *n > 0).collect::<BTreeSet<_>>() {
             let o = p.load(stream)?;
@@ -285,13 +282,15 @@ impl<'s> Pdf<'s> {
             for _ in 0..of("N") {
                 let Some((n, from)) = int(head.token()).zip(int(head.token())) else { break };
                 if p.table.get(&(n as u32)) == Some(&Some((stream, 0))) {
-                    let v = Lex(&text, first.saturating_add(from) as usize).value().ok_or(Unfit(BAD, "an object in a stream"))?;
-                    p.burn(v.len())?;
+                    let mut l = Lex(&text, first.saturating_add(from).min(text.len() as u64) as usize);
+                    let (at, v) = (l.1, l.value().ok_or(Unfit(BAD, "an object in a stream"))?);
+                    // Also for the blanks before it: many may begin with the same.
+                    p.burn(l.1 - at)?;
                     p.from_streams.insert(n as u32, v.to_vec());
                 }
             }
         }
-        p.catalog = p.find(&trailer, "Root")?;
+        p.catalog = p.find(&newest.unwrap_or_default(), "Root")?;
         must(get(&p.catalog, "NeedsRendering") != b"true", Unfit("dynamický formulář", "NeedsRendering"))?;
         must(get(&p.catalog, "Collection").is_empty(), Unfit("portfolio", "Collection"))?;
         Ok(p)
@@ -330,10 +329,8 @@ impl<'s> Pdf<'s> {
         let (d, b) = (&o.0, self.unpack(&o)?);
         let numbers = |key| array(get(d, key)).into_iter().filter_map(int).collect::<Vec<_>>();
         let [a, v, c] = numbers("W")[..] else { return Err(Unfit(BAD, "a table without widths")) };
-        let (a, v, c, mut parts) = (a.min(8) as usize, v.min(8) as usize, c.min(8) as usize, numbers("Index"));
-        if parts.is_empty() {
-            parts = vec![0, int(get(d, "Size")).unwrap_or(0)];
-        }
+        let (a, v, c) = (a.min(8) as usize, v.min(8) as usize, c.min(8) as usize);
+        let parts = Some(numbers("Index")).filter(|p| !p.is_empty()).unwrap_or_else(|| vec![0, int(get(d, "Size")).unwrap_or(0)]);
         let numbers = parts.chunks_exact(2).flat_map(|p| (0..p[1]).map(|n| p[0].wrapping_add(n) as u32));
         let number = |b: &[u8]| b.iter().fold(0u64, |n, b| n << 8 | *b as u64);
         let rows = b.chunks_exact((a + v + c).max(1)).take(OBJECTS_MAX + 1);
@@ -397,16 +394,11 @@ impl<'s> Pdf<'s> {
         // Either may be a list of one.
         let mut one = |key| self.find(&o.0, key).and_then(|v| self.real(array(&v).first().unwrap_or(&&v[..])));
         let (filter, how) = (one("Filter")?, one("DecodeParms")?);
-        let b = if filter.is_empty() {
-            self.b[at].to_vec()
-        } else {
-            must(name(&filter) == b"FlateDecode", Unfit(BAD, "a filter"))?;
-            decompress_to_vec_zlib_with_limit(&self.b[at], TEXT_MAX.min(self.budget)).or_else(|e| match e.status {
-                TINFLStatus::HasMoreOutput => Err(Unfit(LARGE, "an unpacked stream")),
-                // All is there, only the sum at its end is wrong.
-                TINFLStatus::Adler32Mismatch => Ok(e.output),
-                _ => Err(Unfit(BAD, "packed data")),
-            })?
+        let why = |s| if s == TINFLStatus::HasMoreOutput { Unfit(LARGE, "an unpacked stream") } else { Unfit(BAD, "packed data") };
+        let b = match &name(&filter)[..] {
+            b"" => self.b[at].to_vec(),
+            b"FlateDecode" => decompress_to_vec_zlib_with_limit(&self.b[at], TEXT_MAX.min(self.budget)).map_err(|e| why(e.status))?,
+            _ => return Err(Unfit(BAD, "a filter")),
         };
         // What it unpacks to stays in memory, so it costs more.
         self.burn(4 * b.len())?;
@@ -440,7 +432,8 @@ impl<'s> Pdf<'s> {
     fn pages(&mut self) -> Res<Vec<u32>> {
         let leaves = self.leaves(&get(&self.catalog, "Pages").to_vec())?;
         let pages: Vec<_> = leaves.iter().filter(|l| l.1.starts_with(b"<<")).filter_map(|l| reference(&l.0)).collect();
-        must(!pages.is_empty(), Unfit(BAD, "no pages")).map(|_| pages)
+        // The new tree refers to the root of this one.
+        must(!pages.is_empty() && reference(get(&self.catalog, "Pages")).is_some(), Unfit(BAD, "no pages")).map(|_| pages)
     }
 }
 
@@ -471,6 +464,8 @@ struct Doc<W: Write> {
     trees: String,
     pages: usize,
     forms: String,
+    /// By name, for viewers look for those of all fields in one place. Of two the first counts.
+    fonts: BTreeMap<Vec<u8>, Vec<u8>>,
     fill: bool,
     /// All, and those not to be seen.
     layers: [Vec<u8>; 2],
@@ -487,8 +482,8 @@ struct Doc<W: Write> {
 
 impl<W: Write> Doc<W> {
     fn new(to: W, files: usize) -> Res<Doc<W>> {
-        let (own, names, new, queue, more, layers) = Default::default();
-        let mut d = Doc { to, at: 0, places: vec![0; 4 + 2 * files], files, trees: String::new(), pages: 0, forms: String::new(), fill: false, layers, signed: false, own, names, new, queue, more };
+        let (own, names, new, queue, more, layers, fonts) = Default::default();
+        let mut d = Doc { to, at: 0, places: vec![0; 4 + 2 * files], files, trees: String::new(), pages: 0, forms: String::new(), fonts, fill: false, layers, signed: false, own, names, new, queue, more };
         d.write(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n").map(|_| d)
     }
 
@@ -542,8 +537,9 @@ impl<W: Write> Doc<W> {
                 b"AA" | b"SE" | b"B" | b"StructParent" | b"StructParents" if linked => continue,
                 b"A" if linked => {
                     let a = pdf.real(v)?;
-                    let to = self.dest(pdf, get(&a, "D"))?;
-                    self.entries(pdf, &a, &[b"/Next null/JS null/D", &to[..]].concat(), false)?
+                    // Another file has places of its own.
+                    let to = if get(&a, "S") == b"/GoTo" { [b"/D", &self.dest(pdf, get(&a, "D"))?[..]].concat() } else { Vec::new() };
+                    self.entries(pdf, &a, &[b"/Next null/JS null", &to[..]].concat(), false)?
                 }
                 b"Dest" if linked => self.dest(pdf, v)?,
                 // A signature holds for one file as it was.
@@ -565,10 +561,10 @@ impl<W: Write> Doc<W> {
         if let Some(named) = self.names.get(&v) {
             v = pdf.real(named)?;
         }
+        pdf.burn(v.len())?;
         if v.starts_with(b"<<") {
             v = pdf.find(&v, "D")?;
         }
-        pdf.burn(v.len())?;
         let gone = array(&v).first().and_then(|p| reference(p)).is_some_and(|p| !self.own.contains(&p));
         Ok(if gone || v.is_empty() { b" null".to_vec() } else { self.value(&v, false) })
     }
@@ -585,11 +581,10 @@ impl<W: Write> Doc<W> {
             must(self.names.len() <= OBJECTS_MAX, Unfit(LARGE, "names"))?;
         }
         // Its own tree stays, with all that its pages inherit.
-        if let Some(tree) = reference(get(&root, "Pages")) {
-            let n = self.refer(tree, true);
-            self.trees += &format!("{n} 0 R ");
-            self.more.insert(tree, b"/Parent 2 0 R".to_vec());
-        }
+        let tree = reference(get(&root, "Pages")).ok_or(Unfit(BAD, "no pages"))?;
+        let n = self.refer(tree, true);
+        self.trees += &format!("{n} 0 R ");
+        self.more.insert(tree, b"/Parent 2 0 R".to_vec());
         self.pages += pages.len();
         // A bookmark for the file, which leads to its first page, with its own ones below.
         let near = |key, to: Option<usize>| to.filter(|i| *i < self.files).map_or(String::new(), |i| format!("/{key} {} 0 R", 4 + i));
@@ -610,6 +605,10 @@ impl<W: Write> Doc<W> {
             let t = self.entries(pdf, &form, &more, false)?;
             self.put(above, &[&t])?;
             self.forms += &format!("{above} 0 R ");
+            for (k, v) in dict(&pdf.find(&form, "DR").and_then(|r| pdf.find(&r, "Font"))?) {
+                let v = self.value(v, false);
+                self.fonts.entry(k.to_vec()).or_insert(v);
+            }
             self.fill |= get(&form, "NeedAppearances") == b"true";
         }
         let layers = pdf.find(&root, "OCProperties")?;
@@ -636,10 +635,11 @@ impl<W: Write> Doc<W> {
     }
 
     fn finish(&mut self) -> Res<()> {
-        let Doc { files, trees, pages, forms, fill, layers, .. } = &*self;
+        let Doc { files, trees, pages, forms, fonts, fill, layers, .. } = &*self;
         let (tree, marks) = (format!("<</Type/Pages/Count {pages}/Kids[{trees}]>>"), format!("<</Type/Outlines/Count {files}/First 4 0 R/Last {} 0 R>>", 3 + files));
-        let form = format!("<</Type/Catalog/Pages 2 0 R/Outlines 3 0 R/AcroForm<</NeedAppearances {fill}/Fields[{forms}]>>/OCProperties<<");
-        let layers = [b"/OCGs[", &layers[0][..], b"]/D<</Order[", &layers[0], b"]/OFF[", &layers[1], b"]>>>>>>"].concat();
+        let form = format!("<</Type/Catalog/Pages 2 0 R/Outlines 3 0 R/AcroForm<</NeedAppearances {fill}/Fields[{forms}]/DR<</Font<<");
+        let fonts: Vec<u8> = fonts.iter().flat_map(|(k, v)| [&k[..], v].concat()).collect();
+        let layers = [&fonts, &b">>>>>>/OCProperties<</OCGs["[..], &layers[0], b"]/D<</Order[", &layers[0], b"]/OFF[", &layers[1], b"]>>>>>>"].concat();
         self.put(1, &[form.as_bytes(), &layers])?;
         self.put(2, &[tree.as_bytes()])?;
         self.put(3, &[marks.as_bytes()])?;

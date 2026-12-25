@@ -208,6 +208,8 @@ fn what_cannot_be_used_says_why() {
     for (objects, fact) in [
         (with(1, "<</Type/Pages/Count 0/Kids[]>>"), "no pages"),
         (with(0, "<</Type/Catalog>>"), "no pages"),
+        // Nothing the new tree could lead to.
+        (with(0, "<</Pages<</Type/Pages/Kids[5 0 R]>>>>"), "no pages"),
         (with(2, "<</Kids[5 0 R 2 0 R]>>"), "a tree goes round"),
         (with(9, "10 0 R"), "a reference goes round"),
         (with(3, "<</Kids[7 0 R>>"), "an object"),
@@ -303,6 +305,37 @@ fn bombs_do_not_go_off() {
     assert_eq!(pages(document(Kind::Table, &b, root)), Err(large("too much work")));
     b[9] = text(&format!("[{}]", "7 0 R ".repeat(110_000)));
     assert_eq!(pages(document(Kind::Table, &b, root)), Err(large("pages")));
+}
+
+/// Little that costs much time: each of many small things leads through the same large one.
+#[test]
+fn work_that_repeats_is_paid_each_time() {
+    let root = "/Root 1 0 R";
+    // Objects of a stream that all begin with the same eight million blanks.
+    let n = 40_000;
+    let head: String = (0..n).map(|i| format!("{} 0 ", 100 + i)).collect();
+    let packed = compress_to_vec_zlib(&[head.as_bytes(), &vec![b' '; 8 << 20], b"1 "].concat(), 6);
+    let mut b = b"%PDF-1.7\n".to_vec();
+    let mut rows: Vec<[usize; 3]> = vec![[0; 3]; 100];
+    for (i, o) in book().iter().enumerate() {
+        rows[i + 1] = [1, b.len(), 0];
+        b.extend(object(i + 1, o));
+    }
+    rows[90] = [1, b.len(), 0];
+    b.extend(object(90, &stream(&format!("/Type/ObjStm/N {n}/First {}/Filter/FlateDecode", head.len()), &packed)));
+    rows.extend((0..n).map(|i| [2, 90, i]));
+    let at = b.len();
+    let data: Vec<u8> = rows.iter().flat_map(|r| [r[0] as u8, (r[1] >> 16) as u8, (r[1] >> 8) as u8, r[1] as u8]).collect();
+    b.extend(object(91, &stream(&format!("/Type/XRef/W[1 3 0]/Size {}{root}/Filter/FlateDecode", rows.len()), &compress_to_vec_zlib(&data, 6))));
+    b.extend(format!("startxref\n{at}\n%%EOF").bytes());
+    assert_eq!(pages(b), Err(large("too much work")));
+    // Links by one name, whose place is written beside a long text.
+    let mut b = rich();
+    b[12] = text(&format!("<</Names[(cil)<</X({})/D[4 0 R/Fit]>>]>>", "x".repeat(4 << 20)));
+    b[2] = text(&format!("<</Type/Page/Parent 2 0 R/Annots[{}]>>", (0..20_000).map(|i| format!("{} 0 R ", 100 + i)).collect::<String>()));
+    b.resize(99, text("null"));
+    b.extend((0..20_000).map(|_| text("<</Subtype/Link/Rect[0 0 9 9]/Dest(cil)>>")));
+    assert_eq!(copied(document(Kind::Table, &b, root)), Err(large("too much work")));
 }
 
 struct Rnd(u64);
@@ -551,7 +584,7 @@ fn rich() -> Vec<Vec<u8>> {
     let mut all = vec![
         text("<</Type/Catalog/Pages 2 0 R/Outlines 14 0 R/Dests<</old[4 0 R/Fit]>>/Names<</Dests 12 0 R/EmbeddedFiles<</Names[(a.txt)20 0 R]>>/JavaScript<</Names[(j)21 0 R]>>>>/AcroForm 9 0 R/OCProperties 18 0 R/OpenAction 21 0 R/AA<</WC 21 0 R>>/StructTreeRoot 22 0 R/MarkInfo<</Marked true>>>>"),
         text("<</Type/Pages/Count 2/Kids[3 0 R 27 0 R]/MediaBox[0 0 300 300]>>"),
-        text("<</Type/Page/Parent 2 0 R/StructParents 0/AA<</O 21 0 R>>/Contents 5 0 R/Annots[6 0 R 7 0 R 8 0 R 23 0 R 10 0 R 11 0 R]/Resources<</Properties<</L 16 0 R/M 17 0 R>>/Font<</F 19 0 R>>>>>>"),
+        text("<</Type/Page/Parent 2 0 R/StructParents 0/AA<</O 21 0 R>>/Contents 5 0 R/Annots[6 0 R 7 0 R 8 0 R 23 0 R 10 0 R 11 0 R 29 0 R]/Resources<</Properties<</L 16 0 R/M 17 0 R>>/Font<</F 19 0 R>>>>>>"),
         text("<</Type/Page/Parent 28 0 R/AA<</O 21 0 R>>/Contents 24 0 R/Annots[25 0 R]>>"),
         stream("", b"/OC/L BDC 1 0 0 rg 0 0 100 100 re f EMC /OC/M BDC 0 0 1 rg 200 200 100 100 re f EMC"),
         text("<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/P 3 0 R/Dest[4 0 R/Fit]>>"),
@@ -579,6 +612,7 @@ fn rich() -> Vec<Vec<u8>> {
     // The bookmark leads to the second page before these do.
     all.push(text("<</Type/Pages/Parent 2 0 R/Count 1/Kids[28 0 R]>>"));
     all.push(text("<</Type/Pages/Parent 27 0 R/Count 1/Kids[4 0 R]>>"));
+    all.push(text("<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/A<</S/GoToR/F(jiny.pdf)/D(cil)>>>>"));
     all
 }
 
@@ -608,6 +642,8 @@ fn links_forms_and_layers_go_along() {
             assert_eq!(annot(&mut p, 1, "A.Next"), "");
             assert_eq!(annot(&mut p, 3, "Dest.0"), two);
             assert_eq!(annot(&mut p, 2, "A.URI"), "(https://example.com/a)");
+            // Another file has its own places, also of the same name.
+            assert_eq!(annot(&mut p, 6, "A.D"), "(cil)");
             // The same names of fields, but each below a field of its own; no signature any more.
             let above = p.root(&format!("AcroForm.Fields.{i}"));
             assert_eq!(annot(&mut p, 4, "Parent"), above);
@@ -624,6 +660,8 @@ fn links_forms_and_layers_go_along() {
         }
         assert_ne!(p.root("AcroForm.Fields.0"), p.root("AcroForm.Fields.1"));
         assert_ne!(p.root("AcroForm.Fields.0.T"), p.root("AcroForm.Fields.1.T"));
+        // Viewers look for the fonts of all fields there.
+        assert_eq!(p.root("AcroForm.DR.Font.F.BaseFont"), "/Helvetica");
         assert_eq!((p.root("Outlines.First"), p.root("Outlines.Last"), p.root("Outlines.Count")), ("4 0 R".into(), "5 0 R".into(), "2".into()));
         assert_eq!(p.at(b"4 0 R", "Title"), "<FEFF007000720076006E0069>");
         // Nothing of scripts, structure and attached files is left, neither by a leftover object.
@@ -755,6 +793,8 @@ fn real_documents_stay_as_they_were() {
     for never in ["a panic", "a page looks different", "other pages", "the result was not deleted", "the source changed"] {
         assert_eq!(of(never), 0);
     }
+    // Where the engine is restless, only the pieces of a page can say that it is the same.
+    assert!(!counts.keys().any(|k| k.starts_with("a page is built otherwise")));
     assert!(of("readable") * 100 >= done * 95);
 }
 
@@ -763,30 +803,35 @@ fn real_document(path: &Path, before: &[u8], new: &Path, draw: usize) -> Vec<(St
     let one = |what: &str| (what.to_owned(), 1);
     let mut old = Shown::open(path);
     let windows = if old.is_ok() { "opens" } else { "does not open" };
-    let read = |before: &[&[u8]]| -> Res<(usize, Vec<u8>)> {
-        let mut doc = Doc::new(Vec::new(), before.len() + 1)?;
-        for b in before {
-            doc.add(&mut Pdf::open(b.to_vec(), GO)?, 0, "a")?;
-        }
+    let merge = || -> Res<(usize, Vec<u8>)> {
+        let mut doc = Doc::new(Vec::new(), 2)?;
+        doc.add(&mut Pdf::open(before.to_vec(), GO)?, 0, "a")?;
         let mut pdf = Pdf::open(read(path, FILE_MAX, GO)?, GO)?;
         let pages = pdf.pages()?.len();
-        doc.add(&mut pdf, before.len(), "b")?;
+        doc.add(&mut pdf, 1, "b")?;
         doc.finish()?;
         Ok((pages, doc.to))
     };
-    let (pages, b) = match read(&[before]) {
+    let (pages, b) = match merge() {
         Ok(r) => r,
         Err(e) => return vec![one("not readable"), one(&format!("{e:?}, Windows {windows}"))],
     };
-    let file = new;
-    std::fs::write(file, b).unwrap();
-    let mut all = vec![one("readable")];
+    // Its pieces are compared by our own reader, and what there is in it is counted.
+    let (mut p, mut q) = (Pdf::open(read(path, FILE_MAX, GO).unwrap(), GO).unwrap(), Pdf::open(b.clone(), GO).unwrap());
+    let (mut all, mut known) = (vec![one("readable")], HashMap::new());
+    all.extend(kinds(&mut p).unwrap_or(vec![one("what is in it cannot be counted")]));
+    let (olds, news) = (p.pages().unwrap(), q.pages().unwrap()[2..].to_vec());
+    let map: HashMap<u32, u32> = olds.iter().copied().zip(news.iter().copied()).collect();
+    for n in 0..pages {
+        all.push(one(&built(&mut p, olds[n], &mut q, news[n], &map, &mut known).map_or_else(|e| format!("a page is built otherwise: {e}"), |_| "pages built of the same pieces".into())));
+    }
+    std::fs::write(new, b).unwrap();
     let Ok(old) = &mut old else { return [all, vec![one("only we can read it")]].concat() };
     let Ok(mut new) = Shown::open(new) else { return [all, vec![one("other pages"), one("Windows does not open the result")]].concat() };
     if old.pages() != pages || new.pages() != pages + 2 || new.sizes[4..] != old.sizes {
         return [all, vec![one("other pages")]].concat();
     }
-    let (mut same, mut different, mut dark, mut unsteady, mut bad) = (0, 0, 0, 0, Vec::new());
+    let (mut same, mut dark, mut restless, mut with) = (0, 0, 0, HashSet::new());
     for n in 0..pages.min(draw) {
         let (a, b) = (old.page(n), new.page(n + 2));
         if a == b {
@@ -799,64 +844,227 @@ fn real_document(path: &Path, before: &[u8], new: &Path, draw: usize) -> Vec<(St
         let new: Vec<_> = (0..6).map(|_| new.page(n + 2)).chain([b]).collect();
         let own = old.iter().flat_map(|a| old.iter().map(|b| apart(a, b))).max().unwrap();
         let other = old.iter().flat_map(|a| new.iter().map(|b| apart(a, b))).min().unwrap();
-        if other <= own {
-            unsteady += 1;
-            all.push(one(if other == 0 { "of those, one of its pictures came again exactly" } else { "of those, no picture came again exactly" }));
-        } else {
-            different += 1;
-            let size = |n: u64| (n / 1000 + 1).next_power_of_two();
-            all.push(one(&format!("a page apart by up to {} thousand, its own pictures by {}", size(other), size(own))));
-            all.extend(facts(path, n).into_iter().map(|f| (format!("such a page: {f}"), 1)));
-            // Three are enough to tell, and their pictures are large.
-            if bad.len() < 3 {
-                bad.push((n, old));
-            }
+        if own == (0, 0) {
+            all.push(one("a page looks different"));
+            all.extend(facts(&mut p, olds[n]).into_iter().map(|f| (format!("such a page has {f}"), 1)));
+            continue;
         }
+        restless += 1;
+        with.extend(facts(&mut p, olds[n]));
+        all.push(one(match other {
+            (0, 0) => "restless: a picture of the new page is a picture of the old one",
+            _ if other <= own => "restless: the new page is as near as the pictures of the old one",
+            _ => "restless: the new page is further than the pictures of the old one",
+        }));
+        let size = |n: u64| n.next_power_of_two();
+        all.push(one(&format!("restless: up to {} bytes and {} of 255 levels apart in the old one, the new one {} and {}", size(own.0), size(own.1), size(other.0), size(other.1))));
     }
-    drop(new);
-    if !bad.is_empty() {
-        // Is it the company of the other document?
-        std::fs::write(file, read(&[]).unwrap().1).unwrap();
-        let mut alone = Shown::open(file).unwrap();
-        all.extend(bad.into_iter().map(|(n, old)| one(if old.contains(&alone.page(n)) { "such a page is alike when alone" } else { "such a page is different also alone" })));
-    }
-    all.extend([("pages alike".into(), same), ("a page looks different".into(), different), ("documents with one".into(), (different > 0) as usize)]);
-    all.extend([("pages Windows cannot draw".into(), dark), ("pages it draws otherwise each time".into(), unsteady), ("documents with those".into(), (unsteady > 0) as usize)]);
+    all.extend(with.into_iter().map(|f| (format!("documents with a restless page that has {f}"), 1)));
+    all.extend([("pages alike".into(), same), ("pages Windows cannot draw".into(), dark), ("pages it draws otherwise each time".into(), restless), ("documents with those".into(), (restless > 0) as usize)]);
     all.push(("pages not drawn".into(), pages.saturating_sub(draw)));
     all
 }
 
-/// The sum of all differences between two pictures.
-fn apart(a: &Option<(usize, Vec<u8>)>, b: &Option<(usize, Vec<u8>)>) -> u64 {
+/// How many bytes of two pictures differ, and by how much at most.
+fn apart(a: &Option<(usize, Vec<u8>)>, b: &Option<(usize, Vec<u8>)>) -> (u64, u64) {
     match (a, b) {
-        (Some(a), Some(b)) => a.1.iter().zip(&b.1).map(|(a, b)| a.abs_diff(*b) as u64).sum(),
-        _ => (a.is_some() != b.is_some()) as u64 * u64::MAX / 2,
+        (Some(a), Some(b)) => a.1.iter().zip(&b.1).map(|(a, b)| a.abs_diff(*b) as u64).fold((0, 0), |s, d| (s.0 + (d > 0) as u64, s.1.max(d))),
+        (None, None) => (0, 0),
+        _ => (1 << 40, 255),
     }
 }
 
-/// How a page that came out different is built: which of these keys of the format there are, no value.
-fn facts(path: &Path, n: usize) -> Vec<String> {
-    let mut p = Pdf::open(read(path, FILE_MAX, GO).unwrap(), GO).unwrap();
-    let (root, page) = (p.catalog.clone(), p.pages().unwrap()[n]);
+/// What a page is drawn with: which of these words of the format are in its resources, no other word.
+fn facts(p: &mut Pdf, page: u32) -> HashSet<&'static str> {
+    const WORDS: &[&str] = &[
+        "SMask", "BM", "ca", "CA", "Shading", "Pattern", "PatternType", "DCTDecode", "JPXDecode", "JBIG2Decode", "CCITTFaxDecode", "FlateDecode", "ImageMask", "Mask", "Interpolate", "Type3", "Type0", "TrueType", "Type1", "MMType1", "CIDFontType0",
+        "CIDFontType2", "FontFile", "FontFile2", "FontFile3", "ICCBased", "DeviceCMYK", "DeviceRGB", "DeviceGray", "Separation", "DeviceN", "Indexed", "Lab", "CalRGB", "TR", "HT", "Matte", "Luminosity", "Multiply", "Image", "Form", "Transparency",
+    ];
+    p.budget = usize::MAX;
     let page = p.load(page).unwrap().0;
-    let mut all = Vec::new();
-    let mut keys = |of: &str, raw: &[u8], known: &[&str]| all.extend(known.iter().filter(|k| !get(raw, k).is_empty()).map(|k| format!("{of} {k}")));
-    keys("catalog", &root, &["AcroForm", "OCProperties", "OutputIntents", "Extensions", "PieceInfo", "Perms", "Version"]);
-    let form = p.find(&root, "AcroForm").unwrap();
-    keys("form", &form, &["DR", "DA", "NeedAppearances", "XFA", "SigFlags", "Q"]);
-    let layers = p.find(&root, "OCProperties").unwrap();
-    let view = p.find(&layers, "D").unwrap();
-    keys("layers", &view, &["BaseState", "ON", "OFF", "AS", "RBGroups", "Intent", "ListMode"]);
-    keys("page", &page, &["Annots", "Group", "Rotate", "UserUnit", "CropBox", "TrimBox", "SeparationInfo", "PieceInfo", "Resources"]);
-    let kids = p.find(&page, "Annots").unwrap();
-    for a in array(&kids) {
-        let a = p.real(a).unwrap();
-        let kind = String::from_utf8(name(get(&a, "Subtype"))).ok().filter(|k| ["Link", "Widget", "Text", "FreeText", "Highlight", "Stamp", "Ink", "Popup", "Square", "Line", "Watermark"].contains(&&k[..]));
-        let kind = kind.unwrap_or("another annotation".into());
-        keys(&kind, &a, &["AP", "AS", "MK", "BS", "Border", "V", "Parent", "OC", "DA", "FT", "A", "Dest", "Contents"]);
-        keys(&kind, b"<</alone 1>>", &["alone"]);
+    let (mut all, mut seen, mut todo) = (HashSet::new(), HashSet::new(), vec![inherited(p, &page, "Resources")]);
+    all.extend(["Annots", "Rotate", "Group"].into_iter().filter(|k| !get(&page, k).is_empty()));
+    while let Some(v) = todo.pop() {
+        let mut l = Lex(&v, 0);
+        while let t @ [_, ..] = l.item() {
+            if let Some(n) = reference(t).filter(|n| seen.insert(*n)) {
+                todo.push(p.load(n).map(|o| o.0).unwrap_or_default());
+            } else if t[0] == b'/' {
+                all.extend(WORDS.iter().filter(|w| name(t) == w.as_bytes()));
+            }
+        }
     }
-    all.sort();
-    all.dedup();
     all
+}
+
+/// Whether page `a` is built of the same pieces as page `b` of the new document, whatever numbers
+/// these have: that the engine draws a page otherwise each time cannot hide a difference here.
+/// `known` are the pieces compared so far.
+fn built(old: &mut Pdf, a: u32, new: &mut Pdf, b: u32, pages: &HashMap<u32, u32>, known: &mut HashMap<u32, u32>) -> Result<(), &'static str> {
+    (old.budget, new.budget) = (usize::MAX, usize::MAX);
+    let unread = |_| "a piece cannot be read";
+    let (x, y) = (old.load(a).map_err(unread)?.0, new.load(b).map_err(unread)?.0);
+    let mut todo = Vec::new();
+    for key in ["Contents", "Resources", "MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox", "Rotate", "UserUnit", "Group"] {
+        todo.push((inherited(old, &x, key), inherited(new, &y, key)));
+    }
+    let (x, y) = (old.find(&x, "Annots").map_err(unread)?, new.find(&y, "Annots").map_err(unread)?);
+    let (x, y) = (array(&x), array(&y));
+    if x.len() != y.len() {
+        return Err("other notes");
+    }
+    for (x, y) in x.into_iter().zip(y) {
+        let (x, y) = (old.real(x).map_err(unread)?, new.real(y).map_err(unread)?);
+        for key in ["Subtype", "Rect", "F", "AP", "AS", "OC", "C", "BS", "BE", "Border", "MK", "QuadPoints", "InkList", "Vertices", "L", "LE", "IC", "CA", "DS", "RC", "Contents", "Q", "FT", "Ff", "Opt", "MaxLen"] {
+            todo.push((get(&x, key).to_vec(), get(&y, key).to_vec()));
+        }
+    }
+    while let Some((x, y)) = todo.pop() {
+        let (mut l, mut m) = (Lex(&x, 0), Lex(&y, 0));
+        loop {
+            let (s, t) = (l.item(), m.item());
+            let (s, t) = match (reference(s), reference(t)) {
+                (Some(s), Some(t)) => (s, t),
+                _ if s != t => return Err("another word"),
+                _ if s.is_empty() => break,
+                _ => continue,
+            };
+            if let Some(page) = pages.get(&s) {
+                if *page != t {
+                    return Err("another page");
+                }
+                continue;
+            }
+            match known.insert(s, t) {
+                Some(before) if before == t => continue,
+                Some(_) => return Err("one piece became two"),
+                None => {}
+            }
+            let (o, n) = (old.load(s).map_err(unread)?, new.load(t).map_err(unread)?);
+            if o.1.is_some() != n.1.is_some() {
+                return Err("a stream and no stream");
+            }
+            if o.1.is_none() {
+                todo.push((o.0, n.0));
+                continue;
+            }
+            let (i, j) = (old.data(&o).map_err(unread)?, new.data(&n).map_err(unread)?);
+            if old.b[i] != new.b[j] {
+                return Err("other data");
+            }
+            // The length is written into the stream, last.
+            let rest = |t: &[u8]| dict(t).into_iter().filter(|e| name(e.0) != b"Length").flat_map(|e| [e.0, e.1]).flat_map(|v| [v, b" "].concat()).collect::<Vec<_>>();
+            todo.push((rest(&o.0), rest(&n.0)));
+        }
+    }
+    Ok(())
+}
+
+/// What a page or one of the nodes above it says under a key.
+fn inherited(p: &mut Pdf, page: &[u8], key: &str) -> Vec<u8> {
+    let mut o = page.to_vec();
+    for _ in 0..DEPTH_MAX {
+        let v = get(&o, key);
+        if !v.is_empty() {
+            return v.to_vec();
+        }
+        o = p.find(&o, "Parent").unwrap_or_default();
+    }
+    Vec::new()
+}
+
+/// A string as the text it stands for: `(\101)` and `<41>` are one.
+fn meant(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let [b'<', hex @ .., b'>'] = raw {
+        let hex: Vec<u8> = hex.iter().filter_map(|c| (*c as char).to_digit(16).map(|d| d as u8)).collect();
+        return hex.chunks(2).map(|h| h[0] << 4 | h.get(1).unwrap_or(&0)).collect();
+    }
+    let [b'(', rest @ .., b')'] = raw else { return name(raw) };
+    let mut c = rest.iter().copied().peekable();
+    while let Some(b) = c.next() {
+        if b != b'\\' {
+            out.push(b);
+            continue;
+        }
+        match c.next() {
+            Some(d @ b'0'..=b'7') => {
+                let mut n = d as u32 - 48;
+                for _ in 0..2 {
+                    if let Some(d) = c.next_if(|d| (b'0'..=b'7').contains(d)) {
+                        n = n * 8 + d as u32 - 48;
+                    }
+                }
+                out.push(n as u8);
+            }
+            Some(b'\n') => {}
+            Some(b'\r') => drop(c.next_if_eq(&b'\n')),
+            Some(d) => out.push(match d {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'b' => 8,
+                b'f' => 12,
+                d => d,
+            }),
+            None => {}
+        }
+    }
+    out
+}
+
+/// What there is in a document that a merge has to deal with: how many of each kind.
+fn kinds(p: &mut Pdf) -> Res<Vec<(String, usize)>> {
+    p.budget = usize::MAX;
+    let (root, pages) = (p.catalog.clone(), p.pages()?);
+    let mut all = Vec::new();
+    let form = p.find(&root, "AcroForm")?;
+    let (names, layers) = (p.find(&root, "Names")?, p.find(&root, "OCProperties")?);
+    let view = p.find(&layers, "D")?;
+    for (of, d, keys) in [
+        ("document", &root, &["AcroForm", "OCProperties", "Outlines", "Dests", "OutputIntents", "PageLabels", "StructTreeRoot", "AF"][..]),
+        ("form", &form, &["DR", "NeedAppearances", "XFA"]),
+        ("layers", &view, &["BaseState", "OFF", "AS", "RBGroups"]),
+        ("names", &names, &["Dests", "EmbeddedFiles", "JavaScript"]),
+    ] {
+        all.extend(keys.iter().filter(|k| !get(d, k).is_empty()).map(|k| (format!("documents: {of} {k}"), 1)));
+    }
+    all.extend((get(&form, "NeedAppearances") == b"true").then_some(("documents: NeedAppearances true".into(), 1)));
+    all.extend(reference(get(&root, "Pages")).is_none().then_some(("documents: the page tree lies in the catalog".into(), 1)));
+    let files = p.leaves(get(&names, "EmbeddedFiles"))?;
+    let some = files.iter().any(|f| !array(get(&f.1, "Names")).is_empty());
+    all.extend((!get(&names, "EmbeddedFiles").is_empty() && !some).then_some(("documents: EmbeddedFiles without one".into(), 1)));
+    // Places by name: found as they are written, found only by what they mean, or nowhere.
+    let mut places: HashSet<Vec<u8>> = dict(&p.find(&root, "Dests")?).into_iter().map(|e| e.0.to_vec()).collect();
+    for (_, leaf) in p.leaves(get(&names, "Dests"))? {
+        places.extend(array(&p.find(&leaf, "Names")?).chunks_exact(2).map(|e| e[0].to_vec()));
+    }
+    let meanings: HashSet<Vec<u8>> = places.iter().map(|n| meant(n)).collect();
+    let mut count = std::collections::BTreeMap::<&str, usize>::new();
+    for n in pages {
+        let page = p.load(n)?.0;
+        for a in array(&p.find(&page, "Annots")?) {
+            if reference(a).is_none() {
+                *count.entry("notes written into the page").or_default() += 1;
+            }
+            let a = p.real(a)?;
+            let action = p.find(&a, "A")?;
+            if get(&a, "Subtype") == b"/Widget" && get(&a, "AP").is_empty() {
+                *count.entry("fields without a look").or_default() += 1;
+            }
+            if get(&action, "S") == b"/GoToR" {
+                *count.entry("links into another file").or_default() += 1;
+                continue;
+            }
+            for to in [get(&a, "Dest"), get(&action, "D")] {
+                let to = p.real(to)?;
+                if matches!(to.first(), Some(b'(' | b'<' | b'/')) {
+                    let how = if places.contains(&to) { "links by name" } else if meanings.contains(&meant(&to)) { "links by a name that is written otherwise" } else { "links by a name that is nowhere" };
+                    *count.entry(how).or_default() += 1;
+                }
+            }
+        }
+    }
+    all.extend(count.into_iter().flat_map(|(k, n)| [(k.to_owned(), n), (format!("documents: {k}"), 1)]));
+    Ok(all)
 }
