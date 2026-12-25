@@ -272,9 +272,25 @@ pub fn refresh() {
     });
 }
 
-/// The file has another picture now, and its time may not say so (some disks count in two seconds):
-/// asked for again in every size.
-pub fn forget(path: &std::path::Path) {
+/// These files have other pictures now, and their times may not say so: asked for again in every size.
+/// All in one pass, for there may be thousands of both.
+pub fn forget(paths: &HashSet<&std::path::Path>) {
+    S.with(|s| {
+        let State { slots, bitmaps, bytes, stuck, .. } = &mut *s.borrow_mut();
+        slots.retain(|k, v| {
+            let gone = paths.contains(&*k.path);
+            if let (true, Slot::Ready(img, _)) = (gone, v) {
+                *bytes -= img.data.len();
+            }
+            !gone
+        });
+        bitmaps.retain(|k, _| !paths.contains(&*k.1.path));
+        stuck.retain(|k| !paths.contains(&*k.0));
+    });
+}
+
+#[cfg(test)]
+fn forget_one(path: &std::path::Path) {
     S.with(|s| {
         let mut s = s.borrow_mut();
         let old: Vec<Key> = s.slots.keys().filter(|k| k.path == path).cloned().collect();
@@ -426,9 +442,22 @@ mod tests {
         arrive(key("turned", 256), 100);
         arrive(key("other", 64), 100);
         S.with(|s| s.borrow_mut().stuck.extend([("turned".into(), 1), ("other".into(), 1)]));
-        forget(std::path::Path::new("turned"));
+        forget(&HashSet::from([std::path::Path::new("turned"), std::path::Path::new("nowhere")]));
         assert_eq!(held(), (100, 100, 1));
         S.with(|s| assert_eq!(s.borrow().stuck, HashSet::from([("other".into(), 1)])));
+    }
+
+    #[test]
+    fn experiment_forget() {
+        let name = |i: usize| format!(r"C:\Users\nekdo\Pictures\Dovolena\IMG_{i:05}.jpg");
+        S.with(|s| (0..4096).for_each(|i| s.borrow_mut().put(key(&name(i), 64), Slot::Failed)));
+        let paths: Vec<PathBuf> = (0..5000).map(|i| name(i + 4096).into()).collect();
+        let t = std::time::Instant::now();
+        paths.iter().take(500).for_each(|p| forget_one(p));
+        println!("one by one, 500 of 5000: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        forget(&paths.iter().map(|p| &**p).collect());
+        println!("all at once: {:?}", t.elapsed());
     }
 
     #[test]

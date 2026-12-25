@@ -185,7 +185,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     crate::tags::gone(&d.report.nuked);
     let back = if let Goal::Back(back, _) = &d.goal { Some(*back) } else { None };
     crate::usage::changed(&d.report);
-    d.report.facts.iter().for_each(|f| if let Fact::Turned { path, .. } = f { crate::thumbs::forget(path) });
+    crate::thumbs::forget(&d.report.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(&**path) } else { None }).collect());
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
     }

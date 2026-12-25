@@ -6,6 +6,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
+use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::{PROPBAG2, PROPVARIANT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
@@ -63,8 +64,8 @@ impl From<io::Error> for No {
 }
 
 impl From<windows::core::Error> for No {
-    fn from(_: windows::core::Error) -> No {
-        No::Unread
+    fn from(e: windows::core::Error) -> No {
+        if e.code() == E_OUTOFMEMORY { No::Large } else { No::Unread }
     }
 }
 
@@ -147,18 +148,24 @@ pub fn turn(path: &Path, quarters: u8, back: Back) -> Result<Turned, No> {
             }
             Ok(exif::Change::Block(place, block)) => {
                 all(&mut old, &mut bytes)?;
+                bytes.try_reserve_exact(block.len()).or(Err(No::Large))?;
                 bytes.splice(place, block);
                 Some(New { bytes, format: Format::Jpg, white: false, first: false })
             }
             Err(_) => None,
         }
     } else if bytes.starts_with(b"\x89PNG") {
+        // Before anything is unpacked: a small file may say that it holds billions of pixels.
+        let size = png::size(&bytes);
+        if size.is_some_and(|s| s.w as u64 * s.h as u64 > PIXELS_MAX) {
+            return Err(No::Large);
+        }
+        let _alone = alone(size.map_or(0, png::Size::bytes));
         all(&mut old, &mut bytes)?;
-        let side = |at| bytes.get(at..at + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-        let _alone = alone(side(16), side(20));
         match png::turn(&bytes, quarters) {
             Ok(new) if same_picture(&bytes, &new, quarters) == Some(true) => Some(New { bytes: new, format: Format::Png, white: false, first: false }),
             Err(png::No::Several) => return Err(No::Several),
+            Err(png::No::Large) => return Err(No::Large),
             _ => None,
         }
     } else {
@@ -220,7 +227,6 @@ pub fn made_of(path: &Path, job: &Job) -> Result<New, No> {
             Some(side) => Some(smaller((w, h), side).ok_or(No::Small)?),
             None => None,
         };
-        let _alone = alone(w, h);
         let lossless = [GUID_ContainerFormatPng, GUID_ContainerFormatGif, GUID_ContainerFormatBmp, GUID_ContainerFormatTiff, GUID_ContainerFormatDds].contains(&dec.GetContainerFormat()?);
         let kind: IWICPixelFormatInfo2 = wic.CreateComponentInfo(&frame.GetPixelFormat()?)?.cast()?;
         let palette = wic.CreatePalette()?;
@@ -235,6 +241,8 @@ pub fn made_of(path: &Path, job: &Job) -> Result<New, No> {
         } else {
             (GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat24bppBGR, 1)
         };
+        let one_pixel = if clear { 4 } else { 3 } * one;
+        let _alone = alone(w as usize * h as usize * one_pixel);
         let (mut src, colours) = coloured(&wic, &frame, &kind)?;
         if let Some((w, h)) = to {
             let scaler = wic.CreateBitmapScaler()?;
@@ -254,7 +262,7 @@ pub fn made_of(path: &Path, job: &Job) -> Result<New, No> {
             clipper.Initialize(&src, part)?;
             src = clipper.cast()?;
         }
-        let mut px = pixels(&converted(&wic, &src, if clear { &straight } else { &opaque })?, if clear { 4 } else { 3 } * one)?;
+        let mut px = pixels(&converted(&wic, &src, if clear { &straight } else { &opaque })?, one_pixel)?;
         let seen_through = clear && px.chunks_exact(4 * one).any(|p| p[3 * one..].iter().any(|&a| a != 0xFF));
         let format = job.format.unwrap_or(if seen_through || lossless { Format::Png } else { Format::Jpg });
         let white = seen_through && format == Format::Jpg;
@@ -278,9 +286,10 @@ pub fn smaller((w, h): (u32, u32), side: u32) -> Option<(u32, u32)> {
 
 static BIG: Mutex<()> = Mutex::new(());
 
-/// Pictures over 100 megapixels one after another: each takes a gigabyte or more.
-fn alone(w: u32, h: u32) -> Option<MutexGuard<'static, ()>> {
-    (w as u64 * h as u64 > 100_000_000).then(|| BIG.lock().unwrap_or_else(|e| e.into_inner()))
+/// Pictures of more than 200 MB of pixels one after another: each takes about four times as much while
+/// it is unpacked, turned, packed and compared.
+fn alone(bytes: usize) -> Option<MutexGuard<'static, ()>> {
+    (bytes > 200_000_000).then(|| BIG.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// How large the picture is, standing upright. None: nothing can be made of it.
@@ -337,7 +346,7 @@ fn coloured(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, kind: &IWIC
             let mut n = 0;
             // (Says how long it is, and that it does not fit.)
             let _ = c.GetProfileBytes(&mut [], &mut n);
-            let mut b = vec![0; n as usize];
+            let mut b = png::zeroes(n as usize)?;
             c.GetProfileBytes(&mut b, &mut n).ok()?;
             Some(b.get(16..20)? == b"RGB ")
         };
@@ -370,9 +379,7 @@ fn pixels(src: &IWICBitmapSource, one: usize) -> Result<Vec<u8>, No> {
         let (mut w, mut h) = (0, 0);
         src.GetSize(&mut w, &mut h)?;
         let row = w as usize * one;
-        let mut px = Vec::new();
-        px.try_reserve_exact(row * h as usize).or(Err(No::Large))?;
-        px.resize(row * h as usize, 0);
+        let mut px = png::zeroes(row * h as usize).ok_or(No::Large)?;
         for (k, rows) in px.chunks_mut(row * ROWS as usize).enumerate() {
             let y = k as i32 * ROWS;
             let part = WICRect { X: 0, Y: y, Width: w as i32, Height: ROWS.min(h as i32 - y) };
@@ -482,12 +489,12 @@ fn read_out(s: &IStream) -> windows::core::Result<Vec<u8>> {
         let mut stat = Default::default();
         s.Stat(&mut stat, STATFLAG_NONAME)?;
         s.Seek(0, STREAM_SEEK_SET, None)?;
-        let mut b = vec![0; stat.cbSize as usize];
+        let mut b = png::zeroes(stat.cbSize as usize).ok_or(E_OUTOFMEMORY)?;
         for part in b.chunks_mut(1 << 30) {
             let mut n = 0;
             s.Read(part.as_mut_ptr().cast(), part.len() as u32, Some(&mut n)).ok()?;
             if n as usize != part.len() {
-                return Err(windows::Win32::Foundation::E_FAIL.into());
+                return Err(E_FAIL.into());
             }
         }
         Ok(b)
@@ -505,11 +512,8 @@ fn same_picture(old: &[u8], new: &[u8], quarters: u8) -> Option<bool> {
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h).ok()?;
         let size = png::Size { w: w as usize, h: h as usize, bits: kind.GetBitsPerPixel().ok()? as usize };
-        let row = (size.w * size.bits).div_ceil(8);
-        let mut px = Vec::new();
-        px.try_reserve_exact(row * size.h).ok()?;
-        px.resize(row * size.h, 0);
-        frame.CopyPixels(std::ptr::null(), row as u32, &mut px).ok()?;
+        let mut px = png::zeroes(size.bytes())?;
+        frame.CopyPixels(std::ptr::null(), (size.bytes() / size.h) as u32, &mut px).ok()?;
         let (palette, mut colours, mut n) = (wic.CreatePalette().ok()?, [0; 256], 0);
         if frame.CopyPalette(&palette).is_ok() {
             palette.GetColors(&mut colours, &mut n).ok()?;
@@ -517,7 +521,7 @@ fn same_picture(old: &[u8], new: &[u8], quarters: u8) -> Option<bool> {
         Some((layout, size, px, n, colours))
     };
     let (a, b) = (stored(old)?, stored(new)?);
-    let (size, px) = png::turn_pixels(a.1, &a.2, quarters);
+    let (size, px) = png::turn_pixels(a.1, &a.2, quarters)?;
     Some((a.0, size, px, a.3, a.4) == b)
 }
 
@@ -733,7 +737,7 @@ pub(crate) mod tests {
         let px = png::tests::pixels(s);
         let palette = |v: u8| png::tests::block(b"PLTE", &(0..=255).flat_map(|k: u8| [k, k ^ v, 7]).collect::<Vec<_>>());
         let old = png::tests::file(s, 8, 3, &px, &palette(0), &[]);
-        let (size, turned) = png::turn_pixels(s, &px, 1);
+        let (size, turned) = png::turn_pixels(s, &px, 1).unwrap();
         let new = |px: &[u8], v, colour| png::tests::file(size, 8, colour, px, &if colour == 3 { palette(v) } else { Vec::new() }, &[]);
         assert_eq!(same_picture(&old, &new(&turned, 0, 3), 1), Some(true));
         assert_eq!(same_picture(&old, &new(&turned, 0, 3), 3), Some(false));
@@ -886,10 +890,22 @@ pub(crate) mod tests {
         assert!(raw(&small.bytes, GUID_WICPixelFormat32bppPBGRA, 4).chunks(4).all(|p| p[2] < 8 && p[0].abs_diff(p[3]) < 8));
     }
 
+    /// A megabyte of a file that says it holds billions of pixels is refused by its first bytes: nothing
+    /// else is there.
+    #[test]
+    fn a_picture_that_is_too_large_is_never_unpacked() {
+        com();
+        let d = Dir::new("bomb");
+        let head = |w: u32, h: u32| [b"\x89PNG\r\n\x1a\n", &png::tests::block(b"IHDR", &[&w.to_be_bytes()[..], &h.to_be_bytes(), &[1, 0, 0, 0, 0]].concat())[..]].concat();
+        assert_eq!(turn(&d.file("a.png", &head(92_000, 92_000)), 1, None).err(), Some(No::Large));
+        assert_eq!(turn(&d.file("a.png", &head(20_000, 20_000)), 1, None).err(), Some(No::Unread));
+    }
+
     #[test]
     fn huge_pictures_wait_for_each_other() {
-        assert!(alone(12_000, 8_000).is_none());
-        let one = alone(20_000, 6_000);
+        // 60 megapixels in three bytes each and 20 in eight, but not 50 of those.
+        assert!(alone(60_000_000 * 3).is_none() && alone(20_000_000 * 8).is_none());
+        let one = alone(50_000_000 * 8);
         assert!(one.is_some() && BIG.try_lock().is_err());
         drop(one);
         assert!(BIG.try_lock().is_ok());
@@ -1024,6 +1040,87 @@ pub(crate) mod tests {
             let mut b = vec![0; icc.len()];
             unsafe { c.GetProfileBytes(&mut b, &mut n).unwrap() };
             assert!(b == icc, "{format:?}");
+        }
+    }
+
+    /// A profile for greys that says nothing special but that their light is even.
+    fn grey_profile() -> Vec<u8> {
+        let tags: [(&[u8; 4], Vec<u8>); 4] = [
+            (b"desc", [&b"desc\0\0\0\0\0\0\0\x05grey\0"[..], &[0; 78]].concat()),
+            (b"cprt", b"text\0\0\0\0none\0".to_vec()),
+            (b"wtpt", b"XYZ \0\0\0\0\0\0\xF6\xD6\0\x01\0\0\0\0\xD3\x2D".to_vec()),
+            (b"kTRC", b"curv\0\0\0\0\0\0\0\x01\x01\0".to_vec()),
+        ];
+        let (mut table, mut data) = (4u32.to_be_bytes().to_vec(), Vec::new());
+        for (name, mut b) in tags {
+            let at = 128 + 4 + 4 * 12 + data.len() as u32;
+            table.extend([&name[..], &at.to_be_bytes(), &(b.len() as u32).to_be_bytes()].concat());
+            b.resize(b.len().next_multiple_of(4), 0);
+            data.extend(b);
+        }
+        let mut head = [0; 128];
+        head[..4].copy_from_slice(&((128 + table.len() + data.len()) as u32).to_be_bytes());
+        head[8..24].copy_from_slice(b"\x02\x40\0\0mntrGRAYXYZ ");
+        head[24..36].copy_from_slice(&[7, 208, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0]);
+        head[36..44].copy_from_slice(b"acspMSFT");
+        head[68..80].copy_from_slice(b"\0\0\xF6\xD6\0\x01\0\0\0\0\xD3\x2D");
+        [&head[..], &table, &data].concat()
+    }
+
+    #[test]
+    fn experiment_colours() {
+        com();
+        let grey = grey_profile();
+        let zipped = |icc: &[u8]| png::tests::block(b"iCCP", &[b"p\0\0", &miniz_oxide::deflate::compress_to_vec_zlib(icc, 6)[..]].concat());
+        let rgb = std::fs::read(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\spool\drivers\color\sRGB Color Space Profile.icm")).unwrap();
+        let s = |bits| png::Size { w: 16, h: 8, bits };
+        let same = |b: &[u8]| (0..128).flat_map(|_| b.to_vec()).collect::<Vec<u8>>();
+        let palette = [zipped(&rgb), png::tests::block(b"PLTE", &[0, 0, 0, 10, 128, 200]), png::tests::block(b"tRNS", &[0, 128])].concat();
+        let files = [
+            ("grey8", png::tests::file(s(8), 8, 0, &same(&[128]), &zipped(&grey), &[])),
+            ("grey16", png::tests::file(s(16), 16, 0, &same(&[128, 77]), &zipped(&grey), &[])),
+            ("grey8a", png::tests::file(s(16), 8, 4, &same(&[128, 100]), &zipped(&grey), &[])),
+            ("grey16a", png::tests::file(s(32), 16, 4, &same(&[128, 77, 100, 33]), &zipped(&grey), &[])),
+            ("palette", png::tests::file(s(8), 8, 3, &same(&[1]), &palette, &[])),
+            ("rgb8a", png::tests::file(s(32), 8, 6, &same(&[10, 128, 200, 100]), &zipped(&rgb), &[])),
+        ];
+        let layouts = [("8Gray", GUID_WICPixelFormat8bppGray), ("16Gray", GUID_WICPixelFormat16bppGray), ("24BGR", GUID_WICPixelFormat24bppBGR), ("32BGR", GUID_WICPixelFormat32bppBGR), ("32BGRA", GUID_WICPixelFormat32bppBGRA), ("32PBGRA", GUID_WICPixelFormat32bppPBGRA), ("48RGB", GUID_WICPixelFormat48bppRGB), ("64RGBA", GUID_WICPixelFormat64bppRGBA), ("8Indexed", GUID_WICPixelFormat8bppIndexed)];
+        let name = |g: GUID| layouts.iter().find(|l| l.1 == g).map_or(format!("{g:?}"), |l| l.0.into());
+        unsafe {
+            let wic = factory().unwrap();
+            for (what, f) in &files {
+                let (_, frame) = first_frame(&wic, f).unwrap();
+                let mut n = 0;
+                let _ = frame.GetColorContexts(&mut [], &mut n);
+                let mut all: Vec<_> = (0..n).map(|_| Some(wic.CreateColorContext().unwrap())).collect();
+                let got = frame.GetColorContexts(&mut all, &mut n);
+                println!("== {what}: {} contexts {n} {got:?}", name(frame.GetPixelFormat().unwrap()));
+                let out = made_of_px(f);
+                println!("   now: {out}");
+                let Some(Some(c)) = all.first() else { continue };
+                let srgb = wic.CreateColorContext().unwrap();
+                srgb.InitializeFromExifColorSpace(1).unwrap();
+                for (from, src) in std::iter::once(("as is", Ok(frame.cast::<IWICBitmapSource>().unwrap()))).chain(layouts.iter().take(8).map(|l| (l.0, converted(&wic, &frame.cast().unwrap(), &l.1)))) {
+                    let Ok(src) = src else { println!("   {from}: no conversion"); continue };
+                    let mut line = String::new();
+                    for (to, layout) in &layouts[2..8] {
+                        let t = wic.CreateColorTransformer().unwrap();
+                        let r = t.Initialize(&src, c, &srgb, layout);
+                        let mut px = [0u8; 16 * 8];
+                        let r = r.and_then(|_| t.CopyPixels(&WICRect { X: 0, Y: 0, Width: 1, Height: 1 }, 16, &mut px));
+                        line += &format!(" {to}={}", r.map_or_else(|e| format!("{:x}", e.code().0), |_| format!("{:?}", &px[..8])));
+                    }
+                    println!("   {from}:{line}");
+                }
+            }
+        }
+    }
+
+    fn made_of_px(f: &[u8]) -> String {
+        let d = Dir::new("exp");
+        match made_of(&d.file("a", f), &Job { format: Some(Format::Png), ..Default::default() }) {
+            Ok(n) => format!("depth {} colour {} px {:?} iccp {}", n.bytes[24], n.bytes[25], &raw(&n.bytes, GUID_WICPixelFormat64bppRGBA, 8)[..8], n.bytes.windows(4).any(|w| w == b"iCCP")),
+            Err(e) => format!("{e:?}"),
         }
     }
 

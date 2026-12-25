@@ -1,7 +1,8 @@
 //! Turns the picture of a PNG and leaves the rest of the file as it is: the same depth and kind of
 //! colour, the same palette, every other block byte for byte. Only bytes are read and written here;
 //! whether the result is the same picture is proved by Windows' reader (`picture.rs`).
-use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib_with_limit};
+use miniz_oxide::deflate::core::{CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params};
+use miniz_oxide::inflate::decompress_slice_iter_to_slice;
 
 #[derive(Debug, PartialEq)]
 pub enum No {
@@ -9,6 +10,17 @@ pub enum No {
     Several,
     /// It cannot be done for sure without a loss, or the file is not what it should be.
     Unfit,
+    /// There is no memory for it.
+    Large,
+}
+
+/// So many zeroes. None: there is no memory for them. (`vec!` would end fm, with all its windows and
+/// whatever it is just copying.)
+pub fn zeroes(n: usize) -> Option<Vec<u8>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, 0);
+    Some(v)
 }
 
 const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -28,14 +40,36 @@ pub struct Size {
 
 impl Size {
     fn row(self) -> usize {
-        (self.w * self.bits).div_ceil(8)
+        self.w.saturating_mul(self.bits).div_ceil(8)
     }
+    pub fn bytes(self) -> usize {
+        self.row().saturating_mul(self.h)
+    }
+}
+
+/// The size of the picture by the first block of the file, which `head` is what is in.
+fn told(head: &[u8]) -> Option<Size> {
+    let &[w0, w1, w2, w3, h0, h1, h2, h3, depth, colour, 0, 0, 0] = head else { return None };
+    let channels = match (colour, depth) {
+        (0, 1 | 2 | 4 | 8 | 16) | (3, 1 | 2 | 4 | 8) => 1,
+        (2, 8 | 16) => 3,
+        (4, 8 | 16) => 2,
+        (6, 8 | 16) => 4,
+        _ => return None,
+    };
+    let [w, h] = [[w0, w1, w2, w3], [h0, h1, h2, h3]].map(|b| u32::from_be_bytes(b) as usize);
+    Some(Size { w, h, bits: channels * depth as usize })
+}
+
+/// The size of the picture of a file, by its first bytes.
+pub fn size(file: &[u8]) -> Option<Size> {
+    file.strip_prefix(SIGNATURE)?.get(4..21)?.strip_prefix(b"IHDR").and_then(told)
 }
 
 /// The file `file` with its picture turned right by `quarters`.
 pub fn turn(file: &[u8], quarters: u8) -> Result<Vec<u8>, No> {
     let mut rest = file.strip_prefix(SIGNATURE).ok_or(No::Unfit)?;
-    let (mut blocks, mut packed) = (Vec::<(&[u8], &[u8])>::new(), Vec::new());
+    let (mut blocks, mut pieces) = (Vec::<(&[u8], &[u8])>::new(), Vec::<&[u8]>::new());
     while blocks.last().is_none_or(|b| b.0 != b"IEND") {
         let long = rest.first_chunk().map(|b| u32::from_be_bytes(*b) as usize).ok_or(No::Unfit)?;
         let block = rest.get(4..).and_then(|r| r.get(..long.checked_add(8)?)).ok_or(No::Unfit)?;
@@ -44,11 +78,15 @@ pub fn turn(file: &[u8], quarters: u8) -> Result<Vec<u8>, No> {
             return Err(No::Unfit);
         }
         rest = &rest[12 + long..];
+        // A file of nothing but empty blocks has millions of them.
+        if blocks.try_reserve(1).is_err() || pieces.try_reserve(1).is_err() {
+            return Err(No::Large);
+        }
         match name {
             b"acTL" | b"fcTL" | b"fdAT" => return Err(No::Several),
             // The pieces of the data follow each other; the first one keeps the place.
             b"IDAT" => {
-                packed.extend(data);
+                pieces.push(data);
                 if blocks.last().is_none_or(|b| b.0 != b"IDAT") {
                     blocks.push((name, &[]));
                 }
@@ -60,40 +98,44 @@ pub fn turn(file: &[u8], quarters: u8) -> Result<Vec<u8>, No> {
             _ => return Err(No::Unfit),
         }
     }
-    let Some(&(b"IHDR", &[w0, w1, w2, w3, h0, h1, h2, h3, depth, colour, 0, 0, 0])) = blocks.first() else { return Err(No::Unfit) };
-    let [w, h] = [[w0, w1, w2, w3], [h0, h1, h2, h3]].map(|b| u32::from_be_bytes(b) as usize);
-    let channels = match (colour, depth) {
-        (0, 1 | 2 | 4 | 8 | 16) | (3, 1 | 2 | 4 | 8) => 1,
-        (2, 8 | 16) => 3,
-        (4, 8 | 16) => 2,
-        (6, 8 | 16) => 4,
-        _ => return Err(No::Unfit),
-    };
-    let old = Size { w, h, bits: channels * depth as usize };
-    let all = (w.saturating_mul(old.bits).div_ceil(8) + 1).saturating_mul(h);
-    if w == 0 || h == 0 || all > DATA_MAX || blocks.iter().filter(|b| b.0 == b"IDAT").count() != 1 {
+    let Some(old) = blocks.first().filter(|b| b.0 == b"IHDR").and_then(|b| told(b.1)) else { return Err(No::Unfit) };
+    let all = old.bytes().saturating_add(old.h);
+    if old.w == 0 || old.h == 0 || all > DATA_MAX || blocks.iter().filter(|b| b.0 == b"IDAT").count() != 1 {
         return Err(No::Unfit);
     }
-    let data = decompress_to_vec_zlib_with_limit(&packed, all).ok().filter(|d| d.len() == all).ok_or(No::Unfit)?;
-    drop(packed);
-    let (new, px) = turn_pixels(old, &plain(old, data)?, quarters);
+    let mut data = zeroes(all).ok_or(No::Large)?;
+    if decompress_slice_iter_to_slice(&mut data, pieces.into_iter().filter(|p| !p.is_empty()), true, false) != Ok(all) {
+        return Err(No::Unfit);
+    }
+    let (new, px) = turn_pixels(old, &plain(old, data)?, quarters).ok_or(No::Large)?;
     // Filters pay off between shades, not between numbers of a palette.
-    let packed = compress_to_vec_zlib(&filtered(new, &px, colour != 3 && depth >= 8), 6);
-    let mut out = Vec::with_capacity(file.len() + packed.len());
+    let packed = filtered(new, &px, blocks[0].1[9] != 3 && blocks[0].1[8] >= 8).and_then(|rows| deflated(&rows)).ok_or(No::Large)?;
+    drop(px);
+    let mut out = Vec::new();
+    out.try_reserve_exact(file.len() + packed.len()).or(Err(No::Large))?;
     out.extend(SIGNATURE);
     for (name, data) in blocks {
-        let mut changed = data.to_vec();
-        match name {
-            b"IHDR" => changed[..8].copy_from_slice(&[(new.w as u32).to_be_bytes(), (new.h as u32).to_be_bytes()].concat()),
-            b"IDAT" => changed = packed.clone(),
+        let mut few = [0; 13];
+        let data = match name {
+            b"IHDR" => {
+                few.copy_from_slice(data);
+                few[..4].copy_from_slice(&(new.w as u32).to_be_bytes());
+                few[4..8].copy_from_slice(&(new.h as u32).to_be_bytes());
+                &few
+            }
+            b"IDAT" => &packed[..],
             // Dots per metre across and down.
-            b"pHYs" if data.len() == 9 && quarters % 2 == 1 => changed[..8].rotate_left(4),
-            _ => {}
-        }
-        out.extend((changed.len() as u32).to_be_bytes());
+            b"pHYs" if data.len() == 9 && quarters % 2 == 1 => {
+                few[..9].copy_from_slice(data);
+                few[..8].rotate_left(4);
+                &few[..9]
+            }
+            _ => data,
+        };
+        out.extend((data.len() as u32).to_be_bytes());
         out.extend(name);
-        out.extend(&changed);
-        out.extend(crc(&[name, &changed]).to_be_bytes());
+        out.extend(data);
+        out.extend(crc(&[name, data]).to_be_bytes());
     }
     // Whatever follows the end belongs to somebody.
     out.extend(rest);
@@ -113,12 +155,12 @@ pub fn animated(file: &[u8]) -> bool {
     false
 }
 
-/// Turns stored pixels right by `quarters`.
-pub fn turn_pixels(s: Size, px: &[u8], quarters: u8) -> (Size, Vec<u8>) {
+/// Turns stored pixels right by `quarters`. None: there is no memory for them.
+pub fn turn_pixels(s: Size, px: &[u8], quarters: u8) -> Option<(Size, Vec<u8>)> {
     let q = quarters % 4;
     let to = if q % 2 == 1 { Size { w: s.h, h: s.w, ..s } } else { s };
     let (row, new_row) = (s.row(), to.row());
-    let mut out = vec![0; new_row * to.h];
+    let mut out = zeroes(to.bytes())?;
     for y in 0..to.h {
         let line = &mut out[y * new_row..][..new_row];
         for x in 0..to.w {
@@ -138,7 +180,7 @@ pub fn turn_pixels(s: Size, px: &[u8], quarters: u8) -> (Size, Vec<u8>) {
             }
         }
     }
-    (to, out)
+    Some((to, out))
 }
 
 /// What a filter foretells of a byte from the ones to the left, above and above left.
@@ -180,9 +222,10 @@ fn plain(s: Size, mut data: Vec<u8>) -> Result<Vec<u8>, No> {
 }
 
 /// The rows, each with the filter that leaves the smallest numbers (or none) and its number.
-fn filtered(s: Size, px: &[u8], pays: bool) -> Vec<u8> {
+fn filtered(s: Size, px: &[u8], pays: bool) -> Option<Vec<u8>> {
     let (row, n) = (s.row(), s.bits.div_ceil(8));
-    let mut out = Vec::with_capacity((row + 1) * s.h);
+    let mut out = Vec::new();
+    out.try_reserve_exact((row + 1) * s.h).ok()?;
     let mut tried = vec![0; row];
     for (y, line) in px.chunks_exact(row).enumerate() {
         let above = (y > 0).then(|| &px[(y - 1) * row..][..row]);
@@ -207,7 +250,29 @@ fn filtered(s: Size, px: &[u8], pays: bool) -> Vec<u8> {
             }
         }
     }
-    out
+    Some(out)
+}
+
+/// As `compress_to_vec_zlib` of the library does it, which takes the memory for granted.
+fn deflated(mut rows: &[u8]) -> Option<Vec<u8>> {
+    let mut c = CompressorOxide::new(create_comp_flags_from_zip_params(6, 1, 0));
+    let (mut out, mut at) = (zeroes(rows.len() / 2 + 64)?, 0);
+    loop {
+        let (status, taken, given) = compress(&mut c, rows, &mut out[at..], TDEFLFlush::Finish);
+        (rows, at) = (&rows[taken..], at + given);
+        match status {
+            TDEFLStatus::Done => break,
+            TDEFLStatus::Okay if at + 64 > out.len() => {
+                let more = out.len();
+                out.try_reserve_exact(more).ok()?;
+                out.resize(2 * more, 0);
+            }
+            TDEFLStatus::Okay => {}
+            _ => return None,
+        }
+    }
+    out.truncate(at);
+    Some(out)
 }
 
 /// The check sum of a block.
@@ -231,6 +296,7 @@ fn crc(parts: &[&[u8]]) -> u32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use miniz_oxide::{deflate::compress_to_vec_zlib, inflate::decompress_to_vec_zlib_with_limit};
 
     pub fn block(name: &[u8], data: &[u8]) -> Vec<u8> {
         [&(data.len() as u32).to_be_bytes()[..], name, data, &crc(&[name, data]).to_be_bytes()].concat()
@@ -286,11 +352,11 @@ pub(crate) mod tests {
         // 4 5 6  ->  5 2
         //            6 3
         let s = Size { w: 3, h: 2, bits: 8 };
-        assert_eq!(turn_pixels(s, &[1, 2, 3, 4, 5, 6], 1), (Size { w: 2, h: 3, bits: 8 }, vec![4, 1, 5, 2, 6, 3]));
-        assert_eq!(turn_pixels(s, &[1, 2, 3, 4, 5, 6], 2), (s, vec![6, 5, 4, 3, 2, 1]));
-        assert_eq!(turn_pixels(s, &[1, 2, 3, 4, 5, 6], 3), (Size { w: 2, h: 3, bits: 8 }, vec![3, 6, 2, 5, 1, 4]));
+        assert_eq!(turn_pixels(s, &[1, 2, 3, 4, 5, 6], 1), Some((Size { w: 2, h: 3, bits: 8 }, vec![4, 1, 5, 2, 6, 3])));
+        assert_eq!(turn_pixels(s, &[1, 2, 3, 4, 5, 6], 2), Some((s, vec![6, 5, 4, 3, 2, 1])));
+        assert_eq!(turn_pixels(s, &[1, 2, 3, 4, 5, 6], 3), Some((Size { w: 2, h: 3, bits: 8 }, vec![3, 6, 2, 5, 1, 4])));
         // The same picture with four bits for a pixel.
-        assert_eq!(turn_pixels(Size { bits: 4, ..s }, &[0x12, 0x30, 0x45, 0x60], 1).1, [0x41, 0x52, 0x63]);
+        assert_eq!(turn_pixels(Size { bits: 4, ..s }, &[0x12, 0x30, 0x45, 0x60], 1).unwrap().1, [0x41, 0x52, 0x63]);
     }
 
     #[test]
@@ -302,7 +368,7 @@ pub(crate) mod tests {
             let (mut now, mut was) = (f.clone(), (s, px));
             for _ in 0..4 {
                 now = turn(&now, 1).unwrap();
-                was = turn_pixels(was.0, &was.1, 1);
+                was = turn_pixels(was.0, &was.1, 1).unwrap();
                 let b = blocks(&now);
                 let data = decompress_to_vec_zlib_with_limit(&b.iter().find(|b| b.0 == "IDAT").unwrap().1, 1 << 20).unwrap();
                 assert_eq!(plain(was.0, data).unwrap(), was.1, "colour {colour}, depth {depth}");
@@ -352,6 +418,21 @@ pub(crate) mod tests {
             let sum = crc(&[&f[12..29]]).to_be_bytes();
             f[29..33].copy_from_slice(&sum);
             assert_eq!(turn(&f, 1), Err(No::Unfit), "byte {at} of the head is {v}");
+        }
+    }
+
+    #[test]
+    fn where_there_is_no_memory_nothing_is_made() {
+        assert_eq!((zeroes(3), zeroes(isize::MAX as usize)), (Some(vec![0; 3]), None));
+        assert_eq!(turn_pixels(Size { w: 1 << 40, h: 1 << 20, bits: 8 }, &[], 1), None);
+        // What does not get smaller, and next to nothing, are packed as the library does it.
+        let mut seed = 1u32;
+        let noise: Vec<u8> = (0..300_000).map(|_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        }).collect();
+        for rows in [&noise[..], &[0; 300_000], &noise[..1], &[]] {
+            assert!(deflated(rows).unwrap() == compress_to_vec_zlib(rows, 6));
         }
     }
 
