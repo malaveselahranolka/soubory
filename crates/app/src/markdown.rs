@@ -117,7 +117,10 @@ impl Reader {
                     _ => "•".into(),
                 }
             }
-            Tag::FootnoteDefinition(n) => self.text(&format!("[{n}] ")),
+            Tag::FootnoteDefinition(n) => {
+                self.end(false);
+                self.text(&format!("[{n}] "));
+            }
             Tag::Table(columns) => {
                 self.end(true);
                 // More columns have not even the width of a letter.
@@ -166,9 +169,16 @@ impl Reader {
             }
             TagEnd::HtmlBlock => {
                 let (_, text) = self.code.take().unwrap_or_default();
-                self.html(&text, true);
-                // Without an end it goes to the end of the block, as in a browser.
-                self.unveil();
+                let low = text.trim_start().to_ascii_lowercase();
+                // Without its end such a block takes the rest of the file with it. More likely somebody
+                // writes about the tag: it is shown as it stands there.
+                if [("<script", "</script"), ("<style", "</style"), ("<!--", "-->")].iter().any(|(tag, end)| low.starts_with(tag) && !low.contains(end)) {
+                    self.text(text.trim());
+                } else {
+                    self.html(&text, true);
+                    // Without an end it goes to the end of the block, as in a browser.
+                    self.unveil();
+                }
                 self.end(false);
             }
             TagEnd::List(_) => {
@@ -400,6 +410,8 @@ mod tests {
         );
         is("7. a\n8. b\n", &["Body   7.|a", "Body   8.|b"]);
         is("- a\n  # b\n", &["Body   •|a", "H1   |b"]);
+        is("- a\n  [^1]: b\n", &["Body   •|a", "Body   |[1] b"]);
+        is("- [^1]: b\n- c", &["Body   •|[1] b", "Body   •|c"]);
         // Too deep for the window.
         assert!(lines(&(0..60).map(|n| format!("{}- a\n", "  ".repeat(n))).collect::<String>()).contains(&format!("Body {}•|a", "  ".repeat(DEEP))));
         is(&format!("{}a", "> ".repeat(400)), &[&format!("Body {}|a", ">".repeat(DEEP))]);
@@ -447,6 +459,12 @@ mod tests {
         is("Značka <style> **je** slovo.\n\nkonec", &["Body |Značka <style> je slovo. {je Bold}", "Body |konec"]);
         is("a *b <script>c* d</script> e", &["Body |a b  e {b  Italic}"]);
         is("<div><script>\nlet a;\n</div>\n\nkonec", &["Body |konec"]);
+        // At the start of a line everything up to the end of the file belongs to it, by the rules of
+        // Markdown: shown as it is written.
+        is("úvod\n\n<script> vloží skript.\n\n# Další\n\n- konec\n", &["Body |úvod", "Body |<script> vloží skript.\n\n# Další\n\n- konec"]);
+        is("<STYLE>\na\n", &["Body |<STYLE>\na"]);
+        is("<!-- začíná komentář.\n\nkonec", &["Body |<!-- začíná komentář.\n\nkonec"]);
+        is("<script>\nlet a;\n</script>\n<!-- b -->\n\nkonec", &["Body |konec"]);
         // What began in it goes on behind it.
         is("a <script>dlouhý *b</script> žluťoučký kůň* c", &["Body |a  žluťoučký kůň c { žluťoučký kůň Italic}"]);
     }
