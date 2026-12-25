@@ -11,7 +11,7 @@ use crate::theme::Theme;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use std::{
     cell::{Cell, RefCell},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use windows::{
     Win32::{
@@ -529,14 +529,21 @@ fn press(p: Part) {
             ql.invalidate();
         });
     } else if let Some((h, path)) = with_ql(|ql| (ql.hwnd, ql.path.clone())) {
-        // As Enter in the list: a folder or an archive opens in the window it is shown in.
-        let app = unsafe { crate::win::app_of(OWNER.get()).as_mut() }.filter(|a| a.pick.is_none());
-        let row = app.as_ref().and_then(|a| current_item(a)).filter(|c| c.0 == path).map(|c| c.2.0 - 1);
+        let app = unsafe { crate::win::app_of(OWNER.get()).as_mut() };
         close();
-        match (app, row) {
-            (Some(app), Some(i)) => app.open(i, false),
-            _ => crate::shell::open_path(h, &path),
-        }
+        open_shown(app, h, &path);
+    }
+}
+
+/// As Enter in the list: a folder or an archive opens in the window it is shown in, and a picker
+/// picks the file.
+pub fn open_shown(app: Option<&mut App>, h: HWND, path: &Path) {
+    let row = app.as_ref().and_then(|a| current_item(a)).filter(|c| c.0 == path).map(|c| c.2.0 - 1);
+    match (app, row) {
+        (Some(app), Some(i)) => app.open(i, false),
+        // The list has gone on. No picker starts a program, its host waits for a file.
+        (Some(app), None) if app.pick.is_some() => {}
+        _ => crate::shell::open_path(h, path),
     }
 }
 
