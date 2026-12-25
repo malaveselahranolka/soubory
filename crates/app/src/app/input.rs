@@ -775,7 +775,7 @@ impl App {
             (VK_D, true, false, false) => crate::shell::duplicate(self),
             (VK_D, true, true, false) => panes::toggle(self),
             (VK_DELETE, false, s, false) => crate::shell::delete(self, s),
-            (VK_INSERT, false, false, false) => crate::dups::insert(self),
+            (VK_INSERT, false, false, false) if matches!(self.tab().loc, Loc::Duplicates(_)) => crate::dups::insert(self),
             (VK_F2, false, false, false) => crate::win::begin_rename(self),
             (VK_K, true, false, false) => crate::palette::open(self),
             (VK_K, true, true, false) => panes::send(self, false),

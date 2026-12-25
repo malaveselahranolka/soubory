@@ -816,8 +816,8 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         if app.tab().loc.dir_shown().is_some_and(|p| crate::usage::offered(app, p)) {
             append(m, C_USAGE, "Co zabírá místo", matches!(app.tab().loc, Loc::Usage { .. }), true);
         }
-        if let Some(b) = crate::dups::folded(app) {
-            append(m, C_DUPS_MARK, &b, false, true);
+        if let Some((on, b)) = crate::dups::folded(app) {
+            append(m, if on { C_DUPS_MARK } else { C_DUPS_UNMARK }, &b, false, true);
         }
         if app.tab().loc.dir_shown().is_some_and(|p| crate::dups::offered(app, p)) {
             append(m, C_DUPS, "Najít duplicity", matches!(app.tab().loc, Loc::Duplicates(_)), true);
@@ -882,7 +882,8 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_USAGE => crate::usage::toggle(app),
         C_USAGE_BUTTON => crate::usage::press_button(app),
         C_DUPS => crate::dups::toggle(app),
-        C_DUPS_MARK => crate::dups::mark(app),
+        C_DUPS_MARK => crate::dups::mark(app, true),
+        C_DUPS_UNMARK => crate::dups::mark(app, false),
         C_PROPS => places::place_properties(app, &app.tab().loc),
         C_HIDDEN => app.toggle_hidden(),
         C_FOLDERS_FIRST => {

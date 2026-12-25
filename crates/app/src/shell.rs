@@ -109,6 +109,7 @@ const C_USAGE_BUTTON: u32 = OWN + 169;
 /// "Najít duplicity", and "Označit navržené" where its bar has no room for it.
 pub(crate) const C_DUPS: u32 = OWN + 190;
 const C_DUPS_MARK: u32 = OWN + 191;
+const C_DUPS_UNMARK: u32 = OWN + 192;
 pub(crate) const C_FULL: u32 = OWN + 105;
 pub(crate) const C_UNDO: u32 = OWN + 106;
 pub(crate) const C_REDO: u32 = OWN + 107;

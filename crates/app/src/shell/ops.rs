@@ -88,6 +88,7 @@ pub struct Report {
     pub replaced: Vec<PathBuf>,
     /// Deleted for good.
     pub nuked: Vec<PathBuf>,
+    /// Left alone: by the user in a conflict, or as another file than the one meant (`run_binned_if`).
     pub skipped: usize,
     pub cancelled: bool,
     /// Something happened that the engine did not report exactly.
@@ -104,6 +105,9 @@ pub struct Report {
     /// Files in the target that are neither the old one nor the new one, as they were left: somebody
     /// had them open, so the engine could only write over them and did not get to the end.
     pub half: Vec<(PathBuf, Stamp)>,
+    /// It went only because of what was looked at right before it. Taken back, it cannot be done again
+    /// without that: Ctrl+Y does not offer it.
+    pub once: bool,
 }
 
 /// The size of a file and when it was written.
@@ -170,6 +174,9 @@ const NO_BIN: i32 = 0xA027_0001_u32 as i32;
 const LEAVE_IT: HRESULT = HRESULT(0x8027_0002_u32 as i32);
 const TO_BIN: u32 = 0x80; // TSF_DELETE_RECYCLE_IF_POSSIBLE
 const NO_ROOM: HRESULT = HRESULT(0x8027_0037_u32 as i32); // COPYENGINE_E_RECYCLE_SIZE_TOO_BIG
+const BIN_NOT_FOUND: HRESULT = HRESULT(0x8027_003A_u32 as i32); // COPYENGINE_E_RECYCLE_BIN_NOT_FOUND
+/// Another file lies there than the one meant. Also a code of our own.
+const NOT_MEANT: HRESULT = HRESULT(0xA027_0002_u32 as i32);
 
 fn is_cancel(hr: i32) -> bool {
     matches!(hr as u32, 0x8027_0000 | 0x8027_0001 | 0x8007_04C7 | 0x8000_4004)
@@ -715,6 +722,23 @@ pub fn run_binned(owner: HWND, items: Vec<Item>) -> Report {
     r
 }
 
+/// Whether what lies at the path now is the file that is to go.
+pub type Meant = Box<dyn Fn(&Path) -> bool>;
+
+thread_local! {
+    /// Asked by `into_bin` right before each file goes.
+    static MEANT: RefCell<Option<Meant>> = const { RefCell::new(None) };
+}
+
+/// `run_binned` for files somebody has looked into before. Most programs save by putting a new file in the
+/// place of the old one, also between two tries: what is not `meant` stays where it is and is `skipped`.
+pub fn run_binned_if(owner: HWND, items: Vec<Item>, meant: Meant) -> Report {
+    MEANT.set(Some(meant));
+    let r = run_binned(owner, items);
+    MEANT.set(None);
+    r
+}
+
 /// What the bin has thrown out again to make room (`into_bin` does not let it come to that, as far as it
 /// can tell) is not in it.
 fn fell_out(r: &mut Report) {
@@ -737,12 +761,18 @@ fn into_bin(items: &[Item]) -> Report {
     let mut srcs = Items::default();
     // The folder they are in now, and what takes them out of it.
     let mut from: Option<(&Path, ITransferSource)> = None;
+    // Disks that have no bin: `MEANT` may read whole files, and here for nothing.
+    let mut binless: HashSet<Option<PathBuf>> = HashSet::new();
     for (n, it) in items.iter().enumerate() {
         if progress::stopped() {
             r.cancelled = true;
             break;
         }
         progress::step(n, items.len(), &name(&it.src));
+        if !binless.is_empty() && binless.contains(&disk_root(&it.src)) {
+            r.no_bin.push(it.src.clone());
+            continue;
+        }
         let dir = is_dir(&it.src);
         let mut one = || -> Result<PathBuf> {
             // The bin looks at the size first: no file may grow after that. (A folder with an open file
@@ -762,6 +792,13 @@ fn into_bin(items: &[Item]) -> Report {
                 _ => unsafe { item.GetParent()?.BindToHandler::<_, ITransferSource>(None, &BHID_Transfer)? },
             };
             from = Some((parent, take.clone()));
+            if MEANT.with_borrow(|m| m.as_ref().is_some_and(|m| !m(&it.src))) {
+                return Err(Error::from_hresult(NOT_MEANT));
+            }
+            #[cfg(test)]
+            if tests::BINLESS.get() {
+                return Err(Error::from_hresult(BIN_NOT_FOUND));
+            }
             let made = unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32)? };
             match n {
                 Some(n) => bin.0 += n,
@@ -773,6 +810,16 @@ fn into_bin(items: &[Item]) -> Report {
             Ok(bin) => {
                 fileops::notify(&it.src, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
                 r.facts.push(Fact::Recycled(it.src.clone(), bin));
+            }
+            // (It was still being read.)
+            Err(e) if e.code() == NOT_MEANT && progress::cancelled() => {
+                r.cancelled = true;
+                break;
+            }
+            Err(e) if e.code() == NOT_MEANT => r.skipped += 1,
+            Err(e) if e.code() == BIN_NOT_FOUND && there(&it.src) => {
+                binless.insert(disk_root(&it.src));
+                r.no_bin.push(it.src.clone());
             }
             // (A refusal that cost the item was never seen. Undo would have to say so.)
             Err(e) if not_for_bin(e.code().0) => if there(&it.src) { &mut r.no_bin } else { &mut r.nuked }.push(it.src.clone()),
@@ -1176,6 +1223,9 @@ fn confirm_nuke(owner: HWND, paths: &[PathBuf], too_big: bool) -> bool {
 pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)], icon: PCWSTR) -> i32 {
     if (crate::win::dev_run() && std::env::var_os("FM_DEV_DIALOGS").is_none()) || cfg!(test) {
         crate::prefs::log(&format!("dialog: {head} | {}", text.replace('\n', " | ")));
+        #[cfg(test)]
+        return tests::ANSWER.with_borrow_mut(|a| a.as_mut().map_or(0, |a| a()));
+        #[cfg(not(test))]
         return 0;
     }
     let _asking = progress::asking();

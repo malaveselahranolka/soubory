@@ -18,11 +18,12 @@ use crate::theme::{Color, Theme};
 use crate::usage::under;
 use fm_index::CancelToken;
 use fm_index::win::walker::skip_context;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -190,39 +191,68 @@ fn again(f: &Twin, share: FILE_SHARE_MODE) -> Option<Opened> {
     (now == f.facts).then_some(o)
 }
 
+/// A file on its way into the Bin and the copy it goes for, both open.
+struct Held {
+    file: Opened,
+    copy: Rc<Opened>,
+    /// Their facts prove that they are still the same. Otherwise only their bytes do, read once.
+    sure: bool,
+    same: OnceCell<bool>,
+}
+
+impl Held {
+    /// Asked right before `p` goes. Another file may have taken the name since: it would not be the one
+    /// that was looked at. That is asked last, for reading takes long.
+    fn may_go(&self, p: &Path) -> bool {
+        let token = CancelToken::default();
+        let read = || content::same_bytes(&self.copy, &self.file, &token, |_| if progress::stopped() { token.cancel() }) == Verdict::Same;
+        (self.sure || *self.same.get_or_init(read)) && content::lies_at(&self.file.file, p)
+    }
+}
+
 /// Moves files into the Bin (on a worker). The list is not believed, whatever it says: a file goes only
 /// while a copy that is not to go lies open beside it, both of them as they were when they were
 /// compared. All of them stay open until the Bin is done, so nobody can write to a file that goes, nor
 /// write to, move or delete the copy it goes for, and neither can fm. What fails here stays and
 /// is counted by `told`.
 fn to_bin(owner: HWND, parts: &[Part]) -> Report {
+    // What an earlier operation has to do with them comes first, and finds nothing held.
+    progress::ready(ops::Kind::Recycle, &parts.iter().flat_map(|p| &p.go).map(|f| Item::new(f.path())).collect::<Vec<_>>());
     let _away = crate::preview::let_go(parts.iter().flat_map(|p| &p.go).map(Twin::path));
-    let (mut held, mut items) = (Vec::new(), Vec::new());
+    let (held, left) = hold(parts);
+    // The small ones first: a disk without a Bin is found out by one of them.
+    let mut items: Vec<_> = held.iter().map(|(p, h)| (h.file.facts.size, p.clone())).collect();
+    items.sort();
+    let mut r = ops::run_binned_if(owner, items.into_iter().map(|i| Item::new(i.1)).collect(), Box::new(move |p| held.get(p).is_some_and(|h| h.may_go(p))));
+    r.skipped += left;
+    r.once = true;
+    r
+}
+
+/// Those that may go, each with its copy, as far as that can be told without reading them, and how many
+/// may not.
+fn hold(parts: &[Part]) -> (HashMap<PathBuf, Held>, usize) {
+    let (mut held, mut left) = (HashMap::new(), 0);
     for p in parts {
-        let Some((kept, copy)) = p.keep.iter().find_map(|f| Some((f, again(f, FILE_SHARE_READ)?))) else { continue };
+        let Some((kept, copy)) = p.keep.iter().find_map(|f| Some((f, again(f, FILE_SHARE_READ)?))) else {
+            left += p.go.len();
+            continue;
+        };
+        let copy = Rc::new(copy);
         for f in &p.go {
+            // (`run_binned` says so.)
             if progress::stopped() {
-                return Report { cancelled: true, ..Default::default() };
+                return (held, left);
             }
-            let Some(o) = again(f, FILE_SHARE_READ | FILE_SHARE_DELETE) else { continue };
-            // The same file under another path.
-            if o.facts.id.is_some() && (o.facts.volume, o.facts.id) == (copy.facts.volume, copy.facts.id) {
-                continue;
+            // Not the same file under another path either.
+            let file = again(f, FILE_SHARE_READ | FILE_SHARE_DELETE).filter(|o| o.facts.id.is_none() || (o.facts.volume, o.facts.id) != (copy.facts.volume, copy.facts.id));
+            match file {
+                Some(file) => drop(held.insert(f.path().to_path_buf(), Held { file, copy: copy.clone(), sure: kept.facts.sure() && f.facts.sure(), same: OnceCell::new() })),
+                None => left += 1,
             }
-            if !(kept.facts.sure() && f.facts.sure()) {
-                let token = CancelToken::default();
-                match content::same_bytes(&copy, &o, &token, |_| if progress::stopped() { token.cancel() }) {
-                    Verdict::Same => {}
-                    Verdict::Stopped => return Report { cancelled: true, ..Default::default() },
-                    Verdict::Different | Verdict::Unread(..) => continue,
-                }
-            }
-            items.push(Item::new(f.path()));
-            held.push(o);
         }
-        held.push(copy);
     }
-    if items.is_empty() { Report::default() } else { ops::run_binned(owner, items) }
+    (held, left)
 }
 
 /// "1 soubor", "2 soubory", "124 souborů".
@@ -256,11 +286,19 @@ fn question(parts: &[Part]) -> String {
 fn told(asked: usize, r: &Report) -> (String, bool) {
     let gone = r.facts.iter().filter(|f| matches!(f, Fact::Recycled(..))).count();
     let (none, lost) = (r.no_bin.len(), r.nuked.len());
-    let left = asked.saturating_sub(gone + none + lost);
+    let rest = asked.saturating_sub(gone + none + lost);
+    // Of what a cancel did not get to nobody knows more.
+    let left = if r.cancelled { rest.min(r.skipped + r.failed.len()) } else { rest };
     let mut v = vec![match gone {
         0 => "Do koše se nic nepřesunulo.".to_string(),
-        n => format!("{} do koše {}.", form(n, ["Přesunut", "Přesunuty", "Přesunuto"]), files(n)),
+        n => format!("{} do koše {}{}.", form(n, ["Přesunut", "Přesunuty", "Přesunuto"]), files(n), if r.cancelled { ", vrátit to jde Ctrl+Z" } else { "" }),
     }];
+    if r.cancelled {
+        v.insert(0, "Zrušeno.".into());
+        if rest > left {
+            v.push(format!("{} na řadu {}.", files(rest - left), form(rest - left, ["nepřišel", "nepřišly", "nepřišlo"])));
+        }
+    }
     if left > 0 {
         v.push(format!("{} {}.", thousands(left), form(left, [
             "zůstal: od hledání se změnil nebo ho používá jiný program",
@@ -279,7 +317,7 @@ fn told(asked: usize, r: &Report) -> (String, bool) {
     if lost > 0 {
         v.push(format!("{} koš hned vyhodil, protože je plný: {} natrvalo.", files(lost), form(lost, ["je smazaný", "jsou smazané", "jsou smazané"])));
     }
-    (v.join(" "), left + none + lost == 0)
+    (v.join(" "), rest + none + lost == 0)
 }
 
 // ---- the search (on a worker) ------------------------------------------------------------------------
@@ -429,11 +467,11 @@ fn walk(root: &Path, hidden: bool, s: &Shared) -> Vec<Entry> {
             if e.is_placeholder() {
                 // (To list a folder would fetch it.)
                 s.refused(&Refused::Online);
-            } else if e.is_dir {
-                queue.push_back(dir.join(&e.name));
             } else if e.name.ends_with(['.', ' ']) {
-                // Most of Windows would take the name for another file's.
+                // Most of Windows would take the name for another one's, also in the middle of a path.
                 s.say(|n| n.unread += 1);
+            } else if e.is_dir {
+                queue.push_back(e.path_in(&dir));
             } else {
                 sizes.entry(e.size).or_default().push((dirs.len(), e));
             }
@@ -442,7 +480,7 @@ fn walk(root: &Path, hidden: bool, s: &Shared) -> Vec<Entry> {
     }
     let mut v: Vec<(usize, Entry)> = sizes.into_values().filter(|v| v.len() > 1).flatten().collect();
     v.sort_by_key(|x| x.0);
-    v.into_iter().map(|(d, e)| Entry { full: Some(dirs[d].join(&e.name)), ..e }).collect()
+    v.into_iter().map(|(d, e)| Entry { full: Some(e.path_in(&dirs[d])), ..e }).collect()
 }
 
 /// Opens a file of the search, as long as it is what the walk has listed and has one name only: to
@@ -522,8 +560,9 @@ impl Kind {
             self.files.remove(0);
             s.say(|n| {
                 n.unread += 1;
-                if let Some(i) = self.at {
-                    n.found[i] = self.files.clone();
+                // (After "Zastavit" the window has them already.)
+                if let Some(g) = self.at.and_then(|i| n.found.get_mut(i)) {
+                    *g = self.files.clone();
                 }
             });
             if let Some(f) = self.files.first()
@@ -570,7 +609,7 @@ fn sort_out(group: Vec<Entry>, s: &Shared, before: u64) {
                     Verdict::Same => {
                         k.files.push(twin.clone());
                         s.say(|n| match k.at {
-                            Some(i) => n.found[i].push(twin),
+                            Some(i) => n.found.get_mut(i).into_iter().for_each(|g| g.push(twin.clone())),
                             None => {
                                 k.at = Some(n.found.len());
                                 n.found.push(k.files.clone());
@@ -1038,13 +1077,23 @@ fn paths_of(t: &Tab, rows: &[usize]) -> HashSet<PathBuf> {
     rows.iter().filter_map(|&i| t.entries.get(i)?.full.clone()).collect()
 }
 
-/// Ticks these rows, as many as can be; when none can, unticks them.
+/// Whether these files are to be ticked: when none can, they are to be unticked.
+fn upwards(f: &Found, of: &HashSet<PathBuf>) -> bool {
+    f.free(of) || !of.iter().any(|p| f.ticks.contains(p))
+}
+
+/// Ticks these rows, as many as can be, or unticks them.
 pub fn turn(app: &mut App, rows: &[usize]) {
     let of = paths_of(app.tab(), rows);
+    if let Some(on) = app.tab().dups.found.as_ref().map(|f| upwards(f, &of)) {
+        put(app, &of, on);
+    }
+}
+
+fn put(app: &mut App, of: &HashSet<PathBuf>, on: bool) {
     let d = &mut app.tab_mut().dups;
     let Some(f) = &mut d.found else { return };
     let before = f.ticks.clone();
-    let on = f.free(&of) || !of.iter().any(|p| before.contains(p));
     let all = f.set(&|_, file| of.contains(file.path()), on);
     // Of many at once a reader would talk for minutes.
     d.turned = f.ticks.symmetric_difference(&before).take(10).cloned().collect();
@@ -1082,14 +1131,14 @@ pub fn insert(app: &mut App) {
     }
 }
 
-/// "Označit navržené" and "Zrušit označení".
-pub fn mark(app: &mut App) {
+/// "Označit navržené" (`on`) and "Zrušit označení".
+pub fn mark(app: &mut App, on: bool) {
     let Some(f) = &mut app.tab_mut().dups.found else { return };
-    if f.ticked.0 > 0 {
+    if on {
+        f.set(&|c, file| c.there().next().is_some_and(|first| first.path() != file.path()), true);
+    } else {
         f.ticks.clear();
         f.count();
-    } else {
-        f.set(&|c, file| c.there().next().is_some_and(|first| first.path() != file.path()), true);
     }
     app.invalidate();
 }
@@ -1126,8 +1175,7 @@ fn throw(app: &mut App, parts: Vec<Part>) {
     let what = crate::shell::what("přesun do koše", &paths);
     let plan = progress::Plan { kind: Some(ops::Kind::Recycle), sources: paths, target: None };
     let after = move |app: Option<&mut App>, r: &Report| {
-        // (Of a cancelled one is said already how far it came.)
-        let Some(app) = app.filter(|_| !r.cancelled) else { return };
+        let Some(app) = app else { return };
         let (text, whole) = told(asked, r);
         if whole { app.note(&text) } else { app.fail(&text) }
     };
@@ -1147,7 +1195,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
     let rows = app.tab().sel.indices();
     let of = paths_of(app.tab(), &rows);
     let Some(f) = app.tab().dups.found.as_ref().filter(|_| !of.is_empty()) else { return };
-    let on = f.free(&of) || !of.iter().any(|p| f.ticks.contains(p));
+    let on = upwards(f, &of);
     let dir = of.iter().next().filter(|_| of.len() == 1).and_then(|p| p.parent()).map(Path::to_path_buf);
     let cmd = unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
@@ -1175,7 +1223,8 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         OPEN => app.open_selection(),
         REVEAL => crate::shell::run_command(app, crate::shell::cmd::REVEAL),
         LOOK => crate::quicklook::toggle(app),
-        TICK => turn(app, &rows),
+        // (While the menu was open, rows may have gone from the list.)
+        TICK => put(app, &of, on),
         FOLDER => {
             if let Some(d) = dir {
                 mark_folder(app, &d);
@@ -1261,7 +1310,8 @@ const MARK: [&str; 2] = ["Označit navržené", "Zrušit označení"];
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
     Stop,
-    Mark,
+    /// On, or off.
+    Mark(bool),
     Bin,
 }
 
@@ -1272,7 +1322,7 @@ fn acts(t: &Tab) -> Vec<(Act, String, bool)> {
         (None, Some(f)) if f.groups > 0 => {
             let (n, size) = f.ticked;
             let bin = if n == 0 { "Přesunout do koše".into() } else { format!("Přesunout do koše ({}, {})", thousands(n), fsys::format_size(size)) };
-            vec![(Act::Mark, MARK[(n > 0) as usize].into(), true), (Act::Bin, bin, n > 0)]
+            vec![(Act::Mark(n == 0), MARK[(n > 0) as usize].into(), true), (Act::Bin, bin, n > 0)]
         }
         _ => Vec::new(),
     }
@@ -1290,16 +1340,16 @@ fn fitting(app: &App) -> Vec<(Act, String, bool)> {
     v
 }
 
-/// The bar has no room for this one: the ⋯ menu offers it.
-pub fn folded(app: &App) -> Option<String> {
+/// The bar has no room for `mark` (on, or off): the ⋯ menu offers it.
+pub fn folded(app: &App) -> Option<(bool, String)> {
     let v = acts(app.tab());
-    (crate::placebar::above(app) == Some(crate::placebar::Above::Duplicates) && app.scope_rects.borrow().len() < v.len()).then(|| v[0].1.clone())
+    (crate::placebar::above(app) == Some(crate::placebar::Above::Duplicates) && app.scope_rects.borrow().len() < v.len()).then(|| (v[0].0 == Act::Mark(true), v[0].1.clone()))
 }
 
 pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     let mut v = acts(app.tab());
     // "Označit navržené" is as wide as what it turns into, so the next button stays where it is.
-    let width = |c: &Canvas, a: &(Act, String, bool)| if a.0 == Act::Mark { MARK.iter().map(|s| c.measure(s, Font::Small)).fold(0.0, f32::max) } else { c.measure(&a.1, Font::Small) } + 24.0;
+    let width = |c: &Canvas, a: &(Act, String, bool)| if matches!(a.0, Act::Mark(_)) { MARK.iter().map(|s| c.measure(s, Font::Small)).fold(0.0, f32::max) } else { c.measure(&a.1, Font::Small) } + 24.0;
     let all: f32 = v.iter().map(|a| width(c, a) + 8.0).sum::<f32>() - 8.0;
     if all + 32.0 > bar.w && v.len() > 1 {
         v.remove(0);
@@ -1330,7 +1380,7 @@ pub fn labels(app: &App) -> Vec<(String, bool)> {
 pub fn click(app: &mut App, k: usize) {
     match fitting(app).get(k) {
         Some((Act::Stop, ..)) => stop(app),
-        Some((Act::Mark, ..)) => mark(app),
+        Some(&(Act::Mark(on), ..)) => mark(app, on),
         Some((Act::Bin, _, true)) => discard(app),
         _ => {}
     }
@@ -1455,7 +1505,7 @@ pub fn demo(app: &mut App, stage: &str) {
         t.dups.job = Some(Job { s, hwnd });
     }
     if stage == "ticked" {
-        mark(app);
+        mark(app, true);
     }
     app.reload(None);
 }
@@ -1762,6 +1812,115 @@ mod tests {
         assert_eq!(told(5, &r).0, "Přesunut do koše 1 soubor. 4 zůstaly: od hledání se změnily nebo je používá jiný program.");
     }
 
+    /// Most programs save by writing a new file and giving it the old one's name, which an open file does
+    /// not prevent. Here while the user is told that it is in use.
+    #[test]
+    fn what_takes_the_place_of_a_ticked_file_stays() {
+        // Also where files have no number and only their bytes tell.
+        for (how, fat) in [("aside", false), ("aside", true), ("over", false), ("over", true)] {
+            let d = Dir::new(&format!("swap-{how}-{fat}"));
+            let _bin = Bin(&d);
+            for n in ["a1", "a2", "a3"] {
+                d.file(n, b"checked");
+            }
+            content::tests::BARE.set(fat);
+            let c = classes_in(&d);
+            assert_eq!((c[0].files.len(), c[0].files[0].facts.sure()), (3, !fat));
+            // A viewer that lets others read it and nothing else, until it saves.
+            let mut viewer = Some(std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(d.0.join("a2")).unwrap());
+            let root = d.0.clone();
+            ops::tests::ANSWER.set(Some(Box::new(move || {
+                if viewer.take().is_none() {
+                    return 0;
+                }
+                std::fs::write(root.join("new"), b"MY NOTES").unwrap();
+                if how == "aside" {
+                    std::fs::rename(root.join("a2"), root.join("old")).unwrap();
+                }
+                std::fs::rename(root.join("new"), root.join("a2")).unwrap();
+                100
+            })));
+            let r = to_bin(HWND::default(), &parts(&c, &named(&d, &["a2", "a3"])));
+            ops::tests::ANSWER.set(None);
+            content::tests::BARE.set(false);
+            let left: &[&str] = if how == "aside" { &["a1", "a2", "old"] } else { &["a1", "a2"] };
+            assert_eq!(d.left(), left, "{how} {fat}: {r:?}");
+            assert_eq!(std::fs::read(d.0.join("a2")).unwrap(), b"MY NOTES");
+            assert_eq!(told(2, &r).0, "Přesunut do koše 1 soubor. 1 zůstal: od hledání se změnil nebo ho používá jiný program.");
+        }
+    }
+
+    /// Windows reads "foo.\\a.txt" as "foo\\a.txt", which is another file.
+    #[test]
+    fn a_name_that_windows_reads_as_another_one_stays() {
+        let d = Dir::new("dots");
+        let _bin = Bin(&d);
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        let exact = |n: &str| PathBuf::from(format!(r"\\?\{}\{n}", d.0.display()));
+        for n in ["bar", "foo", "foo."] {
+            std::fs::create_dir(exact(n)).unwrap();
+            std::fs::write(exact(&format!(r"{n}\a.txt")), b"same").unwrap();
+        }
+        assert_eq!(searched(&d, false), (vec![vec![r"bar\a.txt".to_string(), r"foo\a.txt".into()]], (0, 1)));
+        // Even when one gets into the list.
+        let twin = |n: &str| {
+            let p = d.0.join(n);
+            Twin { facts: content::open(&p).unwrap().facts, e: crate::usage::entry(&p, false, 0x20, 0), gone: false }
+        };
+        let r = to_bin(HWND::default(), &[Part { go: vec![twin(r"foo.\a.txt")], keep: vec![twin(r"bar\a.txt")] }]);
+        assert_eq!((r.facts.len(), r.skipped), (0, 1), "{r:?}");
+        assert!(["bar", "foo", "foo."].iter().all(|n| exact(&format!(r"{n}\a.txt")).exists()));
+        std::fs::remove_dir_all(exact("foo.")).unwrap();
+    }
+
+    /// Gigabytes would be read for nothing.
+    #[test]
+    fn a_disk_without_a_bin_is_found_out_by_the_smallest_file() {
+        let d = Dir::new("binless");
+        for (n, len) in [("a", 3_000), ("b", 10), ("c", 2_000)] {
+            (1..=3).for_each(|i| drop(d.file(&format!("{n}{i}"), &vec![7; len])));
+        }
+        let mut c = classes_in(&d);
+        c.iter_mut().flat_map(|c| &mut c.files).for_each(|f| f.facts.changed = None);
+        // Whoever reads these finds out that they are not the same any more, and would count them so.
+        for (n, len) in [("a1", 3_000), ("a2", 3_000), ("c1", 2_000), ("c2", 2_000)] {
+            let was = std::fs::metadata(d.0.join(n)).unwrap().modified().unwrap();
+            writer(&d.file(n, &vec![8; len])).set_modified(was).unwrap();
+        }
+        let p = parts(&c, &named(&d, &["a1", "a2", "b2", "b3", "c1", "c2"]));
+        ops::tests::BINLESS.set(true);
+        let r = to_bin(HWND::default(), &p);
+        ops::tests::BINLESS.set(false);
+        assert_eq!((r.no_bin.len(), r.skipped, r.facts.len(), d.left().len()), (6, 0, 0, 9), "{r:?}");
+    }
+
+    /// An earlier operation of fm may still have to move the very same files.
+    #[test]
+    fn nothing_is_held_while_it_waits_for_its_turn() {
+        let d = Dir::new("queue");
+        let _bin = Bin(&d);
+        (1..=2).for_each(|i| drop(d.file(&format!("a{i}"), b"content")));
+        let p = parts(&classes_in(&d), &named(&d, &["a2"]));
+        let file = d.0.join("a2");
+        let first = progress::begin(HWND::default(), "kopírování".into(), None, progress::Plan { kind: Some(ops::Kind::Copy), sources: vec![file.clone()], target: None });
+        let op = progress::begin(HWND::default(), "přesun do koše".into(), None, progress::Plan::default());
+        let its = op.clone();
+        let t = std::thread::spawn(move || {
+            let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+            progress::work(&its, |h| to_bin(h, &p))
+        });
+        std::thread::sleep(Duration::from_millis(400));
+        // (Nobody shares anything here.)
+        let alone = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file);
+        assert!(alone.is_ok() && !t.is_finished(), "{alone:?}");
+        drop(alone);
+        progress::work(&first, |_| ());
+        progress::end(&first);
+        assert_eq!(t.join().unwrap().facts.len(), 1);
+        progress::end(&op);
+        assert_eq!(d.left(), ["a1"]);
+    }
+
     /// Whatever the list says, the last copy does not go.
     #[test]
     fn a_wrong_list_cannot_take_every_copy() {
@@ -1992,9 +2151,9 @@ mod tests {
         insert(&mut app);
         assert_eq!(ticks(&app), "-----");
         // The button: all but the suggested ones, then none.
-        mark(&mut app);
+        mark(&mut app, true);
         assert_eq!((ticks(&app).as_str(), acts(app.tab())[0].1.as_str(), acts(app.tab())[1].1.as_str()), ("-x-xx", "Zrušit označení", format!("Přesunout do koše (3, {})", fsys::format_size(5_200)).as_str()));
-        mark(&mut app);
+        mark(&mut app, false);
         assert_eq!((ticks(&app).as_str(), acts(app.tab())[0].1.as_str()), ("-----", "Označit navržené"));
         assert!(!acts(app.tab())[1].2);
         // All copies from a folder; the whole of a group is not possible.
@@ -2032,7 +2191,7 @@ mod tests {
         assert_eq!(note(&mut app), "Nejdřív označte, co se má přesunout do koše (Insert).");
         crate::shell::delete(&mut app, true);
         assert_eq!(note(&mut app), "Odsud jdou soubory jen do koše.");
-        mark(&mut app);
+        mark(&mut app, true);
         let parts = parts(app.tab().dups.found.as_ref().unwrap().shown(), &app.tab().dups.found.as_ref().unwrap().ticks);
         assert_eq!(question(&parts), format!("Přesunout do koše 3 soubory ({})? Od každého zůstane aspoň jedna kopie.", fsys::format_size(5_200)));
         throw(&mut app, parts);
@@ -2049,7 +2208,7 @@ mod tests {
         }
         assert_eq!(rows_of(&app), before);
         // Once more, although the times of what is back are not those of the search: read again.
-        mark(&mut app);
+        mark(&mut app, true);
         let f = app.tab().dups.found.as_ref().unwrap();
         assert!(!f.classes[0].files[1].facts.sure());
         let again = super::parts(f.shown(), &f.ticks);
@@ -2063,7 +2222,7 @@ mod tests {
     fn what_disappears_leaves_the_list() {
         let d = copies("gone");
         let mut app = opened(&d);
-        mark(&mut app);
+        mark(&mut app, true);
         std::fs::remove_file(d.0.join(r"foto\IMG.jpg")).unwrap();
         std::fs::remove_file(d.0.join(r"text\1.txt")).unwrap();
         after_operation(&mut app);
