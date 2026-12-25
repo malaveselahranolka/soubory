@@ -1290,6 +1290,8 @@ fn door_selected_files() {
         for (picked, n) in [(&["a.txt", "sub"][..], Some(2)), (&["Data (Q:)"], None), (&["a.txt", "Data (Q:)"], None)] {
             b.pick(picked);
             assert_eq!(crate::shellns::selected_files(&b.app).map(|f| f.len()), n.filter(|_| loc == Loc::Home), "{loc:?} {picked:?}");
+            // The palette offers tags where the menu does.
+            assert_eq!(crate::shell::can_tag(&b.app), n.is_some() && loc == Loc::Home, "{loc:?} {picked:?}");
         }
     }
 }
