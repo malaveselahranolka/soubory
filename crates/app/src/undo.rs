@@ -178,6 +178,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     crate::tags::gone(&d.report.nuked);
     let back = if let Goal::Back(back, _) = &d.goal { Some(*back) } else { None };
     crate::usage::changed(&d.report);
+    d.report.facts.iter().for_each(|f| if let Fact::Turned { path, .. } = f { crate::thumbs::forget(path) });
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
     }
@@ -362,7 +363,7 @@ fn step(app: &mut App, back: bool) {
     let after: After = Box::new(|app, r| {
         let Some(app) = app.filter(|a| !a.busy()) else { return };
         // What is back is selected, so that its preview is back too.
-        let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) = f { Some(b.clone()) } else { None }).collect();
+        let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) | Fact::Turned { path: b, .. } = f { Some(b.clone()) } else { None }).collect();
         let pane = crate::panes::with_folder(app, back.first().and_then(|p| p.parent()));
         if pane.is_some() {
             crate::shell::show(app, back, false);
@@ -455,6 +456,21 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
             Fact::DirGone(p) => {
                 if !goes_to_bin(p) {
                     make_dirs(p, &mut out.facts);
+                }
+                i += 1;
+            }
+            Fact::Turned { path, quarters, stamp } => {
+                progress::step(i, rev.len(), &ops::name(path));
+                if progress::stopped() {
+                    out.cancelled = true;
+                    continue;
+                }
+                match crate::actions::turn_back(path, *quarters, *stamp) {
+                    Ok(f) => out.facts.push(f),
+                    Err((again, text)) => {
+                        kept.extend(again.then(|| rev[i].clone()));
+                        why.push(text);
+                    }
                 }
                 i += 1;
             }

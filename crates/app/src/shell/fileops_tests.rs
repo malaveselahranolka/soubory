@@ -1083,6 +1083,13 @@ fn door_rename() {
 }
 
 #[test]
+fn door_pictures() {
+    for c in C_TURN_RIGHT..=C_TO_PNG {
+        refused(&format!("door-picture-{c}"), |app| run_command(app, c));
+    }
+}
+
+#[test]
 fn door_batch() {
     refused("door-batch", crate::batch::open);
     // The shelf lists files as Nedávné does: there the sheet opens.
@@ -1252,7 +1259,7 @@ fn door_selected_files() {
 #[test]
 fn door_item_menu() {
     // Windows' own rows come later and are taken out by their verbs: elsewhere these stay.
-    assert!(menus::OWN_ITEM.ends_with(&["link", "rotate90", "rotate270"]));
+    assert!(menus::OWN_ITEM.ends_with(&["rotate90", "rotate270", "link"]));
     assert!(menus::OWN_SHELL.ends_with(&["link"]), "with a drive among them");
     let (mut b, places) = doors_bench("door-menu");
     let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];

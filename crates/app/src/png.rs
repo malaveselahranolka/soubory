@@ -100,6 +100,19 @@ pub fn turn(file: &[u8], quarters: u8) -> Result<Vec<u8>, No> {
     Ok(out)
 }
 
+/// Whether the file holds more pictures than the one Windows' reader sees.
+pub fn animated(file: &[u8]) -> bool {
+    let mut rest = file.strip_prefix(SIGNATURE).unwrap_or_default();
+    while let (Some(long), Some(name)) = (rest.first_chunk(), rest.get(4..8)) {
+        match name {
+            b"acTL" => return true,
+            b"IDAT" => return false,
+            _ => rest = rest.get(12 + u32::from_be_bytes(*long) as usize..).unwrap_or_default(),
+        }
+    }
+    false
+}
+
 /// Turns stored pixels right by `quarters`.
 pub fn turn_pixels(s: Size, px: &[u8], quarters: u8) -> (Size, Vec<u8>) {
     let q = quarters % 4;

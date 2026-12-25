@@ -272,6 +272,17 @@ pub fn refresh() {
     });
 }
 
+/// The file has another picture now, and its time may not say so (some disks count in two seconds):
+/// asked for again in every size.
+pub fn forget(path: &std::path::Path) {
+    S.with(|s| {
+        let mut s = s.borrow_mut();
+        let old: Vec<Key> = s.slots.keys().filter(|k| k.path == path).cloned().collect();
+        old.iter().for_each(|k| s.take(k));
+        s.stuck.retain(|k| k.0 != path);
+    });
+}
+
 /// A window closed or lost its device: its bitmaps, by its device context.
 pub fn forget_dc(dc: usize) {
     S.with(|s| s.borrow_mut().bitmaps.retain(|k, _| k.0 != dc));

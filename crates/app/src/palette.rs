@@ -114,6 +114,10 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Který program tuto položku používá…", "", Act::F(crate::shell::ask_selected)),
     ("Sdílet…", "", Act::F(crate::share::share)),
     ("Zabalit do ZIP", "", Act::Own(cmd::PACK)),
+    ("Otočit doprava", "", Act::Own(crate::shell::C_TURN_RIGHT)),
+    ("Otočit doleva", "", Act::Own(crate::shell::C_TURN_LEFT)),
+    ("Převést na JPG", "", Act::Own(crate::shell::C_TO_JPG)),
+    ("Převést na PNG", "", Act::Own(crate::shell::C_TO_PNG)),
     ("Vysypat koš…", "", Act::Own(cmd::EMPTY_BIN)),
     ("Připojit síťovou jednotku…", "", Act::Own(cmd::MAP_DRIVE)),
     ("Odpojit síťovou jednotku…", "", Act::Own(cmd::UNMAP_DRIVE)),
@@ -128,6 +132,7 @@ fn offered(app: &App, name: &str, act: &Act) -> bool {
     match act {
         Act::Own(cmd::SPLIT) => app.pick.is_none(),
         Act::Own(cmd::PANE_COPY | cmd::PANE_MOVE) => app.pick.is_none() && crate::panes::other(app).is_some(),
+        Act::Own(crate::shell::C_TURN_RIGHT..=crate::shell::C_TO_PNG) => app.pick.is_none(),
         _ if name == UNSHELVE => app.tab().loc == Loc::Shelf,
         _ => app.pick.is_none() || name != USAGE && !name.contains("poličk"),
     }

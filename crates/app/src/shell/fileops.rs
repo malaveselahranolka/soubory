@@ -224,7 +224,7 @@ pub fn aside(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// The first of "a.txt", "a (2).txt" and so on that is neither in `dir` nor among `tried`.
-fn free(dir: &Path, name: &str, tried: &HashSet<PathBuf>) -> PathBuf {
+pub fn free(dir: &Path, name: &str, tried: &HashSet<PathBuf>) -> PathBuf {
     let (stem, ext) = name.rfind('.').filter(|&i| i > 0).map_or((name, ""), |i| (&name[..i], &name[i + 1..]));
     let taken = |n: &str| tried.contains(&dir.join(n)) || ops::there(&dir.join(n));
     dir.join(fm_fs::unique_name(taken, stem, ext))
@@ -235,7 +235,6 @@ fn free(dir: &Path, name: &str, tried: &HashSet<PathBuf>) -> PathBuf {
 /// half a file and none that is there is lost, not even one that came meanwhile. An error leaves
 /// nothing behind. On a worker; without the rights for the folder the engine has to move it there
 /// (as in `make_links`).
-#[cfg_attr(not(test), expect(dead_code, reason = "the first to make files are the quick actions"))]
 pub fn put_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     use std::io::Write;
     let (tmp, mut f) = open_aside(dir, name)?;
@@ -378,6 +377,10 @@ pub(super) fn new_item_made(app: &mut App, p: PathBuf, is_dir: bool) {
 
 pub(crate) fn notify_created(p: &Path, dir: bool) {
     notify(p, if dir { SHCNE_MKDIR } else { SHCNE_CREATE });
+}
+
+pub fn notify_changed(p: &Path) {
+    notify(p, SHCNE_UPDATEITEM);
 }
 
 pub fn notify_removed(p: &Path) {
@@ -555,6 +558,10 @@ pub fn listed(app: &mut App) {
 #[cfg(test)]
 #[path = "fileops_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "picture_tests.rs"]
+mod picture_tests;
 #[cfg(test)]
 #[path = "shelf_tests.rs"]
 mod shelf_tests;

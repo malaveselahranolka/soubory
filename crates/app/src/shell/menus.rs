@@ -259,8 +259,8 @@ pub(super) const OWN_ITEM: &[&str] = &[
     "open", "explore", "opennewwindow", "opennewtab", "opennewprocess", "cut", "copy", "delete", "rename", "properties", "copyaspath",
     "pintohome", "unpinfromhome", "pintohomefile", "unpinfromhomefile", "extract", "windows.modernshare",
     // Windows' own that change the file or put one beside it: left out only where the items are
-    // only shown (CHANGES).
-    "link", "rotate90", "rotate270",
+    // only shown (CHANGES), and turning where fm turns pictures itself.
+    "rotate90", "rotate270", "link",
 ];
 /// In "Tento počítač" and in a shell place (a phone, a ZIP) the shell says what its items can do.
 /// The first is fm's own only for what has a path ("Vlastnosti" of a drive), the last is left out
@@ -305,6 +305,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
     // A picker changes no lists of the user's (tags, favorites, saved searches): a `--pick`
     // child runs in the host's file view, and the resident's picker saves no prefs.
     let own = app.pick.is_none();
+    let acts = crate::actions::rows(app);
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         if bin {
@@ -345,9 +346,18 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         }
         if files && folder.is_some() {
             append(m, C_DUPLICATE, "Duplikovat\tCtrl+D", false, true);
-            if n > 1 {
-                append(m, C_NEW_FOLDER_WITH, &format!("Nová složka s výběrem ({})", items_text(n)), false, true);
+        }
+        if !acts.is_empty() {
+            let sub = submenu(m, "Rychlé akce");
+            for a in &acts {
+                match a {
+                    Some((id, name)) => append(sub, *id, name, false, true),
+                    None => sep(sub),
+                }
             }
+        }
+        if files && folder.is_some() && n > 1 {
+            append(m, C_NEW_FOLDER_WITH, &format!("Nová složka s výběrem ({})", items_text(n)), false, true);
         }
         if files {
             append(m, C_WHO_USES, "Který program tuto položku používá…", false, true);
@@ -408,7 +418,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         }
         tidy_separators(m);
         let flags = CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU | if shift { CMF_EXTENDEDVERBS } else { 0 };
-        let without = if files { &OWN_ITEM[..OWN_ITEM.len() - 3 * !shows as usize] } else { &OWN_SHELL[paths.is_empty() as usize..OWN_SHELL.len() - !shows as usize] };
+        let without = if files { &OWN_ITEM[..OWN_ITEM.len() - if shows { 0 } else if acts.is_empty() { 3 } else { 1 }] } else { &OWN_SHELL[paths.is_empty() as usize..OWN_SHELL.len() - !shows as usize] };
         let slots = if hung {
             Vec::new()
         } else {
@@ -431,6 +441,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_BROWSE => crate::open::browse(app, paths[0].clone()),
             C_UNPACK => crate::archive::unpack(app, paths[0].clone()),
             C_PACK => crate::archive::pack(app),
+            C_TURN_RIGHT..=C_TO_PNG => crate::actions::command(app, cmd),
             C_SHARE => crate::share::share(app),
             C_QUICKLOOK => crate::quicklook::toggle(app),
             C_CUT => verb_on_selection(app, "cut"),
@@ -857,6 +868,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_PROGRESS => crate::progress::view::toggle(app),
         C_REVEAL => reveal(app),
         C_PACK => crate::archive::pack(app),
+        C_TURN_RIGHT..=C_TO_PNG => crate::actions::command(app, cmd),
         C_UNPACK => crate::placebar::unpack(app),
         C_NEW_TAB => {
             let loc = app.tab().loc.clone();

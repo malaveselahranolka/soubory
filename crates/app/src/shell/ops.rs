@@ -70,6 +70,8 @@ pub enum Fact {
     DirGone(PathBuf),
     /// In the bin as this very `$R…` file.
     Recycled(PathBuf, PathBuf),
+    /// A picture turned in its file, to the right by so many quarters; its size and time since then.
+    Turned { path: PathBuf, quarters: u8, stamp: (u64, u64) },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
