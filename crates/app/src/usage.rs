@@ -598,7 +598,8 @@ fn indexed(ask: &Ask, s: &Shared, mut base: Usage) {
             sent = Some(Instant::now());
         }
         let mut quiet = false;
-        let total = Tree::walk(&Win32DirSource, Path::new(&next), ask, s, true, None, &mut |_, silent| {
+        let ids = unique_ids(&next).then_some(next.as_str());
+        let total = Tree::walk(&Win32DirSource, Path::new(&next), ids, ask, s, true, None, &mut |_, silent| {
             // A big one takes minutes; changes elsewhere show meanwhile.
             let again = s.ask_now(asked.elapsed());
             if again {
@@ -668,7 +669,7 @@ fn forget_in_time() {
 
 /// Those on the drive of `dir` that are still there.
 fn remembered(dir: &Path) -> Vec<(String, Arc<Total>)> {
-    let drive = crate::links::key(dir);
+    let drive = fsys::root_key(dir);
     let all = TOTALS.lock().unwrap().clone();
     all.into_iter().filter(|(p, t)| t.fresh() && fsys::root_key(Path::new(p)) == drive && Path::new(p).exists()).collect()
 }
@@ -803,6 +804,13 @@ fn listed(v: Vec<Entry>, dir: &Path) -> Vec<Line> {
     v.into_iter().map(row).collect()
 }
 
+/// The path that opens the folder `dir`: a walk enters no link, so of one it is where that leads.
+fn opened(dir: &Path) -> String {
+    let link = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink());
+    let there = if link { std::fs::canonicalize(dir).ok() } else { None };
+    there.as_deref().unwrap_or(dir).to_string_lossy().into_owned()
+}
+
 /// A place the index does not have: its children at once, their sums growing while it is walked.
 fn walk(ask: &Ask, s: &Shared) {
     let mut lines = match fsys::list_guarded(&ask.dir, true, true) {
@@ -836,8 +844,8 @@ fn walk(ask: &Ask, s: &Shared) {
         };
         s.send(News { lines: lines.clone(), phase: Phase::Walk { at, seen }, silent, ..Default::default() });
     };
-    let ids = !crate::links::remote(&ask.dir) && unique_ids(&ask.dir.to_string_lossy());
-    let tree = if ids { Tree::walk(&Win32DirSource, &ask.dir, ask, s, false, Some(&sink), &mut on) } else { Tree::walk(&FindSource, &ask.dir, ask, s, false, Some(&sink), &mut on) };
+    let ids = if crate::links::remote(&ask.dir) { None } else { Some(opened(&ask.dir)).filter(|p| unique_ids(p)) };
+    let tree = if ids.is_some() { Tree::walk(&Win32DirSource, &ask.dir, ids.as_deref(), ask, s, false, Some(&sink), &mut on) } else { Tree::walk(&FindSource, &ask.dir, None, ask, s, false, Some(&sink), &mut on) };
     let Some(mut tree) = tree else { return };
     tree.follow();
     let Some(u) = tree.usage(&ask.dir, &tree.others(), s) else { return };
@@ -858,6 +866,9 @@ struct Tree {
     denied: Vec<String>,
     /// File ids are unique there.
     links: bool,
+    /// Its files may count under names outside of it: ids are unique, and no link leads there. Behind
+    /// one the same names are in the index already, or the ids are those of another drive.
+    own: bool,
     /// Its files the index knows under another name; they count there.
     elsewhere: HashSet<u64>,
     /// What it says was true then; where fm changed something since is listed again (`follow`).
@@ -909,10 +920,11 @@ fn changed_since(then: Instant, dir: &Path) -> Vec<PathBuf> {
 }
 
 impl Tree {
-    /// None when it was stopped. `on` hears a few times a second how many items were seen, and
-    /// whether the disk has been silent for long.
+    /// None when it was stopped. `ids`: file ids are unique there, and this path opens `root`; found
+    /// out before, as the folder may be gone for a moment when the walk ends. `on` hears a few times
+    /// a second how many items were seen, and whether the disk has been silent for long.
     #[allow(clippy::too_many_arguments)]
-    fn walk<S: DirSource>(src: &S, root: &Path, ask: &Ask, s: &Shared, spare: bool, sink: Option<&(dyn Fn(WalkBatch) + Sync)>, on: &mut dyn FnMut(usize, bool)) -> Option<Tree>
+    fn walk<S: DirSource>(src: &S, root: &Path, ids: Option<&str>, ask: &Ask, s: &Shared, spare: bool, sink: Option<&(dyn Fn(WalkBatch) + Sync)>, on: &mut dyn FnMut(usize, bool)) -> Option<Tree>
     where
         S::Handle: Send,
     {
@@ -922,14 +934,14 @@ impl Tree {
         let duty = if spare { 50 } else { 100 };
         let asof = Instant::now();
         let opts = WalkOptions { threads: 2, progress_interval: Duration::from_millis(250), duty, all: true, ..Default::default() };
-        let heard = Heard { src, asked: Mutex::new((0, asof)) };
+        let heard = Heard { src, root: Mutex::new(ids.map(str::to_string)), asked: Default::default() };
         let path = root.to_string_lossy();
+        let links = ids.is_some();
+        let own = links && !crate::links::behind(root);
         let (index, _, report) = walk_with_source_streaming(&heard, &path, opts, &s.stop, |n| on(n, heard.silent()), sink)?;
         let ids: Vec<u64> = index.iter_ids().filter(|&i| !index.is_dir(i)).map(|i| index.file_id(i)).filter(|&f| f != 0).collect();
-        let (links, mut elsewhere) = (!ids.is_empty() && unique_ids(&path), HashSet::new());
-        // Behind a link to another drive they are not the ids the index of this one knows.
-        let own = crate::links::key(root) == fsys::root_key(root);
-        for part in ids.chunks(4096).take_while(|_| links && own) {
+        let mut elsewhere = HashSet::new();
+        for part in ids.chunks(4096).take_while(|_| own) {
             if s.stopped() {
                 return None;
             }
@@ -939,7 +951,7 @@ impl Tree {
             }
         }
         let denied = report.denied.into_iter().chain(report.failed).map(|f| f.rel_path).collect();
-        Some(Tree { root: root.to_path_buf(), index, denied, links, elsewhere, asof })
+        Some(Tree { root: root.to_path_buf(), index, denied, links, own, elsewhere, asof })
     }
 
     /// Lists again the folders fm changed something in.
@@ -948,13 +960,16 @@ impl Tree {
         for d in changed_since(self.asof, &self.root) {
             let Some(at) = self.index.lookup(&d.to_string_lossy()) else { continue };
             let Ok(there) = fsys::list_all(&d) else { continue };
+            let ids = self.links.then(|| ids_in(&d));
             let names: HashMap<&str, bool> = there.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
-            let gone: Vec<u32> = self.index.children(at).filter(|&c| names.get(self.index.name(c)) != Some(&self.index.is_dir(c))).collect();
+            // One with another id is another item: the one that was there may have moved on.
+            let other = |c: u32| ids.as_ref().and_then(|m| m.get(self.index.name(c))).is_some_and(|&f| f != self.index.file_id(c));
+            let gone: Vec<u32> = self.index.children(at).filter(|&c| names.get(self.index.name(c)) != Some(&self.index.is_dir(c)) || other(c)).collect();
             gone.into_iter().for_each(|c| self.index.remove(c));
             for e in &there {
                 let p = d.join(&e.name);
                 match self.index.lookup(&p.to_string_lossy()) {
-                    None => graft(&mut self.index, at, &p, e),
+                    None => graft(&mut self.index, at, &p, e, ids.as_ref().and_then(|m| m.get(&e.name)).copied()),
                     Some(id) if !e.is_dir => {
                         let was = self.index.meta(id);
                         self.index.update_meta(id, fm_index::Meta { size: e.size, mtime: e.modified as i64, ..was });
@@ -986,7 +1001,7 @@ impl Tree {
 
     /// Ids of its files that count in another skipped folder, by the rule of [`Skipped`].
     fn others(&self) -> HashSet<u64> {
-        if !self.links {
+        if !self.own {
             return HashSet::new();
         }
         let me = PathBuf::from(self.root.to_string_lossy().to_lowercase());
@@ -1013,12 +1028,24 @@ impl Tree {
 
 const LINKED: u32 = fm_fs::attrs::REPARSE_POINT;
 
-/// A new item with everything below it.
-fn graft(to: &mut Index, at: u32, p: &Path, e: &Entry) {
-    let id = to.insert(at, &e.name, fm_index::Meta { attrs: e.attrs & !LINK, size: if e.is_dir { 0 } else { e.size }, mtime: e.modified as i64, file_id: 0 });
+/// The file ids of what lies in `dir`, by name; none that could not be read.
+fn ids_in(dir: &Path) -> HashMap<String, u64> {
+    let (mut ids, mut scratch, mut first) = (HashMap::new(), Default::default(), true);
+    if let Ok(h) = Win32DirSource.open_dir(&opened(dir)) {
+        while let Ok(true) = Win32DirSource.read_batch(&h, first, &mut scratch, &mut |e| _ = ids.insert(e.name.to_string(), e.file_id)) {
+            first = false;
+        }
+    }
+    ids
+}
+
+/// A new item with everything below it. `file_id`: where they are unique, its own.
+fn graft(to: &mut Index, at: u32, p: &Path, e: &Entry, file_id: Option<u64>) {
+    let id = to.insert(at, &e.name, fm_index::Meta { attrs: e.attrs & !LINK, size: if e.is_dir { 0 } else { e.size }, mtime: e.modified as i64, file_id: file_id.unwrap_or(0) });
     if e.is_dir && e.attrs & LINK == 0 {
+        let ids = file_id.map(|_| ids_in(p));
         for c in fsys::list_all(p).unwrap_or_default() {
-            graft(to, id, &p.join(&c.name), &c);
+            graft(to, id, &p.join(&c.name), &c, ids.as_ref().and_then(|m| m.get(&c.name)).copied());
         }
     }
 }
@@ -1027,29 +1054,47 @@ fn graft(to: &mut Index, at: u32, p: &Path, e: &Entry) {
 /// an answer, too: how long no item came says little.
 struct Heard<'a, S> {
     src: &'a S,
-    /// Questions that wait for their answer; when the last answer came, or the first of them began.
-    asked: Mutex<(usize, Instant)>,
+    /// What opens the first folder, when that is not its own path.
+    root: Mutex<Option<String>>,
+    asked: Mutex<Asked>,
+}
+
+#[derive(Default)]
+struct Asked {
+    /// Questions that wait for their answer.
+    open: usize,
+    /// Since when the disk owes one.
+    since: Option<Instant>,
+    /// It could not read a folder, and has read none after that.
+    fails: bool,
 }
 
 impl<S> Heard<'_, S> {
-    fn ask<T>(&self, f: impl FnOnce(&S) -> T) -> T {
-        let note = |open: fn(usize) -> usize| {
-            let mut a = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-            let n = open(a.0);
-            if a.0 == 0 || n < a.0 {
-                a.1 = Instant::now();
-            }
-            a.0 = n;
-        };
-        note(|n| n + 1);
+    /// `reads`: what a folder holds, not only where it is.
+    fn ask<T>(&self, reads: bool, f: impl FnOnce(&S) -> std::io::Result<T>) -> std::io::Result<T> {
+        let asked = || self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = asked();
+        a.open += 1;
+        a.since.get_or_insert_with(Instant::now);
+        drop(a);
         let r = f(self.src);
-        note(|n| n - 1);
+        let mut a = asked();
+        a.open -= 1;
+        // A disk that dies tries for long and then says that it could not read. That is no answer, nor
+        // is that it opens the next folder at once: Windows remembers where that one is.
+        match &r {
+            Ok(_) if reads => a.fails = false,
+            Err(e) if !e.raw_os_error().is_some_and(fsys::answers) => a.fails = true,
+            _ => {}
+        }
+        if !a.fails {
+            a.since = (a.open > 0).then(Instant::now);
+        }
         r
     }
 
     fn silent(&self) -> bool {
-        let a = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-        a.0 > 0 && a.1.elapsed() >= SILENT
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).since.is_some_and(|t| t.elapsed() >= SILENT)
     }
 }
 
@@ -1058,19 +1103,20 @@ impl<S: DirSource> DirSource for Heard<'_, S> {
     type Scratch = S::Scratch;
 
     fn open_dir(&self, path: &str) -> std::io::Result<S::Handle> {
-        self.ask(|s| {
+        self.ask(false, |s| {
             #[cfg(debug_assertions)]
             fsys::maybe_fake_hang(Path::new(path));
-            s.open_dir(path)
+            let first = self.root.lock().unwrap_or_else(|e| e.into_inner()).take();
+            s.open_dir(first.as_deref().unwrap_or(path))
         })
     }
 
     fn root_info(&self, dir: &S::Handle) -> std::io::Result<RootInfo> {
-        self.ask(|s| s.root_info(dir))
+        self.ask(false, |s| s.root_info(dir))
     }
 
     fn read_batch(&self, dir: &S::Handle, restart: bool, scratch: &mut S::Scratch, emit: &mut dyn FnMut(DirEntryRef<'_>)) -> std::io::Result<bool> {
-        self.ask(|s| s.read_batch(dir, restart, scratch, emit))
+        self.ask(true, |s| s.read_batch(dir, restart, scratch, emit))
     }
 }
 
@@ -1719,7 +1765,12 @@ mod tests {
 
     /// What a walk of `dir` adds up to, in bytes and files.
     fn see(svc: Option<Weak<Service>>, dir: PathBuf) -> (u64, u64) {
-        TREES.lock().unwrap().retain(|t| !under(&t.0, &dir));
+        TREES.lock().unwrap().retain(|t| !under(&t.0, &dir) && !under(&dir, &t.0));
+        look(svc, dir)
+    }
+
+    /// The same of a folder that may have been walked before.
+    fn look(svc: Option<Weak<Service>>, dir: PathBuf) -> (u64, u64) {
         let ask = Ask { dir, svc, covered: false, skipped: true };
         let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) };
         measure(&ask, &s);
@@ -1751,44 +1802,102 @@ mod tests {
         link(&d.0.join("odkaz"), &other.0);
         assert_eq!(see(None, d.0.join("odkaz")), (5700, 2));
         assert_eq!(see(None, d.0.join(r"odkaz\in")), (700, 1));
+        // There, too, a file with more names counts once.
+        std::fs::hard_link(other.0.join("x.bin"), other.0.join(r"in\x.bin")).unwrap();
+        assert_eq!(see(None, d.0.join("odkaz")), (5700, 2));
+        let (from, to) = (d.0.join(r"odkaz\x.bin"), d.0.join(r"odkaz\z.bin"));
+        std::fs::rename(&from, &to).unwrap();
+        changed(&crate::shell::ops::Report { facts: vec![crate::shell::ops::Fact::Moved(from, to)], ..Default::default() });
+        assert_eq!(look(None, d.0.join("odkaz")), (5700, 2));
     }
 
-    /// Two drives number their files alike: what the index knows of this one says nothing there.
+    /// Its other names stand in the same tree: moved, it is still the same file.
     #[test]
-    fn behind_a_link_to_another_drive_no_file_is_taken_for_one_of_this() {
-        let _alone = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
-        let (d, other) = (Dir::new("alike"), Dir::new("alike-other"));
-        d.file(r"disk\pkg.bin", 5000).file(r"disk\own.bin", 700);
-        std::fs::create_dir(other.0.join("in")).unwrap();
-        std::fs::hard_link(d.0.join(r"disk\pkg.bin"), other.0.join(r"in\pkg.bin")).unwrap();
-        let (at, lad) = (d.0.join(r"disk\odkaz"), d.0.join("data"));
-        link(&at, &other.0);
-        let svc = Arc::new(Service::start(vec![d.0.join("disk").to_string_lossy().into_owned()], lad, Box::new(|_| {})));
-        let end = Instant::now() + Duration::from_secs(300);
-        while svc.is_scanning() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
+    fn a_file_with_more_names_counts_once_after_a_move_too() {
+        use crate::shell::ops::{Fact, Report};
+        let d = Dir::new("moved");
+        d.file(r"a\pkg.bin", 5000).file(r"a\sub\deep\x.bin", 900).file(r"b\own.bin", 700).file("one.bin", 40).file(r"b\two.bin", 40);
+        std::fs::create_dir(d.0.join("c")).unwrap();
+        for (from, to) in [(r"a\pkg.bin", r"c\pkg.bin"), (r"a\sub\deep\x.bin", r"c\x.bin")] {
+            std::fs::hard_link(d.0.join(from), d.0.join(to)).unwrap();
         }
-        let counted = || {
-            let ask = Ask { dir: at.join("in"), svc: Some(Arc::downgrade(&svc)), covered: false, skipped: true };
-            let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) };
-            let t = Tree::walk(&Win32DirSource, &ask.dir, &ask, &s, false, None, &mut |_, _| {}).unwrap();
-            t.usage(&ask.dir, &HashSet::new(), &s).unwrap().total().bytes
+        let shift = |from: &str, to: &str| {
+            let (from, to) = (d.0.join(from), d.0.join(to));
+            std::fs::rename(&from, &to).unwrap();
+            changed(&Report { facts: vec![Fact::Moved(from, to)], ..Default::default() });
         };
-        // Nor what was measured on this one.
-        let was = d.0.join("disk").to_string_lossy().to_lowercase();
-        TOTALS.lock().unwrap().insert(was.clone(), Arc::new(Total { sum: Default::default(), big: Vec::new(), denied: 0, files: Vec::new(), at: Instant::now() }));
-        let same_drive = || remembered(&at.join("in")).iter().any(|t| t.0 == was);
-        assert_eq!((counted(), same_drive()), (0, true), "it counts in the index");
-        crate::links::tests::leads(&at, r"Q:\");
-        assert_eq!((counted(), same_drive()), (5000, false));
-        TOTALS.lock().unwrap().remove(&was);
+        assert_eq!(see(None, d.0.clone()), (6680, 5));
+        shift(r"a\pkg.bin", r"b\pkg.bin");
+        assert_eq!(look(None, d.0.clone()), (6680, 5), "a file");
+        shift(r"a\sub", r"b\sub");
+        assert_eq!(look(None, d.0.clone()), (6680, 5), "a folder");
+        // Another file takes its place before anybody looks.
+        shift("one.bin", r"a\one.bin");
+        shift(r"b\two.bin", "one.bin");
+        assert_eq!(look(None, d.0.clone()), (6680, 5), "two files");
+        d.file(r"n\own.bin", 11);
+        changed(&Report { made: vec![d.0.join("n")], ..Default::default() });
+        shift(r"b\sub", "sub");
+        shift("n", r"b\sub");
+        assert_eq!(look(None, d.0.clone()), (6691, 6), "two folders");
+        assert_eq!(see(None, d.0.clone()), (6691, 6), "measured anew");
+    }
+
+    /// npm deletes a folder and makes it again while it is measured.
+    #[test]
+    fn a_folder_that_is_away_when_its_walk_ends_counts_no_file_twice() {
+        let (d, away) = (Dir::new("blink"), Dir::new("blink-away"));
+        d.file(r"in\a\pkg.bin", 5000).file(r"in\c\own.bin", 300);
+        std::fs::hard_link(d.0.join(r"in\a\pkg.bin"), d.0.join(r"in\c\pkg.bin")).unwrap();
+        let (dir, there) = (d.0.join("in"), away.0.join("in"));
+        let ask = Ask { dir: dir.clone(), svc: None, covered: false, skipped: true };
+        let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) };
+        // The last thing a walk says is that it has seen everything; it holds no folder open then.
+        let t = Tree::walk(&Win32DirSource, &dir, Some(&*dir.to_string_lossy()).filter(|p| unique_ids(p)), &ask, &s, true, None, &mut |n, _| _ = (n == 6).then(|| std::fs::rename(&dir, &there)));
+        assert!(there.exists() && !dir.exists());
+        let sum = t.unwrap().usage(&dir, &HashSet::new(), &s).unwrap().total();
+        assert_eq!((sum.bytes, sum.files, sum.linked), (5300, 2, 5000));
+    }
+
+    /// Behind a link a file is there under a name the index has already, or on another drive, which
+    /// numbers its files alike: neither says that it counts somewhere else.
+    #[test]
+    fn behind_a_link_no_file_counts_elsewhere() {
+        let _alone = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
+        let d = Dir::new("behind");
+        d.file(r"disk\real\in\pkg.bin", 5000).file(r"disk\real\node_modules\own.bin", 700).file(r"disk\b.txt", 10);
+        let disk = d.0.join("disk");
+        link(&disk.join("z"), &disk.join("real"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let heard = move |e| if matches!(e, fm_index::win::service::Event::Ready { .. }) { _ = tx.lock().unwrap().send(()) };
+        let svc = Arc::new(Service::start(vec![disk.to_string_lossy().into_owned()], d.0.join("data"), Box::new(heard)));
+        rx.recv_timeout(Duration::from_secs(300)).expect("the index is ready");
+        let see = |dir: &str| see(Some(Arc::downgrade(&svc)), disk.join(dir));
+        // Measured and remembered, a folder the index leaves out.
+        let nm = disk.join(r"real\node_modules");
+        let id = Win32DirSource.open_dir(&nm.to_string_lossy()).map(|h| {
+            let mut id = 0;
+            Win32DirSource.read_batch(&h, true, &mut Default::default(), &mut |e| id = e.file_id).unwrap();
+            id
+        });
+        let total = Total { sum: Sum::of(0x20, 700), big: Vec::new(), denied: 0, files: vec![(id.unwrap(), 700, 0x20)], at: Instant::now() };
+        let key = nm.to_string_lossy().to_lowercase();
+        TOTALS.lock().unwrap().insert(key.clone(), Arc::new(total));
+        assert_eq!([see("z"), see(r"z\in"), see(r"z\node_modules")], [(5700, 2), (5000, 1), (700, 1)]);
+        TOTALS.lock().unwrap().remove(&key);
         Arc::into_inner(svc).unwrap().stop();
     }
 
-    /// A disk with four folders; `answer` says how long each listing of one takes.
-    struct Slow<F>(F, Mutex<Duration>);
+    /// A disk with some folders; `answer` says what comes of listing one: a file is in it, or none.
+    struct Slow<F> {
+        folders: usize,
+        answer: F,
+        /// When the last answer came, and the longest time between two.
+        last: Mutex<(Instant, Duration)>,
+    }
 
-    impl<F: Fn(&str) + Send + Sync> DirSource for Slow<F> {
+    impl<F: Fn(&str) -> std::io::Result<bool> + Send + Sync> DirSource for Slow<F> {
         type Handle = String;
         type Scratch = ();
 
@@ -1803,44 +1912,78 @@ mod tests {
         fn read_batch(&self, dir: &String, restart: bool, _: &mut (), emit: &mut dyn FnMut(DirEntryRef<'_>)) -> std::io::Result<bool> {
             let mut item = |name: &str, attrs: u32| emit(DirEntryRef { name, attrs, size: 1, mtime: 0, file_id: 0, reparse_tag: 0 });
             if restart && dir.ends_with("disk") {
-                ["a", "b", "c", "d"].iter().for_each(|n| item(n, 0x10));
+                (0..self.folders).for_each(|n| item(&n.to_string(), 0x10));
             } else if restart {
-                let asked = Instant::now();
-                self.0(dir);
-                item("f", 0x20);
-                let mut longest = self.1.lock().unwrap();
-                *longest = longest.max(asked.elapsed());
+                let some = (self.answer)(dir);
+                let mut last = self.last.lock().unwrap();
+                *last = (Instant::now(), last.1.max(last.0.elapsed()));
+                if some? {
+                    item("f", 0x20);
+                }
             }
             Ok(restart)
         }
     }
 
-    /// Whether a walk that rests said that the disk is silent, and the longest it waited for an answer.
-    fn silence(answer: impl Fn(&str) + Send + Sync, told: &AtomicBool) -> Duration {
+    /// What a walk that rests said each time: whether the disk is silent. `told` once it was; and the
+    /// longest time it had no answer.
+    fn silence(folders: usize, told: &AtomicBool, answer: impl Fn(&str) -> std::io::Result<bool> + Send + Sync) -> (Vec<bool>, Duration) {
         let ask = Ask { dir: PathBuf::new(), svc: None, covered: false, skipped: true };
         let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) };
-        let src = Slow(answer, Mutex::default());
-        let t = Tree::walk(&src, Path::new(r"Q:\disk"), &ask, &s, true, None, &mut |_, silent| _ = silent.then(|| told.store(true, Ordering::Relaxed))).unwrap();
-        assert_eq!(t.index.len(), 9);
-        src.1.into_inner().unwrap()
+        let src = Slow { folders, answer, last: Mutex::new((Instant::now(), Duration::ZERO)) };
+        let mut said = Vec::new();
+        let mut on = |_, silent| {
+            said.push(silent);
+            told.fetch_or(silent, Ordering::Relaxed);
+        };
+        let t = Tree::walk(&src, Path::new(r"Q:\disk"), None, &ask, &s, true, None, &mut on).unwrap();
+        assert!(t.index.len() > folders);
+        (said, src.last.into_inner().unwrap().1)
     }
 
+    /// Neither one that takes long for each folder, nor one whose folders are empty.
     #[test]
     fn a_disk_that_is_only_busy_is_not_called_silent() {
-        let told = AtomicBool::new(false);
-        let longest = silence(|_| std::thread::sleep(SILENT * 27 / 50), &told);
-        // On a computer that stood still meanwhile it did not answer for that long.
-        assert!(!told.into_inner() || longest >= SILENT, "the longest answer took {longest:?}");
+        for (folders, takes, some) in [(4, SILENT * 27 / 50, true), (30, SILENT / 12, false)] {
+            let told = AtomicBool::new(false);
+            let begun = Instant::now();
+            let (_, longest) = silence(folders, &told, |_| {
+                std::thread::sleep(takes);
+                Ok(some)
+            });
+            assert!(begun.elapsed() > SILENT);
+            // On a computer that stood still meanwhile it did not answer for that long.
+            assert!(!told.into_inner() || longest >= SILENT, "the longest answer took {longest:?}");
+        }
     }
 
     #[test]
     fn a_disk_that_does_not_answer_is_called_silent() {
         let told = AtomicBool::new(false);
         let begun = Instant::now();
-        let wait = |dir: &str| while dir.ends_with('c') && !told.load(Ordering::Relaxed) && begun.elapsed() < Duration::from_secs(300) {
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert!(silence(wait, &told) >= SILENT && told.into_inner());
+        let (said, longest) = silence(4, &told, |dir| {
+            while dir.ends_with('2') && !told.load(Ordering::Relaxed) && begun.elapsed() < Duration::from_secs(300) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(true)
+        });
+        assert!(longest >= SILENT && said.contains(&true));
+        assert_eq!(said.last(), Some(&false), "it answered in the end");
+    }
+
+    /// A stick that dies tries long and then says that it could not; so does a server that is gone.
+    /// That is no answer, however many of them come, and what is said once stays.
+    #[test]
+    fn a_disk_that_only_fails_after_a_while_is_called_silent() {
+        for code in [1117, 64] {
+            let told = AtomicBool::new(false);
+            let (said, _) = silence(8, &told, |_| {
+                std::thread::sleep(if told.load(Ordering::Relaxed) { SILENT / 5 } else { SILENT * 3 / 5 });
+                Err(std::io::Error::from_raw_os_error(code))
+            });
+            let first = said.iter().position(|&s| s).unwrap_or_else(|| panic!("{code}: nothing was said"));
+            assert!(said[first..].iter().all(|&s| s), "{code}: {said:?}");
+        }
     }
 
     #[test]

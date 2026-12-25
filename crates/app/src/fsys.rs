@@ -267,6 +267,11 @@ enum Seen {
     Silent,
 }
 
+/// Not found, no access, not a name: an answer. Any other error came from the way there.
+pub(crate) fn answers(code: i32) -> bool {
+    matches!(code, 2 | 3 | 5 | 123 | 161)
+}
+
 /// Asks about one path by its attributes alone (never opens the file, so cloud placeholders
 /// stay online-only).
 fn see(p: &Path) -> Seen {
@@ -288,8 +293,7 @@ fn see(p: &Path) -> Seen {
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
     let got = unsafe { GetFileAttributesExW(PCWSTR(w.as_ptr()), GetFileExInfoStandard, (&mut d as *mut WIN32_FILE_ATTRIBUTE_DATA).cast()) };
     if let Err(e) = got {
-        // Not found, no access, not a name: an answer. Anything else came from the way there.
-        return if matches!(e.code().0 & 0xFFFF, 2 | 3 | 5 | 123 | 161) { Seen::Gone } else { Seen::Silent };
+        return if answers(e.code().0 & 0xFFFF) { Seen::Gone } else { Seen::Silent };
     }
     let is_dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
     Seen::There(Entry {

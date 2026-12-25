@@ -87,6 +87,11 @@ fn target(p: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// A link is on the way to `p`, or is `p` itself.
+pub fn behind(p: &Path) -> bool {
+    p.ancestors().any(|a| target(a).is_some())
+}
+
 /// Goes through the links in `p` and remembers where they lead. `enter` hears of every other drive
 /// or share before anything there is touched; on false it ends there. The last one reached. Behind
 /// the name of a server the links are the server's matter.
@@ -164,11 +169,6 @@ pub(crate) mod tests {
     use windows::Win32::Storage::FileSystem::{CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, OPEN_EXISTING};
     use windows::Win32::System::IO::DeviceIoControl;
     use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
-
-    /// From now on the link `at` is one that leads to the drive `to`.
-    pub fn leads(at: &Path, to: &str) {
-        ELSEWHERE.lock().unwrap().insert(low(at), to.into());
-    }
 
     /// A junction to a place that need not exist, not even its drive (mklink would refuse). One to a
     /// server Windows does not follow, so no test can reach any; symbolic links need a right.
