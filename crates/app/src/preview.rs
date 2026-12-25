@@ -1664,7 +1664,7 @@ pub(crate) mod tests {
         p.start();
         assert!(p.pages.is_none() && p.why() == Some(GONE) && p.missing.is_some());
         // An empty file is known from the list, a link to one is not.
-        for (attrs, why) in [(0x20, EMPTY), (0x420, GONE)] {
+        for (attrs, why) in [(0x20, EMPTY), (0x420 | crate::overlay::LINK, GONE)] {
             let mut p = quick("není tu.pdf", 0);
             p.entry.as_mut().unwrap().attrs = attrs;
             p.start();
