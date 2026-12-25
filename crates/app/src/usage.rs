@@ -416,14 +416,14 @@ fn halt(t: &mut Tab) {
 
 /// The drive is about to be removed: nothing here holds it or knows it any more.
 pub fn leave_drive(t: &mut Tab, root: &str) {
-    if crate::views::places(t).any(|l| matches!(l, Loc::Usage { dir, .. } if fsys::root_key(dir).as_deref() == Some(root))) {
+    if crate::views::places(t).any(|l| matches!(l, Loc::Usage { dir, .. } if crate::links::on(dir, root))) {
         halt(t);
     }
 }
 
 /// Forgets what was walked on a drive that goes away.
 pub fn forget_drive(root: &str) {
-    let on = |p: &Path| fsys::root_key(p).as_deref() == Some(root);
+    let on = |p: &Path| crate::links::on(p, root);
     TREES.lock().unwrap().retain(|t| !on(&t.0));
     TOTALS.lock().unwrap().retain(|p, _| !on(Path::new(p)));
 }
@@ -2082,6 +2082,23 @@ mod tests {
         forget_drive(&root);
         assert!(trees_with(&d.0).is_empty());
         assert!(s.stopped() && app.tab().usage.job.is_none());
+    }
+
+    #[test]
+    fn a_walk_behind_a_link_ends_with_the_drive_too() {
+        let (_d, link) = crate::links::tests::elsewhere("usage");
+        let mut app = App::new(Loc::Computer);
+        app.tab_mut().loc = over(&link.join("a"));
+        let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) });
+        app.tab_mut().usage.job = Some(Job { s: s.clone(), hwnd: 0 });
+        let _alone = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
+        let p = link.join("b").to_string_lossy().into_owned();
+        TOTALS.lock().unwrap().insert(p.clone(), Arc::new(Total { sum: Default::default(), big: Vec::new(), denied: 0, files: Vec::new(), at: Instant::now() }));
+        for (root, over) in [(r"M:\", false), (r"N:\", true)] {
+            leave_drive(app.tab_mut(), root);
+            forget_drive(root);
+            assert_eq!((s.stopped(), app.tab().usage.job.is_none(), !TOTALS.lock().unwrap().contains_key(&p)), (over, over, over));
+        }
     }
 
     #[test]

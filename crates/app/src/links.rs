@@ -52,8 +52,8 @@ pub fn key(p: &Path) -> Option<String> {
     own(p)
 }
 
-/// Whether a file at `p` is in the way when the drive `root` is to be removed: it is there by its path,
-/// or behind a link.
+/// Whether what is open at `p` is in the way when the drive `root` is to be removed: it is there by its
+/// path, or behind a link.
 pub fn on(p: &Path, root: &str) -> bool {
     root_key(p).as_deref() == Some(root) || key(p).as_deref() == Some(root)
 }
@@ -198,6 +198,15 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A folder of the test, and a link in it to the drive N:, which there is none of.
+    pub fn elsewhere(name: &str) -> (Dir, PathBuf) {
+        let d = Dir::new(name);
+        let link = d.0.join("odkaz");
+        junction(&link, r"N:\nic");
+        assert!(leaves(&link));
+        (d, link)
     }
 
     pub const NOWHERE: &str = r"\\localhost\fm-none";
