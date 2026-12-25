@@ -230,11 +230,13 @@ fn work(owner: HWND, act: Act, paths: &[PathBuf], fetch: bool, told: &mut Told) 
     let (next, done, all) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(Vec::new()));
     // By their keys, for those that come once more under another name.
     let turned = Mutex::new(BTreeSet::new());
+    let before = if let Act::Turn(_) = act { before() } else { Vec::new() };
     let some = || {
         while !progress::stopped() {
             let i = next.fetch_add(1, Relaxed);
             let Some(p) = paths.get(i) else { return };
             progress::step(done.load(Relaxed), paths.len(), &ops::name(p));
+            after(&before, p, |why| progress::step(done.load(Relaxed), paths.len(), why));
             let mine = if let Act::Turn(_) = act { mine(p).map(Some) } else { Some(None) };
             let Some(mine) = mine else { return };
             let again = mine.as_ref().is_some_and(|m| turned.lock().unwrap().contains(&m.0));
@@ -657,6 +659,87 @@ pub(crate) mod tests {
             assert_eq!(made, [(1, vec![]), (1, vec![])]);
             assert!(seen(&p) == by_hand(&before, 2));
         }
+    }
+
+    /// A file is turned again, on its own, while a long run over it and others goes on: it waits until
+    /// the step of that one is there to be taken back, or the steps would lie in the wrong order and the
+    /// file would stay turned for good. Under another name it is the same file.
+    #[test]
+    fn turns_of_one_file_are_taken_back_in_the_order_they_were_made() {
+        crate::picture::tests::com();
+        let d = Dir::new("overlap");
+        for other_name in [false, true] {
+            let [x, y] = ["x.jpg", "y.jpg"].map(|n| d.file(n, &jpeg(Some(1), 40, 24)));
+            let again = if other_name { d.0.join("z.jpg") } else { x.clone() };
+            if other_name {
+                std::fs::hard_link(&x, &again).unwrap();
+            }
+            let was = [seen(&x), seen(&y)];
+            let mut app = App::new(crate::app::Loc::Folder(d.0.clone()));
+            app.offscreen = true;
+            let begin = |files: &[PathBuf]| progress::begin(HWND::default(), "otočení".into(), None, Plan { sources: files.to_vec(), ..Default::default() });
+            let turn = |p: &Path| work(HWND::default(), Act::Turn(1), &[p.to_path_buf()], false, &mut Told::default()).facts;
+            let (long, short) = (begin(&[x.clone(), y.clone()]), begin(std::slice::from_ref(&again)));
+            let record = |what: &str, op: &progress::Op, facts| {
+                progress::end(op);
+                crate::undo::record(what.into(), Report { facts, ..Default::default() });
+            };
+            let (say, hear) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                let mut facts = progress::work(&long, |_| {
+                    let facts = turn(&x);
+                    s.spawn(|| {
+                        crate::picture::tests::com();
+                        say.send(progress::work(&short, |_| turn(&again))).unwrap();
+                    });
+                    facts
+                });
+                // (Its work is over, but the word of it has not come to the windows yet.)
+                let early = hear.recv_timeout(Duration::from_secs(2)).ok();
+                let waited = early.is_none();
+                if let Some(facts) = early {
+                    record("krátké", &short, facts);
+                }
+                facts.extend(turn(&y));
+                record("dlouhé", &long, facts);
+                if waited {
+                    record("krátké", &short, hear.recv().unwrap());
+                }
+            });
+            assert!(seen(&x) == by_hand(&was[0], 2));
+            crate::undo::undo(&mut app);
+            crate::undo::undo(&mut app);
+            assert!([seen(&x), seen(&y)] == was, "{:?}", app.status_note.take().map(|n| n.text));
+            assert_eq!(crate::undo::next(true), None);
+            let _ = std::fs::remove_file(d.0.join("z.jpg"));
+        }
+    }
+
+    /// It can be stopped while it waits, and what others do with other files is nothing to wait for.
+    #[test]
+    fn a_turn_that_waits_can_be_stopped() {
+        crate::picture::tests::com();
+        let d = Dir::new("overlap-stop");
+        let [x, y] = ["x.jpg", "y.jpg"].map(|n| d.file(n, &jpeg(Some(1), 40, 24)));
+        let was = seen(&x);
+        let plan = |p: &PathBuf| Plan { sources: vec![p.clone()], ..Default::default() };
+        let _long = progress::begin(HWND::default(), "převedení 200 obrázků".into(), None, plan(&x));
+        let turn = |p: &PathBuf| {
+            let (says, words) = std::sync::mpsc::channel();
+            progress::hook_next(move |o| {
+                let _ = says.send(progress::tests::said(o));
+                if progress::tests::said(o).contains("čeká") {
+                    progress::tests::cancel_mine();
+                }
+            });
+            let op = progress::begin(HWND::default(), "otočení".into(), None, plan(p));
+            let r = progress::work(&op, |h| work(h, Act::Turn(1), std::slice::from_ref(p), false, &mut Told::default()));
+            progress::end(&op);
+            (r.cancelled, r.facts.len(), words.try_iter().any(|w| w.contains("čeká, až doběhne převedení 200 obrázků")))
+        };
+        assert_eq!(turn(&y), (false, 1, false));
+        assert_eq!(turn(&x), (true, 0, true));
+        assert!(seen(&x) == was);
     }
 
     #[test]

@@ -664,6 +664,25 @@ pub fn helper<R>(f: impl FnOnce() -> R) -> impl FnOnce() -> R {
     }
 }
 
+/// The work of fm's own that began before this thread's operation, with its files, an undo of such too.
+pub fn own_before() -> Vec<Arc<Op>> {
+    let Some(op) = mine() else { return Vec::new() };
+    op.list.lock().unwrap().iter().filter(|o| o.id < op.id && o.has_files()).cloned().collect()
+}
+
+impl Op {
+    /// (What the engine does with files has a kind once it is there.)
+    fn has_files(&self) -> bool {
+        let plan = &self.lock().plan;
+        plan.kind.is_none() && !plan.sources.is_empty()
+    }
+
+    /// Its step has not come to the undo stack yet (that is done with `end`, in one go).
+    pub fn pending(&self) -> bool {
+        self.list.lock().unwrap().iter().any(|o| o.id == self.id && o.has_files())
+    }
+}
+
 /// While it lives, a question of this thread's operation is open.
 pub fn asking() -> impl Drop {
     struct Asking(Option<Arc<Op>>);

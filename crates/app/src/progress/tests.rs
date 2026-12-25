@@ -122,6 +122,11 @@ pub fn cancel_mine() {
     mine().unwrap().change(|s| s.cancel = true);
 }
 
+/// What the panel says of it now.
+pub fn said(op: &Op) -> String {
+    op.lock().detail()
+}
+
 /// `f` as the work of an operation, for the tests of what lies below: whether the engine reported to
 /// fm, and the result. `cancel` as in [`cancel_next`].
 pub fn as_operation(cancel: impl Fn(u64, u64) -> bool + Send + 'static, f: impl FnOnce(HWND) -> Report + Send + 'static) -> (bool, Report) {
