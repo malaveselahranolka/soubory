@@ -5,8 +5,9 @@
 use super::{PIECES, STRETCH};
 use crate::flow::{Doc, Look, Para, Piece, Row, Style, Table};
 
-/// The document is far below it: [`super::TEXT`] letters, each with a look of its own, are some 10 MB.
-const MOST: usize = 16 << 20;
+/// The longest answer of the process. A document is far below it: [`super::TEXT`] letters, each with a
+/// look of its own, are some 10 MB.
+pub const MOST: usize = 16 << 20;
 /// Tables stand for rows, which `Stop` counts; those in the cells of others stay without any.
 const TABLES: usize = PIECES + 1000;
 /// Of a row, [`super::COLUMNS`] and the numbers in front of them.

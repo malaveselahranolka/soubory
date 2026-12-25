@@ -25,7 +25,7 @@ use windows::core::PCWSTR;
 const LONG: Duration = Duration::from_secs(300);
 
 fn child() -> Child {
-    Child::start("--dev-helper", None).unwrap()
+    Child::start("--dev-helper", None, 1 << 20).unwrap()
 }
 
 fn ask(c: &mut Child, line: &str) -> Result<String, ()> {
@@ -164,6 +164,16 @@ fn broken_frames_end_the_child() {
     }
 }
 
+/// What it says is kept in fm, so not more than its answers need, whatever the pipe would carry.
+#[test]
+fn an_answer_may_be_so_long_and_no_longer() {
+    let mut c = Child::start("--dev-helper", None, 1000).unwrap();
+    let p = Process::of(&ask(&mut c, "id").unwrap());
+    assert_eq!(ask(&mut c, "frame 1000").unwrap().len(), 1000);
+    assert!(ask(&mut c, "frame 1001").is_err());
+    assert!(p.ends());
+}
+
 #[test]
 fn frames_come_unasked_until_the_end() {
     let mut c = child();
@@ -179,7 +189,7 @@ fn frames_come_unasked_until_the_end() {
 
 #[test]
 fn the_job_allows_one_process_and_so_much_memory() {
-    let mut c = Child::start("--dev-helper", Some(256 << 20)).unwrap();
+    let mut c = Child::start("--dev-helper", Some(256 << 20), 100).unwrap();
     assert_eq!(ask(&mut c, "process").unwrap(), "false");
     assert_eq!(ask(&mut c, "memory 64").unwrap(), "true");
     assert_eq!(ask(&mut c, "memory 512").unwrap(), "false");

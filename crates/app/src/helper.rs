@@ -31,9 +31,6 @@ use windows::core::{HRESULT, PCWSTR, Ref, implement};
 /// Kind and payload.
 pub type Frame = (u8, Vec<u8>);
 
-/// A longer frame is none: the child is broken, or somebody else speaks through it.
-const FRAME_MAX: u32 = 256 << 20;
-
 // ---- fm's side ------------------------------------------------------------------------------------
 
 pub struct Child {
@@ -69,15 +66,16 @@ pub fn quiet(exe: &str) -> Command {
 }
 
 impl Child {
-    /// `memory`: bytes the child may use.
-    pub fn start(switch: &str, memory: Option<usize>) -> io::Result<Child> {
+    /// `memory`: bytes the child may use. `longest`: bytes of its longest answer. A longer one is none:
+    /// the child is broken or somebody else speaks through it, and what it says is kept in fm.
+    pub fn start(switch: &str, memory: Option<usize>, longest: u32) -> io::Result<Child> {
         // Cargo sets it for tests/helper.rs, whose own program is no fm.
-        Child::start_exe(&option_env!("CARGO_BIN_EXE_fm").map_or_else(std::env::current_exe, |p| Ok(p.into()))?, switch, memory)
+        Child::start_exe(&option_env!("CARGO_BIN_EXE_fm").map_or_else(std::env::current_exe, |p| Ok(p.into()))?, switch, memory, longest)
     }
 
     /// `start` with the program named: unit tests are no fm either and take the one built for the
     /// tests in tests/ ([`fm_beside_tests`]).
-    pub fn start_exe(exe: &Path, switch: &str, memory: Option<usize>) -> io::Result<Child> {
+    pub fn start_exe(exe: &Path, switch: &str, memory: Option<usize>, longest: u32) -> io::Result<Child> {
         let mut c = Command::new(exe);
         c.arg(switch).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0);
         // Not in the folder fm was started in: while a process runs in one, it cannot be renamed and
@@ -94,7 +92,7 @@ impl Child {
         std::thread::spawn({
             let proc = proc.clone();
             move || {
-                while let Ok(f) = read_frame(&mut out) {
+                while let Ok(f) = read_frame(&mut out, longest) {
                     if tx.send(f).is_err() {
                         break;
                     }
@@ -337,11 +335,11 @@ fn job(process: &OwnedHandle, memory: Option<usize>) -> Option<OwnedHandle> {
     }
 }
 
-fn read_frame(from: &mut impl Read) -> io::Result<Frame> {
+fn read_frame(from: &mut impl Read, longest: u32) -> io::Result<Frame> {
     let mut head = [0; 5];
     from.read_exact(&mut head)?;
     let n = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-    if n > FRAME_MAX {
+    if n > longest {
         return Err(io::ErrorKind::InvalidData.into());
     }
     // Memory for what really comes, not for what was promised.
@@ -626,6 +624,7 @@ pub fn dev_child() -> i32 {
                 let _ = send(1, b"first");
                 "second".into()
             }
+            "frame" => "a".repeat(n()),
             "long" => {
                 let _ = OUT.get().unwrap().lock().unwrap().write_all(&[0xFF; 5]);
                 return None;
@@ -647,7 +646,7 @@ pub fn dev_child() -> i32 {
             "process" => format!("{}", Command::new(std::env::current_exe().unwrap()).arg("--dev-helper").stdin(Stdio::null()).spawn().is_ok()),
             // A child of its own, which hangs. Answers with its process id.
             "child" => {
-                let mut c = Child::start("--dev-helper", None).unwrap();
+                let mut c = Child::start("--dev-helper", None, 0).unwrap();
                 c.say("hang").unwrap();
                 let id = c.id();
                 kept = Some(c);

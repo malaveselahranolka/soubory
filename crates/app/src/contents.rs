@@ -17,8 +17,8 @@ use windows::core::{GUID, Interface, PCWSTR};
 
 /// Larger text files are not read.
 const TEXT_MAX: u64 = 64 << 20;
-/// Characters taken from one document.
-const DOC_MAX: usize = 16 << 20;
+/// Text taken from one document, in bytes: as much as fm takes of one answer.
+const DOC_MAX: usize = docread::wire::MOST;
 /// A document that takes longer is given up, with the process that reads it.
 const DOC_WAIT: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 20 });
 
@@ -112,7 +112,7 @@ impl<'a> Reader<'a> {
             // Crashed, hung or no longer wanted: the next document gets a new one.
             self.helper = None;
         }
-        r.filter(|(kind, _)| *kind == READ).map(|(_, b)| String::from_utf8_lossy(&b).into_owned())
+        r.filter(|(kind, _)| *kind == READ).and_then(|(_, b)| String::from_utf8(b).ok())
     }
 }
 
@@ -169,6 +169,7 @@ pub fn serve() -> i32 {
         match ext {
             "fm-hang" => std::thread::sleep(Duration::from_secs(600)),
             "fm-crash" => std::process::abort(),
+            "fm-mad" => return Some((READ, vec![0xFF; DOC_MAX + 1])),
             _ => {}
         }
         // The file is given back before the answer.
@@ -185,12 +186,15 @@ pub fn serve() -> i32 {
 }
 
 fn document_text(file: &Borrowed, ext: &str, max: usize) -> Result<String, u8> {
-    match docread::old_type(file, ext) {
-        Ok(Some(kind)) => filter_text(&file.stream(), kind, max, &|| true),
-        Ok(None) => package_text(&file.stream()).map_err(|_| BROKEN),
-        Err(crate::zip::Bad::Locked) => Err(PASSWORD),
-        Err(_) => Err(BROKEN),
-    }
+    let mut text = match docread::old_type(file, ext) {
+        Ok(Some(kind)) => filter_text(&file.stream(), kind, max, &|| true)?,
+        Ok(None) => package_text(&file.stream()).map_err(|_| BROKEN)?,
+        Err(crate::zip::Bad::Locked) => return Err(PASSWORD),
+        Err(_) => return Err(BROKEN),
+    };
+    // They stop only behind the part that goes past it, and a longer answer would count as none.
+    text.truncate(text.floor_char_boundary(max));
+    Ok(text)
 }
 
 /// The parts of an Office document that hold its text.
@@ -384,7 +388,8 @@ mod tests {
         let _ = std::fs::remove_file(&f);
         let (all, short) = (t.0.unwrap(), t.1.unwrap());
         assert!(one_line(&all).starts_with("Vážená smlouva cena slova na každý řádek slova"), "{}", &all[..200]);
-        assert!(all.len() > 60_000 && (5000..20_000).contains(&short.len()), "{} {}", all.len(), short.len());
+        // Not one letter more than was asked for: fm takes no longer answer.
+        assert!(all.len() > 60_000 && (4990..=5000).contains(&short.len()), "{} {}", all.len(), short.len());
         assert_eq!((t.2, t.3.as_ref()), (Err(NONE), Ok(&all)));
         let v = crate::docread::tests::lines(&crate::flow::Doc { pieces: docread::paragraphs(&all), ..Default::default() });
         assert_eq!((v.len(), &v[0][..], &v[v.len() - 1][..]), (3002, "Vážená smlouva", "slova na každý řádek"));
@@ -401,13 +406,17 @@ mod tests {
         let token = CancelToken::new();
         let mut r = Reader::new(&["x".into()], &token);
         // This test program is no fm: started as a helper it ends without an answer.
-        r.helper = helper::Child::start("--read-text", None).ok();
+        r.helper = helper::Child::start("--read-text", None, 0).ok();
         assert_eq!(r.document(&f, "rtf"), None);
         assert!(r.helper.is_none());
         assert_eq!(r.document(&f, "rtf").map(|t| one_line(&t)).as_deref(), Some("Vážená smlouva cena a"));
         assert!(r.helper.is_some());
         std::fs::remove_file(&f).unwrap();
         assert_eq!(r.document(&f, "rtf"), None);
+        // One that was taken over by its file and says more than was asked for.
+        std::fs::write(&f, WORD).unwrap();
+        assert!(r.document(&f, "rtf").is_some() && r.document(&f, "fm-mad").is_none());
+        assert!(r.helper.is_none());
         // Windows' reader of packages takes a lent file too, whatever it is called.
         std::fs::write(&f, docx("Vážená paní")).unwrap();
         assert_eq!(["docx", "xlsx", "doc"].map(|e| r.document(&f, e).map(|t| one_line(&t))), ["Vážená paní"; 3].map(|t| Some(t.to_string())));

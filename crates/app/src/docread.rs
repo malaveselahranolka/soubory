@@ -14,7 +14,7 @@ mod host;
 mod odf;
 mod sheet;
 mod slides;
-mod wire;
+pub mod wire;
 mod word;
 
 pub use host::{BROKEN, Desk, NONE, PASSWORD, READ, answer, child, old_type, read};

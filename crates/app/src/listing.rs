@@ -94,7 +94,8 @@ const UNPACKED: &str = "Velikost se zjistí až po rozbalení.";
 /// may write nowhere and gets the one file open.
 pub fn archive(j: &Job) -> Made {
     let start = Instant::now();
-    let Ok(mut child) = Child::start("--list-archive", Some(MEMORY)) else { return cannot(FAILED) };
+    // (With the last name, which may go past it.)
+    let Ok(mut child) = Child::start("--list-archive", Some(MEMORY), (BYTES + (1 << 20)) as u32) else { return cannot(FAILED) };
     // The size and date of now: those of the list may be from the index.
     let lent = std::fs::symlink_metadata(&j.path).map_err(Refused::from).and_then(|m| child.lend(&j.path, m.file_size(), m.last_write_time()));
     let lent = match lent {

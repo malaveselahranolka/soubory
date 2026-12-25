@@ -214,7 +214,8 @@ fn open(run: &Arc<Run>, j: &Job) -> Result<Option<Child>, Step> {
         return Err(no(NO_DRIVE));
     }
     let held = hold(&j.path, None).ok_or_else(|| no(BUSY))?;
-    let mut child = Child::start("--play", None).map_err(|_| no(preview::FAILED))?;
+    // It says numbers and the name of a codec.
+    let mut child = Child::start("--play", None, 4096).map_err(|_| no(preview::FAILED))?;
     let (mut size, mut modified, mut tries) = (j.entry.size, j.entry.modified, 0);
     let lent = loop {
         match child.lend(&j.path, size, modified) {

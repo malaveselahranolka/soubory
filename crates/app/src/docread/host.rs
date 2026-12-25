@@ -66,9 +66,9 @@ pub fn read(j: &Job) -> Made {
 /// asks for a document to be shown, `text <lent handle> <most characters> <extension>` for its words.
 pub fn child() -> std::io::Result<Child> {
     #[cfg(not(test))]
-    return Child::start("--read-text", Some(MEMORY));
+    return Child::start("--read-text", Some(MEMORY), wire::MOST as u32);
     #[cfg(test)]
-    Child::start_exe(&helper::fm_beside_tests(), "--read-text", Some(MEMORY))
+    Child::start_exe(&helper::fm_beside_tests(), "--read-text", Some(MEMORY), wire::MOST as u32)
 }
 
 fn log(what: &str) {

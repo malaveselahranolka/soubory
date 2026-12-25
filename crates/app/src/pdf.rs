@@ -62,6 +62,8 @@ const DEATHS: u8 = 3;
 /// A file that another program has to itself is asked for again for so long before that is said.
 const SHUT: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 1 });
 const MEMORY: usize = 2 << 30;
+/// The sharp part of a page over the largest screens, with room to spare.
+const PICTURE: u32 = 256 << 20;
 
 const MANY: &str = "Dokument má přes 100 000 stran, tolik jich náhled nezobrazí. Otevřete ho v jeho programu.";
 
@@ -798,9 +800,9 @@ impl Reader {
     /// key held down there would never be one.
     fn start(&mut self, desk: &Desk) -> Result<(), Fault> {
         #[cfg(not(test))]
-        let made = Child::start("--read-pdf", Some(MEMORY));
+        let made = Child::start("--read-pdf", Some(MEMORY), PICTURE);
         #[cfg(test)]
-        let made = Child::start_exe(&crate::helper::fm_beside_tests(), "--read-pdf", Some(MEMORY));
+        let made = Child::start_exe(&crate::helper::fm_beside_tests(), "--read-pdf", Some(MEMORY), PICTURE);
         let mut child = made.map_err(|e| {
             log(&format!("does not start: {e}"));
             Fault::Why(preview::FAILED.into())

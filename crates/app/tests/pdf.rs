@@ -50,7 +50,7 @@ impl Drop for Dir {
 }
 
 fn child() -> Child {
-    let mut c = Child::start("--read-pdf", Some(2 << 30)).unwrap();
+    let mut c = Child::start("--read-pdf", Some(2 << 30), 256 << 20).unwrap();
     assert_eq!(c.ask("ready", LONG, || true), Ok((OK, Vec::new())));
     c
 }

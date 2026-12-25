@@ -58,7 +58,7 @@ impl Play {
         Play::with(p, &[])
     }
     fn with(p: &Path, fakes: &[&str]) -> Play {
-        let mut c = Child::start("--play", None).unwrap();
+        let mut c = Child::start("--play", None, 4096).unwrap();
         let said = c.frames();
         let m = std::fs::metadata(p).unwrap();
         let lent = c.lend(p, m.file_size(), m.last_write_time()).unwrap();
