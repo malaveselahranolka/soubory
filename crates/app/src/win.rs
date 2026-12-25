@@ -1667,6 +1667,9 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 let w = wide(side);
                 let _ = unsafe { SetWindowTextW(h, PCWSTR(w.as_ptr())) };
             }
+        } else if step == "merge" {
+            // The merge sheet on the selection; keys order the rows and start it.
+            crate::actions::merge::open(app);
         } else if crate::devlist::step(app, step, &mut log) || crate::tree::dev(app, step, &mut log) {
         } else if step == "longest" {
             let (ms, msg) = longest.replace((0, 0));

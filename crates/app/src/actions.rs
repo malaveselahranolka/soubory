@@ -5,7 +5,7 @@ use crate::app::{App, Loc};
 use crate::picture::{self, Format, Job, New, No, Turned};
 use crate::progress::{self, Plan};
 use crate::shell::ops::{self, Fact, Item, Kind, Report};
-use crate::shell::{self, C_CROP, C_RESIZE, C_TO_JPG, C_TO_PNG, C_TURN_LEFT, C_TURN_RIGHT};
+use crate::shell::{self, C_CROP, C_MERGE, C_RESIZE, C_TO_JPG, C_TO_PDF, C_TO_PNG, C_TURN_LEFT, C_TURN_RIGHT};
 use crate::swap::{self, Stamp};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Imaging::WICRect;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::HRESULT;
+
+pub mod merge;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
@@ -48,12 +50,12 @@ fn is(p: &Path, f: Format) -> bool {
 /// Files to work with, and whether each is only online.
 pub type Files = Vec<(PathBuf, bool)>;
 
-/// The selected files, when every one of them is a picture on a disk. What is in the Bin (a search
-/// lists it) is none: a new file would lie there unseen, and one brought back would be turned.
-fn pictures(app: &App) -> Option<Files> {
+/// The selected files, when every one of them is on a disk and `fits` by its name. What is in the Bin (a
+/// search lists it) is none: a new file would lie there unseen, and one brought back would be turned.
+fn chosen(app: &App, fits: fn(&Path) -> bool) -> Option<Files> {
     crate::shellns::selected_files(app)?;
     let t = app.tab();
-    let one = |i: usize| (!t.entries[i].is_dir && is_picture(&t.path_of(i)) && !crate::tags::binned(&t.path_of(i))).then(|| (t.path_of(i), fm_fs::attrs::is_cloud_placeholder(t.entries[i].attrs)));
+    let one = |i: usize| (!t.entries[i].is_dir && fits(&t.path_of(i)) && !crate::tags::binned(&t.path_of(i))).then(|| (t.path_of(i), fm_fs::attrs::is_cloud_placeholder(t.entries[i].attrs)));
     t.sel.indices().into_iter().map(one).collect()
 }
 
@@ -71,7 +73,10 @@ pub fn rows(app: &App) -> Vec<Option<(u32, &'static str)>> {
     if app.pick.is_some() || app.tab().loc.only_shows() {
         return Vec::new();
     }
-    let Some(paths) = pictures(app) else { return Vec::new() };
+    let merge = Some((C_MERGE, "Sloučit do PDF…"));
+    let Some(paths) = chosen(app, is_picture) else {
+        return if chosen(app, merge::fits).is_some_and(|p| p.len() > 1) { vec![merge] } else { Vec::new() };
+    };
     let mut v = vec![Some((C_TURN_RIGHT, "Otočit doprava")), Some((C_TURN_LEFT, "Otočit doleva")), None];
     if paths.len() == 1 {
         v.push(Some((C_CROP, "Oříznout…")));
@@ -79,6 +84,7 @@ pub fn rows(app: &App) -> Vec<Option<(u32, &'static str)>> {
     v.extend([Some((C_RESIZE, "Změnit velikost…")), None]);
     let to = [(Format::Jpg, C_TO_JPG, "Převést na JPG"), (Format::Png, C_TO_PNG, "Převést na PNG")];
     v.extend(to.into_iter().filter(|(f, ..)| !paths.iter().all(|p| is(&p.0, *f))).map(|(_, id, name)| Some((id, name))));
+    v.extend([None, if paths.len() > 1 { merge } else { Some((C_TO_PDF, "Vytvořit PDF")) }]);
     v
 }
 
@@ -95,18 +101,24 @@ pub fn command(app: &mut App, id: u32) {
         },
         C_TO_JPG => run(app, Act::Convert(Format::Jpg)),
         C_TO_PNG => run(app, Act::Convert(Format::Png)),
+        C_MERGE => merge::open(app),
+        C_TO_PDF => merge::one(app),
         _ => {}
     }
 }
 
 /// The pictures to work with, or the reason on screen.
 pub fn ready(app: &mut App) -> Option<Files> {
+    checked(app, is_picture, "Nejdřív vyberte obrázky.")
+}
+
+fn checked(app: &mut App, fits: fn(&Path) -> bool, none: &str) -> Option<Files> {
     if app.refuses() {
         return None;
     }
-    let paths = pictures(app);
+    let paths = chosen(app, fits);
     match &paths {
-        None => app.fail("Nejdřív vyberte obrázky."),
+        None => app.fail(none),
         Some(p) if p.iter().any(|p| crate::fsys::hung(&p.0)) => {
             app.fail(shell::HUNG);
             return None;

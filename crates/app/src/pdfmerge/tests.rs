@@ -1397,7 +1397,7 @@ fn it_is_whole_and_replaces_nothing() {
     let there = d.file("Slou\u{10d}en\u{e9}.pdf", b"mine");
     let steps = std::cell::RefCell::new(Vec::new());
     let made = write(&[a.clone(), b.clone(), a.clone()], &there, &|i, n, name| steps.borrow_mut().push(format!("{i}/{n} {name}")), GO).unwrap();
-    assert_eq!(steps.into_inner(), ["0/3 a.pdf", "1/3 Podpis\u{e1}n.pdf", "2/3 a.pdf"]);
+    assert_eq!(steps.into_inner(), ["0/3 a.pdf", "1/3 Podpis\u{e1}n.pdf", "2/3 a.pdf", "3/3 Slou\u{10d}en\u{e9}.pdf"]);
     assert_eq!(made.left, [(1, "CO"), (1, "EmbeddedFiles"), (1, "Sig")].into());
     assert_eq!(made.path, d.0.join("Slou\u{10d}en\u{e9} (2).pdf"));
     assert_eq!(std::fs::read(&there).unwrap(), b"mine");
@@ -1405,6 +1405,20 @@ fn it_is_whole_and_replaces_nothing() {
     assert_eq!(d.names().len(), 4, "{:?}", d.names());
     // The sources are free and as they were.
     std::fs::rename(&a, d.0.join("c.pdf")).unwrap();
+}
+
+/// The drive of the new file may be busy with it: whoever waits for the drives gets to wait for that one too.
+#[test]
+fn a_drive_that_takes_a_break_costs_no_result() {
+    let d = Dir::new("break");
+    let a = d.file("a.pdf", &document(Kind::Table, &book(), "/Root 1 0 R"));
+    let busy = || {
+        crate::fsys::HANGS.set(1);
+        false
+    };
+    let made = write(&[a.clone(), a], &d.0.join("new.pdf"), &|_, _, _| crate::fsys::HANGS.set(0), &busy);
+    crate::fsys::HANGS.set(0);
+    assert_eq!(made.map(|m| m.path), Ok(d.0.join("new.pdf")));
 }
 
 #[test]

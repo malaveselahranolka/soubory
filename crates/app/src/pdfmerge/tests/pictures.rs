@@ -708,8 +708,11 @@ fn what_stays_out_is_said_in_words() {
     assert_eq!(source.matches("self.left.").count(), 7);
     for word in words {
         assert!(source.contains(&format!("\"{word}\"")), "{word}");
-        assert_eq!(note(word, "a.pdf").is_some_and(|n| n.contains("„a.pdf“") && n.ends_with('.')), word != "OutputIntents", "{word}");
+        for n in [1, 5] {
+            let said = note(word, n, "„a.pdf“").is_some_and(|s| s.contains("„a.pdf“") && s.ends_with('.') && s.contains("5 souborů") == (n > 1));
+            assert_eq!(said, word != "OutputIntents", "{word}");
+        }
     }
-    assert_eq!(note("Sig", "a.pdf").unwrap(), "Podpis v „a.pdf“ po sloučení neplatí, originál zůstal.");
-    assert_eq!(note("EmbeddedFiles", "faktura.pdf").unwrap(), "Přílohy souboru „faktura.pdf“ se nepřenesly.");
+    assert_eq!(note("Sig", 1, "„a.pdf“").unwrap(), "Podpis v „a.pdf“ po sloučení neplatí, originál zůstal.");
+    assert_eq!(note("EmbeddedFiles", 1, "„faktura.pdf“").unwrap(), "Přílohy souboru „faktura.pdf“ se nepřenesly.");
 }

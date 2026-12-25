@@ -138,6 +138,8 @@ pub(crate) const C_RESIZE: u32 = OWN + 177;
 pub(crate) const C_TO_JPG: u32 = OWN + 178;
 pub(crate) const C_TO_PNG: u32 = OWN + 179;
 pub(crate) const C_CROP: u32 = OWN + 180;
+pub(crate) const C_MERGE: u32 = OWN + 185;
+pub(crate) const C_TO_PDF: u32 = OWN + 186;
 // The highest one in use is C_SHELF_EMPTY; the shelf has 200 to 207. Given out to what is being built
 // next: 190 to 194 duplicates, 208 and 209 „Domů“.
 

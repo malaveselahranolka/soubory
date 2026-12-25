@@ -452,7 +452,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         }
         tidy_separators(m);
         let flags = CMF_NORMAL | CMF_CANRENAME | CMF_ITEMMENU | if shift { CMF_EXTENDEDVERBS } else { 0 };
-        let without = own_verbs(files, shows, !paths.is_empty(), !acts.is_empty());
+        let without = own_verbs(files, shows, !paths.is_empty(), acts.iter().flatten().any(|a| a.0 == C_TURN_RIGHT));
         let slots = if hung {
             Vec::new()
         } else {
@@ -475,8 +475,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_BROWSE => crate::open::browse(app, paths[0].clone()),
             C_UNPACK => crate::archive::unpack(app, paths[0].clone()),
             C_PACK => crate::archive::pack(app),
-            C_TURN_RIGHT..=C_TO_PNG => crate::actions::command(app, cmd),
-            C_CROP => crate::actions::command(app, cmd),
+            C_TURN_RIGHT..=C_TO_PNG | C_CROP | C_MERGE | C_TO_PDF => crate::actions::command(app, cmd),
             C_SHARE => crate::share::share(app),
             C_QUICKLOOK => crate::quicklook::toggle(app),
             C_CUT => verb_on_selection(app, "cut"),
@@ -916,8 +915,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_PROGRESS => crate::progress::view::toggle(app),
         C_REVEAL => reveal(app),
         C_PACK => crate::archive::pack(app),
-        C_TURN_RIGHT..=C_TO_PNG => crate::actions::command(app, cmd),
-        C_CROP => crate::actions::command(app, cmd),
+        C_TURN_RIGHT..=C_TO_PNG | C_CROP | C_MERGE | C_TO_PDF => crate::actions::command(app, cmd),
         C_UNPACK => crate::placebar::unpack(app),
         C_NEW_TAB => {
             let loc = app.tab().loc.clone();
