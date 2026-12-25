@@ -132,6 +132,38 @@ pub fn as_operation(cancel: impl Fn(u64, u64) -> bool + Send + 'static, f: impl 
     (op.lock().seen, r)
 }
 
+thread_local!(static ASK: RefCell<Option<(usize, Box<dyn FnOnce()>)>> = const { RefCell::new(None) });
+
+/// `f` just before the `n`th time this thread's work asks whether to stop.
+pub fn at_ask(n: usize, f: impl FnOnce() + 'static) {
+    ASK.set(Some((n, Box::new(f))));
+}
+
+/// The user cancels then.
+pub fn cancel_at(n: usize) {
+    at_ask(n, || mine().unwrap().lock().cancel = true);
+}
+
+/// The user pauses it then and goes on after `f`.
+pub fn pause_at(n: usize, f: impl FnOnce() + Send + 'static) {
+    at_ask(n, || {
+        let op = mine().unwrap();
+        op.lock().paused = true;
+        std::thread::spawn(move || {
+            f();
+            op.change(|s| s.paused = false);
+        });
+    });
+}
+
+pub(super) fn asked() {
+    match ASK.take() {
+        Some((1, f)) => f(),
+        Some((n, f)) => ASK.set(Some((n - 1, f))),
+        None => {}
+    }
+}
+
 /// Until `f`, however slow the machine is.
 fn until(op: &Op, f: impl Fn(&State) -> bool) {
     let start = Instant::now();
@@ -957,6 +989,11 @@ fn what_others_are_told_while_something_runs() {
         assert_eq!(uses(Path::new(drive)).as_deref(), Some("Na této jednotce ještě probíhá přesun. Nejdřív ho dokončete, nebo zrušte."));
     }
     assert_eq!(uses(Path::new(r"C:\")), None);
+    end(&op);
+    // Also what lies behind a link to it.
+    let (_d, link) = crate::links::tests::elsewhere("uses");
+    let op = begin(HWND::default(), "kopírování „a“".into(), None, Plan { kind: Some(Kind::Copy), sources: vec![r"E:\a".into()], target: Some(link.join("b")) });
+    assert!(uses(Path::new(r"N:\")).is_some() && uses(Path::new(r"M:\")).is_none());
     end(&op);
     assert_eq!(uses(Path::new(r"E:\")), None);
 }

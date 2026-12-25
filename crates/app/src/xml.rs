@@ -45,6 +45,19 @@ impl<'a> Xml<'a> {
     }
 
     pub fn next(&mut self) -> Option<Event<'a>> {
+        loop {
+            let e = self.step()?;
+            // The same thing once more, for programs that do not know the form before it. Passed
+            // over here and not by `skip`: there may be one in the other, any number of them.
+            if !matches!(e, Event::Open("Fallback")) {
+                return Some(e);
+            }
+            let depth = self.depth;
+            while self.step().is_some() && self.depth >= depth {}
+        }
+    }
+
+    fn step(&mut self) -> Option<Event<'a>> {
         if std::mem::take(&mut self.empty) {
             self.depth -= 1;
             return Some(Event::Close);
@@ -100,11 +113,6 @@ impl<'a> Xml<'a> {
             self.depth += 1;
             let name;
             (self.prefix, name) = local(whole);
-            // The same thing once more, for programs that do not know the form before it.
-            if name == "Fallback" {
-                self.skip();
-                continue;
-            }
             return Some(Event::Open(name));
         }
     }
@@ -183,6 +191,17 @@ mod tests {
         assert_eq!(all("</a></a><b x y=2 z>t"), "</></><b>t|1");
         assert_eq!(all("<<>><//><"), "<<>></>|0");
         assert_eq!(all("<!DOCTYPE x"), "|0");
+    }
+
+    /// Each one in another: not a call in a call, on a stack smaller than any thread's here.
+    #[test]
+    fn what_is_there_twice_may_be_as_deep_as_it_wants() {
+        let run = || {
+            let deep = 500_000;
+            assert_eq!(all(&("<a>".to_string() + &"<mc:Fallback>".repeat(deep) + "<b/>")), format!("<a>|{}", deep + 1));
+            assert_eq!(all(&("<a>".to_string() + &"<mc:Fallback>".repeat(deep) + "<b/>" + &"</mc:Fallback>".repeat(deep) + "<mc:Fallback/><c/></a>")), "<a><c></></>|0");
+        };
+        std::thread::Builder::new().stack_size(256 << 10).spawn(run).unwrap().join().unwrap();
     }
 
     #[test]

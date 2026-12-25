@@ -3,6 +3,7 @@
 use super::*;
 use crate::xml::Event;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 /// Text as Word and PowerPoint write it: they differ in what a paragraph says about itself.
 pub(super) trait Text {
@@ -21,6 +22,8 @@ fn gone(name: &str) -> bool {
 pub(super) struct Said {
     right: bool,
     span: usize,
+    /// A recorded change took it away.
+    gone: bool,
 }
 
 /// Paragraphs and tables in the element just opened, whatever they are wrapped in.
@@ -28,6 +31,7 @@ pub(super) fn blocks(by: &mut impl Text, x: &mut Xml, out: &mut Vec<Piece>, tabl
     let (d, mut said) = (x.depth(), Said::default());
     while let Some(e) = x.within(d) {
         match e {
+            Event::Open("cellDel") => said.gone = true,
             Event::Open(n) if gone(n) => x.skip(),
             Event::Open("p") => {
                 by.stop().took((deep == 0) as usize, 0);
@@ -44,18 +48,29 @@ pub(super) fn blocks(by: &mut impl Text, x: &mut Xml, out: &mut Vec<Piece>, tabl
 pub(super) fn table(by: &mut impl Text, x: &mut Xml, out: &mut Vec<Piece>, tables: &mut Vec<Table>, deep: usize) {
     let mut g = Grid::default();
     let mut row = Cells::default();
-    let mut head = false;
+    let (mut head, mut lost) = (false, false);
     let d = x.depth();
     while let Some(e) = x.within(d) {
         match e {
+            // Said of the row, in front of its cells.
+            Event::Open("del" | "moveFrom") => {
+                (lost, row) = (true, Cells::default());
+                x.skip();
+            }
+            Event::Open("tc") if lost => x.skip(),
             Event::Open(n) if gone(n) => x.skip(),
             // PowerPoint's; Word says it in the row.
-            Event::Open("tblPr") => head = x.attr("firstRow").is_some() && x.on("firstRow"),
+            Event::Open("tblPr") => {
+                head = x.attr("firstRow").is_some() && x.on("firstRow");
+                g.rtl = x.attr("rtl").is_some() && x.on("rtl");
+            }
+            Event::Open("bidiVisual") => g.rtl = x.on("val"),
             Event::Open("gridCol") if g.widths.len() < COLUMNS => g.widths.push(x.num("w").unwrap_or(0.0)),
             Event::Open("tr") => {
                 by.stop().took(1, 0);
                 g.rows.extend((!row.cells.is_empty()).then(|| std::mem::take(&mut row)));
                 row.head = head && g.rows.is_empty();
+                lost = false;
             }
             Event::Open("tblHeader") => row.head = x.on("val"),
             Event::Open("gridBefore") => row.blank(x.num("val").unwrap_or(0)),
@@ -69,6 +84,9 @@ pub(super) fn table(by: &mut impl Text, x: &mut Xml, out: &mut Vec<Piece>, table
                 let span: usize = x.num("gridSpan").unwrap_or(1);
                 let mut cell = Vec::new();
                 let said = blocks(by, x, &mut cell, tables, deep + 1);
+                if said.gone {
+                    continue;
+                }
                 row.push(cell, span.max(said.span).saturating_sub(1), said.right);
                 row.blank(said.span.saturating_sub(1));
             }
@@ -95,6 +113,9 @@ struct Has {
     list: Option<String>,
     level: Option<usize>,
     right: bool,
+    rtl: Option<bool>,
+    /// Its end is not shown: deleted, or hidden.
+    gone: Option<bool>,
     run: Run,
 }
 
@@ -104,7 +125,7 @@ struct Run {
     style: Option<String>,
     bold: Option<bool>,
     italic: Option<bool>,
-    hidden: bool,
+    hidden: Option<bool>,
     font: String,
 }
 
@@ -116,7 +137,7 @@ fn run(x: &mut Xml) -> Run {
             Event::Open("rStyle") => r.style = x.attr("val"),
             Event::Open("b") => r.bold = Some(x.on("val")),
             Event::Open("i") => r.italic = Some(x.on("val")),
-            Event::Open("vanish") => r.hidden = x.on("val"),
+            Event::Open("vanish") => r.hidden = Some(x.on("val")),
             Event::Open("rFonts") => r.font = x.attr("ascii").or_else(|| x.attr("hAnsi")).unwrap_or_default(),
             _ => {}
         }
@@ -129,11 +150,24 @@ fn properties(x: &mut Xml, has: &mut Has) {
     while let Some(e) = x.within(d) {
         match e {
             // The look of the sign at its end, not of its letters.
-            Event::Open(n) if gone(n) || n == "rPr" => x.skip(),
+            Event::Open("rPr") => {
+                let d = x.depth();
+                while let Some(e) = x.within(d) {
+                    match e {
+                        Event::Open("del" | "moveFrom") => has.gone = Some(true),
+                        Event::Open("vanish") => has.gone = has.gone.or(Some(x.on("val"))),
+                        Event::Open(n) if gone(n) => x.skip(),
+                        _ => {}
+                    }
+                }
+            }
+            Event::Open(n) if gone(n) => x.skip(),
             Event::Open("pStyle") => has.style = x.attr("val"),
             Event::Open("outlineLvl") => has.outline = x.num("val"),
             Event::Open("numId") => has.list = x.attr("val"),
             Event::Open("ilvl") => has.level = x.num("val"),
+            Event::Open("bidi") => has.rtl = Some(x.on("val")),
+            // (Of a text read from the right it is the left side.)
             Event::Open("jc") => has.right = matches!(x.attr("val").as_deref(), Some("right" | "end")),
             _ => {}
         }
@@ -144,7 +178,8 @@ fn properties(x: &mut Xml, has: &mut Has) {
 struct List {
     /// The numbers go on through all lists made after one pattern.
     pattern: String,
-    levels: Vec<Level>,
+    /// Shared with its pattern: a file may have a hundred thousand lists after one.
+    levels: Vec<Rc<Level>>,
     /// Levels that begin anew with this list.
     anew: Vec<usize>,
 }
@@ -207,7 +242,7 @@ impl Word<'_> {
     fn read_lists(&mut self, text: &str) {
         #[derive(Default)]
         struct Pattern {
-            levels: Vec<Level>,
+            levels: Vec<Rc<Level>>,
             /// A list style: the pattern that is it, and those that only name it.
             is: Option<String>,
             like: Option<String>,
@@ -234,7 +269,7 @@ impl Word<'_> {
                     Event::Open("lvlOverride") => at = x.num::<usize>("ilvl").unwrap_or(0),
                     Event::Open("startOverride") => {
                         if let Some(v) = l.levels.get_mut(at) {
-                            v.start = x.num("val").unwrap_or(1);
+                            Rc::make_mut(v).start = x.num("val").unwrap_or(1);
                             l.anew.push(at);
                         }
                     }
@@ -242,9 +277,9 @@ impl Word<'_> {
                         let k = x.num::<usize>("ilvl").unwrap_or(0).min(8);
                         let levels = if what == "num" { &mut l.levels } else { &mut p.levels };
                         if levels.len() <= k {
-                            levels.resize(k + 1, Level::default());
+                            levels.resize(k + 1, Rc::default());
                         }
-                        levels[k] = level(&mut x);
+                        levels[k] = Rc::new(level(&mut x));
                     }
                     _ => {}
                 }
@@ -262,10 +297,10 @@ impl Word<'_> {
         std::iter::successors(id.and_then(|i| self.styles.get_key_value(i)), |s| self.styles.get_key_value(s.1.based.as_ref()?)).take(20)
     }
 
-    /// Bold and italic by a style.
-    fn dress(&self, style: Option<&String>) -> (bool, bool) {
+    /// Bold, italic and hidden by a style.
+    fn dress(&self, style: Option<&String>) -> (bool, bool, bool) {
         let by = |f: fn(&Run) -> Option<bool>| self.chain(style).find_map(|s| f(&s.1.has.run)).unwrap_or(false);
-        (by(|r| r.bold), by(|r| r.italic))
+        (by(|r| r.bold), by(|r| r.italic), by(|r| r.hidden))
     }
 
     /// The depth of a heading, from 1. By the name of the style: its id is in the language of the
@@ -303,9 +338,9 @@ fn level(x: &mut Xml) -> Level {
     while let Some(e) = x.within(d) {
         match e {
             Event::Open("start") => l.start = x.num("val").unwrap_or(0),
-            Event::Open("numFmt") => l.format = x.attr("val").unwrap_or_default(),
-            Event::Open("lvlText") => l.text = x.attr("val").unwrap_or_default(),
-            Event::Open("pStyle") => l.style = x.attr("val"),
+            Event::Open("numFmt") => l.format = short(x.attr("val").unwrap_or_default()),
+            Event::Open("lvlText") => l.text = short(x.attr("val").unwrap_or_default()),
+            Event::Open("pStyle") => l.style = x.attr("val").map(short),
             Event::Open("isLgl") => l.plain = x.on("val"),
             Event::Open("lvlPicBulletId") => picture = true,
             Event::Open("rPr") => font = run(x).font,
@@ -332,6 +367,7 @@ impl Text for Word<'_> {
         let d = x.depth();
         let (mut has, mut r, mut line) = (Has::default(), Run::default(), Line::default());
         let mut by = self.dress(self.usual.as_ref());
+        let mut look = by;
         // Frames with text of their own, which stand somewhere beside the paragraph.
         let mut frames = Vec::new();
         while let Some(e) = x.within(d) {
@@ -340,20 +376,22 @@ impl Text for Word<'_> {
                 Event::Open("pPr") => {
                     properties(x, &mut has);
                     by = self.dress(has.style.as_ref().or(self.usual.as_ref()));
+                    look = by;
                 }
-                Event::Open("r") => r = Run::default(),
-                Event::Open("rPr") => r = run(x),
-                Event::Open("txbxContent") if deep < DEEP => _ = blocks(self, x, &mut frames, tables, deep + 1),
-                _ if r.hidden => {}
-                Event::Open("t") => {
-                    let own = r.style.as_ref().map_or((false, false), |s| self.dress(Some(s)));
+                Event::Open("r") => (r, look) = (Run::default(), by),
+                Event::Open("rPr") => {
+                    r = run(x);
+                    let own = r.style.as_ref().map_or((false, false, false), |s| self.dress(Some(s)));
                     // Bold letters in a bold paragraph stand out by being light.
-                    let (bold, italic) = (r.bold.unwrap_or(by.0 ^ own.0), r.italic.unwrap_or(by.1 ^ own.1));
+                    look = (r.bold.unwrap_or(by.0 ^ own.0), r.italic.unwrap_or(by.1 ^ own.1), r.hidden.unwrap_or(by.2 ^ own.2));
+                }
+                Event::Open("txbxContent") if deep < DEEP => _ = blocks(self, x, &mut frames, tables, deep + 1),
+                _ if look.2 => {}
+                Event::Open("t") => {
                     let d = x.depth();
                     while let Some(e) = x.within(d) {
                         if let Event::Text(t) = e {
-                            self.stop.took(0, t.len());
-                            line.push(&symbols(&t, &r.font), bold, italic);
+                            line.push(&symbols(&t, &r.font), look.0, look.1);
                         }
                     }
                 }
@@ -369,10 +407,17 @@ impl Text for Word<'_> {
                 _ => {}
             }
         }
+        self.stop.took(0, line.text.len());
+        // Nothing of it is shown, so it takes no number either.
+        if line.text.trim().is_empty() && has.gone.unwrap_or(by.2) {
+            out.append(&mut frames);
+            return has.right;
+        }
         let style = has.style.clone().or_else(|| self.usual.clone());
         let head = self.heading(&has, style.as_ref()).filter(|_| !line.text.trim().is_empty());
         let (mark, level) = self.item(&has, style.as_ref()).unwrap_or_default();
-        put(out, line.para(head, mark, if head.is_some() { 0 } else { level }));
+        let rtl = has.rtl.or_else(|| self.chain(style.as_ref()).find_map(|s| s.1.has.rtl));
+        put(out, Para { rtl, ..line.para(head, mark, if head.is_some() { 0 } else { level }) });
         out.append(&mut frames);
         has.right
     }

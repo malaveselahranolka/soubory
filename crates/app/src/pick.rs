@@ -715,6 +715,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Another program waits for a file: Enter in Quick Look gives it the one shown and starts none.
+    #[test]
+    fn quick_look_picks_too() {
+        let d = crate::links::tests::Dir::new("ql-pick");
+        std::fs::create_dir_all(d.0.join("složka")).unwrap();
+        std::fs::write(d.0.join("a.txt"), "x").unwrap();
+        let mut app = App::new(Loc::Folder(d.0.clone()));
+        app.offscreen = true;
+        app.pick = Some(Picker::offline(Default::default()));
+        app.reload(None);
+        // What Enter started, and whether something was picked in the folder.
+        let mut enter = |row: usize, name: &str| {
+            app.tab_mut().sel.select_only(row);
+            crate::quicklook::open_shown(Some(&mut app), HWND::default(), &d.0.join(name));
+            let log = std::fs::read_to_string(std::env::temp_dir().join(r"fm-test-log\fm.log")).unwrap_or_default();
+            let all = log.lines().filter_map(|l| l.split_once(" open: ")).filter_map(|l| std::path::Path::new(l.1).strip_prefix(&d.0).ok().map(PathBuf::from)).collect::<Vec<_>>();
+            (all, LAST.lock().unwrap().as_ref() == Some(&d.0), app.tab().loc == Loc::Folder(d.0.join("složka")))
+        };
+        // The list went on below Quick Look: what it shows is no row any more.
+        assert_eq!(enter(1, "b.txt"), (vec![], false, false));
+        assert_eq!(enter(1, "a.txt"), (vec![], true, false));
+        assert_eq!(enter(0, "složka"), (vec![], true, true));
+    }
+
     #[test]
     fn picker_window_lists_and_selects_as_asked() {
         let dir = std::env::temp_dir().join(format!("fm-pick-app-{}", std::process::id()));

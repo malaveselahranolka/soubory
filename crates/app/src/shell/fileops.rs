@@ -7,7 +7,7 @@ use crate::undo::{After, run, run_plan, run_quick};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub fn nothing_after() -> After {
@@ -112,12 +112,15 @@ fn new_name(p: &Path, name: &OsStr, more: &str, taken: &mut HashSet<String>) -> 
     new
 }
 
-/// A pane of the window may show the new items: selects them there, unless they took so long that
-/// the user is doing something else.
+/// What an operation made or brought back is selected when it was done by then. Later the user is
+/// doing something else, and the next key is meant for that.
+pub const SOON: Duration = Duration::from_secs(if cfg!(test) { 120 } else { 5 });
+
+/// A pane of the window may show the new items: selects them there, unless they took too long.
 pub fn select_made(dir: PathBuf, since: Instant) -> impl FnOnce(Option<&mut App>, &Report) + Send {
     move |app, r| {
         let Some(app) = app else { return };
-        if crate::panes::with_folder(app, Some(&dir)).is_some() && !r.made.is_empty() && since.elapsed().as_secs() < 5 && !app.busy() {
+        if crate::panes::with_folder(app, Some(&dir)).is_some() && !r.made.is_empty() && since.elapsed() < SOON && !app.busy() {
             show(app, r.made.clone(), false);
         }
     }
@@ -237,34 +240,44 @@ fn free(dir: &Path, name: &str, tried: &HashSet<PathBuf>) -> PathBuf {
 /// (as in `make_links`).
 #[cfg_attr(not(test), expect(dead_code, reason = "the first to make files are the quick actions"))]
 pub fn put_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-    use std::io::{Error, ErrorKind, Write};
-    let mut tries = 0;
-    let (tmp, mut f) = loop {
-        let p = aside(dir, name);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(f) => break (p, f),
-            // Another one took the name in between.
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && tries < 100 => tries += 1,
-            Err(e) => return Err(e),
-        }
-    };
+    use std::io::Write;
+    let (tmp, mut f) = open_aside(dir, name)?;
     let written = f.write_all(bytes).and_then(|_| f.sync_all());
     drop(f);
-    let mut tried = HashSet::new();
-    let placed = written.and_then(|_| loop {
-        let new = free(dir, name, &tried);
-        match rename_raw(&tmp, &new).map_err(|hr| Error::from_raw_os_error(hr.0 & 0xFFFF)) {
-            Ok(()) => break Ok(new),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && tried.len() < 100 => {
-                tried.insert(new);
-            }
-            Err(e) => break Err(e),
-        }
-    });
+    let placed = written.and_then(|_| settle(&tmp, dir, name));
     if placed.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     placed
+}
+
+/// `put_new` for a file that is written piece by piece: first a new one that lies [`aside`]...
+pub fn open_aside(dir: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut tries = 0;
+    loop {
+        let p = aside(dir, name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(f) => return Ok((p, f)),
+            // Another one took the name in between.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 100 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// ... and once it is whole and closed, its name or the next free one.
+pub fn settle(tmp: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let mut tried = HashSet::new();
+    loop {
+        let new = free(dir, name, &tried);
+        match rename_raw(tmp, &new).map_err(|hr| std::io::Error::from_raw_os_error(hr.0 & 0xFFFF)) {
+            Ok(()) => return Ok(new),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried.len() < 100 => {
+                tried.insert(new);
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Renames on a worker thread. Without the rights for it, or while another program has the item

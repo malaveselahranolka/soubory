@@ -31,9 +31,6 @@ use windows::core::{HRESULT, PCWSTR, Ref, implement};
 /// Kind and payload.
 pub type Frame = (u8, Vec<u8>);
 
-/// A longer frame is none: the child is broken, or somebody else speaks through it.
-const FRAME_MAX: u32 = 256 << 20;
-
 // ---- fm's side ------------------------------------------------------------------------------------
 
 pub struct Child {
@@ -69,16 +66,24 @@ pub fn quiet(exe: &str) -> Command {
 }
 
 impl Child {
-    /// `memory`: bytes the child may use.
-    pub fn start(switch: &str, memory: Option<usize>) -> io::Result<Child> {
+    /// `memory`: bytes the child may use. `longest`: bytes of its longest answer. A longer one is none:
+    /// the child is broken or somebody else speaks through it, and what it says is kept in fm.
+    pub fn start(switch: &str, memory: Option<usize>, longest: u32) -> io::Result<Child> {
         // Cargo sets it for tests/helper.rs, whose own program is no fm.
-        Child::start_exe(&option_env!("CARGO_BIN_EXE_fm").map_or_else(std::env::current_exe, |p| Ok(p.into()))?, switch, memory)
+        Child::start_exe(&option_env!("CARGO_BIN_EXE_fm").map_or_else(std::env::current_exe, |p| Ok(p.into()))?, switch, memory, longest)
     }
 
     /// `start` with the program named: unit tests are no fm either and take the one built for the
     /// tests in tests/ ([`fm_beside_tests`]).
-    pub fn start_exe(exe: &Path, switch: &str, memory: Option<usize>) -> io::Result<Child> {
-        let mut child = Command::new(exe).arg(switch).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn()?;
+    pub fn start_exe(exe: &Path, switch: &str, memory: Option<usize>, longest: u32) -> io::Result<Child> {
+        let mut c = Command::new(exe);
+        c.arg(switch).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0);
+        // Not in the folder fm was started in: while a process runs in one, it cannot be renamed and
+        // its drive cannot be removed.
+        if let Some(sys) = std::env::var_os("SystemRoot") {
+            c.current_dir(Path::new(&sys).join("System32"));
+        }
+        let mut child = c.spawn()?;
         let (input, mut out) = (child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?, child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?);
         let process = OwnedHandle::from(child);
         let proc = Arc::new(Proc { _job: job(&process, memory), process, state: Default::default() });
@@ -87,7 +92,7 @@ impl Child {
         std::thread::spawn({
             let proc = proc.clone();
             move || {
-                while let Ok(f) = read_frame(&mut out) {
+                while let Ok(f) = read_frame(&mut out, longest) {
                     if tx.send(f).is_err() {
                         break;
                     }
@@ -122,11 +127,17 @@ impl Child {
 
     fn answer(&mut self, line: &str, limit: Duration, wanted: impl Fn() -> bool) -> Option<Frame> {
         self.say(line).ok()?;
-        let start = Instant::now();
+        let mut start = Instant::now();
+        // `wanted` may wait inside while the user has the work paused: that is not the child's time.
+        let mut go_on = || {
+            let (asked, go) = (Instant::now(), wanted());
+            start += asked.elapsed();
+            go && start.elapsed() < limit
+        };
         let frame = loop {
             match self.frames.recv_timeout(Duration::from_millis(50)) {
                 Ok(f) => break f,
-                Err(mpsc::RecvTimeoutError::Timeout) if wanted() && start.elapsed() < limit => {}
+                Err(mpsc::RecvTimeoutError::Timeout) if go_on() => {}
                 Err(_) => return None,
             }
         };
@@ -146,6 +157,11 @@ impl Child {
     /// to 15 s on a busy machine; the thread that reads its frames ends with it.
     pub fn end(&self) {
         self.proc.end();
+    }
+
+    /// Known without asking it: its output ends with it.
+    pub fn ended(&self) -> bool {
+        self.proc.state().ended
     }
 
     pub fn id(&self) -> u32 {
@@ -174,27 +190,9 @@ impl Child {
         }
     }
 
-    /// Lends the file for reading if it still has the size and date fm knows. Never fetches one
-    /// that is only online. The caller has asked `fsys::hung`.
+    /// Lends the file for reading if it still has the size and date fm knows.
     pub fn lend(&self, path: &Path, size: u64, modified: u64) -> Result<Lent, Refused> {
-        let online = |attrs| fm_fs::attrs::is_cloud_placeholder(attrs);
-        let now = std::fs::symlink_metadata(path)?;
-        if online(now.file_attributes()) {
-            return Err(Refused::Online);
-        }
-        // Overlapped: closing any other handle waits for the read under way, on a drive that does
-        // not answer for ever.
-        let f = File::options().read(true).custom_flags(FILE_FLAG_OVERLAPPED.0).open(path)?;
-        let open = f.metadata()?;
-        if online(open.file_attributes()) {
-            return Err(Refused::Online);
-        }
-        // Lists show the size and date of a link itself.
-        let known = if now.file_type().is_symlink() { &now } else { &open };
-        if (known.file_size(), known.last_write_time()) != (size, modified) {
-            return Err(Refused::Changed);
-        }
-        self.lend_open(f).ok_or(Refused::Ended)
+        self.lend_open(open(path, Some((size, modified)))?).ok_or(Refused::Ended)
     }
 
     /// Lends an open file; fm's own handle is closed. None: the child has ended.
@@ -214,6 +212,42 @@ impl Drop for Child {
     fn drop(&mut self) {
         self.end();
     }
+}
+
+/// `FM_FAKE_HANG_READ=<part of a path>`: the drive of such files lists its folders, but opens none of
+/// them for 20 s. With `FM_FAKE_STUCK` it stopped only when the process already read one.
+#[cfg(debug_assertions)]
+pub fn maybe_fake_hang(p: &Path) {
+    if std::env::var("FM_FAKE_HANG_READ").is_ok_and(|v| !v.is_empty() && p.to_string_lossy().contains(&v)) {
+        std::thread::sleep(Duration::from_secs(20));
+    }
+}
+
+/// Opens a file to lend it ([`Child::lend_open`]), if it still has the size and date that fm knows,
+/// if it knows any. Never fetches one that is only online. The caller has asked `fsys::hung`.
+pub fn open(path: &Path, known: Option<(u64, u64)>) -> Result<File, Refused> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("FM_FAKE_STUCK").is_none() {
+        maybe_fake_hang(path);
+    }
+    let online = |attrs| fm_fs::attrs::is_cloud_placeholder(attrs);
+    let now = std::fs::symlink_metadata(path)?;
+    if online(now.file_attributes()) {
+        return Err(Refused::Online);
+    }
+    // Overlapped: closing any other handle waits for the read under way, on a drive that does
+    // not answer for ever.
+    let f = File::options().read(true).custom_flags(FILE_FLAG_OVERLAPPED.0).open(path)?;
+    let open = f.metadata()?;
+    if online(open.file_attributes()) {
+        return Err(Refused::Online);
+    }
+    // Lists show the size and date of a link itself.
+    let is = if now.file_type().is_symlink() { &now } else { &open };
+    if known.is_some_and(|k| k != (is.file_size(), is.last_write_time())) {
+        return Err(Refused::Changed);
+    }
+    Ok(f)
 }
 
 /// The fm.exe that Cargo builds before it runs all the tests, above the folder of a unit test's program.
@@ -320,11 +354,11 @@ fn job(process: &OwnedHandle, memory: Option<usize>) -> Option<OwnedHandle> {
     }
 }
 
-fn read_frame(from: &mut impl Read) -> io::Result<Frame> {
+fn read_frame(from: &mut impl Read, longest: u32) -> io::Result<Frame> {
     let mut head = [0; 5];
     from.read_exact(&mut head)?;
     let n = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-    if n > FRAME_MAX {
+    if n > longest {
         return Err(io::ErrorKind::InvalidData.into());
     }
     // Memory for what really comes, not for what was promised.
@@ -412,7 +446,7 @@ impl Borrowed {
     /// `handle` from the request ([`Lent::handle`]).
     pub fn lend(&self, handle: usize) -> io::Result<InUse> {
         let f = ManuallyDrop::new(unsafe { File::from_raw_handle(handle as *mut _) });
-        let size = f.metadata()?.file_size();
+        let size = f.metadata().inspect_err(|e| self.0.lock().unwrap().failed = e.raw_os_error())?.file_size();
         *self.0.lock().unwrap() = Cache { file: Some(f), size, ..Default::default() };
         Ok(InUse(self.clone()))
     }
@@ -609,6 +643,7 @@ pub fn dev_child() -> i32 {
                 let _ = send(1, b"first");
                 "second".into()
             }
+            "frame" => "a".repeat(n()),
             "long" => {
                 let _ = OUT.get().unwrap().lock().unwrap().write_all(&[0xFF; 5]);
                 return None;
@@ -618,6 +653,7 @@ pub fn dev_child() -> i32 {
                 let _ = OUT.get().unwrap().lock().unwrap().write_all(&[9, 0, 0, 0, 1, 7]);
                 std::process::exit(0);
             }
+            "folder" => format!("{}", std::env::current_dir().unwrap().display()),
             "print" => {
                 println!("a library that prints");
                 "printed".into()
@@ -629,7 +665,7 @@ pub fn dev_child() -> i32 {
             "process" => format!("{}", Command::new(std::env::current_exe().unwrap()).arg("--dev-helper").stdin(Stdio::null()).spawn().is_ok()),
             // A child of its own, which hangs. Answers with its process id.
             "child" => {
-                let mut c = Child::start("--dev-helper", None).unwrap();
+                let mut c = Child::start("--dev-helper", None, 0).unwrap();
                 c.say("hang").unwrap();
                 let id = c.id();
                 kept = Some(c);

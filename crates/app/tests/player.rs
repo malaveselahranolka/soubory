@@ -14,7 +14,12 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Receiver;
+use std::os::windows::io::AsRawHandle;
 use std::time::Duration;
+use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::Storage::FileSystem::LockFile;
 
 /// For what must come: this machine may be busy with other work for minutes.
 const LONG: Duration = Duration::from_secs(300);
@@ -53,7 +58,7 @@ impl Play {
         Play::with(p, &[])
     }
     fn with(p: &Path, fakes: &[&str]) -> Play {
-        let mut c = Child::start("--play", None).unwrap();
+        let mut c = Child::start("--play", None, 4096).unwrap();
         let said = c.frames();
         let m = std::fs::metadata(p).unwrap();
         let lent = c.lend(p, m.file_size(), m.last_write_time()).unwrap();
@@ -204,6 +209,51 @@ fn a_sound_plays_pauses_moves_and_ends() {
     assert!(p.seconds(TIME) < 1.4);
 }
 
+/// fm waits for an answer to each, also where nothing changes at once.
+/// Its length is known, so the position can be dragged, and it has only been told to play.
+#[test]
+fn a_drag_before_it_plays_lets_it_play() {
+    let d = Dir::new("early");
+    let mut p = Play::open(&d.file("ticho.wav", &wav(PCM, 30)));
+    p.meta();
+    p.say("play");
+    p.say("seek 1 0");
+    p.seconds(SOUGHT);
+    p.say("seek 2 1");
+    p.state(1);
+    // Paused meanwhile, it stays so.
+    p.say("seek 3 0");
+    p.say("pause");
+    p.state(0);
+    p.say("seek 4 1");
+    while p.seconds(SOUGHT) < 3.9 {}
+    p.say("play");
+    p.state(1);
+}
+
+#[test]
+fn play_and_pause_are_always_answered() {
+    let d = Dir::new("answers");
+    let mut p = Play::open(&d.file("ticho.wav", &wav(PCM, 30)));
+    p.meta();
+    p.say("pause");
+    p.state(0);
+    p.say("play");
+    p.state(1);
+    // While the position is dragged; it goes on so when that is let go.
+    p.say("seek 5 0");
+    p.seconds(SOUGHT);
+    for (line, s) in [("pause", 0), ("play", 1), ("pause", 0)] {
+        p.say(line);
+        p.state(s);
+    }
+    p.say("seek 6 1");
+    p.seconds(SOUGHT);
+    p.say("play");
+    p.state(1);
+    while p.seconds(TIME) < 6.5 {}
+}
+
 #[test]
 fn a_video_has_a_surface_and_a_first_picture() {
     let d = Dir::new("video");
@@ -276,6 +326,78 @@ fn a_video_plays_without_a_device_for_sound() {
     p.say("play");
     assert_eq!(p.problem().0, Problem::NoDevice);
     p.state(2);
+}
+
+/// Headphones that are pulled out while it plays, a driver of the screen that starts anew (the
+/// process is told of it here).
+#[test]
+fn a_video_plays_on_when_a_device_goes() {
+    let d = Dir::new("unplugged");
+    let video = d.file("obraz.avi", &avi(RAW, PCM, 4));
+    let gone = |code: windows::core::HRESULT| format!("fail {}", code.0 as u32);
+    for (code, says) in [(MF_E_NO_AUDIO_PLAYBACK_DEVICE, Some(Problem::NoDevice)), (MF_E_AUDIO_PLAYBACK_DEVICE_IN_USE, Some(Problem::Silent)), (DXGI_ERROR_DEVICE_REMOVED, None)] {
+        let mut p = Play::open(&video);
+        p.next(SURFACE);
+        p.say("size 400 300");
+        p.say("play");
+        while p.seconds(TIME) < 1.0 {}
+        p.say(&gone(code));
+        // The new engine draws on a surface of its own, and goes on from there.
+        p.next(SURFACE);
+        if let Some(says) = says {
+            assert_eq!(p.problem().0, says);
+        }
+        assert!(p.seconds(SOUGHT) >= 1.0);
+        assert!(p.seconds(TIME) >= 1.0);
+        p.state(2);
+    }
+    // Paused it stays paused, at its place.
+    let mut p = Play::open(&video);
+    p.say("play");
+    while p.seconds(TIME) < 1.0 {}
+    p.say("pause");
+    p.state(0);
+    p.say(&gone(MF_E_NO_AUDIO_PLAYBACK_DEVICE));
+    p.next(SURFACE);
+    p.problem();
+    assert!(p.seconds(SOUGHT) >= 1.0);
+    while let Ok((k, _)) = p.said.recv_timeout(Duration::from_secs(1)) {
+        assert!(k != TIME && k != STATE);
+    }
+    p.say("play");
+    p.state(2);
+    // A sound has nothing left.
+    let sound = d.file("ticho.wav", &wav(PCM, 4));
+    for (code, says) in [(MF_E_NO_AUDIO_PLAYBACK_DEVICE, Problem::NoDevice), (MF_E_AUDIO_PLAYBACK_DEVICE_INVALIDATED, Problem::Silent)] {
+        let mut p = Play::open(&sound);
+        p.say("play");
+        p.state(1);
+        p.say(&gone(code));
+        assert_eq!(p.problem().0, says);
+    }
+}
+
+/// Another program has this part of the file to itself: reading it fails, and the file is sound.
+fn locked(p: &Path, from: u32, size: u32) -> std::fs::File {
+    let f = std::fs::File::options().read(true).write(true).open(p).unwrap();
+    unsafe { LockFile(HANDLE(f.as_raw_handle()), from, 0, size, 0).unwrap() };
+    f
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_not_called_damaged() {
+    let d = Dir::new("unread");
+    let sound = d.file("ticho.wav", &wav(PCM, 60));
+    // Its first bytes; its middle, which comes to be read while it plays.
+    for from in [0, 400_000] {
+        let _held = locked(&sound, from, 100);
+        let mut p = Play::open(&sound);
+        p.say("play");
+        assert_eq!(p.problem(), (Problem::Unread, ERROR_LOCK_VIOLATION.0.to_string()), "{from}");
+    }
+    let mut p = Play::open(&sound);
+    p.say("play");
+    p.state(1);
 }
 
 #[test]

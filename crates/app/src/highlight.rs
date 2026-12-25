@@ -4,7 +4,7 @@
 //!
 //! A string that has no end is one until its line ends, so a mistake (or a language the table does
 //! not know quite) costs one line and not the rest of the file.
-use crate::flow::{Look, Para, Piece, Style, blocks};
+use crate::flow::{Look, Para, Piece, Style, WHOLE, blocks};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -27,14 +27,20 @@ pub fn pieces(look: Look, lang: &str, text: &str) -> Vec<Piece> {
     cut(Para { spans: spans(lang, text), ..Para::new(look, text) })
 }
 
-/// A paragraph of any length as pieces of a good one. The mark stands at the first.
+/// A paragraph of any length as pieces of a good one, cut at line ends or between words. The mark
+/// stands at the first.
 pub fn cut(mut p: Para) -> Vec<Piece> {
+    if !matches!(p.look, Look::Mono | Look::Code) {
+        p.text = at_words(p.text);
+    }
     p.spans.sort_by_key(|s| s.0.start);
     let ranges = blocks(&p.text);
     if ranges.len() < 2 {
         return vec![Piece::Text(p)];
     }
-    let mut out: Vec<Para> = ranges.iter().map(|r| Para { level: p.level, quote: p.quote, ..Para::new(p.look, &p.text[r.clone()]) }).collect();
+    // A piece may begin with a word of the other direction.
+    let rtl = Some(p.from_right());
+    let mut out: Vec<Para> = ranges.iter().map(|r| Para { level: p.level, quote: p.quote, rtl, ..Para::new(p.look, &p.text[r.clone()]) }).collect();
     out[0].mark = p.mark;
     let mut k = 0;
     for (s, style) in p.spans {
@@ -50,6 +56,23 @@ pub fn cut(mut p: Para) -> Vec<Piece> {
         }
     }
     out.into_iter().map(Piece::Text).collect()
+}
+
+/// Line ends for [`blocks`] in place of some spaces.
+fn at_words(text: String) -> String {
+    const PART: usize = WHOLE / 2;
+    let mut b = text.into_bytes();
+    let mut from = 0;
+    while b.len() - from > PART {
+        match b[from..from + PART].iter().rposition(|&c| c == b' ') {
+            Some(n) => {
+                b[from + n] = b'\n';
+                from += n + 1;
+            }
+            None => from += PART,
+        }
+    }
+    String::from_utf8(b).unwrap_or_default()
 }
 
 /// The coloured parts of `text`, in order and apart from one another.
@@ -673,6 +696,20 @@ mod tests {
     #[track_caller]
     fn is(lang: &str, text: &str, want: &[(&str, Class)]) {
         assert_eq!(parts(lang, text), want, "{lang}: {text}");
+    }
+
+    /// A paragraph goes on from the side it began at, also where a piece begins with a word of the
+    /// other direction.
+    #[test]
+    fn all_pieces_of_a_paragraph_are_read_the_same_way() {
+        let from_right = |text: &str, rtl| {
+            let all: Vec<bool> = cut(Para { rtl, ..Para::new(Look::H1, text) }).iter().map(|p| if let Piece::Text(p) = p { p.from_right() } else { panic!("{p:?}") }).collect();
+            assert!(all.len() > 2 && all.iter().all(|r| *r == all[0]), "{all:?}");
+            all[0]
+        };
+        let (hebrew, czech) = ("שלום ".to_string() + &"Praha 12. ".repeat(WHOLE / 4), "Slovo ".to_string() + &"שלום ".repeat(WHOLE / 4));
+        assert!(from_right(&hebrew, None) && from_right(&czech, Some(true)));
+        assert!(!from_right(&czech, None) && !from_right(&hebrew, Some(false)));
     }
 
     #[test]

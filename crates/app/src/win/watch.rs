@@ -70,9 +70,9 @@ pub fn stop_watch(hwnd: HWND) {
     });
 }
 
-/// Stops every watch on the drive `root` ("E:\"), in all windows.
+/// Stops every watch on the drive `root` ("E:\"), in all windows, also of a folder behind a link.
 pub fn stop_on(root: &str) -> Vec<std::thread::JoinHandle<()>> {
-    take(|_, w| crate::fsys::root_key(&w.dir).as_deref() == Some(root)).into_iter().filter_map(stop).collect()
+    take(|_, w| crate::links::on(&w.dir, root)).into_iter().filter_map(stop).collect()
 }
 
 fn take(mut which: impl FnMut(isize, &Watch) -> bool) -> Vec<Watch> {
@@ -314,6 +314,19 @@ pub fn arm_waiting(app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The handle of such a watch is on the drive the link leads to.
+    #[test]
+    fn a_watch_behind_a_link_ends_with_its_drive() {
+        let (d, link) = crate::links::tests::elsewhere("watch");
+        let dirs = [link.join("a"), PathBuf::from(r"N:\b"), d.0.clone()];
+        for dir in &dirs {
+            let stop = Arc::new(StopEvent(unsafe { CreateEventW(None, true, false, None) }.unwrap()));
+            WATCHES.with(|v| v.borrow_mut().push((7, Watch { stop, thread: Some(std::thread::spawn(|| ())), shell: 0, place: None, id: 0, dir: dir.clone(), armed: Armed::done() })));
+        }
+        assert_eq!((stop_on(r"N:\").len(), stop_on(r"M:\").len()), (2, 0));
+        assert_eq!(take(|h, _| h == 7).iter().map(|w| w.dir.clone()).collect::<Vec<_>>(), [d.0.clone()]);
+    }
 
     /// Every folder on screen is watched once, and a change reaches each pane that shows it.
     #[test]

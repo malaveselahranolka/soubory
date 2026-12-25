@@ -8,8 +8,8 @@
 //!
 //! "Vysunout" leaves the drive first, asks Windows off the UI thread and says how it went.
 use crate::app::App;
-use crate::fsys;
 use crate::win::{WM_APP_DRIVES, hub};
+use crate::{fsys, links};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -91,9 +91,9 @@ fn post<T>(what: usize, v: T) {
     }
 }
 
-/// The folder's drive was let go of just now: no watch on it.
+/// The folder's drive, its own or the one a link leads to, was let go of just now: no watch on it.
 pub fn away(dir: &Path) -> bool {
-    AWAY.with(|a| !a.borrow().is_empty() && fsys::root_key(dir).is_some_and(|k| a.borrow().iter().any(|x| x.0 == k)))
+    AWAY.with(|a| a.borrow().iter().any(|x| links::on(dir, &x.0)))
 }
 
 /// Drives that can be ejected are registered, those that left are forgotten. At the start and
@@ -217,7 +217,7 @@ fn let_go(root: &str) -> impl FnOnce() + Send + 'static {
     crate::quicklook::close_on(root);
     crate::win::for_each_app(|a| a.pane.leave(root));
     crate::search::stop_walks_on(root);
-    if std::env::current_dir().is_ok_and(|d| fsys::root_key(&d).as_deref() == Some(root))
+    if std::env::current_dir().is_ok_and(|d| links::on(&d, root))
         && let Some(sys) = std::env::var_os("SystemRoot")
     {
         let _ = std::env::set_current_dir(sys);
@@ -254,7 +254,7 @@ fn take_back(root: &str) {
     std::thread::spawn(move || drop(old));
     crate::win::for_each_app(|a| {
         crate::panes::each_shown(a, |a| {
-            if a.tab().loc.dir_shown().and_then(fsys::root_key).as_deref() == Some(root) {
+            if a.tab().loc.dir_shown().is_some_and(|d| links::on(d, root)) {
                 if a.busy() {
                     a.tab_mut().stale = true;
                     crate::win::watch_current(a);
@@ -625,6 +625,17 @@ mod tests {
         }
         assert_eq!(word(DBT_CUSTOMEVENT, none), None, "a new label asks for nothing");
         assert_eq!(word(DBT_DEVICEARRIVAL, none), None);
+    }
+
+    /// Or the preview would open what it was just closed for, and the folder would be watched again.
+    #[test]
+    fn a_link_to_the_drive_is_away_with_it() {
+        let (d, link) = crate::links::tests::elsewhere("removal");
+        let all = [&link, &link.join("a.pdf"), Path::new(r"N:\a"), &d.0].map(Path::to_path_buf);
+        AWAY.with(|a| a.borrow_mut().push((r"N:\".into(), Instant::now())));
+        assert_eq!(all.each_ref().map(|p| away(p)), [true, true, true, false]);
+        AWAY.with(|a| a.borrow_mut().clear());
+        assert!(!all.iter().any(|p| away(p)));
     }
 
     #[test]

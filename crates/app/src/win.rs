@@ -1079,7 +1079,7 @@ fn drives_changed() {
 
 /// The drive `root` is to be ejected: every tab leaves it.
 pub fn leave_drive(root: &str) {
-    follow_drives(|p| crate::fsys::root_key(p).as_deref() == Some(root));
+    follow_drives(|p| crate::links::on(p, root));
 }
 
 /// Sidebars, "Tento počítač" and tabs on drives that went away, in every window.

@@ -154,7 +154,7 @@ fn serve<J: Clone + Send + 'static, R: 'static>(sh: &Arc<Shared<J, R>>) {
 
 /// The newest waiting job on a drive nothing runs on.
 fn free<J>(s: &State<J>, root: fn(&J) -> &Path) -> Option<usize> {
-    let drive = |j: &J| root(j).components().next().map(|c| c.as_os_str().to_ascii_lowercase());
+    let drive = |j: &J| crate::links::key(root(j));
     let busy: Vec<_> = s.running.iter().map(|r| drive(&r.1)).collect();
     s.waiting.iter().rposition(|j| !busy.contains(&drive(j)))
 }
