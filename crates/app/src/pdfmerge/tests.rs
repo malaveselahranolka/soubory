@@ -17,13 +17,15 @@ enum Kind {
     Table,
     /// A table for old readers, and a stream with what it calls free.
     Both,
+    /// The same, but the stream has a row for each number and calls free what only the table knows.
+    Whole,
     /// A stream whose rows are filtered by PNG's rule of this number, and objects in streams.
     Stream(u8),
     /// The same, with nothing packed or filtered: here damage gets into the table and the objects.
     Bare,
 }
 
-const KINDS: [Kind; 9] = [Kind::Table, Kind::Both, Kind::Bare, Kind::Stream(9), Kind::Stream(0), Kind::Stream(1), Kind::Stream(2), Kind::Stream(3), Kind::Stream(4)];
+const KINDS: [Kind; 10] = [Kind::Table, Kind::Both, Kind::Whole, Kind::Bare, Kind::Stream(9), Kind::Stream(0), Kind::Stream(1), Kind::Stream(2), Kind::Stream(3), Kind::Stream(4)];
 
 fn object(n: usize, text: &[u8]) -> Vec<u8> {
     [format!("{n} 0 obj\n").as_bytes(), text, b"\nendobj\n"].concat()
@@ -66,7 +68,9 @@ fn document(kind: Kind, objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
 
 /// Changes a document as programs do that only add to its end.
 fn append(mut b: Vec<u8>, kind: Kind, objects: &[(usize, Vec<u8>)], trailer: &str) -> Vec<u8> {
-    let size = objects.iter().map(|o| o.0).max().unwrap() + 1;
+    // What it adds of its own must not take the number of an object that is there.
+    let there = b.windows(6).enumerate().filter(|w| w.1 == b"/Size ").filter_map(|w| int(Lex(&b, w.0 + 6).token())).max().unwrap_or(0) as usize;
+    let size = there.max(objects.iter().map(|o| o.0).max().unwrap() + 1);
     // Kind, place or stream, place in it.
     let mut rows: Vec<(usize, [usize; 3])> = Vec::new();
     let packed: Vec<_> = objects.iter().filter(|(n, t)| kind != Kind::Table && *n != 1 && !t.is_empty() && !t.windows(6).any(|w| w == b"stream")).collect();
@@ -101,11 +105,13 @@ fn append(mut b: Vec<u8>, kind: Kind, objects: &[(usize, Vec<u8>)], trailer: &st
         return b;
     }
     rows.push((size + 1, [1, at, 0]));
-    let data: Vec<u8> = rows.iter().flat_map(|(_, r)| [r[0] as u8, (r[1] >> 16) as u8, (r[1] >> 8) as u8, r[1] as u8, r[2] as u8]).collect();
+    let told = if kind == Kind::Whole { (0..size + 2).map(|n| *rows.iter().find(|r| r.0 == n && r.1[0] == 2).unwrap_or(&(n, [0; 3]))).collect() } else { rows.clone() };
+    let data: Vec<u8> = told.iter().flat_map(|(_, r)| [r[0] as u8, (r[1] >> 16) as u8, (r[1] >> 8) as u8, r[1] as u8, r[2] as u8]).collect();
     let index: String = rows.iter().map(|r| format!("{} 1 ", r.0)).collect();
     let by = if let Kind::Stream(by) = kind { by } else { 2 };
-    let how = format!("/Type/XRef/W[1 3 1]/Index[{index}]/Size {}", size + 2);
-    let (both, packing) = (kind == Kind::Both, "/Filter[/FlateDecode]/DecodeParms[<</Predictor 12/Columns 5>>]");
+    let index = if kind == Kind::Whole { String::new() } else { format!("/Index[{index}]") };
+    let how = format!("/Type/XRef/W[1 3 1]{index}/Size {}", size + 2);
+    let (both, packing) = (matches!(kind, Kind::Both | Kind::Whole), "/Filter[/FlateDecode]/DecodeParms[<</Predictor 12/Columns 5>>]");
     b.extend(object(size + 1, &if kind == Kind::Bare { stream(&format!("{how}{trailer}"), &data) } else { stream(&format!("{how}{packing}{}", if both { "" } else { trailer }), &compress_to_vec_zlib(&filtered(&data, 5, by), 6)) }));
     let mut start = at;
     if both {
@@ -166,6 +172,80 @@ fn what_was_added_later_counts() {
             assert_eq!(pages(b3), Ok(BOOK.to_vec()), "{first:?} {then:?}");
         }
     }
+}
+
+/// The number behind the last of these words.
+fn last(b: &[u8], key: &str) -> u64 {
+    int(Lex(b, b.windows(key.len()).rposition(|w| w == key.as_bytes()).unwrap() + key.len()).token()).unwrap()
+}
+
+/// One piece of a document becomes another before its last table is written: that only moves.
+fn swapped(b: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let (i, start) = (b.windows(from.len()).position(|w| w == from.as_bytes()).unwrap_or_else(|| panic!("{from}")), last(b, "startxref"));
+    let end = b.windows(9).rposition(|w| w == b"startxref").unwrap();
+    let start = if (i as u64) < start { start + to.len() as u64 - from.len() as u64 } else { start };
+    [&b[..i], to.as_bytes(), &b[i + from.len()..end], format!("startxref\n{start}\n%%EOF\n").as_bytes()].concat()
+}
+
+/// A table for old readers and the stream beside it may know two versions of one object.
+#[test]
+fn the_newest_counts_in_a_file_for_old_readers_too() {
+    let root = "/Root 1 0 R";
+    let less = || text("<</Type/Pages/Parent 2 0 R/Count 1/Kids[6 0 R]>>");
+    for kind in [Kind::Both, Kind::Whole] {
+        // Programs that only add to a file may copy the whole trailer, and the old stream with it.
+        let first = document(kind, &book(), root);
+        let (mut b, old) = (first.clone(), last(&first, "/XRefStm "));
+        for (n, t, less) in [(3, less(), true), (9, book()[8].clone(), true), (3, book()[2].clone(), false), (11, Vec::new(), false)] {
+            b = append(b.clone(), Kind::Table, &[(n, t)], &format!("{root}/Prev {}/XRefStm {old}", last(&b, "startxref")));
+            assert_eq!(pages(b.clone()), Ok(BOOK[less as usize..].to_vec()), "{kind:?} {n}");
+        }
+        // What was taken out stays out, unless the stream still says where it is.
+        assert_eq!(Pdf::open(b, GO).unwrap().load(11).unwrap().0 == b"null", kind == Kind::Whole);
+        // An empty table, and all in the stream, so in one that knows all; and the same carried on.
+        for before in KINDS.into_iter().filter(|_| kind == Kind::Both) {
+            let b = document(before, &book(), root);
+            let prev = format!("{root}/Prev {}", last(&b, "startxref"));
+            let mut b = append(b, kind, &[(3, less())], &prev);
+            let stream = format!("/XRefStm {}", last(&b, "/XRefStm "));
+            b.truncate(b.windows(9).rposition(|w| w == b"startxref").unwrap());
+            let at = b.len();
+            b.extend(format!("xref\n0 0\ntrailer\n<</Size 99{prev}{stream}>>\nstartxref\n{at}\n%%EOF\n").bytes());
+            assert_eq!(pages(b.clone()), Ok(BOOK[1..].to_vec()), "{before:?}");
+            let b = append(b, Kind::Table, &[(9, book()[8].clone())], &format!("{root}/Prev {at}{stream}"));
+            assert_eq!(pages(b), Ok(BOOK[1..].to_vec()), "{before:?} carried");
+        }
+        // One that cannot be found is no reason to do without what it knows.
+        let found = format!("/XRefStm {old}");
+        for odd in ["9 0 R", "12.0", "(x)"] {
+            assert_eq!(pages(swapped(&first, &found, &format!("/XRefStm {odd}"))), Err(bad("a table")), "{kind:?} {odd}");
+        }
+    }
+}
+
+/// The table says that an object lies in a stream, where it is not.
+#[test]
+fn what_is_not_in_its_stream_is_no_null() {
+    let root = "/Root 1 0 R";
+    let mut b = rich();
+    b.extend([text("99 %stream"), text("99 %stream")]);
+    let b = document(Kind::Bare, &b, root);
+    let i = b.windows(12).position(|w| w == b"/Type/ObjStm").unwrap() + 12;
+    let how = String::from_utf8(b[i..i + b[i..].windows(7).position(|w| w == b"/Length").unwrap()].to_vec()).unwrap();
+    let (n, first) = (last(how.as_bytes(), "/N "), last(how.as_bytes(), "/First "));
+    // How many there are and where they begin is written elsewhere.
+    let mut far = swapped(&b, &how, "/N 30 0 R/First 31 0 R");
+    for (at, v) in [("30 0 obj\n", n), ("31 0 obj\n", first)] {
+        let i = far.windows(at.len()).position(|w| w == at.as_bytes()).unwrap() + at.len();
+        far[i..i + 10].copy_from_slice(format!("{v:<3}%stream").as_bytes());
+    }
+    assert_eq!(copied(far), Ok(()));
+    // The list of them breaks off in front of a font.
+    let head = b.windows(4).position(|w| w == b" 19 ").unwrap();
+    let mut cut = b.clone();
+    cut[head + 1..head + 3].copy_from_slice(b"xx");
+    assert_eq!(copied(cut), Err(bad("an object is not in its stream")));
+    assert_eq!(copied(swapped(&b, &format!("/N {n}"), "/N 3")), Err(bad("an object is not in its stream")));
 }
 
 #[test]
@@ -251,7 +331,7 @@ fn files_made_to_harm_end() {
     let i = b.windows(12).position(|w| w == b"/Type/ObjStm").unwrap();
     let end = i + b[i..].windows(2).position(|w| w == b">>").unwrap();
     b[end - 13..end].copy_from_slice(b"/Length 2 0 R");
-    assert_eq!(pages(b), Err(bad("a stream without its length")));
+    assert_eq!(pages(b), Err(bad("an object is not in its stream")));
     // Brackets without end, names full of codes, and comments.
     for (t, ok) in [("[".repeat(100_000), false), ("<<".repeat(100_000), false), (format!("{}{}", "[".repeat(100), "]".repeat(100)), true), (format!("{}{}", "[".repeat(101), "]".repeat(101)), false), (format!("/{}", "#41".repeat(300_000)), true), ("%\n".repeat(300_000) + "1", true), ("1 ".repeat(300_000), true), ("(".repeat(100_000), false)] {
         let mut b = book();
@@ -332,7 +412,7 @@ fn work_that_repeats_is_paid_each_time() {
     b.extend(format!("startxref\n{at}\n%%EOF").bytes());
     assert_eq!(pages(b), Err(large("too much work")));
     // A tree inside of one long object.
-    for (long, found) in [(9, Ok(vec![5])), (200_000, Err(large("too much work")))] {
+    for (long, found) in [(9, Ok(vec![5])), (900_000, Err(large("too much work")))] {
         let mut b = book();
         b[1] = text(&(0..48).fold("5 0 R".into(), |t: String, _| format!("<</Kids[{t}]/X({})>>", "x".repeat(long))));
         assert_eq!(pages(document(Kind::Table, &b, root)), found);
@@ -344,6 +424,25 @@ fn work_that_repeats_is_paid_each_time() {
     b.resize(99, text("null"));
     b.extend((0..20_000).map(|_| text("<</Subtype/Link/Rect[0 0 9 9]/Dest(cil)>>")));
     assert_eq!(copied(document(Kind::Table, &b, root)), Err(large("too much work")));
+}
+
+/// A tagged manual of 5000 pages is no attack. What it would cost, some of its pages tell.
+#[test]
+fn a_long_manual_is_not_too_much_work() {
+    let left = |pages: usize| {
+        let numbers = |from: usize, n: usize| (from..from + n).map(|n| format!("{n} 0 R ")).collect::<String>();
+        let mut b = vec![text("<</Type/Catalog/Pages 2 0 R/StructTreeRoot 9 0 R>>"), text(&format!("<</Type/Pages/MediaBox[0 0 9 9]/Kids[{}]>>", (0..pages).map(|i| format!("{} 0 R ", 3 + 121 * i)).collect::<String>()))];
+        for i in 0..pages {
+            b.push(text(&format!("<</Type/Page/Parent 2 0 R/StructParents {i}/Annots[{}]>>", numbers(4 + 121 * i, 20))));
+            b.extend((0..20).map(|n| text(&format!("<</Type/Annot/Subtype/Link/Rect[72.5 {n}00.25 300 {n}12.75]/Border[0 0 0]/StructParent {n}/Dest[3 0 R/XYZ 72 700 0]>>"))));
+            b.extend((0..100).map(|n| text(&format!("<</Type/StructElem/S/P/P 9 0 R/Pg {} 0 R/K {n}/ID(abcde{n})/A<</O/Layout/Placement/Block/SpaceBefore 12.5>>>>", 3 + 121 * i))));
+        }
+        let mut p = Pdf::open(document(Kind::Stream(2), &b, "/Root 1 0 R"), GO).unwrap();
+        Doc::new(io::sink(), 1).unwrap().add(&mut p, 0, "a").unwrap();
+        p.budget
+    };
+    let (few, more) = (left(5), left(10));
+    assert!(few > 999 * (few - more), "{} MB for 5000 pages", (few - more) / 1000);
 }
 
 struct Rnd(u64);
@@ -521,11 +620,16 @@ impl Shown {
 const WHITE: [u8; 3] = [255; 3];
 const RED: [u8; 3] = [0, 0, 255];
 
-fn merged(files: &[(&str, &[u8])]) -> (Vec<u8>, Vec<(bool, bool)>) {
+/// The new document, and what of each file stays out.
+fn merged(files: &[(&str, &[u8])]) -> (Vec<u8>, Vec<Vec<&'static str>>) {
     let mut doc = Doc::new(Vec::new(), files.len()).unwrap();
-    let notes = files.iter().enumerate().map(|(i, (title, b))| (doc.add(&mut Pdf::open(b.to_vec(), GO).unwrap(), i, title).unwrap(), std::mem::take(&mut doc.signed))).collect();
+    let mut left = Vec::new();
+    for (i, (title, b)) in files.iter().enumerate() {
+        doc.add(&mut Pdf::open(b.to_vec(), GO).unwrap(), i, title).unwrap();
+        left.push(std::mem::take(&mut doc.left).into_iter().collect());
+    }
     doc.finish().unwrap();
-    (doc.to, notes)
+    (doc.to, left)
 }
 
 /// Every page looks as it did, and there are no others.
@@ -588,7 +692,7 @@ fn pages_look_as_they_did() {
     wrong[2] = text("<</Type/Pages/Parent 2 0 R/Count 7/Kids[5 0 R 6 0 R]/Rotate 90>>");
     let files: Vec<_> = KINDS.iter().map(|k| document(*k, &book(), "/Root 1 0 R")).chain([document(Kind::Table, &wrong, "/Root 1 0 R")]).collect();
     let (new, notes) = merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>());
-    assert_eq!(notes, [(false, false); 10]);
+    assert_eq!(notes, vec![vec![""; 0]; KINDS.len() + 1]);
     same_pages(&d, &files, &new);
     // And once more from the result.
     let (again, _) = merged(&[("a", &new), ("b", &new)]);
@@ -639,7 +743,7 @@ fn links_forms_and_layers_go_along() {
     for kind in [Kind::Table, Kind::Stream(9)] {
         let b = document(kind, &rich(), "/Root 1 0 R");
         let (new, notes) = merged(&[("prvni", &b), ("druhy \u{17e}lu\u{165}", &b)]);
-        assert_eq!(notes, [(true, true); 2]);
+        assert_eq!(notes, vec![vec!["EmbeddedFiles", "NeedAppearances", "Sig"]; 2]);
         same_pages(&d, &[b.clone(), b.clone()], &new);
         let mut s = Shown::open(&d.file("a.pdf", &new)).unwrap();
         // The hidden layer stays hidden in both, the other one is seen.
@@ -688,6 +792,169 @@ fn links_forms_and_layers_go_along() {
     }
 }
 
+/// Buttons that send, empty or fill in all fields of a document: now there are those of other files too.
+#[test]
+fn no_button_reaches_the_fields_of_another_file() {
+    let mut b = rich();
+    let to = "/F<</FS/URL/F(https://example.com/x)>>";
+    let actions = [format!("<</S/SubmitForm{to}>>"), format!("<</S/Submit#46orm{to}/Fields[(jmeno)]/Flags 1>>"), format!("<</S 30 0 R{to}>>"), "<</S/ResetForm>>".into(), "<</S/ImportData/F(a.fdf)>>".into(), "32 0 R".into()];
+    b[2] = text(&format!("<</Type/Page/Parent 2 0 R/Annots[10 0 R {} 8 0 R]>>", (0..actions.len()).map(|i| format!("{} 0 R ", 40 + i)).collect::<String>()));
+    b.resize(39, text("null"));
+    b[29] = text("/SubmitForm");
+    b[31] = text(&format!("<</S/URI/URI(https://example.com/b)/Next<</S/SubmitForm{to}>>>>"));
+    b.extend(actions.iter().map(|a| text(&format!("<</Type/Annot/Subtype/Widget/FT/Btn/T(tlacitko)/Rect[0 0 9 9]/P 3 0 R/A {a}>>"))));
+    for kind in [Kind::Table, Kind::Stream(9)] {
+        let b = document(kind, &b, "/Root 1 0 R");
+        let (new, left) = merged(&[("a", &b), ("b", &b)]);
+        assert!(left.iter().all(|l| l.contains(&"SubmitForm")), "{left:?}");
+        let (mut p, pages) = inside(&new);
+        for page in [&pages[0], &pages[2]] {
+            for i in 1..actions.len() {
+                assert_eq!((p.at(page.as_bytes(), &format!("Annots.{i}.A")), p.at(page.as_bytes(), &format!("Annots.{i}.T"))), (String::new(), "(tlacitko)".into()), "{}", actions[i - 1]);
+            }
+            // Others stay.
+            assert_eq!(p.at(page.as_bytes(), "Annots.6.A.URI"), "(https://example.com/b)");
+            assert_eq!(p.at(page.as_bytes(), "Annots.7.A.URI"), "(https://example.com/a)");
+        }
+        for gone in [&b"SubmitForm"[..], b"Submit#46orm", b"ResetForm", b"ImportData", b"example.com/x"] {
+            assert!(!new.windows(gone.len()).any(|w| w == gone), "{}", String::from_utf8_lossy(gone));
+        }
+    }
+}
+
+/// Another note may lead to one before its page does.
+#[test]
+fn a_note_is_one_however_it_is_reached() {
+    let mut b = rich();
+    b[5] = text("<</Subtype/Link/Rect[0 0 9 9]/A<</S/Hide/T 30 0 R>>>>");
+    b[3] = text("<</Type/Page/Parent 28 0 R/Contents 24 0 R/Annots[25 0 R 30 0 R]>>");
+    // Nothing else names the second page before the tree does.
+    b[8] = text("<<>>");
+    b[13] = text("<<>>");
+    b[2] = text("<</Type/Page/Parent 2 0 R/Annots[6 0 R 7 0 R]>>");
+    for t in ["/A<</S/SubmitForm/F(x)>>/AA<</E 21 0 R>>", "/A<</S/GoTo/D(cil)>>/AA<</E 21 0 R>>"] {
+        b.truncate(29);
+        b.push(text(&format!("<</Subtype/Widget/FT/Btn/T(tlacitko)/Rect[0 0 9 9]{t}>>")));
+        let b = document(Kind::Table, &b, "/Root 1 0 R");
+        let (new, left) = merged(&[("a", &b), ("b", &b)]);
+        assert_eq!(left[1].contains(&"SubmitForm"), t.contains("SubmitForm"));
+        let (mut p, pages) = inside(&new);
+        assert_eq!(p.at(pages[2].as_bytes(), "Annots.0.A.T"), p.at(pages[3].as_bytes(), "Annots.1"));
+        assert_eq!(p.at(pages[3].as_bytes(), "Annots.1.A.D.0"), if t.contains("GoTo") { pages[3].clone() } else { String::new() });
+        for gone in [&b"SubmitForm"[..], b"app.alert"] {
+            assert!(!new.windows(gone.len()).any(|w| w == gone), "{}", String::from_utf8_lossy(gone));
+        }
+    }
+}
+
+/// Notes need not be objects of their own.
+#[test]
+fn notes_written_into_the_page_are_notes() {
+    let notes = "[<</Subtype/Link/Rect[0 0 9 9]/Dest[4 0 R/Fit]>><</Subtype/Link/Rect[0 9 9 18]/A<</S/GoTo/D(cil)>>>> 8 0 R<</Subtype/Link/Rect[0 18 9 27]/A<</S/JavaScript/JS(app.alert(1))>>/AA<</E 21 0 R>>>><</Subtype/Link/Rect[0 0 9 9]/Dest/old/StructParent 3>><</Subtype/Text/Rect[0 0 9 9]/Popup<</Subtype/Popup/Rect[0 0 9 9]/AA<</E 21 0 R>>>>>>]";
+    for apart in [false, true] {
+        let mut b = rich();
+        b[2] = text(&format!("<</Type/Page/Parent 2 0 R/Annots {}>>", if apart { "30 0 R" } else { notes }));
+        b.push(text(notes));
+        let b = document(Kind::Table, &b, "/Root 1 0 R");
+        let (new, _) = merged(&[("a", &b), ("b", &b)]);
+        let (mut p, pages) = inside(&new);
+        for i in [0, 2] {
+            let (one, two) = (pages[i].as_bytes(), &pages[i + 1]);
+            for way in ["0.Dest.0", "1.A.D.0", "4.Dest.0"] {
+                assert_eq!(p.at(one, &format!("Annots.{way}")), *two, "{way}");
+            }
+            assert_eq!(p.at(one, "Annots.2.A.URI"), "(https://example.com/a)");
+            assert_eq!(p.at(one, "Annots.4.StructParent"), "");
+            assert_eq!(p.at(one, "Annots.5.Popup.Subtype"), "/Popup");
+        }
+        assert!(!new.windows(9).any(|w| w == b"app.alert"));
+    }
+}
+
+/// Some programs name the page of a link by its number, the first one is 0.
+#[test]
+fn links_by_the_number_of_a_page_lead_to_it() {
+    let mut b = rich();
+    for (i, to) in [(5, "/Dest[1/Fit]"), (6, "/A<</S/GoTo/D[ 01 /XYZ 0 700 0]>>"), (7, "/Dest[0/Fit]"), (22, "/Dest[2/Fit]"), (28, "/A<</S/GoToR/F(jiny.pdf)/D[1/Fit]>>")] {
+        b[i] = text(&format!("<</Type/Annot/Subtype/Link/Rect[0 0 9 9]{to}>>"));
+    }
+    let b = document(Kind::Table, &b, "/Root 1 0 R");
+    let (new, _) = merged(&[("a", &b), ("b", &b)]);
+    let (mut p, pages) = inside(&new);
+    for i in [0, 2] {
+        let (one, two) = (pages[i].as_bytes(), &pages[i + 1]);
+        assert_eq!((p.at(one, "Annots.0.Dest.0"), p.at(one, "Annots.0.Dest.1")), (two.clone(), "/Fit".into()));
+        assert_eq!((p.at(one, "Annots.1.A.D.0"), p.at(one, "Annots.1.A.D.3")), (two.clone(), "700".into()));
+        assert_eq!(p.at(one, "Annots.2.Dest.0"), pages[i]);
+        // There is no such page.
+        assert_eq!(p.at(one, "Annots.3.Dest"), "");
+        // Another file counts its own.
+        assert_eq!(p.at(one, "Annots.6.A.D.0"), "1");
+    }
+}
+
+/// A list of fields may name what lies below another field too.
+#[test]
+fn fields_keep_what_the_one_above_them_says() {
+    let form = |fields: &str| {
+        let mut b = rich();
+        b[8] = text(&format!("<</Fields[{fields}]>>"));
+        b[2] = text("<</Type/Page/Parent 2 0 R/Annots[31 0 R 32 0 R 10 0 R]>>");
+        b.push(text("<</FT/Btn/Ff 32768/T(volba)/V/Ano/Kids[31 0 R 32 0 R]>>"));
+        b.extend(["Ano", "Off"].map(|v| text(&format!("<</Subtype/Widget/Parent 30 0 R/Rect[0 0 9 9]/AS/{v}/P 3 0 R>>"))));
+        document(Kind::Table, &b, "/Root 1 0 R")
+    };
+    for fields in ["30 0 R 31 0 R 32 0 R 10 0 R", "31 0 R 30 0 R 10 0 R 10  0 R", "32 0 R 31 0 R 10 0 R"] {
+        let b = form(fields);
+        let (new, _) = merged(&[("a", &b), ("b", &b)]);
+        let (mut p, pages) = inside(&new);
+        for i in [0, 1] {
+            let (page, above) = (pages[2 * i].as_bytes(), p.root(&format!("AcroForm.Fields.{i}")));
+            for n in [0, 1] {
+                assert_eq!((p.at(page, &format!("Annots.{n}.Parent.T")), p.at(page, &format!("Annots.{n}.Parent.V"))), ("(volba)".into(), "/Ano".into()), "{fields}");
+            }
+            assert_eq!((p.at(page, "Annots.0.Parent.Parent"), p.at(page, "Annots.2.Parent")), (above.clone(), above.clone()), "{fields}");
+            assert_eq!((p.at(above.as_bytes(), "Kids.0"), p.at(above.as_bytes(), "Kids.1")), (p.at(page, "Annots.0.Parent"), p.at(page, "Annots.2")), "{fields}");
+            assert_eq!(p.at(above.as_bytes(), "Kids.2"), "", "{fields}");
+        }
+    }
+    // One that is no object of its own, and one that lies below itself.
+    let mut b = rich();
+    b[8] = text("<</Fields[<</FT/Tx/T(primo)/V(x)>> 10 0 R]>>");
+    b[9] = text("<</Type/Annot/Subtype/Widget/FT/Tx/T(jmeno)/Rect[100 100 200 120]/Parent 10 0 R>>");
+    let (new, _) = merged(&[("a", &document(Kind::Table, &b, "/Root 1 0 R"))]);
+    let (mut p, _) = inside(&new);
+    let above = p.root("AcroForm.Fields.0");
+    for (n, name) in ["(primo)", "(jmeno)"].iter().enumerate() {
+        assert_eq!((p.root(&format!("AcroForm.Fields.0.Kids.{n}.T")), p.root(&format!("AcroForm.Fields.0.Kids.{n}.Parent"))), (name.to_string(), above.clone()));
+    }
+    // What a broken file calls the field above is its page.
+    let mut b = rich();
+    b[9] = text("<</Type/Annot/Subtype/Widget/FT/Tx/T(jmeno)/V(Jan)/Rect[100 100 200 120]/Parent 3 0 R>>");
+    let (new, _) = merged(&[("a", &document(Kind::Table, &b, "/Root 1 0 R"))]);
+    let (mut p, pages) = inside(&new);
+    assert_eq!(p.root("AcroForm.Fields.0.Kids.0"), p.at(pages[0].as_bytes(), "Annots.4"));
+    assert_ne!(p.at(pages[0].as_bytes(), "Parent"), p.root("AcroForm.Fields.0"));
+}
+
+/// What the new document cannot say for one file alone is told.
+#[test]
+fn what_stays_out_is_told() {
+    let root = "/Root 1 0 R";
+    let left = |b: &[Vec<u8>]| merged(&[("a", &document(Kind::Table, b, root))]).1.remove(0);
+    assert_eq!(left(&book()), [""; 0]);
+    let mut b = book();
+    b[0] = text("<</Pages 2 0 R/PageLabels<</Nums[0<</S/r>>]>>/OutputIntents[<</S/GTS_PDFX>>]/URI<</Base(http://example.com/)>>/Lang(cs)>>");
+    assert_eq!(left(&b), ["OutputIntents", "PageLabels", "URI"]);
+    // Names are compared as they are written, in a link and in a bookmark.
+    for (i, t) in [(6, "<</Subtype/Link/Rect[0 0 9 9]/A<</S/GoTo/D<63696C>>>>>"), (5, "<</Subtype/Link/Rect[0 0 9 9]/Dest(c\\151l)>>"), (14, "<</Title(Kapitola)/Parent 14 0 R/Dest/ol#64>>")] {
+        let mut b = rich();
+        assert!(!left(&b).contains(&"Dests"));
+        b[i] = text(t);
+        assert!(left(&b).contains(&"Dests"), "{t}");
+    }
+}
+
 /// All layers off but one, as some programs write it.
 #[test]
 fn layers_that_are_off_by_rule_stay_off() {
@@ -731,9 +998,14 @@ fn fields_look_as_they_did_beside_a_form_that_wants_them_drawn() {
     };
     let (plain, anew) = (form(""), form("/NeedAppearances true"));
     let (new, _) = merged(&[("a", &anew), ("b", &plain), ("c", &anew)]);
-    same_pages(&d, &[anew.clone(), plain, anew], &new);
+    same_pages(&d, &[anew.clone(), plain.clone(), anew.clone()], &new);
     let mut s = Shown::open(&d.file("a.pdf", &new)).unwrap();
     assert_eq!([0, 1, 2].map(|n| s.at(n, 150.0, 150.0)), [RED; 3]);
+    // Windows does not listen to that wish, others draw all fields anew: only when all files want it.
+    for (files, all) in [(vec![&anew, &plain], false), (vec![&plain, &anew], false), (vec![&anew, &anew], true), (vec![&plain, &plain], false)] {
+        let (new, _) = merged(&files.iter().map(|b| ("a", &b[..])).collect::<Vec<_>>());
+        assert_eq!(inside(&new).0.root("AcroForm.NeedAppearances"), all.to_string());
+    }
 }
 
 /// The gate believes [`built`] where the engine is restless, so it has to see every kind of change.
@@ -771,22 +1043,19 @@ fn nothing_gets_lost_in_silence() {
     let mut b = rich();
     b[5] = text("<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/A 99 0 R/Dest 99 0 R>>");
     b[13] = text("null");
-    assert_eq!(merge(document(Kind::Table, &b, root)), Ok(true));
+    assert_eq!(merge(document(Kind::Table, &b, root)), Ok(()));
     // Older tables that cannot be found.
     let old = document(Kind::Table, &book(), root);
     for prev in ["12.0", "9 0 R", "(x)"] {
         let b = append(old.clone(), Kind::Table, &[(9, text("<<>>"))], &format!("{root}/Prev {prev}"));
         assert_eq!(pages(b), Err(bad("a table")), "{prev}");
     }
-    // Page 1 of this file is another one in the new document. A list of no files is no attachment.
+    // A list of no files is no attachment.
     let mut b = rich();
     b[0] = text("<</Pages 2 0 R/Names<</EmbeddedFiles<</Names[]>>>>>>");
-    b[5] = text("<</Type/Annot/Subtype/Link/Rect[0 0 9 9]/Dest[1/Fit]>>");
     let b = document(Kind::Table, &b, root);
-    let (new, notes) = merged(&[("a", &b), ("b", &b)]);
-    assert_eq!(notes, [(false, true); 2]);
-    let (mut p, pages) = inside(&new);
-    assert_eq!(p.at(pages[2].as_bytes(), "Annots.0.Dest"), "");
+    // Its links by name lead nowhere, for the names are gone.
+    assert_eq!(merged(&[("a", &b), ("b", &b)]).1, vec![vec!["Dests", "Sig"]; 2]);
 }
 
 fn no_step(_: usize, _: usize, _: &str) {}
@@ -800,7 +1069,7 @@ fn it_is_whole_and_replaces_nothing() {
     let steps = std::cell::RefCell::new(Vec::new());
     let made = write(&[a.clone(), b.clone(), a.clone()], &there, &|i, n, name| steps.borrow_mut().push(format!("{i}/{n} {name}")), GO).unwrap();
     assert_eq!(steps.into_inner(), ["0/3 a.pdf", "1/3 Podpis\u{e1}n.pdf", "2/3 a.pdf"]);
-    assert_eq!((made.signed, made.attached), (vec![1], vec![1]));
+    assert_eq!(made.left, [(1, "EmbeddedFiles"), (1, "Sig")].into());
     assert_eq!(made.path, d.0.join("Slou\u{10d}en\u{e9} (2).pdf"));
     assert_eq!(std::fs::read(&there).unwrap(), b"mine");
     assert_eq!(look(&made.path, GO), Ok(12));

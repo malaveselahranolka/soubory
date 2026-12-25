@@ -53,13 +53,13 @@ pub fn look(path: &Path, stopped: Stopped) -> Res<usize> {
     Ok(Pdf::open(read(path, FILE_MAX, stopped)?, stopped)?.pages()?.len())
 }
 
-/// The new file, and the numbers of the items whose signature does not hold for it, and of those
-/// with attached files, which were left out.
+/// The new file, and what it could not take along: the number of the item, and the format's word for
+/// it. "Sig" is a signature, "SubmitForm" a button for all fields, "Dests" a link to an unknown name,
+/// "NeedAppearances" the wish to have the fields drawn anew; others are keys of the catalog.
 #[derive(Debug, Default)]
 pub struct Made {
     pub path: PathBuf,
-    pub signed: Vec<usize>,
-    pub attached: Vec<usize>,
+    pub left: BTreeSet<(usize, &'static str)>,
 }
 
 /// Makes one document of the items, in their order, under the name of `target` or the next free one:
@@ -79,13 +79,14 @@ pub fn write(items: &[PathBuf], target: &Path, step: &dyn Fn(usize, usize, &str)
             let b = read(path, FILE_MAX, stopped)?;
             all += b.len();
             must(all <= ALL_MAX, Unfit(LARGE, "all files"))?;
-            made.attached.extend(doc.add(&mut Pdf::open(b, stopped)?, i, &path.file_stem().unwrap_or_default().to_string_lossy())?.then_some(i));
-            made.signed.extend(std::mem::take(&mut doc.signed).then_some(i));
+            doc.add(&mut Pdf::open(b, stopped)?, i, &path.file_stem().unwrap_or_default().to_string_lossy())?;
+            made.left.extend(std::mem::take(&mut doc.left).into_iter().map(|key| (i, key)));
             want.extend(sizes(&mut windows, path, stopped)?);
             must(want.len() == 2 * doc.pages, Unfit(BAD, "Windows sees other pages"))?;
         }
         at = items.len();
         doc.finish()?;
+        made.left.retain(|l| !doc.fill || l.1 != "NeedAppearances");
         doc.to.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         let seen = sizes(&mut windows, &aside, stopped)?;
         let ours = Pdf::open(read(&aside, 2 * ALL_MAX, stopped)?, stopped)?.pages()?.len();
@@ -255,31 +256,40 @@ impl<'s> Pdf<'s> {
         let head = last(0, 1024, b"%PDF-").ok_or(Unfit(BAD, "no header"))?;
         let end = last(b.len().saturating_sub(2048), b.len(), b"startxref").ok_or(Unfit(BAD, "no startxref"))?;
         let start = int(Lex(&b, end + 9).token()).ok_or(Unfit(BAD, "no startxref"))?;
-        let budget = (256 << 20) + 2 * b.len();
+        let budget = (1 << 30) + 2 * b.len();
         let mut p = Pdf { b, shift: 0, table: HashMap::new(), from_streams: HashMap::new(), budget, stopped, catalog: Vec::new() };
         if head > 0 && p.section(start).is_err() {
             p.shift = head as u64;
         }
         // The newest table first: what stands there counts.
-        let (mut next, mut seen, mut newest) = (Some(start), HashSet::new(), None);
+        let (mut next, mut seen, mut newest, mut hidden) = (Some(start), HashSet::new(), None, (None, HashMap::new()));
         while let Some(at) = next.filter(|at| seen.insert(*at)) {
             let (trailer, own) = p.section(at)?;
             must(get(&trailer, "Encrypt").is_empty(), Unfit("zabezpečené", "Encrypt"))?;
-            // In a file for old readers too the table calls free what only the stream knows.
-            let hidden = int(get(&trailer, "XRefStm")).filter(|at| seen.insert(*at)).map(|at| p.section(at)).transpose()?;
-            for (n, place) in hidden.unwrap_or_default().1.into_iter().chain(own) {
+            let other = |key| Some(get(&trailer, key)).filter(|v| !v.is_empty()).map(|v| int(v).ok_or(Unfit(BAD, "a table"))).transpose();
+            next = other("Prev")?;
+            // In a file for old readers too the table calls free, or leaves out, what only a stream
+            // knows. One that programs copied with the trailer belongs to the oldest that names it.
+            let (stream, mut newer) = (other("XRefStm")?, HashMap::new());
+            if stream != hidden.0 {
+                let rows = stream.map(|at| p.section(at)).transpose()?.unwrap_or_default().1;
+                newer = std::mem::replace(&mut hidden, (stream, rows.into_iter().filter(|r| r.1.is_some()).collect())).1;
+            }
+            for (n, place) in newer.into_iter().chain(own.into_iter().filter(|r| r.1.is_some() || !hidden.1.contains_key(&r.0))) {
                 p.table.entry(n).or_insert(place);
             }
-            must(p.table.len() <= OBJECTS_MAX, Unfit(LARGE, "objects"))?;
-            next = Some(get(&trailer, "Prev")).filter(|v| !v.is_empty()).map(|v| int(v).ok_or(Unfit(BAD, "a table"))).transpose()?;
+            must(p.table.len() + hidden.1.len() <= OBJECTS_MAX, Unfit(LARGE, "objects"))?;
             newest.get_or_insert(trailer);
+        }
+        for (n, place) in hidden.1 {
+            p.table.entry(n).or_insert(place);
         }
         // Neither the streams that objects lie in nor their lengths lie in one again.
         for stream in p.table.values().flatten().map(|at| at.0).filter(|n| *n > 0).collect::<BTreeSet<_>>() {
             let o = p.load(stream)?;
-            let (text, of) = (p.unpack(&o)?, |key| int(get(&o.0, key)).unwrap_or(0));
-            let (first, mut head) = (of("First"), Lex(&text, 0));
-            for _ in 0..of("N") {
+            let (text, first, count) = (p.unpack(&o)?, int(&p.find(&o.0, "First")?).unwrap_or(0), int(&p.find(&o.0, "N")?));
+            let mut head = Lex(&text, 0);
+            for _ in 0..count.unwrap_or(0) {
                 let Some((n, from)) = int(head.token()).zip(int(head.token())) else { break };
                 if p.table.get(&(n as u32)) == Some(&Some((stream, 0))) {
                     let mut l = Lex(&text, first.saturating_add(from).min(text.len() as u64) as usize);
@@ -354,12 +364,13 @@ impl<'s> Pdf<'s> {
         self.burn(l.1 - from).map(|_| found)
     }
 
-    /// Null when there is none, as the format wants it.
+    /// Null when no table knows it, as the format wants it.
     fn load(&mut self, n: u32) -> Res<Object> {
         if let Some(Some((0, at))) = self.table.get(&n) {
             let (m, o) = self.object_at(*at)?;
             return must(m == n as u64, Unfit(BAD, "another object is where the table says")).map(|_| o);
         }
+        must(self.from_streams.contains_key(&n) || self.table.get(&n).copied().flatten().is_none(), Unfit(BAD, "an object is not in its stream"))?;
         let text = self.from_streams.get(&n).cloned().unwrap_or(b"null".to_vec());
         self.burn(text.len()).map(|_| (text, None))
     }
@@ -463,12 +474,14 @@ struct Doc<W: Write> {
     forms: String,
     /// By name, for viewers look for those of all fields in one place. Of two the first counts.
     fonts: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// All forms want their fields drawn anew by the viewer, which does it for all or none.
     fill: bool,
     /// All, those not to be seen, and rules by which some are seen only on paper.
     layers: [Vec<u8>; 3],
-    signed: bool,
-    /// Of the file being copied: its pages and named places.
+    /// Of the file being copied: what stays out, its pages, also in their order, and named places.
+    left: BTreeSet<&'static str>,
     own: HashSet<u32>,
+    order: Vec<u32>,
     names: HashMap<Vec<u8>, Vec<u8>>,
     /// Its objects' new numbers. True: a page, a note on it, a field, a bookmark or a list of them.
     new: HashMap<u32, (u32, bool)>,
@@ -479,8 +492,8 @@ struct Doc<W: Write> {
 
 impl<W: Write> Doc<W> {
     fn new(to: W, files: usize) -> Res<Doc<W>> {
-        let (own, names, new, queue, more, layers, fonts) = Default::default();
-        let mut d = Doc { to, at: 0, places: vec![0; 4 + 2 * files], files, trees: String::new(), pages: 0, forms: String::new(), fonts, fill: false, layers, signed: false, own, names, new, queue, more };
+        let (left, own, order, names, new, queue, more, layers, fonts) = Default::default();
+        let mut d = Doc { to, at: 0, places: vec![0; 4 + 2 * files], files, trees: String::new(), pages: 0, forms: String::new(), fonts, fill: true, layers, left, own, order, names, new, queue, more };
         d.write(b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n").map(|_| d)
     }
 
@@ -522,6 +535,21 @@ impl<W: Write> Doc<W> {
         t
     }
 
+    /// The same for an object, or for what stands where a page, a note, a field or a bookmark, or a
+    /// list of them, may stand written out.
+    fn whole(&mut self, pdf: &mut Pdf, raw: &[u8], more: &[u8], linked: bool) -> Res<Vec<u8>> {
+        if raw.starts_with(b"<<") {
+            return self.entries(pdf, raw, more, linked);
+        }
+        let Some(list) = raw.strip_prefix(b"[").filter(|_| linked) else { return Ok(self.value(raw, linked)) };
+        let (mut t, mut l) = (b"[".to_vec(), Lex(list, 0));
+        while let Some(v) = l.value() {
+            t.extend(self.whole(pdf, v, more, true)?);
+        }
+        t.push(b']');
+        pdf.burn(raw.len()).map(|_| t)
+    }
+
     /// A dictionary with the new numbers. What `more` says counts instead, and null leaves it out.
     fn entries(&mut self, pdf: &mut Pdf, raw: &[u8], more: &[u8], linked: bool) -> Res<Vec<u8>> {
         pdf.burn(raw.len())?;
@@ -535,17 +563,24 @@ impl<W: Write> Doc<W> {
                 b"AA" | b"SE" | b"B" | b"StructParent" | b"StructParents" if linked => continue,
                 b"A" if linked => {
                     let a = pdf.real(v)?;
+                    let does = name(&pdf.find(&a, "S")?);
+                    // For all fields of a document: there are those of other files now.
+                    if [&b"SubmitForm"[..], b"ResetForm", b"ImportData"].contains(&&does[..]) {
+                        self.left.insert("SubmitForm");
+                        continue;
+                    }
                     // Another file has places of its own.
-                    let to = if get(&a, "S") == b"/GoTo" { [b"/D", &self.dest(pdf, get(&a, "D"))?[..]].concat() } else { Vec::new() };
+                    let to = if does == b"GoTo" { [b"/D", &self.dest(pdf, get(&a, "D"))?[..]].concat() } else { Vec::new() };
                     self.entries(pdf, &a, &[b"/Next null/JS null/SD null", &to[..]].concat(), false)?
                 }
                 b"Dest" if linked => self.dest(pdf, v)?,
                 // A signature holds for one file as it was.
                 b"V" if linked && !get(&pdf.real(v)?, "ByteRange").is_empty() => {
-                    self.signed = true;
+                    self.left.insert("Sig");
                     continue;
                 }
-                key => self.value(v, linked && [&b"Annots"[..], b"Kids", b"Parent", b"Popup", b"IRT", b"First", b"Last", b"Next", b"Prev"].contains(&key)),
+                b"Annots" | b"Kids" | b"Parent" | b"Popup" | b"IRT" | b"First" | b"Last" | b"Next" | b"Prev" if linked => self.whole(pdf, v, b"", true)?,
+                _ => self.value(v, false),
             };
             t.extend([k, &v].concat());
         }
@@ -563,14 +598,22 @@ impl<W: Write> Doc<W> {
         if v.starts_with(b"<<") {
             v = pdf.find(&v, "D")?;
         }
-        let gone = array(&v).first().is_some_and(|p| !reference(p).is_some_and(|p| self.own.contains(&p)));
-        Ok(if gone || v.is_empty() { b" null".to_vec() } else { self.value(&v, false) })
+        if matches!(v.first(), None | Some(b'[' | b'n')) {
+            let mut l = Lex(&v, 1);
+            let first = l.item();
+            // Some programs write the number of the page.
+            let page = reference(first).filter(|p| self.own.contains(p)).or_else(|| self.order.get(int(first)? as usize).copied());
+            v = page.map_or(b"null".to_vec(), |p| [format!("[{p} 0 R").as_bytes(), &v[l.1..]].concat());
+        } else {
+            self.left.insert("Dests");
+        }
+        Ok(self.value(&v, false))
     }
 
-    /// Copies a document. Says whether files are attached to it: those are left out.
-    fn add(&mut self, pdf: &mut Pdf, i: usize, title: &str) -> Res<bool> {
+    /// Copies a document.
+    fn add(&mut self, pdf: &mut Pdf, i: usize, title: &str) -> Res<()> {
         let (pages, root) = (pdf.pages()?, pdf.catalog.clone());
-        (self.own, self.new, self.more) = (pages.iter().copied().collect(), HashMap::new(), HashMap::new());
+        (self.own, self.order, self.new, self.more) = (pages.iter().copied().collect(), pages.clone(), HashMap::new(), HashMap::new());
         // The places that have a name.
         self.names = dict(&pdf.find(&root, "Dests")?).into_iter().map(|(k, v)| (k.to_vec(), v.to_vec())).collect();
         let names = pdf.find(&root, "Names")?;
@@ -594,12 +637,26 @@ impl<W: Write> Doc<W> {
         let mark = self.entries(pdf, &marks, format!("{mark}/Type null/Count -{count}").as_bytes(), true)?;
         self.put(4 + i as u32, &[&mark])?;
         let form = pdf.find(&root, "AcroForm")?;
-        let fields = pdf.find(&form, "Fields")?;
         // Two copies of one form would share what is filled in: each gets a field above its own.
-        if !array(&fields).is_empty() {
-            let above = (4 + self.files + i) as u32;
-            self.more.extend(array(&fields).into_iter().filter_map(reference).map(|f| (f, format!("/Parent {above} 0 R").into())));
-            let more = [format!("/XFA null/SigFlags null/CO null/NeedAppearances null/Fields null/T({above})/Kids").as_bytes(), &self.value(&fields, true)].concat();
+        let (above, mut kids) = ((4 + self.files + i) as u32, Vec::new());
+        let parent = format!("/Parent {above} 0 R").into_bytes();
+        for f in array(&pdf.find(&form, "Fields")?) {
+            let (mut top, mut up) = (Vec::new(), f.to_vec());
+            // Some lists name what lies below another field too, whose words count for it.
+            for _ in 0..DEPTH_MAX {
+                let o = pdf.real(&up)?;
+                if !o.starts_with(b"<<") || get(&o, "Type").starts_with(b"/Page") {
+                    break;
+                }
+                (top, up) = (up, get(&o, "Parent").to_vec());
+            }
+            match reference(&top) {
+                Some(n) if self.more.insert(n, parent.clone()).is_some() => {}
+                _ => kids.extend(self.whole(pdf, &top, &parent, true)?),
+            }
+        }
+        if !kids.is_empty() {
+            let more = [format!("/XFA null/SigFlags null/CO null/NeedAppearances null/Fields null/T({above})/Kids[").as_bytes(), &kids, b"]"].concat();
             let t = self.entries(pdf, &form, &more, false)?;
             self.put(above, &[&t])?;
             self.forms += &format!("{above} 0 R ");
@@ -607,7 +664,9 @@ impl<W: Write> Doc<W> {
                 let v = self.value(v, false);
                 self.fonts.entry(k.to_vec()).or_insert(v);
             }
-            self.fill |= get(&form, "NeedAppearances") == b"true";
+            let anew = pdf.find(&form, "NeedAppearances")? == b"true";
+            self.fill &= anew;
+            self.left.extend(anew.then_some("NeedAppearances"));
         }
         let layers = pdf.find(&root, "OCProperties")?;
         let (all, view) = (pdf.find(&layers, "OCGs")?, pdf.find(&layers, "D")?);
@@ -626,19 +685,22 @@ impl<W: Write> Doc<W> {
             let ((n, linked), o) = (self.new[&old], pdf.load(old)?);
             let data = o.1.map(|_| pdf.data(&o)).transpose()?.unwrap_or(0..0);
             let more = o.1.map(|_| format!("/Length {}", data.len()).into()).or(self.more.remove(&old)).unwrap_or_default();
-            let t = if o.0.starts_with(b"<<") { self.entries(pdf, &o.0, &more, linked)? } else { self.value(&o.0, linked) };
+            // An action may have led to a note before its page did.
+            let t = self.whole(pdf, &o.0, &more, linked || !get(&o.0, "Rect").is_empty())?;
             pdf.burn(data.len())?;
             let (begin, end) = if o.1.is_some() { ("stream\n", "\nendstream") } else { ("", "") };
             self.put(n, &[&t, begin.as_bytes(), &pdf.b[data], end.as_bytes()])?;
         }
         let files = pdf.leaves(get(&names, "EmbeddedFiles"))?.iter().any(|l| !matches!(get(&l.1, "Names"), b"" | b"[]" | b"[ ]"));
-        Ok(files || !get(&root, "AF").is_empty())
+        self.left.extend((files || !get(&root, "AF").is_empty()).then_some("EmbeddedFiles"));
+        self.left.extend(["PageLabels", "OutputIntents", "URI"].into_iter().filter(|key| !get(&root, key).is_empty()));
+        Ok(())
     }
 
     fn finish(&mut self) -> Res<()> {
         let Doc { files, trees, pages, forms, fonts, fill, layers, .. } = &*self;
         let (tree, marks) = (format!("<</Type/Pages/Count {pages}/Kids[{trees}]>>"), format!("<</Type/Outlines/Count {files}/First 4 0 R/Last {} 0 R>>", 3 + files));
-        let form = format!("<</Type/Catalog/Pages 2 0 R/Outlines 3 0 R/AcroForm<</NeedAppearances {fill}/Fields[{forms}]/DR<</Font<<");
+        let form = format!("<</Type/Catalog/Pages 2 0 R/Outlines 3 0 R/AcroForm<</NeedAppearances {}/Fields[{forms}]/DR<</Font<<", *fill && !forms.is_empty());
         let fonts: Vec<u8> = fonts.iter().flat_map(|(k, v)| [&k[..], v].concat()).collect();
         let layers = [&fonts, &b">>>>>>/OCProperties<</OCGs["[..], &layers[0], b"]/D<</Order[", &layers[0], b"]/OFF[", &layers[1], b"]/AS[", &layers[2], b"]>>>>>>"].concat();
         self.put(1, &[form.as_bytes(), &layers])?;
