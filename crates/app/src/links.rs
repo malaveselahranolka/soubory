@@ -52,6 +52,12 @@ pub fn key(p: &Path) -> Option<String> {
     own(p)
 }
 
+/// Whether a file at `p` is in the way when the drive `root` is to be removed: it is there by its path,
+/// or behind a link.
+pub fn on(p: &Path, root: &str) -> bool {
+    root_key(p).as_deref() == Some(root) || key(p).as_deref() == Some(root)
+}
+
 /// What is in `p` comes from a server, as far as is known.
 pub fn remote(p: &Path) -> bool {
     key(p).is_some_and(|k| is_server(&k))

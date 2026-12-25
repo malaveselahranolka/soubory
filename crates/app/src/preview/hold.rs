@@ -20,7 +20,6 @@ pub type Free = Box<dyn FnOnce() + Send>;
 struct Held {
     id: u64,
     key: String,
-    root: Option<String>,
     free: Option<Free>,
 }
 
@@ -87,7 +86,7 @@ pub fn hold(path: &Path, free: Option<Free>) -> Option<Hold> {
     }
     b.next += 1;
     let id = b.next;
-    b.held.push(Held { id, key, root: fsys::root_key(path), free });
+    b.held.push(Held { id, key, free });
     Some(Hold(id))
 }
 
@@ -201,7 +200,7 @@ pub fn part_of<T>(path: &Path, get: impl Fn(&str) -> Option<T>) -> Option<T> {
 /// Waits until no preview has a file of the drive `root` open, but not longer than `limit`.
 /// Not on the UI thread. The previews must have been told to end.
 pub fn released(root: &str, limit: Duration) -> bool {
-    !FREED.wait_timeout_while(book(), limit, |b| b.held.iter().any(|h| h.root.as_deref() == Some(root))).unwrap().1.timed_out()
+    !FREED.wait_timeout_while(book(), limit, |b| b.held.iter().any(|h| crate::links::on(Path::new(&h.key), root))).unwrap().1.timed_out()
 }
 
 #[cfg(test)]

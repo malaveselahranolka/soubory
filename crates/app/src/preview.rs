@@ -434,7 +434,7 @@ impl Preview {
 
     /// Lets go of a file on the drive `root` ("E:\\"), which is to be removed.
     pub fn leave(&mut self, root: &str) {
-        if fsys::root_key(&self.path).as_deref() == Some(root) {
+        if crate::links::on(&self.path, root) {
             self.clear();
             // At once: a reader may take a moment more for a file that is only passed over.
             self.newest.store(u64::MAX, SeqCst);
@@ -1357,7 +1357,7 @@ pub fn watch() -> bool {
         busy |= drawing || p.pages.as_ref().is_some_and(Pages::waits);
         busy |= p.tick();
         busy |= p.player.as_mut().is_some_and(Player::tick);
-        busy |= p.docs.rest();
+        busy |= p.docs.rest(matches!(p.way, Some(Way::Office | Way::Filter)));
         drawing || was != std::mem::discriminant(&p.content)
     });
     // Handlers left behind by a closed preview while they were at work.
@@ -1798,6 +1798,26 @@ pub(crate) mod tests {
         let why = |name: &str, size: u64| {
             let mut p = Preview::new(HWND::default(), false, 2560);
             p.show(&d.join(name), &Entry { attrs: 0x20, ..entry(name, size) });
+    /// The file is on the drive its folder leads to, and that one waits for it.
+    #[test]
+    fn a_drive_that_is_removed_gets_back_what_was_read_through_a_link() {
+        let d = crate::links::tests::Dir::new("away");
+        let link = d.0.join("jinam");
+        crate::links::tests::junction(&link, r"N:\nic");
+        assert!(crate::links::leaves(&link));
+        let file = link.join("a.mp3");
+        let held = hold(&file, None).unwrap();
+        let mut p = quick("a.mp3", 9);
+        p.path = file;
+        assert!(!released(r"N:\", Duration::ZERO) && released(r"M:\", Duration::ZERO));
+        drop(held);
+        assert!(released(r"N:\", Duration::ZERO));
+        p.leave(r"M:\");
+        assert!(p.entry.is_some());
+        p.leave(r"N:\");
+        assert!(p.entry.is_none());
+    }
+
             (p.why().map(str::to_string), p.state().to_string())
         };
         assert_eq!(why("nic.txt", 0).0.unwrap(), "Soubor je prázdný.");

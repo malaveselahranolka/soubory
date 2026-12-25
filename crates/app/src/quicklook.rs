@@ -247,7 +247,7 @@ pub fn close() {
 
 /// Closes it when its file is on the drive `root` ("E:\\"), which is to be removed.
 pub fn close_on(root: &str) {
-    if with_ql(|ql| crate::fsys::root_key(&ql.path).as_deref() == Some(root)) == Some(true) {
+    if with_ql(|ql| crate::links::on(&ql.path, root)) == Some(true) {
         close();
     }
 }

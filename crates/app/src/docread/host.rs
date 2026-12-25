@@ -31,8 +31,10 @@ const START: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 60 });
 /// So much longer a file may take that nobody waits for any more, or as long as the process took to
 /// start: a new one would cost the next file the same.
 const GRACE: Duration = Duration::from_millis(250);
-/// The process ends when it had no work for so long.
+/// The process ends when it had no work for so long, and when the preview shows something else for so
+/// long, as the one that reads PDF does.
 const IDLE: Duration = Duration::from_secs(60);
+const REST: Duration = Duration::from_secs(5);
 
 // ---- fm's side --------------------------------------------------------------------------------------
 
@@ -161,10 +163,11 @@ impl Desk {
         if j.wanted() && Instant::now() < until { Ok(k) } else { Err(Content::Stuck.into()) }
     }
 
-    /// Once a second: ends a process without work. True while there is one.
-    pub fn rest(&self) -> bool {
+    /// Once a second: ends a process without work. `shown`: the preview has a document of its own. True
+    /// while there is a process.
+    pub fn rest(&self, shown: bool) -> bool {
         let Ok(mut k) = self.0.try_lock() else { return true };
-        if k.since.is_some_and(|t| t.elapsed() >= IDLE) {
+        if k.since.is_some_and(|t| t.elapsed() >= if shown { IDLE } else { REST }) {
             k.child = None;
         }
         k.child.is_some()
@@ -334,7 +337,8 @@ mod tests {
             assert_eq!(process(&j), first, "{f:?}");
         }
         // Nobody has the file any more.
-        std::fs::remove_file(&a).unwrap();
+        std::fs::rename(&a, d.0.join("a2.docx")).unwrap();
+        std::fs::rename(d.0.join("a2.docx"), &a).unwrap();
         // One that ended while nobody asked it, and one that crashes: the next file has a new one.
         j.docs.0.lock().unwrap().child.as_ref().unwrap().end();
         assert_eq!(text(read(&next_job(&j, Some(b.clone())))), "druhý");
@@ -343,9 +347,17 @@ mod tests {
         assert_eq!(process(&j), None);
         assert_eq!(text(read(&next_job(&j, Some(b)))), "druhý");
         // It is kept for a while, and then there is nothing to watch.
-        assert!(j.docs.rest() && process(&j).is_some());
-        j.docs.0.lock().unwrap().since = Instant::now().checked_sub(IDLE);
-        assert!(!j.docs.rest() && process(&j).is_none());
+        let since = |t| j.docs.0.lock().unwrap().since = Instant::now().checked_sub(t);
+        since(REST);
+        assert!(j.docs.rest(true) && process(&j).is_some());
+        // Something else is shown: for the next document soon after it, and no longer.
+        since(REST / 2);
+        assert!(j.docs.rest(false) && process(&j).is_some());
+        since(REST);
+        assert!(!j.docs.rest(false) && process(&j).is_none());
+        assert_eq!(text(read(&next_job(&j, Some(a)))), "první");
+        since(IDLE);
+        assert!(!j.docs.rest(true) && process(&j).is_none());
     }
 
     #[test]
