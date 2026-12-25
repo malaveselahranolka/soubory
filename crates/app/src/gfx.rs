@@ -1,6 +1,7 @@
 //! Direct2D/DirectWrite drawing on a DirectComposition swap chain, plus the same paint path into
 //! a WIC bitmap for PNG output (`fm --render`).
 use crate::geom::Rect;
+use crate::glass::{LATE, LIMIT, in_time};
 use crate::theme::Color;
 use std::{
     cell::RefCell,
@@ -91,6 +92,10 @@ pub struct Gfx {
     /// outlive a lost device.
     geos: RefCell<HashMap<usize, Option<ID2D1PathGeometry1>>>,
     pub trouble: Trouble,
+    /// So many times in a row DWM did not take a picture over the blurred desktop in time.
+    late: u32,
+    /// After so long that is to be tried again, for nothing else would bring it to this window.
+    pub again: Option<Duration>,
 }
 
 /// Frames that failed in a row, and when to try again: a broken driver must cost neither the
@@ -140,8 +145,10 @@ pub fn device_lost(e: &Error) -> bool {
     [D2DERR_RECREATE_TARGET, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DRIVER_INTERNAL_ERROR].contains(&e.code())
 }
 
-/// Debug builds: `FM_FAKE_DRAW=attach:3` (or `lost`, `error`, `glass`) makes the first three tries fail.
-fn fake_failure(kind: &str, code: HRESULT) -> Result<()> {
+/// Debug builds: `FM_FAKE_DRAW=attach:3` (or `lost`, `error`, `glass`) makes the first three tries fail,
+/// `card`, `commit`, `thread` and `late` the first three waits: for the graphics card, for DWM, and in
+/// the glass look for the compositor's thread and for DWM.
+pub fn fake_failure(kind: &str, code: HRESULT) -> Result<()> {
     #[cfg(test)]
     if tests::FAKE.with_borrow_mut(|f| f.take_if(|k| *k == kind)).is_some() {
         return Err(code.into());
@@ -209,16 +216,19 @@ impl Drop for Gone {
 }
 
 /// Waits until the graphics card is through with the frame. Until then DWM has nothing to show of
-/// a swap chain that is new.
+/// a swap chain that is new. After the limit the error is [`LATE`].
 fn finished(swap: &IDXGISwapChain1) -> Result<()> {
     unsafe {
         let event = CreateEventW(None, false, false, None)?;
         let r = swap.GetDevice::<IDXGIDevice2>().and_then(|d| d.EnqueueSetEvent(event));
-        if r.is_ok() && WaitForSingleObject(event, crate::glass::LIMIT.as_millis() as u32) != WAIT_OBJECT_0 {
-            crate::prefs::log("the graphics card did not finish the first picture in time: shown without");
-        }
+        let late = r.is_ok() && WaitForSingleObject(event, LIMIT.as_millis() as u32) != WAIT_OBJECT_0;
         let _ = CloseHandle(event);
-        r
+        r?;
+        if late || fake_failure("card", LATE).is_err() {
+            crate::prefs::log("the graphics card did not finish the first picture in time");
+            return Err(LATE.into());
+        }
+        Ok(())
     }
 }
 
@@ -227,7 +237,7 @@ enum Comp {
     /// DirectComposition: the frame alone, over whatever DWM draws behind it (Mica). Its place is
     /// below the child EDITs (search, rename). A window has one more `above` them: only for the
     /// moment while what is below changes.
-    Plain { dcomp: IDCompositionDevice, _target: IDCompositionTarget, _visual: IDCompositionVisual, swap: IDXGISwapChain1, above: bool },
+    Plain { _dcomp: IDCompositionDevice, _target: IDCompositionTarget, _visual: IDCompositionVisual, swap: IDXGISwapChain1, above: bool },
     /// The glass look: the frame over the live, blurred picture of what lies behind the window.
     Glass(crate::glass::Tree),
 }
@@ -241,15 +251,27 @@ impl Comp {
             visual.SetContent(swap)?;
             target.SetRoot(&visual)?;
             dcomp.Commit()?;
-            Ok(Comp::Plain { dcomp, _target: target, _visual: visual, swap: swap.clone(), above })
+            Ok(Comp::Plain { _dcomp: dcomp, _target: target, _visual: visual, swap: swap.clone(), above })
         }
     }
 
-    /// Waits until DWM has it: only then may go what it stands in for.
+    /// Waits until DWM has it: only then may go what it stands in for. After the limit it goes all
+    /// the same, for a DWM that is late takes both changes with one frame.
     fn there(self) -> Comp {
-        if let Comp::Plain { dcomp, .. } = &self {
-            let _ = unsafe { dcomp.WaitForCommitCompletion() };
-        }
+        // On another thread, for the wait itself knows no limit, and with a device of that thread:
+        // whoever waits holds his own, so not even a visual of it could be let go meanwhile. DWM takes
+        // all that is committed at once, so what was before has arrived with this.
+        let _ = in_time("commit", LIMIT, "DWM did not take a picture in time", |tx| {
+            std::thread::spawn(move || {
+                let wait = || unsafe {
+                    let d: IDCompositionDevice = DCompositionCreateDevice(None)?;
+                    d.Commit()?;
+                    d.WaitForCommitCompletion()
+                };
+                tx.send(wait())
+            });
+            Ok(())
+        });
         self
     }
 
@@ -303,6 +325,8 @@ impl Gfx {
                 old: None,
                 geos: RefCell::new(HashMap::new()),
                 trouble: Trouble::default(),
+                late: 0,
+                again: None,
             })
         }
     }
@@ -480,7 +504,7 @@ impl Gfx {
             crate::win::trace("d2d_dc_factory");
             let swap = factory.CreateSwapChainForComposition(&dxgi, &desc, None)?;
             crate::win::trace("swapchain");
-            let glass = glass && crate::glass::ready(hwnd).inspect_err(|e| crate::prefs::log(&format!("no glass: {e}"))).is_ok();
+            let glass = glass && crate::glass::ready(hwnd).inspect_err(|e| self.no_glass(e)).is_ok();
             self.drop_device();
             self.dev = Some(Device {
                 dc,
@@ -497,25 +521,33 @@ impl Gfx {
     /// Puts a new device's picture on the window in place of what was there, after its first frame:
     /// the window never shows a device that has not drawn. `dress`: with it, the window's frame.
     /// False: Windows gives no backdrop, and this frame needs one. The caller draws the next one
-    /// at once, which does not ([`Gfx::see_through`]); what was there stays until then.
+    /// at once, which does not ([`Gfx::see_through`]); what was there stays until then. So it does
+    /// after an error, also when the graphics card is not through with the frame ([`LATE`]).
     pub fn show(&mut self, hwnd: HWND, dress: impl FnOnce()) -> Result<bool> {
         let Some(d) = self.dev.as_mut().filter(|d| d.comp.is_none()) else { return Ok(true) };
-        let _ = finished(&d.swap);
+        if let Err(e) = finished(&d.swap)
+            && self.old.is_some()
+            && (e.code() == LATE || device_lost(&e))
+        {
+            return Err(e);
+        }
         if d.glass {
-            d.comp = match &self.old {
-                // Only the frame over the blurred desktop is another one.
-                Some(Comp::Glass(t)) if t.show(&d.swap).is_ok() => self.old.take(),
-                _ => None,
+            // Only the frame over the blurred desktop is another one.
+            let kept = if let Some(Comp::Glass(t)) = &self.old { t.show(&d.swap) } else { Err(E_FAIL.into()) };
+            let comp = match kept {
+                Ok(()) => Ok(self.old.take()),
+                Err(e) if e.code() == LATE => Err(e),
+                Err(_) => {
+                    self.old = self.old.take().and_then(|c| c.raised(hwnd));
+                    fake_failure("glass", E_FAIL).and_then(|_| crate::glass::Tree::new(hwnd, &d.swap)).map(|t| Some(Comp::Glass(t)))
+                }
             };
-            if d.comp.is_none() {
-                self.old = self.old.take().and_then(|c| c.raised(hwnd));
-                match fake_failure("glass", E_FAIL).and_then(|_| crate::glass::Tree::new(hwnd, &d.swap)) {
-                    Ok(t) => d.comp = Some(Comp::Glass(t)),
-                    Err(e) => {
-                        crate::prefs::log(&format!("no glass: {e}"));
-                        d.glass = false;
-                        return Ok(false);
-                    }
+            match comp {
+                Ok(c) => (d.comp, self.late) = (c, 0),
+                Err(e) => {
+                    d.glass = false;
+                    self.no_glass(&e);
+                    return Ok(false);
                 }
             }
             dress();
@@ -587,8 +619,20 @@ impl Gfx {
         self.dev.as_ref().is_some_and(|d| d.glass)
     }
 
+    fn no_glass(&mut self, e: &Error) {
+        crate::prefs::log(&format!("no glass: {e}"));
+        let late = e.code() == LATE;
+        self.again = late.then(|| Duration::from_secs(10 << self.late.min(5)));
+        self.late = if late { self.late + 1 } else { 0 };
+    }
+
     pub fn has_device(&self) -> bool {
         self.dev.is_some()
+    }
+
+    /// The device's picture is on the window.
+    pub fn on_window(&self) -> bool {
+        self.dev.as_ref().is_some_and(|d| d.comp.is_some())
     }
 
     /// Draws one frame into the window. The caller decides by the error (`device_lost`).
@@ -1308,6 +1352,31 @@ pub mod tests {
         pub static FAKE: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
     }
 
+    impl Gfx {
+        pub fn swap(&self) -> &IDXGISwapChain1 {
+            &self.dev.as_ref().unwrap().swap
+        }
+
+        /// How opaque the plain picture that is on the window is near its top edge.
+        pub fn alpha(&self) -> u8 {
+            let Some(Comp::Plain { swap, .. }) = self.old.as_ref().or(self.dev.as_ref().and_then(|d| d.comp.as_ref())) else { panic!("no plain picture") };
+            unsafe {
+                // The one that was presented last.
+                let (from, d3d): (ID3D11Texture2D, ID3D11Device) = (swap.GetBuffer(1).unwrap(), swap.GetDevice().unwrap());
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                from.GetDesc(&mut desc);
+                desc = D3D11_TEXTURE2D_DESC { Usage: D3D11_USAGE_STAGING, BindFlags: 0, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, MiscFlags: 0, ..desc };
+                let mut to = None;
+                d3d.CreateTexture2D(&desc, None, Some(&mut to)).unwrap();
+                let (to, dc) = (to.unwrap(), d3d.GetImmediateContext().unwrap());
+                dc.CopyResource(&to, &from);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                dc.Map(&to, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                *m.pData.cast::<u8>().add(4 * m.RowPitch as usize + desc.Width as usize / 3 * 4 + 3)
+            }
+        }
+    }
+
     const DIM: (u32, u32) = (320, 240);
 
     /// A window as the main one is, on the desktop the tests run on.
@@ -1341,6 +1410,13 @@ pub mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// How often the log says it. Compared for being another number: a log that has grown too large
+    /// starts anew.
+    pub fn logged(what: &str) -> usize {
+        let log = std::env::temp_dir().join("fm-test-log").join("fm.log");
+        std::fs::read_to_string(log).unwrap_or_default().matches(what).count()
     }
 
     /// A frame as paint_now draws it.
@@ -1452,6 +1528,57 @@ pub mod tests {
         answers.join().unwrap();
         let not = looks.iter().filter(|(a, b, got)| *got != GREEN && !changes.iter().any(|t| a < t && t < b)).count();
         assert_eq!((first, not), (Ok(()), 0), "of {} looks", looks.len());
+    }
+
+    #[test]
+    fn a_dwm_that_does_not_answer_holds_nothing_up() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let (h, mut g) = (window(), Gfx::new().unwrap());
+        g.attach(h, DIM.0, DIM.1, false).unwrap();
+        draw(&mut g, h, 0x20A040);
+        let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+        let mut seen = vec![is_seen(h, 0x20A040)];
+        let before = logged("did not take a picture");
+        g.drop_device();
+        g.attach(h, DIM.0, DIM.1, false).unwrap();
+        FAKE.set(Some("commit"));
+        draw(&mut g, h, 0x2040A0);
+        let after = logged("did not take a picture");
+        seen.push(is_seen(h, 0x2040A0));
+        drop(g);
+        let _ = unsafe { DestroyWindow(h) };
+        assert!(seen.iter().all(|s| s.is_ok()), "{seen:?}");
+        assert_ne!(after, before);
+    }
+
+    /// Whatever is on the window stays, however often it is tried: a swap chain that is not on a
+    /// window yet takes any number of frames.
+    #[test]
+    fn a_picture_that_is_not_finished_takes_none_away() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let (h, mut g) = (window(), Gfx::new().unwrap());
+        g.attach(h, DIM.0, DIM.1, false).unwrap();
+        // There is none yet: better this one a little later than nothing.
+        FAKE.set(Some("card"));
+        draw(&mut g, h, 0x20A040);
+        let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+        let mut seen = vec![is_seen(h, 0x20A040)];
+        g.drop_device();
+        g.attach(h, DIM.0, DIM.1, false).unwrap();
+        let mut shown = Vec::new();
+        for _ in 0..8 {
+            g.frame(1.0, |k| k.fill(Rect::new(0.0, 0.0, 999.0, 999.0), Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 })).unwrap();
+            FAKE.set(Some("card"));
+            shown.push(g.show(h, || ()).is_ok());
+        }
+        FAKE.set(None);
+        std::thread::sleep(Duration::from_millis(300));
+        seen.push(is_seen(h, 0x20A040));
+        draw(&mut g, h, 0x2040A0);
+        seen.push(is_seen(h, 0x2040A0));
+        drop(g);
+        let _ = unsafe { DestroyWindow(h) };
+        assert!(seen.iter().all(|s| s.is_ok()) && !shown.contains(&true), "{seen:?} {shown:?}");
     }
 
     #[test]
