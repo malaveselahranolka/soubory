@@ -922,21 +922,9 @@ impl Tree {
         let duty = if spare { 50 } else { 100 };
         let asof = Instant::now();
         let opts = WalkOptions { threads: 2, progress_interval: Duration::from_millis(250), duty, all: true, ..Default::default() };
-        let mut last = (0, Instant::now());
+        let heard = Heard { src, asked: Mutex::new((0, asof)) };
         let path = root.to_string_lossy();
-        let (index, _, report) = walk_with_source_streaming(
-            src,
-            &path,
-            opts,
-            &s.stop,
-            |n| {
-                if n != last.0 {
-                    last = (n, Instant::now());
-                }
-                on(n, last.1.elapsed() >= SILENT);
-            },
-            sink,
-        )?;
+        let (index, _, report) = walk_with_source_streaming(&heard, &path, opts, &s.stop, |n| on(n, heard.silent()), sink)?;
         let ids: Vec<u64> = index.iter_ids().filter(|&i| !index.is_dir(i)).map(|i| index.file_id(i)).filter(|&f| f != 0).collect();
         let (links, mut elsewhere) = (!ids.is_empty() && unique_ids(&path), HashSet::new());
         // Behind a link to another drive they are not the ids the index of this one knows.
@@ -1035,6 +1023,57 @@ fn graft(to: &mut Index, at: u32, p: &Path, e: &Entry) {
     }
 }
 
+/// A source, and whether the disk answers it. A walk that rests asks nothing, and an empty folder is
+/// an answer, too: how long no item came says little.
+struct Heard<'a, S> {
+    src: &'a S,
+    /// Questions that wait for their answer; when the last answer came, or the first of them began.
+    asked: Mutex<(usize, Instant)>,
+}
+
+impl<S> Heard<'_, S> {
+    fn ask<T>(&self, f: impl FnOnce(&S) -> T) -> T {
+        let note = |open: fn(usize) -> usize| {
+            let mut a = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            let n = open(a.0);
+            if a.0 == 0 || n < a.0 {
+                a.1 = Instant::now();
+            }
+            a.0 = n;
+        };
+        note(|n| n + 1);
+        let r = f(self.src);
+        note(|n| n - 1);
+        r
+    }
+
+    fn silent(&self) -> bool {
+        let a = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        a.0 > 0 && a.1.elapsed() >= SILENT
+    }
+}
+
+impl<S: DirSource> DirSource for Heard<'_, S> {
+    type Handle = S::Handle;
+    type Scratch = S::Scratch;
+
+    fn open_dir(&self, path: &str) -> std::io::Result<S::Handle> {
+        self.ask(|s| {
+            #[cfg(debug_assertions)]
+            fsys::maybe_fake_hang(Path::new(path));
+            s.open_dir(path)
+        })
+    }
+
+    fn root_info(&self, dir: &S::Handle) -> std::io::Result<RootInfo> {
+        self.ask(|s| s.root_info(dir))
+    }
+
+    fn read_batch(&self, dir: &S::Handle, restart: bool, scratch: &mut S::Scratch, emit: &mut dyn FnMut(DirEntryRef<'_>)) -> std::io::Result<bool> {
+        self.ask(|s| s.read_batch(dir, restart, scratch, emit))
+    }
+}
+
 /// Folders by FindFirstFileExW: works on every file system and server, without file ids.
 struct FindSource;
 
@@ -1063,10 +1102,7 @@ impl DirSource for FindSource {
     type Scratch = ();
 
     fn open_dir(&self, path: &str) -> std::io::Result<Found> {
-        let dir = Path::new(path);
-        #[cfg(debug_assertions)]
-        fsys::maybe_fake_hang(dir);
-        let pattern = fsys::wide_path(&dir.join("*"));
+        let pattern = fsys::wide_path(&Path::new(path).join("*"));
         let mut fd = Box::<WIN32_FIND_DATAW>::default();
         let h = unsafe { FindFirstFileExW(PCWSTR(pattern.as_ptr()), FindExInfoBasic, (&mut *fd as *mut WIN32_FIND_DATAW).cast(), FindExSearchNameMatch, None, FIND_FIRST_EX_LARGE_FETCH) };
         match h {
@@ -1747,6 +1783,64 @@ mod tests {
         assert_eq!((counted(), same_drive()), (5000, false));
         TOTALS.lock().unwrap().remove(&was);
         Arc::into_inner(svc).unwrap().stop();
+    }
+
+    /// A disk with four folders; `answer` says how long each listing of one takes.
+    struct Slow<F>(F, Mutex<Duration>);
+
+    impl<F: Fn(&str) + Send + Sync> DirSource for Slow<F> {
+        type Handle = String;
+        type Scratch = ();
+
+        fn open_dir(&self, path: &str) -> std::io::Result<String> {
+            Ok(path.to_string())
+        }
+
+        fn root_info(&self, _: &String) -> std::io::Result<RootInfo> {
+            Ok(RootInfo::default())
+        }
+
+        fn read_batch(&self, dir: &String, restart: bool, _: &mut (), emit: &mut dyn FnMut(DirEntryRef<'_>)) -> std::io::Result<bool> {
+            let mut item = |name: &str, attrs: u32| emit(DirEntryRef { name, attrs, size: 1, mtime: 0, file_id: 0, reparse_tag: 0 });
+            if restart && dir.ends_with("disk") {
+                ["a", "b", "c", "d"].iter().for_each(|n| item(n, 0x10));
+            } else if restart {
+                let asked = Instant::now();
+                self.0(dir);
+                item("f", 0x20);
+                let mut longest = self.1.lock().unwrap();
+                *longest = longest.max(asked.elapsed());
+            }
+            Ok(restart)
+        }
+    }
+
+    /// Whether a walk that rests said that the disk is silent, and the longest it waited for an answer.
+    fn silence(answer: impl Fn(&str) + Send + Sync, told: &AtomicBool) -> Duration {
+        let ask = Ask { dir: PathBuf::new(), svc: None, covered: false, skipped: true };
+        let s = Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) };
+        let src = Slow(answer, Mutex::default());
+        let t = Tree::walk(&src, Path::new(r"Q:\disk"), &ask, &s, true, None, &mut |_, silent| _ = silent.then(|| told.store(true, Ordering::Relaxed))).unwrap();
+        assert_eq!(t.index.len(), 9);
+        src.1.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_disk_that_is_only_busy_is_not_called_silent() {
+        let told = AtomicBool::new(false);
+        let longest = silence(|_| std::thread::sleep(SILENT * 27 / 50), &told);
+        // On a computer that stood still meanwhile it did not answer for that long.
+        assert!(!told.into_inner() || longest >= SILENT, "the longest answer took {longest:?}");
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_is_called_silent() {
+        let told = AtomicBool::new(false);
+        let begun = Instant::now();
+        let wait = |dir: &str| while dir.ends_with('c') && !told.load(Ordering::Relaxed) && begun.elapsed() < Duration::from_secs(300) {
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(silence(wait, &told) >= SILENT && told.into_inner());
     }
 
     #[test]

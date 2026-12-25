@@ -181,6 +181,15 @@ pub struct WalkOptions {
 /// The work between two rests of a paced walk ([`WalkOptions::duty`]).
 pub const PACE_SLICE: Duration = Duration::from_millis(50);
 
+/// The longest rest of a paced walk. One answer of a busy disk takes seconds; the next question is
+/// not put off by as long again.
+const LONGEST_REST: Duration = Duration::from_secs(1);
+
+/// How long a paced walk rests after so much work, for `duty` percent.
+fn rest_after(worked: Duration, duty: u32) -> Duration {
+    (worked * (100 - duty) / duty).min(LONGEST_REST)
+}
+
 impl Default for WalkOptions {
     fn default() -> Self {
         Self {
@@ -661,8 +670,7 @@ where
                 loop {
                     if duty < 100 && working_since.elapsed() >= PACE_SLICE {
                         // Rest outside the queue lock, in short steps so a cancel stays prompt.
-                        let rest_until =
-                            Instant::now() + working_since.elapsed() * (100 - duty) / duty;
+                        let rest_until = Instant::now() + rest_after(working_since.elapsed(), duty);
                         while !cancel.load(Ordering::Relaxed) && Instant::now() < rest_until {
                             std::thread::sleep(
                                 rest_until
@@ -1535,6 +1543,14 @@ impl Drop for BackgroundPriorityGuard {
 mod tests {
     use super::*;
     use fm_fs::attrs::ARCHIVE;
+
+    #[test]
+    fn a_paced_walk_does_not_rest_as_long_as_a_slow_answer_took() {
+        let ms = Duration::from_millis;
+        assert_eq!(rest_after(ms(50), 40), ms(75));
+        assert_eq!(rest_after(ms(500), 50), ms(500));
+        assert_eq!(rest_after(Duration::from_secs(30), 33), LONGEST_REST);
+    }
 
     #[test]
     fn cloud_reparse_tags_match_only_cloud_family() {
