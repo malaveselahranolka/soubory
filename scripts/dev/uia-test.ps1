@@ -451,7 +451,7 @@ try {
   try {
     foreach ($n in 'foto.txt', 'zaloha\foto.txt', 'foto (1).txt') { [IO.File]::WriteAllText("$d\$n", 'the same in all of them') }
     $Tog = [System.Windows.Automation.TogglePattern]::Pattern
-    Other @('--dev-keys', 'size:1100:700,wait:1500,dups') {
+    Other @('--dev-keys', 'size:1100:700,wait:5000,dups') {
       param($r)
       function Rows { Kids (Wait $r 'Duplicity: *') | Where-Object { $_.Current.ControlType -eq $CT::ListItem } }
       [Ev]::Said.Clear()

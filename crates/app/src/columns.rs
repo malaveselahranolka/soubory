@@ -184,7 +184,7 @@ pub fn shown(app: &App) -> Set {
     }
     if matches!(app.tab().loc, Loc::Duplicates(_)) {
         // The boxes stay the longest. The place tells the copies apart, so it takes what room there is.
-        const NAME: f32 = 130.0;
+        const NAME: f32 = 160.0;
         let mut room = app.lay.body.w - 2.0 * layout::INSET - NAME;
         let mut full = false;
         v.retain_mut(|(c, w)| {
@@ -198,11 +198,10 @@ pub fn shown(app: &App) -> Set {
             room -= if full { 0.0 } else { *w };
             !full
         });
-        // Less than an ordinary list leaves the name.
-        if room + NAME < 160.0
+        if room < 0.0
             && let Some(name) = v.iter_mut().find(|c| c.0 == Col::Name)
         {
-            name.1 = room.max(0.0) + NAME;
+            name.1 = (NAME + room).max(MIN_W);
         }
         return v;
     }
