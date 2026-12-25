@@ -483,7 +483,8 @@ impl Lib {
                     return Ok(vec![SINGLE]);
                 }
             }
-            return Err(a.why(false));
+            // Out of time the first read fails, whatever is in the file.
+            return if Instant::now() >= until { Ok(vec![PART]) } else { Err(a.why(false)) };
         }
         let mut out = vec![0];
         for n in 0.. {
@@ -909,8 +910,7 @@ mod tests {
         let b = read(&p, false, later()).unwrap();
         assert_eq!((b[0], b.len()), (PART, 1 + ENTRIES * 14));
         // No time at all: nothing to show and nothing wrong with the archive.
-        let b = read(&p, false, Instant::now());
-        assert!(b == Ok(vec![PART]) || b == Err(Why::Broken), "{b:?}");
+        assert_eq!([false, true].map(|single| read(&p, single, Instant::now())), [Ok(vec![PART]), Ok(vec![PART])]);
         assert!(matches!(shown(&[PART], "", false).content, Content::Stuck));
     }
 }
