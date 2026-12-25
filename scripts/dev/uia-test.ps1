@@ -43,6 +43,9 @@ public static class Acc {
   [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible a);
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int hh, uint f);
   [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+  // A button of a dialog of Windows: the old client gives it no pattern to press it by.
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  public static void Press(int h) { PostMessage(new IntPtr(h), 0xF5, IntPtr.Zero, IntPtr.Zero); }
   public static string Name(IntPtr h) { var g = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71"); Accessibility.IAccessible a; return AccessibleObjectFromWindow(h, 0xFFFFFFFC, ref g, out a) == 0 ? a.get_accName(0) : null; }
 }
 '@
@@ -477,9 +480,10 @@ try {
       $all16 = @($ask.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition))
       "  question: " + (($all16 | ForEach-Object { "'$($_.Current.Name)'" }) -join ', ')
       Check 'it asks first' ([bool]($all16 | Where-Object { $_.Current.Name -like 'Kopírovat doprava 2 chybějící položky (*' }) -and -not (Test-Path "$base\vpravo\a.txt"))
-      ($all16 | Where-Object { $_.Current.ControlType -eq $CT::Button -and $_.Current.Name -eq 'Kopírovat' }).GetCurrentPattern($Inv).Invoke()
+      [Acc]::Press(($all16 | Where-Object { $_.Current.Name -eq 'Kopírovat' } | Select-Object -First 1).Current.NativeWindowHandle)
       $null = Until { $b = @(& $bars); $b.Count -eq 2 -and @(Kids $b[0])[0].Current.Name -eq 'Kopírovat doprava' }
       $copy = @(Kids @(& $bars)[0])[0]
+      "  after: $((& $bars | ForEach-Object { $_.Current.Name }) -join ' | '), '$($copy.Current.Name)' $($copy.Current.IsEnabled), row '$(& $help 'Levý' 'a.txt')', files $((Get-ChildItem -Recurse -Name "$base\vpravo") -join ', ')"
       Check 'copied, nothing more to copy' ((Test-Path "$base\vpravo\a.txt") -and (Test-Path "$base\vpravo\spolu\navic.txt") -and -not $copy.Current.IsEnabled -and (& $help 'Levý' 'a.txt') -like '*stejné*')
     }
   } finally { $env:FM_DEV_DIALOGS = $null; Remove-Item -Recurse -Force $base; $d = $all }
