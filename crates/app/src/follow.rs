@@ -86,11 +86,11 @@ impl Ways {
         }
     }
 
-    /// A place in an archive that went along: the same way inside it. The archive is asked for once, and
-    /// a server gets a moment.
+    /// A place in an archive that went along: the same way inside it. The shell is asked for the archive
+    /// once and gets a moment; one on a server is not asked for, that could hold up the window.
     fn archived(&self, id: &ShellId, name: &str) -> Option<Loc> {
         let was = shellns::archive_of(id)?;
-        let now = self.path(&was)?;
+        let now = self.path(&was).filter(|p| !crate::fsys::hung(p) && !crate::fsys::is_remote(p))?;
         let find = |p: &PathBuf| {
             let p = p.clone();
             crate::bg::within(crate::shell::DRAG_WAIT, move || crate::open::as_folder(&p)).flatten()

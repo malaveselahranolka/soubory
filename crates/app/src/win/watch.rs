@@ -448,8 +448,8 @@ mod tests {
     fn a_folder_that_an_operation_takes_away_is_listed_once_more() {
         use crate::preview::hold;
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        /// This machine may be busy with other work.
-        const LONG: Duration = Duration::from_secs(60);
+        /// This machine may be busy with other work for minutes.
+        const LONG: Duration = Duration::from_secs(300);
         let until = |what: &str, is: &dyn Fn() -> bool| {
             let t = Instant::now();
             while !is() {

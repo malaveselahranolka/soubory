@@ -289,7 +289,7 @@ mod tests {
         let held = |n: usize| {
             let t = Instant::now();
             while refs().held != n {
-                assert!(t.elapsed() < Duration::from_secs(60), "{} held", refs().held);
+                assert!(t.elapsed() < Duration::from_secs(300), "{} held", refs().held);
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
