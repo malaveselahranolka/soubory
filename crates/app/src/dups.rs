@@ -182,13 +182,25 @@ fn parts<'a>(classes: impl IntoIterator<Item = &'a Class>, ticks: &HashSet<PathB
 }
 
 /// Opens a file of the list again, if it is still the one that was compared. `share` holds for others
-/// as long as it stays open.
-fn again(f: &Twin, share: FILE_SHARE_MODE) -> Option<Opened> {
-    let o = content::open_sharing(f.path(), share).ok()?;
+/// as long as it stays open. A disk that is only busy is waited for, each as long as `left` says. An error:
+/// it is not to be had, true when that is because its disk does not answer (or after a cancel).
+fn again(f: &Twin, share: FILE_SHARE_MODE, left: &mut HashMap<Option<String>, Duration>) -> Result<Opened, bool> {
+    let left = left.entry(crate::links::key(f.path())).or_insert_with(ops::patience);
+    let o = loop {
+        if !ops::answers(f.path(), left) {
+            return Err(true);
+        }
+        match content::open_sharing(f.path(), share) {
+            // (Not for ever, should Windows itself say so each time.)
+            Err(Refused::Failed(e)) if ops::is_silent(&e) && !left.is_zero() => *left = left.saturating_sub(Duration::from_millis(100)),
+            Err(Refused::Failed(e)) if ops::is_silent(&e) => return Err(true),
+            o => break o.map_err(|_| false)?,
+        }
+    };
     let mut now = o.facts.clone();
     // Where it was not known (or is not any more: `back`), the bytes are compared once more.
     now.changed = f.facts.changed.and(now.changed);
-    (now == f.facts).then_some(o)
+    if now == f.facts { Ok(o) } else { Err(false) }
 }
 
 /// A file on its way into the Bin and the copy it goes for, both open.
@@ -219,40 +231,45 @@ fn to_bin(owner: HWND, parts: &[Part]) -> Report {
     // What an earlier operation has to do with them comes first, and finds nothing held.
     progress::ready(ops::Kind::Recycle, &parts.iter().flat_map(|p| &p.go).map(|f| Item::new(f.path())).collect::<Vec<_>>());
     let _away = crate::preview::let_go(parts.iter().flat_map(|p| &p.go).map(Twin::path));
-    let (held, left) = hold(parts);
+    let (held, not) = hold(parts);
     // The small ones first: a disk without a Bin is found out by one of them.
     let mut items: Vec<_> = held.iter().map(|(p, h)| (h.file.facts.size, p.clone())).collect();
     items.sort();
     let mut r = ops::only_if(move |p| held.get(p).is_some_and(|h| h.may_go(p)), || ops::run_binned(owner, items.into_iter().map(|i| Item::new(i.1)).collect()));
-    r.skipped += left;
+    r.skipped += not.skipped;
+    r.failed.extend(not.failed);
     r.once = true;
     r
 }
 
-/// Those that may go, each with its copy, as far as that can be told without reading them, and how many
+/// Those that may go, each with its copy, as far as that can be told without reading them, and which
 /// may not.
-fn hold(parts: &[Part]) -> (HashMap<PathBuf, Held>, usize) {
-    let (mut held, mut left) = (HashMap::new(), 0);
+fn hold(parts: &[Part]) -> (HashMap<PathBuf, Held>, Report) {
+    let (mut held, mut not, mut left) = (HashMap::new(), Report::default(), HashMap::new());
+    let silent = |f: &Twin| ops::Failed { src: f.path().to_path_buf(), to: None, hr: ERROR_TIMEOUT.to_hresult().0 };
     for p in parts {
-        let Some((kept, copy)) = p.keep.iter().find_map(|f| Some((f, again(f, FILE_SHARE_READ)?))) else {
-            left += p.go.len();
-            continue;
-        };
-        let copy = Rc::new(copy);
+        let mut waits = false;
+        let copy = p.keep.iter().find_map(|f| again(f, FILE_SHARE_READ, &mut left).map(|o| (f, Rc::new(o))).map_err(|s| waits |= s).ok());
         for f in &p.go {
+            let file = match &copy {
+                Some(_) => again(f, FILE_SHARE_READ | FILE_SHARE_DELETE, &mut left),
+                None => Err(waits),
+            };
             // (`run_binned` says so.)
             if progress::stopped() {
-                return (held, left);
+                return (held, not);
             }
-            // Not the same file under another path either.
-            let file = again(f, FILE_SHARE_READ | FILE_SHARE_DELETE).filter(|o| o.facts.id.is_none() || (o.facts.volume, o.facts.id) != (copy.facts.volume, copy.facts.id));
-            match file {
-                Some(file) => drop(held.insert(f.path().to_path_buf(), Held { file, copy: copy.clone(), sure: kept.facts.sure() && f.facts.sure(), same: OnceCell::new() })),
-                None => left += 1,
+            match (file, &copy) {
+                // Not the same file under another path either.
+                (Ok(file), Some((kept, copy))) if file.facts.id.is_none() || (file.facts.volume, file.facts.id) != (copy.facts.volume, copy.facts.id) => {
+                    held.insert(f.path().to_path_buf(), Held { file, copy: copy.clone(), sure: kept.facts.sure() && f.facts.sure(), same: OnceCell::new() });
+                }
+                (Err(true), _) => not.failed.push(silent(f)),
+                _ => not.skipped += 1,
             }
         }
     }
-    (held, left)
+    (held, not)
 }
 
 /// "1 soubor", "2 soubory", "124 souborů".
@@ -290,7 +307,8 @@ fn told(asked: usize, r: &Report) -> (String, bool) {
     // Of what a cancel did not get to nobody knows more.
     let left = if r.cancelled { rest.min(r.skipped + r.failed.len()) } else { rest };
     let silent = r.failed.iter().filter(|f| f.hr == ERROR_TIMEOUT.to_hresult().0).count().min(left);
-    let changed = left - silent;
+    let denied = r.failed.iter().filter(|f| ops::is_denied(f.hr)).count().min(left - silent);
+    let changed = left - silent - denied;
     let mut v = vec![match gone {
         0 => "Do koše se nic nepřesunulo.".to_string(),
         n => format!("{} do koše {}{}.", form(n, ["Přesunut", "Přesunuty", "Přesunuto"]), files(n), if r.cancelled { form(n, [", vrátíte ho Ctrl+Z", ", vrátíte je Ctrl+Z", ", vrátíte je Ctrl+Z"]) } else { "" }),
@@ -308,11 +326,18 @@ fn told(asked: usize, r: &Report) -> (String, bool) {
             "zůstalo: od hledání se změnily nebo je používá jiný program",
         ])));
     }
+    if denied > 0 {
+        v.push(format!("{} {}.", thousands(denied), form(denied, [
+            "zůstal: chybí k němu oprávnění",
+            "zůstaly: chybí k nim oprávnění",
+            "zůstalo: chybí k nim oprávnění",
+        ])));
+    }
     if silent > 0 {
         v.push(format!("{} {}.", thousands(silent), form(silent, [
-            "zůstal: jeho jednotka neodpovídá",
-            "zůstaly: jejich jednotka neodpovídá",
-            "zůstalo: jejich jednotka neodpovídá",
+            "zůstal: jednotka s ním nebo s jeho kopií neodpovídá",
+            "zůstaly: jednotka s nimi nebo s jejich kopiemi neodpovídá",
+            "zůstalo: jednotka s nimi nebo s jejich kopiemi neodpovídá",
         ])));
     }
     if none > 0 {
@@ -1994,6 +2019,81 @@ mod tests {
         assert_eq!(told(2, &r), ("Přesunut do koše 1 soubor. 1 zůstal: v koši pro něj nemusí být místo, nebo na jeho jednotce koš není.".into(), false));
     }
 
+    /// A long listing in another tab keeps the disk busy for a moment: it is waited for.
+    #[test]
+    fn a_disk_that_is_busy_for_a_moment_is_waited_for() {
+        let d = Dir::new("busy");
+        let _bin = Bin(&d);
+        (1..=3).for_each(|i| drop(d.file(&format!("a{i}"), b"content")));
+        let c = classes_in(&d);
+        fsys::HANGS.set(10);
+        let r = to_bin(HWND::default(), &parts(&c, &named(&d, &["a2", "a3"])));
+        assert_eq!((told(2, &r), d.left(), fsys::HANGS.get()), (("Přesunuty do koše 2 soubory.".into(), true), vec!["a1".to_string()], 0), "{r:?}");
+    }
+
+    /// Not for ever, once for all that is on it, and it is not said that the files have changed.
+    #[test]
+    fn a_disk_that_does_not_answer_is_said_to() {
+        let d = Dir::new("silent");
+        let _bin = Bin(&d);
+        (1..=3).for_each(|i| drop(d.file(&format!("a{i}"), b"first")));
+        (1..=3).for_each(|i| drop(d.file(&format!("b{i}"), b"the second")));
+        let mut c = classes_in(&d);
+        let ticks = named(&d, &["a2", "a3", "b3"]);
+        ops::tests::PATIENCE.set(Duration::from_millis(20));
+        fsys::HANGS.set(usize::MAX);
+        let r = to_bin(HWND::default(), &parts(&c, &ticks));
+        let asked = usize::MAX - fsys::HANGS.replace(0);
+        assert_eq!(told(3, &r), ("Do koše se nic nepřesunulo. 3 zůstaly: jednotka s nimi nebo s jejich kopiemi neodpovídá.".into(), false), "{r:?}");
+        assert!((r.failed.len(), r.skipped, d.left().len()) == (3, 0, 6) && asked < 15, "{asked} {r:?}");
+        // Here only the copies that are to stay are on such a disk. The other group has one more.
+        let far = PathBuf::from(r"Y:\a1");
+        fsys::hangs(&far, true);
+        for (c, n) in c.iter_mut().zip(["b1", "a1"]) {
+            let f = c.files.iter_mut().find(|f| f.path() == d.0.join(n)).unwrap();
+            f.e.full = Some(far.clone());
+        }
+        let r = to_bin(HWND::default(), &parts(&c, &ticks));
+        fsys::hangs(&far, false);
+        assert_eq!(told(3, &r).0, "Přesunut do koše 1 soubor. 2 zůstaly: jednotka s nimi nebo s jejich kopiemi neodpovídá.", "{r:?}");
+        assert_eq!(d.left(), ["a1", "a2", "a3", "b1", "b2"]);
+    }
+
+    /// A cancel while it is waited for says nothing about the files.
+    #[test]
+    fn a_cancel_while_the_disk_is_waited_for_says_so() {
+        let d = Dir::new("waitcancel");
+        (1..=3).for_each(|i| drop(d.file(&format!("a{i}"), b"content")));
+        let p = parts(&classes_in(&d), &named(&d, &["a2", "a3"]));
+        let op = progress::begin(HWND::default(), "zkouška".into(), None, progress::Plan::default());
+        let r = progress::work(&op, |h| {
+            fsys::HANGS.set(usize::MAX);
+            progress::tests::cancel_at(3);
+            to_bin(h, &p)
+        });
+        fsys::HANGS.set(0);
+        progress::end(&op);
+        assert_eq!((told(2, &r).0.as_str(), d.left().len()), ("Zrušeno. Do koše se nic nepřesunulo. 2 soubory nepřišly na řadu.", 3), "{r:?}");
+    }
+
+    /// As in a folder where the user may read and nothing else.
+    #[test]
+    fn a_file_the_user_may_not_delete_is_said_to_be_one() {
+        let d = Dir::new("denied");
+        let _bin = Bin(&d);
+        (1..=3).for_each(|i| drop(d.file(&format!("a{i}"), b"content")));
+        let mut c = classes_in(&d);
+        let icacls = |p: &Path, args: &[&str]| assert!(crate::helper::quiet("icacls").arg(p).args(args).output().unwrap().status.success());
+        icacls(&d.0.join("a2"), &["/deny", "*S-1-1-0:(DE)"]);
+        icacls(&d.0, &["/deny", "*S-1-1-0:(DC)"]);
+        // (The file itself was changed by that: looked at again.)
+        c[0].files.iter_mut().for_each(|f| f.facts = content::open(f.path()).unwrap().facts);
+        let r = to_bin(HWND::default(), &parts(&c, &named(&d, &["a2", "a3"])));
+        icacls(&d.0, &["/remove:d", "*S-1-1-0"]);
+        icacls(&d.0.join("a2"), &["/remove:d", "*S-1-1-0"]);
+        assert_eq!((told(2, &r).0.as_str(), d.left()), ("Přesunut do koše 1 soubor. 1 zůstal: chybí k němu oprávnění.", vec!["a1".to_string(), "a2".into()]), "{r:?}");
+    }
+
     /// A disk that does not say which file it is, or when it was last changed: the bytes are compared
     /// once more, whatever else has stayed the same.
     #[test]
@@ -2023,7 +2123,7 @@ mod tests {
         let long = "Přesunuto do koše 121 souborů. 3 zůstaly: od hledání se změnily nebo je používá jiný program. 2 zůstaly: v koši pro ně nemusí být místo, nebo na jejich jednotce koš není.";
         assert_eq!(told(126, &r(121, 2, 0)), (long.into(), false));
         let silent = ops::Failed { src: "a".into(), to: None, hr: ERROR_TIMEOUT.to_hresult().0 };
-        assert_eq!(told(5, &Report { failed: vec![silent; 2], ..r(2, 0, 0) }).0, "Přesunuty do koše 2 soubory. 1 zůstal: od hledání se změnil nebo ho používá jiný program. 2 zůstaly: jejich jednotka neodpovídá.");
+        assert_eq!(told(5, &Report { failed: vec![silent; 2], ..r(2, 0, 0) }).0, "Přesunuty do koše 2 soubory. 1 zůstal: od hledání se změnil nebo ho používá jiný program. 2 zůstaly: jednotka s nimi nebo s jejich kopiemi neodpovídá.");
         assert_eq!(told(6, &r(0, 5, 1)).0, "Do koše se nic nepřesunulo. 5 zůstalo: v koši pro ně nemusí být místo, nebo na jejich jednotce koš není. 1 soubor koš hned vyhodil, protože je plný: je smazaný natrvalo.");
     }
 

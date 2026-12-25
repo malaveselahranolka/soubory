@@ -544,7 +544,7 @@ pub(in crate::shell) fn again_after(held: std::fs::File) {
     AGAIN.set(Some(Box::new(|| drop(held))));
 }
 
-pub(super) fn patience() -> Duration {
+pub fn patience() -> Duration {
     PATIENCE.get()
 }
 

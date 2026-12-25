@@ -224,7 +224,7 @@ fn is_cancel(hr: i32) -> bool {
     matches!(hr as u32, 0x8027_0000 | 0x8027_0001 | 0x8007_04C7 | 0x8000_4004)
 }
 
-fn is_denied(hr: i32) -> bool {
+pub fn is_denied(hr: i32) -> bool {
     matches!(hr as u32, 0x8007_0005 | 0x8027_0002 | 0x8027_0021 | 0x8027_0022)
 }
 
@@ -933,15 +933,15 @@ fn into_bin(items: &[Item]) -> Report {
 
 /// How long a disk that does not answer is waited for.
 #[cfg(not(test))]
-fn patience() -> Duration {
+pub fn patience() -> Duration {
     Duration::from_secs(30)
 }
 #[cfg(test)]
-use tests::patience;
+pub use tests::patience;
 
 /// Whether the disk of `p` answers. A healthy one is only busy for a while (a long listing in another tab),
 /// so it is waited for while there is patience `left`. False also after a cancel.
-fn answers(p: &Path, left: &mut Duration) -> bool {
+pub fn answers(p: &Path, left: &mut Duration) -> bool {
     while fsys::hung(p) {
         if left.is_zero() || fsys::dead(p) || progress::stopped() {
             return false;
@@ -954,7 +954,7 @@ fn answers(p: &Path, left: &mut Duration) -> bool {
 }
 
 /// A listing that was not made, the disk did not answer.
-fn is_silent(e: &std::io::Error) -> bool {
+pub fn is_silent(e: &std::io::Error) -> bool {
     e.raw_os_error() == Some(ERROR_TIMEOUT.0 as i32)
 }
 
