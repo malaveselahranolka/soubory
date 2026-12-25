@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 #[cfg(not(test))]
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::*;
@@ -70,8 +70,9 @@ pub enum Fact {
     DirGone(PathBuf),
     /// In the bin as this very `$R…` file.
     Recycled(PathBuf, PathBuf),
-    /// A picture turned in its file, to the right by so many quarters; its size and time since then.
-    Turned { path: PathBuf, quarters: u8, stamp: (u64, u64) },
+    /// A picture turned in its file, to the right by so many quarters: its size and time since then,
+    /// and the time before.
+    Turned { path: PathBuf, quarters: u8, stamp: (u64, SystemTime), before: SystemTime },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

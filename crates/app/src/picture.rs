@@ -3,6 +3,7 @@
 use crate::{exif, png, swap::Old};
 use std::io;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::{PROPBAG2, PROPVARIANT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream, STATFLAG_NONAME, STREAM_SEEK_SET};
@@ -131,6 +132,8 @@ pub fn turn(path: &Path, quarters: u8) -> Result<Turned, No> {
         }
     } else if bytes.starts_with(b"\x89PNG") {
         all(&mut old, &mut bytes)?;
+        let side = |at| bytes.get(at..at + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        let _alone = alone(side(16), side(20));
         match png::turn(&bytes, quarters) {
             Ok(new) if same_picture(&bytes, &new, quarters) == Some(true) => Some(New { bytes: new, format: Format::Png, white: false, first: false }),
             Err(png::No::Several) => return Err(No::Several),
@@ -191,10 +194,11 @@ pub fn made_of(path: &Path, job: &Job) -> Result<New, No> {
         }
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
-        let long = w.max(h);
-        if job.side.is_some_and(|s| long <= s) {
-            return Err(No::Small);
-        }
+        let to = match job.side {
+            Some(side) => Some(smaller((w, h), side).ok_or(No::Small)?),
+            None => None,
+        };
+        let _alone = alone(w, h);
         let lossless = [GUID_ContainerFormatPng, GUID_ContainerFormatGif, GUID_ContainerFormatBmp, GUID_ContainerFormatTiff, GUID_ContainerFormatDds].contains(&dec.GetContainerFormat()?);
         let kind: IWICPixelFormatInfo2 = wic.CreateComponentInfo(&frame.GetPixelFormat()?)?.cast()?;
         let palette = wic.CreatePalette()?;
@@ -210,10 +214,9 @@ pub fn made_of(path: &Path, job: &Job) -> Result<New, No> {
             (GUID_WICPixelFormat32bppBGRA, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat24bppBGR, 1)
         };
         let (mut src, colours) = coloured(&wic, &frame, &kind)?;
-        if let Some(side) = job.side {
-            let part = |v: u32| ((v as u64 * side as u64 + long as u64 / 2) / long as u64).max(1) as u32;
+        if let Some((w, h)) = to {
             let scaler = wic.CreateBitmapScaler()?;
-            scaler.Initialize(&converted(&wic, &src, if clear { &multiplied } else { &opaque })?, part(w), part(h), WICBitmapInterpolationModeHighQualityCubic)?;
+            scaler.Initialize(&converted(&wic, &src, if clear { &multiplied } else { &opaque })?, w, h, WICBitmapInterpolationModeHighQualityCubic)?;
             src = scaler.cast()?;
         }
         let turns = [orientation(&frame), (job.quarters > 0).then_some(WICBitmapTransformOptions(job.quarters as i32 % 4))];
@@ -242,6 +245,20 @@ pub fn made_of(path: &Path, job: &Job) -> Result<New, No> {
         let bytes = encoded(&wic, format, (w, h), layout, &px, colours, &frame)?;
         Ok(New { bytes, format, white, first })
     }
+}
+
+/// The size with the longer side only `side` long. None: it is no longer now.
+pub fn smaller((w, h): (u32, u32), side: u32) -> Option<(u32, u32)> {
+    let long = w.max(h);
+    let part = |v: u32| ((v as u64 * side as u64 + long as u64 / 2) / long as u64).max(1) as u32;
+    (long > side).then(|| (part(w), part(h)))
+}
+
+static BIG: Mutex<()> = Mutex::new(());
+
+/// Pictures over 100 megapixels one after another: each takes a gigabyte or more.
+fn alone(w: u32, h: u32) -> Option<MutexGuard<'static, ()>> {
+    (w as u64 * h as u64 > 100_000_000).then(|| BIG.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// How large the picture is, standing upright. None: nothing can be made of it.
@@ -303,15 +320,15 @@ fn coloured(wic: &IWICImagingFactory, frame: &IWICBitmapFrameDecode, kind: &IWIC
             Some(b.get(16..20)? == b"RGB ")
         };
         for c in all.into_iter().flatten() {
-            let foreign = match c.GetType()? {
-                WICColorContextProfile => match space(&c) {
+            let foreign = if c.GetType()? == WICColorContextProfile {
+                match space(&c) {
                     Some(true) if kind.GetChannelCount()? != 1 => return Ok((src, Some(c))),
                     Some(_) => true,
                     None => false,
-                },
+                }
+            } else {
                 // Adobe RGB is told by a number.
-                WICColorContextExifColorSpace => c.GetExifColorSpace()? == 2,
-                _ => false,
+                c.GetType()? == WICColorContextExifColorSpace && c.GetExifColorSpace()? == 2
             };
             if foreign {
                 let (srgb, t) = (wic.CreateColorContext()?, wic.CreateColorTransformer()?);
@@ -362,22 +379,29 @@ fn without_alpha(px: &mut Vec<u8>, one: usize) {
     px.truncate(px.len() / 4 * 3);
 }
 
-/// What a new file takes along of the old one, by the names Windows has for it in every format.
-const KEPT: [windows::core::PCWSTR; 20] = [
+/// What a new file takes along of the old one, by the names Windows has for it in every format. What
+/// is no whole number goes as the two that are stored: Windows says it as one, but takes it back only so.
+const KEPT: [windows::core::PCWSTR; 26] = [
     w!("System.Photo.DateTaken"),
     w!("System.Photo.CameraManufacturer"),
     w!("System.Photo.CameraModel"),
     w!("System.Photo.LensManufacturer"),
     w!("System.Photo.LensModel"),
-    w!("System.Photo.ExposureTime"),
-    w!("System.Photo.FNumber"),
+    w!("System.Photo.ExposureTimeNumerator"),
+    w!("System.Photo.ExposureTimeDenominator"),
+    w!("System.Photo.FNumberNumerator"),
+    w!("System.Photo.FNumberDenominator"),
     w!("System.Photo.ISOSpeed"),
-    w!("System.Photo.FocalLength"),
-    w!("System.GPS.Latitude"),
+    w!("System.Photo.FocalLengthNumerator"),
+    w!("System.Photo.FocalLengthDenominator"),
+    w!("System.GPS.LatitudeNumerator"),
+    w!("System.GPS.LatitudeDenominator"),
     w!("System.GPS.LatitudeRef"),
-    w!("System.GPS.Longitude"),
+    w!("System.GPS.LongitudeNumerator"),
+    w!("System.GPS.LongitudeDenominator"),
     w!("System.GPS.LongitudeRef"),
-    w!("System.GPS.Altitude"),
+    w!("System.GPS.AltitudeNumerator"),
+    w!("System.GPS.AltitudeDenominator"),
     w!("System.GPS.AltitudeRef"),
     w!("System.Title"),
     w!("System.Author"),
@@ -480,7 +504,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::swap::tests::Dir;
     use std::path::PathBuf;
-    use windows::Win32::System::Com::StructuredStorage::{PropVariantGetDoubleElem, PropVariantGetElementCount};
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantGetElementCount, PropVariantGetUInt32Elem};
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Variant::*;
     use windows::core::PCWSTR;
@@ -648,7 +672,7 @@ pub(crate) mod tests {
                     return String::new();
                 }
                 let several = v.Anonymous.Anonymous.vt.0 & VT_VECTOR.0 != 0;
-                if several { (0..PropVariantGetElementCount(&v)).map(|k| format!("{} ", PropVariantGetDoubleElem(&v, k).unwrap_or(-1.0))).collect() } else { v.to_string() }
+                if several { (0..PropVariantGetElementCount(&v)).map(|k| format!("{} ", PropVariantGetUInt32Elem(&v, k).unwrap())).collect() } else { v.to_string() }
             }).collect()
         }
     }
@@ -841,6 +865,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn huge_pictures_wait_for_each_other() {
+        assert!(alone(12_000, 8_000).is_none());
+        let one = alone(20_000, 6_000);
+        assert!(one.is_some() && BIG.try_lock().is_err());
+        drop(one);
+        assert!(BIG.try_lock().is_ok());
+    }
+
+    #[test]
     fn a_smaller_picture_has_the_side_asked_for() {
         com();
         let d = Dir::new("smaller");
@@ -909,21 +942,26 @@ pub(crate) mod tests {
             (w!("System.Photo.ISOSpeed"), number(400)),
             (w!("System.Title"), text("Moře")),
             (w!("System.Copyright"), text("Jana")),
-            (w!("/app1/ifd/gps/{ushort=2}"), place),
             (w!("System.GPS.LatitudeRef"), text("N")),
+            (w!("System.GPS.AltitudeRef"), PROPVARIANT::from(1u8)),
+            (w!("/app1/ifd/gps/{ushort=2}"), place),
+            (w!("/app1/ifd/gps/{ushort=6}"), PROPVARIANT::from(10u64 << 32 | 2345)),
+            (w!("/app1/ifd/exif/{ushort=33434}"), PROPVARIANT::from(200u64 << 32 | 1)),
+            (w!("/app1/ifd/exif/{ushort=33437}"), PROPVARIANT::from(10u64 << 32 | 28)),
+            (w!("/app1/ifd/exif/{ushort=37386}"), PROPVARIANT::from(10u64 << 32 | 505)),
             (ORIENTATION, number(6)),
         ];
-        let names: Vec<PCWSTR> = says[..6].iter().map(|s| s.0).chain([w!("System.GPS.LatitudeRef"), w!("System.GPS.Latitude")]).collect();
+        let names: Vec<PCWSTR> = says[..8].iter().map(|s| s.0).chain([w!("System.GPS.LatitudeNumerator"), w!("System.GPS.LatitudeDenominator"), w!("System.GPS.Altitude"), w!("System.Photo.ExposureTime"), w!("System.Photo.FNumber"), w!("System.Photo.FocalLength")]).collect();
         let p = d.file("a.jpg", &file(&GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, (100, 50), &[&colours(100, 50)], &says));
         let was = said(&p, &names);
         assert!(was.iter().all(|s| !s.is_empty()), "{was:?}");
         let to = |format| made_of(&p, &Job { side: Some(20), format: Some(format), ..Default::default() }).unwrap().bytes;
         let jpg = d.file("b.jpg", &to(Format::Jpg));
-        eprintln!("a JPEG says {was:?} {:?}", said(&jpg, &names));
         assert_eq!(said(&jpg, &names), was);
         assert_eq!(said(&jpg, &[ORIENTATION])[0], "");
+        // It has no place for where that was.
         let png = said(&d.file("b.png", &to(Format::Png)), &names);
-        eprintln!("a PNG says {png:?}");
+        assert_eq!((&png[1..6], &png[11..]), (&was[1..6], &was[11..]));
     }
 
     #[test]

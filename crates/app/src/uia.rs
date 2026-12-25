@@ -95,9 +95,10 @@ enum Kind {
     Divider,
     /// The list under a text field.
     Suggest,
-    /// The command palette and the batch rename sheet, both over the window.
+    /// The command palette, the batch rename and the resize sheet, all over the window.
     Palette,
     Batch,
+    Resize,
     /// The settings sheet over the window, and an element of it (settings::elements code).
     Settings,
     Setting(u16),
@@ -193,6 +194,9 @@ fn top_level(app: &App) -> Vec<(Kind, bool)> {
     if app.batch.is_some() {
         return vec![(Kind::Batch, false)];
     }
+    if app.resize.is_some() {
+        return vec![(Kind::Resize, false)];
+    }
     let mut v = vec![(Kind::Toolbar, false)];
     let there = [(app.suggest.is_some(), Kind::Suggest), (app.sidebar_on, Kind::Sidebar), (app.lay.tabs.is_some(), Kind::Tabs)];
     v.extend(there.into_iter().filter(|t| t.0).map(|t| (t.1, false)));
@@ -259,6 +263,7 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
         Kind::Shelf => crate::shelfbar::parts(app).into_iter().map(|p| Hit::Shelf(p.0)).collect(),
         Kind::Palette => (0..crate::palette::rows(app).len()).map(Hit::Palette).collect(),
         Kind::Batch => crate::batch::controls(app).into_iter().map(|c| Hit::Batch(c.0)).collect(),
+        Kind::Resize => crate::resize::controls(app).into_iter().map(|c| Hit::Resize(c.0)).collect(),
         _ => Vec::new(),
     }
 }
@@ -288,6 +293,7 @@ fn bar_of(h: Hit) -> Kind {
         Hit::Shelf(_) => Kind::Shelf,
         Hit::Palette(_) => Kind::Palette,
         Hit::Batch(_) => Kind::Batch,
+        Hit::Resize(_) => Kind::Resize,
         _ => Kind::Toolbar,
     }
 }
@@ -335,6 +341,7 @@ fn resolve(app: &App, k: &Kind) -> Option<Kind> {
         Kind::Setting(c) => setting(app, *c).map(|_| Kind::Setting(*c)),
         Kind::Palette if app.palette.is_none() => None,
         Kind::Batch if app.batch.is_none() => None,
+        Kind::Resize if app.resize.is_none() => None,
         Kind::Pane if app.lay.preview.is_none() => None,
         Kind::Suggest if app.suggest.is_none() => None,
         Kind::Tabs if app.lay.tabs.is_none() => None,
@@ -484,14 +491,19 @@ pub fn button_name(app: &App, h: Hit) -> String {
         Hit::Crumb(k) => return crate::paint::crumb_layout(app).into_iter().nth(k).map(|c| c.2).unwrap_or_default(),
         Hit::CrumbMenu(k) => return crate::paint::crumb_layout(app).get(k).map(|c| format!("Podsložky: {}", c.2)).unwrap_or_default(),
         Hit::Palette(k) => return crate::palette::rows(app).into_iter().nth(k).map(|r| r.0).unwrap_or_default(),
-        Hit::Batch(c) => return batch_control(app, c).map(|c| c.1.to_string()).unwrap_or_default(),
+        Hit::Batch(_) | Hit::Resize(_) => return sheet_control(app, h).map(|c| c.1.to_string()).unwrap_or_default(),
         _ => "Další akce",
     }
     .to_string()
 }
 
-fn batch_control(app: &App, code: u8) -> Option<(u8, &'static str, Rect, Option<bool>)> {
-    crate::batch::controls(app).into_iter().find(|c| c.0 == code)
+fn sheet_control(app: &App, h: Hit) -> Option<(u8, &'static str, Rect, Option<bool>)> {
+    let (all, code) = match h {
+        Hit::Batch(c) => (crate::batch::controls(app), c),
+        Hit::Resize(c) => (crate::resize::controls(app), c),
+        _ => return None,
+    };
+    all.into_iter().find(|c| c.0 == code)
 }
 
 /// One of a set (views, tabs, search places): whether it is the picked one.
@@ -502,7 +514,7 @@ fn button_picked(app: &App, h: Hit) -> Option<bool> {
         Hit::Scope(k) => pill(app, k)?.1,
         Hit::Suggest(k) => crate::suggest::labels(app).get(k).map(|r| r.1),
         Hit::Palette(k) => crate::palette::rows(app).get(k).map(|r| r.1),
-        Hit::Batch(c) => batch_control(app, c).and_then(|c| c.3),
+        Hit::Batch(_) | Hit::Resize(_) => sheet_control(app, h).and_then(|c| c.3),
         _ => None,
     }
 }
@@ -543,7 +555,7 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
             Hit::IconSlider => crate::paint::bar_slots(app).slider,
             Hit::PaneClose(_) => crate::paint::close_rect(app),
             Hit::Palette(k) => crate::palette::parts(app).rows.get(*k).copied().unwrap_or_default(),
-            Hit::Batch(c) => batch_control(app, *c).map(|c| c.2).unwrap_or_default(),
+            Hit::Batch(_) | Hit::Resize(_) => sheet_control(app, *h).map(|c| c.2).unwrap_or_default(),
             h => crate::focus::rect(app, *h).unwrap_or_default(),
         },
         Kind::Sidebar => l.sidebar,
@@ -562,6 +574,7 @@ fn rect_of(app: &App, k: &Kind) -> Rect {
         }
         Kind::Palette => crate::palette::parts(app).card,
         Kind::Batch => crate::batch::parts(app).sheet,
+        Kind::Resize => crate::resize::parts(app).sheet,
         Kind::Status => l.status,
         Kind::Divider => l.divider.unwrap_or_default(),
         Kind::Settings => crate::settings::card(app),
@@ -607,6 +620,9 @@ fn focused(app: &App) -> Option<Kind> {
     }
     if app.batch.is_some() {
         return crate::batch::focused(app).map(|c| Kind::Button(Hit::Batch(c)));
+    }
+    if app.resize.is_some() {
+        return crate::resize::focused(app).map(|c| Kind::Button(Hit::Resize(c)));
     }
     match app.focus {
         Focus::Content => match app.tab().sel.focus.filter(|&f| f < app.tab().entries.len()) {
@@ -669,6 +685,7 @@ fn runtime_id(k: &Kind, right: bool) -> Vec<i32> {
         Kind::Pane => (17, 0),
         Kind::Palette => (18, 0),
         Kind::Batch => (19, 0),
+        Kind::Resize => (27, 0),
         Kind::Suggest => (20, 0),
         Kind::Sidebar => (3, 0),
         Kind::Place(_, key) => (4, hash(key)),
@@ -839,6 +856,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
             Hit::PathBar if !crate::paint::path_rest(app).contains(cx, cy) => Some(Kind::Status),
             h if controls(app, &bar_of(h)).contains(&h) => Some(Kind::Button(h)),
             _ if app.batch.is_some() => Some(Kind::Batch),
+            _ if app.resize.is_some() => Some(Kind::Resize),
             _ if app.palette.is_some() => Some(Kind::Palette),
             _ if l.pick.is_some_and(|r| r.contains(cx, cy)) => Some(Kind::PickBar),
             _ if l.preview.is_some_and(|r| r.contains(cx, cy)) => Some(Kind::Pane),
@@ -984,6 +1002,9 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Palette, UIA_NamePropertyId) => VARIANT::from("Příkazy"),
             (Kind::Batch, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Batch, UIA_NamePropertyId) => VARIANT::from("Hromadné přejmenování"),
+            (Kind::Resize, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
+            (Kind::Resize, UIA_NamePropertyId) => VARIANT::from(app.resize.as_ref().map(|r| r.title()).unwrap_or_default().as_str()),
+            (Kind::Resize, UIA_HelpTextPropertyId) => VARIANT::from(app.resize.as_ref().map(|r| r.line()).unwrap_or_default().as_str()),
             (Kind::Group(..), UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Group(g, label), UIA_NamePropertyId) => {
                 VARIANT::from(format!("{label}, {}", fsys::format_count(app.shown_groups()[*g].len)).as_str())
@@ -992,7 +1013,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Pane, UIA_NamePropertyId) => VARIANT::from(pane_text(app).as_str()),
             (Kind::Suggest, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
             (Kind::Suggest, UIA_NamePropertyId) => VARIANT::from("Návrhy"),
-            (Kind::Button(h), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(matches!(h, Hit::Batch(_)) || crate::focus::reaches(app, *h)),
+            (Kind::Button(h), UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(matches!(h, Hit::Batch(_) | Hit::Resize(_)) || crate::focus::reaches(app, *h)),
             (Kind::Divider, UIA_ControlTypePropertyId) => control(UIA_SeparatorControlTypeId),
             (Kind::Divider, UIA_NamePropertyId) => VARIANT::from("Hranice panelů"),
             (Kind::Divider, UIA_IsKeyboardFocusablePropertyId) => VARIANT::from(true),
@@ -1485,7 +1506,7 @@ pub fn act(app: &mut App, l: LPARAM) {
     let Some(pane) = pane else { return };
     let Some(mut k) = resolve(&panes::look(app, pane), kind) else { return };
     // Under a sheet only its own elements answer.
-    if app.sheet_open() && !matches!(k, Kind::Setting(_) | Kind::Button(Hit::Palette(_) | Hit::Batch(_))) {
+    if app.sheet_open() && !matches!(k, Kind::Setting(_) | Kind::Button(Hit::Palette(_) | Hit::Batch(_) | Hit::Resize(_))) {
         return;
     }
     // In the other pane it goes there first, as a press does; its ✕ only closes it, and the strip

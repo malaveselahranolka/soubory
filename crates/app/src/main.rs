@@ -69,6 +69,7 @@ mod progress;
 mod quicklook;
 mod removal;
 mod render;
+mod resize;
 mod scroll;
 mod search;
 mod sel;

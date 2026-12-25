@@ -83,6 +83,13 @@ pub fn run_plan(owner: HWND, what: String, plan: Plan, work: impl FnOnce(HWND) -
     }
 }
 
+/// `run_plan` for the window that asks. (Without a message loop, in tests, the result comes right away.)
+pub fn run_here(app: &mut App, what: String, plan: Plan, work: impl FnOnce(HWND) -> Report + Send + 'static, after: After) {
+    if let Some(d) = spawn(progress::begin(app.hwnd, what, None, plan), app.hwnd, Goal::New, move |h| (work(h), Vec::new(), Vec::new()), after, Duration::ZERO) {
+        finish(*d, Some(app));
+    }
+}
+
 /// `run` for what is mostly instant (a rename, a new folder): the result is used right away when
 /// it comes within a moment, and only a slow disk or a question takes the longer way.
 pub fn run_quick(app: &mut App, what: String, work: impl FnOnce(HWND) -> Report + Send + 'static, after: After) {
@@ -459,13 +466,13 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
                 }
                 i += 1;
             }
-            Fact::Turned { path, quarters, stamp } => {
+            Fact::Turned { path, quarters, stamp, before } => {
                 progress::step(i, rev.len(), &ops::name(path));
                 if progress::stopped() {
                     out.cancelled = true;
                     continue;
                 }
-                match crate::actions::turn_back(path, *quarters, *stamp) {
+                match crate::actions::turn_back(path, *quarters, *stamp, *before) {
                     Ok(f) => out.facts.push(f),
                     Err((again, text)) => {
                         kept.extend(again.then(|| rev[i].clone()));

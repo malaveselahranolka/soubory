@@ -210,6 +210,19 @@ pub fn cli(args: &[String]) -> i32 {
             b.focus = crate::batch::TABS[at(f)];
         }
     }
+    // `--resize SIZE[:FOCUS[:TEXT]]`: the sheet for the selected pictures (with `--kb` also its focus ring).
+    if let Some(v) = arg(args, "--resize") {
+        let mut v = v.splitn(3, ':');
+        let mut at = || v.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let (size, focus) = (at(), at());
+        crate::resize::open(&mut app);
+        crate::resize::click(&mut app, size);
+        v.next().into_iter().for_each(|t| crate::resize::typed(&mut app, t.into()));
+        if let Some(r) = &mut app.resize {
+            r.focus = crate::resize::TABS[focus as usize];
+            r.size = crate::picture::size(&r.items[0].0);
+        }
+    }
     // File operations under way, in these states.
     if let Some(v) = arg(args, "--progress") {
         app.relayout();

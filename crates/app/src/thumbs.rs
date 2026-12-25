@@ -421,6 +421,17 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_picture_is_asked_for_again() {
+        arrive(key("turned", 64), 100);
+        arrive(key("turned", 256), 100);
+        arrive(key("other", 64), 100);
+        S.with(|s| s.borrow_mut().stuck.extend([("turned".into(), 1), ("other".into(), 1)]));
+        forget(std::path::Path::new("turned"));
+        assert_eq!(held(), (100, 100, 1));
+        S.with(|s| assert_eq!(s.borrow().stuck, HashSet::from([("other".into(), 1)])));
+    }
+
+    #[test]
     fn a_long_path_gets_its_thumbnail() {
         let dir = std::env::temp_dir().join(format!("fm-test-long-{}", std::process::id()));
         let deep = (0..12).fold(dir.clone(), |d, i| d.join(format!("slozka s dlouhym jmenem {i:02}")));

@@ -5,11 +5,15 @@ use crate::app::App;
 use crate::picture::{self, Format, Job, New, No, Turned};
 use crate::progress::{self, Plan};
 use crate::shell::ops::{self, Fact, Item, Kind, Report};
-use crate::shell::{self, C_TO_JPG, C_TO_PNG, C_TURN_LEFT, C_TURN_RIGHT};
+use crate::shell::{self, C_RESIZE, C_TO_JPG, C_TO_PNG, C_TURN_LEFT, C_TURN_RIGHT};
+use std::fs::OpenOptions;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::HRESULT;
 
@@ -39,11 +43,15 @@ fn is(p: &Path, f: Format) -> bool {
     }
 }
 
+/// Files to work with, and whether each is only online.
+pub type Files = Vec<(PathBuf, bool)>;
+
 /// The selected files, when every one of them is a picture on a disk.
-pub fn pictures(app: &App) -> Option<Vec<PathBuf>> {
+fn pictures(app: &App) -> Option<Files> {
+    crate::shellns::selected_files(app)?;
     let t = app.tab();
-    let files = !t.sel.indices().iter().any(|&i| t.entries[i].is_dir);
-    crate::shellns::selected_files(app).filter(|p| files && p.iter().all(|p| is_picture(p)))
+    let one = |i: usize| (!t.entries[i].is_dir && is_picture(&t.path_of(i))).then(|| (t.path_of(i), fm_fs::attrs::is_cloud_placeholder(t.entries[i].attrs)));
+    t.sel.indices().into_iter().map(one).collect()
 }
 
 /// The rows of the menu „Rychlé akce“ for the selection, None for a line. Empty: it has none.
@@ -52,9 +60,9 @@ pub fn rows(app: &App) -> Vec<Option<(u32, &'static str)>> {
         return Vec::new();
     }
     let Some(paths) = pictures(app) else { return Vec::new() };
-    let mut v = vec![Some((C_TURN_RIGHT, "Otočit doprava")), Some((C_TURN_LEFT, "Otočit doleva")), None];
+    let mut v = vec![Some((C_TURN_RIGHT, "Otočit doprava")), Some((C_TURN_LEFT, "Otočit doleva")), None, Some((C_RESIZE, "Změnit velikost…")), None];
     let to = [(Format::Jpg, C_TO_JPG, "Převést na JPG"), (Format::Png, C_TO_PNG, "Převést na PNG")];
-    v.extend(to.into_iter().filter(|(f, ..)| !paths.iter().all(|p| is(p, *f))).map(|(_, id, name)| Some((id, name))));
+    v.extend(to.into_iter().filter(|(f, ..)| !paths.iter().all(|p| is(&p.0, *f))).map(|(_, id, name)| Some((id, name))));
     v
 }
 
@@ -63,6 +71,7 @@ pub fn command(app: &mut App, id: u32) {
     match id {
         C_TURN_RIGHT => run(app, Act::Turn(1)),
         C_TURN_LEFT => run(app, Act::Turn(3)),
+        C_RESIZE => crate::resize::open(app),
         C_TO_JPG => run(app, Act::Convert(Format::Jpg)),
         C_TO_PNG => run(app, Act::Convert(Format::Png)),
         _ => {}
@@ -70,14 +79,14 @@ pub fn command(app: &mut App, id: u32) {
 }
 
 /// The pictures to work with, or the reason on screen.
-pub fn ready(app: &mut App) -> Option<Vec<PathBuf>> {
+pub fn ready(app: &mut App) -> Option<Files> {
     if app.refuses() {
         return None;
     }
     let paths = pictures(app);
     match &paths {
         None => app.fail("Nejdřív vyberte obrázky."),
-        Some(p) if p.iter().any(|p| crate::fsys::hung(p)) => {
+        Some(p) if p.iter().any(|p| crate::fsys::hung(&p.0)) => {
             app.fail(shell::HUNG);
             return None;
         }
@@ -86,24 +95,23 @@ pub fn ready(app: &mut App) -> Option<Vec<PathBuf>> {
     paths
 }
 
-/// How many of the selected files are only online.
-fn online(app: &App) -> usize {
-    let t = app.tab();
-    t.sel.indices().into_iter().filter(|&i| fm_fs::attrs::is_cloud_placeholder(t.entries[i].attrs)).count()
-}
-
-pub fn run(app: &mut App, act: Act) {
-    let Some(mut paths) = ready(app) else { return };
-    let all = paths.len();
+fn run(app: &mut App, act: Act) {
+    let Some(mut files) = ready(app) else { return };
+    let all = files.len();
     if let Act::Convert(f) = act {
-        paths.retain(|p| !is(p, f));
-        if paths.is_empty() {
+        files.retain(|p| !is(&p.0, f));
+        if files.is_empty() {
             return app.note(&already(all, f));
         }
     }
-    let far = online(app);
+    go(app, act, files);
+}
+
+/// `act` on these, once what is only online may be downloaded.
+pub fn go(app: &mut App, act: Act, files: Files) {
+    let far = files.iter().filter(|f| f.1).count();
     if far == 0 || ask(app, &far_question(far)) {
-        start(app, act, paths, far > 0);
+        start(app, act, files.into_iter().map(|f| f.0).collect(), far > 0);
     }
 }
 
@@ -123,7 +131,7 @@ fn start(app: &mut App, act: Act, paths: Vec<PathBuf>, fetch: bool) {
     let plan = Plan { sources: paths.clone(), ..Default::default() };
     let theirs = told.clone();
     let what = format!("{} {}", act.noun(), if let [p] = &paths[..] { format!("„{}“", ops::name(p)) } else { format!("{} obrázků", paths.len()) });
-    crate::undo::run_plan(app.hwnd, what, plan, move |owner| work(owner, act, &paths, fetch, &mut theirs.lock().unwrap()), Box::new(move |app, r| over(app, act, r, &told.lock().unwrap())));
+    crate::undo::run_here(app, what, plan, move |owner| work(owner, act, &paths, fetch, &mut theirs.lock().unwrap()), Box::new(move |app, r| over(app, act, r, &told.lock().unwrap())));
 }
 
 // ---- on the worker -------------------------------------------------------------------------------
@@ -164,7 +172,8 @@ fn work(owner: HWND, act: Act, paths: &[PathBuf], fetch: bool, told: &mut Told) 
     progress::own(&act.title(paths));
     // The previews let go of what changes, until it has.
     let _ours = matches!(act, Act::Turn(_)).then(|| crate::preview::let_go(paths.iter().map(|p| &**p)));
-    let apart = std::env::temp_dir().join(format!("fm-obrazky-{}-{}", std::process::id(), unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }));
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let apart = std::env::temp_dir().join(format!("fm-obrazky-{}-{}", std::process::id(), RUNS.fetch_add(1, Relaxed)));
     let (next, done, all) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(Vec::new()));
     let some = || {
         while !progress::stopped() {
@@ -238,11 +247,14 @@ fn one(act: Act, p: &Path, fetch: bool, apart: &Path) -> Result<(Made, Why, bool
     }
     let stem = p.file_stem().unwrap_or_default().to_string_lossy();
     let (new, name, why) = match act {
-        Act::Turn(quarters) => match picture::turn(p, quarters)? {
-            Turned::Here => return Ok((Made::Turned(turned(p, quarters)), Why::Asked, false, false)),
-            Turned::Linked(new) => (new, format!("{stem} – otočené"), Why::Linked),
-            Turned::Beside(new) => (new, format!("{stem} – otočené"), Why::Lossy),
-        },
+        Act::Turn(quarters) => {
+            let before = stamp(p)?.1;
+            match picture::turn(p, quarters)? {
+                Turned::Here => return Ok((Made::Turned(turned(p, quarters, before)), Why::Asked, false, false)),
+                Turned::Linked(new) => (new, format!("{stem} – otočené"), Why::Linked),
+                Turned::Beside(new) => (new, format!("{stem} – otočené"), Why::Lossy),
+            }
+        }
         Act::Resize(side) => (picture::made_of(p, &Job { side: Some(side), ..Default::default() })?, format!("{stem} – {side} px"), Why::Asked),
         Act::Convert(f) => (picture::made_of(p, &Job { format: Some(f), ..Default::default() })?, stem.into_owned(), Why::Asked),
     };
@@ -275,28 +287,33 @@ fn put_new(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
 }
 
 /// The file `p` has just been turned: what undo has to know, and a word to the other programs.
-fn turned(p: &Path, quarters: u8) -> Fact {
+fn turned(p: &Path, quarters: u8, before: SystemTime) -> Fact {
     shell::notify_changed(p);
-    Fact::Turned { path: p.to_path_buf(), quarters, stamp: stamp(p).unwrap_or_default() }
+    // Of a file that has gone in this moment nothing is taken back.
+    Fact::Turned { path: p.to_path_buf(), quarters, stamp: stamp(p).unwrap_or((0, SystemTime::UNIX_EPOCH)), before }
 }
 
 /// The size of the file itself, also behind a link, and when it was written.
-fn stamp(p: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::fs::MetadataExt;
-    std::fs::metadata(p).ok().map(|m| (m.file_size(), m.last_write_time()))
+fn stamp(p: &Path) -> std::io::Result<(u64, SystemTime)> {
+    let m = std::fs::metadata(p)?;
+    Ok((m.len(), m.modified()?))
 }
 
 /// Takes a turn back for undo and redo. Why not comes with whether another try makes sense.
-pub fn turn_back(p: &Path, quarters: u8, was: (u64, u64)) -> Result<Fact, (bool, String)> {
+pub fn turn_back(p: &Path, quarters: u8, was: (u64, SystemTime), before: SystemTime) -> Result<Fact, (bool, String)> {
     let name = ops::name(p);
     match stamp(p) {
-        None => return Err((ops::there(p), format!("„{name}“ tu už není"))),
-        Some(now) if now != was => return Err((false, format!("„{name}“ se mezitím změnil, otočení se nevrátilo"))),
+        Err(_) => return Err((ops::there(p), format!("„{name}“ tu už není"))),
+        Ok(now) if now != was => return Err((false, format!("„{name}“ se mezitím změnil, otočení se nevrátilo"))),
         _ => {}
     }
     let _ours = crate::preview::let_go([p]);
     match picture::turn(p, 4 - quarters) {
-        Ok(Turned::Here) => Ok(turned(p, 4 - quarters)),
+        Ok(Turned::Here) => {
+            // The picture of then, and its time: an earlier turn of the same file knows it by that.
+            let _ = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0).open(p).and_then(|f| f.set_modified(before));
+            Ok(turned(p, 4 - quarters, was.1))
+        }
         // Something of it is not as it was: it got another name meanwhile. No copies are made here.
         Ok(_) => Err((false, format!("„{name}“ nejde otočit zpět"))),
         Err(no) => Err((true, reason(Act::Turn(1), p, &no).trim_end_matches('.').to_string())),

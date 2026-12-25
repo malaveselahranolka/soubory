@@ -116,6 +116,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Zabalit do ZIP", "", Act::Own(cmd::PACK)),
     ("Otočit doprava", "", Act::Own(crate::shell::C_TURN_RIGHT)),
     ("Otočit doleva", "", Act::Own(crate::shell::C_TURN_LEFT)),
+    ("Změnit velikost obrázků…", "", Act::Own(crate::shell::C_RESIZE)),
     ("Převést na JPG", "", Act::Own(crate::shell::C_TO_JPG)),
     ("Převést na PNG", "", Act::Own(crate::shell::C_TO_PNG)),
     ("Vysypat koš…", "", Act::Own(cmd::EMPTY_BIN)),

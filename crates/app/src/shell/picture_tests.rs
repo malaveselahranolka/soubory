@@ -43,6 +43,7 @@ fn turned_pictures_go_back_and_forth_as_one_step() {
     let mut b = Bench::new("pic-turn");
     let files = [b.put("a.jpg", &jpeg(Some(6), 40, 24)), b.put("b.jpg", &jpeg(None, 40, 24)), b.put("c.png", &a_png())];
     let was = files.each_ref().map(|p| seen(p));
+    let times = files.each_ref().map(|p| std::fs::metadata(p).unwrap().modified().unwrap());
     let all = |q: u8| files.iter().zip(&was).all(|(p, w)| seen(p) == by_hand(w, q));
     crate::tags::toggle(&files[1..], 2);
     assert_eq!(run(&mut b, &["a.jpg", "b.jpg", "c.png"], C_TURN_RIGHT), "");
@@ -56,9 +57,17 @@ fn turned_pictures_go_back_and_forth_as_one_step() {
     assert_eq!(run(&mut b, &["b.jpg"], C_TURN_LEFT), "");
     assert_eq!(seen(&files[1]), was[1]);
     assert_eq!(crate::undo::next(true).as_deref(), Some("otočení „b.jpg“"));
+    assert_eq!(b.undo(), "Vráceno: otočení „b.jpg“");
+    // The older step knows the file again, and so do both on the way forth.
+    assert_eq!(b.undo(), "Vráceno: otočení 3 obrázků");
+    assert!(all(0));
+    assert_eq!([b.redo(), b.redo()], ["Opakováno: otočení 3 obrázků", "Opakováno: otočení „b.jpg“"]);
+    assert_eq!((seen(&files[0]), seen(&files[1])), (by_hand(&was[0], 1), was[1].clone()));
     b.undo();
     b.undo();
     assert!(all(0));
+    // As it was, also for programs that go by the time.
+    assert_eq!(files.each_ref().map(|p| std::fs::metadata(p).unwrap().modified().unwrap()), times);
     // The tags know a file by its path, which has not changed.
     assert_eq!(files.each_ref().map(|p| crate::tags::mask_of_all(&[p.clone()])), [0, 4, 4]);
     crate::tags::clear(&files);
@@ -154,6 +163,36 @@ fn converted_pictures_lie_beside_and_replace_nothing() {
     assert_eq!(b.names(), ["a (2).jpg", "a.bmp", "a.gif", "a.jpg", "b.png", "c.txt", "d.png"]);
 }
 
+/// Through the sheet, as people do it.
+#[test]
+fn smaller_pictures_lie_beside() {
+    let mut b = Bench::new("pic-size");
+    let big = |w: u32, h: u32| file(&GUID_ContainerFormatBmp, GUID_WICPixelFormat24bppBGR, (w, h), &[&colours(w, h)], &[]);
+    b.put("a.bmp", &big(200, 100));
+    b.put("b.bmp", &big(30, 60));
+    b.put("c.bmp", &big(10, 20));
+    let small = |b: &mut Bench, names: &[&str], side: &str| {
+        b.select(names);
+        run_command(&mut b.app, C_RESIZE);
+        let r = b.app.resize.as_ref().unwrap();
+        assert_eq!((r.title(), r.picked), (format!("Změnit velikost: {}", crate::actions::count(names.len())), 1));
+        crate::resize::typed(&mut b.app, side.into());
+        crate::resize::apply(&mut b.app);
+        b.note()
+    };
+    assert_eq!(small(&mut b, &["a.bmp", "b.bmp", "c.bmp"], "40"), "1 obrázek je menší, zůstal beze změny.");
+    assert_eq!(b.names(), ["a – 40 px.png", "a.bmp", "b – 40 px.png", "b.bmp", "c.bmp"]);
+    assert_eq!([crate::picture::size(&b.p("a – 40 px.png")), crate::picture::size(&b.p("b – 40 px.png"))], [Some((40, 20)), Some((20, 40))]);
+    assert_eq!(b.picked(), ["a – 40 px.png", "b – 40 px.png"]);
+    assert_eq!(b.undo(), "Vráceno: zmenšení 3 obrázků");
+    assert_eq!(b.names(), ["a.bmp", "b.bmp", "c.bmp"]);
+    assert_eq!(small(&mut b, &["c.bmp"], "20"), "Obrázek je menší, zůstal beze změny.");
+    // A wrong number starts nothing.
+    small(&mut b, &["a.bmp"], "7");
+    assert!(b.app.resize.is_some());
+    assert_eq!(b.names(), ["a.bmp", "b.bmp", "c.bmp"]);
+}
+
 /// Without rights for the folder the engine moves the files in: it can ask for an administrator.
 #[test]
 fn where_fm_may_not_write_the_engine_does() {
@@ -202,13 +241,13 @@ fn files_that_are_only_online_are_asked_about() {
 
 #[test]
 fn files_from_elsewhere_say_where_the_new_ones_are() {
-    let mut b = Bench::new("pic-search");
+    let mut b = Bench::new("pic-shelf");
     b.put("Dovolená/a.bmp", &a_bmp());
     b.put("Dovolená/b.bmp", &a_bmp());
     b.put("Jinde/c.bmp", &a_bmp());
     let row = |b: &Bench, s: &str| fsys::Entry { full: Some(b.p(s)), attrs: 0x20, ..crate::app::tests::test_entry(&ops::name(&b.p(s))) };
     let mut say = |names: &[&str]| {
-        b.app.tab_mut().loc = Loc::Search { text: "bmp".into(), scope: Some(b.root.clone()) };
+        b.app.tab_mut().loc = Loc::Shelf;
         let rows = names.iter().map(|n| row(&b, n)).collect();
         b.app.fill(rows);
         b.app.tab_mut().sel.select_all();
@@ -231,11 +270,11 @@ fn the_menu_offers_what_makes_sense() {
         b.select(names);
         crate::actions::rows(&b.app).iter().map(|r| r.map_or("|", |r| r.1)).collect::<Vec<_>>()
     };
-    let all = ["Otočit doprava", "Otočit doleva", "|", "Převést na JPG", "Převést na PNG"];
+    let all = ["Otočit doprava", "Otočit doleva", "|", "Změnit velikost…", "|", "Převést na JPG", "Převést na PNG"];
     assert_eq!(rows(&mut b, &["a.jpg", "c.png"]), all);
     assert_eq!(rows(&mut b, &["d.heic"]), all);
-    assert_eq!(rows(&mut b, &["a.jpg", "b.JPEG"]), [&all[..3], &all[4..]].concat());
-    assert_eq!(rows(&mut b, &["c.png"]), all[..4]);
+    assert_eq!(rows(&mut b, &["a.jpg", "b.JPEG"]), [&all[..5], &all[6..]].concat());
+    assert_eq!(rows(&mut b, &["c.png"]), all[..6]);
     for none in [&["a.jpg", "e.txt"][..], &["f.ico"], &["g.jpg"], &["a.jpg", "g.jpg"], &[]] {
         assert_eq!(rows(&mut b, none), [""; 0], "{none:?}");
     }

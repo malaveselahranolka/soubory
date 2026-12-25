@@ -35,6 +35,7 @@ pub(super) fn edit_rect(app: &App, kind: EditKind, index: usize) -> crate::geom:
     match kind {
         EditKind::BatchA => crate::batch::edit_rect(app, 0),
         EditKind::BatchB => crate::batch::edit_rect(app, 1),
+        EditKind::Side => crate::resize::edit_rect(app),
         EditKind::Palette => crate::palette::edit_rect(app),
         EditKind::Search => app
             .lay
@@ -81,7 +82,7 @@ fn edit_colors(app: &App, kind: EditKind) -> (COLORREF, COLORREF) {
         EditKind::Path => address_ground(t),
         EditKind::Palette if t.glass.is_some() => field_ground(t, t.card),
         EditKind::Rename | EditKind::Palette => t.card,
-        EditKind::BatchA | EditKind::BatchB => field_ground(t, t.card),
+        EditKind::BatchA | EditKind::BatchB | EditKind::Side => field_ground(t, t.card),
     };
     (colorref(bg), colorref(t.ink))
 }
@@ -103,6 +104,7 @@ pub(super) fn create_edit(
         EditKind::BatchA => EDIT_BATCH_A,
         EditKind::BatchB => EDIT_BATCH_B,
         EditKind::Palette => EDIT_PALETTE,
+        EditKind::Side => EDIT_SIDE,
     };
     let w = wide(text);
     unsafe {
@@ -144,6 +146,7 @@ pub(super) fn create_edit(
             EditKind::BatchA => batch.0.trim_end_matches(':'),
             EditKind::BatchB => batch.1.trim_end_matches(':'),
             EditKind::Palette => "Příkaz nebo místo",
+            EditKind::Side => "Delší strana nejvýš v pixelech",
         });
         let brush = CreateSolidBrush(bgc);
         EDITS.with(|e| {
@@ -279,6 +282,9 @@ pub(super) fn rebuild_edits(app: &mut App) {
     if app.batch.is_some() {
         batch_fields(app);
     }
+    if app.resize.is_some() {
+        resize_field(app);
+    }
     if let Some((row, text, sel)) = rename {
         create_edit(app, EditKind::Rename, row, &text, sel);
     }
@@ -353,6 +359,41 @@ pub fn batch_focus(app: &mut App) {
         if let Some((h, _)) = field {
             SendMessageW(h, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
+    }
+}
+
+/// (Re)creates the resize sheet's field, or removes it.
+pub fn resize_field(app: &mut App) {
+    destroy_edit(app.hwnd, EditKind::Side);
+    let Some(r) = &app.resize else {
+        unsafe {
+            let _ = SetFocus(Some(app.hwnd));
+        }
+        return;
+    };
+    let (text, focus) = (r.side.clone(), r.focus);
+    create_edit(app, EditKind::Side, 0, &text, (0, -1));
+    // (A new field takes the keyboard.)
+    app.resize.iter_mut().for_each(|r| r.focus = focus);
+    resize_focus(app);
+}
+
+/// The keyboard goes where the resize sheet's focus is.
+pub fn resize_focus(app: &mut App) {
+    let field = edit_of(app.hwnd, EditKind::Side).filter(|_| app.resize.as_ref().is_some_and(|r| r.focus == crate::resize::Control::Side));
+    unsafe {
+        let _ = SetFocus(Some(field.map_or(app.hwnd, |f| f.0)));
+        if let Some((h, _)) = field {
+            SendMessageW(h, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+}
+
+/// The field says what the sheet has picked.
+pub fn resize_text(app: &App) {
+    if let (Some(r), Some((h, _))) = (&app.resize, edit_of(app.hwnd, EditKind::Side)) {
+        let w = wide(&r.side);
+        let _ = unsafe { SetWindowTextW(h, PCWSTR(w.as_ptr())) };
     }
 }
 
@@ -965,6 +1006,15 @@ pub(super) unsafe fn edit_proc_inner(
                         return LRESULT(0);
                     }
                 }
+                EDIT_SIDE => {
+                    if !is_char && matches!(vk, VK_RETURN | VK_ESCAPE | VK_TAB) {
+                        crate::resize::key(app, vk, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+                        return LRESULT(0);
+                    }
+                    if is_char && matches!(w.0, 9 | 13 | 27) {
+                        return LRESULT(0);
+                    }
+                }
                 EDIT_PATH => {
                     if is_char && matches!(w.0, 9 | 13 | 27) {
                         return LRESULT(0);
@@ -986,6 +1036,12 @@ pub(super) unsafe fn edit_proc_inner(
         (WM_SETFOCUS, EDIT_BATCH_A | EDIT_BATCH_B) => {
             if let Some(b) = app.batch.as_mut() {
                 b.focus = if id == EDIT_BATCH_A { crate::batch::Control::A } else { crate::batch::Control::B };
+                app.invalidate();
+            }
+        }
+        (WM_SETFOCUS, EDIT_SIDE) => {
+            if let Some(r) = app.resize.as_mut() {
+                r.focus = crate::resize::Control::Side;
                 app.invalidate();
             }
         }

@@ -425,7 +425,7 @@ pub(crate) mod tests {
         let d = Dir::new("link");
         // The form in which such a path comes back.
         let p = std::fs::canonicalize(d.file("foto.png", b"old")).unwrap();
-        assert!(p.starts_with(r"\\?\"));
+        assert!(p.to_string_lossy().starts_with(r"\\?\"));
         for (way, new) in WAYS.into_iter().zip([b"one", b"two"]) {
             replace(&p, new, way).unwrap();
             assert_eq!((std::fs::read(d.0.join("foto.png")).unwrap(), d.names()), (new.to_vec(), vec!["foto.png".to_string()]));
