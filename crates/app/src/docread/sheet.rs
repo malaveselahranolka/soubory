@@ -4,7 +4,7 @@ use super::*;
 use crate::xml::Event;
 
 const SHEETS: usize = 10;
-const ROWS: usize = 200;
+pub(super) const ROWS: usize = 200;
 pub(super) const COLS: usize = 30;
 /// Longer texts of a cell do not fit into its one line anyway.
 const LETTERS: usize = 300;
@@ -55,6 +55,16 @@ fn one_line(s: String) -> String {
     let s = if s.contains("_x000D_") { s.replace("_x000D_", "") } else { s };
     let end = s.char_indices().nth(LETTERS).map_or(s.len(), |c| c.0);
     s[..end].trim_end().replace(['\n', '\r', '\t'], " ")
+}
+
+/// Adds hidden columns or rows to those before. A sheet may name half a million of them one by one,
+/// and each cell asks; the ones between what is shown are among the first.
+pub(super) fn hide(all: &mut Vec<std::ops::RangeInclusive<usize>>, more: std::ops::RangeInclusive<usize>) {
+    match all.last_mut() {
+        Some(o) if o.end().checked_add(1) == Some(*more.start()) => *o = *o.start()..=*more.end(),
+        _ if all.len() < 1000 => all.push(more),
+        _ => {}
+    }
 }
 
 impl Sheet {
@@ -314,15 +324,15 @@ fn cells(text: &str, f: &Formats, s: &mut Sheet, stop: &Stop) {
                 let Some(from) = x.num::<usize>("min").and_then(|c| c.checked_sub(1)) else { continue };
                 let cols = from..=x.num::<usize>("max").map_or(from, |c| c.saturating_sub(1));
                 if x.attr("hidden").is_some() && x.on("hidden") {
-                    s.hidden.push(cols);
+                    hide(&mut s.hidden, cols);
                 } else if let Some(w) = x.num("width") {
                     s.widths.push((cols, pixels(w)));
                 }
             }
             Event::Open("row") => {
-                row = x.num("r").filter(|&r| r > row).unwrap_or(row + 1);
+                row = x.num("r").filter(|&r| r > row).unwrap_or(row.saturating_add(1));
                 if x.attr("hidden").is_some() && x.on("hidden") {
-                    s.hidden_rows.push(row..=row);
+                    hide(&mut s.hidden_rows, row..=row);
                     x.skip();
                     continue;
                 }

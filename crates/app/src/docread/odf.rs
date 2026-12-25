@@ -396,7 +396,7 @@ impl Odf<'_> {
                     let all = cols..=cols + times(x, "number-columns-repeated") - 1;
                     cols = all.end() + 1;
                     if folded(x) {
-                        s.hidden.push(all);
+                        sheet::hide(&mut s.hidden, all);
                     } else if let w @ 1.0.. = self.width(x) {
                         s.widths.push((all, w));
                     }
@@ -406,13 +406,13 @@ impl Odf<'_> {
                     let first = row + 1;
                     row += n;
                     if folded(x) {
-                        s.hidden_rows.push(first..=row);
+                        sheet::hide(&mut s.hidden_rows, first..=row);
                         x.skip();
                         continue;
                     }
                     let cells = self.cells(x, first, &mut s);
                     // As many as are shown and one more, which tells that there are more.
-                    for k in 0..n {
+                    for k in 0..n.min(sheet::ROWS + 1) {
                         let same = cells.iter().map(|c| SheetCell::new(c.col, c.text.clone(), c.right)).collect::<Vec<_>>();
                         if same.is_empty() {
                             break;
