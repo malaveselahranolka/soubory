@@ -1070,6 +1070,10 @@ fn describe(app: &App, e: &crate::fsys::Entry) -> String {
     if matches!(app.tab().loc, crate::app::Loc::Usage { .. }) {
         return format!("{}, {}", parts[0], crate::usage::describe(app.tab(), e));
     }
+    // A drive: its kind, and in words what its bar shows.
+    if let Some(p) = e.full.as_deref().filter(|_| app.tab().is_drive(e)) {
+        return [crate::facts::drive_kind(p).map(String::from), crate::facts::drive_text(p)].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    }
     if e.size_known() {
         parts.push(crate::fsys::format_size(e.size));
     }

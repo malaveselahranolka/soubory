@@ -947,6 +947,9 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         } else {
             crate::search::request_sizes(app);
         }
+        if app.tab().loc == Loc::Home {
+            crate::home::look(app);
+        }
         crate::win::trace("dwm_title_watch");
         crate::droptarget::register(hwnd);
         if app.pick.is_some() {

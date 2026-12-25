@@ -1314,10 +1314,10 @@ fn doors_of_the_home_page() {
             assert_eq!(b.note(), Loc::Home.refusal().unwrap(), "{name} {picked:?}");
         }
         // A folder of its own to work in it has none.
-        for door in [duplicate as Door, new_folder, |a| assert!(a.key(VK_D, true, false, false))] {
+        for (door, says) in [(duplicate as Door, ""), (|a| assert!(a.key(VK_D, true, false, false)), ""), (new_folder, "Tady nelze vytvořit složku.")] {
             b.pick(picked);
             door(&mut b.app);
-            assert_eq!(b.note(), "Tady nelze vytvořit složku.", "{picked:?}");
+            assert_eq!(b.note(), says, "{picked:?}");
         }
         b.pick(picked);
         assert_eq!(crate::shell::drag_effects(&b.app), drag, "{picked:?}");

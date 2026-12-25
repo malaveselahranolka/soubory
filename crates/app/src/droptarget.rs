@@ -1377,6 +1377,40 @@ mod tests {
         assert_eq!(go(false, MOVE), [to.join("1.txt"), to.join("2.txt")]);
     }
 
+    /// „Domů“ as it lists itself: a folder and a drive take what is dropped on them, by the usual
+    /// rules. A file, a header and empty space take nothing.
+    #[test]
+    fn the_home_page_takes_drops_on_its_folders_only() {
+        let dir = std::env::temp_dir().join(format!("fm-drop-home-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::write(dir.join("a.zip"), "x").unwrap();
+        let mut app = crate::home::tests::page(&[dir.join("in")], &[dir.join("a.zip")]);
+        let dragged = dir.join("x.txt");
+        for view in [View::Tiles, View::List, View::Icons] {
+            app.set_view(view);
+            app.relayout();
+            let at = |app: &mut App, r: Rect, keys: u32| {
+                ST.with(|s| *s.borrow_mut() = State { what: What { files: Rc::new(vec![dragged.clone()]), ..Default::default() }, ..Default::default() });
+                let e = over(app, keys, &POINTL { x: r.cx() as i32, y: r.cy() as i32 }, COPY | MOVE | LINK);
+                (ST.with(|s| s.borrow().cur.as_ref().unwrap().want.clone()), e, app.drop_hl.is_some())
+            };
+            let rows = [0, 1, 2].map(|i| app.item_rect(i));
+            let (folder, drive) = (Want::Path(dir.join("in")), Want::Path(PathBuf::from(r"Q:\")));
+            assert_eq!(at(&mut app, rows[0], 0), (folder.clone(), MOVE, true), "the same disk: moved, as in the sidebar");
+            assert_eq!(at(&mut app, rows[0], MK_CONTROL.0), (folder, COPY, true));
+            assert_eq!(at(&mut app, rows[1], 0), (drive, COPY, true), "another disk: copied");
+            assert_eq!(at(&mut app, rows[2], 0), (Want::None, 0, false), "a file");
+            for g in 0..3 {
+                let r = app.group_header_rect(g);
+                assert_eq!(at(&mut app, r, 0), (Want::None, 0, false), "header {g}");
+            }
+            let below = Rect::new(rows[2].x, rows[2].b() + 40.0, 10.0, 10.0);
+            assert_eq!(at(&mut app, below, 0), (Want::None, 0, false));
+        }
+        ST.with(|s| *s.borrow_mut() = State::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Where a drop on a row goes, by the place and by what the row is.
     #[test]
     fn rows_of_shell_places_take_drops_by_their_kind() {

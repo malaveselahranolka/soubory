@@ -445,6 +445,18 @@ try {
       Check 'a failure is announced' ([bool]([Ev]::Said -like '*přehrát neumí*'))
     }
   } finally { Remove-Item -Recurse -Force $d; $d = $all }
+  # 16. „Domů“: a list with its groups, and a drive says its free space. (Names and paths are not written out.)
+  Other @('--dev-keys', 'size:1100:700,alt+home,wait:800') {
+    param($r)
+    $l = Named $r $CT::List 'Domů'; $all = @(Kids $l)
+    $g = @($all | Where-Object { $_.Current.ControlType -eq $CT::Group } | ForEach-Object { $_.Current.Name })
+    $drive = @($all | Where-Object { $_.Current.ControlType -eq $CT::ListItem -and $_.Current.HelpText -match 'Volné: .+ z ' })
+    "  home: $($g -join ' | '); drives with free space: $($drive.Count), the first: $($drive[0].Current.HelpText)"
+    Check 'home page groups' ($g.Count -ge 2 -and $g[0] -match '^Složky, \d+ polož' -and $g[1] -match '^Jednotky, \d+ polož')
+    Check 'a drive says its free space' ($drive.Count -gt 0)
+    $all[1].GetCurrentPattern($Sel).Select()
+    Check 'a row of the home page is selected' ($all[1].GetCurrentPattern($Sel).Current.IsSelected)
+  }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }

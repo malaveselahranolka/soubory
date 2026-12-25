@@ -836,7 +836,8 @@ pub fn slow_press(app: &App, i: usize, x: f32, y: f32) {
         // In a list the rest of the row is for selecting and dragging, not the name.
         r.contains(x, y) && (icons || x < r.x + w)
     };
-    if alone && !fresh && app.focus == Focus::Content && on_name() {
+    // Where nothing is renamed a slow second click is no request to be refused.
+    if alone && !fresh && app.focus == Focus::Content && !t.loc.only_shows() && on_name() {
         SLOW.with(|s| *s.borrow_mut() = Some(t.path_of(i)));
     }
 }

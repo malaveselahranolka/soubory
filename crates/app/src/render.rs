@@ -5,7 +5,7 @@
 //! --split D:\y --split-active left --split-view list --split-select 1
 //! --progress run:42,own:30,prepare,pause,wait,ask,windows,cancel,open]`
 //! `--usage C:\x [--usage-files]` or `--usage-demo folders|files|measuring`: what takes up space.
-//! `--path C:\x --place home|dup` (debug builds): a place not built yet, with the folder's rows.
+//! `--path C:\x --place dup` (debug builds): a place not built yet, with the folder's rows. `--place home`: „Domů“.
 //! `--shelf 3;X:\a.txt [--place shelf]`: the first rows and this path are on the shelf; the place itself.
 //! `--quicklook file [--keys tab,ctrl+end] [--at 420,22]`: the inside of the Quick Look window instead.
 //! `fm --render out.png --glyphs E700-E7FF` draws a labelled glyph sheet.

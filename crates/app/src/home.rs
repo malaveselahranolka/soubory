@@ -128,6 +128,10 @@ impl Drop for Reading {
 
 /// Reads the recent files again on a worker, one at a time in a window; every window's page follows.
 pub fn look(app: &mut App) {
+    // A window being made has no place for the answer yet: win::open_window asks once it is there.
+    if app.hwnd.is_invalid() && !app.offscreen {
+        return;
+    }
     let me = app.hwnd.0 as isize;
     let under_way = READING.with(|r| {
         let mut r = r.borrow_mut();
@@ -175,7 +179,7 @@ pub(crate) mod tests {
     thread_local!(pub static FILES: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) });
 
     /// The page with these folders as favourites, these recent files and a drive Q: that is not
-    /// there, of 100 bytes with 25 free. Nothing of the user's is in it: no known folder, no drive.
+    /// there. Nothing of the user's is in it: no known folder, no drive.
     pub fn page(favorites: &[PathBuf], recent: &[PathBuf]) -> App {
         FILES.with(|f| *f.borrow_mut() = recent.to_vec());
         let mut app = App::new(Loc::Home);
@@ -189,7 +193,6 @@ pub(crate) mod tests {
 
     /// The sidebar is built again, without the drives of this computer.
     pub fn places(app: &mut App) {
-        crate::facts::set_space(Path::new(r"Q:\"), 100, 25);
         let mut rows = crate::sidebar::build(&app.prefs);
         rows.retain(|r| !matches!(r, Row::Item { loc: Loc::Folder(p), .. } if p.parent().is_none()));
         let pc = rows.iter().position(|r| matches!(r, Row::Item { loc: Loc::Computer, .. })).unwrap();
@@ -240,7 +243,9 @@ pub(crate) mod tests {
         let t = app.tab();
         assert_eq!((t.view, t.ranked(), t.loading, t.error.as_deref()), (View::Tiles, true, false, None));
         assert_eq!(t.entries.iter().map(|e| (t.is_drive(e), e.is_dir)).collect::<Vec<_>>(), [(false, true), (false, true), (true, true), (false, false), (false, false)]);
-        assert_eq!(t.entries[2].size, 100);
+        // A drive's size is what was read last.
+        crate::facts::set_space(Path::new(r"Z:\"), 100, 25);
+        assert_eq!(drive("Data".into(), r"Z:\".into()).size, 100);
         // Twelve at most, and a group with nothing in it is not shown.
         let app = page(&[], &(0..20).map(|n| { let p = root.join(format!("{n}.txt")); std::fs::write(&p, "x").unwrap(); p }).collect::<Vec<_>>());
         assert_eq!(groups(&app), [("Jednotky", 1, false), ("Nedávné soubory", 12, false)]);
@@ -404,6 +409,26 @@ pub(crate) mod tests {
         assert_eq!(selected(&app), ["b"]);
         app.key(VK_RETURN, true, false, false);
         assert_eq!((app.tab().loc.clone(), app.tabs.len()), (Loc::Folder(dirs[1].clone()), 2));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A second click on what is selected would rename elsewhere. Nobody asked for it here, so there
+    /// is nothing to be refused.
+    #[test]
+    fn a_slow_second_click_is_only_a_click() {
+        let (root, dirs, _) = made("slow", &["a"], &[]);
+        let mut app = page(&dirs, &[]);
+        for (loc, armed) in [(Loc::Home, false), (Loc::Recents, true)] {
+            app.tab_mut().loc = loc;
+            select(&mut app, "a");
+            app.focus = crate::app::Focus::Content;
+            app.tab_mut().view = View::List;
+            app.relayout();
+            let r = app.item_rect(0);
+            app.mouse_down(r.x + 60.0, r.cy(), false, false);
+            app.mouse_up(r.x + 60.0, r.cy(), false, false);
+            assert_eq!((selected(&app), crate::win::slow_armed()), (vec!["a"], armed));
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

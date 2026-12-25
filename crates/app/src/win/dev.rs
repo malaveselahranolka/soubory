@@ -85,20 +85,20 @@ pub fn shelve(app: &mut App, what: &str) {
     crate::shelf::add(app, v, n);
 }
 
-/// "home", "dup": a place that is not built yet, listing what is in the open folder, in two groups
-/// where it has them. The only way there (debug builds; also `--render --place`). "shelf" goes there.
+/// "dup": a place that is not built yet, listing what is in the open folder, in two groups. The only
+/// way there (debug builds; also `--render --place`). "shelf" and "home" go there.
 pub fn place(app: &mut App, s: &str) {
     if s == "shelf" {
         return app.go(Loc::Shelf);
+    }
+    if s == "home" {
+        return app.go(Loc::Home);
     }
     let dir = app.tab().dir();
     let mut v = app.tab().entries.clone();
     v.iter_mut().for_each(|e| e.full = Some(e.path_in(&dir)));
     let of = v.iter().map(|e| (e.path_in(&dir), !e.is_dir as usize)).collect();
-    app.go(match s {
-        "dup" => Loc::Duplicates(dir),
-        _ => Loc::Home,
-    });
+    app.go(Loc::Duplicates(dir));
     app.tab_mut().given = crate::groups::Given { labels: vec!["Složky".into(), "Nedávné soubory".into()], of };
     app.fill(v);
 }
