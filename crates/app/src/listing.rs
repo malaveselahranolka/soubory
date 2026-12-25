@@ -842,6 +842,21 @@ mod tests {
         start.extend(crc(&index).to_le_bytes());
         let b = [&b"7z\xBC\xAF\x27\x1C\0\x04"[..], &crc(&start).to_le_bytes(), &start, &[7; 16], &index].concat();
         assert_eq!(list(&d, "a.7z", &b), Err(Why::Names));
+        // Two that 7-Zip 26.02 made of složka/č.txt and b.txt: with the names encrypted, and without.
+        let hex = |s: &str| s.as_bytes().chunks(2).map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap()).collect::<Vec<u8>>();
+        let names = hex(
+            "377abcaf271c0004e6a623fa90000000000000003d00000000000000e2ae0c94433a4a2a8ef4a6e582ba2f0c949f03b811c299e1ef48514e552e81dbbf8ab928dbcb58f3392a51821af09498c5d6c16a\
+            a18e17d0635a9007e0e3b1ac59e4f3d34b6e61d596e80ca3c5437b19e4e899833e5ca842fea7a526c9e63c567d72e787a9f1f0d2fe5a581b145781f8fc7727db4553a3d3f5aacf9e99e0dede6fcb750b\
+            552885859a9dbbc2c07c2a902e26d2501706100109808000070b0100022406f1070112530f51cad3d505d18906ce98be4c8561304223030101055d0010000001000c7680960a015d2993140000",
+        );
+        assert_eq!(list(&d, "b.7z", &names), Err(Why::Names));
+        let content = hex(
+            "377abcaf271c000466c7039185000000000000002100000000000000799f5b8c270402680dd07e7b95b938d06d3ab1e70000813307ae0fcef2b20c07b0c3daf75f458a98484af7d4a053e9636d0f63c0\
+            a8969e78e4cc65fce948a046ff3931e84f5904a5cdeca7f2c54c47af4234ef3861c0b64264c19d3abfd8798bba38fd84672d6349ff6dc9cb860bbaad1124f4717a1ab7cccc3beb4f0f1288dc4769c554\
+            5c64fa060017061001097500070b01000123030101055d001000000c80960a015e733b0b0000",
+        );
+        let (v, _, note) = rows(shown(&list(&d, "c.7z", &content).unwrap(), "", false));
+        assert_eq!((v.len(), note.as_str()), (3, "1 složka, 2 soubory, po rozbalení 7 bajtů"), "{v:?}");
     }
 
     /// tar.exe is built on the same library, so what it packs is what it reads.
