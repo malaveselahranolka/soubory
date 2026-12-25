@@ -353,7 +353,7 @@ fn excel_numbers_look_as_their_format_says() {
         assert_eq!(n(*v, code), *want, "{v} as {code}");
     }
     // Any code gives something, or at least ends.
-    for code in ["\"", "\\", "[", "[$", "_", "*", "0.0.0", ",", ".", "%", "E+", "0E+", "@", "/", "AM/PM", "mmmmmm", "[mmm]", "\"a\"0\"b\"0.0\"c\"", "#,#", "0,0,0,,", "ž0ž", "?"] {
+    for code in ["\"", "\\", "[", "[$", "_", "*", "0.0.0", ",", ".", "%", "E+", "0E+", "@", "/", "AM/PM", "mmmmmm", "[mmm]", "\"a\"0\"b\"0.0\"c\"", "[>", "[>=]0", "[<>x]0;0", "[=0]", "#,#", "0,0,0,,", "ž0ž", "?"] {
         for v in [0.0, -1.5, 1e15, 46380.5, f64::MAX, f64::MIN_POSITIVE] {
             n(v, code);
         }

@@ -567,7 +567,8 @@ fn decimal(v: f64, bits: &[Bit]) -> String {
     let places: Vec<char> = bits.iter().skip(dot).filter_map(|b| if let Bit::Sign(c @ ('0' | '#' | '?'), _) = b { Some(*c) } else { None }).take(30).collect();
     let exact = bits.iter().position(|b| *b == Bit::Sign('E', 1));
     if let Some(e) = exact {
-        let n = bits[..e].iter().skip(dot).filter(|b| digit(b)).count();
+        // (A number has no more places, and Rust gives up on 65536 of them.)
+        let n = bits[..e].iter().skip(dot).filter(|b| digit(b)).count().min(30);
         let s = format!("{v:.n$e}");
         let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
         let (sign, e) = e.strip_prefix('-').map_or(('+', e), |e| ('-', e));
