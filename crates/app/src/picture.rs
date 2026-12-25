@@ -1102,6 +1102,14 @@ pub(crate) mod tests {
         let jpg = d.file("b.jpg", &to(Format::Jpg));
         assert_eq!(said(&jpg, &names), was);
         assert_eq!(said(&jpg, &[ORIENTATION])[0], "");
+        // Of a crop too, and nothing that would show what was cut away.
+        let whole = b"\xFF\xD8\xFFthe whole picture, small";
+        let mut with = std::fs::read(&p).unwrap();
+        with.splice(2..2, [&[0xFF, 0xE3, 0, whole.len() as u8 + 2][..], whole].concat());
+        std::fs::write(&p, &with).unwrap();
+        let crop = made_of(&p, &Job { crop: Some(WICRect { X: 5, Y: 5, Width: 40, Height: 40 }), ..Default::default() }).unwrap();
+        assert!(crop.format == Format::Jpg && !crop.bytes.windows(whole.len()).any(|w| w == whole));
+        assert_eq!(said(&d.file("c.jpg", &crop.bytes), &names), was);
         // It has no place for where that was.
         let png = said(&d.file("b.png", &to(Format::Png)), &names);
         assert_eq!((&png[1..6], &png[11..]), (&was[1..6], &was[11..]));

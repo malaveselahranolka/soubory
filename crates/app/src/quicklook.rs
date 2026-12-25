@@ -400,6 +400,10 @@ pub fn follow(app: &mut App) {
     let hidden = app.prefs.show_hidden;
     let same = with_ql(|ql| {
         ql.view.hidden = hidden;
+        if ql.path == path {
+            // A copy has a row of its own by now.
+            _ = ql.from.as_mut().is_some_and(|f| std::mem::take(&mut f.1));
+        }
         // Its row says so before the operation is over, and then the picture is read again anyway.
         let ours = ql.path == path && turn::writing(&path) || ql.from.as_ref().is_some_and(|(p, stands)| *stands && *p == path);
         (ours || ql.view.has(&path, &entry), ours || ql.index == index && (ql.entry.size, ql.entry.sized) == (entry.size, entry.sized))
@@ -426,10 +430,7 @@ fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
     let (own, hidden, edits) = (crate::paint::own_icon(app, &entry), app.prefs.show_hidden, actions::in_look(app, index.0 - 1));
     crate::media::soon(app, &path, &entry);
     with_ql(|ql| {
-        if ql.path == path {
-            // A copy has a row of its own by now.
-            _ = ql.from.as_mut().is_some_and(|f| std::mem::take(&mut f.1));
-        } else {
+        if ql.path != path {
             (ql.crop, ql.crops, ql.then, ql.from, ql.said) = Default::default();
         }
         ql.view.hidden = hidden;
@@ -492,15 +493,20 @@ fn go_on() {
         }
         Some(After::Undo(back)) => {
             if let Some(app) = app() {
-                let was = app.status_note.take();
-                if back { crate::undo::undo(app) } else { crate::undo::redo(app) }
-                match &app.status_note {
-                    Some(n) => _ = with_ql(|ql| ql.say(&n.text, n.bad)),
-                    None => app.status_note = was,
-                }
+                undo(app, back);
             }
         }
         _ => {}
+    }
+}
+
+fn undo(app: &mut App, back: bool) {
+    let was = app.status_note.take();
+    if back { crate::undo::undo(app) } else { crate::undo::redo(app) }
+    // Why it does not even begin.
+    match &app.status_note {
+        Some(n) => _ = with_ql(|ql| ql.say(&n.text, n.bad)),
+        None => app.status_note = was,
     }
 }
 
@@ -1567,3 +1573,7 @@ mod tests {
         assert_eq!(areas_in(800.0, 60.0, true).0.h, 0.0);
     }
 }
+
+#[cfg(test)]
+#[path = "quicklook/edit_tests.rs"]
+mod edit_tests;

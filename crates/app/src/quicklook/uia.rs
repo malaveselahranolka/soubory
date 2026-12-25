@@ -401,7 +401,7 @@ enum Action {
 pub fn act(l: LPARAM) {
     let (what, a) = *unsafe { Box::from_raw(l.0 as *mut (Of, Action)) };
     let p = what.0;
-    let there = with_ql(|ql| ql.pressed.is_none() && !ql.view.pressed() && ql.all().iter().any(|x| of(ql, x.0) == what));
+    let there = with_ql(|ql| ql.pressed.is_none() && !ql.view.pressed() && !ql.crop.as_ref().is_some_and(Crop::pressed) && ql.all().iter().any(|x| of(ql, x.0) == what));
     if there != Some(true) {
         return;
     }
