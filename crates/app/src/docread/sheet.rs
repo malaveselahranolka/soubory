@@ -444,6 +444,8 @@ pub(super) fn formats(text: &str, stop: &Stop) -> Formats {
                         f.styles.push(x.num("numFmtId").unwrap_or(0));
                     }
                 }
+                // Behind them come the formats of tables and conditions, with numbers of their own.
+                break;
             }
             _ => {}
         }

@@ -311,7 +311,8 @@ fn a_long_cell_loses_nothing() {
 
 // ---- Excel ---------------------------------------------------------------------------------------
 
-/// A book as Excel writes it: sheets by name, state and content after `<worksheet>`.
+/// A book as Excel writes it: sheets by name, state and content after `<worksheet>`. The formats of
+/// its tables and conditions (`<dxfs>`) have numbers of their own, which are not those of the cells.
 fn xlsx(before: &str, sheets: &[(&str, &str, String)], strings: &str) -> Vec<u8> {
     let list: String = sheets.iter().enumerate().map(|(i, s)| format!(r#"<sheet name="{}" sheetId="{}"{} r:id="rId{}"/>"#, s.0, i + 5, s.1, i + 1)).collect();
     let book = format!(r#"{HEAD}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{RELS}"><fileVersion appName="xl"/>{before}<bookViews><workbookView/></bookViews><sheets>{list}</sheets><definedNames><definedName name="x">List1!$A$1</definedName></definedNames></workbook>"#);
@@ -320,7 +321,7 @@ fn xlsx(before: &str, sheets: &[(&str, &str, String)], strings: &str) -> Vec<u8>
     let names: Vec<(String, String)> = (0..sheets.len()).map(|i| (format!("rId{}", i + 1), file(i))).collect();
     let mut links: Vec<(&str, &str, &str)> = names.iter().map(|n| (n.0.as_str(), "worksheet", n.1.as_str())).collect();
     links.extend([("rId90", "styles", "styles.xml"), ("rId91", "sharedStrings", "sharedStrings.xml")]);
-    let styles = r##"<styleSheet xmlns="x"><numFmts count="2"><numFmt numFmtId="164" formatCode="#,##0.00\ &quot;Kč&quot;"/><numFmt numFmtId="165" formatCode="[$-405]d\.\ mmmm\ yyyy;@"/></numFmts><fonts/><cellStyleXfs count="1"><xf numFmtId="9"/></cellStyleXfs><cellXfs count="6"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="10"/><xf numFmtId="20"/></cellXfs></styleSheet>"##;
+    let styles = r##"<styleSheet xmlns="x"><numFmts count="2"><numFmt numFmtId="164" formatCode="#,##0.00\ &quot;Kč&quot;"/><numFmt numFmtId="165" formatCode="[$-405]d\.\ mmmm\ yyyy;@"/></numFmts><fonts/><cellStyleXfs count="1"><xf numFmtId="9"/></cellStyleXfs><cellXfs count="6"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="10"/><xf numFmtId="20"/></cellXfs><dxfs count="2"><dxf><numFmt numFmtId="14" formatCode="0.00%"/></dxf><dxf><numFmt numFmtId="20" formatCode="d.m.yyyy"/></dxf></dxfs></styleSheet>"##;
     let content: Vec<(String, String)> = sheets.iter().enumerate().map(|(i, s)| (format!("xl/{}", file(i)), format!(r#"{HEAD}<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="{RELS}">{}</worksheet>"#, s.2))).collect();
     let (main, own) = (rels(&[("rId1", "officeDocument", "/xl/workbook.xml")]), rels(&links));
     let mut m: Vec<(&str, &str)> = vec![("[Content_Types].xml", "<Types/>"), ("_rels/.rels", &main), ("xl/workbook.xml", &book), ("xl/_rels/workbook.xml.rels", &own), ("xl/styles.xml", styles), ("xl/sharedStrings.xml", strings)];
