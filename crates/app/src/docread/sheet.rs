@@ -50,11 +50,11 @@ impl SheetCell {
     }
 }
 
-/// What fits into one line of a cell.
+/// What fits into one line of a cell; a sign tells that there was more.
 fn one_line(s: String) -> String {
     let s = if s.contains("_x000D_") { s.replace("_x000D_", "") } else { s };
     let end = s.char_indices().nth(LETTERS).map_or(s.len(), |c| c.0);
-    s[..end].trim_end().replace(['\n', '\r', '\t'], " ")
+    s[..end].trim_end().replace(['\n', '\r', '\t'], " ") + if end < s.len() { "…" } else { "" }
 }
 
 /// Adds hidden columns or rows to those before. A sheet may name half a million of them one by one,
@@ -88,7 +88,7 @@ impl Sheet {
     }
 
     pub fn put(self, doc: &mut Doc) {
-        doc.pieces.push(Piece::Text(Para::new(Look::H2, self.name.as_str())));
+        doc.pieces.push(Piece::Text(Para::new(Look::H2, one_line(self.name.clone()))));
         let note = |s: String| Piece::Text(Para::new(Look::Note, s));
         if self.rows.is_empty() {
             doc.pieces.push(note("List je prázdný.".into()));

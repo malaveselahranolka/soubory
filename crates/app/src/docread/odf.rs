@@ -281,7 +281,6 @@ impl Odf<'_> {
                 Event::Open("tab") => line.space('\t'),
                 Event::Open("line-break") => line.space('\n'),
                 Event::Text(t) => {
-                    self.stop.took(0, t.len());
                     let mut s = String::with_capacity(t.len());
                     for c in t.chars() {
                         let white = matches!(c, ' ' | '\t' | '\r' | '\n');
@@ -295,6 +294,7 @@ impl Odf<'_> {
                 _ => {}
             }
         }
+        self.stop.took(0, line.text.len());
         let head = outline.or(title.then_some(1)).filter(|_| !line.text.trim().is_empty());
         let (mark, level) = match item {
             Some(i) => {

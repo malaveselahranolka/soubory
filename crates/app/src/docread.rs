@@ -253,6 +253,8 @@ struct Line {
 impl Line {
     fn push(&mut self, s: &str, bold: bool, italic: bool) {
         let from = self.text.len();
+        // A little more than a whole document may have, so that `Stop` ends it with this paragraph.
+        let s = &s[..s.floor_char_boundary((TEXT + 4).saturating_sub(from))];
         self.text.push_str(if from == 0 { s.trim_start() } else { s });
         for style in [bold.then_some(Style::Bold), italic.then_some(Style::Italic)].into_iter().flatten() {
             // Word cuts a sentence into many runs.
@@ -384,11 +386,24 @@ impl Grid {
         let widths = self.widths.iter().enumerate().map(|(k, &w)| if known(w) { w.min(1e6).max(if words(k) { mean / 4.0 } else { mean / 40.0 }) } else { mean }).collect();
         tables.push(Table { widths, fit: true });
         let table = (tables.len() - 1).min(u16::MAX as usize) as u16;
-        out.extend(self.rows.into_iter().map(|r| {
-            let mut cells: Vec<Para> = r.cells.into_iter().zip(&r.over).map(|(c, &over)| Para { over: over as u8, ..flat(c) }).collect();
-            cells.resize(n, Para::default());
-            Piece::Row(Row { table, cells, head: r.head, right: r.right })
-        }));
+        for r in self.rows {
+            // A cell is laid out whole too: a long one goes on in further rows.
+            let mut rows = vec![vec![Para::default(); n]];
+            for (k, cell) in r.cells.into_iter().enumerate() {
+                let mut parts = Vec::new();
+                put(&mut parts, flat(cell));
+                rows.resize(rows.len().max(parts.len()), vec![Para::default(); n]);
+                for (row, part) in rows.iter_mut().zip(parts) {
+                    if let Piece::Text(p) = part {
+                        row[k] = p;
+                    }
+                }
+            }
+            for mut cells in rows {
+                cells.iter_mut().zip(&r.over).for_each(|(c, &over)| c.over = over as u8);
+                out.push(Piece::Row(Row { table, cells, head: r.head, right: r.right }));
+            }
+        }
     }
 }
 

@@ -247,6 +247,31 @@ fn a_long_word_document_ends_at_its_limits() {
     let _ = open(docx(&(odd.to_string() + &p("", None, "a"))));
 }
 
+/// A cell is laid out whole, so a long one goes on in further rows of its table.
+#[test]
+fn a_long_cell_loses_nothing() {
+    let paragraph = |k: usize| format!("{k:03} {}", "slovo ".repeat(160).trim_end());
+    let all: Vec<String> = (0..100).map(paragraph).collect();
+    let cell = |inner: &str| format!("<w:tc><w:tcPr/>{inner}</w:tc>");
+    let long: String = all.iter().map(|t| p("", None, t)).collect();
+    let one = "souvislý".repeat(3000);
+    let body = format!(r#"<w:tbl><w:tr>{}{}{}</w:tr><w:tr>{}{}{}</w:tr></w:tbl>"#, cell(&long), cell(&p("", None, "vedle")), cell(&p("", None, &one)), cell(&p("", None, "a")), cell(&p("", None, "b")), cell(&p("", None, "c")));
+    let d = open(docx(&body)).unwrap();
+    assert!(letters(&d).1 <= 4000, "{:?}", letters(&d));
+    let rows: Vec<&Row> = d.pieces.iter().map(|p| if let Piece::Row(r) = p { r } else { panic!("{p:?}") }).collect();
+    let column = |k: usize| rows[..rows.len() - 1].iter().map(|r| r.cells[k].text.as_str()).collect::<Vec<_>>();
+    assert_eq!(column(0).join(" ").split_whitespace().collect::<Vec<_>>(), all.join(" ").split_whitespace().collect::<Vec<_>>());
+    assert_eq!((column(1).concat(), column(2).concat()), ("vedle".to_string(), one));
+    assert_eq!(rows.last().unwrap().cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert!(rows.iter().all(|r| r.table == 0 && r.cells.len() == 3));
+    // One stretch of letters larger than all that is shown.
+    let d = open(docx(&p("", None, &"a".repeat(3 * TEXT)))).unwrap();
+    assert!((TEXT..TEXT + 100).contains(&letters(&d).0) && lines(&d).last().unwrap() == &format!("! {MORE}"));
+    // The name of a sheet comes from the file too.
+    let d = open(odf("", &format!("<office:spreadsheet><table:table table:name=\"{}\"/></office:spreadsheet>", "dlouhý název\n".repeat(50_000)))).unwrap();
+    assert!(letters(&d).0 < 1000 && lines(&d)[0].starts_with("## dlouhý název dlouhý") && lines(&d)[0].ends_with('…'), "{:?}", letters(&d));
+}
+
 // ---- Excel ---------------------------------------------------------------------------------------
 
 /// A book as Excel writes it: sheets by name, state and content after `<worksheet>`.

@@ -123,7 +123,6 @@ impl Text for Slides<'_> {
                     let d = x.depth();
                     while let Some(e) = x.within(d) {
                         if let Event::Text(t) = e {
-                            self.stop.took(0, t.len());
                             line.push(&t, look.0, look.1);
                         }
                     }
@@ -132,6 +131,7 @@ impl Text for Slides<'_> {
                 _ => {}
             }
         }
+        self.stop.took(0, line.text.len());
         // An empty paragraph shows no point and takes no number.
         if line.text.trim().is_empty() {
             return right;

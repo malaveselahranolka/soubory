@@ -354,7 +354,6 @@ impl Text for Word<'_> {
                     let d = x.depth();
                     while let Some(e) = x.within(d) {
                         if let Event::Text(t) = e {
-                            self.stop.took(0, t.len());
                             line.push(&symbols(&t, &r.font), bold, italic);
                         }
                     }
@@ -371,6 +370,7 @@ impl Text for Word<'_> {
                 _ => {}
             }
         }
+        self.stop.took(0, line.text.len());
         let style = has.style.clone().or_else(|| self.usual.clone());
         let head = self.heading(&has, style.as_ref()).filter(|_| !line.text.trim().is_empty());
         let (mark, level) = self.item(&has, style.as_ref()).unwrap_or_default();
