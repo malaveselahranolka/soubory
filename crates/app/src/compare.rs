@@ -816,6 +816,9 @@ fn facts(paths: &[PathBuf; 2]) -> Option<[Facts; 2]> {
 fn same_content(paths: &[PathBuf; 2], token: &CancelToken, mut more: impl FnMut(u64)) -> Option<(bool, [Facts; 2])> {
     let mut told = 0;
     let (a, b, same) = loop {
+        if token.is_cancelled() {
+            return None;
+        }
         let hold = crate::preview::reading(paths.iter().map(|p| &**p));
         let [Ok(a), Ok(b)] = [LEFT, RIGHT].map(|s| content::open(&paths[s])) else { return None };
         let (stop, mut read) = (CancelToken::new(), 0);

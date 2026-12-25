@@ -667,17 +667,20 @@ fn sorted(group: Vec<Entry>, s: &Shared, before: u64) -> bool {
                 if o.facts.id.is_some() && (o.facts.volume, o.facts.id) == (k.open.facts.volume, k.open.facts.id) {
                     continue 'files;
                 }
+                if s.stopped() {
+                    return true;
+                }
                 let (mut read, stop) = (from, CancelToken::new());
                 let v = content::same_bytes(&k.open, &o, &stop, |b| {
                     read += b;
-                    if s.stopped() || hold.wanted() {
-                        stop.cancel();
-                    }
                     s.say(|n| {
                         if let At::Bytes { done, .. } = &mut n.at {
                             *done = read.max(*done);
                         }
                     });
+                    if s.stopped() || hold.wanted() {
+                        stop.cancel();
+                    }
                 });
                 match v {
                     Verdict::Same => {
