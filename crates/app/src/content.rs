@@ -1,7 +1,6 @@
 //! Whether files have the same content, for the search for duplicates and for comparing two folders.
 //! Everything goes through open files, never through a path that may mean another file a moment
 //! later. No window and no message: it runs on workers.
-#![allow(dead_code)] // Both features that use it come after it.
 use crate::{fsys, overlay};
 use fm_fs::attrs::is_cloud_placeholder;
 use fm_index::CancelToken;

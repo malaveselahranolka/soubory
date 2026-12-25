@@ -868,7 +868,8 @@ fn run(root: PathBuf, hidden: bool, downloads: Vec<PathBuf>, s: &Arc<Shared>) {
         At::Bytes { done, of } => Some(amount(done, of)),
         _ => Some(String::new()),
     };
-    let mut f = Found { root, online: n.online, unread: n.unread, stopped, error: n.error, ..Default::default() };
+    // (What was found first may be gone by now.)
+    let mut f = Found { root, online: n.online, unread: n.unread, stopped, error: n.error, due: true, ..Default::default() };
     let found = std::mem::take(&mut n.found);
     drop(n);
     f.classes = classes(found, &downloads);
@@ -1063,9 +1064,8 @@ pub fn turned(app: &mut App) -> Vec<(usize, bool)> {
 /// For screen readers, before what is said of any file: "označeno do koše, C:\Zálohy, ".
 pub fn describe(t: &Tab, i: usize) -> String {
     let Some(on) = ticked(t, i) else { return String::new() };
-    let what = if on { "označeno do koše" } else { advice(t, i) };
     let at = crate::columns::location(&t.entries[i]);
-    if what.is_empty() { format!("{at}, ") } else { format!("{what}, {at}, ") }
+    [if on { "označeno do koše" } else { "" }, advice(t, i), &at].iter().filter(|s| !s.is_empty()).map(|s| format!("{s}, ")).collect()
 }
 
 /// Insert: the selected rows, then on to the next one.
@@ -2072,6 +2072,26 @@ mod tests {
         std::fs::write(d.0.join(r"text\3.txt"), "x").unwrap();
         after_operation(&mut app);
         assert_eq!((app.tab().entries.len(), app.tab().dups.found.as_ref().unwrap().ticked), (0, (0, 0)));
+    }
+
+    /// Also what went between its comparison and the end of the search.
+    #[test]
+    fn what_disappears_before_the_end_is_not_listed() {
+        let d = copies("late");
+        let mut app = App::new(Loc::Duplicates(d.0.clone()));
+        app.offscreen = true;
+        let s = Arc::<Shared>::default();
+        app.tab_mut().dups.job = Some(Job { s: s.clone(), hwnd: 0 });
+        run(d.0.clone(), false, Vec::new(), &s);
+        std::fs::remove_file(d.0.join(r"foto\IMG.jpg")).unwrap();
+        let id = app.tab().id;
+        arrived(&mut app, id, &s);
+        assert_eq!(rows_of(&app)[1..], [r"- text\1.txt", r"- text\2.txt", r"- text\3.txt"]);
+        // Both are said of a ticked one that was to be kept.
+        turn(&mut app, &[0]);
+        let (why, at) = (advice(app.tab(), 0), crate::columns::location(&app.tab().entries[0]));
+        assert!(why.starts_with("Ponechat"));
+        assert_eq!([0, 1].map(|i| describe(app.tab(), i)), [format!("označeno do koše, {why}, {at}, "), format!("{at}, ")]);
     }
 
     /// A search in a tab behind another one ends with a note, and one nobody waits for any more ends.
