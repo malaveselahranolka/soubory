@@ -94,7 +94,8 @@ pub struct Row {
     pub table: u16,
     pub cells: Vec<Para>,
     pub head: bool,
-    /// Cells whose text stands at the end of its line, a bit for each.
+    /// Cells whose text stands at the right, a bit for each; at the end of its line where
+    /// [`Para::rtl`] says which end that is.
     pub right: u64,
 }
 
@@ -592,8 +593,7 @@ impl Flow {
                         _ => Font::Small,
                     };
                     let rtl = p.from_right();
-                    // The numbers of a sheet stand at the right whatever is written around them.
-                    let align = if r.right >> k.min(63) & 1 == 1 { if rtl && !fit { Align::Start } else { Align::End } } else if r.head && !fit { Align::Center } else { Align::Start };
+                    let align = if r.right >> k.min(63) & 1 == 1 { if rtl && p.rtl.is_none() { Align::Start } else { Align::End } } else if r.head && !fit { Align::Center } else { Align::Start };
                     let (set, h) = dress(c, t, &p.text, &p.spans, font, align, !fit, rtl, (w - 2.0 * CELL.0).max(8.0), (x + CELL.0, if fit { CELL.1 } else { 4.0 }));
                     high = high.max(h);
                     v.extend(set);
@@ -1078,8 +1078,8 @@ mod tests {
         let all = [(p(he, None), true), (p(cs, None), false), (p("12. مرحبا", None), true), (p("\u{200F}Praha", None), true), (p(cs, Some(true)), true), (p(he, Some(false)), false), (p("2026", None), false), (Para::new(Look::Code, he), false), (Para::new(Look::H1, he), true)];
         let mut f = Flow::default();
         let item = Para { mark: "1.".into(), level: 1, ..p(he, None) };
-        let row = Row { cells: vec![p(he, None), p(cs, None), p(he, None)], right: 0b100, ..Default::default() };
-        f.set(Doc { pieces: all.iter().map(|a| Piece::Text(a.0.clone())).chain([Piece::Text(item), Piece::Row(row)]).collect(), tables: vec![Table { widths: vec![1.0; 3], fit: true }], ..Default::default() });
+        let row = Row { cells: vec![p("שלום", None), p("ano", None), p("שלום", None), p("שלום", Some(true)), p("ano", None)], right: 0b11100, ..Default::default() };
+        f.set(Doc { pieces: all.iter().map(|a| Piece::Text(a.0.clone())).chain([Piece::Text(item), Piece::Row(row)]).collect(), tables: vec![Table { widths: vec![1.0; 5], fit: true }], ..Default::default() });
         s.draw(&mut f, 900.0, 900.0);
         // Left and right end of what was set, within the column.
         let ends = |set: &Set| {
@@ -1093,8 +1093,9 @@ mod tests {
         }
         let (text, mark) = (ends(&f.laid[all.len()].made[0]), ends(&f.laid[all.len()].made[1]));
         assert!(text.1 <= w - STEP_IN + 1.0 && mark.0 > text.1 && mark.0 < text.1 + 12.0 && mark.1 <= w + 1.0, "{text:?} {mark:?}");
-        let cells: Vec<(f32, f32)> = f.laid[all.len() + 1].made.iter().map(ends).collect();
-        assert!(cells[0].1 > w / 3.0 - 20.0 && cells[1].0 < w / 3.0 + 20.0 && cells[2].0 < w / 1.5 + 20.0, "{cells:?} of {w}");
+        // At the left side of its cell, at the right one.
+        let sides: Vec<(bool, bool)> = f.laid[all.len() + 1].made.iter().map(ends).enumerate().map(|(k, e)| (e.0 - w / 5.0 * (k as f32) < 20.0, w / 5.0 * (k as f32 + 1.0) - e.1 < 20.0)).collect();
+        assert_eq!(sides, [(false, true), (true, false), (false, true), (true, false), (false, true)]);
         // A plain text is read as an editor shows it.
         let mut f = Flow::default();
         f.set(text(he));

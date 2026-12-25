@@ -65,9 +65,10 @@ fn one_line(s: String) -> String {
 /// Adds hidden columns or rows to those before. A sheet may name half a million of them one by one,
 /// and each cell asks; the ones between what is shown are among the first.
 pub(super) fn hide(all: &mut Vec<std::ops::RangeInclusive<usize>>, more: std::ops::RangeInclusive<usize>) {
+    let n = all.len();
     match all.last_mut() {
         Some(o) if o.end().checked_add(1) == Some(*more.start()) => *o = *o.start()..=*more.end(),
-        _ if all.len() < 1000 => all.push(more),
+        _ if n < 1000 => all.push(more),
         _ => {}
     }
 }
@@ -349,7 +350,7 @@ fn cells(text: &str, f: &Formats, s: &mut Sheet, stop: &Stop) {
     let mut x = Xml::new(text, &go);
     // Widths are in digits of the book's font.
     let pixels = |w: f32| w * 7.0 + 5.0;
-    let mut row = 0;
+    let mut row = 0usize;
     while let Some(e) = x.next() {
         match e {
             Event::Open("drawing") => s.drawing = true,
