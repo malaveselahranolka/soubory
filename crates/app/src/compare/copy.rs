@@ -7,11 +7,14 @@ use crate::app::App;
 use crate::fsys::{self, Entry};
 use crate::progress;
 use crate::shell::ops::{self, Fact, Item, Report};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
+use windows::core::HRESULT;
 
 /// What came of it, for the words at the end.
 #[derive(Default, Debug, Clone, PartialEq)]
@@ -40,6 +43,8 @@ struct Swap {
     src: PathBuf,
     old: PathBuf,
     tmp: PathBuf,
+    /// Size and time of the old one when it was found older for the last time. None: it was gone.
+    seen: Option<(u64, u64)>,
 }
 
 /// How a pair of items is now: from `side` and there.
@@ -58,7 +63,7 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
     let mut out = Outcome::default();
     for root in roots {
         if let Some(code) = fsys::Ways::default().blocked(root) {
-            let hr = windows::core::HRESULT::from_win32(code);
+            let hr = HRESULT::from_win32(code);
             out.blocked = Some(ops::reason(hr));
             return (ops::failed(root.clone(), None, hr), out);
         }
@@ -87,7 +92,8 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
             continue;
         };
         // Beside the old one, under a name no other has.
-        let mut name = old.name.clone();
+        let real = super::real_name(&dst).unwrap_or(old.name);
+        let mut name = real.clone();
         let tmp = loop {
             let p = crate::shell::aside(dir, &name);
             if !theirs.contains(&ops::key(&p)) && used.insert(ops::key(&p)) {
@@ -96,12 +102,23 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
             name = ops::name(&p);
         };
         items.push(Item::onto(src.clone(), &tmp));
-        swaps.push(Swap { src, old: dst.with_file_name(&old.name), tmp });
+        swaps.push(Swap { src, old: dst.with_file_name(&real), tmp, seen: None });
     }
     if items.is_empty() {
         return (Report::default(), out);
     }
-    let mut r = ops::run(owner, ops::Kind::Copy, items);
+    #[cfg(test)]
+    QUEUED.take().into_iter().for_each(|f| f());
+    // In the queue or a pause something may come to where nothing was: that is nobody's to replace.
+    let came: Rc<RefCell<HashSet<String>>> = Rc::default();
+    let its = came.clone();
+    let free = move |to: &Path| {
+        let free = !ops::there(to);
+        its.borrow_mut().extend((!free).then(|| ops::key(to)));
+        free
+    };
+    let mut r = ops::only_if(free, || ops::run(owner, ops::Kind::Copy, items));
+    out.changed += came.borrow().difference(&used).count();
     let ours = |p: &Path| used.contains(&ops::key(p));
     // Only what the engine says it made is ours to touch.
     let made: HashSet<String> = r.facts.iter().filter_map(|f| if let Fact::Created(p) = f { Some(ops::key(p)).filter(|k| used.contains(k)) } else { None }).collect();
@@ -109,11 +126,11 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
     r.made.retain(|p| !ours(p));
     out.copied = r.made.len();
     let mut ready = Vec::new();
-    for s in swaps {
+    for mut s in swaps {
         if !made.contains(&ops::key(&s.tmp)) {
             out.kept += 1;
-            out.litter.extend(ops::there(&s.tmp).then_some(s.tmp));
-        } else if r.cancelled || !whole(&s, side, fat) {
+            out.litter.extend((!came.borrow().contains(&ops::key(&s.tmp)) && ops::there(&s.tmp)).then_some(s.tmp));
+        } else if r.cancelled || !whole(&mut s, side, fat) {
             out.kept += 1;
             out.litter.extend((!remove(&s.tmp)).then_some(s.tmp));
         } else {
@@ -128,8 +145,9 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
 }
 
 /// The copy is all of its source as that is now, and the one it takes the place of is still older.
-fn whole(s: &Swap, side: usize, fat: bool) -> bool {
-    let (kind, [src, _]) = now([&s.src, &s.old], side, fat);
+fn whole(s: &mut Swap, side: usize, fat: bool) -> bool {
+    let (kind, [src, old]) = now([&s.src, &s.old], side, fat);
+    s.seen = old.map(|e| (e.size, e.modified));
     let copy = fsys::entry_of(&s.tmp);
     let same = src.zip(copy).is_some_and(|(a, b)| a.size == b.size && a.modified.abs_diff(b.modified) <= super::SAME_TIME);
     // (Somebody deleted the old one meanwhile: the new one comes all the same.)
@@ -138,30 +156,28 @@ fn whole(s: &Swap, side: usize, fat: bool) -> bool {
 
 /// The old versions go into the bin and the new ones take their places.
 fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
+    #[cfg(test)]
+    BEFORE.take().into_iter().for_each(|f| f());
     let tags: Vec<u8> = ready.iter().map(|s| crate::tags::mask(&s.old)).collect();
     let (there, gone): (Vec<_>, Vec<_>) = ready.iter().partition(|s| ops::there(&s.old));
     let missing: HashSet<String> = gone.iter().map(|s| ops::key(&s.old)).collect();
-    // Somebody may go on with an old version while a question stands, or before another try.
-    let as_seen = |p: &Path| fsys::entry_of(p).map(|e| (e.size, e.modified));
-    let seen: HashMap<String, _> = there.iter().map(|s| (ops::key(&s.old), as_seen(&s.old))).collect();
-    #[cfg(test)]
-    BEFORE.with(|f| f.take().into_iter().for_each(|f| f()));
+    // Somebody may go on with an old version since it was compared: while the others were, while a
+    // question stands, or before another try.
+    let seen: HashMap<String, _> = there.iter().map(|s| (ops::key(&s.old), s.seen)).collect();
+    let same = move |p: &Path| seen.get(&ops::key(p)).is_none_or(|was| *was == fsys::entry_of(p).map(|e| (e.size, e.modified)));
     // Where there is no bin it asks before anything goes for good; after a no the old one stays.
-    let items = there.iter().map(|s| Item::new(&s.old));
-    #[cfg(test)]
-    let items = items.filter(|i| !NO.with_borrow(|no| no.contains(&i.src)));
-    let items: Vec<Item> = items.collect();
-    let same = move |p: &Path| seen.get(&ops::key(p)).is_none_or(|was| *was == as_seen(p));
-    let b = if items.is_empty() { Report::default() } else { ops::only_if(same, || ops::run(owner, ops::Kind::Recycle, items)) };
-    let binned: HashSet<String> = b.facts.iter().filter_map(|f| if let Fact::Recycled(p, _) = f { Some(ops::key(p)) } else { None }).collect();
+    let items: Vec<Item> = there.iter().map(|s| Item::new(&s.old)).collect();
+    let b = if items.is_empty() { Report::default() } else { ops::only_if(same, || ops::run_bin_first(owner, items)) };
+    let mut binned: HashMap<String, PathBuf> = b.facts.iter().filter_map(|f| if let Fact::Recycled(p, bin) = f { Some((ops::key(p), bin.clone())) } else { None }).collect();
     let nuked: HashSet<String> = b.nuked.iter().map(|p| ops::key(p)).collect();
-    // Undo goes backwards: the new versions leave before the old ones come back.
-    r.facts.splice(0..0, b.facts);
+    // Undo goes backwards: the new versions leave, the old ones come back, and then the other copies
+    // leave, which may be too big for the bin.
+    r.facts.extend(b.facts);
     r.nuked.extend(b.nuked);
     r.failed.extend(b.failed);
     r.cancelled |= b.cancelled;
     #[cfg(test)]
-    BETWEEN.with(|f| f.take().into_iter().for_each(|f| f()));
+    BETWEEN.take().into_iter().for_each(|f| f());
     // The names are free now. What needs an administrator for that, or is just being scanned, is left
     // to the engine, all of it at once; it replaces nothing either.
     let (mut put, mut rest) = (HashMap::new(), Vec::new());
@@ -169,20 +185,27 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
     for (s, mask) in ready.into_iter().zip(tags) {
         let k = ops::key(&s.old);
         // (An administrator's process says nothing: then only the disk knows.)
-        if !binned.contains(&k) && !nuked.contains(&k) && !missing.contains(&k) && ops::there(&s.old) {
+        if !binned.contains_key(&k) && !nuked.contains(&k) && !missing.contains(&k) && ops::there(&s.old) {
             out.kept += 1;
             out.litter.extend((!remove(&s.tmp)).then_some(s.tmp));
             continue;
         }
-        match crate::shell::rename_raw(&s.tmp, &s.old) {
+        let in_use = |hr: &HRESULT| matches!(hr.0 as u32 & 0xFFFF, 32 | 33) && !ops::there(&s.old);
+        let mut done = Ok(());
+        patiently(|| {
+            done = crate::shell::rename_raw(&s.tmp, &s.old);
+            !done.as_ref().is_err_and(in_use)
+        });
+        match done {
             Ok(()) => drop(put.insert(k, s.old.clone())),
-            Err(hr) if matches!(hr.0 as u32 & 0xFFFF, 5 | 32 | 33) && !ops::there(&s.old) => rest.push(Item::onto(&s.tmp, &s.old)),
+            Err(hr) if (hr.0 as u32 & 0xFFFF == 5 || in_use(&hr)) && !ops::there(&s.old) => rest.push(Item::onto(&s.tmp, &s.old)),
             Err(hr) => r.failed.extend(ops::failed(s.tmp.clone(), Some(s.old.clone()), hr).failed),
         }
         free.push((s, mask));
     }
     if !rest.is_empty() {
-        let its = ops::run(owner, ops::Kind::Rename, rest);
+        // Also after a cancel, or neither version would have the name.
+        let its = progress::regardless(|| ops::run(owner, ops::Kind::Rename, rest));
         for f in &its.facts {
             if let Fact::Moved(from, to) = f
                 && let Some((s, _)) = free.iter().find(|x| ops::same(&x.0.tmp, from))
@@ -194,6 +217,17 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
     }
     for (s, mask) in free {
         let k = ops::key(&s.old);
+        // The new one never became free: the old one gets its place back.
+        if !put.contains_key(&k)
+            && let Some(bin) = binned.get(&k)
+            && crate::undo::put_back(bin, &s.old)
+        {
+            binned.remove(&k);
+            r.facts.retain(|f| !matches!(f, Fact::Recycled(p, _) if ops::key(p) == k));
+            out.kept += 1;
+            out.litter.extend((!remove(&s.tmp)).then_some(s.tmp));
+            continue;
+        }
         let place = match put.remove(&k) {
             Some(p) if ops::same(&p, &s.old) => {
                 out.copied += 1;
@@ -204,12 +238,12 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
             // (Asked by the engine, the user may have given it another name.)
             p => {
                 let p = p.unwrap_or(s.tmp);
-                out.stuck.push((p.clone(), binned.contains(&k)));
+                out.stuck.push((p.clone(), binned.contains_key(&k)));
                 p
             }
         };
         // Without the old one there is no way back: the new one stays on Ctrl+Z.
-        if binned.contains(&k) || missing.contains(&k) {
+        if binned.contains_key(&k) || missing.contains(&k) {
             r.facts.push(Fact::Created(place));
         } else {
             r.unsure |= !nuked.contains(&k);
@@ -219,12 +253,26 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
 
 #[cfg(test)]
 thread_local! {
-    /// What another program does to an old version just before that goes.
+    /// What another program does while the copy waits for its turn.
+    static QUEUED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    /// What another program does to an old version once that was looked at for the last time.
     static BEFORE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     /// What another program does between the bin and the new version's taking its place.
     static BETWEEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
-    /// Old versions with no bin about which the user said no: the engine leaves them alone then.
-    static NO: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// What another program does while something is tried again.
+    static LATER: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+/// A virus scan has a new file open for a moment: tries `f` again until it is done.
+fn patiently(mut f: impl FnMut() -> bool) -> bool {
+    [0, 0, 200, 1000].into_iter().any(|ms| {
+        std::thread::sleep(Duration::from_millis(ms));
+        #[cfg(test)]
+        if ms > 0 {
+            LATER.take().into_iter().for_each(|f| f());
+        }
+        f()
+    })
 }
 
 /// Deletes a copy of ours that is not needed. False: it may still be there.
@@ -233,9 +281,7 @@ fn remove(p: &Path) -> bool {
     let _away = crate::preview::let_go([p]);
     let w = fsys::wide_path(p);
     let name = windows::core::PCWSTR(w.as_ptr());
-    // A virus scan has a new file open for a moment.
-    [0, 0, 200, 1000].into_iter().any(|ms| {
-        std::thread::sleep(Duration::from_millis(ms));
+    patiently(|| {
         let gone = unsafe { DeleteFileW(name) }.is_ok() || !ops::there(p) && fsys::Ways::default().blocked(p).is_none();
         // It may be read-only like its source.
         let _ = gone || unsafe { SetFileAttributesW(name, FILE_ATTRIBUTE_NORMAL) }.is_ok();

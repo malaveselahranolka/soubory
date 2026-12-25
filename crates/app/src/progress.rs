@@ -209,6 +209,15 @@ impl Op {
         let _ = unsafe { SetEvent(self.wake.0) };
     }
 
+    #[cfg(test)]
+    fn hooked(&self) {
+        let hook = self.hook.lock().unwrap().take();
+        if let Some(mut f) = hook {
+            f(self);
+            *self.hook.lock().unwrap() = Some(f);
+        }
+    }
+
     /// Its thread waits a moment, or until something about it changes.
     fn wait(&self) {
         wait(&[self.wake.0], 250);
@@ -571,6 +580,14 @@ pub fn cancelled() -> bool {
     mine().is_some_and(|o| o.lock().cancel)
 }
 
+/// `f` ends what was begun: for it the operation of this thread is not cancelled, nor paused.
+pub fn regardless<R>(f: impl FnOnce() -> R) -> R {
+    let op = MINE.with(|m| m.borrow_mut().take());
+    let r = f();
+    MINE.with(|m| *m.borrow_mut() = op);
+    r
+}
+
 // Work of fm's own, without the shell's engine (pictures, documents): `undo::run_plan` with a plan
 // of no kind that lists the files it reads, or a deletion started meanwhile would not wait for them.
 // It never waits in the queue. After the last window it goes on and ends without one.
@@ -602,6 +619,11 @@ pub fn step(done: usize, total: usize, name: &str) {
     s.clock.go();
     let at = s.clock.worked();
     s.clock.mark(at, 0, done);
+    #[cfg(test)]
+    {
+        drop(s);
+        op.hooked();
+    }
 }
 
 /// Whether to stop: asked before each item, and within one that takes long. Stays in here while the

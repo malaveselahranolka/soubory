@@ -402,6 +402,16 @@ pub fn at(root: &Path, rel: &Path) -> PathBuf {
     if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) }
 }
 
+/// The name of `p` as the disk has it: a path finds its item with other capitals too.
+fn real_name(p: &Path) -> Option<String> {
+    use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    let mut d = WIN32_FIND_DATAW::default();
+    unsafe {
+        let _ = FindClose(FindFirstFileW(windows::core::PCWSTR(fsys::wide_path(p).as_ptr()), &mut d).ok()?);
+    }
+    Some(fsys::from_wide(&d.cFileName))
+}
+
 pub const NESTED: &str = "Jedna složka je uvnitř druhé, porovnat nejdou.";
 pub const ONE: &str = "V obou panelech je stejná složka.";
 

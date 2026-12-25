@@ -231,13 +231,7 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
             let _ = unsafe { d.UpdateProgress(points, points_all, bytes, bytes_all, items, items_all) };
         }
         #[cfg(test)]
-        {
-            let hook = self.op.hook.lock().unwrap().take();
-            if let Some(mut f) = hook {
-                f(&self.op);
-                *self.op.hook.lock().unwrap() = Some(f);
-            }
-        }
+        self.op.hooked();
         Ok(())
     }
     fn UpdateLocations(&self, source: Ref<IShellItem>, target: Ref<IShellItem>, item: Ref<IShellItem>) -> Result<()> {

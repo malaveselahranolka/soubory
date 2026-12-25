@@ -429,7 +429,22 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
     let mut out = Report::default();
     let mut kept: Vec<Fact> = Vec::new();
     let mut why: Vec<String> = Vec::new();
-    let rev: Vec<&Fact> = facts.iter().rev().collect();
+    // The version there is the only one left where the other one is not in the bin any more: it stays.
+    let mut ways = Ways::default();
+    let mut lone: HashSet<String> = facts.iter().filter_map(|f| if let Fact::Recycled(p, bin) = f { Some(p).filter(|_| ways.blocked(bin).is_none() && !ops::there(bin)) } else { None }).map(|p| ops::key(p)).collect();
+    let there_now = |f: &Fact| match f {
+        Fact::Created(p) => Some(ops::key(p)),
+        Fact::Moved(a, p) if goes_to_bin(a) => Some(ops::key(p)),
+        _ => None,
+    };
+    let now: HashSet<String> = facts.iter().filter_map(there_now).collect();
+    lone.retain(|k| now.contains(k));
+    match lone.len() {
+        0 => {}
+        1 => why.push("1 položka zůstává, druhá verze už v koši není".into()),
+        n => why.push(format!("{} {}, druhé verze už v koši nejsou", ops::items(n), if n < 5 { "zůstávají" } else { "zůstává" })),
+    }
+    let rev: Vec<&Fact> = facts.iter().rev().filter(|f| !matches!(f, Fact::Recycled(p, _) if lone.contains(&ops::key(p))) && there_now(f).is_none_or(|k| !lone.contains(&k))).collect();
     let mut i = 0;
     while i < rev.len() {
         if out.cancelled {
@@ -479,8 +494,9 @@ fn reverse(owner: HWND, facts: &[Fact], of: &[PathBuf]) -> Outcome {
                 // When the bin was emptied since, a copy is all that is left.
                 let to_bin = match first {
                     Fact::Moved(a, _) => goes_to_bin(a),
-                    // Nor may a full bin throw out for it what the same step put there.
-                    Fact::Created(_) => of.iter().any(|p| !ops::there(p)) || facts.iter().any(|f| matches!(f, Fact::Recycled(..))),
+                    // Nor may a full bin throw out for it what the same step put there and has yet to
+                    // bring back.
+                    Fact::Created(_) => of.iter().any(|p| !ops::there(p)) || rev[i..].iter().copied().chain(&kept).any(|f| matches!(f, Fact::Recycled(..))),
                     _ => false,
                 };
                 run_back(owner, &rev[i..i + n], to_bin, &mut out, &mut kept, &mut why);
@@ -571,7 +587,7 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
     let mut ways = Ways::default();
     let mut blocked = None;
     // What could not be taken away again keeps its place: what it had replaced waits with it.
-    let stay: HashSet<String> = kept.iter().filter_map(|f| if let Fact::Created(p) = f { Some(ops::key(p)) } else { None }).collect();
+    let stay: HashSet<String> = kept.iter().filter_map(|f| if let Fact::Created(p) | Fact::Moved(_, p) = f { Some(ops::key(p)) } else { None }).collect();
     for f in run {
         if matches!(f, Fact::Recycled(a, _) if stay.contains(&ops::key(a))) {
             kept.push((*f).clone());
@@ -711,6 +727,13 @@ fn drop_record(bin: &Path) {
     if let (Some(rest), false, true) = (name.strip_prefix("$R"), ops::there(bin), crate::tags::real_bin(bin)) {
         let _ = std::fs::remove_file(bin.with_file_name(format!("$I{rest}")));
     }
+}
+
+/// A deleted item is back where it was at once, never over another one. Its tags have not left yet.
+pub fn put_back(bin: &Path, was: &Path) -> bool {
+    let back = crate::shell::rename_raw(bin, was).is_ok();
+    drop_record(bin);
+    back
 }
 
 /// `f` lets Windows take deleted items (`$R…`) out of the bin, to where they were or into `dir`:

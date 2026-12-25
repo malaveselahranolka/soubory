@@ -686,10 +686,25 @@ pub fn lost(done: &Report) {
 
 /// An operation ended. `back` as in `Shelf::follow`.
 pub fn follow(app: Option<&mut App>, done: &Report, back: Option<bool>) {
+    let (facts, nuked) = without_exchanged(done);
     change(app, |s| {
-        s.follow(&done.facts, &[], back);
-        s.gone(&done.nuked);
+        s.follow(&facts, &[], back);
+        s.gone(&nuked);
     });
+}
+
+/// What `done` binned and deleted, but for the files whose place another version of them has now
+/// (comparing two folders, and the undo of that): the row is that one's.
+fn without_exchanged(done: &Report) -> (Vec<Fact>, Vec<PathBuf>) {
+    let came = done.facts.iter().filter_map(|f| match f {
+        Fact::Created(p) => Some(p),
+        Fact::Moved(a, p) if binned(a) => Some(p),
+        _ => None,
+    });
+    let came = keys(came.chain(&done.made));
+    let stays = |p: &PathBuf| !came.contains(&key(p));
+    let facts = done.facts.iter().filter(|f| !matches!(f, Fact::Recycled(p, _) if !stays(p))).cloned().collect();
+    (facts, done.nuked.iter().filter(|p| stays(p)).cloned().collect())
 }
 
 /// `sent` were moved from the shelf by this operation: what really went is off it.

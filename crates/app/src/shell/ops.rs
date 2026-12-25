@@ -171,7 +171,7 @@ thread_local! {
 }
 
 /// `f` deletes only what `ok` agrees to at the very moment, after every question and with every new
-/// try. The rest is skipped. (An administrator's process does not ask.)
+/// try, and copies only to where it agrees. The rest is skipped. (An administrator's process does not ask.)
 pub fn only_if<R>(ok: impl Fn(&Path) -> bool + 'static, f: impl FnOnce() -> R) -> R {
     ONLY_IF.set(Some(Box::new(ok)));
     let r = f();
@@ -301,7 +301,7 @@ impl Sink {
         let to = fs_path(made).map(|p| long_form(&p));
         let hr = match () {
             _ if self.refused.borrow_mut().remove(&key(&src)) => NO_BIN,
-            _ if hr == LEAVE_IT && !may_go(&src) => IGNORED,
+            _ if hr == LEAVE_IT && !may_go(want.as_deref().unwrap_or(&src)) => IGNORED,
             _ => hr.0,
         };
         self.events.borrow_mut().push(Event { src, want, before, to, dir, hr });
@@ -335,7 +335,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
     fn PreCopyItem(&self, _f: u32, i: Ref<IShellItem>, d: Ref<IShellItem>, name: &PCWSTR) -> Result<()> {
         self.pre(&i, fs_path(&d), name);
-        Ok(())
+        let to = fs_path(&i).and_then(|raw| self.open.borrow().get(&raw)?.1.clone());
+        if to.is_none_or(|to| may_go(&to)) { Ok(()) } else { Err(Error::from_hresult(LEAVE_IT)) }
     }
     fn PostCopyItem(&self, _f: u32, i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, made: Ref<IShellItem>) -> Result<()> {
         self.post(&i, hr, &made);
@@ -581,6 +582,8 @@ enum Ask {
     KeepBoth,
     /// Into the bin or not at all (`into_bin`), and nobody is asked for more.
     IntoBin,
+    /// Into the bin the same way, and what it does not take goes for good after a question of ours.
+    BinFirst,
     #[cfg(test)]
     Silent(u32),
 }
@@ -597,7 +600,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     };
     flags |= match ask {
         // Not by the engine: it can delete.
-        Ask::IntoBin => return into_bin(items),
+        Ask::IntoBin | Ask::BinFirst => return into_bin(items),
         Ask::Conflicts => FOF_NOERRORUI.0 as u32,
         Ask::All => 0,
         Ask::KeepBoth => (FOF_NOERRORUI.0 | FOF_RENAMEONCOLLISION.0) as u32,
@@ -740,6 +743,15 @@ pub fn run_binned(owner: HWND, items: Vec<Item>) -> Report {
     r
 }
 
+/// Into the bin like [`run_binned`], for the old versions a comparison replaces: the shell's engine lets
+/// them push one another out of a full bin. What has no room there, or no bin, goes for good after a
+/// question that says so; after a no it stays.
+pub fn run_bin_first(owner: HWND, items: Vec<Item>) -> Report {
+    let mut r = settle(owner, Kind::Recycle, items, Ask::BinFirst);
+    fell_out(&mut r);
+    r
+}
+
 /// What the bin has thrown out again to make room (`into_bin` does not let it come to that, as far as it
 /// can tell) is not in it.
 fn fell_out(r: &mut Report) {
@@ -773,6 +785,9 @@ fn into_bin(items: &[Item]) -> Report {
             // The bin looks at the size first: no file may grow after that. (A folder with an open file
             // in it does not move at all.)
             let _held = if dir { None } else { Some(hold(&it.src)?) };
+            if !may_go(&it.src) {
+                return Err(Error::from_hresult(HRESULT(IGNORED)));
+            }
             let disk = disk_root(&it.src);
             // (What cannot be counted, a folder nobody may read whole, is left to Windows.)
             let n = size(&it.src, &mut { Duration::MAX });
@@ -799,6 +814,7 @@ fn into_bin(items: &[Item]) -> Report {
                 fileops::notify(&it.src, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
                 r.facts.push(Fact::Recycled(it.src.clone(), bin));
             }
+            Err(e) if e.code().0 == IGNORED => r.skipped += 1,
             // (A refusal that cost the item was never seen. Undo would have to say so.)
             Err(e) if not_for_bin(e.code().0) => if there(&it.src) { &mut r.no_bin } else { &mut r.nuked }.push(it.src.clone()),
             Err(e) => r.failed.push(Failed { src: it.src.clone(), to: None, hr: if e.code().is_ok() { E_FAIL.0 } else { e.code().0 } }),
@@ -832,6 +848,17 @@ fn bin_room(_: &Path) -> (u64, u64) {
     tests::BIN.get().unwrap_or((0, u64::MAX))
 }
 
+#[cfg(test)]
+pub fn bin_holds(used: u64, max: u64) {
+    tests::BIN.set(Some((used, max)));
+}
+
+/// The next question about deleting for good on this thread hears yes, once `f` is done.
+#[cfg(test)]
+pub fn next_answer(f: impl FnOnce() + 'static) {
+    tests::YES.set(Some(Box::new(f)));
+}
+
 /// Nobody writes to the file while this is open. It can still be moved.
 fn hold(p: &Path) -> Result<std::fs::File> {
     use std::os::windows::io::FromRawHandle;
@@ -847,6 +874,12 @@ pub fn disk_root(p: &Path) -> Option<PathBuf> {
     let mut root = [0u16; 1024];
     unsafe { GetVolumePathNameW(PCWSTR(fsys::wide_path(p).as_ptr()), &mut root).ok()? };
     Some(fsys::from_wide(&root).into())
+}
+
+/// Sticks and servers have none.
+fn has_bin(p: &Path) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    disk_root(p).is_some_and(|r| unsafe { GetDriveTypeW(PCWSTR(fsys::wide_path(&r).as_ptr())) } == DRIVE_FIXED)
 }
 
 fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
@@ -977,6 +1010,14 @@ fn pass_or_nuke(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool, a
         all.add(r);
         return failed;
     }
+    if ask == Ask::BinFirst {
+        let mut r = pass(owner, kind, items, ask, sure);
+        let mut failed = std::mem::take(&mut r.failed);
+        let no_bin = std::mem::take(&mut r.no_bin);
+        all.add(r);
+        nuke(owner, no_bin.into_iter().partition(|p| long(p) || !has_bin(p)).into(), &mut failed, all);
+        return failed;
+    }
     let cut = if kind == Kind::Recycle { batches(items, COUNTING) } else { vec![items.to_vec()] };
     in_batches(owner, kind, &cut, ask, sure, all)
 }
@@ -1008,6 +1049,13 @@ fn in_batches(owner: HWND, kind: Kind, batches: &[Vec<Item>], ask: Ask, sure: bo
             return failed;
         }
     }
+    nuke(owner, no_bin, &mut failed, all);
+    failed
+}
+
+/// What goes for good after a question about it: where there is no bin, and what is too big for the one
+/// there is.
+fn nuke(owner: HWND, no_bin: [Vec<PathBuf>; 2], failed: &mut Vec<Failed>, all: &mut Report) {
     for (paths, too_big) in no_bin.iter().zip([false, true]) {
         if !paths.is_empty() && !progress::cancelled() && confirm_nuke(owner, paths, too_big) {
             let mut r = pass(owner, Kind::Delete, &paths.iter().map(Item::new).collect::<Vec<_>>(), Ask::All, true);
@@ -1015,7 +1063,6 @@ fn in_batches(owner: HWND, kind: Kind, batches: &[Vec<Item>], ask: Ask, sure: bo
             all.add(r);
         }
     }
-    failed
 }
 
 pub fn remove_empty(d: &Path) -> Result<()> {
@@ -1194,6 +1241,11 @@ fn confirm_nuke(owner: HWND, paths: &[PathBuf], too_big: bool) -> bool {
         false if paths.iter().all(|p| long(p)) => "Cesta je pro koš příliš dlouhá, vrátit to nepůjde.",
         false => "Toto umístění nemá koš, vrátit to nepůjde.",
     };
+    #[cfg(test)]
+    if let Some(f) = tests::YES.take() {
+        f();
+        return true;
+    }
     task_dialog(owner, &head, text, &[(100, NUKE)], TD_WARNING_ICON) == 100
 }
 

@@ -157,9 +157,9 @@ fn the_report_and_the_words_say_what_was_done() {
     let was = t.all(RIGHT);
     let (r, o) = go(&t, t.plan(LEFT), never);
     t.safe(&was, &r, &[]);
-    // The old versions are the first facts, so that undo comes to them last.
+    // Undo goes from the end: the new versions leave, the old ones come back, then the rest leaves.
     let kinds: Vec<bool> = r.facts.iter().map(|f| matches!(f, Fact::Recycled(..))).collect();
-    assert_eq!(kinds, [true, true, true, false, false, false, false, false, false, false]);
+    assert_eq!(kinds, [false, false, false, false, true, true, true, false, false, false]);
     assert_eq!((o.copied, o.kept, o.changed), (7, 0, 0));
     assert_eq!(o.note(&root, false), ("Zkopírováno 7 položek.".into(), false));
     let o = Outcome { copied: 13, kept: 2, ..Default::default() };
@@ -320,18 +320,22 @@ fn what_changed_since_the_walk_is_asked_again() {
     assert_eq!((o.copied, o.kept, o.changed), (3, 0, 4));
 }
 
-/// Where there is no bin the operation asks whether to delete for good. Nobody can answer here, so what
-/// a no leaves is simulated: the file. (The questions themselves: `ops_tests.rs`.)
+/// Where there is no room in a bin, or none, the operation asks before anything goes for good.
 #[test]
-fn a_no_to_deleting_for_good_leaves_the_old_version_and_copies_the_rest() {
+fn a_no_to_deleting_for_good_leaves_the_old_versions_and_a_yes_does_not() {
     let t = mixed("nobin");
     let was = t.all(RIGHT);
-    NO.set(vec![t.p(RIGHT, "novy.txt")]);
+    ops::bin_holds(0, 0);
     let (r, o) = run(HWND::default(), &t.roots(), LEFT, &t.plan(LEFT));
-    NO.take();
     t.safe(&was, &r, &[]);
-    assert_eq!(t.all(RIGHT)["novy.txt"], was["novy.txt"]);
-    assert_eq!((o.copied, o.kept, r.nuked.len()), (6, 1, 0), "{r:?}");
+    assert_eq!((t.all(RIGHT)["novy.txt"].clone(), o.copied, o.kept, r.nuked.len()), (was["novy.txt"].clone(), 4, 3, 0), "{r:?}");
+    // Somebody saves one of them while the question stands: the yes was not about that.
+    let p = t.p(RIGHT, "novy.txt");
+    let theirs = p.clone();
+    ops::next_answer(move || std::fs::write(theirs, "právě uložená").unwrap());
+    let (r, o) = run(HWND::default(), &t.roots(), LEFT, &t.plan(LEFT));
+    assert_eq!((std::fs::read_to_string(&p).unwrap().as_str(), t.all(RIGHT)[r"spolu\novy.txt"].0.as_str()), ("právě uložená", "nová verze"));
+    assert_eq!((o.copied, o.kept, r.nuked.len(), r.facts.len()), (2, 1, 2, 0), "{r:?}");
 }
 
 /// Files that look like fm's own but are the user's.
@@ -384,4 +388,211 @@ fn a_folder_that_cannot_be_reached_is_said() {
     let (r, o) = run(HWND::default(), &[t.0.root(LEFT), out], LEFT, &t.plan(LEFT));
     assert!(r.facts.is_empty() && r.failed.len() == 1);
     assert_eq!(o.note(&root, false), ("Zkopírovat se nepodařilo: jednotka není připojená.".into(), true));
+}
+
+/// A bin throws out its oldest things for good when it gets too full: in the end the old versions this
+/// very copy has put there.
+#[test]
+fn old_versions_do_not_push_one_another_out_of_the_bin() {
+    let t = mixed("fullbin");
+    let was = t.all(RIGHT);
+    // Two of the three (six bytes each) fit beside what is there.
+    ops::bin_holds(100, 112);
+    let (r, o) = run(HWND::default(), &t.roots(), LEFT, &t.plan(LEFT));
+    t.safe(&was, &r, &[]);
+    let stayed = t.all(RIGHT).values().filter(|v| v.0 == "stará").count();
+    assert_eq!((stayed, o.copied, o.kept, r.nuked.len()), (1, 6, 1, 0), "{r:?}");
+}
+
+/// A queue and a pause last for minutes, and others go on meanwhile.
+#[test]
+fn what_came_into_the_target_while_the_copy_waited_stays_as_it_is() {
+    let t = mixed("waited");
+    let plan = t.plan(LEFT);
+    let (file, dir) = (t.p(RIGHT, "chybi.txt"), t.p(RIGHT, "cela"));
+    QUEUED.set(Some(Box::new(move || {
+        std::fs::write(file, "novější cizí").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("cizi.txt"), "x").unwrap();
+    })));
+    let was = t.all(RIGHT);
+    let (r, o) = run(HWND::default(), &t.roots(), LEFT, &plan);
+    t.safe(&was, &r, &[]);
+    let is = t.all(RIGHT);
+    assert_eq!((is["chybi.txt"].0.as_str(), is.keys().filter(|k| k.starts_with("cela")).count()), ("novější cizí", 2), "{is:?}");
+    assert_eq!((o.copied, o.kept, o.changed), (5, 0, 2), "{r:?}");
+}
+
+/// Exchanged is exchanged: a cancel that comes once the old version is in the bin does not leave its
+/// place empty, though a virus scan has the new one open for a moment.
+#[test]
+fn a_cancel_among_the_names_still_ends_what_was_begun() {
+    let t = mixed("begun");
+    let was = t.all(RIGHT);
+    let (roots, plan, tmp) = (t.roots(), t.plan(LEFT), t.p(RIGHT, "~fm-novy.txt"));
+    let out = Arc::new(Mutex::new(Outcome::default()));
+    let its = out.clone();
+    let (_, r) = progress::tests::as_operation(never, move |h| {
+        let scan = std::rc::Rc::new(std::cell::Cell::new(None));
+        let ends = scan.clone();
+        BETWEEN.set(Some(Box::new(move || {
+            scan.set(Some(held(&tmp)));
+            progress::tests::cancel_mine();
+        })));
+        LATER.set(Some(Box::new(move || drop(ends.take()))));
+        let (r, o) = run(h, &roots, LEFT, &plan);
+        *its.lock().unwrap() = o;
+        r
+    });
+    t.safe(&was, &r, &[]);
+    let o = out.lock().unwrap();
+    assert_eq!((t.all(RIGHT)["novy.txt"].0.as_str(), o.copied, o.kept, &o.stuck), ("nová verze", 7, 0, &vec![]), "{r:?}");
+}
+
+/// And when the new one never becomes free, the old one is not left in the bin.
+#[test]
+fn an_old_version_whose_new_one_cannot_take_its_name_comes_back() {
+    let t = mixed("comesback");
+    let was = t.all(RIGHT);
+    let tagged = long_form(&t.p(RIGHT, "novy.txt"));
+    crate::tags::add(&[tagged.clone()], 3);
+    let tmp = t.p(RIGHT, "~fm-novy.txt");
+    let scan = std::rc::Rc::new(std::cell::Cell::new(None));
+    let its = scan.clone();
+    BETWEEN.set(Some(Box::new(move || its.set(Some(held(&tmp))))));
+    let (r, o) = run(HWND::default(), &t.roots(), LEFT, &t.plan(LEFT));
+    drop(scan.take());
+    t.safe(&was, &r, &["~fm-novy.txt"]);
+    assert_eq!(t.all(RIGHT).get("novy.txt"), Some(&was["novy.txt"]), "{r:?}");
+    assert_eq!((o.copied, o.kept, o.stuck.len(), o.litter.len(), crate::tags::mask(&tagged)), (6, 1, 0, 1, 0b1000), "{r:?}");
+    assert!(!r.facts.iter().any(|f| matches!(f, Fact::Recycled(p, _) if ops::same(p, &tagged))));
+    crate::tags::clear(&[tagged]);
+}
+
+/// Nobody may delete the old version, as in a folder only an administrator may write to.
+#[test]
+fn an_old_version_nobody_may_delete_stays_and_leaves_no_copy() {
+    let t = mixed("denied");
+    let was = t.all(RIGHT);
+    let plan = t.plan(LEFT);
+    let icacls = |p: &Path, args: &[&str]| assert!(crate::helper::quiet("icacls").arg(p).args(args).output().unwrap().status.success());
+    icacls(&t.p(RIGHT, "novy.txt"), &["/deny", "*S-1-1-0:(DE)"]);
+    icacls(&t.p(RIGHT, ""), &["/deny", "*S-1-1-0:(DC)"]);
+    let (r, o) = run(HWND::default(), &t.roots(), LEFT, &plan);
+    icacls(&t.p(RIGHT, ""), &["/remove:d", "*S-1-1-0"]);
+    icacls(&t.p(RIGHT, "novy.txt"), &["/remove:d", "*S-1-1-0"]);
+    t.safe(&was, &r, &[]);
+    assert_eq!(t.all(RIGHT)["novy.txt"], was["novy.txt"]);
+    assert_eq!((o.copied, o.kept, o.litter.len(), r.failed.len()), (6, 1, 0, 1), "{r:?}");
+}
+
+#[test]
+fn an_exchanged_file_keeps_the_name_it_had_there() {
+    let t = Own::new("case");
+    t.0.file(LEFT, r"Spolu\Zpráva.docx", "nová verze", 0.0);
+    t.0.file(RIGHT, r"SPOLU\ZPRÁVA.docx", "stará", 50.0);
+    let (_, o) = run(HWND::default(), &t.roots(), LEFT, &t.plan(LEFT));
+    let is = t.all(RIGHT);
+    assert_eq!(is[r"SPOLU\ZPRÁVA.docx"].0, "nová verze", "{is:?} {o:?}");
+}
+
+fn app() -> App {
+    let mut app = App::new(Loc::Computer);
+    app.offscreen = true;
+    app
+}
+
+fn said(app: &App) -> String {
+    app.status_note.as_ref().map(|n| n.text.clone()).unwrap_or_default()
+}
+
+/// One Ctrl+Z takes the copies away also when they are too big for the bin (Windows asks about them).
+#[test]
+fn an_undo_takes_copies_away_that_are_too_big_for_the_bin() {
+    let t = Own::new("bigcopy");
+    t.0.file(LEFT, "novy.txt", "nová verze", 0.0);
+    t.0.file(RIGHT, "novy.txt", "stará", 50.0);
+    t.0.file(LEFT, "velky.bin", &"x".repeat(100), 0.0);
+    let was = t.all(RIGHT);
+    let mut app = app();
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    let copied = t.all(RIGHT);
+    assert_eq!(copied.len(), 2);
+    // (On the thread that does it.)
+    progress::hook_next(|_| ops::bin_holds(0, 30));
+    crate::undo::undo(&mut app);
+    assert_eq!(t.all(RIGHT), was, "{}", said(&app));
+    crate::undo::redo(&mut app);
+    assert_eq!(t.all(RIGHT), copied, "{}", said(&app));
+}
+
+/// The user has emptied the bin since: the only version left stays, whichever it is.
+#[test]
+fn an_undo_after_the_bin_was_emptied_leaves_the_version_that_is_there() {
+    let t = mixed("emptied");
+    let mut app = app();
+    let was = t.all(RIGHT);
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    let copied = t.all(RIGHT);
+    let root = long_form(&t.0.0);
+    crate::undo::empty_bin_of(&root);
+    crate::undo::undo(&mut app);
+    // What was only copied goes, what took the place of another stays.
+    let mut half = was.clone();
+    let swapped = ["novy.txt", r"spolu\novy.txt", r"spolu\hluboko\Zpráva.docx"];
+    swapped.iter().for_each(|n| drop(half.insert(n.to_string(), copied[*n].clone())));
+    assert_eq!(t.all(RIGHT), half, "{}", said(&app));
+    assert_eq!(said(&app), "Vráceno: kopírování 7 položek (3 položky zůstávají, druhé verze už v koši nejsou)");
+    crate::undo::redo(&mut app);
+    assert_eq!(t.all(RIGHT), copied, "{}", said(&app));
+}
+
+/// The way forward: the old versions are back, and the new ones are gone from the bin.
+#[test]
+fn a_redo_after_the_bin_was_emptied_leaves_the_version_that_is_there() {
+    let t = mixed("emptied2");
+    let mut app = app();
+    let was = t.all(RIGHT);
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    crate::undo::undo(&mut app);
+    assert_eq!(t.all(RIGHT), was, "{}", said(&app));
+    crate::undo::empty_bin_of(&long_form(&t.0.0));
+    crate::undo::redo(&mut app);
+    assert_eq!(t.all(RIGHT), was, "{}", said(&app));
+}
+
+/// Ctrl+Y while a program has an old version open: no second file beside it.
+#[test]
+fn a_redo_that_cannot_take_an_old_version_away_leaves_the_new_one_in_the_bin() {
+    let t = mixed("redo");
+    let mut app = app();
+    let was = t.all(RIGHT);
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    let copied = t.all(RIGHT);
+    crate::undo::undo(&mut app);
+    let used = held(&t.p(RIGHT, "novy.txt"));
+    crate::undo::redo(&mut app);
+    drop(used);
+    let mut half = copied.clone();
+    half.insert("novy.txt".into(), was["novy.txt"].clone());
+    assert_eq!(t.all(RIGHT), half, "{}", said(&app));
+    crate::undo::redo(&mut app);
+    assert_eq!(t.all(RIGHT), copied, "{}", said(&app));
+}
+
+/// A file on the shelf is there with its new version, and once.
+#[test]
+fn an_exchanged_file_stays_on_the_shelf() {
+    let t = mixed("shelf");
+    let mut app = app();
+    let p = long_form(&t.p(RIGHT, "novy.txt"));
+    crate::shelf::add(&mut app, vec![p.clone()], 1);
+    start(&app, t.roots(), LEFT, t.plan(LEFT));
+    assert_eq!(crate::shelf::paths(), [p.clone()]);
+    for _ in 0..2 {
+        crate::undo::undo(&mut app);
+        assert_eq!(crate::shelf::paths(), [p.clone()]);
+        crate::undo::redo(&mut app);
+        assert_eq!(crate::shelf::paths(), [p.clone()]);
+    }
 }

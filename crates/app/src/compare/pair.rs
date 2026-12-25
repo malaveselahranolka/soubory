@@ -420,8 +420,9 @@ pub fn follow(app: &mut App) {
 /// `rel` under `root` as the disk names it; None when it is not there, or behind a link.
 fn real(root: &Path, rel: &Path) -> Option<PathBuf> {
     rel.components().try_fold(root.to_path_buf(), |dir, c| {
-        let e = fsys::entry_of(&dir.join(c)).filter(|e| e.is_dir && !crate::walk::is_link(&dir, e))?;
-        Some(dir.join(&e.name))
+        let p = dir.join(c);
+        fsys::entry_of(&p).filter(|e| e.is_dir && !crate::walk::is_link(&dir, e))?;
+        Some(dir.join(real_name(&p)?))
     })
 }
 
