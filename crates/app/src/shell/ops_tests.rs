@@ -519,8 +519,9 @@ fn what_the_bin_does_not_take_is_never_deleted_instead() {
 }
 
 thread_local! {
-    /// What is in the bin and how much it may hold, for a test. The real one is the user's.
-    pub(super) static BIN: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    /// What is in the bin and how much it may hold, for a test (None: nobody can tell). The real one is
+    /// the user's.
+    pub(super) static BIN: Cell<Option<(u64, u64)>> = const { Cell::new(Some((0, u64::MAX))) };
 }
 
 /// A bin that gets too full throws out its oldest things for good: other ones, and then also what undo
@@ -644,24 +645,6 @@ impl Drop for Subst {
     }
 }
 
-#[test]
-fn tmp_which_bin() {
-    let d = Dir::new("tmpwhich");
-    for n in ["sub.txt", "subdir/x.txt", "verb.txt", "UPPER.txt", "j/junc.txt"] {
-        d.w(n, "x");
-    }
-    assert!(crate::helper::quiet("cmd").args(["/c", "mklink", "/J"]).arg(d.p("link")).arg(d.p("j")).output().unwrap().status.success());
-    let s = Subst::new(&d.0);
-    let its = [s.0.join("sub.txt"), s.0.join("subdir"), PathBuf::from(format!(r"\\?\{}", d.p("verb.txt").display())), PathBuf::from(d.p("UPPER.txt").to_str().unwrap().to_uppercase()), d.p("link/junc.txt")];
-    let r = into_bin(&its.map(Item::new));
-    for f in &r.facts {
-        if let Fact::Recycled(a, b) = f { println!("FACT {} -> {}...{} there {}", name(a), &b.display().to_string()[..18.min(b.display().to_string().len())], b.starts_with(&d.0), there(b)); }
-    }
-    println!("REST failed {:?} no_bin {:?} nuked {:?}", r.failed.iter().map(|f| (name(&f.src), f.hr as u32)).collect::<Vec<_>>(), r.no_bin.iter().map(|p| name(p)).collect::<Vec<_>>(), r.nuked);
-    println!("bin folder in own root: {}", there(&d.p("$RECYCLE.BIN")));
-    let _ = std::fs::remove_dir(d.p("link"));
-}
-
 /// What nobody can count has no room: the bin is not to throw out others for it.
 #[test]
 fn what_cannot_be_counted_whole_does_not_go_into_the_bin() {
@@ -674,6 +657,48 @@ fn what_cannot_be_counted_whole_does_not_go_into_the_bin() {
     let at = if let Some(Fact::Recycled(_, bin)) = r.facts.first() { bin.clone() } else { x.clone() };
     icacls(&at.join("closed"), &["/remove:d", "*S-1-1-0"]);
     assert_eq!((&r.no_bin, r.facts.len(), r.nuked.len(), r.failed.len(), there(&x)), (&vec![x.clone()], 0, 0, 0, true), "{r:?}");
+}
+
+/// Nor does anything go into a bin nobody knows the fill or the limit of, and there is none for a server.
+#[test]
+fn nothing_goes_into_a_bin_that_cannot_be_read() {
+    let d = Dir::new("unread");
+    let its = [d.w("a.txt", ""), d.w("X/in.txt", "x").parent().unwrap().to_path_buf()];
+    BIN.set(None);
+    let r = run_binned(HWND::default(), its.iter().map(Item::new).collect());
+    assert_eq!((&r.no_bin[..], r.facts.len(), r.nuked.len(), r.failed.len()), (&its[..], 0, 0, 0), "{r:?}");
+    assert!(its.iter().all(|p| there(p)));
+    // (By the path alone.)
+    let disk = disks_of(&its[0]).unwrap();
+    assert_eq!((disk.len(), drive_of(&disk[0])), (1, its[0].ancestors().last().map(Path::to_path_buf)));
+    assert_eq!((disks_of(Path::new(r"\\localhost\nic\a.txt")), drive_of("nic")), (None, None));
+}
+
+/// The user's own limit, or else a twentieth of the disk, and never more than the administrator allows.
+#[test]
+fn a_bin_may_have_what_the_user_or_the_administrator_says() {
+    const GB: u64 = 1 << 30;
+    assert_eq!([limit(500 * GB, Some(2048), None), limit(500 * GB, None, None), limit(500 * GB, Some(0), None)], [2 * GB, 25 * GB, 0]);
+    assert_eq!([limit(500 * GB, Some(51_200), Some(2)), limit(500 * GB, None, Some(2)), limit(500 * GB, Some(1024), Some(2)), limit(500 * GB, None, Some(0))], [10 * GB, 10 * GB, GB, 0]);
+    // A number, none (no value and no key), and what is no number.
+    let windows = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let of = |key, name| number(HKEY_LOCAL_MACHINE, key, name);
+    assert_eq!((of(windows, w!("CurrentMajorVersionNumber")), of(windows, w!("fm nic")), of(r"SOFTWARE\fm nic", w!("nic")), of(windows, w!("ProductName"))), (Some(Some(10)), Some(None), Some(None), None));
+}
+
+/// Somebody else deletes things meanwhile: the bin is asked again, and fm's own count holds as well.
+#[test]
+fn the_bin_is_asked_again_in_a_long_operation() {
+    let mut bins = Bins::default();
+    BIN.set(Some((10, 100)));
+    assert!(bins.takes("d", 30));
+    bins.has("d", 30);
+    // (Windows has not counted it yet.)
+    assert!(bins.takes("d", 60) && !bins.takes("d", 61));
+    BIN.set(Some((90, 100)));
+    assert!(bins.takes("d", 10) && !bins.takes("d", 11));
+    BIN.set(None);
+    assert!(!bins.takes("d", 0));
 }
 
 /// A disk that does not answer: nothing is known, the item is neither gone nor in the bin.

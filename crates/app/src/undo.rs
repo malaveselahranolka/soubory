@@ -22,11 +22,13 @@ use windows::Win32::{
 };
 use windows::core::HRESULT;
 
-const DEPTH: usize = 100;
+pub const DEPTH: usize = 100;
 
 /// One Ctrl+Z.
 #[derive(Clone, Debug, Default)]
 struct Step {
+    /// What the shelf knows it by, all its parts and also when it is undone and done again.
+    id: u64,
     /// "přesun „a.txt“", for the notes.
     what: String,
     facts: Vec<Fact>,
@@ -46,6 +48,12 @@ struct Stacks {
 
 thread_local! {
     static S: RefCell<Stacks> = RefCell::new(Stacks::default());
+}
+
+/// The number of a new step.
+fn number() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 /// Runs in the window that asked (None when it has closed), once the operation is over.
@@ -176,7 +184,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     let moved: Vec<(PathBuf, PathBuf)> = d.report.facts.iter().filter_map(|f| if let Fact::Moved(a, b) | Fact::Recycled(a, b) = f { Some((a.clone(), b.clone())) } else { None }).collect();
     crate::tags::moved(&moved);
     crate::tags::gone(&d.report.nuked);
-    let back = if let Goal::Back(back, _) = &d.goal { Some(*back) } else { None };
+    let (id, back) = if let Goal::Back(back, step) = &d.goal { (step.id, Some(*back)) } else { (number(), None) };
     crate::usage::changed(&d.report);
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
@@ -186,7 +194,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
             let (lost, facts) = (lost(&d.report), d.facts);
             if !facts.is_empty() || lost.is_some() {
                 let of = d.op.sources().into_iter().filter(|p| crate::tags::binned(p)).collect();
-                push(Step { what: d.op.what.clone(), facts, lost, of, tried: false });
+                push(Step { id, what: d.op.what.clone(), facts, lost, of, tried: false });
             }
             if let Some(text) = progress::last_word(&d.op, &d.report) {
                 // A file that is missing now is no quiet news.
@@ -211,10 +219,9 @@ fn finish(d: Done, asking: Option<&mut App>) {
         }
     }
     let owner = app.as_ref().map_or(here, |a| a.hwnd);
-    crate::shelf::lost(&d.report);
     (d.after)(app.as_deref_mut(), &d.report);
-    // After it: what was moved from the shelf is off it by now and does not go along.
-    crate::shelf::follow(app.as_deref_mut(), &d.report, back);
+    // After it: it says what was moved from the shelf.
+    crate::shelf::follow(app.as_deref_mut(), id, back, &d.report);
     // Recents, tag places and searches outside the index have no folder watcher: they follow every
     // operation, in every window (hidden tabs when they are shown).
     if let Some(app) = app {
@@ -312,8 +319,10 @@ fn push(step: Step) {
 /// Records what was already done on the spot (no worker).
 pub fn record(what: String, report: Report) {
     crate::usage::changed(&report);
-    let lost = lost(&report);
-    push(Step { what, facts: report.facts, lost, ..Default::default() });
+    let (id, lost) = (number(), lost(&report));
+    // (New files and folders change no row, so no window has to know.)
+    crate::shelf::follow(None, id, None, &report);
+    push(Step { id, what, facts: report.facts, lost, ..Default::default() });
 }
 
 /// The shell did something by itself (virtual files, an archive, a program's drop): Ctrl+Z must
@@ -388,10 +397,10 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[Strin
         let Stacks { undo, redo } = &mut *s;
         let (from, to) = if back { (undo, redo) } else { (redo, undo) };
         if !kept.is_empty() && !dropped {
-            from.push(Step { what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: in_vain || step.tried && !some });
+            from.push(Step { id: step.id, what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: in_vain || step.tried && !some });
         }
         if some {
-            to.push(Step { what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: false });
+            to.push(Step { id: step.id, what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: false });
         }
         from.last().map(|s| s.what.clone())
     });
@@ -607,9 +616,9 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: bool, out: &mut Report, kept: &m
     let r = if to_bin { ops::run_binned(owner, items) } else { ops::run_back(owner, kind, items) };
     if let left @ [first, ..] = &r.no_bin[..] {
         let what = if left.len() == 1 { format!("„{}“", ops::name(first)) } else { ops::items(left.len()) };
-        let (goes, stays) = if (2..5).contains(&left.len()) { ("nejdou", "zůstávají") } else { ("nejde", "zůstává") };
+        let stays = if (2..5).contains(&left.len()) { "zůstávají" } else { "zůstává" };
         let dir = first.ancestors().skip(1).find(|d| left.iter().all(|p| p.starts_with(d))).unwrap_or(first);
-        why.push(format!("{what} odsud do koše {goes}, {stays} v „{}“", dir.display()));
+        why.push(format!("{what} nejde bezpečně dát do koše, {stays} v „{}“", dir.display()));
     }
     let mut ways = Ways::default();
     for (i, (f, item)) in asked.iter().enumerate() {

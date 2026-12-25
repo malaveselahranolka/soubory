@@ -8,8 +8,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::time::{Duration, Instant};
-#[cfg(not(test))]
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::*;
 use windows_core::implement;
 
@@ -94,7 +93,8 @@ pub struct Report {
     pub unsure: bool,
     /// Where the asked-for items ended up.
     pub made: Vec<PathBuf>,
-    /// Items this place has no bin for; nothing was done with them.
+    /// Items that did not go into the bin and stay where they are: there is none, it has no room for them,
+    /// or nobody can tell.
     pub no_bin: Vec<PathBuf>,
     /// Source folders of a move that are still there with what stayed behind.
     pub left: Vec<PathBuf>,
@@ -169,7 +169,6 @@ const NO_BIN: i32 = 0xA027_0001_u32 as i32;
 /// would give up the whole operation).
 const LEAVE_IT: HRESULT = HRESULT(0x8027_0002_u32 as i32);
 const TO_BIN: u32 = 0x80; // TSF_DELETE_RECYCLE_IF_POSSIBLE
-const NO_ROOM: HRESULT = HRESULT(0x8027_0037_u32 as i32); // COPYENGINE_E_RECYCLE_SIZE_TOO_BIG
 
 fn is_cancel(hr: i32) -> bool {
     matches!(hr as u32, 0x8027_0000 | 0x8027_0001 | 0x8007_04C7 | 0x8000_4004)
@@ -732,10 +731,10 @@ fn fell_out(r: &mut Report) {
 /// administrator either, his process would be the engine again: what lacks the rights stays too.
 ///
 /// A bin that gets too full throws out its oldest things for good: others, and in the end what has just
-/// been put there. So nothing goes in that has no room beside what is in it.
+/// been put there. So nothing goes in that is not known to have room beside what is in it.
 fn into_bin(items: &[Item]) -> Report {
     let mut r = Report::default();
-    let mut bins: HashMap<Option<PathBuf>, (u64, u64)> = HashMap::new();
+    let mut bins = Bins::default();
     let mut srcs = Items::default();
     // The folder they are in now, and what takes them out of it.
     let mut from: Option<(&Path, ITransferSource)> = None;
@@ -745,17 +744,21 @@ fn into_bin(items: &[Item]) -> Report {
             break;
         }
         progress::step(n, items.len(), &name(&it.src));
-        let dir = is_dir(&it.src);
-        let mut one = || -> Result<PathBuf> {
+        let silent = fsys::hung(&it.src);
+        let dir = !silent && is_dir(&it.src);
+        // None: it is left where it is.
+        let mut one = || -> Result<Option<PathBuf>> {
+            if silent {
+                return Ok(None);
+            }
             // The bin looks at the size first: no file may grow after that. (A folder with an open file
             // in it does not move at all.)
             let _held = if dir { None } else { Some(hold(&it.src)?) };
-            let disk = disk_root(&it.src);
-            // (What cannot be counted, a folder nobody may read whole, is left to Windows.)
-            let n = size(&it.src, &mut { Duration::MAX });
-            let bin = bins.entry(disk.clone()).or_insert_with(|| disk.as_deref().map_or((0, u64::MAX), bin_room));
-            if bin.0.saturating_add(n.unwrap_or(0)) > bin.1 {
-                return Err(Error::from_hresult(NO_ROOM));
+            let Some(disks) = disks_of(&it.src) else { return Ok(None) };
+            let Some(n) = size(&it.src, &mut { Duration::MAX }) else { return Ok(None) };
+            // (Counting takes long, and a pause as long as the user likes: only then the bin is asked.)
+            if progress::stopped() || !disks.iter().all(|d| bins.takes(d, n)) || progress::cancelled() {
+                return Ok(None);
             }
             let item = srcs.get(&it.src)?;
             let parent = it.src.parent().unwrap_or(&it.src);
@@ -765,51 +768,130 @@ fn into_bin(items: &[Item]) -> Report {
             };
             from = Some((parent, take.clone()));
             let made = unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32)? };
-            match n {
-                Some(n) => bin.0 += n,
-                None => drop(bins.remove(&disk)),
-            }
+            disks.iter().for_each(|d| bins.has(d, n));
             let made = path_of(&made).map(|p| long_form(&p));
             #[cfg(test)]
             crate::undo::BINNED.lock().unwrap().extend(made.clone());
-            made.ok_or(E_FAIL.into())
+            made.map(Some).ok_or(E_FAIL.into())
         };
         match one() {
-            Ok(bin) => {
+            Ok(Some(bin)) => {
                 fileops::notify(&it.src, if dir { SHCNE_RMDIR } else { SHCNE_DELETE });
                 r.facts.push(Fact::Recycled(it.src.clone(), bin));
             }
+            Ok(None) if progress::cancelled() => {
+                r.cancelled = true;
+                break;
+            }
+            Ok(None) => r.no_bin.push(it.src.clone()),
             // (A refusal that cost the item was never seen. Undo would have to say so.)
-            Err(e) if not_for_bin(e.code().0) => if there(&it.src) { &mut r.no_bin } else { &mut r.nuked }.push(it.src.clone()),
+            Err(e) if not_for_bin(e.code().0) => if !there(&it.src) && it.src.parent().is_some_and(there) { &mut r.nuked } else { &mut r.no_bin }.push(it.src.clone()),
             Err(e) => r.failed.push(Failed { src: it.src.clone(), to: None, hr: if e.code().is_ok() { E_FAIL.0 } else { e.code().0 } }),
         }
     }
     r
 }
 
-/// How many bytes the bin of the disk with this root has in it, and how many it may have: the user's
-/// setting, or a twentieth of the disk, the least Windows takes, where it has written none down.
-#[cfg(not(test))]
-fn bin_room(root: &Path) -> (u64, u64) {
-    let w = fsys::wide_path(root);
-    let mut q = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
-    let used = unsafe { SHQueryRecycleBinW(PCWSTR(w.as_ptr()), &mut q) }.map_or(0, |_| q.i64Size as u64);
-    let set = || -> Option<u64> {
+/// The disks (Windows' own names of them, the same however a path gets there) whose bin may take `p`:
+/// the one it is on, and through a link to another disk also the one with the link, nobody says which.
+/// None: not known. A server has no such name, not even one with a folder of the user's that has a bin of
+/// its own, nor has a drive that is only a folder (subst; Windows has no bin for that).
+fn disks_of(p: &Path) -> Option<Vec<String>> {
+    let dir = plain(p.parent()?);
+    let mut disks = Vec::new();
+    for root in [&*disk_root(&dir)?, dir.ancestors().last()?] {
         let mut id = [0u16; 64];
-        unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(w.as_ptr()), &mut id).ok()? };
-        let id = fsys::from_wide(&id);
-        let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", id.strip_prefix(r"\\?\Volume")?.trim_end_matches('\\'));
-        let (mut mb, mut n) = (0u32, 4);
-        unsafe { RegGetValueW(HKEY_CURRENT_USER, PCWSTR(wide(&key).as_ptr()), w!("MaxCapacity"), RRF_RT_REG_DWORD, None, Some((&raw mut mb).cast()), Some(&mut n)) }.ok().ok()?;
-        Some((mb as u64) << 20)
-    };
-    (used, set().or_else(|| Some(fsys::disk_space_raw(root).ok()?.0 / 20)).unwrap_or(u64::MAX))
+        unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(fsys::wide_os(plain(root)).as_ptr()), &mut id).ok()? };
+        disks.push(fsys::from_wide(&id));
+    }
+    disks.dedup();
+    Some(disks)
+}
+
+/// The drive of a disk. One that is connected only as a folder has none: asked for its bin by that folder,
+/// Windows may mean the bin of the disk around it.
+fn drive_of(disk: &str) -> Option<PathBuf> {
+    let (mut all, mut n) = ([0u16; 2048], 0);
+    unsafe { GetVolumePathNamesForVolumeNameW(PCWSTR(wide(disk).as_ptr()), Some(&mut all), &mut n).ok()? };
+    all.split(|&c| c == 0).find(|r| r.len() == 3).map(|r| fsys::from_wide(r).into())
+}
+
+/// How long it holds what Windows says is in a bin: others delete things too.
+const FRESH: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+
+/// How many bytes the bins of the disks have in them and may have, and when that was. None: not known.
+#[derive(Default)]
+struct Bins(HashMap<String, (Option<(u64, u64)>, Instant)>);
+
+impl Bins {
+    /// Whether `n` more bytes have room beside all that is in the bin of `disk`.
+    fn takes(&mut self, disk: &str, n: u64) -> bool {
+        let last = self.0.get(disk).copied();
+        let now = last.filter(|l| l.1.elapsed() < FRESH).unwrap_or_else(|| {
+            // (Not less than what was seen to go there.)
+            let had = last.and_then(|l| l.0).map_or(0, |b| b.0);
+            (bin_room(disk).map(|(used, max)| (used.max(had), max)), Instant::now())
+        });
+        self.0.insert(disk.into(), now);
+        now.0.is_some_and(|(used, max)| used.saturating_add(n) <= max)
+    }
+
+    fn has(&mut self, disk: &str, n: u64) {
+        if let Some((Some(b), _)) = self.0.get_mut(disk) {
+            b.0 = b.0.saturating_add(n);
+        }
+    }
+}
+
+/// How many bytes the bin of a disk has in it, and how many it may have. None: that is not known, or the
+/// bin takes nothing.
+#[cfg(not(test))]
+fn bin_room(disk: &str) -> Option<(u64, u64)> {
+    let root = drive_of(disk)?;
+    let own = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}", disk.strip_prefix(r"\\?\Volume")?.trim_end_matches('\\'));
+    let set = |name| number(HKEY_CURRENT_USER, &own, name);
+    let mut off = set(w!("NukeOnDelete"))?;
+    let mut percent = None;
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let policy = |name| number(hive, r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer", name);
+        off = off.max(policy(w!("NoRecycleFiles"))?);
+        percent = policy(w!("RecycleBinSize"))?.into_iter().chain(percent).min();
+    }
+    if off.is_some_and(|n| n != 0) {
+        return None;
+    }
+    let max = limit(fsys::disk_space_raw(&root).ok()?.0, set(w!("MaxCapacity"))?, percent);
+    let mut q = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    match unsafe { SHQueryRecycleBinW(PCWSTR(fsys::wide_os(&root).as_ptr()), &mut q) } {
+        Ok(()) => Some((q.i64Size.try_into().ok()?, max)),
+        // Nobody has deleted anything on this disk yet.
+        Err(_) if not_there(&root.join("$Recycle.Bin")) && there(&root) => Some((0, max)),
+        Err(_) => None,
+    }
 }
 
 /// The bin on this computer is the user's: tests say themselves how full it is.
 #[cfg(test)]
-fn bin_room(_: &Path) -> (u64, u64) {
-    tests::BIN.get().unwrap_or((0, u64::MAX))
+fn bin_room(_: &str) -> Option<(u64, u64)> {
+    tests::BIN.get()
+}
+
+/// How many bytes the bin of a disk of `size` bytes may have: the user's setting (`mb`), or where Windows
+/// has written none down a twentieth of the disk. (Windows takes a tenth of the first 40 GB and a twentieth
+/// of the rest, so never less.) Not more than the administrator allows, in `percent` of the disk.
+fn limit(size: u64, mb: Option<u32>, percent: Option<u32>) -> u64 {
+    let max = mb.map_or(size / 20, |mb| (mb as u64) << 20);
+    percent.map_or(max, |p| max.min((size as u128 * p as u128 / 100) as u64))
+}
+
+/// A number in the registry, Some(None) when nobody has set it. None: it cannot be read.
+fn number(hive: HKEY, key: &str, name: PCWSTR) -> Option<Option<u32>> {
+    let (mut value, mut n) = (0u32, 4);
+    match unsafe { RegGetValueW(hive, PCWSTR(wide(key).as_ptr()), name, RRF_RT_REG_DWORD, None, Some((&raw mut value).cast()), Some(&mut n)) } {
+        ERROR_SUCCESS => Some(Some(value)),
+        ERROR_FILE_NOT_FOUND => Some(None),
+        _ => None,
+    }
 }
 
 /// Nobody writes to the file while this is open. It can still be moved.
@@ -920,31 +1002,40 @@ fn long(p: &Path) -> bool {
     p.as_os_str().encode_wide().count() >= MAX_PATH as usize
 }
 
-/// The bytes of a file or of everything in a folder; None when they could not be counted in the
-/// time that is `left`.
+/// Surely not there: the disk says so. (`there` is also false for what cannot be asked about.)
+fn not_there(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The bytes of a file or of everything in a folder; None when they could not all be counted: not in the
+/// time that is `left`, because something in it cannot be read or is only online, or it was cancelled.
 fn size(p: &Path, left: &mut Duration) -> Option<u64> {
-    let Some(d) = find_data(p) else { return Some(0) };
+    let Some(d) = find_data(p) else { return not_there(p).then_some(0) };
     if d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
         return Some((d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64);
     }
-    // Of a link only the link itself is deleted.
-    if d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Some(0);
-    }
-    let (mut sum, mut todo, start) = (Some(0), vec![p.to_path_buf()], Instant::now());
-    while let (Some(n), Some(d)) = (&mut sum, todo.pop()) {
-        let Some(list) = fsys::list_all(&d).ok().filter(|_| start.elapsed() < *left) else {
-            sum = None;
-            break;
-        };
-        for e in list {
-            if !e.is_dir {
-                *n += e.size;
-            } else if !e.is_placeholder() && !crate::walk::is_link(&d, &e) {
-                todo.push(e.path_in(&d));
+    let start = Instant::now();
+    let count = || {
+        let (mut sum, mut todo) = (0, vec![(p.to_path_buf(), d.dwFileAttributes)]);
+        while let Some((d, a)) = todo.pop() {
+            // Of a link only the link itself is deleted.
+            if a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && std::fs::symlink_metadata(&d).ok()?.file_type().is_symlink() {
+                continue;
+            }
+            if fm_fs::attrs::is_cloud_placeholder(a) || start.elapsed() >= *left || progress::stopped() {
+                return None;
+            }
+            for e in fsys::list_all(&d).ok()? {
+                if e.is_dir {
+                    todo.push((e.path_in(&d), e.attrs));
+                } else {
+                    sum += e.size;
+                }
             }
         }
-    }
+        Some(sum)
+    };
+    let sum = count();
     *left = left.saturating_sub(start.elapsed());
     sum
 }

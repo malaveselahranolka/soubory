@@ -141,17 +141,13 @@ impl World {
     }
 
     /// What the shelf is told, in the order of `undo::finish`.
-    fn tell(&mut self, id: u64, facts: &[Fact], replaced: &[PathBuf], sent: Option<&[PathBuf]>, back: Option<bool>) {
-        let _ = id;
-        self.shelf.lost(facts, replaced);
-        if let Some(sent) = sent {
-            self.shelf.sent(facts, sent);
-        }
-        self.shelf.follow(facts, &[], back);
+    fn tell(&mut self, id: u64, facts: &[Fact], sent: Option<&[PathBuf]>, back: Option<bool>) {
+        self.shelf.leaving = keys(sent.unwrap_or_default());
+        self.shelf.follow(id, back, facts, &[], &[]);
     }
 
     fn rows(&self) -> Vec<PathBuf> {
-        self.shelf.items.iter().map(|i| i.1.clone()).collect()
+        self.shelf.rows.clone()
     }
 
     fn now(&self) -> Option<(Files, Vec<PathBuf>)> {
@@ -173,12 +169,9 @@ impl World {
                 }
             }
         }
-        let replaced: Vec<PathBuf> = was.iter().filter(|(p, n)| self.disk.get(*p).is_some_and(|x| x != *n)).map(|(p, _)| p.clone()).collect();
-        self.tell(id, &facts, &replaced, sent.as_deref(), None);
-        if !facts.is_empty() || !replaced.is_empty() {
-            self.steps[1].clear();
-        }
+        self.tell(id, &facts, sent.as_deref(), None);
         if !facts.is_empty() {
+            self.steps[1].clear();
             let was = [before, self.now()];
             self.steps[0].push(Step { id, facts, was, tried: false });
         }
@@ -196,7 +189,7 @@ impl World {
                 self.off[1 - way].insert(x);
             }
         }
-        self.tell(s.id, &facts, &[], None, Some(way == 0));
+        self.tell(s.id, &facts, None, Some(way == 0));
         let whole = kept.is_empty() && !gone && !facts.is_empty();
         if let Some((disk, rows)) = s.was[way].as_ref().filter(|w| whole && left(&w.0, &self.disk) == seen(&self.disk)) {
             assert_eq!(&self.rows(), rows, "the disk is as it was, {disk:?}\n{}", self.log.join("\n"));

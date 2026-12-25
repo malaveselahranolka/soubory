@@ -52,7 +52,7 @@ fn restoring_from_the_bin_puts_it_back_on_the_shelf() {
     shelve(&mut b, &["a/1.txt"]);
     let r = ops::silent(Kind::Recycle, &[Item::new(&p)], 0);
     let Some(ops::Fact::Recycled(_, bin)) = r.facts.first().cloned() else { panic!("{r:?}") };
-    shelf::follow(None, &r, None);
+    shelf::follow(None, 1, None, &r);
     assert_eq!(shelf::count(), 0);
     crate::undo::out_of_bin(&[bin.clone()], None, || {
         std::fs::rename(&bin, &p).unwrap();
