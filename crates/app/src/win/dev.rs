@@ -1,6 +1,6 @@
 //! Steps of `--dev-keys` for the address, search and tabs (scripts/dev): keys and text go to the
 //! field that has the focus in this thread, clicks through the window's own mouse handlers.
-//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `lost`, `look:glass:dark`, `free?`, `objects`, `dpi:144[:same]`.
+//! `edit:alt+enter`, `text:cmd /k`, `click:200:690`, `rclick:x:y`, `mclick:x:y`, `ui`; and of the window itself: `lost`, `look:glass:dark`, `free?`, `objects`, `dpi:144[:same]`, `seen`.
 use super::*;
 
 fn key_named(k: &str) -> Option<VIRTUAL_KEY> {
@@ -33,6 +33,41 @@ fn focused(app: &App) -> HWND {
     let f = unsafe { GetFocus() };
     let open = || EDITS.with(|e| e.borrow().iter().rev().find(|x| x.owner == app.hwnd).map(|x| x.hwnd));
     if f.is_invalid() { open().unwrap_or(app.hwnd) } else { f }
+}
+
+/// The window as Windows composes it now, its width and its pixels. Also on a desktop that nobody
+/// sees; there what lies behind glass is missing. For a window of this thread: the picture is
+/// asked for by a message, so from elsewhere it is one of a moment when the loop turned.
+pub fn picture(h: HWND) -> (usize, Vec<u32>) {
+    unsafe {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        let (w, hgt) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+        let screen = GetDC(None);
+        let (dc, bmp) = (CreateCompatibleDC(Some(screen)), CreateCompatibleBitmap(screen, w, hgt));
+        let old = SelectObject(dc, bmp.into());
+        // 2 is PW_RENDERFULLCONTENT: with the composition, not only what GDI painted.
+        let _ = windows::Win32::Storage::Xps::PrintWindow(h, dc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2));
+        SelectObject(dc, old);
+        let mut info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -hgt, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut px = vec![0u32; (w * hgt) as usize];
+        GetDIBits(dc, bmp, 0, hgt as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        (w as usize, px)
+    }
+}
+
+/// The colour in the middle of the window below its bars and how many there are: a few mean that
+/// nothing of fm's is there.
+pub fn seen(h: HWND) -> String {
+    let (w, px) = picture(h);
+    let mut all: Vec<u32> = px.iter().map(|p| p & 0xFF_FFFF).collect();
+    let mid = all[(px.len() / w * 6 / 10) * w + w / 2];
+    all.sort_unstable();
+    all.dedup();
+    format!("middle {mid:06x} colours {}", all.len())
 }
 
 /// The key and whether Ctrl, Shift and Alt go with it.
@@ -156,6 +191,8 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         }
     } else if let Some(l) = step.strip_prefix("look:") {
         look(app, l);
+    } else if step == "seen" {
+        *log += &format!("seen {}\n", seen(app.hwnd));
     } else if step == "lost" {
         // The graphics device is gone while a file is previewed.
         drop_device(app);
