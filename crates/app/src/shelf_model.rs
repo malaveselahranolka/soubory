@@ -198,6 +198,10 @@ impl World {
             }
         }
         self.tell(id, &facts, sent.as_deref(), None);
+        // A row stays without its file only when a folder was merged by another command.
+        for p in self.rows().iter().filter(|p| !self.disk.contains_key(*p) && (sent.is_some() || was.get(*p) != Some(&0))) {
+            assert!(!was.contains_key(p), "{} went without its row\n{}", p.display(), self.log.join("\n"));
+        }
         if !facts.is_empty() {
             self.steps[1].clear();
             let was = [before, self.now()];
@@ -419,6 +423,39 @@ fn a_file_that_comes_back_to_where_it_replaced_an_item_has_its_row_after_undo() 
     assert_eq!(w.shows(), [(r"C:\t\1".to_string(), false)]);
 }
 
+/// Moved from the shelf: the file of a folder replaces one of the shelf, and goes on in its stead.
+#[test]
+fn a_move_from_the_shelf_that_takes_another_file_on_is_done_again_whole() {
+    let mut w = world(&[r"C:\t\S\2", r"D:\u\S\2"], &[r"D:\u\S", r"C:\t\S\2"]);
+    w.disk.extend([(r"C:\t\S".into(), 0), (r"D:\u\S".into(), 0)]);
+    let rows = w.rows();
+    w.does("from the shelf".into(), Some(rows), |w, facts, gone| {
+        w.put(false, Path::new(r"D:\u\S"), Path::new(r"C:\t\S"), facts, gone);
+        w.put(false, Path::new(r"C:\t\S\2"), Path::new(r"C:\t\2"), facts, gone);
+    });
+    for _ in 0..2 {
+        assert!(w.shows().is_empty(), "{:?}", w.shows());
+        w.back(0);
+        assert_eq!(w.shows(), [(r"D:\u\S".to_string(), true), (r"C:\t\S\2".to_string(), false)]);
+        w.back(1);
+    }
+}
+
+/// A folder fm had made, put on the shelf since: it is the item that undo takes away.
+#[test]
+fn a_folder_that_undo_takes_away_leaves_the_shelf_until_it_is_made_again() {
+    let mut w = world(&[], &[]);
+    w.does("new".into(), None, |w, facts, _| w.make(Path::new(r"C:\t\S"), facts));
+    w.shelf.put(&[r"C:\t\S".into()]);
+    w.not_as_it_was();
+    for _ in 0..2 {
+        assert_eq!(w.shows(), [(r"C:\t\S".to_string(), true)]);
+        w.back(0);
+        assert!(w.shows().is_empty(), "{:?}", w.shows());
+        w.back(1);
+    }
+}
+
 /// A copy, or a new folder, where the file of an item is no more: what undo takes away is not the item's.
 #[test]
 fn undo_of_what_was_made_at_an_empty_place_leaves_its_row() {
@@ -439,7 +476,7 @@ fn undo_of_what_was_made_at_an_empty_place_leaves_its_row() {
 
 #[test]
 fn the_same_disk_gives_the_same_shelf() {
-    for seed in 0..6000 {
-        run(seed, 6 + seed as usize % 12);
+    for seed in 0..4000 {
+        run(seed, 6 + seed as usize % 24);
     }
 }
