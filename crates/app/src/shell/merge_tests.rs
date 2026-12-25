@@ -161,7 +161,7 @@ fn files_that_change_meanwhile() {
     // The order that the user made is not lost with it.
     assert!(b.app.merge.is_some(), "the sheet is back");
     assert_eq!(said(&b), ["1 z 3, f.pdf, 3 stránky", "2 z 3, a.pdf, 12 stránek", "3 z 3, c.pdf, nejde přečíst"]);
-    assert_eq!((merge::focused(&b.app), b.app.merge.as_ref().unwrap().line().as_str()), (Some(merge::C_ROW + 2), "1 soubor zůstane mimo"));
+    assert_eq!((merge::focused(&b.app), b.app.merge.as_ref().unwrap().line().as_str()), (Some(merge::C_ROW + 2), "1 soubor se nesloučí"));
     press(&mut b, &[(VK_ESCAPE, false)]);
     assert_eq!((b.names(), crate::undo::next(true)), (["a.pdf", "b.bmp", "d.pdf", "e.pdf", "f.pdf"].map(String::from).to_vec(), None));
     opened(&mut b, &["a.pdf", "f.pdf"]);
@@ -326,9 +326,9 @@ fn what_stays_out_of_a_long_list_is_said() {
     press(&mut b, &[(VK_ESCAPE, false)]);
     opened(&mut b, &names);
     let m = b.app.merge.as_mut().unwrap();
-    assert_eq!((m.line().as_str(), m.title().as_str()), ("1 soubor zůstane mimo", "Sloučit do PDF: 30 souborů"));
+    assert_eq!((m.line().as_str(), m.title().as_str()), ("1 soubor se nesloučí", "Sloučit do PDF: 30 souborů"));
     let was: Vec<_> = m.rows.iter().map(|r| r.is).collect();
-    for (n, line) in [(3, "3 soubory zůstanou mimo"), (5, "5 souborů zůstane mimo")] {
+    for (n, line) in [(3, "3 soubory se nesloučí"), (5, "5 souborů se nesloučí")] {
         m.rows[..n - 1].iter_mut().for_each(|r| r.is = Is::Out("portfolio"));
         assert_eq!(m.line(), line);
     }

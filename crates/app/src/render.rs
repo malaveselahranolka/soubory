@@ -237,7 +237,8 @@ pub fn cli(args: &[String]) -> i32 {
             r.size = crate::picture::size(&r.items[0].0);
         }
     }
-    // `--merge PICKED[:FOCUS[:WAITING]]`: the merge sheet for the selected files; so many at the end are not read yet.
+    // `--merge PICKED[:FOCUS[:WAITING[:GB]]]`: the merge sheet for the selected files; so many at the end are not read yet,
+    // and the first one is so large.
     if let Some(v) = arg(args, "--merge") {
         use crate::actions::merge::{C_ROW, Is, TABS, click, open};
         let v: Vec<usize> = v.split(':').map(|v| v.parse().unwrap_or(0)).collect();
@@ -247,6 +248,7 @@ pub fn cli(args: &[String]) -> i32 {
         if let Some(m) = &mut app.merge {
             m.focus = TABS[v.get(1).copied().unwrap_or(0)];
             m.rows.iter_mut().rev().take(v.get(2).copied().unwrap_or(0)).for_each(|r| r.is = Is::Loading);
+            v.get(3).iter().for_each(|gb| m.rows[0].size = (**gb as u64) << 30);
         }
     }
     // File operations under way, in these states.

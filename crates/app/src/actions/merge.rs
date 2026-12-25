@@ -115,7 +115,7 @@ impl Merge {
         match self.rows.iter().filter(|r| matches!(r.is, Is::Out(_))).count() {
             _ if self.too_large() => "Příliš velké, nejvýš 1 GB".into(),
             0 => String::new(),
-            n => format!("{} {} mimo", files(n), by(n, "zůstane", "zůstanou", "zůstane")),
+            n => format!("{} se nesloučí", files(n)),
         }
     }
 
