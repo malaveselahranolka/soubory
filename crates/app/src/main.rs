@@ -22,6 +22,7 @@ mod devices;
 mod devlist;
 mod docread;
 mod droptarget;
+mod dups;
 mod focus;
 mod filters;
 mod flow;

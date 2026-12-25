@@ -274,7 +274,7 @@ fn entries(n: &News, files: bool) -> Vec<Entry> {
     n.big.iter().map(big).collect()
 }
 
-fn entry(p: &Path, is_dir: bool, attrs: u32, mtime: i64) -> Entry {
+pub fn entry(p: &Path, is_dir: bool, attrs: u32, mtime: i64) -> Entry {
     Entry {
         name: p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
         is_dir,
@@ -291,7 +291,7 @@ fn entry(p: &Path, is_dir: bool, attrs: u32, mtime: i64) -> Entry {
 }
 
 /// `p` is `dir` or lies in it.
-fn under(p: &Path, dir: &Path) -> bool {
+pub fn under(p: &Path, dir: &Path) -> bool {
     let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
     low(p).starts_with(low(dir))
 }
