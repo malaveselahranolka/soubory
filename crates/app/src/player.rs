@@ -242,8 +242,8 @@ fn open(run: &Arc<Run>, j: &Job) -> Result<Option<Child>, String> {
 }
 
 thread_local! {
-    /// The one that plays, or is about to.
-    static NOW: RefCell<Option<(Arc<Run>, Sender<Do>)>> = const { RefCell::new(None) };
+    /// The one that plays, or is about to, and the window it is in.
+    static NOW: RefCell<Option<(Arc<Run>, Sender<Do>, HWND)>> = const { RefCell::new(None) };
 }
 
 // ---- the picture ---------------------------------------------------------------------------------
@@ -345,7 +345,7 @@ struct Meta {
 impl Player {
     /// Plays the job's file in `window`, not before `after`: a held arrow key must not start fifty.
     pub fn new(job: Job, window: HWND, after: Duration) -> Player {
-        let (run, todo) = start(&job, after);
+        let (run, todo) = start(&job, window, after);
         let mut p = Player {
             job,
             window,
@@ -394,7 +394,7 @@ impl Player {
 
     /// Once more, after another file has played: from where it stood.
     fn again(&mut self) {
-        (self.run, self.todo) = start(&self.job, Duration::ZERO);
+        (self.run, self.todo) = start(&self.job, self.window, Duration::ZERO);
         self.from = if self.ended { 0.0 } else { self.at };
         (self.at, self.meta, self.playing, self.ended) = (self.from, None, true, false);
         (self.first, self.size) = (false, (0, 0));
@@ -679,7 +679,7 @@ impl Player {
     /// The process hears of it at once, the settings when the user is done.
     fn loud(&mut self, done: bool) {
         NOW.with_borrow(|now| {
-            if let Some((_, todo)) = now {
+            if let Some((_, todo, _)) = now {
                 loudness().into_iter().for_each(|l| _ = todo.send(Do::Say(l)));
             }
         });
@@ -770,24 +770,31 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.run.leave();
         // Its thread goes with the last who could send it something.
-        let _ = NOW.try_with(|now| now.borrow_mut().take_if(|(run, _)| run.n == self.run.n));
+        let _ = NOW.try_with(|now| now.borrow_mut().take_if(|(run, ..)| run.n == self.run.n));
         if self.unsaved {
             keep();
         }
     }
 }
 
-/// Another tab comes: what this one played ends. Its controls can start it again.
-pub fn stop() {
-    NOW.with_borrow(|now| now.iter().for_each(|(run, _)| run.leave()));
+/// Another tab comes in `window`: what this one played ends, in its pane or in the Quick Look it
+/// opened. The controls can start it again. What another window plays goes on.
+pub fn stop(window: HWND) {
+    NOW.with_borrow(|now| {
+        if let Some((run, _, at)) = now
+            && (*at == window || unsafe { GetWindow(*at, GW_OWNER) }.is_ok_and(|o| o == window))
+        {
+            run.leave();
+        }
+    });
 }
 
 /// A new run in place of the one that plays now, if any does.
-fn start(job: &Job, after: Duration) -> (Arc<Run>, Sender<Do>) {
+fn start(job: &Job, window: HWND, after: Duration) -> (Arc<Run>, Sender<Do>) {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let run = Arc::new(Run { n: NEXT.fetch_add(1, SeqCst), state: Mutex::new((false, None)), over: Condvar::new() });
     let (tx, rx) = channel();
-    if let Some((old, _)) = NOW.replace(Some((run.clone(), tx.clone()))) {
+    if let Some((old, ..)) = NOW.replace(Some((run.clone(), tx.clone(), window))) {
         old.leave();
     }
     // Nothing plays in an offscreen render or in a test.
