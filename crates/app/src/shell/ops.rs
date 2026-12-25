@@ -1060,7 +1060,8 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
     progress::ready(kind, &todo);
     // fm's own previews do not stand in the way, and open nothing of it until all is settled.
     let targets: Vec<PathBuf> = todo.iter().filter_map(|i| i.target(kind)).filter(|p| there(p)).collect();
-    let _away = crate::preview::let_go(todo.iter().filter(|_| kind != Kind::Copy).map(|i| &*i.src).chain(targets.iter().map(|p| &**p)));
+    let _away = crate::preview::let_go(todo.iter().filter(|_| kind != Kind::Copy).map(|i| &*i.src));
+    let _over = crate::preview::hold::let_go_files(targets.iter().map(|p| &**p));
     loop {
         let mut failed = pass_or_nuke(owner, kind, &todo, how, false, &mut all);
         // Rights: the engine's own dialog offers the administrator's prompt. Once.

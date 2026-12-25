@@ -38,9 +38,11 @@ struct Book {
     missing: Vec<(u64, PathBuf)>,
     /// Folders that are watched for changes: their key, and what ends the watch.
     watched: Vec<(u64, String, Box<dyn Fn() + Send>)>,
+    /// What operations rename, move or delete, by the number of their `Away`.
+    moving: Vec<(u64, HashSet<String>)>,
 }
 
-static BOOK: Mutex<Book> = Mutex::new(Book { next: 0, held: Vec::new(), away: Vec::new(), missing: Vec::new(), watched: Vec::new() });
+static BOOK: Mutex<Book> = Mutex::new(Book { next: 0, held: Vec::new(), away: Vec::new(), missing: Vec::new(), watched: Vec::new(), moving: Vec::new() });
 static FREED: Condvar = Condvar::new();
 
 fn book() -> MutexGuard<'static, Book> {
@@ -62,9 +64,9 @@ fn above(key: &str, has: impl Fn(&str) -> bool) -> Option<&str> {
 }
 
 impl Book {
-    /// An operation has it, or a folder above it.
+    /// An operation moves a folder above it.
     fn taken(&self, key: &str) -> bool {
-        self.away.iter().any(|a| above(key, |k| a.paths.contains_key(k)).is_some())
+        key.rfind('\\').is_some_and(|i| self.moving.iter().any(|m| above(&key[..i], |k| m.1.contains(k)).is_some()))
     }
 
     fn refuses(&mut self, key: &str) -> bool {
@@ -135,14 +137,26 @@ pub fn away(path: &Path) -> bool {
 #[must_use]
 pub struct Away(u64);
 
+/// For what is renamed, moved or deleted: [`let_go_files`], and no folder inside it is watched, for
+/// Windows would refuse. Its watch comes back afterwards.
+pub fn let_go<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Away {
+    let paths: Vec<&Path> = paths.into_iter().collect();
+    let away = let_go_files(paths.iter().copied());
+    let mut b = book();
+    b.moving.push((away.0, paths.into_iter().map(key).collect()));
+    if b.watched.iter().filter(|w| b.taken(&w.1)).map(|w| w.2()).count() > 0 {
+        drop(FREED.wait_timeout_while(b, LIMIT, |b| b.watched.iter().any(|w| b.taken(&w.1))));
+    }
+    away
+}
+
 /// Has every preview let go of the paths and of what is in them, and waits for it. Not on the UI
 /// thread, which would stand still.
-pub fn let_go<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Away {
+pub fn let_go_files<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Away {
     let paths: HashMap<String, PathBuf> = paths.into_iter().map(|p| (key(p), p.to_path_buf())).collect();
     let mut b = book();
     b.next += 1;
     let id = b.next;
-    let watched = b.watched.iter().filter(|w| above(&w.1, |k| paths.contains_key(k)).is_some()).map(|w| w.2()).count();
     let (mut asked, mut free) = (HashSet::new(), Vec::new());
     for h in &mut b.held {
         if let Some(k) = above(&h.key, |k| paths.contains_key(k)) {
@@ -159,9 +173,6 @@ pub fn let_go<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Away {
         let b = book();
         drop(FREED.wait_timeout_while(b, LIMIT, |b| b.held.iter().any(|h| above(&h.key, |k| asked.contains(k)).is_some())));
     }
-    if watched > 0 {
-        drop(FREED.wait_timeout_while(book(), LIMIT, |b| b.watched.iter().any(|w| b.taken(&w.1))));
-    }
     Away(id)
 }
 
@@ -169,8 +180,8 @@ pub fn let_go<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Away {
 #[must_use]
 pub struct Watched(u64);
 
-/// Before a folder is watched: Windows renames and moves no folder while one inside it is. None: an
-/// operation of fm's works with it, or with one above it. `end` has the watch end soon.
+/// Before a folder is watched. None: an operation of fm's moves one above it. `end` has the watch end
+/// soon.
 pub fn watch_folder(dir: &Path, end: impl Fn() + Send + 'static) -> Option<Watched> {
     let key = key(dir);
     let mut b = book();
@@ -193,6 +204,7 @@ impl Drop for Watched {
 impl Drop for Away {
     fn drop(&mut self) {
         let mut b = book();
+        b.moving.retain(|m| m.0 != self.0);
         let Some(i) = b.away.iter().position(|a| a.id == self.0) else { return };
         let set = b.away.swap_remove(i);
         let missing: Vec<PathBuf> = b.missing.iter().map(|m| m.1.clone()).collect();
@@ -406,6 +418,22 @@ pub(crate) mod tests {
         assert!(!t.is_finished() && !away(&inside));
         drop(let_go([&*inside]));
         t.join().unwrap();
+    }
+
+    /// Only what is inside a folder that moves is not watched meanwhile: that folder itself is, and so
+    /// is all of one that files are copied into.
+    #[test]
+    fn only_a_folder_that_moves_has_no_watch_inside() {
+        let watched = |p: &str| watch_folder(Path::new(p), || ()).is_some();
+        let all = || [r"Q:\moves", r"Q:\moves\in", r"Q:\MOVES\in\deep", r"Q:\moves2\in", "Q:"].map(watched);
+        let into = let_go_files([Path::new(r"Q:\moves")]);
+        assert_eq!(all(), [true; 5]);
+        let away = let_go([Path::new(r"Q:\moves")]);
+        assert_eq!(all(), [true, false, false, true, true]);
+        drop(into);
+        assert!(!watched(r"Q:\moves\in"));
+        drop(away);
+        assert_eq!(all(), [true; 5]);
     }
 
     #[test]

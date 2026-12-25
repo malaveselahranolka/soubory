@@ -174,7 +174,7 @@ const OPERATION: Duration = Duration::from_millis(250);
 
 /// The watch thread. A folder that cannot be watched (deleted, the server dropped the connection)
 /// is tried again, less and less often, and listed when it is back. While fm itself renames, moves
-/// or deletes the folder or one above it, it is not watched: Windows would refuse that.
+/// or deletes a folder above it, it is not watched: Windows would refuse that.
 fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn Fn()) {
     let w = crate::fsys::wide_path(dir);
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME
