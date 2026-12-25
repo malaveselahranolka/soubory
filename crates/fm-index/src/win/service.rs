@@ -1,6 +1,6 @@
 //! Multi-volume background indexing, watching, snapshot persistence, and ranked search service.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::os::windows::io::AsRawHandle;
@@ -26,7 +26,7 @@ use crate::win::walker::{
     drop_skipped_contents, merge_index_with_report, walk_with_source_streaming,
 };
 use crate::win::watcher::{
-    DeniedFilter, NoopWatcherFs, NotifyRecord, VolumeWatcher, WatcherConfig, Win32WatcherFs,
+    DeniedFilter, NotifyRecord, PrefetchedBatch, VolumeWatcher, WatcherConfig, Win32WatcherFs,
     batch_needs_prefetch, collect_parent_hints, prefetch_batch_outside_lock,
     relative_under_root, renames_resolved_in_index, replay_records_filtered,
 };
@@ -1116,6 +1116,16 @@ fn rewalk_worker<S: DirSource>(
     }
 }
 
+/// Puts a finished walk into the index, with what the watcher heard of while it ran. At every moment
+/// - a search finds the index as it was before or as it is after, whole: a merge moves and parks
+///   entries one after another, so halfway some are there twice, under made-up names or not at all.
+///   That is why it works on a copy, and the write lock is held only to exchange the two;
+/// - nobody else changes the index: whoever does (the watcher, the listings of a first walk) holds
+///   `apply_mu`, which is held here from the copy to the exchange. What the watcher heard of before
+///   is in the new index when it comes (`during_walk`), what it hears of later waits for it;
+/// - a stop (`cancel`) before the exchange leaves the index as the watcher kept it.
+///
+/// For that long there are three indexes in memory, some 100 bytes an entry each.
 #[allow(clippy::too_many_arguments)]
 fn apply_rewalk_result(
     root: &str,
@@ -1130,96 +1140,61 @@ fn apply_rewalk_result(
     fs: &dyn crate::win::watcher::WatcherFs,
     cancel: &AtomicBool,
 ) -> (bool, usize) {
-    let _apply_guard = lock_or_recover(apply_mu);
-
-    let (replay, mut changed, needs_prefetch, parent_hints, skip_list, mut denied_snap, live_len) = {
-        let mut live = write_or_recover(index);
-        let replay = {
-            let mut st = lock_or_recover(coord_mu);
-            st.collecting = false;
-            if st.overflowed_during_walk || walk_report.root_failed {
-                st.overflow_pending = true;
-            }
-            std::mem::take(&mut st.during_walk)
-        };
-
-        if walk_report.root_failed {
-            // `live` was not merged and the watcher already applied every captured record to
-            // it; replaying them again is not idempotent. Keep live and the denied filter.
-            return (false, live.len());
+    let apply_guard = lock_or_recover(apply_mu);
+    let replay = {
+        let mut st = lock_or_recover(coord_mu);
+        st.collecting = false;
+        if st.overflowed_during_walk || walk_report.root_failed {
+            st.overflow_pending = true;
         }
-        if progressive {
-            // `live` holds only what this walk showed while it ran (plus watcher edits, which
-            // the replay re-applies): `fresh` replaces it as on any first walk, tightly sized.
-            *live = Index::new();
-        }
-
-        let mut active_denied = DeniedFilter::from_walk(&walk_report.denied);
-        active_denied.whole = true;
-        *write_or_recover(denied_filter) = active_denied.clone();
-        let mut ch = merge_index_with_report(&mut live, fresh, walk_report, use_file_id);
-
-        if replay.is_empty() {
-            return (ch, live.len());
-        } else if !batch_needs_prefetch(&replay) {
-            if let Some(root_id) = live.lookup(root) {
-                ch |= replay_records_filtered(
-                    &mut live,
-                    root_id,
-                    &replay,
-                    &NoopWatcherFs,
-                    &active_denied,
-                    use_file_id,
-                );
-            }
-            return (ch, live.len());
-        }
-        let (hints, skip) = match live.lookup(root) {
-            Some(rid) => (
-                if use_file_id {
-                    collect_parent_hints(&live, rid, &replay)
-                } else {
-                    HashMap::new()
-                },
-                renames_resolved_in_index(&live, rid, &replay, None, &active_denied, use_file_id),
-            ),
-            None => (HashMap::new(), HashSet::new()),
-        };
-        (replay, ch, true, hints, skip, active_denied, live.len())
+        std::mem::take(&mut st.during_walk)
     };
-
-    if !needs_prefetch || replay.is_empty() {
-        return (changed, live_len);
+    if walk_report.root_failed {
+        // The watcher already applied every captured record to the index; replaying them again is
+        // not idempotent. Keep the index and the denied filter.
+        return (false, read_or_recover(index).len());
     }
 
-    // List Added directory subtrees and resolve 8.3 short names strictly outside index.write().
-    let prefetched = prefetch_batch_outside_lock(
-        root,
-        &replay,
-        &parent_hints,
-        &skip_list,
-        &denied_snap,
-        use_file_id,
-        fs,
-        cancel,
-    );
-    if !prefetched.extra_denied.is_empty() {
-        denied_snap.extend_from(&prefetched.extra_denied);
-        write_or_recover(denied_filter).extend_from(&prefetched.extra_denied);
+    let mut next = if progressive {
+        // The index holds only what this walk showed while it ran (plus watcher edits, which the
+        // replay re-applies): `fresh` replaces it as on any first walk, tightly sized.
+        Index::new()
+    } else {
+        read_or_recover(index).clone()
+    };
+    let mut denied = DeniedFilter::from_walk(&walk_report.denied);
+    denied.whole = true;
+    let mut changed = merge_index_with_report(&mut next, fresh, walk_report, use_file_id);
+
+    if let Some(root_id) = next.lookup(root).filter(|_| !replay.is_empty()) {
+        // Lists added folders and resolves 8.3 short names, on the disk.
+        let prefetched = if batch_needs_prefetch(&replay) {
+            let hints = if use_file_id {
+                collect_parent_hints(&next, root_id, &replay)
+            } else {
+                HashMap::new()
+            };
+            let skip = renames_resolved_in_index(&next, root_id, &replay, None, &denied, use_file_id);
+            prefetch_batch_outside_lock(root, &replay, &hints, &skip, &denied, use_file_id, fs, cancel)
+        } else {
+            PrefetchedBatch::default()
+        };
+        denied.extend_from(&prefetched.extra_denied);
+        changed |= replay_records_filtered(&mut next, root_id, &replay, &prefetched, &denied, use_file_id);
     }
 
+    // The folders may not all have been listed. What a first walk found is better than its half.
+    if cancel.load(Ordering::Acquire) && !progressive {
+        return (false, read_or_recover(index).len());
+    }
     let mut live = write_or_recover(index);
-    if let Some(root_id) = live.lookup(root) {
-        changed |= replay_records_filtered(
-            &mut live,
-            root_id,
-            &replay,
-            &prefetched,
-            &denied_snap,
-            use_file_id,
-        );
-    }
-    (changed, live.len())
+    *write_or_recover(denied_filter) = denied;
+    std::mem::swap(&mut *live, &mut next);
+    let len = live.len();
+    drop(live);
+    // Freeing the old index takes a while, too.
+    drop(apply_guard);
+    (changed, len)
 }
 
 /// Puts a first walk's listings into the live index while the walk runs (the finished walk then
@@ -1402,6 +1377,7 @@ fn save_volume_snapshot(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::mpsc;
 
     use fm_fs::attrs::DIRECTORY;
@@ -1409,7 +1385,7 @@ mod tests {
     use super::*;
     use crate::Meta;
     use crate::win::walker::{DirEntryRef, RootInfo, walk_with_source_report};
-    use crate::win::watcher::NotifyAction;
+    use crate::win::watcher::{NoopWatcherFs, NotifyAction};
 
     #[test]
     fn root_failed_rewalk_preserves_denied_filter_and_live_index() {
@@ -1928,6 +1904,216 @@ mod tests {
                 assert_eq!(idx.len(), 5, "{tag}");
             }
         }
+    }
+
+    /// The watcher's folder in [`big_disk`].
+    const LIVE: u64 = 4;
+
+    /// 66 000 entries. `turned`: every third folder is on the other side, and a few files are gone
+    /// and others new.
+    fn big_disk(turned: bool) -> Index {
+        let mut idx = Index::new();
+        let r = idx.add_root("R:\\");
+        idx.set_file_id(r, 1);
+        let sides = [("left", 2), ("right", 3)].map(|(n, id)| idx.insert(r, n, meta(DIRECTORY, id)));
+        for i in 0..2000u64 {
+            let side = (i + u64::from(turned && i % 3 == 0)) % 2;
+            let d = idx.insert(sides[side as usize], &format!("d{i}"), meta(DIRECTORY, 10_000 + i));
+            let mut file = |name: &str, k| idx.insert(d, name, meta(ARC, 1_000_000 + i * 100 + k));
+            for k in 0..30 {
+                file(&format!("f{k}.bin"), k);
+            }
+            file(&format!("always{i}.txt"), 40);
+            if turned {
+                file("now.txt", 41)
+            } else {
+                file("then.txt", 42)
+            };
+        }
+        idx.insert(r, "live", meta(DIRECTORY, LIVE));
+        idx
+    }
+
+    /// What the watcher hears of as number `n`: a new file, its new name, a new folder with a file.
+    fn heard(n: u64) -> Vec<NotifyRecord> {
+        let (i, file) = (n / 3, |name| format!("live\\heard{}{name}", n / 3));
+        let id = 5_000_000 + i * 10;
+        match n % 3 {
+            0 => vec![rec(NotifyAction::Added, &file(".txt"), id, LIVE, ARC)],
+            1 => vec![
+                rec(NotifyAction::RenamedOldName, &file(".txt"), id, LIVE, ARC),
+                rec(NotifyAction::RenamedNewName, &file("-new.txt"), id, LIVE, ARC),
+            ],
+            _ => vec![rec(NotifyAction::Added, &file("-dir"), id + 1, LIVE, DIRECTORY)],
+        }
+    }
+
+    /// Lists the folders of [`heard`], after `before` returned.
+    struct Lists<F>(F);
+
+    impl<F: Fn() + Send + Sync> crate::win::watcher::WatcherFs for Lists<F> {
+        fn resolve_long_leaf(&self, _: &str) -> Option<String> {
+            None
+        }
+
+        fn list_dir_children(&self, dir: &str) -> Vec<crate::win::watcher::AddedChild> {
+            (self.0)();
+            let i: u64 = dir.trim_start_matches("R:\\live\\heard").trim_end_matches("-dir").parse().unwrap();
+            let meta = meta(ARC, 5_000_000 + i * 10 + 2);
+            vec![crate::win::watcher::AddedChild { name: format!("heard{i}-in.txt"), meta, reparse_tag: 0 }]
+        }
+    }
+
+    /// What is wrong with what a search sees: `sure` things the watcher heard of were in the index
+    /// before it began, at most `may` when it ended.
+    fn wrong(idx: &Index, sure: u64, may: u64) -> Option<String> {
+        let opts = SearchOptions { include_hidden: true, limit: usize::MAX };
+        let find = |q: &str| -> Vec<String> {
+            let hits = idx.search_scoped(&parse_query(q), None, &opts, None, &CancelToken::new());
+            hits.unwrap().hits.into_iter().map(|h| idx.path(h.id)).collect()
+        };
+        let mut always = find("always");
+        let n = always.len();
+        always.sort();
+        always.dedup();
+        if (n, always.len()) != (2000, 2000) || !find("merge_park").is_empty() {
+            return Some(format!("{n} hits, {} different, of 2000", always.len()));
+        }
+        let (mut names, mut dirs, mut inside) = (HashMap::new(), HashSet::new(), HashSet::new());
+        for p in find("heard") {
+            let Some(rest) = p.strip_prefix("R:\\live\\heard") else { return Some(p) };
+            let i: u64 = rest.split(['-', '.']).next().unwrap().parse().unwrap();
+            let twice = match &rest[i.to_string().len()..] {
+                "-dir" => !dirs.insert(i),
+                ".txt" | "-new.txt" => names.insert(i, rest.contains("-new")).is_some(),
+                _ => !inside.insert(i),
+            };
+            if twice {
+                return Some(format!("{p} twice"));
+            }
+        }
+        (0..may.div_ceil(3)).find_map(|i| {
+            let is = (names.get(&i), dirs.contains(&i), inside.contains(&i));
+            let lost = is.0.is_none() && 3 * i < sure || 3 * i + 2 < sure && !(is.1 && is.2);
+            let undone = is.0 == Some(&false) && 3 * i + 1 < sure || is.0 == Some(&true) && may <= 3 * i + 1;
+            (lost || undone || is.1 != is.2).then(|| format!("{i}: {is:?} with {sure} to {may} heard"))
+        })
+    }
+
+    /// Searches go on, new ones too, until the new index is put in place; stopped before that, the
+    /// index stays the one the watcher kept.
+    #[test]
+    fn a_merge_is_out_of_the_way_of_searches_and_a_stopped_one_never_was() {
+        const LONG: Duration = Duration::from_secs(300);
+        for stop in [false, true] {
+            let mut live = big_disk(false);
+            for n in 0..6 {
+                crate::win::watcher::apply_records(&mut live, 0, &heard(n), &Lists(|| {}));
+            }
+            let before = listing(&live);
+            let (index, co, cancel) = (Arc::new(RwLock::new(live)), Arc::new(coord(true)), Arc::new(AtomicBool::new(false)));
+            // It heard the last three while the disk was walked.
+            (3..6).for_each(|n| capture_during_walk(&co.0, &heard(n)));
+            let mut fresh = big_disk(true);
+            for n in 0..3 {
+                crate::win::watcher::apply_records(&mut fresh, 0, &heard(n), &Lists(|| {}));
+            }
+            let (merged, at) = mpsc::sync_channel(0);
+            let (go, wait) = mpsc::channel::<()>();
+            let wait = Mutex::new(wait);
+            let a_long_search = index.read().unwrap();
+            let merge = {
+                let (index, co, cancel) = (Arc::clone(&index), Arc::clone(&co), Arc::clone(&cancel));
+                thread::spawn(move || {
+                    let fs = Lists(move || {
+                        merged.send(()).unwrap();
+                        wait.lock().unwrap().recv().unwrap();
+                    });
+                    let (apply, denied) = (Arc::new(Mutex::new(())), Arc::new(RwLock::new(DeniedFilter::default())));
+                    apply_rewalk_result("R:\\", &index, &apply, &denied, &co.0, fresh, &WalkFoldersReport::default(), true, false, &fs, &cancel)
+                })
+            };
+            at.recv_timeout(LONG).expect("the merge waits for a search to end");
+            let another = index.try_read().expect("a new search waits for the merge");
+            assert_eq!(wrong(&another, 6, 6), None);
+            assert_eq!(listing(&another), before);
+            drop((a_long_search, another));
+            cancel.store(stop, Ordering::Release);
+            go.send(()).unwrap();
+            let (changed, n) = merge.join().unwrap();
+            let idx = index.read().unwrap();
+            assert_eq!((changed, n), (!stop, idx.len()));
+            assert_eq!(wrong(&idx, 6, 6), None, "stop={stop}");
+            assert_eq!(idx.lookup("R:\\right\\d0\\now.txt").is_some(), !stop);
+            assert!(!stop || listing(&idx) == before);
+        }
+    }
+
+    /// Walks of a big disk end one after another while it is searched and the watcher works.
+    #[test]
+    fn searches_and_the_watcher_never_meet_half_a_merge() {
+        let index = Arc::new(RwLock::new(big_disk(false)));
+        let (apply_mu, denied) = (Arc::new(Mutex::new(())), Arc::new(RwLock::new(DeniedFilter::default())));
+        let co = coord(false);
+        let (begun, done, searches) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        let (end, faults) = (AtomicBool::new(false), Mutex::new(Vec::new()));
+        let more = |what: &AtomicU64, n: u64| {
+            let (from, begun) = (what.load(Ordering::SeqCst), Instant::now());
+            while what.load(Ordering::SeqCst) < from + n {
+                if begun.elapsed() > Duration::from_secs(300) {
+                    end.store(true, Ordering::SeqCst);
+                    panic!("a thread of the test is gone");
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        thread::scope(|s| {
+            s.spawn(|| {
+                let mut state = crate::win::watcher::WatcherBatchState::default();
+                while !end.load(Ordering::SeqCst) {
+                    let n = begun.fetch_add(1, Ordering::SeqCst);
+                    state.pending_batch = heard(n);
+                    let captured = |r: &[NotifyRecord]| capture_during_walk(&co.0, r);
+                    state.flush("R:\\", &index, &apply_mu, &denied, true, &Lists(|| {}), &captured, &|_, _| {});
+                    done.store(n + 1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            s.spawn(|| {
+                while !end.load(Ordering::SeqCst) {
+                    let sure = done.load(Ordering::SeqCst);
+                    let idx = index.read().unwrap();
+                    let fault = wrong(&idx, sure, begun.load(Ordering::SeqCst));
+                    drop(idx);
+                    faults.lock().unwrap().extend(fault);
+                    searches.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            for turned in [true, false, true, false] {
+                co.0.lock().unwrap().collecting = true;
+                // The walk sees what had happened when it began, also what the watcher has only just
+                // heard of; that tells the rest, and some of it again.
+                let seen = begun.load(Ordering::SeqCst);
+                let mut fresh = big_disk(turned);
+                for n in 0..seen {
+                    crate::win::watcher::apply_records(&mut fresh, 0, &heard(n), &Lists(|| {}));
+                }
+                more(&done, 4);
+                // Listing the first new folder takes two searches.
+                let first = AtomicBool::new(true);
+                let fs = Lists(|| if first.swap(false, Ordering::SeqCst) { more(&searches, 2) });
+                let (changed, _) = apply_rewalk_result("R:\\", &index, &apply_mu, &denied, &co.0, fresh, &WalkFoldersReport::default(), true, false, &fs, &AtomicBool::new(false));
+                assert!(changed && !first.into_inner());
+                let there = index.read().unwrap().lookup("R:\\right\\d0\\now.txt").is_some();
+                assert_eq!(there, turned);
+                more(&searches, 1);
+            }
+            end.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(faults.into_inner().unwrap(), Vec::<String>::new());
+        let idx = index.read().unwrap();
+        let n = done.into_inner();
+        assert_eq!(wrong(&idx, n, n), None);
     }
 
     /// Win32 listing where `gate` opens only once released and `gone` never opens (a folder
