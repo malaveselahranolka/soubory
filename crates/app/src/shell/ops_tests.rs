@@ -659,6 +659,21 @@ fn what_cannot_be_counted_whole_does_not_go_into_the_bin() {
     assert_eq!((&r.no_bin, r.facts.len(), r.nuked.len(), r.failed.len(), there(&x)), (&vec![x.clone()], 0, 0, 0, true), "{r:?}");
 }
 
+/// Nor what is only online, all of it or a folder in it. An ordinary deletion keeps such folders with the
+/// others.
+#[test]
+fn what_is_only_online_does_not_go_into_the_bin_uncounted() {
+    let d = Dir::new("online");
+    let its = [d.w("X/in/a.txt", "a"), d.w("Y/a.txt", "a")].map(|p| p.parent().unwrap().to_path_buf());
+    let set = |a| its.iter().for_each(|p| unsafe { SetFileAttributesW(PCWSTR(fsys::wide_os(p).as_ptr()), a).unwrap() });
+    let its = [d.p("X"), its[1].clone()].map(Item::new);
+    set(FILE_ATTRIBUTE_OFFLINE);
+    let r = run_binned(HWND::default(), its.to_vec());
+    let cut = batches(&its, COUNTING);
+    set(FILE_ATTRIBUTE_NORMAL);
+    assert_eq!((r.no_bin.len(), r.facts.len(), cut.len()), (2, 0, 1), "{r:?} {cut:?}");
+}
+
 /// Nor does anything go into a bin nobody knows the fill or the limit of, and there is none for a server.
 #[test]
 fn nothing_goes_into_a_bin_that_cannot_be_read() {
@@ -721,9 +736,21 @@ fn one_bin_is_counted_once_however_its_paths_are_written() {
     std::fs::create_dir_all(&long).unwrap();
     let s = Subst::new(&d.0);
     let upper = |p: PathBuf| PathBuf::from(p.to_str().unwrap().to_uppercase());
-    let files = ["A.TXT", "B.TXT", "C.TXT", "D.TXT", "E.TXT"].map(|n| d.w(n, &"x".repeat(30)));
+    let files = ["A.TXT", "B.TXT", "C.TXT", "D.TXT", "E.TXT", "F.TXT", "Dlouhé jméno.txt"].map(|n| d.w(n, &"x".repeat(30)));
     std::fs::rename(&files[1], long.join("B.TXT")).unwrap();
-    let its = [files[0].clone(), long.join("B.TXT"), upper(files[2].clone()), s.0.join("D.TXT"), PathBuf::from(format!(r"\\?\{}", files[4].display()))];
+    assert!(crate::helper::quiet("cmd").args(["/c", "mklink", "/J"]).arg(d.p("link")).arg(&d.0).output().unwrap().status.success());
+    // (A disk may have no short names, then it is the long one.)
+    let mut short = [0u16; 512];
+    let n = unsafe { GetShortPathNameW(PCWSTR(fsys::wide_os(&files[6]).as_ptr()), Some(&mut short)) } as usize;
+    let its = [
+        files[0].clone(),
+        long.join("B.TXT"),
+        upper(files[2].clone()),
+        s.0.join("D.TXT"),
+        PathBuf::from(format!(r"\\?\{}", files[4].display())),
+        d.p("link/F.TXT"),
+        PathBuf::from(fsys::from_wide(&short[..n])),
+    ];
     assert!(its[1].to_str().unwrap().len() > 240 && !super::long(&its[1]));
     // Two have room, whichever they are.
     for first in 0..its.len() {
@@ -731,7 +758,7 @@ fn one_bin_is_counted_once_however_its_paths_are_written() {
         order.rotate_left(first);
         BIN.set(Some((40, 100)));
         let r = run_binned(HWND::default(), order.iter().map(Item::new).collect());
-        assert_eq!((r.facts.len(), r.no_bin.len(), r.nuked.len(), r.failed.len()), (2, 3, 0, 0), "{r:?}");
+        assert_eq!((r.facts.len(), r.no_bin.len(), r.nuked.len(), r.failed.len()), (2, its.len() - 2, 0, 0), "{r:?}");
         for f in &r.facts {
             if let Fact::Recycled(p, bin) = f {
                 let r = run_back(HWND::default(), Kind::Move, vec![Item::onto(bin, p)]);

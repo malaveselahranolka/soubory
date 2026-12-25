@@ -757,7 +757,7 @@ fn into_bin(items: &[Item]) -> Report {
             // in it does not move at all.)
             let _held = if dir { None } else { Some(hold(&it.src)?) };
             let Some(disks) = disks_of(&it.src) else { return Ok(None) };
-            let Some(n) = size(&it.src, &mut { Duration::MAX }) else { return Ok(None) };
+            let Some(n) = size(&it.src, &mut { Duration::MAX }, true) else { return Ok(None) };
             // (Counting takes long, and a pause as long as the user likes: only then the bin is asked.)
             if progress::stopped() || !disks.iter().all(|d| bins.takes(d, n)) || progress::cancelled() {
                 return Ok(None);
@@ -993,7 +993,7 @@ fn batches(items: &[Item], mut time: Duration) -> Vec<Vec<Item>> {
             out.push(its.into_iter().cloned().collect());
             continue;
         }
-        let (counted, not): (Vec<_>, Vec<_>) = its.into_iter().map(|it| (size(&it.src, &mut time), it)).partition(|i| i.0.is_some());
+        let (counted, not): (Vec<_>, Vec<_>) = its.into_iter().map(|it| (size(&it.src, &mut time, false), it)).partition(|i| i.0.is_some());
         let mut counted = counted;
         counted.sort_by_key(|i| std::cmp::Reverse(i.0));
         out.push(counted.into_iter().map(|i| i.1.clone()).collect());
@@ -1013,9 +1013,10 @@ fn not_there(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
-/// The bytes of a file or of everything in a folder; None when they could not all be counted: not in the
-/// time that is `left`, because something in it cannot be read or is only online, or it was cancelled.
-fn size(p: &Path, left: &mut Duration) -> Option<u64> {
+/// The bytes of a file or of everything in a folder; None when they could not be counted: not in the time
+/// that is `left`, because something in it cannot be read, or it was cancelled. What is only online is not
+/// listed, and with `all` it cannot be counted either.
+fn size(p: &Path, left: &mut Duration, all: bool) -> Option<u64> {
     let Some(d) = find_data(p) else { return not_there(p).then_some(0) };
     if d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
         return Some((d.nFileSizeHigh as u64) << 32 | d.nFileSizeLow as u64);
@@ -1028,14 +1029,14 @@ fn size(p: &Path, left: &mut Duration) -> Option<u64> {
             if a & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && std::fs::symlink_metadata(&d).ok()?.file_type().is_symlink() {
                 continue;
             }
-            if fm_fs::attrs::is_cloud_placeholder(a) || start.elapsed() >= *left || progress::stopped() {
+            if all && fm_fs::attrs::is_cloud_placeholder(a) || start.elapsed() >= *left || progress::stopped() {
                 return None;
             }
             for e in fsys::list_all(&d).ok()? {
-                if e.is_dir {
-                    todo.push((e.path_in(&d), e.attrs));
-                } else {
+                if !e.is_dir {
                     sum += e.size;
+                } else if all || !e.is_placeholder() {
+                    todo.push((e.path_in(&d), e.attrs));
                 }
             }
         }
