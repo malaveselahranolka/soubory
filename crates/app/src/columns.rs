@@ -361,7 +361,7 @@ fn fitting(app: &App, col: Col) -> f32 {
             }
             Col::Tags => 24.0 + 6.0 * crate::tags::mask(&e.path_in(&dir)).count_ones() as f32,
             Col::Media(p) => g.measure(&crate::media::label(&e.path_in(&dir), e, p), Font::Body) + if right_aligned(col) { 30.0 } else { 20.0 },
-            Col::Compare => g.measure(&crate::compare::mark(t, e).text(), Font::Body) + 20.0,
+            Col::Compare => crate::compare::width(t, e, |s, f| g.measure(s, f)) + 20.0,
             _ => g.measure(&text(e, col), Font::Body) + if right_aligned(col) { 30.0 } else { 20.0 },
         });
     }

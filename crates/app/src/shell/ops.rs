@@ -1182,6 +1182,7 @@ fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize, so_far: &Repor
 
 /// What the menu calls it too.
 const NUKE: &str = "Trvale odstranit";
+pub const COPY: &str = "Kopírovat";
 
 fn confirm_nuke(owner: HWND, paths: &[PathBuf], too_big: bool) -> bool {
     let head = match paths {
@@ -1207,7 +1208,7 @@ pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)],
     let (h, t) = (wide(head), wide(text));
     let labels: Vec<Vec<u16>> = buttons.iter().map(|b| wide(b.1)).collect();
     let mut b: Vec<TASKDIALOG_BUTTON> = buttons.iter().zip(&labels).map(|(b, l)| TASKDIALOG_BUTTON { nButtonID: b.0, pszButtonText: PCWSTR(l.as_ptr()) }).collect();
-    let close = wide(if buttons.iter().any(|b| b.1 == NUKE) { "Zrušit" } else { "Zavřít" });
+    let close = wide(if buttons.iter().any(|b| [NUKE, COPY].contains(&b.1)) { "Zrušit" } else { "Zavřít" });
     b.push(TASKDIALOG_BUTTON { nButtonID: IDCANCEL.0, pszButtonText: PCWSTR(close.as_ptr()) });
     let mut c = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,

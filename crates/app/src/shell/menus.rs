@@ -801,7 +801,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         );
         if app.pick.is_none() {
             append(m, C_SPLIT, "Dva panely\tCtrl+Shift+D", crate::panes::other(app).is_some(), true);
-            append(m, C_COMPARE, "Porovnat panely\tShift+F2", app.compare.is_some(), true);
+            append(m, C_COMPARE, "Porovnat panely\tShift+F2", app.tab().compare.is_some(), true);
         }
         append(m, C_FULL, "Celá obrazovka\tF11", app.full.is_some(), app.pick.is_none());
         if crate::progress::any() {
@@ -850,7 +850,7 @@ pub(crate) mod cmd {
         C_NEW_WINDOW as NEW_WINDOW, C_PREVIEW as PREVIEW, C_PROPS as PROPS, C_REFRESH as REFRESH, C_SAVE_SEARCH as SAVE_SEARCH,
         C_SELECT_ALL as SELECT_ALL, C_SIDEBAR as SIDEBAR, C_SORT0 as SORT0, C_TERMINAL as TERMINAL, C_UNMAP_DRIVE as UNMAP_DRIVE,
         C_VIEW0 as VIEW0, C_GROUP0 as GROUP0, C_EMPTY_BIN as EMPTY_BIN, C_REVEAL as REVEAL, C_PACK as PACK, C_SPLIT as SPLIT,
-        C_PANE_COPY as PANE_COPY, C_PANE_MOVE as PANE_MOVE, C_COMPARE as COMPARE, C_COMPARE_PICK as COMPARE_PICK,
+        C_PANE_COPY as PANE_COPY, C_PANE_MOVE as PANE_MOVE, C_COMPARE as COMPARE, C_COMPARE_PICK as COMPARE_PICK, C_COMPARE_CONTENT as COMPARE_CONTENT,
     };
 }
 
@@ -892,6 +892,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_PANE_COPY | C_PANE_MOVE => crate::panes::send(app, cmd == C_PANE_MOVE),
         C_COMPARE => crate::compare::toggle(app),
         C_COMPARE_PICK => crate::compare::pick(app),
+        C_COMPARE_CONTENT => crate::compare::read(app),
         C_FULL => crate::win::toggle_full(app),
         C_UNDO => crate::undo::undo(app),
         C_REDO => crate::undo::redo(app),

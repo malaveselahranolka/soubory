@@ -262,3 +262,133 @@ fn the_bar_is_in_the_pane_and_its_menu_always_there() {
     toggle(&mut app);
     assert_eq!(app.lay.body.y, without);
 }
+
+#[test]
+fn the_bar_drops_the_text_first_and_then_shortens_its_button() {
+    let bar = |w: f32| Rect::new(300.0, 40.0, w, 36.0);
+    let what = |w: f32, scale: f32, on: bool| {
+        // „Kopírovat doprava (1 240)“, „Doprava (1 240)“, „Jen tady 1 240, novější 3, jiné 1“ and a shorter one.
+        let l = lay(bar(w), [150.0 * scale, 88.0 * scale], &[180.0 * scale, 90.0 * scale], on);
+        // Everything is in the bar, nothing over anything else, and a name is cut only at the very end.
+        assert!(l.button.x >= 308.0 && l.button.r() < l.more.x && l.more.r() + 8.0 <= 300.0 + w, "{w} {scale} {l:?}");
+        assert!(l.button.w >= [150.0, 88.0][l.short as usize] * scale + 4.0, "{w} {scale} {l:?}");
+        if let Some((k, r)) = l.text {
+            assert!(r.x >= l.more.r() + 8.0 && r.r() <= 300.0 + w && r.w > [180.0, 90.0][k] * scale, "{w} {scale} {l:?}");
+        }
+        (l.short, l.text.map(|t| t.0))
+    };
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+        for w in (260..=900).step_by(5) {
+            what(w as f32, scale, true);
+            what(w as f32, scale, false);
+        }
+    }
+    assert_eq!([500.0, 400.0, 300.0, 260.0].map(|w| what(w, 1.0, true)), [(false, Some(0)), (false, Some(1)), (false, None), (false, None)]);
+    // One that does nothing now makes room for the reason.
+    assert_eq!([500.0, 400.0, 300.0].map(|w| what(w, 1.0, false)), [(false, Some(0)), (false, Some(1)), (true, Some(1))]);
+    assert_eq!(what(260.0, 2.25, true), (true, None));
+}
+
+#[test]
+fn the_question_says_all_that_will_happen() {
+    let d = |kind, size, online| Diff { rel: "x".into(), kind, dir: false, size, online, hidden: false };
+    let q = |missing: usize, newer: usize, online: usize, side: usize| {
+        let mut v = vec![d(Kind::Only(side), 100, 0); missing];
+        v.extend(vec![d(Kind::Newer(side), 100, 0); newer]);
+        v[0].online = online;
+        let (a, b) = question(side, &v);
+        // (The decimal point is Windows' setting.)
+        (a.replace('\u{a0}', " ").replace('.', ","), b)
+    };
+    assert_eq!(q(12, 3, 3, LEFT), ("Kopírovat doprava 12 chybějících a 3 novější položky (1,46 kB)?".into(), "Starší verze se přesunou do koše. 3 soubory se nejdřív stáhnou z cloudu.".into()));
+    assert_eq!(q(1, 1, 0, RIGHT), ("Kopírovat doleva 1 chybějící a 1 novější položku (200 bajtů)?".into(), "Starší verze se přesune do koše.".into()));
+    assert_eq!(q(2, 0, 1, LEFT), ("Kopírovat doprava 2 chybějící položky (200 bajtů)?".into(), "1 soubor se nejdřív stáhne z cloudu.".into()));
+    assert_eq!(q(0, 5, 12, LEFT).0, "Kopírovat doprava 5 novějších položek (500 bajtů)?");
+}
+
+#[test]
+fn the_button_copies_and_the_marks_follow_after_it() {
+    let _one = crate::compare::copy::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let t = two("button");
+    let mut app = Box::new(window(&t));
+    crate::win::stand_in(&mut app);
+    assert!(labels(&app).len() == 1);
+    toggle(&mut app);
+    assert_eq!(labels(&app), [("Kopírovat doprava (3)".to_string(), true), (MORE.to_string(), true)]);
+    panes::with_pane(&mut app, 1, |a| assert_eq!(labels(a)[0], ("Kopírovat doleva (1)".to_string(), true)));
+    // A no (nobody is there to say yes) changes nothing.
+    click(&mut app, 0);
+    assert_eq!(labels(&app)[0].0, "Kopírovat doprava (3)");
+    let plan = app.compare.as_ref().unwrap().walk.found().plan(LEFT);
+    copy(&mut app, LEFT, plan);
+    assert_eq!(note(&mut app).as_deref(), Some("Zkopírovány 3 položky."));
+    assert_eq!(labels(&app)[0], ("Kopírovat doprava".to_string(), false));
+    paint(&mut app);
+    assert_eq!(text(&app), "Nic navíc ani novějšího");
+    assert!(rows(&app, 0).iter().all(|r| r.1 == "stejné"), "{:?}", rows(&app, 0));
+    let right = rows(&app, 1);
+    assert_eq!(right.iter().filter(|r| r.1 == "stejné").count(), 4, "{right:?}");
+    crate::undo::undo(&mut app);
+    paint(&mut app);
+    assert_eq!(labels(&app)[0], ("Kopírovat doprava (3)".to_string(), true));
+    assert!(rows(&app, 1).contains(&row("novy.txt", "↓ starší")));
+    crate::undo::empty_bin_of(&crate::shell::long_form(&t.0));
+}
+
+#[test]
+fn contents_are_compared_when_asked_for() {
+    let t = Trees::new("askcontent");
+    t.file(LEFT, "a.txt", "ab", 0.0);
+    t.file(RIGHT, "a.txt", "ac", 0.0);
+    t.file(LEFT, "b.txt", "x", 0.0);
+    t.file(RIGHT, "b.txt", "x", 90.0);
+    let mut app = window(&t);
+    toggle(&mut app);
+    assert_eq!((rows(&app, 0), text(&app).as_str()), (vec![row("a.txt", "stejné"), row("b.txt", "↑ novější")], "Novější 1"));
+    read(&mut app);
+    assert_eq!((rows(&app, 0), text(&app).as_str()), (vec![row("a.txt", "≠ jiný obsah"), row("b.txt", "stejné")], "Jiné 1"));
+    assert_eq!(labels(&app)[0], ("Kopírovat doprava".to_string(), false));
+    // F5 compares times again and does not forget what was read.
+    app.ask_again();
+    assert_eq!(text(&app), "Jiné 1");
+    assert_eq!([amount(2_254_857_830, 9_019_431_321), amount(0, 5 << 10)].map(|s| s.replace('.', ",")), ["2,1 z 8,4 GB", "0,0 z 5,0 kB"]);
+}
+
+/// Shift+F2 speaks of the panes in view, not of a comparison in another tab.
+#[test]
+fn another_tab_compares_its_own_panes() {
+    let (t, u) = (two("tab1"), two("tab2"));
+    let mut app = window(&t);
+    toggle(&mut app);
+    let first = app.tabs[0].id;
+    app.new_tab(Loc::Folder(u.root(LEFT)));
+    app.reload(None);
+    paint(&mut app);
+    assert!(app.compare.is_some() && app.tab().compare.is_none());
+    note(&mut app);
+    // With one pane there is nothing to compare, and the other tab's comparison goes on.
+    toggle(&mut app);
+    assert_eq!((note(&mut app).as_deref(), app.compare.as_ref().unwrap().tabs[0]), (Some(panes::NO_OTHER), first));
+    panes::open(&mut app, Loc::Folder(u.root(RIGHT)));
+    toggle(&mut app);
+    paint(&mut app);
+    assert_eq!((app.tab().compare.is_some(), app.tabs.iter().filter(|t| t.compare.is_some()).count()), (true, 2));
+    assert!(app.tabs.iter().any(|t| t.id == first && t.compare.is_none()));
+    toggle(&mut app);
+    assert_eq!((note(&mut app).as_deref(), app.compare.is_none()), (Some(ENDED), true));
+}
+
+/// A list narrowed by typing is not a folder that has changed.
+#[test]
+fn a_narrowed_list_is_no_change() {
+    let t = two("narrow");
+    let mut app = window(&t);
+    toggle(&mut app);
+    let all = app.tab().entries.clone();
+    let tab = app.tab_mut();
+    (tab.find.filter, tab.find.all) = ("novy".into(), all);
+    tab.entries.retain(|e| e.name == "novy.txt");
+    tab.loaded_at = Some(Instant::now());
+    paint(&mut app);
+    assert_eq!((text(&app).as_str(), app.tabs[0].compare.as_ref().unwrap().changed.1), ("Jen tady 2, novější 1", false));
+}

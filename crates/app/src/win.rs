@@ -1665,6 +1665,9 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             };
             say(hwnd);
             for_each_other_app(hwnd, |a| say(a.hwnd));
+        } else if step == "compare?" {
+            log += &crate::compare::dev(app);
+            crate::panes::beside(app, |a| log += &crate::compare::dev(a));
         } else if step == "settings" {
             crate::settings::open(app);
         } else if let Some(n) = step.strip_prefix("other:").and_then(|n| n.parse::<usize>().ok()) {

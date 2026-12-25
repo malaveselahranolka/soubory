@@ -256,7 +256,7 @@ pub fn start(app: &App, roots: [PathBuf; 2], side: usize, plan: Vec<Diff>) {
         *its.lock().unwrap() = o;
         r
     };
-    let after = move |app: Option<&mut App>, r: &Report| {
+    let after = move |mut app: Option<&mut App>, r: &Report| {
         let o = std::mem::take(&mut *out.lock().unwrap());
         // The old versions have taken theirs into the bin by now.
         for i in 0..8 {
@@ -269,6 +269,7 @@ pub fn start(app: &App, roots: [PathBuf; 2], side: usize, plan: Vec<Diff>) {
             crate::prefs::log(&format!("comparing: left {}", p.display()));
         }
         let (text, bad) = o.note(&to, r.cancelled);
+        app.iter_mut().for_each(|a| super::pair::copied(a));
         match app {
             Some(app) if bad => app.fail(&text),
             // What the engine has left half done is said already.
@@ -346,4 +347,4 @@ impl Outcome {
 
 #[cfg(test)]
 #[path = "copy_tests.rs"]
-mod tests;
+pub mod tests;

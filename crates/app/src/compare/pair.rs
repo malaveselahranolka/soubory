@@ -8,7 +8,7 @@ use crate::gfx::{Align, Canvas, Font};
 use crate::groups::GroupKey;
 use crate::panes;
 use crate::search::thousands;
-use crate::shell::{append, sep, track};
+use crate::shell::{append, ops, sep, track};
 use crate::theme::{Color, Mode, Theme};
 use crate::viewstore::Look;
 
@@ -37,12 +37,20 @@ pub struct Pair {
     next: Option<Walk>,
     state: State,
     counts: [Counts; 2],
+    /// fm copies the differences: the marks stand still until that is over.
+    copying: bool,
+    /// Something changed while the contents were read: the folders are walked again after it.
+    due: bool,
+    /// What a screen reader heard last.
+    said: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum State {
     /// So many folders so far.
     Walking(usize),
+    /// So many bytes of so many.
+    Reading(u64, u64),
     Silent,
     /// The drive goes away.
     Stopped,
@@ -56,10 +64,39 @@ impl Drop for Pair {
     }
 }
 
+impl State {
+    fn of(f: &Found) -> State {
+        match f.reading {
+            _ if f.much => State::Much,
+            _ if f.done => State::Done,
+            _ if f.silent => State::Silent,
+            Some((done, all)) => State::Reading(done, all),
+            None => State::Walking(f.dirs),
+        }
+    }
+}
+
 impl Pair {
     fn halt(&mut self) {
         self.walk.token.cancel();
         self.next.take().into_iter().for_each(|w| w.token.cancel());
+    }
+
+    /// The contents are being compared.
+    fn reads(&self) -> bool {
+        self.next.as_ref().is_some_and(|w| w.content)
+    }
+
+    /// Everything is known and nothing is being done about it.
+    fn ready(&self) -> bool {
+        self.state == State::Done && self.next.is_none() && !self.copying
+    }
+
+    /// What copying from `side` would take, once that is known. (An old number stays while the folders
+    /// are walked again.)
+    fn takes(&self, side: usize) -> usize {
+        let known = self.state == State::Done || self.next.is_some();
+        if known { self.counts[side].only + self.counts[side].newer } else { 0 }
     }
 }
 
@@ -83,6 +120,11 @@ pub fn placed(t: &mut Tab, look: Look) {
         (c.plain, c.scroll) = (look, None);
         c.remark(&t.loc);
     }
+}
+
+/// The folder as it was listed, with what a filter hides.
+fn listed(t: &Tab) -> &[Entry] {
+    if t.find.filter.is_empty() { &t.entries } else { &t.find.all }
 }
 
 /// What the column says about `e`.
@@ -117,9 +159,9 @@ impl By {
 pub const ONLY_LIST: &str = "Porovnané složky se zobrazují jen jako seznam.";
 const ENDED: &str = "Porovnávání skončilo.";
 
-/// „Porovnat panely“.
+/// „Porovnat panely“. One pair in a window: in another tab it begins anew there.
 pub fn toggle(app: &mut App) {
-    if app.compare.is_some() { end(app) } else { start(app) }
+    if app.tab().compare.is_some() { end(app) } else { start(app) }
 }
 
 pub fn start(app: &mut App) {
@@ -147,7 +189,7 @@ pub fn start(app: &mut App) {
         (t.view, t.group, t.group_asc, t.cols) = (View::List, GroupKey::None, None, Vec::new());
         (t.scroll, t.scroll_x) = (0.0, 0.0);
     }
-    app.compare = Some(Box::new(Pair { roots, tabs: tabs.map(|k| app.tabs[k].id), at: Default::default(), walk: walk.clone(), next: None, state: State::Walking(0), counts: Default::default() }));
+    app.compare = Some(Box::new(Pair { roots, tabs: tabs.map(|k| app.tabs[k].id), at: Default::default(), walk: walk.clone(), next: None, state: State::Walking(0), counts: Default::default(), copying: false, due: false, said: String::new() }));
     relist(app, &tabs);
     run(app, walk);
 }
@@ -239,15 +281,7 @@ fn arrived(app: &mut App, found: &Arc<Mutex<Found>>) {
     }
     let (done, refused) = {
         let f = found.lock().unwrap_or_else(|e| e.into_inner());
-        p.state = if f.much {
-            State::Much
-        } else if f.done {
-            State::Done
-        } else if f.silent {
-            State::Silent
-        } else {
-            State::Walking(f.dirs)
-        };
+        p.state = State::of(&f);
         if f.done || p.next.is_none() {
             p.counts = [f.counts(LEFT), f.counts(RIGHT)];
         }
@@ -264,7 +298,7 @@ fn arrived(app: &mut App, found: &Arc<Mutex<Found>>) {
     if let Some(w) = p.next.take() {
         p.walk = w;
     }
-    let ids = p.tabs;
+    let (ids, due, read) = (p.tabs, p.due && done, p.walk.content);
     for t in app.tabs.iter_mut().filter(|t| ids.contains(&t.id)) {
         let Some(c) = &mut t.compare else { continue };
         c.found = found.clone();
@@ -276,26 +310,63 @@ fn arrived(app: &mut App, found: &Arc<Mutex<Found>>) {
     panes::each_shown(app, |a| {
         let t = a.tab_mut();
         // The walk may be newer than the list.
-        if done && !t.loading && t.compare.as_ref().is_some_and(|c| c.marks.changed(&t.entries)) {
+        if done && !t.loading && t.compare.as_ref().is_some_and(|c| c.marks.changed(listed(t))) {
             a.reload(None);
         } else if std::mem::take(&mut t.resort_pending) {
             t.resort(folders_first);
         }
     });
     if done && app.tab().compare.is_some() {
-        crate::uia::say(app.hwnd, &text(app));
+        // Not after every rename again.
+        let text = text(app);
+        if let Some(p) = app.compare.as_mut().filter(|p| read || p.said != text) {
+            p.said = text.clone();
+            crate::uia::say(app.hwnd, &text);
+        }
     }
     app.invalidate();
+    if due {
+        again(app);
+    }
 }
 
 /// F5, and after every operation: everything is compared anew. What is shown stays until then.
 pub fn again(app: &mut App) {
     let Some(p) = &mut app.compare else { return };
+    // The end of the copy comes here too, and long reading is not begun anew.
+    p.due = p.copying || p.reads();
+    if !p.due {
+        walk(app, false);
+    }
+}
+
+fn walk(app: &mut App, content: bool) {
+    let Some(p) = &mut app.compare else { return };
     p.halt();
-    let w = Walk::new(p.roots.clone());
+    let w = p.walk.anew(content);
     (p.next, p.state) = (Some(w.clone()), State::Walking(0));
     run(app, w);
     app.invalidate();
+}
+
+/// „Porovnat obsah“: files of one size are read to the end.
+pub fn read(app: &mut App) {
+    match &app.compare {
+        Some(p) if p.ready() => walk(app, true),
+        Some(_) => app.note("Počkejte, až porovnávání skončí."),
+        None => {}
+    }
+}
+
+/// „Zastavit“: what was known before the reading stays.
+fn stop(app: &mut App) {
+    let Some(p) = app.compare.as_mut().filter(|p| p.reads()) else { return };
+    p.next.take().into_iter().for_each(|w| w.token.cancel());
+    p.state = State::of(&p.walk.found());
+    app.invalidate();
+    if app.compare.as_ref().is_some_and(|p| p.due) {
+        again(app);
+    }
 }
 
 /// The drive `root` is about to be removed: nothing here holds it any more.
@@ -327,7 +398,9 @@ pub fn follow(app: &mut App) {
     let (Some(l), Some(r)) = (place(LEFT), place(RIGHT)) else { return end(app) };
     for t in app.tabs.iter_mut() {
         if let Some(c) = t.compare.as_mut().filter(|c| c.changed.0 != t.loaded_at && !t.loading) {
-            c.changed = (t.loaded_at, t.error.is_none() && c.marks.changed(&t.entries));
+            // (`listed`, but the marks are borrowed.)
+            let list = if t.find.filter.is_empty() { &t.entries } else { &t.find.all };
+            c.changed = (t.loaded_at, t.error.is_none() && c.marks.changed(list));
         }
     }
     if !panes::both(app) || panes::other(app).is_none_or(|k| app.tabs[k].compare.is_none()) {
@@ -401,15 +474,73 @@ pub fn pick(app: &mut App) {
     app.invalidate();
 }
 
+/// The button of the pane in use: copies what is missing on the other side or newer here.
+fn send(app: &mut App) {
+    let (Some(p), Some(c)) = (&app.compare, &app.tab().compare) else { return };
+    let side = c.side;
+    if !p.ready() || p.takes(side) == 0 {
+        return;
+    }
+    let plan = p.walk.found().plan(side);
+    let (head, text) = question(side, &plan);
+    crate::win::end_rename(app);
+    if ops::task_dialog(app.hwnd, &head, &text, &[(100, ops::COPY)], windows::core::PCWSTR::null()) == 100 {
+        copy(app, side, plan);
+    }
+}
+
+fn copy(app: &mut App, side: usize, plan: Vec<Diff>) {
+    let Some(p) = &mut app.compare else { return };
+    p.copying = true;
+    let roots = p.roots.clone();
+    copy::start(app, roots, side, plan);
+    app.invalidate();
+}
+
+/// The copy is over; the walk that follows every operation shows what came of it.
+pub(super) fn copied(app: &mut App) {
+    app.compare.iter_mut().for_each(|p| p.copying = false);
+}
+
+/// „Kopírovat doprava 12 chybějících a 3 novější položky (1,2 GB)?“, and what else happens.
+fn question(side: usize, plan: &[Diff]) -> (String, String) {
+    let missing = plan.iter().filter(|d| matches!(d.kind, Kind::Only(_))).count();
+    let newer = plan.len() - missing;
+    let some = |n: usize, few: &str, many: &str| (n > 0).then(|| format!("{} {}", thousands(n), if n < 5 { few } else { many }));
+    let what: Vec<String> = [some(missing, "chybějící", "chybějících"), some(newer, "novější", "novějších")].into_iter().flatten().collect();
+    // The noun goes with the number next to it.
+    let items = match if newer > 0 { newer } else { missing } {
+        1 => "položku",
+        2..=4 => "položky",
+        _ => "položek",
+    };
+    let size = fsys::format_size(plan.iter().map(|d| d.size).sum());
+    let head = format!("Kopírovat {} {} {items} ({size})?", if side == LEFT { "doprava" } else { "doleva" }, what.join(" a "));
+    let old = match newer {
+        0 => None,
+        1 => Some("Starší verze se přesune do koše.".to_string()),
+        _ => Some("Starší verze se přesunou do koše.".to_string()),
+    };
+    let cloud = match plan.iter().map(|d| d.online).sum::<usize>() {
+        0 => None,
+        1 => Some("1 soubor se nejdřív stáhne z cloudu.".to_string()),
+        n @ 2..=4 => Some(format!("{n} soubory se nejdřív stáhnou z cloudu.")),
+        n => Some(format!("{} souborů se nejdřív stáhne z cloudu.", thousands(n))),
+    };
+    (head, old.into_iter().chain(cloud).collect::<Vec<_>>().join(" "))
+}
+
 /// The menu of the bar.
 fn menu(app: &mut App) {
-    use crate::shell::{C_COMPARE, C_COMPARE_PICK, run_command};
+    use crate::shell::{C_COMPARE, C_COMPARE_CONTENT, C_COMPARE_PICK, run_command};
     use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu};
     let Some(r) = app.scope_rects.borrow().last().copied() else { return };
+    let ready = app.compare.as_ref().is_some_and(|p| p.ready());
     let pt = crate::win::to_screen(app, r.x, r.b() + 4.0);
     let cmd = unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         append(m, C_COMPARE_PICK, "Vybrat rozdíly", false, true);
+        append(m, C_COMPARE_CONTENT, "Porovnat obsah", false, ready);
         sep(m);
         append(m, C_COMPARE, "Ukončit porovnání\tShift+F2", false, true);
         let cmd = track(app, m, pt);
@@ -428,6 +559,7 @@ fn texts(app: &App) -> Vec<String> {
         State::Stopped => vec!["Zastaveno, F5 porovná znovu".into()],
         State::Silent => vec!["Jednotka neodpovídá.".into()],
         State::Walking(n) => vec![format!("Porovnává se… {}", folders(n)), "Porovnává se…".into()],
+        State::Reading(done, all) => vec![format!("Porovnává se obsah: {}", amount(done, all)), "Porovnává se obsah…".into()],
         State::Much => vec!["Rozdílů je příliš mnoho. Porovnejte jednotlivé podsložky.".into(), "Rozdílů je příliš mnoho.".into()],
         State::Done => {
             let all = summary(&p.counts[c.side], app.prefs.show_hidden);
@@ -443,6 +575,17 @@ fn texts(app: &App) -> Vec<String> {
 /// The whole of it: for tooltips and screen readers.
 pub fn text(app: &App) -> String {
     texts(app).into_iter().next().unwrap_or_default()
+}
+
+/// „2,1 z 8,4 GB“
+fn amount(done: u64, all: u64) -> String {
+    let (unit, by) = match all {
+        ..0x10_0000 => ("kB", 10),
+        ..0x4000_0000 => ("MB", 20),
+        _ => ("GB", 30),
+    };
+    let of = |n: u64| fsys::decimal(format!("{:.1}", n as f64 / (1u64 << by) as f64));
+    format!("{} z {} {unit}", of(done), of(all))
 }
 
 fn folders(n: usize) -> String {
@@ -473,9 +616,21 @@ fn summary(c: &Counts, shows_hidden: bool) -> String {
     first + &s[s.chars().next().map_or(0, char::len_utf8)..]
 }
 
+/// How the button reads in full and where there is little room, and whether it does something now.
+fn button(app: &App) -> Option<([String; 2], bool)> {
+    let (p, side) = (app.compare.as_ref()?, app.tab().compare.as_ref()?.side);
+    if p.reads() {
+        return Some((["Zastavit".into(), "Zastavit".into()], true));
+    }
+    let n = p.takes(side);
+    let count = if n > 0 { format!(" ({})", thousands(n)) } else { String::new() };
+    let way = if side == LEFT { ["Kopírovat doprava", "Doprava"] } else { ["Kopírovat doleva", "Doleva"] };
+    Some((way.map(|s| format!("{s}{count}")), n > 0 && p.ready()))
+}
+
 /// The buttons: how they read, whether they do something now. The last one is the menu.
-pub fn labels(_app: &App) -> Vec<(String, bool)> {
-    vec![(MORE.into(), true)]
+pub fn labels(app: &App) -> Vec<(String, bool)> {
+    button(app).map(|([s, _], on)| (s, on)).into_iter().chain([(MORE.into(), true)]).collect()
 }
 
 const MORE: &str = "Další možnosti porovnání";
@@ -485,50 +640,103 @@ pub fn tip(app: &App, k: usize) -> Option<String> {
     Some(if name == MORE { name } else { format!("{name}\n{}", text(app)) })
 }
 
-pub fn click(app: &mut App, _k: usize) {
-    menu(app);
+pub fn click(app: &mut App, k: usize) {
+    match k {
+        0 if app.compare.as_ref().is_some_and(|p| p.reads()) => stop(app),
+        0 => send(app),
+        _ => menu(app),
+    }
+}
+
+/// The signs stand under one another, and so do the words, also where there is no sign.
+const SIGN: f32 = 16.0;
+
+/// How wide a row's mark is.
+pub fn width(t: &Tab, e: &Entry, measure: impl Fn(&str, Font) -> f32) -> f32 {
+    let s = mark(t, e).text();
+    SIGN + measure(s.split_once(' ').map_or(&*s, |s| s.1), Font::Body)
 }
 
 /// A row's mark; `quiet` is the ink of what is the same.
 pub fn cell(app: &App, c: &mut Canvas, e: &Entry, r: Rect, ink: Color, quiet: Color) {
     let m = mark(app.tab(), e);
     let r = r.inset(8.0, 0.0);
-    let mut s = m.text();
+    let (at, room) = (Rect::new(r.x, r.y, SIGN, r.h), Rect::new(r.x + SIGN, r.y, r.w - SIGN, r.h));
+    let s = m.text();
+    let (sign, word) = s.split_once(' ').unwrap_or(("", &s));
+    let mut word = word.to_string();
     if let Mark::Inside(n) = m
-        && c.measure(&s, Font::Body) > r.w
+        && c.measure(&word, Font::Body) > room.w
     {
-        s = format!("≠ uvnitř {}", thousands(n));
+        word = format!("uvnitř {}", thousands(n));
     }
-    c.text(&s, r, Font::Body, if m == Mark::Same { quiet } else { ink }, Align::Start);
+    let ink = if m == Mark::Same { quiet } else { ink };
+    c.text(sign, at, Font::Body, ink, Align::Start);
+    c.text(&word, room, Font::Body, ink, Align::Start);
 }
 
 /// Where the parts of the bar are.
 #[derive(Default, Debug, PartialEq)]
 struct Laid {
+    button: Rect,
+    /// It has its short name.
+    short: bool,
     more: Rect,
     /// Which wording fits, and where.
     text: Option<(usize, Rect)>,
 }
 
-fn lay(bar: Rect, texts: &[f32]) -> Laid {
-    const EDGE: f32 = 16.0;
-    let more = Rect::new(bar.x + EDGE, bar.cy() - 12.0, 32.0, 24.0);
-    let room = Rect::new(more.r() + EDGE, bar.y, bar.r() - more.r() - 2.0 * EDGE, bar.h);
-    Laid { more, text: texts.iter().position(|w| w + 1.0 <= room.w).map(|k| (k, room)) }
+/// `button`: how wide its long and its short name are; `on`: it can be pressed. The text goes first
+/// where there is no room for both, but beside a button that does nothing now it says why, so that
+/// one gets shorter first.
+fn lay(bar: Rect, button: [f32; 2], texts: &[f32], on: bool) -> Laid {
+    const MORE: f32 = 32.0;
+    let bare = |k: usize| 16.0 + button[k] + 24.0 + 8.0 + MORE + 16.0;
+    let with = |k: usize| texts.iter().position(|w| bare(k) + 16.0 + w + 1.0 <= bar.w).map(|i| (k, Some(i)));
+    let alone = || Some(((bare(0) > bar.w) as usize, None));
+    let (k, text) = with(0).or_else(|| if on { alone() } else { with(1).or_else(alone) }).unwrap_or_default();
+    let (edge, gap, pad) = if bare(k) <= bar.w { (16.0, 8.0, 24.0) } else { (8.0, 6.0, 12.0) };
+    let (y, h) = (bar.cy() - 12.0, 24.0);
+    let button = Rect::new(bar.x + edge, y, (button[k] + pad).min(bar.w - 2.0 * edge - gap - MORE), h);
+    let more = Rect::new(button.r() + gap, y, MORE, h);
+    let room = Rect::new(more.r() + edge, bar.y, bar.r() - more.r() - 2.0 * edge, bar.h);
+    Laid { button, short: k == 1, more, text: text.map(|i| (i, room)) }
 }
 
 pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
+    let Some((names, on)) = button(app) else { return };
     let texts = texts(app);
-    let l = lay(bar, &texts.iter().map(|s| c.measure(s, Font::Caption)).collect::<Vec<_>>());
-    let h = Hit::Scope(0);
+    let l = lay(bar, [0, 1].map(|k| c.measure(&names[k], Font::Small)), &texts.iter().map(|s| c.measure(s, Font::Caption)).collect::<Vec<_>>(), on);
+    crate::placebar::draw_button(app, c, t, Hit::Scope(0), l.button, &names[l.short as usize], on);
+    let h = Hit::Scope(1);
     crate::placebar::draw_button(app, c, t, h, l.more, "", true);
     let ink = if app.hover == h && t.mode == Mode::HighContrast { t.on_accent } else { t.ink };
     c.icon(crate::phosphor::Ico::DotsThree, crate::phosphor::Weight::Bold, l.more, 16.0, ink);
     if let Some((k, r)) = l.text {
         c.text(&texts[k], r, Font::Caption, t.ink3, Align::End);
     }
-    *app.scope_rects.borrow_mut() = vec![l.more];
+    *app.scope_rects.borrow_mut() = vec![l.button, l.more];
     c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
+}
+
+/// `--render --compare done|walk|read|hang|much`: the two panes compared, in this state.
+pub fn demo(app: &mut App, stage: &str) {
+    start(app);
+    let Some(p) = &mut app.compare else { return };
+    match stage {
+        "walk" => p.state = State::Walking(1240),
+        "read" => (p.next, p.state) = (Some(p.walk.anew(true)), State::Reading(2_254_857_830, 9_019_431_321)),
+        "hang" => p.state = State::Silent,
+        "much" => p.state = State::Much,
+        _ => {}
+    }
+}
+
+/// What a pane shows, for the dev step `compare?`.
+pub fn dev(app: &App) -> String {
+    let buttons: Vec<String> = labels(app).iter().map(|b| format!("[{}{}]", b.0, if b.1 { "" } else { " –" })).collect();
+    let rows: Vec<String> = app.tab().entries.iter().take(12).map(|e| format!("{}: {}", e.name, mark(app.tab(), e).text())).collect();
+    format!("compare {} | {} {} | {} | note {:?}\n", app.tab().loc.title(), buttons.join(" "), text(app), rows.join(" ; "), app.status_note.as_ref().map(|n| n.text.clone()))
 }
 
 #[cfg(test)]

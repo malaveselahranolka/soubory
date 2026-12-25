@@ -7,13 +7,16 @@ use crate::compare::{LEFT, RIGHT};
 use crate::shell::long_form;
 use std::collections::BTreeMap;
 
-/// Takes what the test has put into the bin out of it again.
-struct Own(Trees);
+/// Takes what the test has put into the bin out of it again. One at a time: with eight deletions into
+/// the bin at once in one process Windows' shell itself crashed now and then.
+struct Own(Trees, #[expect(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+pub static ONE: Mutex<()> = Mutex::new(());
 
 impl Own {
     fn new(tag: &str) -> Own {
         let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
-        Own(Trees::new(&format!("copy-{tag}")))
+        Own(Trees::new(&format!("copy-{tag}")), ONE.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn p(&self, side: usize, rel: &str) -> PathBuf {

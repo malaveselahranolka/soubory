@@ -98,6 +98,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Dva panely", "Ctrl+Shift+D", Act::Own(cmd::SPLIT)),
     (COMPARE, "Shift+F2", Act::F(crate::compare::start)),
     ("Vybrat rozdíly", "", Act::Own(cmd::COMPARE_PICK)),
+    ("Porovnat obsah", "", Act::Own(cmd::COMPARE_CONTENT)),
     (END_COMPARING, "Shift+F2", Act::Own(cmd::COMPARE)),
     ("Celá obrazovka", "F11", Act::F(crate::win::toggle_full)),
     ("Hledat", "Ctrl+F", Act::F(crate::win::focus_search)),
@@ -134,8 +135,8 @@ fn offered(app: &App, name: &str, act: &Act) -> bool {
         Act::Own(cmd::SPLIT) => app.pick.is_none(),
         Act::Own(cmd::PANE_COPY | cmd::PANE_MOVE) => app.pick.is_none() && crate::panes::other(app).is_some(),
         _ if name == UNSHELVE => app.tab().loc == Loc::Shelf,
-        _ if name == COMPARE => app.pick.is_none() && app.compare.is_none(),
-        Act::Own(cmd::COMPARE | cmd::COMPARE_PICK) => app.compare.is_some(),
+        _ if name == COMPARE => app.pick.is_none() && app.tab().compare.is_none(),
+        Act::Own(cmd::COMPARE | cmd::COMPARE_PICK | cmd::COMPARE_CONTENT) => app.tab().compare.is_some(),
         _ => app.pick.is_none() || name != USAGE && !name.contains("poličk"),
     }
 }

@@ -120,6 +120,7 @@ pub(crate) const C_PROGRESS: u32 = OWN + 171;
 pub(crate) const C_COMPARE: u32 = OWN + 195;
 const C_COMPARE_FOLDERS: u32 = OWN + 196;
 pub(crate) const C_COMPARE_PICK: u32 = OWN + 197;
+pub(crate) const C_COMPARE_CONTENT: u32 = OWN + 198;
 const C_SHELVE: u32 = OWN + 200;
 const C_UNSHELVE: u32 = OWN + 201;
 const C_SHELF_COPY: u32 = OWN + 202;

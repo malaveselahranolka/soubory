@@ -445,6 +445,44 @@ try {
       Check 'a failure is announced' ([bool]([Ev]::Said -like '*přehrát neumí*'))
     }
   } finally { Remove-Item -Recurse -Force $d; $d = $all }
+  # 16. Two compared panes: the bar of each says what was found and its buttons can be pressed, a row says its mark with
+  # the side, the end of the walk is announced once. The copy asks first.
+  $all = $d; $base = Join-Path $env:TEMP "fm-uiacmp-$PID"; $d = "$base\vlevo"
+  New-Item -ItemType Directory "$d\spolu", "$base\vpravo\spolu" | Out-Null
+  try {
+    $when = (Get-Date).AddDays(-5)
+    foreach ($f in 'vlevo\spolu\x.txt', 'vpravo\spolu\x.txt', 'vlevo\spolu\navic.txt', 'vlevo\a.txt', 'vlevo\b.txt', 'vpravo\b.txt', 'vpravo\c.txt') {
+      [IO.File]::WriteAllText("$base\$f", 'text'); [IO.File]::SetLastWriteTime("$base\$f", $when)
+    }
+    [IO.File]::SetLastWriteTime("$base\vpravo\b.txt", $when.AddHours(1))
+    $env:FM_DEV_DIALOGS = '1'
+    Other @('--dev-keys', "size:1200:700,wait:300,edit:ctrl+shift+d,wait:500,go:$base\vpravo,wait:6000,shift+f2,wait:60000") {
+      param($r)
+      [Ev]::Said.Clear()
+      [System.Windows.Automation.Automation]::AddAutomationEventHandler([System.Windows.Automation.AutomationElement]::NotificationEvent, $r, [System.Windows.Automation.TreeScope]::Subtree, [Delegate]::CreateDelegate([System.Windows.Automation.AutomationEventHandler], [Ev].GetMethod('OnSaid')))
+      function Until($f) { for ($i = 0; $i -lt 300; $i++) { $v = & $f; if ($v) { return $v }; Start-Sleep -Milliseconds 100 }; $null }
+      $bars = { @(Kids $r | Where-Object { $_.Current.Name -like 'Porovnání: *' -and $_.Current.Name -notlike '*se…*' }) }
+      $two = @(Until { $b = @(& $bars); if ($b.Count -eq 2) { $b } })
+      "  comparison: " + (($two | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)' [$((Kids $_ | ForEach-Object { $_.Current.Name }) -join ', ')]" }) -join ' | ')
+      Check 'both bars say what was found' ($two.Count -eq 2 -and $two[0].Current.Name -eq 'Porovnání: Jen tady 2' -and $two[1].Current.Name -eq 'Porovnání: Jen tady 1, novější 1')
+      $copy = @(Kids $two[0])[0]; $more = @(Kids $two[0])[1]
+      Check 'copy button' ($copy.Current.Name -eq 'Kopírovat doprava (2)' -and $copy.Current.IsEnabled -and $more.Current.Name -eq 'Další možnosti porovnání')
+      $help = { param($side, $name) $l = Kids $r | Where-Object { $_.Current.Name -like "$side panel: *" } | Select-Object -First 1; (Kids $l | Where-Object { $_.Current.Name -eq $name }).Current.HelpText }
+      "  rows: '$(& $help 'Levý' 'a.txt')', '$(& $help 'Levý' 'b.txt')', '$(& $help 'Pravý' 'b.txt')', '$(& $help 'Levý' 'spolu')'"
+      Check 'rows say their marks' ((& $help 'Levý' 'a.txt') -like '*jen vlevo*' -and (& $help 'Levý' 'b.txt') -like '*starší než vpravo*' -and (& $help 'Pravý' 'b.txt') -like '*novější než vlevo*' -and (& $help 'Levý' 'spolu') -like '*uvnitř 1 rozdíl*')
+      "  said: $([Ev]::Said -join ' | ')"
+      Check 'the end is announced once' (@([Ev]::Said | Where-Object { $_ -like 'Jen tady*' }).Count -eq 1)
+      $copy.GetCurrentPattern($Inv).Invoke()
+      $ask = $A::FromHandle([Acc]::Window($r.Current.ProcessId, '#32770')); Start-Sleep -Milliseconds 500
+      $all16 = @($ask.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition))
+      "  question: " + (($all16 | ForEach-Object { "'$($_.Current.Name)'" }) -join ', ')
+      Check 'it asks first' ([bool]($all16 | Where-Object { $_.Current.Name -like 'Kopírovat doprava 2 chybějící položky (*' }) -and -not (Test-Path "$base\vpravo\a.txt"))
+      ($all16 | Where-Object { $_.Current.ControlType -eq $CT::Button -and $_.Current.Name -eq 'Kopírovat' }).GetCurrentPattern($Inv).Invoke()
+      $null = Until { $b = @(& $bars); $b.Count -eq 2 -and @(Kids $b[0])[0].Current.Name -eq 'Kopírovat doprava' }
+      $copy = @(Kids @(& $bars)[0])[0]
+      Check 'copied, nothing more to copy' ((Test-Path "$base\vpravo\a.txt") -and (Test-Path "$base\vpravo\spolu\navic.txt") -and -not $copy.Current.IsEnabled -and (& $help 'Levý' 'a.txt') -like '*stejné*')
+    }
+  } finally { $env:FM_DEV_DIALOGS = $null; Remove-Item -Recurse -Force $base; $d = $all }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
