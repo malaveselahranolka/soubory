@@ -900,7 +900,7 @@ pub fn changed(r: &crate::shell::ops::Report) {
     TOTALS.lock().unwrap().retain(|p, _| !new.iter().any(|d| under(d, Path::new(p))));
     dirs.extend(new.into_iter().map(|d| (d.to_path_buf(), now)));
     // Which files inside a merged folder were replaced nobody says: measured anew.
-    if r.replaced > 0 || r.unsure {
+    if !r.replaced.is_empty() || r.unsure {
         TREES.lock().unwrap().retain(|t| !r.made.iter().any(|p| under(p, &t.0)));
     }
 }

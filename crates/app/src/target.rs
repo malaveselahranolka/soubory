@@ -189,7 +189,8 @@ fn found(p: PathBuf, select: bool) -> Target {
     open_path(p, select || file)
 }
 
-/// `s` as an existing file-system path (relative to `cwd`, a `file:` URL, a bare drive).
+/// `s` as an existing file-system path (relative to `cwd`, a `file:` URL, a bare drive), by its real
+/// name: whatever goes by path (tags, the shelf, what an operation reports) knows no short ones.
 pub fn existing(s: &str, cwd: &Path) -> Option<PathBuf> {
     // `\\server` alone: std sees no prefix and would put it on the cwd's drive (the shell's).
     let b = s.as_bytes();
@@ -206,7 +207,7 @@ pub fn existing(s: &str, cwd: &Path) -> Option<PathBuf> {
     };
     // `..` resolved; `C:/x\` and `C:\x\` are the folder `C:\x`; a root keeps its backslash.
     let p: PathBuf = std::path::absolute(&p).unwrap_or(p).components().collect();
-    (p.is_dir() || p.is_file()).then_some(p)
+    (p.is_dir() || p.is_file()).then(|| crate::shell::long_form(&p))
 }
 
 /// A file-system item: the folder itself, or its parent with it selected.

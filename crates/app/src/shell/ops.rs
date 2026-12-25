@@ -3,7 +3,7 @@
 //! undo, tags and messages work only from that record, never from guesses about paths.
 use super::*;
 use crate::progress;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -83,7 +83,7 @@ pub struct Report {
     pub facts: Vec<Fact>,
     pub failed: Vec<Failed>,
     /// Files that took the place of others; those are gone for good.
-    pub replaced: usize,
+    pub replaced: Vec<PathBuf>,
     /// Deleted for good.
     pub nuked: Vec<PathBuf>,
     pub skipped: usize,
@@ -116,7 +116,7 @@ impl Report {
     fn add(&mut self, r: Report) {
         let covered: Vec<PathBuf> = self.facts.iter().filter_map(|f| if let Fact::Created(p) = f { Some(p.clone()) } else { None }).collect();
         self.facts.extend(r.facts.into_iter().filter(|f| !matches!(f, Fact::Created(p) if covered.iter().any(|c| p != c && p.starts_with(c)))));
-        self.replaced += r.replaced;
+        self.replaced.extend(r.replaced);
         self.nuked.extend(r.nuked);
         self.skipped += r.skipped;
         self.cancelled |= r.cancelled;
@@ -135,8 +135,8 @@ impl Report {
         let (now, torn) = std::mem::take(&mut self.torn).into_iter().partition(|p| there(p));
         self.torn = torn;
         let now: Vec<PathBuf> = now;
-        self.replaced += now.len();
         self.facts.retain(|f| !matches!(f, Fact::Created(p) if now.iter().any(|n| same(n, p))));
+        self.replaced.extend(now);
         self.half.retain(|(p, was)| stamp(p).as_ref() == Some(was));
     }
 }
@@ -201,9 +201,11 @@ struct Sink {
     /// Source as the engine writes it -> its real path, target, what the target was, folder.
     open: RefCell<HashMap<PathBuf, (PathBuf, Option<PathBuf>, Option<u32>, bool)>>,
     events: RefCell<Vec<Event>>,
-    /// Files in the way of a copy or a move that is not finished: what they were like, and the
-    /// source. By the place, one source may go to two.
-    replacing: RefCell<HashMap<PathBuf, (Option<Stamp>, PathBuf)>>,
+    /// Files in the way of a copy or a move that is not finished: what they were like, the source,
+    /// and whether it failed (and was not cancelled). By the place, one source may go to two.
+    replacing: RefCell<HashMap<PathBuf, (Option<Stamp>, PathBuf, bool)>>,
+    /// The engine's count of its work, before the item it is at and now.
+    work: Cell<(u32, u32)>,
     /// Items the engine said it would recycle.
     to_bin: RefCell<HashSet<String>>,
     /// Items it was not let to delete for good.
@@ -238,8 +240,9 @@ impl Sink {
         let before = want.as_ref().filter(|w| !same(w, &src)).and_then(|w| attrs(w));
         let dir = is_dir(&src);
         if let Some(w) = want.as_ref().filter(|_| before.is_some() && !dir) {
-            self.replacing.borrow_mut().entry(w.clone()).or_insert_with(|| (stamp(w), src.clone()));
+            self.replacing.borrow_mut().entry(w.clone()).or_insert_with(|| (stamp(w), src.clone(), false));
         }
+        self.work.set((self.work.get().1, self.work.get().1));
         self.open.borrow_mut().insert(raw, (src, want, before, dir));
     }
 
@@ -247,12 +250,14 @@ impl Sink {
         let Some(raw) = fs_path(i) else { return };
         let (src, want, before, dir) = self.open.borrow().get(&raw).cloned().unwrap_or((raw, None, None, false));
         // One asked about later: the next Pre… says what it is like then. One that is skipped may have
-        // lost the old file (after an error), but what is in it is no matter of ours: whoever has it
-        // open wrote on while the question stood.
-        if let Some(w) = want.as_ref().filter(|_| hr.is_ok()) {
+        // lost the old file (after an error). What is in it is a matter of ours only when the engine
+        // did some work on it: otherwise whoever has it open wrote on while the question stood.
+        if let Some(w) = &want {
             let mut replacing = self.replacing.borrow_mut();
             match replacing.get_mut(w) {
-                Some(r) if hr.0 == IGNORED => r.0 = None,
+                Some(r) if hr.is_err() => r.2 = !is_cancel(hr.0),
+                Some(r) if hr.0 == IGNORED && self.work.get().0 == self.work.get().1 => r.0 = None,
+                Some(_) if hr.0 == IGNORED => {}
                 _ => drop(replacing.remove(w)),
             }
         }
@@ -333,7 +338,8 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         self.events.borrow_mut().push(Event { src, want: None, before: None, to, dir: true, hr: hr.0 });
         Ok(())
     }
-    fn UpdateProgress(&self, _total: u32, _done: u32) -> Result<()> {
+    fn UpdateProgress(&self, _total: u32, done: u32) -> Result<()> {
+        self.work.set((self.work.get().0, done));
         Ok(())
     }
     fn ResetTimer(&self) -> Result<()> {
@@ -439,7 +445,7 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
                         }
                     }
                     Some(_) => {
-                        r.replaced += 1;
+                        r.replaced.push(to.clone());
                         if kind != Kind::Copy {
                             r.facts.push(Fact::Moved(e.src.clone(), to));
                         }
@@ -618,7 +624,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             if queued.is_empty() {
                 return Ok((Vec::new(), false));
             }
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);
@@ -643,15 +649,15 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
 }
 
 /// Which files that were to be replaced (what they were like, and the source) are gone or half written.
-fn left_over(r: &mut Report, replacing: HashMap<PathBuf, (Option<Stamp>, PathBuf)>) {
-    for (p, (was, src)) in replacing {
+fn left_over(r: &mut Report, replacing: HashMap<PathBuf, (Option<Stamp>, PathBuf, bool)>) {
+    for (p, (was, src, failed)) in replacing {
         match stamp(&p) {
             // (Not when the whole place is gone, a stick that was taken out.)
             None if !there(&p) && p.parent().is_some_and(there) => r.torn.push(p),
             // The whole new file has the time of its source; a stick knows it to two seconds. (The engine
             // gives the file its new size before it writes. With another one after a cancel the question
-            // was still open, and whoever has the file open wrote to it.)
-            Some(now) if was.is_some_and(|w| w != now) && stamp(&src).is_none_or(|s| if s.0 == now.0 { s.1.abs_diff(now.1) > 20_000_000 } else { !r.cancelled }) => r.half.push((p, now)),
+            // was still open, and whoever has the file open wrote to it, unless this file failed.)
+            Some(now) if was.is_some_and(|w| w != now) && stamp(&src).is_none_or(|s| if s.0 == now.0 { s.1.abs_diff(now.1) > 20_000_000 } else { failed || !r.cancelled }) => r.half.push((p, now)),
             _ => {}
         }
     }

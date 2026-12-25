@@ -75,7 +75,7 @@ fn distinct(paths: &[PathBuf], dir: &Path, moving: bool) -> Vec<Item> {
     paths.retain(|p| own.contains_key(&***p) || !crate::undo::deleted(p) || ops::there(p));
     if moving {
         // Inside a folder that goes too: it goes with it.
-        paths.retain(|p| !p.ancestors().skip(1).any(|a| goes.contains(&ops::key(a))));
+        paths.retain(|p| !inside(p, &goes));
     }
     let keeps: Vec<bool> = paths.iter().map(|p| used.insert(low(p))).collect();
     let plain = |p: &PathBuf| Item { name: own.get(&**p).cloned(), ..Item::into(p, dir) };
@@ -92,6 +92,11 @@ fn distinct(paths: &[PathBuf], dir: &Path, moving: bool) -> Vec<Item> {
     // What Windows has to ask about goes last: "keep both" then picks a name none of the others needs.
     items.sort_by_key(|i| there.contains(&i.name.as_ref().map_or_else(|| low(&i.src), |n| ops::key(Path::new(n)))));
     items
+}
+
+/// Whether `p` lies in one of `folders` (`ops::key`), however deep.
+fn inside(p: &Path, folders: &HashSet<String>) -> bool {
+    p.ancestors().skip(1).any(|a| folders.contains(&ops::key(a)))
 }
 
 /// `name`, that of the item `p`, with `more` behind it, free among `taken`, which gets it:
@@ -176,7 +181,11 @@ pub fn sure(app: &mut App, paths: &[PathBuf]) -> bool {
 }
 
 /// Moves `paths` to the Recycle Bin, or deletes them for good.
-pub fn discard(owner: HWND, paths: Vec<PathBuf>, permanent: bool, after: After) {
+pub fn discard(owner: HWND, mut paths: Vec<PathBuf>, permanent: bool, after: After) {
+    // Inside a folder that goes too: it goes with it. Asked for it alone the engine finds its folder
+    // on the way out, and offers to delete the item for good.
+    let goes: HashSet<String> = paths.iter().map(|p| ops::key(p)).collect();
+    paths.retain(|p| !inside(p, &goes));
     let label = if permanent { what("trvalé odstranění", &paths) } else { what("přesun do koše", &paths) };
     let kind = if permanent { Kind::Delete } else { Kind::Recycle };
     let plan = Plan { kind: Some(kind), sources: paths.clone(), target: None };

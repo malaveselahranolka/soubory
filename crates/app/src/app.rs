@@ -925,6 +925,9 @@ impl App {
         if let Some(p) = self.tab().loc.folder() {
             fsys::retry(p);
         }
+        if self.tab().loc.lists_paths() {
+            self.tab().entries.iter().filter_map(|e| e.full.as_ref()).for_each(|p| fsys::retry(p));
+        }
         crate::usage::ask_again(self);
         fsys::recheck_names();
         crate::views::refresh_columns(self);

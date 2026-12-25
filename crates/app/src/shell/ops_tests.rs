@@ -97,7 +97,7 @@ fn keep_both_records_the_new_name() {
     d.w("dst/a.txt", "old");
     d.w("dst/X/old.txt", "old");
     let r = go(Kind::Move, &into(&d, &["src/a.txt", "src/c.txt", "src/X"], "dst"), KEEP);
-    assert_eq!(r.replaced, 0);
+    assert_eq!(r.replaced.len(), 0);
     assert_eq!(r.facts.len(), 3);
     for f in &r.facts {
         let Fact::Moved(a, b) = f else { panic!("{f:?}") };
@@ -118,7 +118,7 @@ fn a_merge_records_each_item_and_a_replaced_copy_is_not_called_new() {
         d.w(f, "old");
     }
     let r = go(Kind::Copy, &into(&d, &["src/X", "src/a.txt"], "dst"), REPLACE);
-    assert_eq!(r.replaced, 2);
+    assert_eq!(r.replaced.len(), 2);
     let mut made = r.facts.clone();
     made.sort_by_key(|f| format!("{f:?}"));
     // sub2 is new as a whole, its items are not listed again.
@@ -129,7 +129,7 @@ fn a_merge_records_each_item_and_a_replaced_copy_is_not_called_new() {
     }
     std::fs::remove_dir_all(d.p("dst/X/sub2")).unwrap();
     let r = go(Kind::Move, &into(&d, &["src/X"], "dst"), REPLACE);
-    assert_eq!(r.replaced, 1);
+    assert_eq!(r.replaced.len(), 1);
     assert!(!d.p("src/X").exists());
     assert_eq!(r.facts.iter().filter(|f| matches!(f, Fact::Moved(..))).count(), 4);
     assert_eq!(r.facts[4..], [Fact::DirGone(d.p("src/X/sub")), Fact::DirGone(d.p("src/X"))]);
@@ -173,7 +173,7 @@ fn rename_new_folder_and_long_paths() {
     let d = Dir::new("ren");
     let a = d.w("a.txt", "x");
     let r = go(Kind::Rename, &[Item { src: a.clone(), name: Some("A.TXT".into()), dir: None }], 0);
-    assert_eq!((r.replaced, r.facts.len()), (0, 1));
+    assert_eq!((r.replaced.len(), r.facts.len()), (0, 1));
     let r = go(Kind::NewDir, &[Item::new(d.p("nová"))], 0);
     assert_eq!(r.facts, [Fact::NewDir(d.p("nová"))]);
     let mut deep = d.p("L");
@@ -333,7 +333,7 @@ fn a_replacement_that_fails_names_what_is_missing_now() {
         let lock = end_locked(&from);
         let mut r = run(HWND::default(), kind, into(&d, &[src], "dst"));
         assert!(!there(&to) && !r.cancelled && r.failed.len() == 1, "{r:?}");
-        assert_eq!((&r.torn, r.replaced, r.facts.len()), (&vec![to.clone()], 0, 0));
+        assert_eq!((&r.torn, r.replaced.len(), r.facts.len()), (&vec![to.clone()], 0, 0));
         let failed = std::mem::take(&mut r.failed);
         let (_, text) = failure_text(kind, &failed, 1, "", &r);
         assert_eq!(text, "Používá ji jiný program. Původní soubor v cíli chybí.");
@@ -344,7 +344,7 @@ fn a_replacement_that_fails_names_what_is_missing_now() {
         r.refilled();
         assert!(left.is_empty() && there(&to), "{left:?}");
         // As after a replacement that went well at once: the new file is not one to take back.
-        assert_eq!((&r.torn[..], r.replaced, &r.facts[..]), (&[][..], 1, &[][..]));
+        assert_eq!((&r.torn[..], &r.replaced[..], &r.facts[..]), (&[][..], &[to][..], &[][..]));
     }
 }
 
@@ -372,7 +372,7 @@ fn a_replacement_that_fails_names_what_is_not_whole() {
     drop((lock, held, read_only));
     let left = pass_or_nuke(HWND::default(), Kind::Copy, &again(Kind::Copy, &failed), Ask::Conflicts, false, &mut r);
     r.refilled();
-    assert_eq!((left.len(), r.half.len(), r.replaced), (0, 0, 1));
+    assert_eq!((left.len(), r.half.len(), r.replaced.len()), (0, 0, 1));
     assert_eq!(std::fs::metadata(&to).unwrap().len(), 64 << 20);
 }
 
@@ -414,19 +414,22 @@ fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_wri
     let from = d.w("src/a.log", "new");
     let to = d.p("dst/a.log");
     let shell = |p: &Path| Items::default().get(p).unwrap();
+    let work = std::cell::Cell::new(5);
     let ended = |answer: i32, writes: &str, cancelled: bool| {
         d.w("dst/a.log", "old one");
-        let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), replacing: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false });
+        let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false });
         let says = sink.to_interface::<IFileOperationProgressSink>();
         let (i, dir) = (shell(&from), shell(&d.p("dst")));
         let pre = || unsafe { says.PreCopyItem(0, &i, &dir, PCWSTR::null()) }.unwrap();
         let post = |hr| unsafe { says.PostCopyItem(0, &i, &dir, PCWSTR::null(), HRESULT(hr), None) }.unwrap();
+        unsafe { says.UpdateProgress(100, 5) }.unwrap();
         pre();
         post(PENDING);
         if answer != PENDING {
             pre();
         }
         std::fs::write(&to, writes).unwrap();
+        unsafe { says.UpdateProgress(100, work.get()) }.unwrap();
         if answer != PENDING {
             post(answer);
         }
@@ -447,6 +450,11 @@ fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_wri
     assert_eq!(ended(CANCEL, "ne\0", true), (0, 1));
     assert_eq!(ended(E_FAIL.0, "ne\0", false), (0, 1));
     assert_eq!(ended(E_FAIL.0, "", false), (0, 1));
+    // It failed, and the user cancelled at a later file.
+    assert_eq!(ended(E_FAIL.0, "", true), (0, 1));
+    // Skipped in the window about an error: the engine had worked on it.
+    work.set(7);
+    assert_eq!(ended(IGNORED, "ne\0", false), (0, 1));
 }
 
 /// `p` opened as another program has it: what it lets others do meanwhile.

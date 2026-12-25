@@ -211,6 +211,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
         }
     }
     let owner = app.as_ref().map_or(here, |a| a.hwnd);
+    crate::shelf::lost(&d.report);
     (d.after)(app.as_deref_mut(), &d.report);
     // After it: what was moved from the shelf is off it by now and does not go along.
     crate::shelf::follow(app.as_deref_mut(), &d.report, back);
@@ -253,7 +254,7 @@ fn goes_to_bin(was: &Path) -> bool {
 /// What of an operation no undo brings back.
 fn lost(r: &Report) -> Option<String> {
     let mut v = Vec::new();
-    if r.replaced > 0 {
+    if !r.replaced.is_empty() {
         v.push("nahrazené soubory vrátit nejde");
     }
     if !r.torn.is_empty() {

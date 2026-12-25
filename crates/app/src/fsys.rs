@@ -255,7 +255,14 @@ enum Seen {
 /// stay online-only).
 fn see(p: &Path) -> Seen {
     if hung(p) {
-        return Seen::Silent;
+        let mut owed = OWED.lock().unwrap();
+        if !owed.iter().any(|o| root_key(o) == root_key(p)) {
+            owed.push(p.to_path_buf());
+        }
+        // Written down first: one that answers in between is asked, nobody would say it again.
+        if hung(p) {
+            return Seen::Silent;
+        }
     }
     #[cfg(debug_assertions)]
     maybe_fake_hang(p);
@@ -321,8 +328,20 @@ pub fn entries_kept(paths: Vec<PathBuf>) -> Vec<Entry> {
     seen_of(paths).into_iter().map(|(p, s)| if let Some(Seen::There(e)) = s { e } else { Entry { sized: true, ..bare_entry(&p) } }).collect()
 }
 
-/// Drives and shares being asked, since when: a dead server is not asked by a second thread meanwhile.
-static ASKING: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+/// Something on each drive or share that hung when a list of paths asked there.
+static OWED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Whether one of them does not hang any more: the lists of paths have to ask again.
+pub fn owed() -> bool {
+    let mut owed = OWED.lock().unwrap();
+    let before = owed.len();
+    owed.retain(|p| hung(p));
+    owed.len() < before
+}
+
+/// Drives and shares being asked, since when, and what lists that did not wait for that want to know
+/// there: a dead server is not asked by a second thread meanwhile, the first one asks for them too.
+static ASKING: Mutex<Vec<(String, Instant, Vec<PathBuf>)>> = Mutex::new(Vec::new());
 
 /// What is known of each path after the wait.
 fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
@@ -334,48 +353,62 @@ fn seen_of(paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Seen>)> {
     }
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let late = Arc::new(Mutex::new(false));
-    for (key, group) in groups {
-        // Another list asks there now: this one after it, unless that one waits for a dead server.
-        // Then what was known last has to do.
-        let free = |key: &String| {
+    for (key, mut group) in groups {
+        // Another list asks there now: this one after it, unless that one waits for a dead server
+        // (true). Then what was known last has to do, and the other list asks for the rest.
+        let free = |key: &String, group: &mut Vec<PathBuf>| {
             let mut asking = ASKING.lock().unwrap();
-            let since = asking.iter().find(|a| a.0 == *key).map(|a| a.1);
-            if since.is_none() {
-                asking.push((key.clone(), Instant::now()));
+            if let Some(a) = asking.iter_mut().find(|a| a.0 == *key) {
+                let stuck = a.1.elapsed() >= ANSWER_FOR;
+                if stuck {
+                    a.2.append(group);
+                }
+                return Some(stuck);
             }
-            since
+            asking.push((key.clone(), Instant::now(), Vec::new()));
+            None
         };
-        let mut taken = free(&key);
-        if taken.is_some_and(|t| t.elapsed() >= ANSWER_FOR) {
+        let mut taken = free(&key, &mut group);
+        if taken == Some(true) {
             continue;
         }
         let (tx, late) = (tx.clone(), late.clone());
         std::thread::spawn(move || {
-            while let Some(since) = taken {
-                if since.elapsed() >= ANSWER_FOR {
+            while let Some(stuck) = taken {
+                if stuck {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(5));
-                taken = free(&key);
+                taken = free(&key, &mut group);
             }
-            let mut news = false;
-            for p in group {
-                let seen = see(&p);
-                let mut last = LAST.lock().unwrap();
-                match (&seen, last.get(&p)) {
-                    // Nothing new: what is shown stays.
-                    (Seen::Silent, _) | (Seen::Gone, Some(Seen::Gone)) => continue,
-                    (Seen::There(e), Some(Seen::There(o))) if (e.size, e.modified, e.attrs) == (o.size, o.modified, o.attrs) => continue,
-                    _ => {}
+            let (mut news, mut others) = (false, false);
+            loop {
+                for p in group {
+                    let seen = see(&p);
+                    let mut last = LAST.lock().unwrap();
+                    match (&seen, last.get(&p)) {
+                        // Nothing new: what is shown stays.
+                        (Seen::Silent, _) | (Seen::Gone, Some(Seen::Gone)) => continue,
+                        (Seen::There(e), Some(Seen::There(o))) if (e.size, e.modified, e.attrs) == (o.size, o.modified, o.attrs) => continue,
+                        _ => {}
+                    }
+                    news = true;
+                    last.insert(p, seen);
                 }
-                news = true;
-                last.insert(p, seen);
+                let mut asking = ASKING.lock().unwrap();
+                group = asking.iter_mut().find(|a| a.0 == key).map(|a| std::mem::take(&mut a.2)).unwrap_or_default();
+                if group.is_empty() {
+                    asking.retain(|a| a.0 != key);
+                    break;
+                }
+                group.sort();
+                group.dedup();
+                others = true;
             }
-            ASKING.lock().unwrap().retain(|a| a.0 != key);
             // Done and "too late" are told apart under one lock, so no news falls in between.
             let too_late = late.lock().unwrap();
             drop(tx);
-            if *too_late && news {
+            if (*too_late || others) && news {
                 post_hub(crate::win::WM_APP_KNOWN, KNOWN_ITEMS);
             }
         });
@@ -2263,18 +2296,38 @@ mod tests {
         let f = std::env::temp_dir().join(format!("fm-asked-{}.txt", std::process::id()));
         std::fs::write(&f, "x").unwrap();
         let key = root_key(&f).unwrap();
-        ASKING.lock().unwrap().push((key.clone(), Instant::now()));
+        ASKING.lock().unwrap().push((key.clone(), Instant::now(), Vec::new()));
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             ASKING.lock().unwrap().retain(|a| a.0 != key);
         });
         assert!(!entries_kept(vec![f.clone()])[0].missing());
         std::fs::remove_file(&f).unwrap();
-        ASKING.lock().unwrap().push((r"Q:\".into(), Instant::now() - Duration::from_secs(60)));
+        let q = PathBuf::from(r"Q:\nic\a.txt");
+        ASKING.lock().unwrap().push((r"Q:\".into(), Instant::now() - Duration::from_secs(60), Vec::new()));
         let t = Instant::now();
-        assert!(entries_kept(vec![PathBuf::from(r"Q:\nic\a.txt")])[0].missing());
+        assert!(entries_kept(vec![q.clone()])[0].missing());
         assert!(t.elapsed() < Duration::from_millis(1500));
-        ASKING.lock().unwrap().retain(|a| a.0 != r"Q:\");
+        // The one that asks there does it for this list as well.
+        let mut asking = ASKING.lock().unwrap();
+        let i = asking.iter().position(|a| a.0 == r"Q:\").unwrap();
+        assert_eq!(asking.swap_remove(i).2, [q]);
+    }
+
+    /// A list of paths that found a drive hanging is owed its answer, once.
+    #[test]
+    fn a_drive_that_hung_is_asked_again_by_the_lists() {
+        let p = free_drive(4).join(r"nic\a.txt");
+        let key = root_key(&p).unwrap();
+        // Another test's drive may be owed too.
+        let owes = || OWED.lock().unwrap().contains(&p);
+        dir_tracker().map.lock().unwrap().insert(key.clone(), vec![(u64::MAX, Instant::now() - Duration::from_secs(60))]);
+        assert!(entries_kept(vec![p.clone()])[0].missing() && owes());
+        owed();
+        assert!(owes());
+        dir_tracker().forget(&key);
+        assert!(owed() && !owes());
+        assert!(entries_kept(vec![p.clone()])[0].missing() && !owes());
     }
 
     /// A folder whose desktop.ini names it: shown and sorted by that name, opened by its own.
