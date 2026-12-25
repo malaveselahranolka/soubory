@@ -184,7 +184,7 @@ fn content(app: &mut App) {
 
 /// What acts on the list's selection must not do so from another part.
 fn for_the_list(vk: VIRTUAL_KEY) -> bool {
-    matches!(vk, VK_DELETE | VK_F2 | VK_PRIOR | VK_NEXT | VK_RETURN | VK_SPACE | VK_DOWN)
+    matches!(vk, VK_DELETE | VK_INSERT | VK_F2 | VK_PRIOR | VK_NEXT | VK_RETURN | VK_SPACE | VK_DOWN)
 }
 
 /// A key while no sheet is open. True: taken here.

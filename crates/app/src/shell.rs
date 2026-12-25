@@ -106,6 +106,10 @@ const C_SHARE: u32 = OWN + 145;
 /// "Co zabírá místo", and the button of its bar where that has no room.
 pub(crate) const C_USAGE: u32 = OWN + 170;
 const C_USAGE_BUTTON: u32 = OWN + 169;
+/// "Najít duplicity", and "Označit navržené" where its bar has no room for it.
+pub(crate) const C_DUPS: u32 = OWN + 190;
+const C_DUPS_MARK: u32 = OWN + 191;
+const C_DUPS_UNMARK: u32 = OWN + 192;
 pub(crate) const C_FULL: u32 = OWN + 105;
 pub(crate) const C_UNDO: u32 = OWN + 106;
 pub(crate) const C_REDO: u32 = OWN + 107;
@@ -198,7 +202,7 @@ fn track_aligned(app: &App, m: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS) 
         let _ = SetForegroundWindow(app.hwnd);
         #[cfg(test)]
         if menudev::written(m) {
-            return 0;
+            return menudev::MEANWHILE.take().map_or(0, |f| f());
         }
         #[cfg(debug_assertions)]
         menudev::before(m);

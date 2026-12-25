@@ -92,6 +92,7 @@ pub struct Report {
     pub replaced: Vec<PathBuf>,
     /// Deleted for good.
     pub nuked: Vec<PathBuf>,
+    /// Left alone: by the user in a conflict, or as another file than the one meant (`run_binned_if`).
     pub skipped: usize,
     pub cancelled: bool,
     /// Something happened that the engine did not report exactly.
@@ -110,6 +111,9 @@ pub struct Report {
     /// Files in the target that are neither the old one nor the new one, as they were left: somebody
     /// had them open, so the engine could only write over them and did not get to the end.
     pub half: Vec<(PathBuf, Stamp)>,
+    /// It went only because of what was looked at right before it. Taken back, it cannot be done again
+    /// without that: Ctrl+Y does not offer it.
+    pub once: bool,
 }
 
 /// The size of a file and when it was written.
@@ -192,6 +196,9 @@ const NO_BIN: i32 = 0xA027_0001_u32 as i32;
 /// would give up the whole operation).
 const LEAVE_IT: HRESULT = HRESULT(0x8027_0002_u32 as i32);
 const TO_BIN: u32 = 0x80; // TSF_DELETE_RECYCLE_IF_POSSIBLE
+const BIN_NOT_FOUND: HRESULT = HRESULT(0x8027_003A_u32 as i32); // COPYENGINE_E_RECYCLE_BIN_NOT_FOUND
+/// Another file lies there than the one meant. Also a code of our own.
+const NOT_MEANT: HRESULT = HRESULT(0xA027_0002_u32 as i32);
 
 fn is_cancel(hr: i32) -> bool {
     matches!(hr as u32, 0x8027_0000 | 0x8027_0001 | 0x8007_04C7 | 0x8000_4004)
@@ -743,6 +750,23 @@ pub fn run_binned(owner: HWND, items: Vec<Item>) -> Report {
     r
 }
 
+/// Whether what lies at the path now is the file that is to go.
+pub type Meant = Box<dyn Fn(&Path) -> bool>;
+
+thread_local! {
+    /// Asked by `into_bin` right before each file goes.
+    static MEANT: RefCell<Option<Meant>> = const { RefCell::new(None) };
+}
+
+/// `run_binned` for files somebody has looked into before. Most programs save by putting a new file in the
+/// place of the old one, also between two tries: what is not `meant` stays where it is and is `skipped`.
+pub fn run_binned_if(owner: HWND, items: Vec<Item>, meant: Meant) -> Report {
+    MEANT.set(Some(meant));
+    let r = run_binned(owner, items);
+    MEANT.set(None);
+    r
+}
+
 /// What the bin has thrown out again to make room (`into_bin` does not let it come to that, as far as it
 /// can tell) is not in it.
 fn fell_out(r: &mut Report) {
@@ -766,6 +790,8 @@ fn into_bin(items: &[Item]) -> Report {
     let mut srcs = Items::default();
     // The folder they are in now, and what takes them out of it.
     let mut from: Option<(&Path, ITransferSource)> = None;
+    // Disks that have no bin: `MEANT` may read whole files, and here for nothing.
+    let mut binless: HashSet<String> = HashSet::new();
     // One disk after another, or two slow bins would be asked again for every single thing.
     let mut items: Vec<&Item> = items.iter().collect();
     items.sort_by_key(|i| fsys::root_key(&i.src));
@@ -781,6 +807,9 @@ fn into_bin(items: &[Item]) -> Report {
             disk = (on, patience());
         }
         let mut dir = false;
+        let meant = || MEANT.with_borrow(|m| m.as_ref().is_none_or(|m| m(&it.src)));
+        // That may take long, so it is asked while no bin is in hand. (Again at the end it costs nothing.)
+        let mut looked = MEANT.with_borrow(Option::is_none);
         // None: it is left where it is. Again, when it had to wait: others go on meanwhile, and what was
         // counted may have grown.
         let mut one = || -> Result<Option<PathBuf>> {
@@ -793,7 +822,7 @@ fn into_bin(items: &[Item]) -> Report {
                 // The bin looks at the size first: no file may grow after that. (A folder with an open file
                 // in it does not move at all.)
                 let _held = if dir { None } else { Some(hold(&it.src)?) };
-                let Some(disks) = disks_of(&it.src) else { return Ok(None) };
+                let Some(disks) = disks_of(&it.src).filter(|d| d.iter().all(|d| !binless.contains(d))) else { return Ok(None) };
                 let n = match size(&it.src, &mut { Duration::MAX }, true) {
                     Ok(n) => n,
                     // (Not for ever, should Windows itself say so each time.)
@@ -813,6 +842,14 @@ fn into_bin(items: &[Item]) -> Report {
                 if !disks.iter().zip(&mut theirs).all(|(d, b)| b.takes(d, n)) || progress::cancelled() {
                     return Ok(None);
                 }
+                if !looked {
+                    drop(theirs);
+                    if !meant() {
+                        return Err(Error::from_hresult(NOT_MEANT));
+                    }
+                    looked = true;
+                    continue;
+                }
                 let item = srcs.get(&it.src)?;
                 let parent = it.src.parent().unwrap_or(&it.src);
                 let take = match &from {
@@ -820,7 +857,20 @@ fn into_bin(items: &[Item]) -> Report {
                     _ => unsafe { item.GetParent()?.BindToHandler::<_, ITransferSource>(None, &BHID_Transfer)? },
                 };
                 from = Some((parent, take.clone()));
-                let made = unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32)? };
+                if !meant() {
+                    return Err(Error::from_hresult(NOT_MEANT));
+                }
+                #[cfg(test)]
+                if tests::BINLESS.get() {
+                    binless.extend(disks);
+                    return Err(Error::from_hresult(BIN_NOT_FOUND));
+                }
+                let made = unsafe { take.RecycleItem(&item, None, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32) };
+                // (Through a link to another disk nobody knows which of the two it is.)
+                if let (Err(e), [only]) = (&made, &disks[..]) && e.code() == BIN_NOT_FOUND {
+                    binless.insert(only.clone());
+                }
+                let made = made?;
                 theirs.iter_mut().for_each(|b| b.has(n));
                 let made = path_of(&made).map(|p| long_form(&p));
                 #[cfg(test)]
@@ -834,6 +884,12 @@ fn into_bin(items: &[Item]) -> Report {
                 r.facts.push(Fact::Recycled(it.src.clone(), bin));
                 disk.1 = patience();
             }
+            // (It was still being read.)
+            Err(e) if e.code() == NOT_MEANT && progress::cancelled() => {
+                r.cancelled = true;
+                break;
+            }
+            Err(e) if e.code() == NOT_MEANT => r.skipped += 1,
             Ok(None) if progress::cancelled() => {
                 r.cancelled = true;
                 break;
@@ -1454,4 +1510,4 @@ pub fn task_dialog(owner: HWND, head: &str, text: &str, buttons: &[(i32, &str)],
 
 #[cfg(test)]
 #[path = "ops_tests.rs"]
-pub(super) mod tests;
+pub(crate) mod tests;

@@ -521,7 +521,11 @@ fn what_the_bin_does_not_take_is_never_deleted_instead() {
 thread_local! {
     /// What is in the bin and how much it may hold, for a test (None: nobody can tell). The real one is
     /// the user's.
-    pub(super) static BIN: Cell<Option<(u64, u64)>> = const { Cell::new(Some((0, u64::MAX))) };
+    pub(crate) static BIN: Cell<Option<(u64, u64)>> = const { Cell::new(Some((0, u64::MAX))) };
+    /// Windows says that the disk has no bin.
+    pub(crate) static BINLESS: Cell<bool> = const { Cell::new(false) };
+    /// What the user presses in a dialog, and does meanwhile.
+    pub(crate) static ANSWER: RefCell<Option<Box<dyn FnMut() -> i32>>> = const { RefCell::new(None) };
     static FRESH: Cell<Duration> = const { Cell::new(Duration::ZERO) };
     static PATIENCE: Cell<Duration> = const { Cell::new(Duration::from_secs(600)) };
     /// The next question is "Zkusit znovu" and hears yes, once this is done; what it said.
@@ -550,10 +554,11 @@ pub(super) fn bins() -> &'static Bins {
 
 pub(super) fn answer(head: &str, text: &str) -> i32 {
     SAID.set(format!("{head} {text}"));
-    AGAIN.take().map_or(0, |f| {
+    if let Some(f) = AGAIN.take() {
         f();
-        100
-    })
+        return 100;
+    }
+    ANSWER.with_borrow_mut(|a| a.as_mut().map_or(0, |a| a()))
 }
 
 /// A bin that gets too full throws out its oldest things for good: other ones, and then also what undo

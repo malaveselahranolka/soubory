@@ -523,6 +523,7 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     match crate::placebar::above(app) {
         Some(Above::Search) => {}
         Some(Above::Usage) => return crate::usage::draw(app, c, t, bar),
+        Some(Above::Duplicates) => return crate::dups::draw(app, c, t, bar),
         Some(Above::Place) | None => return crate::placebar::draw(app, c, t, bar),
     }
     c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
@@ -1142,6 +1143,8 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                     c.text(&loc, cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start);
                 }
                 Col::Share => crate::usage::cell(app, c, t, &e, cell, ink2, selected),
+                Col::Ticked => crate::dups::tick_box(c, t, cell, crate::dups::ticked(app.tab(), i) == Some(true), look.ink, look.ground(t), on.is_some()),
+                Col::Advice => c.text(crate::dups::advice(app.tab(), i), cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start),
                 _ if columns::right_aligned(*col) => c.text(&cell_text(app, &path, &e, *col), Rect::new(cell.x, r.y, (cell.w - 22.0).max(0.0), r.h), Font::Body, ink2, Align::End),
                 _ => c.text(&cell_text(app, &path, &e, *col), cell.inset(8.0, 0.0), Font::Body, ink2, Align::Start),
             }
@@ -1182,6 +1185,9 @@ fn group_headers(app: &App, c: &mut Canvas, t: &Theme) {
     }
 }
 
+/// Room after a header's label for the count and the arrow.
+const AFTER_LABEL: f32 = 8.0 + 26.0;
+
 /// Where the header in `r` has its text, and the arrow after it.
 pub fn group_parts(app: &App, r: Rect, gr: &crate::groups::Group) -> (Rect, Rect) {
     // Aligned with the items: the list's icon column, or the icon grid's left edge.
@@ -1193,14 +1199,17 @@ pub fn group_parts(app: &App, r: Rect, gr: &crate::groups::Group) -> (Rect, Rect
     };
     let text = Rect::new(left, r.b() - 26.0, (right - left).max(0.0), 22.0);
     let w = |s: &str, f: Font| app.gfx().map_or(0.0, |g| g.measure(s, f));
-    let end = text.x + w(&gr.label, Font::BodyStrong).min(text.w) + 8.0 + w(&gr.len.to_string(), Font::Small);
+    let count = w(&gr.len.to_string(), Font::Small);
+    let end = text.x + w(&gr.label, Font::BodyStrong).min((text.w - count - AFTER_LABEL).max(0.0)) + 8.0 + count;
     (text, Rect::new(end + 2.0, text.y, 24.0, text.h))
 }
 
 fn group_header(app: &App, c: &mut Canvas, t: &Theme, r: Rect, g: usize, gr: &crate::groups::Group) {
     let (text, fold) = group_parts(app, r, gr);
-    let w = c.measure(&gr.label, Font::BodyStrong).min(text.w);
-    c.text(&gr.label, text, Font::BodyStrong, t.ink, Align::Start);
+    // A long label (a file's name) leaves room for the rest.
+    let label = text.cut_right((c.measure(&gr.len.to_string(), Font::Small) + AFTER_LABEL).min(text.w));
+    let w = c.measure(&gr.label, Font::BodyStrong).min(label.w);
+    c.text(&gr.label, label, Font::BodyStrong, t.ink, Align::Start);
     c.text(&gr.len.to_string(), Rect::new(text.x + w + 8.0, text.y, 80.0, text.h), Font::Small, t.ink3, Align::Start);
     if app.hover == Hit::GroupFold(g) {
         c.round(fold.inset(1.0, 0.0), 5.0, t.hover);
@@ -1296,7 +1305,10 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Zatím žádné nedávné soubory".into(),
             "Objeví se tu soubory, které otevřete.".into(),
         ),
-        (None, Loc::Duplicates(_)) => (g::EMPTY, "Žádné duplicity".into(), String::new()),
+        (None, Loc::Duplicates(_)) => {
+            let (title, hint) = crate::dups::empty(tab);
+            (g::EMPTY, title.into(), hint)
+        }
         (None, Loc::Shelf) => (
             g::EMPTY,
             "Polička je prázdná".into(),
@@ -1602,7 +1614,7 @@ pub fn bar_text(app: &App, k: usize) -> (String, f32) {
     let bar = crate::panes::lay(app, k).status;
     let strip = crate::progress::view::strip_w(app, bar);
     let room = bar.w - close_w(app) - 44.0 - PATH_MIN - if strip > 0.0 { strip + 16.0 } else { 0.0 } - if has_slider(app, k) { SLIDER_W } else { 0.0 };
-    let overview = matches!(app.tabs[k].loc, Loc::Usage { .. });
+    let overview = matches!(app.tabs[k].loc, Loc::Usage { .. } | Loc::Duplicates(_));
     let mut w = g.measure(&s, Font::Caption);
     while w > room && (overview || crate::panes::other(app).is_some()) {
         // A comma in a name is not where a part ends.
@@ -1870,6 +1882,9 @@ pub fn status_text(app: &App, k: usize) -> String {
     let tab = &app.tabs[k];
     let n = tab.entries.len();
     let sel = tab.sel.count();
+    if sel == 0 && matches!(tab.loc, Loc::Duplicates(_)) && tab.find.filter.is_empty() {
+        return crate::dups::status(tab);
+    }
     // Nothing is known about a place that is still being listed or failed: not even "0 položek".
     if n == 0 && (tab.loading || tab.error.is_some()) {
         return String::new();

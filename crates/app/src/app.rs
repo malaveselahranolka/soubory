@@ -36,8 +36,7 @@ pub enum Loc {
     },
     /// What takes up space in `dir` (usage.rs); `files`: the biggest files instead of its children.
     Usage { dir: PathBuf, files: bool },
-    /// Files of the same contents under the folder, in groups. Like `Home` not built yet: every site
-    /// has its answer for them, nothing opens them (only a debug step of win/dev.rs).
+    /// Files of the same contents under the folder, in groups (dups.rs).
     Duplicates(PathBuf),
     /// The shelf: what the user put aside, wherever it lies (shelf.rs).
     Shelf,
@@ -255,6 +254,8 @@ pub struct Tab {
     pub sorted_no: u64,
     /// What takes up space here (Loc::Usage).
     pub usage: crate::usage::State,
+    /// Files of the same contents (Loc::Duplicates).
+    pub dups: crate::dups::State,
     /// The folder changed on disk and was not listed since: when first, and when it will be
     /// (win/watch.rs).
     pub changed: Option<(Instant, Instant)>,
@@ -334,6 +335,7 @@ impl Tab {
             pending_order: None,
             sorted_no: 0,
             usage: Default::default(),
+            dups: Default::default(),
             changed: None,
         }
     }
@@ -929,6 +931,7 @@ impl App {
             self.tab().entries.iter().filter_map(|e| e.full.as_ref()).for_each(|p| fsys::retry(p));
         }
         crate::usage::ask_again(self);
+        crate::dups::ask_again(self);
         fsys::recheck_names();
         crate::views::refresh_columns(self);
     }
@@ -971,6 +974,9 @@ impl App {
         }
         // Its rows come from a worker as a whole; the rest is as with any list.
         if matches!(self.tab().loc, Loc::Usage { .. }) && self.tab().pending_list.is_none() && !crate::usage::list(self, select) {
+            return;
+        }
+        if matches!(self.tab().loc, Loc::Duplicates(_)) && self.tab().pending_list.is_none() && !crate::dups::list(self, select) {
             return;
         }
         let show_hidden = self.prefs.show_hidden;
@@ -1527,7 +1533,8 @@ impl App {
                 crate::search::resort(self);
             }
         } else {
-            self.sort_again();
+            // By these two the place sorts itself.
+            if matches!(key, SortKey::Ticked | SortKey::Advice) { self.reload(None) } else { self.sort_again() }
             crate::views::refresh_columns(self);
         }
         self.invalidate();
@@ -2038,6 +2045,9 @@ const SLOW: &str = "Síťová místa a zařízení mohou chvíli trvat.";
 /// What an empty view says while its listing runs: a disk that spins up or a server that does not
 /// answer is named once it takes long. (title, hint)
 pub fn waiting_text(t: &Tab) -> (&'static str, &'static str) {
+    if matches!(t.loc, Loc::Duplicates(_)) {
+        return ("Hledají se duplicity…", "");
+    }
     let Some(p) = t.loc.dir_shown() else {
         let far = matches!(&t.loc, Loc::Shell { id, .. } if !crate::shellns::is_recycle_bin(id) && crate::shellns::archive_of(id).is_none());
         return ("Načítání…", if far { SLOW } else { "" });
@@ -2112,7 +2122,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// What duplicates, the shelf and „Domů“ answer everywhere. „home“ stays the user's own folder.
+    /// What duplicates, the shelf and „Domů“ answer everywhere. „home“ stays the user's own folder, and
+    /// nobody gets to duplicates by a name.
     #[test]
     fn lists_of_paths_have_their_answers() {
         let root = PathBuf::from(r"X:\Fotky");
@@ -2132,7 +2143,7 @@ pub(crate) mod tests {
         assert_eq!(of(&|a| crate::session::place_text(&a.tab().loc)), ["folder\tX:\\Fotky", "shelf", "home"]);
         assert_eq!(of(&|a| crate::target::explorer_args(&a.tab().loc, Some(Path::new(r"X:\a.txt")))), [r#""X:\Fotky""#, r#"/select,"X:\a.txt""#, r#"/select,"X:\a.txt""#]);
         assert_eq!(of(&|a| format!("{:?} {:?} {}", a.tab().view, a.tab().group, a.tab().ranked())), ["List Given true", "List None true", "Tiles Given true"]);
-        assert_eq!(of(&|a| format!("{:?}", crate::columns::shown(a).iter().map(|c| c.0).take(2).collect::<Vec<_>>())), ["[Name, Location]"; 3]);
+        assert_eq!(of(&|a| format!("{:?}", crate::columns::shown(a).iter().map(|c| c.0).take(2).collect::<Vec<_>>())), ["[Name, Ticked]", "[Name, Location]", "[Name, Location]"]);
         for name in ["Polička", "shelf", "home", "Duplicity", "Duplicity: Fotky"] {
             if let crate::address::Found::Place(crate::target::Target::Open { loc, .. }) = crate::address::resolve(name, None) {
                 assert!(!all.contains(&loc) && !matches!(loc, Loc::Duplicates(_)), "{name}");

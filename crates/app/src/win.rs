@@ -1792,6 +1792,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
         } else {
             let vk = match key {
                 "del" => VK_DELETE,
+                "ins" => VK_INSERT,
                 "enter" => VK_RETURN,
                 "esc" => VK_ESCAPE,
                 "tab" => VK_TAB,

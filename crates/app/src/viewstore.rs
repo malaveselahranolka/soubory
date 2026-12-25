@@ -310,6 +310,11 @@ fn key(loc: &Loc) -> (String, Kind) {
     }
 }
 
+/// Where downloads go: Windows' folder and those browsers use. In lower case.
+pub fn downloads() -> Vec<PathBuf> {
+    KNOWN.with(|k| k.downloads.clone())
+}
+
 /// „Domů“ remembers a sorting, unlike the other places with an order of their own. That order is
 /// kept as this key, which the place has no column for.
 const OWN_ORDER: SortKey = SortKey::Opened;

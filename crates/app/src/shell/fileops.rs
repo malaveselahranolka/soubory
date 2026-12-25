@@ -15,7 +15,7 @@ pub fn nothing_after() -> After {
 }
 
 /// "přesun „a.txt“", "kopírování 3 položek": an operation's name in notes, first case.
-fn what(verb: &str, paths: &[PathBuf]) -> String {
+pub fn what(verb: &str, paths: &[PathBuf]) -> String {
     match paths {
         [p] => format!("{verb} „{}“", ops::name(p)),
         v => format!("{verb} {} položek", v.len()),
@@ -131,7 +131,7 @@ pub fn select_made(dir: PathBuf, since: Instant) -> impl FnOnce(Option<&mut App>
 pub fn delete(app: &mut App, permanent: bool) {
     match (&app.tab().loc, permanent) {
         // Only what is ticked goes, through a door of its own that keeps one copy.
-        (Loc::Duplicates(_), false) => return app.fail("Nejdřív označte, co se má přesunout do koše (Insert)."),
+        (Loc::Duplicates(_), false) => return crate::dups::discard(app),
         (Loc::Duplicates(_), true) => return app.fail("Odsud jdou soubory jen do koše."),
         // The key takes things off the shelf and never touches the file.
         (Loc::Shelf, false) => return crate::shelf::remove_selection(app),

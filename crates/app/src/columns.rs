@@ -33,8 +33,9 @@ const fn def(col: Col, id: &'static str, title: &'static str, menu: &'static str
 }
 
 /// Menu order.
-const DEFS: [Def; 17] = [
+const DEFS: [Def; 19] = [
     def(Col::Name, "name", "Název", "Název", 0.0),
+    def(Col::Ticked, "ticked", "Do koše", "Označení do koše", 76.0),
     def(Col::Modified, "modified", "Změněno", "Datum změny", 150.0),
     def(Col::Created, "created", "Vytvořeno", "Datum vytvoření", 150.0),
     def(Col::Share, "share", "Podíl", "Podíl", 150.0),
@@ -43,6 +44,7 @@ const DEFS: [Def; 17] = [
     def(Col::Ext, "ext", "Přípona", "Přípona", 84.0),
     def(Col::Tags, "tags", "Štítky", "Štítky", 96.0),
     def(Col::Location, "location", "Umístění", "Umístění", 220.0),
+    def(Col::Advice, "advice", "Návrh", "Návrh", 190.0),
     def(Col::Opened, "opened", "Otevřeno", "Naposledy otevřeno", 150.0),
     def(Col::Free, "free", "Volné místo", "Volné místo", 110.0),
     def(Col::Media(Prop::Dimensions), "dimensions", "Rozměry", "Rozměry", 110.0),
@@ -108,6 +110,7 @@ pub fn choices(app: &App) -> Vec<Col> {
             _ => match c {
                 Col::Location => listed,
                 Col::Opened => t.loc == Loc::Recents,
+                Col::Ticked | Col::Advice => matches!(t.loc, Loc::Duplicates(_)),
                 // Its drives.
                 Col::Free => t.loc == Loc::Home,
                 Col::Share => matches!(t.loc, Loc::Usage { files: false, .. }),
@@ -134,7 +137,7 @@ fn defaults(app: &App) -> Set {
         Loc::Search { .. } | Loc::Tag(_) | Loc::Shelf | Loc::Home => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
         Loc::Usage { files: false, .. } => &[Col::Name, Col::Share, Col::Size, Col::Modified],
         Loc::Usage { .. } => &[Col::Name, Col::Location, Col::Size, Col::Modified],
-        Loc::Duplicates(_) => &[Col::Name, Col::Location, Col::Modified, Col::Size],
+        Loc::Duplicates(_) => &[Col::Name, Col::Ticked, Col::Location, Col::Advice, Col::Modified, Col::Size],
         _ if has_origin(app) => &[Col::Name, Col::Location, Col::Modified, Col::Size, Col::Kind],
         _ => crate::media::columns_of(&app.tab().loc).unwrap_or(&[Col::Name, Col::Modified, Col::Size, Col::Kind]),
     };
@@ -179,6 +182,29 @@ pub fn shown(app: &App) -> Set {
         }
         return v;
     }
+    if matches!(app.tab().loc, Loc::Duplicates(_)) {
+        // The boxes stay the longest. The place tells the copies apart, so it takes what room there is.
+        const NAME: f32 = 160.0;
+        let mut room = app.lay.body.w - 2.0 * layout::INSET - NAME;
+        let mut full = false;
+        v.retain_mut(|(c, w)| {
+            let least = if *c == Col::Location { 110.0 } else { *w };
+            if matches!(c, Col::Name | Col::Ticked) {
+                room -= if *c == Col::Ticked { *w } else { 0.0 };
+                return true;
+            }
+            full |= room < least;
+            *w = w.min(room.max(least));
+            room -= if full { 0.0 } else { *w };
+            !full
+        });
+        if room < 0.0
+            && let Some(name) = v.iter_mut().find(|c| c.0 == Col::Name)
+        {
+            name.1 = (NAME + room).max(MIN_W);
+        }
+        return v;
+    }
     let mut budget = app.lay.body.w - 260.0;
     v.retain(|(c, w)| {
         if *c == Col::Name {
@@ -220,7 +246,7 @@ pub fn location(e: &Entry) -> String {
 /// A cell's text; the name, the tags and what comes from inside the file are the list's own.
 pub fn text(e: &Entry, col: Col) -> String {
     match col {
-        Col::Name | Col::Tags | Col::Media(_) | Col::Share => String::new(),
+        Col::Name | Col::Tags | Col::Media(_) | Col::Share | Col::Ticked | Col::Advice => String::new(),
         Col::Modified => fsys::format_date(e.modified),
         Col::Created => fsys::format_date(e.created),
         // Folders: their size from the index once it has reported it.
@@ -412,7 +438,7 @@ pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
             if matches!(c, Col::Media(_)) && k > 0 && !matches!(cols[k - 1], Col::Media(_)) {
                 sep(m);
             }
-            append(m, COL0 + k as u32, title(&app.tab().loc, *c), set.iter().any(|s| s.0 == *c), *c != Col::Name);
+            append(m, COL0 + k as u32, title(&app.tab().loc, *c), set.iter().any(|s| s.0 == *c), !matches!(c, Col::Name | Col::Ticked));
         }
         sep(m);
         append(m, RESET, "Výchozí sloupce", false, !app.tab().cols.is_empty());

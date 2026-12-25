@@ -127,7 +127,7 @@ pub fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         // The tip of what lies there: its text in the log, and on the screen for shot-app -Class.
         ("tip", [x, y]) => {
             let h = app.hit(*x, *y);
-            let t = crate::tooltip::text(app, h, !matches!(h, crate::app::Hit::Row(i) if !app.on_name(i, *x)));
+            let t = crate::tooltip::text(app, h, !matches!(h, crate::app::Hit::Row(i) if !app.on_name(i, *x) && !crate::dups::on_advice(app, i, *x)));
             *log += &format!("tip {h:?}: {t:?}\n");
             if let Some(t) = t {
                 crate::tooltip::show(app, &t, crate::win::to_screen(app, *x, *y));
