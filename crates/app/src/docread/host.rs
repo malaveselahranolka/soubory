@@ -5,7 +5,7 @@
 use super::*;
 use crate::contents;
 use crate::helper::{self, Borrowed, Child, Frame, Refused};
-use crate::preview::{Content, Job, Made, cannot, unread};
+use crate::preview::{Content, FAILED, Job, Made, cannot, unread};
 use std::io::SeekFrom;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
@@ -25,6 +25,9 @@ const MEMORY: usize = 1 << 30;
 /// How long all of it may take. The pool gives a reader up after 10 s, with a thread that could
 /// still answer. (The machine that runs the tests may be busy for minutes.)
 const WAIT: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 8 });
+/// So long a process may take to start. On a machine that is busy it can be more than one file waits,
+/// and then it is there for the next.
+const START: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 60 });
 /// So much longer a file may take that nobody waits for any more: most are done by then, and a new
 /// process takes longer to start.
 const GRACE: Duration = Duration::from_millis(250);
@@ -132,25 +135,25 @@ impl Desk {
         };
         // Not cut short for a file nobody waits for any more: with an arrow key held down there would
         // never be a process.
-        let works = |c: &mut Child| c.ask("ready", until.saturating_duration_since(Instant::now()), || !j.over()).is_ok();
+        let works = |c: &mut Child| c.ask("ready", START, || !j.over()).is_ok();
         if !k.child.as_mut().is_some_and(works) {
             // Before the new one: never two at a time.
             k.child = None;
             let mut child = child().map_err(|e| {
                 log(&format!("does not start: {e}"));
-                Made::from(Content::Icon)
+                cannot(FAILED)
             })?;
             if !works(&mut child) {
-                if j.over() || Instant::now() >= until {
+                if j.over() {
                     return Err(Content::Stuck.into());
                 }
                 log(&format!("cannot work (exit code {:#x})", child.exit_code().unwrap_or(0)));
-                return Err(Content::Icon.into());
+                return Err(cannot(FAILED));
             }
             k.child = Some(child);
         }
         k.since = Some(Instant::now());
-        if j.wanted() { Ok(k) } else { Err(Content::Stuck.into()) }
+        if j.wanted() && Instant::now() < until { Ok(k) } else { Err(Content::Stuck.into()) }
     }
 
     /// Once a second: ends a process without work. True while there is one.
@@ -270,7 +273,7 @@ mod tests {
     use super::*;
     use crate::preview::tests::{job, next_job};
     use crate::zip::pack;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
     /// For what must come: this machine may be busy with other work for minutes.
     const LONG: Duration = Duration::from_secs(300);
@@ -344,9 +347,15 @@ mod tests {
     fn a_reader_that_hangs_is_given_up_and_gives_the_file_back() {
         let d = Dir::new("hang");
         let (hangs, good) = (d.docx("a.fm-hang", ""), d.docx("b.docx", "text"));
-        // The time is up.
+        // The time was up when the process had started: it is there for the next file.
         let j = job(hangs.clone());
-        assert!(j.docs.ask(&j, Instant::now() + Duration::from_millis(300)).is_err_and(|m| text(m) == "stuck"));
+        assert!(j.docs.ask(&j, Instant::now()).is_err_and(|m| text(m) == "stuck"));
+        assert!(process(&j).is_some());
+        // Now it runs out while the file is read.
+        let since = Instant::now();
+        while process(&j).is_some() && since.elapsed() < LONG {
+            assert!(j.docs.ask(&j, Instant::now() + Duration::from_millis(300)).is_err_and(|m| text(m) == "stuck"));
+        }
         assert_eq!(process(&j), None);
         // An operation needs the file, the preview is closed, or another file is shown.
         for next in [None, Some(good.clone())] {

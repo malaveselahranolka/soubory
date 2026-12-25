@@ -187,7 +187,7 @@ pub const EMPTY: &str = "Soubor je prázdný.";
 pub const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
 /// The reader gave up on it.
-const FAILED: &str = "Náhled nelze zobrazit. Soubor můžete otevřít v jeho programu.";
+pub const FAILED: &str = "Náhled nelze zobrazit. Soubor můžete otevřít v jeho programu.";
 
 /// A way to show what is in a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

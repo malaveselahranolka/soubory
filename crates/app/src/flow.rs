@@ -1091,8 +1091,8 @@ mod tests {
             let (from, to) = ends(&f.laid[i].made[0]);
             assert!(if *right { to > w - 13.0 && from > 100.0 } else { from < 13.0 && to < w - 100.0 }, "{p:?}: {from} {to} of {w}");
         }
-        let (text, mark) = (ends(&f.laid[all.len()].made[0]), ends(&f.laid[all.len()].made[1]));
-        assert!(text.1 <= w - STEP_IN + 1.0 && mark.0 > text.1 && mark.0 < text.1 + 12.0 && mark.1 <= w + 1.0, "{text:?} {mark:?}");
+        let (words, mark) = (ends(&f.laid[all.len()].made[0]), ends(&f.laid[all.len()].made[1]));
+        assert!(words.1 <= w - STEP_IN + 1.0 && mark.0 > words.1 && mark.0 < words.1 + 13.0 && mark.1 <= w + 1.0, "{words:?} {mark:?}");
         // At the left side of its cell, at the right one.
         let sides: Vec<(bool, bool)> = f.laid[all.len() + 1].made.iter().map(ends).enumerate().map(|(k, e)| (e.0 - w / 5.0 * (k as f32) < 20.0, w / 5.0 * (k as f32 + 1.0) - e.1 < 20.0)).collect();
         assert_eq!(sides, [(false, true), (true, false), (false, true), (true, false), (false, true)]);
