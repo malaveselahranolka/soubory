@@ -230,10 +230,10 @@ impl Pages {
             }
             Got::Page(of, px, paper) => {
                 self.busy = None;
-                self.bad.retain(|b| b.of != of);
                 // Opening did not get as far, and it is drawn in the shape of another one.
                 if self.sizes.get(of.n).is_some_and(|s| *s != paper) {
                     self.sizes[of.n] = paper;
+                    self.bad.retain(|b| b.of != of);
                     return Step::Sizes(self.sizes.clone());
                 }
                 self.shots.retain(|s| s.of.n != of.n || s.of.whole() != of.whole());
@@ -286,6 +286,10 @@ impl Pages {
                     let [l, t, r, b] = s.of.part;
                     s.bmp = c.bitmap_from_bgra(r - l, b - t, &s.px);
                     s.px = Vec::new();
+                    // Only now it has come: the graphics card may refuse it again and again.
+                    if s.bmp.is_some() {
+                        self.bad.retain(|b| b.of != s.of);
+                    }
                 }
                 let Some(b) = &s.bmp else {
                     // The graphics card has no room for it, now.
@@ -1350,6 +1354,22 @@ mod tests {
             assert_eq!((p.bad.len(), p.bad[0].tries), (1, n + 1));
             assert!(!p.bad[0].due() && p.bad[0].again.unwrap() <= Instant::now() + Duration::from_secs(32));
         }
+        // Also when the process draws it well each time.
+        let of = p.bad[0].of;
+        let comes = |p: &mut Pages, px| {
+            p.bad[0].again = Some(Instant::now());
+            p.accept(Answer(Got::Page(of, vec![0; px], (100.0, 100.0))));
+            crate::gfx::Gfx::new().unwrap().render_png(&d.0.join("a.png"), 100.0, 100.0, 1.0, |c| p.page(c, &t, 0, r, r)).unwrap();
+        };
+        p.bad[0].tries = 1;
+        for n in 1..4 {
+            comes(&mut p, 10);
+            assert_eq!((p.bad.len(), p.bad[0].tries), (1, n + 1));
+            assert!(p.bad[0].again.unwrap() > Instant::now() + Duration::from_secs((1 << n) - 1));
+        }
+        // Once there is one it has never failed.
+        comes(&mut p, 40_000);
+        assert!(p.bad.is_empty() && p.shots[0].bmp.is_some());
     }
 
     /// As it scrolls a page is asked for a pixel larger or smaller. What the older failure says of the
