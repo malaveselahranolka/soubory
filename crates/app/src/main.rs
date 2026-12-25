@@ -16,6 +16,7 @@ mod cloud;
 mod commands;
 mod contents;
 mod columns;
+mod compare;
 mod defaultfm;
 mod devices;
 mod devlist;

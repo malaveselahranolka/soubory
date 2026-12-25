@@ -1,0 +1,590 @@
+//! Comparing two panes: what differs between two folders, subfolders included. This file is the part
+//! without a window: how two items compare, what the walk of both trees finds, what a pane says about
+//! its rows and what may be copied from it.
+use crate::fsys::{self, Entry};
+use fm_index::CancelToken;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// The panes, as indexes.
+pub const LEFT: usize = 0;
+pub const RIGHT: usize = 1;
+
+/// Differences kept; with more of them nothing is copied and the walk stops.
+pub const MOST: usize = 200_000;
+/// A walk is shown at most this often.
+const TELL_EVERY: Duration = Duration::from_secs(1);
+/// A drive that says nothing for this long: the bar says so.
+const SILENT: Duration = Duration::from_secs(5);
+/// How long such a drive is left alone before it is asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(2);
+
+const SECOND: u64 = 10_000_000;
+/// FAT keeps every other second.
+const SAME_TIME: u64 = 2 * SECOND;
+const HOUR: u64 = 3600 * SECOND;
+
+// ---- two items ------------------------------------------------------------------------------------
+
+/// What an item of one side is compared by.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Item {
+    pub dir: bool,
+    pub size: u64,
+    pub modified: u64,
+    /// Leads elsewhere, perhaps back up.
+    pub link: bool,
+}
+
+/// How the two items of one name differ; `Only` and `Newer` say on which side.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Same,
+    Only(usize),
+    Newer(usize),
+    /// Another size at the same time: neither is newer.
+    Size,
+    Content,
+    /// A file against a folder.
+    Type,
+    Unread,
+    Link,
+}
+
+/// `fat`: one of the sides keeps local times, which move by an hour with daylight saving.
+pub fn judge(left: Option<Item>, right: Option<Item>, fat: bool) -> Kind {
+    if [left, right].into_iter().flatten().any(|i| i.link) {
+        return Kind::Link;
+    }
+    let (l, r) = match (left, right) {
+        (Some(l), Some(r)) => (l, r),
+        (l, _) => return Kind::Only(if l.is_some() { LEFT } else { RIGHT }),
+    };
+    if l.dir != r.dir {
+        return Kind::Type;
+    }
+    // A folder's own time and size say nothing about what is in it.
+    if l.dir {
+        return Kind::Same;
+    }
+    let apart = l.modified.abs_diff(r.modified);
+    // A time nobody knows is no older one.
+    let same_time = apart <= SAME_TIME || l.modified == 0 || r.modified == 0;
+    if same_time || fat && l.size == r.size && apart.abs_diff(HOUR) <= SAME_TIME {
+        return if l.size == r.size { Kind::Same } else { Kind::Size };
+    }
+    Kind::Newer(if l.modified > r.modified { LEFT } else { RIGHT })
+}
+
+// ---- what was found -------------------------------------------------------------------------------
+
+/// One difference. A folder that is on one side only is one, whatever is in it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Diff {
+    /// Under both roots.
+    pub rel: PathBuf,
+    pub kind: Kind,
+    pub dir: bool,
+    /// What copying it takes, a folder with everything in it.
+    pub size: u64,
+    /// Files in it that are only in the cloud.
+    pub online: usize,
+    /// Hidden itself or in a hidden folder.
+    pub hidden: bool,
+}
+
+impl Diff {
+    /// Copying from `side` takes it: missing on the other side, or newer here. A folder both sides
+    /// have is no difference, so it never is.
+    pub fn taken(&self, side: usize) -> bool {
+        self.kind == Kind::Only(side) || self.kind == Kind::Newer(side) && !self.dir
+    }
+
+    /// Whether the two differ is not known.
+    fn unsure(&self) -> bool {
+        matches!(self.kind, Kind::Unread | Kind::Link)
+    }
+}
+
+/// What a walk has found so far.
+#[derive(Default)]
+pub struct Found {
+    /// By [`key`], so that everything in a folder stands together.
+    pub diffs: BTreeMap<String, Diff>,
+    /// The folders both sides have, by [`key`].
+    folders: HashMap<String, Folder>,
+    /// Folders read.
+    pub dirs: usize,
+    /// All folders both sides have were read; only the sizes of the others may be missing.
+    judged: bool,
+    pub done: bool,
+    /// More than [`MOST`] differences.
+    pub much: bool,
+    /// A drive does not answer.
+    pub silent: bool,
+    /// Why the two cannot be compared after all.
+    pub refused: Option<&'static str>,
+}
+
+/// A folder both sides have.
+#[derive(Default)]
+struct Folder {
+    /// Names of the files that are the same, and of the folders both sides have.
+    files: Arc<HashSet<u64>>,
+    dirs: Arc<HashSet<u64>>,
+    /// [`print()`] of either side's list.
+    prints: [u64; 2],
+}
+
+/// Names are the same without regard to case, as on the disk; accents count.
+fn low(name: &str) -> String {
+    name.to_lowercase()
+}
+
+fn key(rel: &Path) -> String {
+    low(&rel.to_string_lossy())
+}
+
+fn hash(h: impl Hash) -> u64 {
+    let mut s = std::hash::DefaultHasher::new();
+    h.hash(&mut s);
+    s.finish()
+}
+
+/// What a list of a folder looked like, in any order: names, and sizes and times of files. Without
+/// hidden items, which a pane may not have.
+pub fn print(list: &[Entry]) -> u64 {
+    let one = |e: &Entry| hash((low(&e.name), e.is_dir, (!e.is_dir).then_some((e.size, e.modified))));
+    list.iter().filter(|e| !e.is_hidden()).fold(0, |sum, e| sum.wrapping_add(one(e)))
+}
+
+/// What the differences are, for the bar of one side.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Counts {
+    pub only: usize,
+    pub newer: usize,
+    /// Neither side is newer.
+    pub other: usize,
+    /// Could not be read, or is a link.
+    pub unsure: usize,
+    /// On both sides, without the unsure ones.
+    pub all: usize,
+    pub hidden: usize,
+}
+
+impl Found {
+    pub fn counts(&self, side: usize) -> Counts {
+        let mut c = Counts::default();
+        for d in self.diffs.values() {
+            match d.kind {
+                Kind::Only(s) => c.only += (s == side) as usize,
+                Kind::Newer(s) => c.newer += (s == side) as usize,
+                Kind::Unread | Kind::Link => c.unsure += 1,
+                _ => c.other += 1,
+            }
+            c.all += !d.unsure() as usize;
+            c.hidden += (d.hidden && !d.unsure()) as usize;
+        }
+        c
+    }
+
+    /// What the button of `side` copies.
+    pub fn plan(&self, side: usize) -> Vec<Diff> {
+        self.diffs.values().filter(|d| d.taken(side)).cloned().collect()
+    }
+
+    /// What `side` says about the rows of its folder `rel`.
+    pub fn marks(&self, rel: &Path, side: usize) -> Marks {
+        let mut m = Marks::default();
+        // Inside something that is not compared any further.
+        if let Some(d) = rel.ancestors().filter_map(|a| self.diffs.get(&key(a))).next() {
+            m.rest = match Mark::of(d.kind, side) {
+                Some(Mark::Type) => Mark::Here,
+                mark => mark.unwrap_or_default(),
+            };
+            return m;
+        }
+        let prefix = if rel.as_os_str().is_empty() { String::new() } else { key(rel) + "\\" };
+        let mut inside: HashMap<&str, (usize, Mark)> = HashMap::new();
+        for (k, d) in self.diffs.range(prefix.clone()..).take_while(|x| x.0.starts_with(&prefix)) {
+            match k[prefix.len()..].split_once('\\') {
+                None => m.own.extend(Mark::of(d.kind, side).map(|x| (k[prefix.len()..].to_string(), x))),
+                Some((name, _)) => {
+                    let at = inside.entry(name).or_insert((0, Mark::Link));
+                    at.0 += !d.unsure() as usize;
+                    if d.kind == Kind::Unread {
+                        at.1 = Mark::Unread;
+                    }
+                }
+            }
+        }
+        m.own.extend(inside.into_iter().map(|(name, (n, else_))| (name.to_string(), if n > 0 { Mark::Inside(n) } else { else_ })));
+        if let Some(f) = self.folders.get(&key(rel)) {
+            (m.files, m.dirs, m.print) = (f.files.clone(), f.dirs.clone(), Some(f.prints[side]));
+        }
+        m.whole = self.judged;
+        m
+    }
+}
+
+// ---- what a row says ------------------------------------------------------------------------------
+
+/// What the column says about a row of one side.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mark {
+    Here,
+    Newer,
+    Older,
+    Size,
+    Content,
+    Type,
+    /// So many differences in the folder.
+    Inside(usize),
+    Unread,
+    Link,
+    /// Not reached yet, or not there when the walk was.
+    #[default]
+    Unknown,
+    Same,
+}
+
+fn differences(n: usize) -> String {
+    match n {
+        1 => "1 rozdíl".into(),
+        2..=4 => format!("{n} rozdíly"),
+        _ => format!("{} rozdílů", crate::search::thousands(n)),
+    }
+}
+
+impl Mark {
+    /// None: `side` does not have it.
+    fn of(kind: Kind, side: usize) -> Option<Mark> {
+        Some(match kind {
+            Kind::Same => Mark::Same,
+            Kind::Only(s) if s == side => Mark::Here,
+            Kind::Only(_) => return None,
+            Kind::Newer(s) if s == side => Mark::Newer,
+            Kind::Newer(_) => Mark::Older,
+            Kind::Size => Mark::Size,
+            Kind::Content => Mark::Content,
+            Kind::Type => Mark::Type,
+            Kind::Unread => Mark::Unread,
+            Kind::Link => Mark::Link,
+        })
+    }
+
+    pub fn text(self) -> String {
+        match self {
+            Mark::Here => "+ jen tady".into(),
+            Mark::Newer => "↑ novější".into(),
+            Mark::Older => "↓ starší".into(),
+            Mark::Size => "≠ jiná velikost".into(),
+            Mark::Content => "≠ jiný obsah".into(),
+            Mark::Type => "≠ jiný druh".into(),
+            Mark::Inside(n) => format!("≠ uvnitř {}", differences(n)),
+            Mark::Unread => "? nejde přečíst".into(),
+            Mark::Link => "? odkaz".into(),
+            Mark::Unknown => "…".into(),
+            Mark::Same => "stejné".into(),
+        }
+    }
+
+    /// The same for a screen reader, which does not see where the pane is.
+    pub fn spoken(self, side: usize) -> String {
+        let (here, there) = if side == LEFT { ("vlevo", "vpravo") } else { ("vpravo", "vlevo") };
+        match self {
+            Mark::Here => format!("jen {here}"),
+            Mark::Newer => format!("novější než {there}"),
+            Mark::Older => format!("starší než {there}"),
+            Mark::Size => format!("jiná velikost než {there}"),
+            Mark::Content => format!("jiný obsah než {there}"),
+            Mark::Type => format!("jiný druh než {there}"),
+            Mark::Same => format!("stejné jako {there}"),
+            Mark::Inside(n) => format!("uvnitř {}", differences(n)),
+            Mark::Unread => "nejde přečíst".into(),
+            Mark::Link => "odkaz, neporovnává se".into(),
+            Mark::Unknown => "zatím neporovnáno".into(),
+        }
+    }
+
+    /// Differences first, what is the same last.
+    pub fn rank(self) -> u64 {
+        match self {
+            Mark::Here => 0,
+            Mark::Newer => 1,
+            Mark::Older => 2,
+            Mark::Size => 3,
+            Mark::Content => 4,
+            Mark::Type => 5,
+            Mark::Inside(_) => 6,
+            Mark::Unread => 7,
+            Mark::Link => 8,
+            Mark::Unknown => 9,
+            Mark::Same => 10,
+        }
+    }
+
+    pub fn differs(self) -> bool {
+        self.rank() <= 6
+    }
+}
+
+/// The marks of one folder in one pane.
+#[derive(Clone, Default, Debug)]
+pub struct Marks {
+    own: HashMap<String, Mark>,
+    files: Arc<HashSet<u64>>,
+    dirs: Arc<HashSet<u64>>,
+    /// The walk is over: a folder without differences is the same.
+    whole: bool,
+    /// What everything else is.
+    rest: Mark,
+    print: Option<u64>,
+}
+
+impl Marks {
+    pub fn of(&self, name: &str) -> Mark {
+        let name = low(name);
+        if let Some(m) = self.own.get(&name) {
+            return *m;
+        }
+        let h = hash(&name);
+        if self.files.contains(&h) || self.whole && self.dirs.contains(&h) { Mark::Same } else { self.rest }
+    }
+
+    /// The folder is not as the walk saw it.
+    pub fn changed(&self, list: &[Entry]) -> bool {
+        self.print.is_some_and(|p| p != print(list))
+    }
+}
+
+// ---- the walk -------------------------------------------------------------------------------------
+
+/// Both trees read side by side, the nearest folders first. Changes nothing on the disk.
+#[derive(Clone)]
+pub struct Walk {
+    pub roots: [PathBuf; 2],
+    pub token: CancelToken,
+    pub found: Arc<Mutex<Found>>,
+}
+
+pub fn at(root: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) }
+}
+
+pub const NESTED: &str = "Jedna složka je uvnitř druhé, porovnat nejdou.";
+pub const ONE: &str = "V obou panelech je stejná složka.";
+
+/// Why the two folders cannot be compared, going by their paths.
+pub fn refusal(a: &Path, b: &Path) -> Option<&'static str> {
+    let (a, b) = (PathBuf::from(key(a)), PathBuf::from(key(b)));
+    if a == b { Some(ONE) } else { (a.starts_with(&b) || b.starts_with(&a)).then_some(NESTED) }
+}
+
+/// A drive that does not answer, or a folder that cannot be read.
+enum Miss {
+    Silent,
+    Unread,
+}
+
+/// Reads folders of one side on a thread of its own, which a drive may keep for as long as it likes.
+struct Lister {
+    ask: Sender<PathBuf>,
+    got: Receiver<Result<Vec<Entry>, Miss>>,
+}
+
+impl Lister {
+    fn new(root: PathBuf) -> Lister {
+        let (ask, asked) = channel::<PathBuf>();
+        let (tx, got) = channel();
+        std::thread::spawn(move || {
+            for rel in asked {
+                // The folder cannot be read, or nothing on that drive can.
+                let miss = |e: std::io::Error| if e.raw_os_error() == Some(1460) || std::fs::metadata(&root).is_err() { Miss::Silent } else { Miss::Unread };
+                if tx.send(fsys::list_dir(&at(&root, &rel), true).map_err(miss)).is_err() {
+                    return;
+                }
+            }
+        });
+        Lister { ask, got }
+    }
+}
+
+/// What reading one folder of both sides gave.
+#[derive(Default)]
+struct Level {
+    diffs: Vec<Diff>,
+    folder: Folder,
+    /// The folders both sides have, and whether they are hidden.
+    deeper: Vec<(PathBuf, bool)>,
+}
+
+/// Windows' own, in the root of a drive: nobody's files.
+const NOT_OURS: [&str; 2] = ["$recycle.bin", "system volume information"];
+
+fn level(roots: &[PathBuf; 2], rel: &Path, hidden: bool, both: [&[Entry]; 2], fat: bool) -> Level {
+    let mut out = Level::default();
+    let mut names: BTreeMap<String, [Option<&Entry>; 2]> = BTreeMap::new();
+    // Two names of one folder that only differ in case: which one belongs to which is not known.
+    let mut twice = HashSet::new();
+    for (side, list) in both.iter().enumerate() {
+        for e in *list {
+            let k = low(&e.name);
+            if rel.as_os_str().is_empty() && roots[side].parent().is_none() && NOT_OURS.contains(&k.as_str()) {
+                continue;
+            }
+            if names.entry(k.clone()).or_default()[side].replace(e).is_some() {
+                twice.insert(k);
+            }
+        }
+    }
+    let (mut files, mut dirs) = (HashSet::new(), HashSet::new());
+    for (k, pair) in names {
+        let item = |side: usize| pair[side].map(|e| Item { dir: e.is_dir, size: e.size, modified: e.modified, link: crate::walk::is_link(&at(&roots[side], rel), e) });
+        let mut kind = if twice.contains(&k) { Kind::Unread } else { judge(item(LEFT), item(RIGHT), fat) };
+        let there = || pair.into_iter().flatten();
+        let dir = there().any(|e| e.is_dir);
+        // Listing a folder that is only in the cloud would fetch it.
+        if kind == Kind::Same && dir && there().any(Entry::is_placeholder) {
+            kind = Kind::Unread;
+        }
+        let Some(e) = pair[if matches!(kind, Kind::Only(RIGHT) | Kind::Newer(RIGHT)) { RIGHT } else { LEFT }].or(pair[RIGHT]) else { continue };
+        let (rel, hidden) = (rel.join(&e.name), hidden || there().any(Entry::is_hidden));
+        if kind != Kind::Same {
+            out.diffs.push(Diff { rel, kind, dir, size: if dir { 0 } else { e.size }, online: (!dir && e.is_placeholder()) as usize, hidden });
+        } else if dir {
+            dirs.insert(hash(&k));
+            out.deeper.push((rel, hidden));
+        } else {
+            files.insert(hash(&k));
+        }
+    }
+    out.folder = Folder { files: Arc::new(files), dirs: Arc::new(dirs), prints: both.map(print) };
+    out
+}
+
+/// One of the folders is on FAT or FAT32 (exFAT knows what its times mean).
+fn on_fat(p: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    let w = fsys::wide_path(p);
+    let (mut root, mut name) = ([0u16; 512], [0u16; 32]);
+    unsafe {
+        GetVolumePathNameW(windows::core::PCWSTR(w.as_ptr()), &mut root).is_ok()
+            && GetVolumeInformationW(windows::core::PCWSTR(root.as_ptr()), None, None, None, None, Some(&mut name)).is_ok()
+    }
+    .then(|| fsys::from_wide(&name))
+    .is_some_and(|n| n == "FAT" || n == "FAT32")
+}
+
+impl Walk {
+    pub fn new(roots: [PathBuf; 2]) -> Walk {
+        Walk { roots, token: CancelToken::new(), found: Default::default() }
+    }
+
+    pub fn found(&self) -> MutexGuard<'_, Found> {
+        self.found.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The whole walk, on the caller's thread. `tell` is called when there is something new to show.
+    pub fn run(&self, mut tell: impl FnMut()) {
+        // The same folder may have two paths (a junction, a mapped drive).
+        if let [Ok(a), Ok(b)] = [LEFT, RIGHT].map(|s| std::fs::canonicalize(&self.roots[s]))
+            && let Some(why) = refusal(&a, &b)
+        {
+            let mut f = self.found();
+            (f.refused, f.done) = (Some(why), true);
+            return;
+        }
+        let fat = self.roots.iter().any(|r| on_fat(r));
+        let listers = self.roots.clone().map(Lister::new);
+        let mut told = Instant::now();
+        let mut queue = VecDeque::from([(PathBuf::new(), false)]);
+        while let Some((rel, hidden)) = queue.pop_front() {
+            // Both at once.
+            listers.iter().for_each(|l| drop(l.ask.send(rel.clone())));
+            let Some(left) = self.take(&listers[LEFT], &rel, &mut told, &mut tell) else { return };
+            let Some(right) = self.take(&listers[RIGHT], &rel, &mut told, &mut tell) else { return };
+            let l = match (&left, &right) {
+                (Some(l), Some(r)) => level(&self.roots, &rel, hidden, [l, r], fat),
+                _ => Level { diffs: vec![Diff { rel: rel.clone(), kind: Kind::Unread, dir: true, size: 0, online: 0, hidden }], ..Default::default() },
+            };
+            let mut f = self.found();
+            f.dirs += 1;
+            if left.is_some() && right.is_some() {
+                f.folders.insert(key(&rel), l.folder);
+            }
+            f.diffs.extend(l.diffs.into_iter().map(|d| (key(&d.rel), d)));
+            if f.diffs.len() > MOST {
+                (f.much, f.done) = (true, true);
+                return;
+            }
+            queue.extend(l.deeper);
+        }
+        self.found().judged = true;
+        // How much there is in the folders of one side.
+        let only: Vec<(String, PathBuf, usize)> = self.found().diffs.iter().filter(|d| d.1.dir).filter_map(|(k, d)| if let Kind::Only(s) = d.kind { Some((k.clone(), d.rel.clone(), s)) } else { None }).collect();
+        for (k, rel, side) in only {
+            let (mut size, mut online, mut queue) = (0, 0, vec![rel]);
+            while let Some(rel) = queue.pop() {
+                let _ = listers[side].ask.send(rel.clone());
+                let Some(list) = self.take(&listers[side], &rel, &mut told, &mut tell) else { return };
+                let dir = at(&self.roots[side], &rel);
+                for e in list.unwrap_or_default() {
+                    if !e.is_dir {
+                        size += e.size;
+                        online += e.is_placeholder() as usize;
+                    } else if !e.is_placeholder() && !crate::walk::is_link(&dir, &e) {
+                        queue.push(rel.join(&e.name));
+                    }
+                }
+                self.found().dirs += 1;
+            }
+            if let Some(d) = self.found().diffs.get_mut(&k) {
+                (d.size, d.online) = (size, online);
+            }
+        }
+        self.found().done = true;
+    }
+
+    /// The answer about `rel`. Some(None): it cannot be read. None: nobody wants to know any more.
+    fn take(&self, l: &Lister, rel: &Path, told: &mut Instant, tell: &mut impl FnMut()) -> Option<Option<Vec<Entry>>> {
+        let since = Instant::now();
+        let mut again: Option<Instant> = None;
+        loop {
+            if self.token.is_cancelled() {
+                return None;
+            }
+            if told.elapsed() > TELL_EVERY {
+                *told = Instant::now();
+                tell();
+            }
+            if again.is_some_and(|t| t.elapsed() > ASK_AGAIN) {
+                again = None;
+                let _ = l.ask.send(rel.to_path_buf());
+            }
+            let silent = match l.got.recv_timeout(Duration::from_millis(100)) {
+                Ok(Ok(v)) => {
+                    self.found().silent = false;
+                    return Some(Some(v));
+                }
+                Ok(Err(Miss::Unread)) | Err(RecvTimeoutError::Disconnected) => return Some(None),
+                Ok(Err(Miss::Silent)) => {
+                    again = Some(Instant::now());
+                    true
+                }
+                Err(RecvTimeoutError::Timeout) => again.is_some() || since.elapsed() > SILENT,
+            };
+            if silent && !std::mem::replace(&mut self.found().silent, true) {
+                *told = Instant::now();
+                tell();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
