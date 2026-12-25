@@ -556,6 +556,73 @@ try {
       Check 'smaller pictures made' (& $made)
     }
   } finally { Remove-Item -Recurse -Force $d; $d = $all }
+  # 20. A picture of its own in Quick Look: turned in the file, cropped into a new one.
+  $all = $d; $d = Join-Path $env:TEMP "fm-uia-crop-$PID"; New-Item -ItemType Directory $d | Out-Null
+  try {
+    $b = New-Object System.Drawing.Bitmap 400, 300; $b.Save("$d\a.png"); $b.Dispose(); $first = (Get-FileHash "$d\a.png").Hash
+    Other @('--dev-keys', 'size:1100:700,sel:0,ql,wait:800') {
+      param($r)
+      $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook'))
+      $right = Wait $ql 'Otočit doprava'; $c = @(Kids $ql)
+      "  picture: " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)' $($_.Current.AcceleratorKey)" }) -join ', ')
+      Check 'buttons of a picture' ((($c | ForEach-Object { "$($_.Current.Name) $($_.Current.AcceleratorKey)" }) -join ',') -eq 'Otočit doleva Shift+R,Otočit doprava R,Oříznout C,Otevřít Enter')
+      [Ev]::Said.Clear()
+      [System.Windows.Automation.Automation]::AddAutomationEventHandler([System.Windows.Automation.AutomationElement]::NotificationEvent, $ql, [System.Windows.Automation.TreeScope]::Subtree, [Delegate]::CreateDelegate([System.Windows.Automation.AutomationEventHandler], [Ev].GetMethod('OnSaid')))
+      $right.GetCurrentPattern($Inv).Invoke()
+      for ($i = 0; $i -lt 300 -and (Get-FileHash "$d\a.png").Hash -eq $first; $i++) { Start-Sleep -Milliseconds 100 }
+      Start-Sleep -Milliseconds 500; $script:turned = (Get-FileHash "$d\a.png").Hash
+      Check 'turned in the file' ($turned -ne $first)
+      "  said: $([Ev]::Said -join ' | ')"
+      Check 'a turn is announced once' (@([Ev]::Said | Where-Object { $_ -like 'Otočeno*' }).Count -eq 1 -and [Ev]::Said -contains 'Otočeno doprava')
+      (Wait $ql 'Oříznout').GetCurrentPattern($Inv).Invoke()
+      $frame = Wait $ql 'Výřez'; $save = Wait $ql 'Uložit výřez'; $c = @(Kids $ql)
+      "  crop: " + (($c | ForEach-Object { "$($_.Current.LocalizedControlType) '$($_.Current.Name)' $($_.Current.IsEnabled)" }) -join ', ')
+      $size = { $frame.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value }
+      Check 'frame of the crop' ((& $size) -match '^300 × 400 px, od 0, 0$' -and $frame.Current.HasKeyboardFocus -and -not $save.Current.IsEnabled)
+      (Wait $ql 'Zrušit').GetCurrentPattern($Inv).Invoke(); $null = Wait $ql 'Oříznout'
+      Check 'the crop is left alone' (@(Kids $ql | Where-Object { $_.Current.Name -eq 'Výřez' }).Count -eq 0)
+    }
+    # The mouse has no way through UI Automation: the frame is moved by the keys of the dev run.
+    Other @('--dev-keys', 'size:1100:700,sel:0,ql,wait:1500,ql:c,ql:ctrl+shift+left,wait:60000') {
+      param($r)
+      $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook')); $save = Wait $ql 'Uložit výřez'
+      for ($i = 0; $i -lt 300 -and -not $save.Current.IsEnabled; $i++) { Start-Sleep -Milliseconds 100 }
+      $value = (Wait $ql 'Výřez').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+      $save.GetCurrentPattern($Inv).Invoke()
+      for ($i = 0; $i -lt 300 -and $ql.Current.Name -notlike 'a – výřez.png, *'; $i++) { Start-Sleep -Milliseconds 100 }
+      "  cropped: $value, '$($ql.Current.Name)'"
+      Check 'cropped into a new file' ($value -eq '290 × 400 px, od 0, 0' -and (Test-Path -LiteralPath "$d\a – výřez.png") -and $ql.Current.Name -like 'a – výřez.png, *' -and (Get-FileHash "$d\a.png").Hash -eq $turned)
+    }
+  } finally { Remove-Item -Recurse -Force $d; $d = $all }
+  # 21. The sheet that merges pictures and PDFs, over files of its own.
+  $all = $d; $d = Join-Path $env:TEMP "fm-uia-pdf-$PID"; New-Item -ItemType Directory $d | Out-Null
+  try {
+    foreach ($n in 'a.png', 'b.png') { $b = New-Object System.Drawing.Bitmap 40, 30; $b.Save("$d\$n"); $b.Dispose() }
+    Set-Content -Encoding ascii "$d\c.pdf" 'none'
+    Other @('--dev-keys', 'selall,merge,wait:2500') {
+      param($r)
+      $sheet = Named $r $CT::Group 'Sloučit do PDF: 3 soubory'
+      $say = { (Kids $sheet | Where-Object { $_.Current.ControlType -eq $CT::ListItem } | ForEach-Object { $_.Current.Name }) -join ' | ' }
+      $on = { (Kids $sheet | Where-Object { $_.Current.ControlType -eq $CT::Button -and $_.Current.IsEnabled } | ForEach-Object { $_.Current.Name }) -join ',' }
+      "  merge: $(& $say); $(& $on); $($sheet.Current.HelpText)"
+      Check 'what stays out is counted' ($sheet.Current.HelpText -eq '1 soubor se nesloučí')
+      Check 'merge sheet' ((& $say) -eq '1 z 3, a.png, obrázek | 2 z 3, b.png, obrázek | 3 z 3, c.pdf, nejde přečíst' -and (& $on) -eq 'Dolů,Zrušit,Sloučit')
+      $row = @(Kids $sheet)[1]; $row.GetCurrentPattern($Sel).Select(); Start-Sleep -Milliseconds 400
+      Check 'row picked' ((& $on) -eq 'Nahoru,Dolů,Zrušit,Sloučit' -and @(Kids $sheet)[1].GetCurrentPattern($Sel).Current.IsSelected)
+      (Named $sheet $CT::Button 'Nahoru').GetCurrentPattern($Inv).Invoke(); Start-Sleep -Milliseconds 400
+      "  moved: $(& $say)"
+      Check 'row moved' ((& $say) -like '1 z 3, b.png, obrázek | 2 z 3, a.png*' -and @(Kids $sheet)[0].GetCurrentPattern($Sel).Current.IsSelected)
+      [Ev]::Said.Clear()
+      [System.Windows.Automation.Automation]::AddAutomationEventHandler([System.Windows.Automation.AutomationElement]::NotificationEvent, $r, [System.Windows.Automation.TreeScope]::Subtree, [Delegate]::CreateDelegate([System.Windows.Automation.AutomationEventHandler], [Ev].GetMethod('OnSaid')))
+      (Named $sheet $CT::Button 'Sloučit').GetCurrentPattern($Inv).Invoke()
+      $made = Join-Path $d "$(Split-Path $d -Leaf).pdf"
+      for ($i = 0; $i -lt 300 -and -not (Test-Path $made); $i++) { Start-Sleep -Milliseconds 100 }
+      Check 'merged PDF made' (Test-Path $made)
+      for ($i = 0; $i -lt 300 -and -not ([Ev]::Said -like '*V PDF chyb*'); $i++) { Start-Sleep -Milliseconds 100 }
+      "  said: $([Ev]::Said -join ' | ')"
+      Check 'what is missing is announced' ([bool]([Ev]::Said -like '*V PDF chybí „c.pdf“ (nejde přečíst).'))
+    }
+  } finally { Remove-Item -Recurse -Force $d; $d = $all }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"
 } finally {
   if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }

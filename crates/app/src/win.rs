@@ -176,6 +176,8 @@ const TIMER_POOLS: usize = 0xF1;
 static POOLS_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Window: the next try to draw after a failure (`draw_failed`).
 const TIMER_DRAW: usize = 0xF2;
+/// The next try to have the blurred desktop behind the window (`Gfx::again`).
+const TIMER_GLASS: usize = 0xF3;
 const TIMER_FS: usize = 1;
 const TIMER_NOTE: usize = 2;
 /// A close that came during a menu, drag or shell dialog, tried again (nested()).
@@ -1107,6 +1109,8 @@ pub(crate) fn follow_drives_in(a: &mut App, left: impl Fn(&Path) -> bool) {
     crate::sidebar::rebuild(a);
     crate::placebar::drives_changed(a);
     crate::dups::forget(&left);
+    crate::usage::forget(&left);
+    crate::compare::leave(a, &left);
     // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
     // cancelled first so its edit does not outlive the item.
     let (cur, focus) = (a.cur, a.focus);
@@ -1665,6 +1669,9 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 let w = wide(side);
                 let _ = unsafe { SetWindowTextW(h, PCWSTR(w.as_ptr())) };
             }
+        } else if step == "merge" {
+            // The merge sheet on the selection; keys order the rows and start it.
+            crate::actions::merge::open(app);
         } else if crate::devlist::step(app, step, &mut log) || crate::tree::dev(app, step, &mut log) {
         } else if step == "longest" {
             let (ms, msg) = longest.replace((0, 0));
@@ -1959,15 +1966,27 @@ fn menu_mode(shade: crate::theme::Shade) {
 
 /// The theme again after the user's choice or Windows' colours changed, in one window.
 pub fn restyle(app: &mut App) {
-    app.theme = crate::theme::Theme::of(app.prefs.style);
-    menu_mode(app.prefs.style.shade);
-    // The backdrop is part of the device's composition tree: another kind needs a new one.
-    if app.gfx.as_ref().is_some_and(|g| g.has_device() && g.see_through() != wants_backdrop(app)) {
-        drop_device(app);
+    let theme = crate::theme::Theme::of(app.prefs.style);
+    // The last picture of the plain look covers the change (`Gfx::show`): without the holes that show
+    // the Mica, or the new one would be seen through it.
+    if app.mica && theme.glass.is_some() && crate::glass::transparency_allowed() {
+        app.mica = false;
+        paint_now(app);
     }
+    app.theme = theme;
+    menu_mode(app.prefs.style.shade);
     // Its text carries the colours of the theme it was set in.
     app.pane.forget_bitmap();
-    setup_dwm(app);
+    // The backdrop is part of the device's composition tree: another kind needs a new one. The
+    // window's frame changes with its first picture (paint_now), not under the old one.
+    if app.gfx.as_ref().is_some_and(|g| !g.has_device() || g.see_through() != wants_backdrop(app)) {
+        drop_device(app);
+        // Its first picture lies over the last one for a moment, and nobody knows yet whether there
+        // will be Mica: paint_now asks for the next one when there is.
+        app.mica = false;
+    } else {
+        setup_dwm(app);
+    }
     app.relayout();
     rebuild_edits(app);
     crate::quicklook::restyle(app);
@@ -1991,7 +2010,7 @@ pub fn watch_pools() {
     }
 }
 
-/// Frees the window's device and what was made for it; the next paint attaches again.
+/// Frees what was made for the window's device; the next paint attaches a new one.
 fn drop_device(app: &mut App) {
     forget_bitmaps(app);
     if let Some(g) = app.gfx.as_mut() {
@@ -2025,9 +2044,6 @@ fn setup_dwm(app: &mut App) {
         );
         let hc = app.theme.mode == crate::theme::Mode::HighContrast;
         let glass = app.theme.glass.is_some();
-        if !glass {
-            let _ = crate::glass::host_backdrop(app.hwnd, false);
-        }
         let backdrop = if hc || glass { DWMSBT_NONE } else { DWMSBT_MAINWINDOW };
         app.mica = !hc
             && !glass
@@ -2177,7 +2193,7 @@ pub fn paint_for_dev(app: &mut App) {
 fn draw_failed(app: &mut App, e: &Error) {
     if crate::gfx::device_lost(e) {
         drop_device(app);
-    } else {
+    } else if e.code() != crate::glass::LATE {
         forget_bitmaps(app);
     }
     let Some(g) = app.gfx.as_mut() else { return };
@@ -2190,16 +2206,25 @@ fn draw_failed(app: &mut App, e: &Error) {
     }
 }
 
+/// DWM was late with the blurred desktop: a new device tries it again, unless the look is another one
+/// by now or has it already.
+fn glass_again(app: &mut App) {
+    if wants_backdrop(app) && app.gfx.as_ref().is_some_and(|g| !g.see_through()) {
+        drop_device(app);
+        app.invalidate();
+    }
+}
+
 fn paint_now(app: &mut App) {
     crate::panes::catch_up(app);
     crate::panes::each_shown(app, crate::scroll::step);
     let Some(mut g) = app.gfx.take() else { return };
+    // Something else invalidated the window before the next try is due.
+    if !g.on_window() && g.trouble.waiting() {
+        app.gfx = Some(g);
+        return;
+    }
     if !g.has_device() {
-        // Something else invalidated the window before the next try is due.
-        if g.trouble.waiting() {
-            app.gfx = Some(g);
-            return;
-        }
         let (w, h) = (
             (app.w * app.scale).round() as u32,
             (app.h * app.scale).round() as u32,
@@ -2220,9 +2245,22 @@ fn paint_now(app: &mut App) {
     let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| g.frame(app.scale, |c| paint::paint(app, c))));
     crate::win::trace("frame");
     app.gfx_ref = None;
-    app.gfx = Rc::try_unwrap(g).ok();
+    let mut g = Rc::try_unwrap(g).ok();
+    // The first picture of a new device goes on the window, with the frame of its look.
+    let mica = app.mica;
+    let painted = painted.map(|r| r.and_then(|()| g.as_mut().map_or(Ok(true), |g| g.show(app.hwnd, || setup_dwm(app)))));
+    if let Some(wait) = g.as_mut().and_then(|g| g.again.take()) {
+        unsafe {
+            SetTimer(Some(app.hwnd), TIMER_GLASS, wait.as_millis() as u32, None);
+        }
+    }
+    app.gfx = g;
+    if app.mica != mica {
+        app.invalidate();
+    }
     match painted {
-        Ok(Ok(())) => {
+        Ok(Ok(false)) => return paint_now(app),
+        Ok(Ok(true)) => {
             if let Some(g) = app.gfx.as_mut() {
                 g.trouble.over();
             }
@@ -2831,6 +2869,10 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         }
                         app.invalidate();
                     }
+                    TIMER_GLASS => {
+                        let _ = KillTimer(Some(hwnd), TIMER_GLASS);
+                        glass_again(app);
+                    }
                     crate::shellwin::TIMER => crate::shellwin::replay(app),
                     TIMER_CLOSE => {
                         let _ = KillTimer(Some(hwnd), TIMER_CLOSE);
@@ -2927,6 +2969,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 crate::search::forget(hwnd);
                 // fm stays resident: the window's device and bitmaps must not.
                 drop_device(app);
+                app.gfx = None;
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -2974,5 +3017,152 @@ mod tests {
         assert_eq!(cascade(r(-3000, 0, 1000, 2000), work, 26), r(0, 0, 1920, 1040));
         // A monitor left of the primary one.
         assert_eq!(cascade(r(-1900, 50, -900, 700), r(-1920, 0, 0, 1080), 26), r(-1874, 76, -874, 726));
+    }
+
+    /// fm in the glass look with a real window that is not shown yet.
+    fn glass_app() -> App {
+        let hwnd = crate::gfx::tests::window();
+        let mut app = App::new(Loc::Folder(std::path::PathBuf::from(r"Q:\seznam")));
+        app.tab_mut().loading = false;
+        app.hwnd = hwnd;
+        (app.w, app.h) = (320.0, 240.0);
+        app.prefs.style.look = crate::theme::Look::Glass;
+        app.theme = crate::theme::Theme::of(app.prefs.style);
+        app.relayout();
+        app
+    }
+
+    fn end(mut app: App) {
+        app.gfx = None;
+        let _ = unsafe { DestroyWindow(app.hwnd) };
+    }
+
+    /// Windows gives no backdrop after all: the window must not wait for its loop to have a picture.
+    #[test]
+    fn without_a_backdrop_the_first_picture_is_there_at_once() {
+        let mut app = glass_app();
+        if !wants_backdrop(&app) {
+            return end(app);
+        }
+        crate::gfx::tests::FAKE.set(Some("glass"));
+        paint_now(&mut app);
+        let g = app.gfx.as_ref().unwrap();
+        let state = (g.has_device(), g.see_through(), g.trouble.waiting());
+        let _ = unsafe { ShowWindow(app.hwnd, SW_SHOWNOACTIVATE) };
+        // In the light and in the dark theme the empty window is one colour.
+        let seen = |app: &App| dev::seen(app.hwnd);
+        let t = std::time::Instant::now();
+        while seen(&app).ends_with("colours 1") && t.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let what = seen(&app);
+        end(app);
+        assert_eq!(state, (true, false, false), "{what}");
+        assert!(!what.ends_with("colours 1"), "{what}");
+    }
+
+    fn look(app: &mut App, l: crate::theme::Look) {
+        app.prefs.style.look = l;
+        restyle(app);
+    }
+
+    fn state(app: &App) -> (bool, bool, bool) {
+        let g = app.gfx.as_ref().unwrap();
+        (g.on_window(), g.see_through(), g.trouble.waiting())
+    }
+
+    /// Between two looks two pictures lie over each other for a moment: the upper one has no holes.
+    #[test]
+    fn a_picture_that_covers_another_is_opaque() {
+        let mut app = glass_app();
+        if !wants_backdrop(&app) {
+            return end(app);
+        }
+        paint_now(&mut app);
+        let alpha = |app: &App| app.gfx.as_ref().unwrap().alpha();
+        // The first one of the plain look, and only the next one shows the Mica.
+        look(&mut app, crate::theme::Look::Classic);
+        paint_now(&mut app);
+        let (first, mica) = (alpha(&app), app.mica);
+        paint_now(&mut app);
+        let next = alpha(&app);
+        // The last one of the plain look, while the new device has not drawn.
+        look(&mut app, crate::theme::Look::Glass);
+        let last = alpha(&app);
+        paint_now(&mut app);
+        let glass = state(&app);
+        end(app);
+        assert_eq!((first, mica, next, last, glass), (255, true, 0, 255, (true, true, false)));
+    }
+
+    /// DWM does not take the picture over the blurred desktop in time: the window has an opaque one
+    /// instead, whatever was there before, and the blurred desktop comes later.
+    #[test]
+    fn a_late_backdrop_is_not_waited_for() {
+        let mut app = glass_app();
+        if !wants_backdrop(&app) {
+            return end(app);
+        }
+        crate::glass::ready(app.hwnd).unwrap();
+        let mut was = Vec::new();
+        // At first nothing is on the window, then a glass picture.
+        for _ in 0..2 {
+            crate::gfx::tests::FAKE.set(Some("late"));
+            paint_now(&mut app);
+            was.push((state(&app), unsafe { KillTimer(Some(app.hwnd), TIMER_GLASS).is_ok() }));
+            glass_again(&mut app);
+            paint_now(&mut app);
+            was.push((state(&app), unsafe { KillTimer(Some(app.hwnd), TIMER_GLASS).is_ok() }));
+            drop_device(&mut app);
+        }
+        end(app);
+        assert_eq!(was, [((true, false, false), true), ((true, true, false), false)].repeat(2));
+    }
+
+    /// The graphics card is not through with the first picture of a new device: nothing is painted
+    /// until the pause is over, or each move of the mouse would wait for the card again.
+    #[test]
+    fn an_unfinished_picture_is_tried_again_after_a_pause() {
+        let mut app = glass_app();
+        app.prefs.style.look = crate::theme::Look::Classic;
+        restyle(&mut app);
+        paint_now(&mut app);
+        drop_device(&mut app);
+        crate::gfx::tests::FAKE.set(Some("card"));
+        paint_now(&mut app);
+        let mut was = vec![state(&app)];
+        paint_now(&mut app);
+        was.push(state(&app));
+        let due = unsafe { KillTimer(Some(app.hwnd), TIMER_DRAW).is_ok() };
+        app.gfx.as_mut().unwrap().trouble.try_now();
+        paint_now(&mut app);
+        was.push(state(&app));
+        end(app);
+        assert_eq!((was, due), (vec![(false, false, true), (false, false, true), (true, false, false)], true));
+    }
+
+    /// Windows says a change of its theme with several messages, and the next paint comes after them.
+    #[test]
+    fn the_frame_changes_with_the_picture_not_before_it() {
+        let mut app = glass_app();
+        if !wants_backdrop(&app) {
+            return end(app);
+        }
+        paint_now(&mut app);
+        let backdrop = |app: &App| unsafe {
+            let mut b = DWMSBT_AUTO;
+            DwmGetWindowAttribute(app.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&mut b as *mut DWM_SYSTEMBACKDROP_TYPE).cast(), 4).unwrap();
+            b
+        };
+        let mut was = vec![backdrop(&app)];
+        app.prefs.style.look = crate::theme::Look::Classic;
+        for _ in 0..3 {
+            restyle(&mut app);
+            was.push(backdrop(&app));
+        }
+        paint_now(&mut app);
+        was.push(backdrop(&app));
+        end(app);
+        assert_eq!((&was[1..4], was[4]), (&[was[0]; 3][..], DWMSBT_MAINWINDOW));
     }
 }

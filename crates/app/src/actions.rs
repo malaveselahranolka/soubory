@@ -1,11 +1,11 @@
 //! „Rychlé akce“: what fm does itself with the selected pictures (turning, another size, another
 //! format). Here is what a selection offers, the run over all its files as one step for undo, and
 //! what is said at the end; the work on one file is `picture.rs`.
-use crate::app::App;
+use crate::app::{App, Loc};
 use crate::picture::{self, Format, Job, New, No, Turned};
 use crate::progress::{self, Plan};
 use crate::shell::ops::{self, Fact, Item, Kind, Report};
-use crate::shell::{self, C_RESIZE, C_TO_JPG, C_TO_PNG, C_TURN_LEFT, C_TURN_RIGHT};
+use crate::shell::{self, C_CROP, C_MERGE, C_RESIZE, C_TO_JPG, C_TO_PDF, C_TO_PNG, C_TURN_LEFT, C_TURN_RIGHT};
 use crate::swap::{self, Stamp};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,11 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Imaging::WICRect;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::core::HRESULT;
+
+pub mod merge;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
@@ -23,6 +26,8 @@ pub enum Act {
     /// The longer side has at most so many pixels.
     Resize(u32),
     Convert(Format),
+    /// To this part of the picture in Quick Look, which was read from the file of then.
+    Crop(WICRect, Option<Stamp>),
 }
 
 fn ext(p: &Path) -> String {
@@ -30,7 +35,7 @@ fn ext(p: &Path) -> String {
 }
 
 /// By its name. An icon holds its picture in several sizes, which nobody wants turned or converted.
-fn is_picture(p: &Path) -> bool {
+pub fn is_picture(p: &Path) -> bool {
     let e = ext(p);
     crate::preview::is_image(&e) && e != "ico"
 }
@@ -45,13 +50,22 @@ fn is(p: &Path, f: Format) -> bool {
 /// Files to work with, and whether each is only online.
 pub type Files = Vec<(PathBuf, bool)>;
 
-/// The selected files, when every one of them is a picture on a disk. What is in the Bin (a search
-/// lists it) is none: a new file would lie there unseen, and one brought back would be turned.
-fn pictures(app: &App) -> Option<Files> {
+/// The selected files, when every one of them is on a disk and `fits` by its name. What is in the Bin (a
+/// search lists it) is none: a new file would lie there unseen, and one brought back would be turned.
+fn chosen(app: &App, fits: fn(&Path) -> bool) -> Option<Files> {
     crate::shellns::selected_files(app)?;
     let t = app.tab();
-    let one = |i: usize| (!t.entries[i].is_dir && is_picture(&t.path_of(i)) && !crate::tags::binned(&t.path_of(i))).then(|| (t.path_of(i), fm_fs::attrs::is_cloud_placeholder(t.entries[i].attrs)));
+    let one = |i: usize| (!t.entries[i].is_dir && fits(&t.path_of(i)) && !crate::tags::binned(&t.path_of(i))).then(|| (t.path_of(i), fm_fs::attrs::is_cloud_placeholder(t.entries[i].attrs)));
     t.sel.indices().into_iter().map(one).collect()
+}
+
+/// Whether Quick Look may turn and crop this row: a picture on a disk, where fm changes files, and not
+/// in the Bin, which a search lists too.
+pub fn in_look(app: &App, i: usize) -> bool {
+    let (t, e) = (app.tab(), &app.tab().entries[i]);
+    let file = !e.is_dir && e.shell.is_none() && !matches!(t.loc, Loc::Shell { .. });
+    let path = t.path_of(i);
+    app.pick.is_none() && !t.loc.only_shows() && file && !e.is_placeholder() && is_picture(&path) && !crate::tags::binned(&path)
 }
 
 /// The rows of the menu „Rychlé akce“ for the selection, None for a line. Empty: it has none.
@@ -59,10 +73,18 @@ pub fn rows(app: &App) -> Vec<Option<(u32, &'static str)>> {
     if app.pick.is_some() || app.tab().loc.only_shows() {
         return Vec::new();
     }
-    let Some(paths) = pictures(app) else { return Vec::new() };
-    let mut v = vec![Some((C_TURN_RIGHT, "Otočit doprava")), Some((C_TURN_LEFT, "Otočit doleva")), None, Some((C_RESIZE, "Změnit velikost…")), None];
+    let merge = Some((C_MERGE, "Sloučit do PDF…"));
+    let Some(paths) = chosen(app, is_picture) else {
+        return if chosen(app, merge::fits).is_some_and(|p| p.len() > 1) { vec![merge] } else { Vec::new() };
+    };
+    let mut v = vec![Some((C_TURN_RIGHT, "Otočit doprava")), Some((C_TURN_LEFT, "Otočit doleva")), None];
+    if paths.len() == 1 {
+        v.push(Some((C_CROP, "Oříznout…")));
+    }
+    v.extend([Some((C_RESIZE, "Změnit velikost…")), None]);
     let to = [(Format::Jpg, C_TO_JPG, "Převést na JPG"), (Format::Png, C_TO_PNG, "Převést na PNG")];
     v.extend(to.into_iter().filter(|(f, ..)| !paths.iter().all(|p| is(&p.0, *f))).map(|(_, id, name)| Some((id, name))));
+    v.extend([None, if paths.len() > 1 { merge } else { Some((C_TO_PDF, "Vytvořit PDF")) }]);
     v
 }
 
@@ -72,20 +94,31 @@ pub fn command(app: &mut App, id: u32) {
         C_TURN_RIGHT => run(app, Act::Turn(1)),
         C_TURN_LEFT => run(app, Act::Turn(3)),
         C_RESIZE => crate::resize::open(app),
+        C_CROP => match ready(app) {
+            Some(p) if p.len() == 1 => crate::quicklook::crop(app),
+            Some(_) => app.fail("Nejdřív vyberte jeden obrázek."),
+            None => {}
+        },
         C_TO_JPG => run(app, Act::Convert(Format::Jpg)),
         C_TO_PNG => run(app, Act::Convert(Format::Png)),
+        C_MERGE => merge::open(app),
+        C_TO_PDF => merge::one(app),
         _ => {}
     }
 }
 
 /// The pictures to work with, or the reason on screen.
 pub fn ready(app: &mut App) -> Option<Files> {
+    checked(app, is_picture, "Nejdřív vyberte obrázky.")
+}
+
+fn checked(app: &mut App, fits: fn(&Path) -> bool, none: &str) -> Option<Files> {
     if app.refuses() {
         return None;
     }
-    let paths = pictures(app);
+    let paths = chosen(app, fits);
     match &paths {
-        None => app.fail("Nejdřív vyberte obrázky."),
+        None => app.fail(none),
         Some(p) if p.iter().any(|p| crate::fsys::hung(&p.0)) => {
             app.fail(shell::HUNG);
             return None;
@@ -130,9 +163,70 @@ fn start(app: &mut App, act: Act, paths: Vec<PathBuf>, fetch: bool) {
     let told = Arc::new(Mutex::new(Told { all: paths.len(), ..Default::default() }));
     let plan = Plan { sources: paths.clone(), ..Default::default() };
     let theirs = told.clone();
-    let what = format!("{} {}", act.noun(), if let [p] = &paths[..] { format!("„{}“", ops::name(p)) } else { format!("{} obrázků", paths.len()) });
     let since = Instant::now();
-    crate::undo::run_here(app, what, plan, move |owner| work(owner, act, &paths, fetch, &mut theirs.lock().unwrap()), Box::new(move |app, r| over(app, act, r, &told.lock().unwrap(), since)));
+    crate::undo::run_here(app, act.what(&paths), plan, move |owner| work(owner, act, &paths, fetch, &mut theirs.lock().unwrap()), Box::new(move |app, r| over(app, act, r, &told.lock().unwrap(), since)));
+}
+
+/// Turns or crops the picture `path` for Quick Look over the window `owner`. What came of it, and what
+/// there is to say, goes there; to the window, when it does not show that picture any more.
+pub fn look(owner: HWND, act: Act, path: PathBuf) {
+    // A crop that has waited for this turn goes with it.
+    let lost = |p: &Path, text: &str| format!("{text}{}", if crate::quicklook::saves(p) { " Výřez se neuložil." } else { "" }).trim_start().to_string();
+    if crate::fsys::hung(&path) {
+        let text = lost(&path, shell::HUNG);
+        if crate::quicklook::over(owner, act, &path, false, None, None, &text).0 != Look::Here {
+            to_window(crate::win::app_at(owner), |a| a.fail(&text));
+        }
+        return;
+    }
+    let told = Arc::new(Mutex::new((Told { all: 1, ..Default::default() }, None, None)));
+    let (what, plan, asked) = (act.what(std::slice::from_ref(&path)), Plan { sources: vec![path.clone()], ..Default::default() }, owner.0 as isize);
+    let (theirs, one, since) = (told.clone(), path.clone(), Instant::now());
+    let work = move |h| {
+        let mut t = theirs.lock().unwrap();
+        let r = work(h, act, std::slice::from_ref(&one), false, &mut t.0);
+        t.1 = r.made.first().and_then(|p| Some((p.clone(), crate::fsys::entry_of(p)?)));
+        t.2 = match r.facts.first() {
+            Some(Fact::Turned { stamp, .. }) => Some(*stamp),
+            _ => r.made.first().and_then(|p| p.metadata().ok()).and_then(|m| Some((m.len(), m.modified().ok()?))),
+        };
+        r
+    };
+    let after = move |mut app: Option<&mut App>, r: &Report| {
+        let (told, new, left) = std::mem::take(&mut *told.lock().unwrap());
+        let (done, said) = (!r.facts.is_empty(), words(act, &told, &r.made, None));
+        let text = if done { said.clone() } else { lost(&path, &said) };
+        let now = new.as_ref().map_or_else(|| path.clone(), |n| n.0.clone());
+        let (look, then) = crate::quicklook::over(HWND(asked as *mut _), act, &path, done, new, left, &text);
+        match look {
+            Look::Here => _ = app.as_deref_mut().map(|a| select(a, r, since)),
+            _ if text != said => to_window(app.as_deref_mut(), |a| a.fail(&text)),
+            // The user is at another picture by now, and stays there.
+            Look::Elsewhere => to_window(app.as_deref_mut(), |a| say(a, act, r, &told, true)),
+            Look::Closed if app.is_some() => over(app.as_deref_mut(), act, r, &told, since),
+            Look::Closed => to_window(None, |a| say(a, act, r, &told, true)),
+        }
+        if let Some(then) = then {
+            to_window(app, |a| crate::quicklook::after(a, now, left, then));
+        }
+    };
+    crate::undo::run_plan(owner, what, plan, work, Box::new(after));
+}
+
+/// What Quick Look shows when an operation for it is over.
+#[derive(PartialEq, Debug)]
+pub enum Look {
+    Here,
+    Elsewhere,
+    Closed,
+}
+
+/// The window that asked, or any other one when it has closed.
+fn to_window(app: Option<&mut App>, f: impl FnOnce(&mut App)) {
+    let any = || crate::win::windows().first().and_then(|&h| unsafe { crate::win::app_of(h).as_mut() });
+    if let Some(a) = app.or_else(any) {
+        f(a);
+    }
 }
 
 // ---- on the worker -------------------------------------------------------------------------------
@@ -326,6 +420,7 @@ fn one(act: Act, p: &Path, fetch: bool, apart: &Path) -> Result<(Made, Why, bool
         },
         Act::Resize(side) => (picture::made_of(p, &Job { side: Some(side), ..Default::default() })?, format!("{stem} – {side} px"), Why::Asked),
         Act::Convert(f) => (picture::made_of(p, &Job { format: Some(f), ..Default::default() })?, stem.into_owned(), Why::Asked),
+        Act::Crop(part, was) => (picture::made_of(p, &Job { crop: Some(part), was, ..Default::default() })?, format!("{stem} – výřez"), Why::Asked),
     };
     let New { bytes, format, white, first } = new;
     let (dir, name) = (p.parent().ok_or(No::Unread)?, format!("{name}.{}", format.ext()));
@@ -405,12 +500,18 @@ fn by(n: usize, one: &'static str, few: &'static str, many: &'static str) -> &'s
 }
 
 impl Act {
+    /// The step for undo.
+    fn what(self, paths: &[PathBuf]) -> String {
+        format!("{} {}", self.noun(), if let [p] = paths { format!("„{}“", ops::name(p)) } else { format!("{} obrázků", paths.len()) })
+    }
+
     /// For undo: „otočení 12 obrázků“.
     fn noun(self) -> &'static str {
         match self {
             Act::Turn(_) => "otočení",
             Act::Resize(_) => "zmenšení",
             Act::Convert(_) => "převedení",
+            Act::Crop(..) => "oříznutí",
         }
     }
 
@@ -419,6 +520,7 @@ impl Act {
             Act::Turn(_) => "otočit",
             Act::Resize(_) => "zmenšit",
             Act::Convert(_) => "převést",
+            Act::Crop(..) => "oříznout",
         }
     }
 
@@ -432,6 +534,7 @@ impl Act {
             Act::Resize(_) => "Zmenšuje",
             Act::Convert(_) if few => "Převádějí",
             Act::Convert(_) => "Převádí",
+            Act::Crop(..) => "Ořezává",
         };
         format!("{verb} se {}", if let [p] = paths { format!("„{}“", ops::name(p)) } else { count(paths.len()) })
     }
@@ -443,6 +546,7 @@ impl Act {
             Act::Turn(_) => "Otočen",
             Act::Resize(_) => "Zmenšen",
             Act::Convert(_) => "Převeden",
+            Act::Crop(..) => "Oříznut",
         };
         format!("{verb}{end} {}.", count(n))
     }
@@ -477,8 +581,11 @@ fn reason(act: Act, p: &Path, no: &No) -> String {
 }
 
 /// Everything there is to say at the end. Empty: it can be seen.
-fn words(act: Act, t: &Told, saved: Option<&str>) -> String {
+fn words(act: Act, t: &Told, made: &[PathBuf], saved: Option<&str>) -> String {
     let mut v = Vec::new();
+    if let (Act::Crop(..), [p]) = (act, made) {
+        v.push(format!("Uloženo jako „{}“. Originál zůstal beze změny.", ops::name(p)));
+    }
     match &t.failed[..] {
         [] => {}
         [(p, no)] => {
@@ -533,13 +640,25 @@ fn words(act: Act, t: &Told, saved: Option<&str>) -> String {
 /// In the window that asked, once all is done.
 fn over(app: Option<&mut App>, act: Act, r: &Report, told: &Told, since: Instant) {
     let Some(app) = app else { return };
-    let dir = r.made.first().and_then(|p| p.parent());
-    let shown = crate::panes::with_folder(app, dir).is_some();
+    let shown = select(app, r, since);
+    say(app, act, r, told, !shown);
+}
+
+/// The new files are selected where their folder is shown, unless the user has long gone on. False:
+/// it is not shown.
+fn select(app: &mut App, r: &Report, since: Instant) -> bool {
+    let shown = crate::panes::with_folder(app, r.made.first().and_then(|p| p.parent())).is_some();
     if shown && !app.busy() && since.elapsed() < shell::SOON {
         shell::show(app, r.made.clone(), false);
     }
-    let one = dir.filter(|d| !shown && r.made.iter().all(|p| p.parent() == Some(*d))).map(crate::fsys::display_name);
-    let text = words(act, told, one.as_deref());
+    shown
+}
+
+/// `place`: also where the new files are, when all are in one folder.
+fn say(app: &mut App, act: Act, r: &Report, told: &Told, place: bool) {
+    let dir = r.made.first().and_then(|p| p.parent());
+    let one = dir.filter(|d| place && r.made.iter().all(|p| p.parent() == Some(*d))).map(crate::fsys::display_name);
+    let text = words(act, told, &r.made, one.as_deref());
     // What was stopped says how far it got.
     if !told.failed.is_empty() {
         app.fail(&text);
@@ -747,7 +866,7 @@ pub(crate) mod tests {
         let p = |s: &str| PathBuf::from(format!(r"C:\Fotky\{s}"));
         let failed = |v: &[&str]| v.iter().map(|s| (p(s), No::Unread)).collect::<Vec<_>>();
         let jpg = Act::Convert(Format::Jpg);
-        let say = |act, t: Told| words(act, &t, None);
+        let say = |act, t: Told| words(act, &t, &[], None);
         assert_eq!(say(jpg, Told { all: 12, done: 12, ..Default::default() }), "");
         assert_eq!(say(jpg, Told { all: 40, done: 38, failed: failed(&["a.heic", "b.heic"]), ..Default::default() }), "Převedeno 38 obrázků. 2 se nepodařilo: „a.heic“ a 1 další.");
         assert_eq!(say(jpg, Told { all: 9, done: 3, failed: failed(&["a", "b", "c", "d", "e", "f"]), ..Default::default() }), "Převedeny 3 obrázky. 6 se nepodařilo: „a“ a 5 dalších.");
@@ -770,7 +889,7 @@ pub(crate) mod tests {
         assert_eq!(say(Act::Resize(9), Told { all: 5, done: 2, small: 3, ..Default::default() }), "3 obrázky jsou menší, zůstaly beze změny.");
         assert_eq!(say(Act::Resize(9), Told { all: 5, small: 5, ..Default::default() }), "5 obrázků je menších, zůstalo beze změny.");
         let t = Told { all: 2, done: 2, white: true, first: true, ..Default::default() };
-        assert_eq!(words(jpg, &t, Some("Dovolená")), "Průhledné části jsou v JPG bílé. U animací a vícestránkových obrázků se uložil jen první obrázek. Uloženo do složky „Dovolená“.");
+        assert_eq!(words(jpg, &t, &[], Some("Dovolená")), "Průhledné části jsou v JPG bílé. U animací a vícestránkových obrázků se uložil jen první obrázek. Uloženo do složky „Dovolená“.");
     }
 
     #[test]

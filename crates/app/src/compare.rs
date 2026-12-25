@@ -481,10 +481,12 @@ impl Lister {
             for rel in asked {
                 // The folder cannot be read, or nothing on that drive can.
                 let miss = |e: std::io::Error| if e.raw_os_error() == Some(1460) || std::fs::metadata(&root).is_err() { Miss::Silent } else { Miss::Unread };
+                let hold = crate::preview::reading([&*at(&root, &rel)]);
                 let list = fsys::list_all(&at(&root, &rel)).map_err(miss);
                 if list.is_ok() && rel.as_os_str().is_empty() {
                     its.get_or_init(|| place_of(&root));
                 }
+                drop(hold);
                 if tx.send(list).is_err() {
                     return;
                 }
@@ -800,6 +802,7 @@ impl Walk {
 
 /// The files as they are now; None when one cannot be read.
 fn facts(paths: &[PathBuf; 2]) -> Option<[Facts; 2]> {
+    let _hold = crate::preview::reading(paths.iter().map(|p| &**p));
     let [Ok(a), Ok(b)] = [LEFT, RIGHT].map(|s| content::open(&paths[s])) else { return None };
     #[cfg(test)]
     return Some(tests::by_volume(paths, [a.facts, b.facts]));
@@ -807,18 +810,37 @@ fn facts(paths: &[PathBuf; 2]) -> Option<[Facts; 2]> {
     Some([a.facts, b.facts])
 }
 
-/// Whether two files of one size have the same content; None when that could not be found out.
-fn same_content(paths: &[PathBuf; 2], token: &CancelToken, more: impl FnMut(u64)) -> Option<(bool, [Facts; 2])> {
-    let [Ok(a), Ok(b)] = [LEFT, RIGHT].map(|s| content::open(&paths[s])) else { return None };
-    let same = match content::same_bytes(&a, &b, token, more) {
-        Verdict::Same => true,
-        Verdict::Different => false,
-        _ => return None,
+/// Whether two files of one size have the same content; None when that could not be found out. When fm
+/// itself renames or moves a folder with one of them, which it cannot while that is open, they are read
+/// from the beginning after that.
+fn same_content(paths: &[PathBuf; 2], token: &CancelToken, mut more: impl FnMut(u64)) -> Option<(bool, [Facts; 2])> {
+    let mut told = 0;
+    let (same, facts) = loop {
+        if token.is_cancelled() {
+            return None;
+        }
+        let hold = crate::preview::reading(paths.iter().map(|p| &**p));
+        let [Ok(a), Ok(b)] = [LEFT, RIGHT].map(|s| content::open(&paths[s])) else { return None };
+        let (stop, mut read) = (CancelToken::new(), 0);
+        let verdict = content::same_bytes(&a, &b, &stop, |n| {
+            read += n;
+            more(u64::saturating_sub(read, told));
+            told = told.max(read);
+            if token.is_cancelled() || hold.wanted() {
+                stop.cancel();
+            }
+        });
+        match verdict {
+            Verdict::Same => break (true, [a.facts, b.facts]),
+            Verdict::Different => break (false, [a.facts, b.facts]),
+            Verdict::Stopped if !token.is_cancelled() => {}
+            _ => return None,
+        }
     };
     #[cfg(test)]
-    return Some((same, tests::by_volume(paths, [a.facts, b.facts])));
+    return Some((same, tests::by_volume(paths, facts)));
     #[cfg(not(test))]
-    Some((same, [a.facts, b.facts]))
+    Some((same, facts))
 }
 
 mod copy;

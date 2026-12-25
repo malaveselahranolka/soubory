@@ -76,6 +76,7 @@ pub enum Weight {
 }
 
 impl Ico {
+    #[cfg(test)]
     pub const ALL: [Ico; 62] = [Ico::ClockCounterClockwise, Ico::House, Ico::Monitor, Ico::FileText, Ico::DownloadSimple, Ico::Image, Ico::MusicNotes, Ico::FilmStrip, Ico::Cloud, Ico::HardDrive, Ico::HardDrives, Ico::Usb, Ico::Network, Ico::DesktopTower, Ico::Folder, Ico::Eject, Ico::Trash, Ico::FileMagnifyingGlass, Ico::SidebarSimple, Ico::ArrowLeft, Ico::ArrowRight, Ico::ArrowUp, Ico::DotsThree, Ico::MagnifyingGlass, Ico::SquaresFour, Ico::ListBullets, Ico::Columns, Ico::Slideshow, Ico::CaretUp, Ico::CaretDown, Ico::CaretRight, Ico::Plus, Ico::X, Ico::PushPin, Ico::Warning, Ico::FolderOpen, Ico::Check, Ico::File, Ico::FileZip, Ico::FileImage, Ico::FileAudio, Ico::FileVideo, Ico::FileCode, Ico::Disc, Ico::TextAlignLeft, Ico::Hash, Ico::Article, Ico::Archive, Ico::Table, Ico::PresentationChart, Ico::TextAa, Ico::BracketsCurly, Ico::Code, Ico::Play, Ico::Pause, Ico::SpeakerHigh, Ico::SpeakerX, Ico::Minus, Ico::ArrowCounterClockwise, Ico::ArrowClockwise, Ico::Crop, Ico::Compass];
 
     pub fn path(self, w: Weight) -> &'static str {

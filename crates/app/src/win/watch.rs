@@ -175,7 +175,8 @@ const OPERATION: Duration = Duration::from_millis(250);
 /// The watch thread. A folder that cannot be watched (deleted, the server dropped the connection)
 /// is tried again, less and less often, and listed when it is back. While fm itself renames, moves
 /// or deletes a folder above it, it is not watched: Windows would refuse that. If it is not there
-/// afterwards, nobody has said so yet, and it is listed too.
+/// afterwards, nobody has said so yet, and it is listed too: a moment later, for a window that hears where
+/// the folder is now ends this watch.
 fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn Fn()) {
     let w = crate::fsys::wide_path(dir);
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -183,7 +184,7 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
         | FILE_NOTIFY_CHANGE_SIZE
         | FILE_NOTIFY_CHANGE_LAST_WRITE
         | FILE_NOTIFY_CHANGE_ATTRIBUTES;
-    let (mut missed, mut lent) = (again, false);
+    let (mut missed, mut lent, mut gone) = (again, false, false);
     let mut pause = Duration::from_secs(1);
     let stopped = |d: Duration| unsafe { WaitForSingleObject(stop.0, d.as_millis() as u32) } == WAIT_OBJECT_0;
     let Ok(ev) = (unsafe { CreateEventW(None, false, false, None) }) else { return };
@@ -207,11 +208,18 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
         }
         let Some(ch) = ch else {
             missed = true;
-            if std::mem::take(&mut lent) {
-                changed();
-            }
             // No operation has to wait for this one.
             drop(held);
+            if std::mem::take(&mut lent) {
+                gone = true;
+                if stopped(OPERATION) {
+                    return;
+                }
+                continue;
+            }
+            if std::mem::take(&mut gone) {
+                changed();
+            }
             if stopped(pause) {
                 return;
             }
@@ -221,6 +229,7 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
         if std::mem::take(&mut missed) {
             changed();
         }
+        gone = false;
         let armed_at = Instant::now();
         let over;
         (over, lent) = loop {
@@ -490,8 +499,12 @@ mod tests {
             let away = hold::let_go([&*above]);
             let t = early.unwrap_or_else(run);
             std::fs::remove_dir_all(&above).unwrap();
+            // (In the middle of its wait, not at the beginning.)
+            std::thread::sleep(OPERATION / 2);
+            let over = Instant::now();
             drop(away);
             until("it is listed", &|| told.load(SeqCst) == 1);
+            assert!(over.elapsed() >= OPERATION, "not before a window can say where it is now");
             // It is tried again and again now, without a hold on it in between.
             until("nobody waits for it", &|| {
                 (0..20).all(|_| {

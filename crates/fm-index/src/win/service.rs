@@ -376,6 +376,7 @@ impl Service {
                     let ev_applied = Arc::clone(&on_event);
                     let coord_overflow = Arc::clone(&coord);
                     let coord_restarted = Arc::clone(&coord);
+                    let (root_restarted, index_restarted) = (root.clone(), Arc::clone(&index));
                     let ev_err = Arc::clone(&on_event);
                     let root_err = root.clone();
 
@@ -395,8 +396,13 @@ impl Service {
                         }),
                         Box::new(move || note_watcher_gap(&coord_overflow)),
                         // A restart is a gap too; routing it through the cooldown keeps a flapping
-                        // watcher from forcing back-to-back full re-walks.
-                        Box::new(move || note_watcher_restarted(&coord_restarted)),
+                        // watcher from forcing back-to-back full re-walks. Another disk does not wait.
+                        Box::new(move || {
+                            if other_disk(&root_restarted, &index_restarted) {
+                                lock_or_recover(&coord_restarted.0).manual_or_timer_pending = true;
+                            }
+                            note_watcher_restarted(&coord_restarted);
+                        }),
                         Box::new(move |msg| {
                             ev_err(Event::Error {
                                 root: root_err.clone(),
@@ -674,6 +680,13 @@ impl Service {
         let (vol, _) = self.volume_of(path).filter(|(v, _)| v.use_file_id)?;
         let guard = read_or_recover(&vol.index);
         Some(ids.iter().map(|&id| guard.by_file_id(id).is_some_and(|e| !guard.is_dir(e))).collect())
+    }
+
+    /// Whether what is in the folder `path` stays out of the index (`node_modules`).
+    #[must_use]
+    pub fn leaves_out(&self, path: &str) -> bool {
+        self.volume_of(path)
+            .is_some_and(|(vol, rel)| read_or_recover(&vol.denied).matches_rel_dir(rel))
     }
 
     /// The volume `path` lies on, and the path below its root.
@@ -984,6 +997,15 @@ fn rewalk_worker<S: DirSource>(
         }
 
         let walk_started = Instant::now();
+        // The old disk's folders and sizes would be shown as the new one's for as long as a slow
+        // re-walk takes: it is walked like one that is indexed for the first time.
+        if other_disk(root, &index) {
+            partial.store(true, Ordering::Release);
+            let _apply_guard = lock_or_recover(&apply_mu);
+            let old = std::mem::take(&mut *write_or_recover(&index));
+            *write_or_recover(&denied_filter) = DeniedFilter::default();
+            drop(old);
+        }
         // Nothing indexed yet (no snapshot): show results while the walk runs. A re-walk keeps
         // the existing index untouched until its merge.
         let progressive = read_or_recover(&index).is_empty();
@@ -1258,6 +1280,13 @@ fn insert_walk_batches(
     changed
 }
 
+/// Whether the drive has another disk in it than the one `index` was made of.
+fn other_disk(root: &str, index: &RwLock<Index>) -> bool {
+    let was = read_or_recover(index).volume_serial();
+    let now = if was == 0 { 0 } else { resolve_volume_serial(root) };
+    now != 0 && now != was
+}
+
 fn resolve_volume_serial(root: &str) -> u32 {
     let mut wbuf = Vec::new();
     if let Ok(h) = open_dir_handle(root, false, &mut wbuf)
@@ -1315,13 +1344,18 @@ fn load_snapshot_for_root(path: &Path, volume_serial: u32, root: &str) -> Index 
 
 /// Saves `index` atomically. `dirty` is cleared while the read lock is held, before serialising,
 /// so a change applied after the lock is released (during flush/rename) re-marks the volume dirty
-/// instead of being wiped by a late clear; a failed save restores it.
+/// instead of being wiped by a late clear; a failed save restores it. `volume_serial` is that of the
+/// disk at the start of fm; an index made of another one since is saved as that one's.
 fn save_volume_snapshot(
     data_dir: &Path,
     volume_serial: u32,
     index: &RwLock<Index>,
     dirty: &AtomicBool,
 ) -> io::Result<bool> {
+    let volume_serial = match read_or_recover(index).volume_serial() {
+        0 => volume_serial,
+        now => now,
+    };
     let dst_path = snapshot_path(data_dir, volume_serial);
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = data_dir.join(format!(
@@ -2467,6 +2501,40 @@ mod tests {
         let idx = w.stop();
         assert!(idx.lookup(&needle).is_some());
         assert_eq!(idx.lookup(&join_child_path(&root, "stale.txt")), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Another external disk came under the letter: nothing of the old one is shown, and until all of the
+    /// new one is read no sizes are.
+    #[test]
+    fn another_disk_under_the_letter_starts_from_nothing() {
+        let (dir, root, src) = gated_tree("otherdisk");
+        let mut live = Index::new();
+        let r = live.add_root(&root);
+        live.insert(r, "stale.txt", meta(ARC, 0));
+        live.set_volume_serial(resolve_volume_serial(&root) ^ 1);
+        let w = Walking::start(&src, &root, live);
+        let needle = join_child_path(&root, "sub\\needle_alpha.txt");
+        w.changed_until(|idx| finds(idx, "needle_alpha") == [needle.clone()]);
+        let stale = join_child_path(&root, "stale.txt");
+        assert_eq!(w.index.read().unwrap().lookup(&stale), None);
+        assert!(w.partial.load(Ordering::Acquire));
+        src.release();
+        w.wait_ready();
+        assert!(!w.partial.load(Ordering::Acquire));
+        let idx = w.stop();
+        assert_eq!(idx.lookup(&stale), None);
+        let serial = resolve_volume_serial(&root);
+        assert_eq!(idx.volume_serial(), serial);
+        // Its snapshot does not take the place of the old disk's.
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        assert!(matches!(
+            save_volume_snapshot(&data_dir, serial ^ 1, &RwLock::new(idx), &AtomicBool::new(true)),
+            Ok(true)
+        ));
+        assert!(!snapshot_path(&data_dir, serial ^ 1).exists());
+        assert!(!load_snapshot_for_root(&snapshot_path(&data_dir, serial), serial, &root).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -15,17 +15,17 @@ fn run(b: &mut Bench, names: &[&str], id: u32) -> String {
 }
 
 impl Bench {
-    fn put(&self, s: &str, bytes: &[u8]) -> PathBuf {
+    pub(super) fn put(&self, s: &str, bytes: &[u8]) -> PathBuf {
         std::fs::create_dir_all(self.p(s).parent().unwrap()).unwrap();
         std::fs::write(self.p(s), bytes).unwrap();
         self.p(s)
     }
-    fn names(&self) -> Vec<String> {
+    pub(super) fn names(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(&self.root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
         v.sort();
         v
     }
-    fn picked(&self) -> Vec<String> {
+    pub(super) fn picked(&self) -> Vec<String> {
         self.app.tab().selected_paths().iter().map(|p| ops::name(p)).collect()
     }
 }
@@ -35,7 +35,7 @@ fn a_png() -> Vec<u8> {
     png::file(s, 8, 2, &png::pixels(s), &[], &[])
 }
 
-fn a_bmp() -> Vec<u8> {
+pub(super) fn a_bmp() -> Vec<u8> {
     file(&GUID_ContainerFormatBmp, GUID_WICPixelFormat24bppBGR, (24, 10), &[&colours(24, 10)], &[])
 }
 
@@ -307,10 +307,13 @@ fn the_menu_offers_what_makes_sense() {
         crate::actions::rows(&b.app).iter().map(|r| r.map_or("|", |r| r.1)).collect::<Vec<_>>()
     };
     let all = ["Otočit doprava", "Otočit doleva", "|", "Změnit velikost…", "|", "Převést na JPG", "Převést na PNG"];
-    assert_eq!(rows(&mut b, &["a.jpg", "c.png"]), all);
-    assert_eq!(rows(&mut b, &["d.heic"]), all);
-    assert_eq!(rows(&mut b, &["a.jpg", "b.JPEG"]), [&all[..5], &all[6..]].concat());
-    assert_eq!(rows(&mut b, &["c.png"]), all[..6]);
+    let more = ["|", "Sloučit do PDF…"];
+    assert_eq!(rows(&mut b, &["a.jpg", "c.png"]), [&all[..], &more].concat());
+    // Only one can be cropped and made into a PDF.
+    let one = |last: &[&'static str]| [&all[..3], &["Oříznout…"], &all[3..5], last, &["|", "Vytvořit PDF"]].concat();
+    assert_eq!(rows(&mut b, &["d.heic"]), one(&all[5..]));
+    assert_eq!(rows(&mut b, &["a.jpg", "b.JPEG"]), [&all[..5], &all[6..], &more].concat());
+    assert_eq!(rows(&mut b, &["c.png"]), one(&all[5..6]));
     for none in [&["a.jpg", "e.txt"][..], &["f.ico"], &["g.jpg"], &["a.jpg", "g.jpg"], &[]] {
         assert_eq!(rows(&mut b, none), [""; 0], "{none:?}");
     }
@@ -327,7 +330,7 @@ fn the_menu_offers_what_makes_sense() {
 }
 
 /// Rows from elsewhere, as places that list files have them.
-fn listed(b: &mut Bench, loc: Loc, files: &[&str]) {
+pub(super) fn listed(b: &mut Bench, loc: Loc, files: &[&str]) {
     let rows: Vec<_> = files.iter().map(|s| fsys::Entry { full: Some(b.p(s)), attrs: 0x20, ..crate::app::tests::test_entry(&ops::name(&b.p(s))) }).collect();
     let t = b.app.tab_mut();
     (t.loc, t.sel, t.entries) = (loc, crate::sel::Selection::new(rows.len()), rows);
@@ -345,7 +348,7 @@ fn places_that_list_files_offer_the_quick_actions() {
     let found = Loc::Search { text: "a".into(), scope: Some(root.clone()) };
     for loc in [found, Loc::Shelf, Loc::Tag(1), Loc::Usage { dir: root.clone(), files: true }, Loc::Usage { dir: b.p("Dovolená"), files: false }, Loc::Folder(root)] {
         listed(&mut b, loc.clone(), &["Dovolená/a.bmp"]);
-        assert_eq!(crate::actions::rows(&b.app).len(), 7, "{loc:?}");
+        assert_eq!(crate::actions::rows(&b.app).len(), 10, "{loc:?}");
         menudev::log();
         item_menu(&mut b.app, POINT::default());
         let log = menudev::log();
@@ -380,7 +383,7 @@ fn places_without_files_of_their_own_offer_no_quick_actions() {
             (e.full, e.shell) = (None, Some(bin.clone()));
         }
         assert_eq!(crate::actions::rows(&b.app), [], "{loc:?}");
-        for c in C_TURN_RIGHT..=C_TO_PNG {
+        for c in C_TURN_RIGHT..=C_CROP {
             run_command(&mut b.app, c);
             assert_eq!(b.note(), loc.refusal().unwrap_or("Nejdřív vyberte obrázky."), "{loc:?}");
         }
@@ -428,7 +431,7 @@ fn pictures_on_a_silent_disk_are_left_alone() {
         b.app.tab_mut().loc = Loc::Shelf;
         b.app.fill(rows);
         b.app.tab_mut().sel.select_all();
-        for c in C_TURN_RIGHT..=C_TO_PNG {
+        for c in C_TURN_RIGHT..=C_CROP {
             b.note();
             run_command(&mut b.app, c);
             assert_eq!((b.note().as_str(), b.app.resize.is_none()), (HUNG, true), "{}", p.display());
@@ -478,7 +481,7 @@ fn new_pictures_go_back_as_copies_do() {
 /// read again when it was turned, also in the other window, and back again.
 #[test]
 fn a_preview_shows_a_turned_picture_whatever_its_row_says() {
-    use crate::preview::{Content, Preview, tests::told};
+    use crate::preview::{Preview, tests::told};
     let mut b = Bench::new("pic-preview");
     let p = b.put("a.jpg", &jpeg(Some(1), 40, 24));
     let _ = b.put("b.jpg", &jpeg(Some(1), 40, 24));
@@ -486,7 +489,7 @@ fn a_preview_shows_a_turned_picture_whatever_its_row_says() {
     let row = b.app.tab().entries[0].clone();
     let mut looks = [Preview::new(HWND::default(), false, 2560), Preview::new(HWND::default(), false, 2560)];
     looks.iter_mut().for_each(|l| l.show(&p, &row));
-    let size = |l: &Preview| if let Content::Image { w, h, .. } = l.content { (w, h) } else { panic!("{}", l.state()) };
+    let size = |l: &Preview| if let Some(p) = l.image() { (p.w, p.h) } else { panic!("{}", l.state()) };
     assert_eq!(size(&looks[0]), (40, 24));
     run_command(&mut b.app, C_TURN_RIGHT);
     looks[0].show(&p, &row);

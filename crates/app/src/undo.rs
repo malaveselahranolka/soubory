@@ -19,10 +19,11 @@ use std::{
 use windows::Win32::{
     Foundation::{HLOCAL, HWND, LPARAM, LocalFree, WPARAM},
     Security::{ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION},
+    Storage::FileSystem::GetVolumeInformationW,
     System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
     UI::WindowsAndMessaging::{IsWindow, PostMessageW},
 };
-use windows::core::HRESULT;
+use windows::core::{HRESULT, PCWSTR};
 
 pub const DEPTH: usize = 100;
 
@@ -46,6 +47,8 @@ struct Step {
     other: HashMap<String, PathBuf>,
     /// See [`Kept::waits`].
     waits: HashMap<String, Back>,
+    /// See [`disks`].
+    disks: HashMap<String, u32>,
 }
 
 /// What an undo could not take back. **An exchanged file is here until it is back whole**, the fact of its old
@@ -93,6 +96,7 @@ pub struct Done {
     report: Report,
     /// What of it Ctrl+Z will take back.
     facts: Vec<Fact>,
+    disks: HashMap<String, u32>,
     /// Undo.
     kept: Kept,
     after: After,
@@ -158,7 +162,8 @@ fn spawn(op: Arc<Op>, owner: HWND, goal: Goal, work: impl FnOnce(HWND) -> Outcom
         });
         CoUninitialize();
         let facts = to_reverse(&report.facts);
-        let done = Box::new(Done { owner, op, goal, report, facts, kept, after });
+        let disks = if matches!(goal, Goal::New) { disks(&facts) } else { HashMap::new() };
+        let done = Box::new(Done { owner, op, goal, report, facts, disks, kept, after });
         let mut s = theirs.0.lock().unwrap();
         if s.late {
             let b = Box::into_raw(done);
@@ -230,7 +235,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
             let (lost, facts) = (lost(&d.report), d.facts);
             if !facts.is_empty() || lost.is_some() {
                 let of = d.op.sources().into_iter().filter(|p| crate::tags::binned(p)).collect();
-                push(Step { id, what: d.op.what.clone(), facts, lost, of, tried: false, once: d.report.once, other: d.report.other.clone(), ..Default::default() });
+                push(Step { id, what: d.op.what.clone(), facts, lost, of, tried: false, once: d.report.once, other: d.report.other.clone(), disks: d.disks, ..Default::default() });
             }
             if let Some(text) = progress::last_word(&d.op, &d.report) {
                 // A file that is missing now is no quiet news.
@@ -253,6 +258,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
             let mut heir = if app.is_none() { window(home.0 as isize) } else { None };
             if let Some(a) = app.as_deref_mut().or(heir.as_deref_mut()) {
                 if good { a.note(&text) } else { a.fail(&text) }
+                crate::quicklook::undone(a, &text, !good, &d.report);
             }
         }
     }
@@ -365,7 +371,9 @@ pub fn record(what: String, report: Report) {
     let (id, lost) = (number(), lost(&report));
     // (New files and folders change no row, so no window has to know.)
     crate::shelf::follow(None, id, None, &report);
-    push(Step { id, what, facts: report.facts, lost, ..Default::default() });
+    let facts = report.facts.clone();
+    let disks = crate::bg::within(MOMENT, move || disks(&facts)).unwrap_or_default();
+    push(Step { id, what, facts: report.facts, lost, disks, ..Default::default() });
 }
 
 /// The shell did something by itself (virtual files, an archive, a program's drop): Ctrl+Z must
@@ -415,7 +423,7 @@ fn step(app: &mut App, back: bool) {
     // The engine says itself what it reads.
     op.reads(step.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(path.clone()) } else { None }).collect());
     let after: After = Box::new(move |app, r| select_back(app, r, since));
-    if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse(h, its), after, MOMENT) {
+    if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse_there(h, its), after, MOMENT) {
         finish(*d, Some(app));
     }
 }
@@ -757,6 +765,67 @@ fn make_dirs(p: &Path, facts: &mut Vec<Fact>) {
         }
         facts.push(Fact::NewDir(d.to_path_buf()));
     }
+}
+
+/// Tests: these folders stand for drives, with this serial number.
+#[cfg(test)]
+pub static DISKS: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
+
+/// The drive of `p`, for [`disks`].
+fn drive(p: &Path) -> Option<String> {
+    #[cfg(test)]
+    if let Some(d) = DISKS.lock().unwrap().iter().find(|d| p.starts_with(&d.0)) {
+        return Some(d.0.to_string_lossy().into_owned());
+    }
+    crate::links::key(p).filter(|k| !crate::fsys::is_remote(Path::new(k)))
+}
+
+/// What Windows calls the volume on the drive `key`, from when it was formatted.
+fn serial(key: &str) -> Option<u32> {
+    #[cfg(test)]
+    if let Some(d) = DISKS.lock().unwrap().iter().find(|d| d.0 == Path::new(key)) {
+        return Some(d.1);
+    }
+    let (root, mut n) = (crate::fsys::wide(&format!("{}\\", key.trim_end_matches('\\'))), 0);
+    unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), None, Some(&mut n), None, None, None) }.is_ok().then_some(n)
+}
+
+/// Which disks the facts are about, for sticks take turns under one letter. Servers have none, nor has what
+/// is out or silent. On a worker.
+fn disks(facts: &[Fact]) -> HashMap<String, u32> {
+    let mut ways = Ways::default();
+    let mut all = HashMap::new();
+    for p in facts.iter().flat_map(both) {
+        let Some(k) = drive(p).filter(|k| !all.contains_key(k)) else { continue };
+        let n = if ways.blocked(p).is_none() { serial(&k) } else { None };
+        all.insert(k, n);
+    }
+    all.into_iter().filter_map(|(k, n)| Some((k, n?))).collect()
+}
+
+/// The paths a fact names.
+fn both(f: &Fact) -> impl Iterator<Item = &Path> {
+    let from = if let Fact::Moved(p, _) | Fact::Recycled(p, _) = f { Some(&**p) } else { None };
+    from.into_iter().chain([at(f)])
+}
+
+/// [`reverse`] of what is on the same `disks` as then. On another one the files are others, whatever their
+/// names: like what is on a drive that is out, its part stays.
+fn reverse_there(owner: HWND, step: Step) -> Outcome {
+    // (As in `batch::rename_all`.)
+    let _away = crate::preview::let_go(step.facts.iter().filter_map(|f| if let Fact::Moved(a, b) = f { Some(&**b).filter(|_| a.parent() == b.parent()) } else { None }));
+    let (then, now) = (step.disks.clone(), disks(&step.facts));
+    let strange = |p: &Path| drive(p).filter(|k| then.get(k).zip(now.get(k)).is_some_and(|(a, b)| a != b));
+    let Some(k) = step.facts.iter().flat_map(both).find_map(strange) else { return reverse(owner, step) };
+    // (Folders alone are not made or removed for the rest.)
+    let stays = |f: &Fact| matches!(f, Fact::NewDir(_) | Fact::DirGone(_)) || both(f).any(|p| strange(p).is_some());
+    let (there, here): (Vec<Fact>, Vec<Fact>) = step.facts.iter().cloned().partition(stays);
+    let waits: Vec<_> = step.waits.iter().filter(|w| strange(&w.1.to).is_some()).map(|(k, b)| (k.clone(), b.clone())).collect();
+    let (r, mut kept) = reverse(owner, Step { facts: here, ..step });
+    kept.facts.splice(0..0, there);
+    kept.waits.extend(waits);
+    kept.why.insert(0, format!("v jednotce {} je teď jiný disk", k.trim_end_matches('\\').to_uppercase()));
+    (r, kept)
 }
 
 /// Why `p` cannot be reached now. What is on a drive that is out is not gone: the step stays for one more
@@ -1276,7 +1345,7 @@ mod tests {
             let why = kept.iter().map(|_| "„a.txt“: soubor se používá".to_string()).collect();
             let kept = Kept { facts: kept, why, ..Default::default() };
             let report = Report { facts: vec![Fact::Moved("D:\\b.txt".into(), "E:\\b.txt".into())], ..Default::default() };
-            finish(Done { owner, op, goal: Goal::Back(true, step.clone()), report, facts: Vec::new(), kept, after: Box::new(|_, _| {}) }, None);
+            finish(Done { owner, op, goal: Goal::Back(true, step.clone()), report, facts: Vec::new(), disks: HashMap::new(), kept, after: Box::new(|_, _| {}) }, None);
             app_note(app.hwnd)
         };
         let closed = 1;

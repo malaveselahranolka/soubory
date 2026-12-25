@@ -685,6 +685,20 @@ pub(crate) mod tests {
         (root, folder, app)
     }
 
+    /// Nor does the size of the icons go on to the next column, or get remembered there.
+    #[test]
+    fn the_size_of_icons_stays_with_its_place() {
+        let (root, a, mut app) = into_a("col-icon", |app| {
+            app.tab_mut().icon = 128.0;
+            crate::viewstore::record(app);
+        });
+        app.sort_by(SortKey::Size, false);
+        assert_eq!((app.tab().icon, crate::viewstore::look(&a).icon), (64.0, 64.0));
+        assert!(crate::views::column_left(&mut app));
+        assert_eq!(app.tab().icon, 128.0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A picker does not ask how the folder was kept.
     #[test]
     fn a_folder_opened_in_columns_has_no_groups_of_the_page() {

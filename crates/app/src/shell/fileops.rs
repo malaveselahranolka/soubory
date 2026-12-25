@@ -577,5 +577,8 @@ mod tests;
 #[path = "picture_tests.rs"]
 mod picture_tests;
 #[cfg(test)]
+#[path = "merge_tests.rs"]
+mod merge_tests;
+#[cfg(test)]
 #[path = "shelf_tests.rs"]
 mod shelf_tests;

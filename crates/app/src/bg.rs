@@ -69,7 +69,7 @@ pub fn within<T: Send + 'static>(limit: std::time::Duration, work: impl FnOnce()
 }
 
 /// None when `work` panicked.
-fn in_com<T>(work: impl FnOnce() -> T) -> Option<T> {
+pub fn in_com<T>(work: impl FnOnce() -> T) -> Option<T> {
     let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
     if com {

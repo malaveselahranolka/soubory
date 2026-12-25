@@ -17,9 +17,9 @@ impl App {
             let h = crate::settings::hit(self, x, y);
             return if h == Hit::None && l.toolbar.contains(x, y) { Hit::Drag } else { h };
         }
-        if self.batch.is_some() || self.resize.is_some() {
+        if self.batch.is_some() || self.resize.is_some() || self.merge.is_some() {
             // The sheet is modal for the window, as in Finder; the title bar still moves it.
-            let h = if self.batch.is_some() { crate::batch::hit(self, x, y) } else { crate::resize::hit(self, x, y) };
+            let h = if self.batch.is_some() { crate::batch::hit(self, x, y) } else if self.merge.is_some() { crate::actions::merge::hit(self, x, y) } else { crate::resize::hit(self, x, y) };
             if h != Hit::None {
                 return h;
             }
@@ -287,6 +287,7 @@ impl App {
                     crate::win::slow_press(self, i, x, y);
                 }
                 self.focus = Focus::Content;
+                crate::quicklook::chosen(self, &self.tab().path_of(i));
                 let was = self.tab().sel.is(i);
                 // A selected row carries the selection from anywhere, as in Explorer.
                 let band = (!was && !self.on_name(i, x)).then(|| if ctrl || shift { self.tab().sel.indices() } else { Vec::new() });
@@ -419,7 +420,7 @@ impl App {
 
     /// A sheet over the window (palette, batch rename, resizing, settings) has the mouse and the keyboard.
     pub fn sheet_open(&self) -> bool {
-        self.palette.is_some() || self.batch.is_some() || self.resize.is_some() || self.settings.is_some()
+        self.palette.is_some() || self.batch.is_some() || self.resize.is_some() || self.merge.is_some() || self.settings.is_some()
     }
 
     /// A press, drag or rename holds the rows in place: nothing may move the item under the
@@ -494,6 +495,11 @@ impl App {
             Hit::Resize(code) => {
                 self.eat_dblclk = true;
                 crate::resize::click(self, code)
+            }
+            Hit::Merge(code) => {
+                // Quick clicks on the other buttons each move the row.
+                self.eat_dblclk = matches!(code, crate::actions::merge::C_CANCEL | crate::actions::merge::C_OK);
+                crate::actions::merge::click(self, code)
             }
             Hit::Settings(code) => crate::settings::click(self, code),
             Hit::Palette(k) => {
@@ -638,6 +644,9 @@ impl App {
             crate::settings::wheel(self, delta);
             return;
         }
+        if self.merge.is_some() {
+            return crate::actions::merge::wheel(self, delta);
+        }
         if self.batch.is_some() || self.resize.is_some() || matches!(self.hit(x, y), Hit::ProgressBtn(..) | Hit::ProgressCard) {
             return;
         }
@@ -687,9 +696,14 @@ impl App {
             crate::resize::key(self, vk, shift);
             return true;
         }
+        if self.merge.is_some() {
+            crate::actions::merge::key(self, vk, ctrl, shift);
+            return true;
+        }
         self.kb = true;
         crate::win::slow_off();
-        if vk == VK_ESCAPE && crate::progress::view::close(self) {
+        if vk == VK_ESCAPE && (crate::progress::view::close(self) || self.status_note.take_if(|n| n.kept).is_some()) {
+            self.invalidate();
             return true;
         }
         if crate::focus::key(self, vk, ctrl, shift, alt) {

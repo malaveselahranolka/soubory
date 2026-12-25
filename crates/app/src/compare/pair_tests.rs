@@ -103,7 +103,7 @@ fn what_cannot_be_compared_is_refused() {
 /// The quick actions work in a compared pane, and the marks follow what they did.
 #[test]
 fn pictures_are_turned_and_converted_in_a_compared_pane() {
-    use crate::shell::{C_TO_PNG, C_TURN_RIGHT, run_command};
+    use crate::shell::{C_TO_PDF, C_TO_PNG, C_TURN_RIGHT, run_command};
     let t = Trees::new("pictures");
     let jpg = crate::picture::tests::jpeg(Some(1), 40, 24);
     for side in [LEFT, RIGHT] {
@@ -141,6 +141,13 @@ fn pictures_are_turned_and_converted_in_a_compared_pane() {
     assert_eq!(note(&mut app), None);
     assert_eq!(marks(&mut app), [vec![row("a.jpg", "stejné"), row("a.png", "+ jen tady")], vec![row("a.jpg", "stejné")]]);
     assert!(app.compare.is_some() && !t.root(RIGHT).join("a.png").exists());
+    crate::undo::undo(&mut app);
+    assert_eq!(marks(&mut app), same);
+    app.tab_mut().sel.select_only(0);
+    note(&mut app);
+    run_command(&mut app, C_TO_PDF);
+    assert_eq!(note(&mut app), None);
+    assert_eq!(marks(&mut app), [vec![row("a.jpg", "stejné"), row("a.pdf", "+ jen tady")], vec![row("a.jpg", "stejné")]]);
     crate::undo::undo(&mut app);
     assert_eq!(marks(&mut app), same);
 }
@@ -280,6 +287,12 @@ fn a_walk_behind_a_link_stops_with_its_drive() {
         leave_drive(&mut app, root);
         assert_eq!((app.compare.as_ref().unwrap().walk.token.is_cancelled(), text(&app) == "Zastaveno, F5 porovná znovu"), (over, over), "{root}");
     }
+    // Pulled out without a word.
+    toggle(&mut app);
+    toggle(&mut app);
+    app.compare.as_mut().unwrap().roots[LEFT] = link.join("a");
+    crate::win::follow_drives_in(&mut app, crate::fsys::gone);
+    assert!(app.compare.as_ref().unwrap().walk.token.is_cancelled());
 }
 
 #[test]
@@ -595,4 +608,38 @@ fn a_comparison_begun_during_a_copy_waits_for_its_end() {
     drop(copy);
     again(&mut app);
     assert_eq!((text(&app).as_str(), labels(&app)[0].1), ("Jen tady 2, novější 1", true));
+}
+
+/// One of the compared folders is renamed, and back: the comparison goes along with all it has found.
+#[test]
+fn a_comparison_goes_with_a_renamed_folder() {
+    let t = two("renamed");
+    let mut app = window(&t);
+    toggle(&mut app);
+    let was = [rows(&app, 0), rows(&app, 1)];
+    let now = t.root(LEFT).with_file_name("jinak");
+    crate::shell::rename(&mut app, &t.root(LEFT), "jinak", |_, _, _, r| assert_eq!(r, Ok(())));
+    paint(&mut app);
+    assert_eq!((note(&mut app), &app.tabs[0].loc), (None, &Loc::Folder(now.clone())));
+    assert!(app.compare.as_ref().is_some_and(|p| p.roots[LEFT] == now && p.walk.roots[LEFT] == now));
+    assert_eq!([rows(&app, 0), rows(&app, 1)], was);
+    app.go(Loc::Folder(now.join("spolu")));
+    paint(&mut app);
+    assert_eq!(app.tabs[1].loc, Loc::Folder(t.root(RIGHT).join("spolu")));
+    // While their contents are read: they are read where they are now.
+    let p = app.compare.as_mut().unwrap();
+    p.next = Some(p.walk.anew(true));
+    let old = p.next.as_ref().unwrap().token.clone();
+    crate::undo::undo(&mut app);
+    assert!(old.is_cancelled());
+    let p = app.compare.as_ref().unwrap();
+    assert!(p.roots[LEFT] == t.root(LEFT) && p.walk.roots[LEFT] == t.root(LEFT) && p.next.is_none());
+    // Merged into another folder it is that one, and the comparison is over.
+    crate::follow::done(Some(&mut app), &[
+        crate::shell::ops::Fact::Moved(t.root(LEFT).join("novy.txt"), t.0.join("cil").join("novy.txt")),
+        crate::shell::ops::Fact::DirGone(t.root(LEFT)),
+    ]);
+    note(&mut app);
+    paint(&mut app);
+    assert_eq!(note(&mut app).as_deref(), Some("Porovnávání skončilo."));
 }

@@ -12,7 +12,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::{fs::File, hash::Hasher, ops::Range, os::windows::fs::MetadataExt, path::Path, path::PathBuf, time::Duration};
 
 mod forms;
-mod notes;
+pub mod notes;
 mod parts;
 mod pictures;
 #[cfg(test)]
@@ -45,7 +45,7 @@ fn must(ok: bool, or: Failed) -> Res<()> {
 }
 
 const FILE_MAX: usize = 512 << 20;
-const ALL_MAX: usize = 1 << 30;
+pub const ALL_MAX: usize = 1 << 30;
 /// What one object is long, and what a table or an object stream unpacks to.
 const TEXT_MAX: usize = 64 << 20;
 const OBJECTS_MAX: usize = 2_000_000;
@@ -68,7 +68,7 @@ pub struct Made {
 /// Makes one document of the items, in their order, under the name of `target` or the next free one:
 /// nothing is replaced. It gets its name only when both this reader and Windows' engine find in it
 /// the pages of all items; else nothing is left of it. `step` hears before each item how many are
-/// done, of how many, and its name. An error comes with the item's number, past the last for the new file.
+/// done, of how many, and its name, and in the end the new file's, before that is read back. An error comes with the item's number, past the last for the new file.
 pub fn write(items: &[PathBuf], target: &Path, step: &dyn Fn(usize, usize, &str), stopped: Stopped) -> Result<Made, (usize, Failed)> {
     let (dir, name, mut at) = (target.parent().unwrap_or(target), ops::name(target), 0);
     let (aside, file) = shell::open_aside(dir, &name).map_err(|e| (items.len(), e.into()))?;
@@ -94,8 +94,9 @@ pub fn write(items: &[PathBuf], target: &Path, step: &dyn Fn(usize, usize, &str)
         at = items.len();
         doc.finish()?;
         doc.to.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        let seen = sizes(&mut windows, &aside, stopped)?;
+        step(at, at, &name);
         let ours = Pdf::open(read(&aside, 2 * ALL_MAX, stopped)?, stopped)?.pages()?.len();
+        let seen = sizes(&mut windows, &aside, stopped)?;
         must(ours == doc.pages && seen.len() == want.len() && seen.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.5), Unfit(BAD, "the new file"))?;
         Ok(Made { path: shell::settle(&aside, dir, &name)?, left: doc.left })
     };
