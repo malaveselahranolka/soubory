@@ -303,6 +303,16 @@ pub fn recheck() {
     WHOLE.take();
 }
 
+/// Values have changed: a list that goes by them is put in order once it has all it needs.
+pub fn unsorted() {
+    PART.with(|p| p.iter().for_each(|x| x.set(true)));
+}
+
+#[cfg(test)]
+pub fn due() -> bool {
+    PART.with(|p| p[0].take())
+}
+
 /// Reads what was just painted without its values; the whole folder when it is sorted, grouped or
 /// filtered by one.
 pub fn ask(app: &mut App) {
@@ -339,7 +349,10 @@ pub fn ask(app: &mut App) {
                 in_order(app, by);
             }
         } else {
-            PART.with(|p| p[side].set(true));
+            // (States of sync clients tell when they are others: `unsorted`.)
+            if !more.is_empty() || !list.is_empty() {
+                PART.with(|p| p[side].set(true));
+            }
             more.retain(|m| !known.contains(&(m.p.clone(), m.prop)));
             list.extend(more);
             if !cloud.is_empty() {

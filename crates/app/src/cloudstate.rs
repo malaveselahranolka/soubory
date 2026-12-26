@@ -201,15 +201,7 @@ pub fn ask(app: &mut App) {
         let moves = got.iter().any(|g| on_its_way(g.1));
         // Waiting may take days: a client that is paused or full.
         let wait = Duration::from_secs(if got.iter().any(|g| g.1.state == Some(Syncs)) { 2 } else { 10 });
-        {
-            let mut k = map();
-            // (A folder sorted by it needs all of its own.)
-            if k.len() > 200_000 {
-                k.clear();
-            }
-            k.extend(got.into_iter().map(|(p, c)| (p, (round, c))));
-        }
-        crate::media::came();
+        learned(got, round);
         if moves && !AGAIN.replace(true) {
             // No client tells when it is done.
             let free = Free(&AGAIN);
@@ -221,6 +213,21 @@ pub fn ask(app: &mut App) {
         }
         app.invalidate();
     });
+}
+
+/// A client that is paused is asked every few seconds for days: its list is put in order anew only
+/// when an answer is another one.
+fn learned(got: Vec<(PathBuf, Cloud)>, round: u32) {
+    let mut k = map();
+    if got.iter().any(|(p, c)| k.get(p).is_none_or(|x| x.1 != *c)) {
+        crate::media::unsorted();
+    }
+    // (A folder sorted by it needs all of its own.)
+    if k.len() > 200_000 {
+        k.clear();
+    }
+    k.extend(got.into_iter().map(|(p, c)| (p, (round, c))));
+    crate::media::came();
 }
 
 /// The next question may be asked: this one came back, or its window has closed.
@@ -476,6 +483,16 @@ mod tests {
         says(&mut app, Local);
         crate::viewstore::enter(app.tab_mut(), false);
         assert!(missing(&p, &e), "opened anew");
+    }
+
+    #[test]
+    fn a_list_is_put_in_order_only_for_another_state() {
+        let p = PathBuf::from(r"C:\fm-mrak-poradi\a.txt");
+        let says = |s| {
+            learned(vec![(p.clone(), Cloud { state: Some(s), shared: false })], 1);
+            crate::media::due()
+        };
+        assert_eq!([Waits, Waits, Waits, Local, Local].map(says), [true, false, false, true, false]);
     }
 
     #[test]

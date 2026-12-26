@@ -1696,7 +1696,7 @@ fn slots(s: Rect, slider: bool, text_w: f32, least: f32, strip_w: f32, close_w: 
     if strip_w <= 0.0 {
         return BarSlots { path_end: s.r() - 12.0 - slider_w - text_w - 20.0, strip: Rect::default(), count, slider, close, edit: s };
     }
-    // Beside a strip the count is whole or not there: half a number says nothing.
+    // Beside a strip the count is whole or not there (but for `least`): half a number says nothing.
     if 12.0 + PATH_MIN + 20.0 + strip_w + 16.0 + text_w > right.w {
         count = right.right(least);
     }
