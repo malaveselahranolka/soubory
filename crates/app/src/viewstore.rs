@@ -350,6 +350,8 @@ pub fn enter(t: &mut Tab, columns: bool) {
         *t.compare.as_mut().map_or(&mut t.view, |c| &mut c.plain.view) = View::Columns;
     }
     t.by_rank = own;
+    t.sieve = Default::default();
+    crate::cloudstate::anew();
     t.closed.clear();
     t.chain.clear();
     // Folders opened from Stažené do not take its order over.

@@ -82,6 +82,7 @@ pub fn over(top: Color, bottom: Color) -> Color {
 }
 
 pub fn paint(app: &mut App, c: &mut Canvas) {
+    crate::sieve::tidy(app);
     let t = app.theme.clone();
     let l = app.lay.clone();
     // Chrome: Mica shows through when it is on, otherwise the opaque token.
@@ -126,6 +127,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     crate::progress::view::paint_strip(app, c, &t);
     crate::pick::paint(app, c, &t);
     crate::progress::view::paint_panel(app, c, &t);
+    crate::sieve::paint(app, c, &t);
     crate::focus::draw(app, c, &t);
     crate::suggest::paint(app, c, &t);
     crate::batch::paint(app, c, &t);
@@ -906,11 +908,24 @@ fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
     let moving = columns::moving(app);
     for (k, (col, cx, cw)) in columns::rects(app).into_iter().enumerate() {
         let r = Rect::new(cx, h.y, cw, h.h);
-        if app.hover == Hit::Header(col) {
+        let arrow = Hit::HeaderMenu(col);
+        let open = crate::sieve::menu(app).is_some_and(|m| m.col == col);
+        if app.hover == Hit::Header(col) || app.hover == arrow || open {
             c.round(r.inset(2.0, 3.0), 5.0, t.hover);
         }
+        // The arrow of the filter shows under the pointer, for the keyboard, and as a mark while it holds.
+        let holds = crate::sieve::holds(tab, col);
+        let near = app.hover == Hit::Header(col) || app.hover == arrow || app.kb && app.focus == crate::app::Focus::Bar(Hit::Header(col));
+        let shows = holds || open || near && crate::sieve::offered(tab, col);
+        if shows {
+            let a = r.right(crate::sieve::ARROW - 2.0).inset(0.0, 3.0).cut_right(2.0);
+            if app.hover == arrow {
+                c.round(a, 5.0, t.hover);
+            }
+            if holds { crate::sieve::mark(c, a, t.accent_glyph) } else { c.icon(g::DOWN, crate::phosphor::Weight::Bold, a, 10.0, t.ink2) }
+        }
         let room = if col == Col::Name { crate::boxes::indent(app) } else { 0.0 };
-        header_cell(c, t, r.cut_left(room), columns::title(&tab.loc, col), col, sorted_by(app, col), moving.is_some_and(|m| m.0 == col));
+        header_cell(c, t, r.cut_left(room), columns::title(&tab.loc, col), col, sorted_by(app, col), moving.is_some_and(|m| m.0 == col), shows);
         if k > 0 {
             c.vline(r.x, r.y + 8.0, r.b() - 8.0, t.edge);
         }
@@ -920,21 +935,28 @@ fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
         let w = columns::rects(app).iter().find(|c| c.0 == col).map_or(0.0, |c| c.2);
         let r = Rect::new(x, h.y, w, h.h);
         c.round(r.inset(2.0, 3.0), 5.0, over(t.hover, t.card));
-        header_cell(c, t, r, columns::title(&tab.loc, col), col, None, false);
+        header_cell(c, t, r, columns::title(&tab.loc, col), col, None, false, false);
         c.round(Rect::new(line - 1.0, h.y + 4.0, 2.0, h.h - 8.0), 1.0, t.accent_glyph);
     }
     c.pop_clip();
 }
 
-/// A column's title with the arrow of the sorting. One being dragged away is faint.
-fn header_cell(c: &mut Canvas, t: &Theme, r: Rect, title: &str, col: Col, sorted: Option<bool>, faint: bool) {
+/// A column's title with the arrow of the sorting. One being dragged away is faint. `taken`: the
+/// right end is the filter's.
+#[allow(clippy::too_many_arguments)]
+fn header_cell(c: &mut Canvas, t: &Theme, r: Rect, title: &str, col: Col, sorted: Option<bool>, faint: bool, taken: bool) {
     let right = columns::right_aligned(col);
     let pad = if col == Col::Name { 28.0 } else { 8.0 };
     let tr = Rect::new(r.x + pad, r.y, (r.w - pad - 22.0).max(0.0), r.h);
     let ink = if faint { t.ink3 } else if sorted.is_some() { t.ink } else { t.ink2 };
     c.text(title, tr, Font::Small, ink, if right { Align::End } else { Align::Start });
     if let Some(asc) = sorted {
-        let gx = if right { tr.r() + 2.0 } else { tr.x + c.measure(title, Font::Small).min(tr.w) + 4.0 };
+        let w = c.measure(title, Font::Small).min(tr.w);
+        let gx = match (right, taken) {
+            (true, false) => tr.r() + 2.0,
+            (true, true) => (tr.r() - w - 18.0).max(r.x),
+            _ => tr.x + w + 4.0,
+        };
         c.icon(if asc { g::UP } else { g::DOWN }, crate::phosphor::Weight::Bold, Rect::new(gx, r.y, 14.0, r.h), 10.0, t.ink2);
     }
 }
@@ -1257,6 +1279,11 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             g::WARN,
             err.clone(),
             crate::placebar::hint(app).unwrap_or_else(|| "Zkuste to znovu (F5), nebo se vraťte zpět.".into()),
+        ),
+        (None, _) if crate::sieve::on(tab) && !crate::sieve::whole(tab).is_empty() => (
+            g::SEARCH,
+            "Filtru nic neodpovídá".into(),
+            "Zrušíte ho klávesou Esc nebo dole v okně.".into(),
         ),
         (None, Loc::Search { text, .. }) if text.is_empty() => (
             g::SEARCH,
@@ -1633,7 +1660,8 @@ pub fn bar_slots(app: &App) -> BarSlots {
 /// The same in the bar of pane `k`, which need not be the one in use.
 pub fn slots_of(app: &App, k: usize) -> BarSlots {
     let s = crate::panes::lay(app, k).status;
-    slots(s, has_slider(app, k), bar_text(app, k).1, crate::progress::view::strip_w(app, s), close_w(app))
+    let least = if crate::sieve::on(&app.tabs[k]) { crate::sieve::PILL } else { 0.0 };
+    slots(s, has_slider(app, k), bar_text(app, k).1, least, crate::progress::view::strip_w(app, s), close_w(app))
 }
 
 /// Half a card has no room for it.
@@ -1650,12 +1678,17 @@ pub fn bar_text(app: &App, k: usize) -> (String, f32) {
     let strip = crate::progress::view::strip_w(app, bar);
     let room = bar.w - close_w(app) - 44.0 - PATH_MIN - if strip > 0.0 { strip + 16.0 } else { 0.0 } - if has_slider(app, k) { SLIDER_W } else { 0.0 };
     let overview = matches!(app.tabs[k].loc, Loc::Usage { .. } | Loc::Duplicates(_));
+    // With a filter on it is a button (sieve.rs).
+    let room = if crate::sieve::on(&app.tabs[k]) { room - crate::sieve::PILL } else { room };
     let mut w = g.measure(&s, Font::Caption);
     while w > room && (overview || crate::panes::other(app).is_some()) {
         // A comma in a name is not where a part ends.
         let Some(end) = s.rfind(", ").filter(|_| !s.contains('„')) else { break };
         s.truncate(end);
         w = g.measure(&s, Font::Caption);
+    }
+    if crate::sieve::on(&app.tabs[k]) {
+        return (s, w.min(260.0) + crate::sieve::PILL);
     }
     (s, w.min(if overview { room.max(260.0) } else { 260.0 }))
 }
@@ -1671,7 +1704,8 @@ pub fn close_rect(app: &App) -> Rect {
     if r.w > 0.0 { Rect::new(r.x + 2.0, r.cy() - 11.0, 24.0, 22.0) } else { r }
 }
 
-fn slots(s: Rect, slider: bool, text_w: f32, strip_w: f32, close_w: f32) -> BarSlots {
+/// `least`: what of the count always stays, the button of a filter.
+fn slots(s: Rect, slider: bool, text_w: f32, least: f32, strip_w: f32, close_w: f32) -> BarSlots {
     let close = s.right(close_w);
     let s = s.cut_right(close_w);
     let slider = if slider { s.right(150.0).inset(16.0, 0.0) } else { Rect::default() };
@@ -1681,9 +1715,9 @@ fn slots(s: Rect, slider: bool, text_w: f32, strip_w: f32, close_w: f32) -> BarS
     if strip_w <= 0.0 {
         return BarSlots { path_end: s.r() - 12.0 - slider_w - text_w - 20.0, strip: Rect::default(), count, slider, close, edit: s };
     }
-    // Beside a strip the count is whole or not there: half a number says nothing.
+    // Beside a strip the count is whole or not there (but for `least`): half a number says nothing.
     if 12.0 + PATH_MIN + 20.0 + strip_w + 16.0 + text_w > right.w {
-        count = right.right(0.0);
+        count = right.right(least);
     }
     let end = if count.w > 0.0 { count.x - 16.0 } else { right.r() };
     let strip = Rect::new(s.x, s.y, end - s.x, s.h).cut_left(12.0).right(strip_w);
@@ -1807,6 +1841,9 @@ pub fn status_hit(app: &App, x: f32, y: f32) -> Hit {
     if path_more(app).is_some_and(|r| r.contains(x, y)) {
         return Hit::PathMore;
     }
+    if crate::sieve::pill(app).is_some_and(|r| r.contains(x, y)) {
+        return Hit::SieveOff;
+    }
     let crumbs = crumb_layout(app);
     if let Some(k) = crumbs.iter().position(|(r, ..)| r.contains(x, y)) {
         return Hit::Crumb(k);
@@ -1900,6 +1937,8 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     }
     if let Some(r) = crate::shelfbar::chip(app) {
         crate::shelfbar::paint_chip(app, c, t, r);
+    } else if let Some(r) = crate::sieve::pill(app) {
+        crate::sieve::paint_pill(app, c, t, r, &bar_text(app, app.cur).0);
     } else if count.w > 0.0 {
         // The box is wider than the text, so that rounding never cuts its end.
         let w = if count.w > 260.0 { count.w + 2.0 } else { 260.0 }.min(count.r() - s.x - 8.0);
@@ -1970,13 +2009,14 @@ pub fn status_text(app: &App, k: usize) -> String {
         let picked = of.map_or_else(|| format!("Vybráno {sel} z {n}"), |of| format!("Vybráno {} z {of}", crate::search::thousands(sel)));
         if bytes > 0 { format!("{picked}, {}", fsys::format_size(bytes)) } else { picked }
     } else {
+        let count = if crate::sieve::on(tab) { crate::sieve::count(tab) } else { of.map_or_else(|| items(n), |of| format!("{} z {of} položek", crate::search::thousands(n))) };
         match tab.loc {
             Loc::Usage { .. } if tab.find.filter.is_empty() => crate::usage::status_line(tab),
-            _ => of.map_or_else(|| items(n), |of| format!("{} z {of} položek", crate::search::thousands(n))) + if k == app.cur && crate::search::elsewhere::folded(app) == Some(crate::search::elsewhere::READ) { ", ne odevšad" } else { "" },
+            _ => count + if k == app.cur && crate::search::elsewhere::folded(app) == Some(crate::search::elsewhere::READ) { ", ne odevšad" } else { "" },
         }
     };
     match tab.loc.folder().and_then(crate::facts::free_in) {
-        Some(free) if sel == 0 => format!("{base}, {} volných", fsys::format_size(free)),
+        Some(free) if sel == 0 && !crate::sieve::on(tab) => format!("{base}, {} volných", fsys::format_size(free)),
         _ => base,
     }
 }
@@ -2027,6 +2067,7 @@ mod tests {
     /// What is left out of a long path stands behind „…“: all of it, at every width with room for a folder.
     #[test]
     fn a_path_without_its_beginning_says_so() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
         let (mut app, d) = crate::panes::tests::real("path-more");
         let deep = d.join(r"Zakázky\Faktury za rok 2026\Prosinec");
         std::fs::create_dir_all(&deep).unwrap();
@@ -2066,7 +2107,9 @@ mod tests {
             on.flat_map(move |i| [0.0, 48.5, 171.3, 400.0].into_iter().flat_map(move |t| [0.0, 84.0, 230.0].into_iter().flat_map(move |p| [0.0, 28.0].into_iter().map(move |x| (w as f32, i, t, p, x)))))
         }) {
             let s = Rect::new(208.0, 670.0, bar, 30.0);
-            let b = slots(s, slider, text, strip, close);
+            // (A filter's button is there with any text: without one it is not on.)
+            let least = if text == 171.3 { crate::sieve::PILL } else { 0.0 };
+            let b = slots(s, slider, text, least, strip, close);
             let at = format!("bar {bar}, slider {slider}, text {text}, strip {strip}, close {close}: {b:?}");
             let path = Rect::new(s.x + 12.0, s.y, (b.path_end - s.x - 12.0).max(0.0), s.h);
             let there: Vec<Rect> = [path, b.strip, b.count, b.slider, b.close].into_iter().filter(|r| r.w > 0.0).collect();
@@ -2079,7 +2122,7 @@ mod tests {
                 assert_eq!(b.strip.w, 0.0, "{at}");
             } else {
                 // The count goes before the path does, and it goes whole.
-                assert!(b.count.w == 0.0 || (b.count.w - text).abs() < 0.01 && path.w >= PATH_MIN - 0.01, "{at}");
+                assert!(b.count.w == least || (b.count.w - text).abs() < 0.01 && path.w >= PATH_MIN - 0.01, "{at}");
                 assert!(b.strip.w == strip || path.w == 0.0, "{at}");
             }
         }
@@ -2091,7 +2134,7 @@ mod tests {
             for (x, text) in [(0.0, 0.0), (208.0, 171.3), (216.8, 400.0)] {
                 let s = Rect::new(x, 670.0, w as f32, 30.0);
                 for icons in [false, true] {
-                    let b = slots(s, icons, text, 0.0, 0.0);
+                    let b = slots(s, icons, text, 0.0, 0.0, 0.0);
                     let old = s.right(150.0).inset(16.0, 0.0);
                     let slider_w = if icons { old.w + 24.0 } else { 0.0 };
                     assert_eq!(b.path_end, s.r() - 12.0 - slider_w - text - 20.0);

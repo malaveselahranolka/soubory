@@ -248,7 +248,7 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
         Kind::Toolbar => BUTTONS.iter().copied().filter(|&h| crate::focus::rect(app, h).is_some() && !(h == Hit::Search && crate::win::search_active(app))).collect(),
         Kind::Tabs if app.lay.tabs.is_some() => crate::panes::starts(&app.tabs).map(Hit::Tab).chain(crate::tabs::list_rect(app).map(|_| Hit::TabList)).chain([Hit::NewTab]).collect(),
         Kind::Scope if app.lay.scope.is_some() => (0..).take_while(|&k| pill(app, k).is_some()).map(Hit::Scope).collect(),
-        Kind::Headers if app.lay.header.is_some() => crate::boxes::head(app).map(|_| Hit::CheckAll).into_iter().chain(crate::columns::rects(app).iter().map(|c| Hit::Header(c.0))).collect(),
+        Kind::Headers if app.lay.header.is_some() => crate::boxes::head(app).map(|_| Hit::CheckAll).into_iter().chain(crate::columns::rects(app).iter().map(|c| Hit::Header(c.0))).chain(crate::sieve::stops(app)).collect(),
         // So is the address being edited.
         Kind::Path if crate::win::path_editing(app) => Vec::new(),
         Kind::Path => {
@@ -260,7 +260,7 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
         Kind::Suggest => (0..crate::suggest::labels(app).len()).map(Hit::Suggest).collect(),
         Kind::Status => {
             let b = crate::paint::bar_slots(app);
-            let there = [(b.strip.w > 0.0, Hit::Progress), (b.slider.w > 0.0, Hit::IconSlider), (b.close.w > 0.0, Hit::PaneClose(app.tab().right as usize))];
+            let there = [(crate::sieve::pill(app).is_some(), Hit::SieveOff), (b.strip.w > 0.0, Hit::Progress), (b.slider.w > 0.0, Hit::IconSlider), (b.close.w > 0.0, Hit::PaneClose(app.tab().right as usize))];
             there.into_iter().filter(|p| p.0).map(|p| p.1).collect()
         }
         Kind::Progress => crate::progress::view::controls(app),
@@ -291,9 +291,9 @@ fn bar_of(h: Hit) -> Kind {
         Hit::Tab(_) | Hit::NewTab | Hit::TabList => Kind::Tabs,
         Hit::Suggest(_) => Kind::Suggest,
         Hit::Scope(_) => Kind::Scope,
-        Hit::Header(_) | Hit::CheckAll => Kind::Headers,
+        Hit::Header(_) | Hit::CheckAll | Hit::Sieve(_) => Kind::Headers,
         Hit::Crumb(_) | Hit::CrumbMenu(_) | Hit::PathMore | Hit::PathBar => Kind::Path,
-        Hit::IconSlider | Hit::Progress | Hit::PaneClose(_) => Kind::Status,
+        Hit::IconSlider | Hit::Progress | Hit::PaneClose(_) | Hit::SieveOff => Kind::Status,
         Hit::ProgressBtn(..) => Kind::Progress,
         Hit::Pick(_) => Kind::PickBar,
         Hit::Shelf(_) => Kind::Shelf,
@@ -482,6 +482,8 @@ pub fn button_name(app: &App, h: Hit) -> String {
         Hit::NewTab => "Nová karta",
         Hit::TabList => "Seznam karet",
         Hit::PathBar => "Upravit cestu",
+        Hit::Sieve(k) => return crate::sieve::rows(app).get(k).map_or_else(|| "Zrušit filtr sloupce".into(), |r| format!("{}, {}", r.label, r.n)),
+        Hit::SieveOff => return format!("Zrušit filtr, {}", crate::paint::status_text(app, app.cur)),
         Hit::IconSlider => "Velikost ikon",
         Hit::PaneClose(_) => "Zavřít panel",
         Hit::Pick(k) => return crate::pick::button_name(app, k),
@@ -495,9 +497,10 @@ pub fn button_name(app: &App, h: Hit) -> String {
         Hit::Suggest(k) => return crate::suggest::labels(app).into_iter().nth(k).map(|r| r.0).unwrap_or_default(),
         Hit::Header(c) => {
             let title = crate::columns::title(&app.tab().loc, c);
+            let title = if crate::sieve::holds(app.tab(), c) { format!("{title}, filtrováno") } else { title.to_string() };
             return match crate::paint::sorted_by(app, c) {
                 Some(asc) => format!("{title}, seřazeno {}", if asc { "vzestupně" } else { "sestupně" }),
-                None => title.to_string(),
+                None => title,
             };
         }
         Hit::Crumb(k) => return crate::paint::crumb_layout(app).into_iter().nth(k).map(|c| c.2).unwrap_or_default(),
@@ -539,6 +542,7 @@ fn button_type(app: &App, h: Hit) -> UIA_CONTROLTYPE_ID {
         Hit::Tab(_) => UIA_TabItemControlTypeId,
         Hit::Header(_) => UIA_HeaderItemControlTypeId,
         Hit::CheckAll => UIA_CheckBoxControlTypeId,
+        Hit::Sieve(k) if k < crate::sieve::rows(app).len() => UIA_CheckBoxControlTypeId,
         Hit::Palette(_) | Hit::Suggest(_) | Hit::Merge(crate::actions::merge::C_ROW..) => UIA_ListItemControlTypeId,
         Hit::IconSlider => UIA_SliderControlTypeId,
         _ if button_picked(app, h).is_some() => UIA_RadioButtonControlTypeId,
@@ -555,6 +559,7 @@ fn button_enabled(app: &App, h: Hit) -> bool {
         Hit::Shelf(p) => crate::shelfbar::enabled(app, p),
         Hit::Scope(k) => pill(app, k).is_some_and(|p| p.2),
         Hit::Merge(c) => crate::actions::merge::control(app, c).is_some_and(|c| c.on),
+        Hit::Sieve(k) => k < crate::sieve::rows(app).len() || crate::sieve::menu(app).is_some_and(|m| crate::sieve::holds(app.tab(), m.col)),
         _ => true,
     }
 }
@@ -627,6 +632,7 @@ fn offscreen(app: &App, k: &Kind) -> bool {
         Kind::Place(..) => !rect_of(app, k).intersects(&app.lay.sidebar),
         Kind::Button(Hit::Tab(_)) => !rect_of(app, k).intersects(&app.lay.tabs.unwrap_or_default()),
         Kind::Button(Hit::Header(_)) => !rect_of(app, k).intersects(&app.lay.header.unwrap_or_default()),
+        Kind::Button(Hit::Sieve(k)) => !crate::sieve::seen(app, *k),
         Kind::Button(_) => rect_of(app, k).w <= 0.0,
         _ => false,
     }
@@ -876,6 +882,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
                 let rows = crate::progress::view::shown_rows(app);
                 Some(rows.iter().find(|r| r.0.contains(cx, cy)).map_or(Kind::Progress, |r| Kind::Op(r.1.id)))
             }
+            Hit::HeaderMenu(c) => Some(Kind::Button(Hit::Header(c))),
             Hit::PathBar if !crate::paint::path_rest(app).contains(cx, cy) => Some(Kind::Status),
             h if controls(app, &bar_of(h)).contains(&h) => Some(Kind::Button(h)),
             _ if app.batch.is_some() => Some(Kind::Batch),
@@ -955,6 +962,8 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             Kind::Group(..) => [UIA_ExpandCollapsePatternId, UIA_ScrollItemPatternId].contains(&pattern),
             Kind::Item(i, _) if pattern == UIA_TogglePatternId => crate::dups::ticked(app.tab(), i).is_some() || crate::boxes::on(app),
             Kind::Button(Hit::CheckAll) => pattern == UIA_TogglePatternId,
+            Kind::Button(Hit::Sieve(k)) if k < crate::sieve::rows(app).len() => pattern == UIA_TogglePatternId,
+            Kind::Button(Hit::Header(c)) if pattern == UIA_ExpandCollapsePatternId => crate::sieve::offered(app.tab(), c),
             Kind::Item(..) => [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern),
             Kind::Place(i, _) => twig(app, i).is_some_and(|t| {
                 [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern) || pattern == UIA_ExpandCollapsePatternId && t.open.is_some()
@@ -1028,7 +1037,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Path, UIA_ControlTypePropertyId) => control(UIA_ToolBarControlTypeId),
             (Kind::Path, UIA_NamePropertyId) => VARIANT::from("Cesta"),
             (Kind::Palette, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
-            (Kind::Palette, UIA_NamePropertyId) => VARIANT::from("Příkazy"),
+            (Kind::Palette, UIA_NamePropertyId) => VARIANT::from(if crate::palette::of_columns(app) { "Sloupce" } else { "Příkazy" }),
             (Kind::Batch, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Batch, UIA_NamePropertyId) => VARIANT::from("Hromadné přejmenování"),
             (Kind::Resize, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
@@ -1314,6 +1323,7 @@ impl IToggleProvider_Impl for Node_Impl {
             Kind::Part(p, _) => app.pane.value(p) == Value::Toggle(true),
             Kind::Item(i, _) => crate::dups::ticked(app.tab(), i).unwrap_or(app.tab().sel.is(i)),
             Kind::Button(Hit::CheckAll) => crate::boxes::all(app),
+            Kind::Button(Hit::Sieve(k)) => crate::sieve::rows(app).get(k).is_some_and(|r| r.on),
             _ => false,
         };
         Ok(if on { ToggleState_On } else { ToggleState_Off })
@@ -1420,6 +1430,7 @@ impl IExpandCollapseProvider_Impl for Node_Impl {
                 None => return Ok(ExpandCollapseState_LeafNode),
             },
             Kind::Button(Hit::Progress) => !app.progress_open,
+            Kind::Button(Hit::Header(c)) => crate::sieve::menu(app).is_none_or(|m| m.col != c),
             _ => false,
         };
         Ok(if closed { ExpandCollapseState_Collapsed } else { ExpandCollapseState_Expanded })
@@ -1586,6 +1597,8 @@ pub fn act(app: &mut App, l: LPARAM) {
         (Action::Focus(_), Kind::Part(p, _)) if crate::focus::reaches(app, Hit::Preview(p)) => crate::focus::to(app, Hit::Preview(p)),
         (Action::Fold(_, to), Kind::Group(g, _)) if app.shown_groups()[g].closed != to => app.fold(g),
         (Action::Fold(_, to), Kind::Place(i, _)) => crate::tree::fold(app, i, !to),
+        (Action::Fold(_, false), Kind::Button(Hit::Header(c))) => crate::sieve::open(app, c),
+        (Action::Fold(_, true), Kind::Button(Hit::Header(_))) => _ = crate::sieve::close(app),
         (Action::Fold(_, to), Kind::Button(Hit::Progress)) if app.progress_open == to => app.activate(Hit::Progress),
         (Action::Scroll(_, vertical, v), k) => {
             if let Some(area) = scroll_bar(app, &k, vertical).map(|b| b.area) {
@@ -1997,6 +2010,37 @@ mod tests {
         assert_eq!(resolve(&app, &Kind::Shelf), None);
         assert_eq!(crate::shelfbar::count_text(), "Polička je prázdná");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A header opens its filter, whose values are check boxes after the headers; the count takes it off.
+    #[test]
+    fn the_filter_of_a_column_is_in_the_tree() {
+        let mut app = App::new(crate::app::Loc::Folder(r"C:\x".into()));
+        app.offscreen = true;
+        (app.w, app.h) = (1000.0, 700.0);
+        app.tab_mut().view = View::List;
+        app.tab_mut().entries = ["a.txt", "s.txt", "t.txt"].iter().map(|n| crate::app::tests::test_entry(n)).collect();
+        app.tab_mut().sel = crate::sel::Selection::new(3);
+        app.relayout();
+        let head = Hit::Header(crate::fsys::SortKey::Name);
+        let n = controls(&app, &Kind::Headers).len();
+        let send = |app: &mut App, a: Action| act(app, LPARAM(Box::into_raw(Box::new((false, a))) as isize));
+        send(&mut app, Action::Fold(Kind::Button(head), false));
+        let v = controls(&app, &Kind::Headers);
+        assert_eq!(v[n..], [0, 1, 2].map(Hit::Sieve));
+        assert_eq!(v[n..].iter().map(|h| (button_name(&app, *h), button_type(&app, *h), button_enabled(&app, *h))).collect::<Vec<_>>(), [
+            ("A–H, 1".to_string(), UIA_CheckBoxControlTypeId, true),
+            ("Q–Z, 2".to_string(), UIA_CheckBoxControlTypeId, true),
+            ("Zrušit filtr sloupce".to_string(), UIA_ButtonControlTypeId, false),
+        ]);
+        let row = Kind::Button(Hit::Sieve(1));
+        assert_eq!((resolve(&app, &row).as_ref(), parent(&row), offscreen(&app, &row), focused(&app)), (Some(&row), Some(Kind::Headers), false, Some(Kind::Button(Hit::Sieve(0)))));
+        send(&mut app, Action::Invoke(row));
+        assert_eq!(app.tab().entries.len(), 2);
+        assert!(crate::sieve::rows(&app)[1].on && button_name(&app, head).starts_with("Název, filtrováno"));
+        send(&mut app, Action::Fold(Kind::Button(head), true));
+        assert_eq!(controls(&app, &Kind::Headers).len(), n);
+        assert_eq!(button_name(&app, Hit::SieveOff), "Zrušit filtr, 2 z 3 položek");
     }
 
     #[test]

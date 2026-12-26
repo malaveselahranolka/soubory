@@ -275,9 +275,10 @@ fn read(app: &mut App) {
     if button(t).is_none() {
         return;
     }
+    let all = crate::sieve::whole(t).clone();
     let e = &mut t.find.elsewhere;
     if e.parts.is_empty() {
-        e.indexed = t.entries.clone();
+        e.indexed = all;
     }
     e.of = Some((t.loc.clone(), hidden));
     e.parts.retain(|p| !p.stopped);

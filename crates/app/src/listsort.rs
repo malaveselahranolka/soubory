@@ -4,7 +4,6 @@
 use crate::app::{App, Tab};
 use crate::fsys::{self, Entry, SortKey};
 use crate::groups;
-use crate::media::Prop;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -149,7 +148,7 @@ pub fn sort_in(entries: &mut [Entry], dir: &Path, key: SortKey, ascending: bool,
         // By the first tag; what has none comes after.
         SortKey::Tags => entries.iter().map(|e| crate::tags::mask(&e.path_in(dir))).map(|m| if m == 0 { 99 } else { m.trailing_zeros() as u64 }).collect(),
         SortKey::Opened => entries.iter().map(|e| crate::facts::opened(&e.path_in(dir))).collect(),
-        SortKey::Media(p @ (Prop::Dimensions | Prop::Taken | Prop::Length)) => entries.iter().map(|e| crate::media::number(&e.path_in(dir), e, p)).collect(),
+        SortKey::Media(p) if crate::media::is_number(p) => entries.iter().map(|e| crate::media::number(&e.path_in(dir), e, p)).collect(),
         SortKey::Media(p) => {
             let l: Vec<String> = entries.iter().map(|e| crate::media::label(&e.path_in(dir), e, p)).collect();
             ranks(&l).into_iter().zip(&l).map(|(r, l)| if l.is_empty() { 0 } else { r + 1 }).collect()

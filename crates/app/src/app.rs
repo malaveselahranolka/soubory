@@ -149,6 +149,8 @@ pub struct Step {
     look: Option<crate::viewstore::Look>,
     by_rank: bool,
     closed: std::collections::HashSet<String>,
+    /// The filter of its column headers.
+    picks: crate::sieve::Picks,
     /// The columns to the left of it.
     pub chain: Vec<PathBuf>,
 }
@@ -174,7 +176,7 @@ impl Step {
         // Left before its list came: what was to be set back in it still is.
         let at = t.back.clone().unwrap_or_else(|| At { item: t.sel.focus.and_then(|i| t.entries.get(i)).map(|e| (e.shell.clone(), e.id().to_os_string())), scroll: t.scroll });
         let chain = if t.cols_left.is_empty() { t.chain.clone() } else { crate::views::left_dirs(t) };
-        Step { loc: t.loc.clone(), at, look: Some(look).filter(|l| *l != crate::viewstore::look(&t.loc)), by_rank: t.by_rank, closed: t.closed.clone(), chain }
+        Step { loc: t.loc.clone(), at, look: Some(look).filter(|l| *l != crate::viewstore::look(&t.loc)), by_rank: t.by_rank, closed: t.closed.clone(), picks: t.sieve.picks.clone(), chain }
     }
 
     pub fn look(&self) -> crate::viewstore::Look {
@@ -185,6 +187,7 @@ impl Step {
     pub fn put(self, t: &mut Tab) {
         self.look().put(t);
         (t.by_rank, t.closed, t.chain, t.back) = (self.by_rank, self.closed, self.chain, Some(self.at));
+        t.sieve.picks = self.picks;
     }
 }
 
@@ -198,6 +201,8 @@ pub struct Tab {
     pub right_on: bool,
     pub loc: Loc,
     pub entries: Vec<Entry>,
+    /// What the column headers filter out of them.
+    pub sieve: crate::sieve::Sieve,
     pub icon_idx: Vec<i32>,
     pub sel: Selection,
     pub scroll: f32,
@@ -315,6 +320,7 @@ impl Tab {
             right_on: false,
             loc: loc.named(),
             entries: Vec::new(),
+            sieve: Default::default(),
             names_w: Default::default(),
             icon_idx: Vec::new(),
             sel: Selection::new(0),
@@ -393,16 +399,27 @@ impl Tab {
     /// Sorts and groups the current entries again (folder sizes arrived, an item was renamed in
     /// place), keeping the selection, focus and anchor on the same items.
     pub fn resort(&mut self, folders_first: bool) {
+        self.arrange(folders_first, true);
+    }
+
+    /// The same after the filter has changed (sieve.rs): the order stays.
+    pub fn refilter(&mut self, folders_first: bool) {
+        self.arrange(folders_first, false);
+    }
+
+    fn arrange(&mut self, folders_first: bool, sort: bool) {
         let (dir, own) = (self.dir(), crate::search::chosen(self));
         // Names repeat in the Recycle Bin, shell IDs do not.
         let id = |e: &Entry| (e.shell.clone(), e.id().to_os_string());
         let at = |t: &Tab, i: Option<usize>| i.and_then(|i| t.entries.get(i)).map(id);
         let selected: Vec<_> = self.sel.indices().into_iter().map(|i| id(&self.entries[i])).collect();
         let (focus, anchor) = (at(self, self.sel.focus), at(self, self.sel.anchor));
+        crate::sieve::widen(self);
         // A relevance-ordered search keeps its own order; only the groups move.
-        if !self.ranked() {
+        if sort && !self.ranked() {
             crate::listsort::Order::of(self, folders_first).sort(&mut self.entries, &dir);
         }
+        crate::sieve::narrow(self);
         groups::apply(self, folders_first);
         let pos: std::collections::HashMap<_, usize> = self.entries.iter().enumerate().map(|(i, e)| (id(e), i)).collect();
         self.icon_idx = vec![i32::MIN; self.entries.len()];
@@ -471,6 +488,12 @@ pub enum Hit {
     CheckAll,
     /// The right edge of a column's header: drags its width.
     HeaderEdge(Col),
+    /// The arrow at a header's right end: opens the list of its filter.
+    HeaderMenu(Col),
+    /// Row k of that list (sieve.rs).
+    Sieve(usize),
+    /// The count in the bottom bar while a filter is on: a click takes it off.
+    SieveOff,
     Row(usize),
     Empty,
     Crumb(usize),
@@ -776,6 +799,8 @@ pub struct App {
     pub pick: Option<crate::pick::Picker>,
     pub address: crate::address::State,
     pub suggest: Option<crate::suggest::List>,
+    /// The open filter of a column.
+    pub sieve: Option<crate::sieve::Menu>,
     pub children: crate::suggest::Children,
     /// What of all this belongs to the other pane on screen (panes.rs).
     pub side: panes::Side,
@@ -853,6 +878,7 @@ impl App {
             pick: None,
             address: Default::default(),
             suggest: None,
+            sieve: None,
             children: None,
             side: Default::default(),
             guest: false,
@@ -997,6 +1023,7 @@ impl App {
         crate::compare::again(self);
         crate::dups::ask_again(self);
         fsys::recheck_names();
+        crate::cloudstate::anew();
         crate::views::refresh_columns(self);
     }
 
@@ -1172,17 +1199,22 @@ impl App {
                 }
                 t.entries = v;
                 crate::search::narrow(t);
+                if let Some(name) = select {
+                    crate::sieve::also(t, name);
+                }
+                crate::sieve::narrow(t);
                 t.loaded_dir = list_key(&t.loc);
             }
             Err(e) => {
                 t.entries.clear();
+                crate::sieve::narrow(t);
                 t.loaded_dir = None;
                 t.error = Some(describe_io(&e));
                 why = Some(e);
             }
         }
         match ready {
-            Some(g) if t.error.is_none() => {
+            Some(g) if t.error.is_none() && !crate::sieve::on(t) => {
                 t.groups = g;
                 groups::refold(t);
             }
@@ -1556,6 +1588,10 @@ impl App {
         }
         t.view = v;
         t.scroll = 0.0;
+        if v == View::Columns {
+            // Its columns are lists of their own, without headers.
+            crate::sieve::clear(self);
+        }
         crate::viewstore::record(self);
         crate::views::reset_columns(self);
         if before != crate::listsort::Order::of(self.tab(), first) {
@@ -1615,7 +1651,7 @@ impl App {
         let t = self.tab_mut();
         if let Some(p) = list_key(&t.loc).filter(|p| t.loaded_dir.as_ref() == Some(p) && !t.loading) {
             // A narrowed place keeps the items the filter hides.
-            let all = if t.find.filter.is_empty() { &t.entries } else { &t.find.all };
+            let all = if t.find.filter.is_empty() { crate::sieve::whole(t) } else { &t.find.all };
             t.pending_list = Some((p, Ok(all.clone())));
         }
         self.reload(None);

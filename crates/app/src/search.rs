@@ -916,7 +916,7 @@ pub fn leave(app: &mut App) {
 fn narrow_to(app: &mut App, text: String) {
     let t = app.tab_mut();
     if t.find.filter.is_empty() {
-        t.find.all = t.entries.clone();
+        t.find.all = crate::sieve::whole(t).clone();
     }
     t.find.filter = text;
     t.scroll = 0.0;
@@ -948,6 +948,7 @@ fn put(app: &mut App, v: Vec<Entry>) {
     let focus = t.sel.focus.and_then(|i| t.entries.get(i)).map(id);
     t.entries = v;
     crate::listsort::Order::of(t, folders_first).sort(&mut t.entries, Path::new(""));
+    crate::sieve::narrow(t);
     crate::groups::apply(t, folders_first);
     t.icon_idx = vec![i32::MIN; t.entries.len()];
     t.sel = crate::sel::Selection::new(t.entries.len());
@@ -1023,7 +1024,7 @@ pub fn pick_pill(app: &mut App, k: usize) {
                 leave(app);
                 if app.tab().loc == from {
                     app.tab_mut().find.filter = text;
-                    app.tab_mut().find.all = app.tab().entries.clone();
+                    app.tab_mut().find.all = crate::sieve::whole(app.tab()).clone();
                     app.reload(None);
                 }
             } else {
@@ -1438,7 +1439,7 @@ fn beyond(t: &Tab) -> bool {
 /// How much was found when the list holds only a part of it: "48 312", or "více" where a walk stopped at its limit.
 pub fn cut(t: &Tab) -> Option<String> {
     let stopped = || matches!(t.loc, Loc::Search { .. }) && t.find.runs().filter_map(|r| r.walk.as_ref()).any(|w| w.progress.cut);
-    if beyond(t) { Some(thousands(t.entries.len() + t.find.rest)) } else { stopped().then(|| "více".into()) }
+    if beyond(t) { Some(thousands(crate::sieve::whole(t).len() + t.find.rest)) } else { stopped().then(|| "více".into()) }
 }
 
 #[cfg(test)]
@@ -1475,7 +1476,7 @@ pub fn resort(app: &mut App) {
         return;
     }
     // A copy: set_entries maps the old selection through the old list.
-    let entries = app.tab().entries.clone();
+    let entries = crate::sieve::whole(app.tab()).clone();
     set_entries(app, entries);
 }
 
@@ -1504,6 +1505,7 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     let listed = std::mem::replace(&mut t.find.listed, true);
     let was = t.sel.focus.filter(|_| listed);
     let mut focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.full.clone());
+    let mut made: Vec<String> = Vec::new();
     t.find.expected.take_if(|x| x.1 != own || x.2.elapsed() >= crate::shell::SOON);
     if let Some((v, ..)) = &t.find.expected {
         let listed: HashSet<&PathBuf> = entries.iter().filter_map(|e| e.full.as_ref()).collect();
@@ -1513,6 +1515,7 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
                 (focus, t.reveal_on_load) = (Some(first.clone()), true);
             }
             (keep, whole) = (there.iter().map(|&p| p.clone()).collect(), false);
+            made = there.iter().filter_map(|p| Some(p.file_name()?.to_string_lossy().into_owned())).collect();
         }
         // (A walk brings them one after another.)
         if there.len() == v.len() {
@@ -1520,6 +1523,8 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
         }
     }
     t.entries = entries;
+    made.iter().for_each(|n| crate::sieve::also(t, n));
+    crate::sieve::narrow(t);
     crate::groups::apply(t, folders_first);
     t.icon_idx = vec![i32::MIN; t.entries.len()];
     t.sel = crate::sel::Selection::new(t.entries.len());

@@ -14,6 +14,8 @@ pub enum GroupKey {
     Created,
     Size,
     Tags,
+    /// By any other column (`can`).
+    By(SortKey),
     /// By the place itself (Loc::gives_groups, `Given`). In no menu and no file: the place always
     /// has it and no other place can.
     Given,
@@ -40,11 +42,20 @@ pub const KEYS: [(GroupKey, &str, &str, &str); 7] = [
 
 impl GroupKey {
     pub fn pref(self) -> &'static str {
-        KEYS.iter().find(|k| k.0 == self).map_or("none", |k| k.2)
+        match self {
+            GroupKey::By(c) => crate::columns::id(c),
+            _ => KEYS.iter().find(|k| k.0 == self).map_or("none", |k| k.2),
+        }
     }
     pub fn from_pref(s: &str) -> GroupKey {
-        KEYS.iter().find(|k| k.2 == s).map(|k| k.0).unwrap_or_default()
+        let other = || crate::columns::from_id(s).filter(|c| can(*c)).map(GroupKey::By);
+        KEYS.iter().find(|k| k.2 == s).map(|k| k.0).or_else(other).unwrap_or_default()
     }
+}
+
+/// The columns besides those in `KEYS` that make groups.
+pub fn can(c: SortKey) -> bool {
+    matches!(c, SortKey::Ext | SortKey::Location | SortKey::Opened | SortKey::Media(_))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -127,14 +138,43 @@ pub fn refold(t: &mut crate::app::Tab) {
 
 /// Drives in "Tento počítač" are not grouped (all would share one kind).
 pub fn wanted(t: &crate::app::Tab) -> bool {
-    t.group != GroupKey::None && t.view.shows_groups() && !matches!(t.loc, crate::app::Loc::Computer)
+    // (A look for all folders may have come from a search: in a folder all items have one place.)
+    let nowhere = matches!(t.group, GroupKey::By(c) if crate::columns::only_in_places(c)) && t.loc.folder().is_some();
+    t.group != GroupKey::None && t.view.shows_groups() && !matches!(t.loc, crate::app::Loc::Computer) && !nowhere
 }
 
 /// Any thread: big folders are grouped where they are sorted.
 pub fn make(entries: &mut Vec<Entry>, ctx: &Ctx, dir: &std::path::Path) -> Vec<Group> {
     let when = |ft: u64| fsys::local_time(ft).map(|st| day(&st));
     let mask = |e: &Entry| crate::tags::mask(&e.path_in(dir));
-    arrange(entries, ctx, &when, &mask)
+    match ctx.key {
+        GroupKey::By(c) => in_groups(entries, ctx, |e| by_column(e, &e.path_in(dir), c, ctx, &when)),
+        _ => arrange(entries, ctx, &when, &mask),
+    }
+}
+
+/// The group in a column that has none of its own above.
+fn by_column(e: &Entry, p: &std::path::Path, c: SortKey, ctx: &Ctx, when: &dyn Fn(u64) -> Option<Day>) -> Bucket {
+    let folders = || bucket(if ctx.folders_first { -1 } else { 1 }, 0, "Složky");
+    let date = |ft: u64| date_bucket((ft != 0).then(|| when(ft)).flatten(), ctx.today);
+    let text = |s: String, none: &str| if s.is_empty() { bucket(1, 0, none) } else { bucket(0, 0, s) };
+    match c {
+        SortKey::Ext if e.is_dir => folders(),
+        SortKey::Ext => text(e.ext().to_lowercase(), "Bez přípony"),
+        SortKey::Opened => date(crate::facts::opened(p)),
+        SortKey::Media(m) => match (crate::media::label(p, e, m), crate::media::number(p, e, m)) {
+            (l, _) if l.is_empty() && e.is_dir => folders(),
+            (_, n) if crate::media::is_date(m) => date(n),
+            (l, _) if l.is_empty() => bucket(1, 0, crate::sieve::NONE),
+            (_, n) if m == crate::media::Prop::Length => {
+                let (rank, label) = crate::media::length_class(n);
+                bucket(0, rank, label)
+            }
+            (l, n) if crate::media::is_number(m) => bucket(0, (n >> 1) as i64, l),
+            (l, _) => bucket(0, 0, l),
+        },
+        _ => text(crate::columns::location(e), crate::sieve::NONE),
+    }
 }
 
 fn day(st: &windows::Win32::Foundation::SYSTEMTIME) -> Day {
@@ -190,13 +230,19 @@ fn size_bucket(e: &Entry, folders_first: bool) -> Bucket {
 
 /// Explorer's name ranges; Č and Ž go with C and Z.
 fn name_bucket(name: &str) -> Bucket {
+    let (rank, label) = initial(name);
+    if rank == i64::MAX { bucket(1, 0, label) } else { bucket(0, rank, label) }
+}
+
+/// The range a name begins in and its place among them; what begins otherwise is the last.
+pub fn initial(name: &str) -> (i64, &'static str) {
     let first = name.chars().next().map(|c| fm_fs::fold(&c.to_string()).chars().next().unwrap_or(c));
     match first {
-        Some('0'..='9') => bucket(0, 0, "0–9"),
-        Some('a'..='h') => bucket(0, 1, "A–H"),
-        Some('i'..='p') => bucket(0, 2, "I–P"),
-        Some('q'..='z') => bucket(0, 3, "Q–Z"),
-        _ => bucket(1, 0, "Ostatní"),
+        Some('0'..='9') => (0, "0–9"),
+        Some('a'..='h') => (1, "A–H"),
+        Some('i'..='p') => (2, "I–P"),
+        Some('q'..='z') => (3, "Q–Z"),
+        _ => (i64::MAX, "Ostatní"),
     }
 }
 
@@ -211,6 +257,7 @@ fn tag_bucket(mask: u8) -> Bucket {
 /// newest and largest first); sorting by the same column turns it, and the user's own choice wins.
 pub fn groups_ascend(ctx: &Ctx) -> bool {
     let (same, natural_desc) = match ctx.key {
+        GroupKey::By(c) => (!ctx.ranked && ctx.sort == c, !crate::columns::natural_asc(c)),
         _ if ctx.ranked => (false, matches!(ctx.key, GroupKey::Modified | GroupKey::Created | GroupKey::Size)),
         GroupKey::Name => (ctx.sort == SortKey::Name, false),
         GroupKey::Kind => (ctx.sort == SortKey::Kind, false),
@@ -231,30 +278,38 @@ pub fn arrange(
     when: &dyn Fn(u64) -> Option<Day>,
     mask: &dyn Fn(&Entry) -> u8,
 ) -> Vec<Group> {
-    if matches!(ctx.key, GroupKey::None | GroupKey::Given) || entries.is_empty() {
+    if matches!(ctx.key, GroupKey::None | GroupKey::Given) {
         return Vec::new();
     }
-    let mut b: Vec<Bucket> = entries
-        .iter()
-        .map(|e| match ctx.key {
-            GroupKey::Name => name_bucket(e.label.as_ref().unwrap_or(&e.name)),
-            GroupKey::Kind if e.is_dir && ctx.folders_first => bucket(-1, 0, fsys::kind_name(e)),
-            GroupKey::Kind => bucket(0, 0, fsys::kind_name(e)),
-            GroupKey::Modified => date_bucket((e.modified != 0).then(|| when(e.modified)).flatten(), ctx.today),
-            GroupKey::Created => date_bucket((e.created != 0).then(|| when(e.created)).flatten(), ctx.today),
-            GroupKey::Size => size_bucket(e, ctx.folders_first),
-            GroupKey::Tags => tag_bucket(mask(e)),
-            GroupKey::Given | GroupKey::None => unreachable!(),
-        })
-        .collect();
-    if ctx.key == GroupKey::Kind {
+    in_groups(entries, ctx, |e| match ctx.key {
+        GroupKey::Name => name_bucket(e.label.as_ref().unwrap_or(&e.name)),
+        GroupKey::Kind if e.is_dir && ctx.folders_first => bucket(-1, 0, fsys::kind_name(e)),
+        GroupKey::Kind => bucket(0, 0, fsys::kind_name(e)),
+        GroupKey::Modified => date_bucket((e.modified != 0).then(|| when(e.modified)).flatten(), ctx.today),
+        GroupKey::Created => date_bucket((e.created != 0).then(|| when(e.created)).flatten(), ctx.today),
+        GroupKey::Size => size_bucket(e, ctx.folders_first),
+        GroupKey::Tags => tag_bucket(mask(e)),
+        GroupKey::By(_) | GroupKey::Given | GroupKey::None => unreachable!(),
+    })
+}
+
+fn in_groups(entries: &mut Vec<Entry>, ctx: &Ctx, of: impl Fn(&Entry) -> Bucket) -> Vec<Group> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut b: Vec<Bucket> = entries.iter().map(of).collect();
+    if matches!(ctx.key, GroupKey::Kind | GroupKey::By(_)) {
         // Kinds rank by their names in the user's collation; each distinct kind is collated
         // once (a big folder has many files but few kinds). Equal-collating names still get
-        // distinct ranks, so two labels never interleave.
-        let distinct: std::collections::HashSet<&str> = b.iter().filter(|x| x.pin == 0).map(|x| x.label.as_str()).collect();
-        let mut names: Vec<&str> = distinct.into_iter().collect();
-        names.sort_by(|a, b| fsys::name_cmp(a, b).then_with(|| a.cmp(b)));
-        let rank: std::collections::HashMap<String, i64> = names.iter().enumerate().map(|(i, n)| (n.to_string(), i as i64)).collect();
+        // distinct ranks, so two labels never interleave. A column's numbers go before the names:
+        // two of them may look the same (29,97), then the lowest counts.
+        let mut least: std::collections::HashMap<&str, i64> = Default::default();
+        for x in b.iter().filter(|x| x.pin == 0) {
+            least.entry(&x.label).and_modify(|r| *r = x.rank.min(*r)).or_insert(x.rank);
+        }
+        let mut names: Vec<(&str, i64)> = least.into_iter().collect();
+        names.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| fsys::name_cmp(a.0, b.0)).then_with(|| a.0.cmp(b.0)));
+        let rank: std::collections::HashMap<String, i64> = names.iter().enumerate().map(|(i, n)| (n.0.to_string(), i as i64)).collect();
         for x in b.iter_mut().filter(|x| x.pin == 0) {
             x.rank = rank[&x.label];
         }
@@ -439,6 +494,35 @@ mod tests {
 
     fn labels(g: &[Group]) -> Vec<(&str, usize, usize)> {
         g.iter().map(|g| (g.label.as_str(), g.start, g.len)).collect()
+    }
+
+    #[test]
+    fn any_other_column_makes_groups_of_its_values() {
+        let by = |c: SortKey, sort: SortKey, asc: bool| Ctx { sort, asc, ..ctx(GroupKey::By(c)) };
+        let dir = std::path::Path::new(r"Q:\x");
+        let mut v = vec![entry("b.txt", 1, 1), entry("bez", 1, 1), entry("a.LOG", 1, 1), entry("c.log", 1, 1), Entry { is_dir: true, ..entry("s.log", 0, 1) }];
+        let g = make(&mut v, &by(SortKey::Ext, SortKey::Name, true), dir);
+        assert_eq!(labels(&g), [("Složky", 0, 1), ("log", 1, 2), ("txt", 3, 1), ("Bez přípony", 4, 1)]);
+        let g = make(&mut v, &by(SortKey::Ext, SortKey::Ext, false), dir);
+        assert_eq!(labels(&g), [("Složky", 0, 1), ("txt", 1, 1), ("log", 2, 2), ("Bez přípony", 4, 1)]);
+        // Results of a search by the folder they are in.
+        let at = |p: &str| Entry { full: Some(p.into()), ..entry("a.txt", 1, 1) };
+        let mut v = vec![at(r"Q:\b\a.txt"), at(r"Q:\a\a.txt"), at(r"Q:\b\b.txt")];
+        let g = make(&mut v, &by(SortKey::Location, SortKey::Name, true), dir);
+        assert_eq!(labels(&g), [(r"Q:\a", 0, 1), (r"Q:\b", 1, 2)]);
+        // Kept with the folder; a column that makes none is no key.
+        let artist = GroupKey::By(SortKey::Media(crate::media::Prop::Artist));
+        assert!(GroupKey::from_pref(artist.pref()) == artist && GroupKey::from_pref("share") == GroupKey::None);
+        assert_eq!(GroupKey::from_pref("size"), GroupKey::Size);
+    }
+
+    /// Two numbers may look the same: one group, at the lower one's place.
+    #[test]
+    fn values_that_look_the_same_are_one_group() {
+        let c = ctx(GroupKey::By(SortKey::Media(crate::media::Prop::Dimensions)));
+        let mut v = vec![entry("a", 30, 0), entry("b", 10, 0), entry("c", 20, 0), entry("d", 40, 0)];
+        let g = in_groups(&mut v, &c, |e| bucket(0, e.size as i64, if e.size == 20 { "x" } else if e.size == 40 { "z" } else { "y" }));
+        assert_eq!(labels(&g), [("y", 0, 2), ("x", 2, 1), ("z", 3, 1)]);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use crate::fsys::{self, Entry, SortKey as Col};
 use crate::gfx::Font;
 use crate::layout;
 use crate::media::Prop;
+use crate::props;
 use crate::shell::*;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -33,7 +34,7 @@ const fn def(col: Col, id: &'static str, title: &'static str, menu: &'static str
 }
 
 /// Menu order.
-const DEFS: [Def; 20] = [
+const DEFS: [Def; 21] = [
     def(Col::Name, "name", "Název", "Název", 0.0),
     def(Col::Ticked, "ticked", "Do koše", "Označení do koše", 76.0),
     def(Col::Modified, "modified", "Změněno", "Datum změny", 150.0),
@@ -53,6 +54,7 @@ const DEFS: [Def; 20] = [
     def(Col::Media(Prop::Artist), "artist", "Interpret", "Interpret", 160.0),
     def(Col::Media(Prop::Album), "album", "Album", "Album", 160.0),
     def(Col::Media(Prop::Song), "song", "Skladba", "Název skladby", 180.0),
+    def(Col::Media(Prop::Cloud), "cloud", "Stav dostupnosti", "Stav dostupnosti", 170.0),
     def(Col::Compare, "compare", "Porovnání", "Porovnání", 160.0),
 ];
 
@@ -61,11 +63,14 @@ fn def_of(col: Col) -> &'static Def {
 }
 
 pub fn id(col: Col) -> &'static str {
-    def_of(col).id
+    match col {
+        Col::Media(Prop::Win(i)) => props::id(i),
+        _ => def_of(col).id,
+    }
 }
 
 pub fn from_id(s: &str) -> Option<Col> {
-    DEFS.iter().find(|d| d.id == s).map(|d| d.col)
+    DEFS.iter().find(|d| d.id == s).map(|d| d.col).or_else(|| props::by_id(s).map(|i| Col::Media(Prop::Win(i))))
 }
 
 pub fn title(loc: &Loc, col: Col) -> &'static str {
@@ -73,6 +78,7 @@ pub fn title(loc: &Loc, col: Col) -> &'static str {
         // A drive's size is what it can hold.
         Col::Size if *loc == Loc::Computer => "Celková velikost",
         Col::Modified if in_bin(loc) => "Odstraněno",
+        Col::Media(Prop::Win(i)) => props::title(i),
         _ => def_of(col).title,
     }
 }
@@ -86,23 +92,26 @@ pub fn menu_title(loc: &Loc, col: Col) -> &'static str {
     match col {
         Col::Size if *loc == Loc::Computer => "Celková velikost",
         Col::Modified if in_bin(loc) => "Datum odstranění",
+        Col::Media(Prop::Win(i)) => props::title(i),
         _ => def_of(col).menu,
     }
 }
 
 /// Numbers stand at the right edge.
 pub fn right_aligned(col: Col) -> bool {
-    matches!(col, Col::Size | Col::Free | Col::Media(Prop::Length))
+    matches!(col, Col::Size | Col::Free | Col::Media(Prop::Length)) || matches!(col, Col::Media(Prop::Win(i)) if props::sort(i) == props::Sort::Number)
 }
 
 /// The direction a first click sorts in: dates and sizes newest and largest first.
 pub fn natural_asc(col: Col) -> bool {
-    !matches!(col, Col::Modified | Col::Created | Col::Size | Col::Share | Col::Opened | Col::Free | Col::Media(Prop::Taken))
+    !matches!(col, Col::Modified | Col::Created | Col::Size | Col::Share | Col::Opened | Col::Free) && !matches!(col, Col::Media(p) if crate::media::is_date(p))
 }
 
-/// The columns that mean something in this place, in menu order.
+/// The columns that mean something in this place, in menu order, then those the user took from the
+/// list of all (Další…).
 pub fn choices(app: &App) -> Vec<Col> {
     let t = app.tab();
+    let more = t.cols.iter().map(|c| c.0).filter(|c| matches!(c, Col::Media(Prop::Cloud | Prop::Win(_))) && has_more(app));
     let listed = matches!(t.loc, Loc::Search { .. } | Loc::Recents | Loc::Tag(_) | Loc::Usage { files: true, .. } | Loc::Duplicates(_) | Loc::Shelf | Loc::Home) || has_origin(app);
     DEFS.iter()
         .map(|d| d.col)
@@ -119,12 +128,36 @@ pub fn choices(app: &App) -> Vec<Col> {
                 Col::Created => !matches!(t.loc, Loc::Usage { .. }),
                 // Comes and goes with the comparison.
                 Col::Compare => false,
+                Col::Media(Prop::Cloud) => false,
                 // Items of a phone or the Recycle Bin are not files that could be read.
                 Col::Media(_) => !matches!(t.loc, Loc::Shell { .. }),
                 _ => true,
             },
         })
+        .chain(more)
         .collect()
+}
+
+/// The list Další…: the title, what tells it from another of the same title, the column. Those shown
+/// come first, then fm's own, then Windows'.
+pub fn every(app: &App) -> Vec<(String, &'static str, Col)> {
+    let mut v: Vec<Col> = shown(app).into_iter().map(|c| c.0).collect();
+    let rest = choices(app).into_iter().chain([Col::Media(Prop::Cloud)]).chain(props::all().iter().map(|&i| Col::Media(Prop::Win(i))));
+    for c in rest {
+        if !v.contains(&c) {
+            v.push(c);
+        }
+    }
+    v.retain(|c| !matches!(c, Col::Name | Col::Ticked | Col::Compare));
+    let titles: Vec<&str> = v.iter().map(|c| menu_title(&app.tab().loc, *c)).collect();
+    let mut times: std::collections::HashMap<&str, u32> = Default::default();
+    titles.iter().for_each(|t| *times.entry(t).or_default() += 1);
+    v.iter().zip(&titles).map(|(c, t)| (t.to_string(), if times[t] > 1 && matches!(c, Col::Media(Prop::Win(_))) { id(*c) } else { "" }, *c)).collect()
+}
+
+/// Its items are files Windows can be asked about.
+pub fn has_more(app: &App) -> bool {
+    !matches!(app.tab().loc, Loc::Computer | Loc::Shell { .. })
 }
 
 /// An ordinary folder has no such column: sorted by it, all its files would be the same.
@@ -163,6 +196,11 @@ fn width(app: &App, col: Col) -> f32 {
         (Col::Size, Loc::Computer) => 130.0,
         // "aspoň 999 GB".
         (Col::Size, Loc::Usage { .. }) => 110.0,
+        (Col::Media(Prop::Win(i)), _) => match props::sort(i) {
+            props::Sort::Text => 160.0,
+            props::Sort::Date => 150.0,
+            props::Sort::Number | props::Sort::Grade => 110.0,
+        },
         _ => def_of(col).w,
     }
 }
@@ -217,6 +255,14 @@ pub fn shown(app: &App) -> Set {
             name.1 = (NAME + room).max(MIN_W);
         }
         return v;
+    }
+    // Of two items of one name only the place tells which is which: it stays, narrower if need be,
+    // when nothing else does.
+    if let Some(k) = v.iter().position(|c| c.0 == Col::Location).filter(|&k| app.lay.body.w - 260.0 < v[k].1) {
+        const NAME: f32 = 190.0;
+        let room = app.lay.body.w - 2.0 * layout::INSET;
+        let w = (room - NAME).clamp(110.0, v[k].1);
+        return vec![(Col::Name, (room - w).max(MIN_W)), (Col::Location, w)];
     }
     let mut budget = app.lay.body.w - 260.0;
     v.retain(|(c, w)| {
@@ -281,7 +327,9 @@ pub fn hit(app: &App, x: f32) -> Hit {
     if let Some((c, ..)) = cols.iter().rev().find(|(_, cx, cw)| (x - cx - cw).abs() <= EDGE) {
         return Hit::HeaderEdge(*c);
     }
-    cols.iter().find(|(_, cx, cw)| x >= *cx && x < cx + cw).map_or(Hit::Empty, |c| Hit::Header(c.0))
+    cols.iter().find(|(_, cx, cw)| x >= *cx && x < cx + cw).map_or(Hit::Empty, |&(c, cx, cw)| {
+        if x >= cx + cw - crate::sieve::ARROW && crate::sieve::offered(app.tab(), c) { Hit::HeaderMenu(c) } else { Hit::Header(c) }
+    })
 }
 
 pub fn press(app: &mut App, h: Hit, x: f32) {
@@ -373,12 +421,19 @@ fn keep_flexible(app: &mut App) -> &mut Set {
     &mut t.cols
 }
 
+/// The width of a title with the marks beside it. At the right edge the one of a filter and the
+/// arrow of the sorting stand side by side.
+fn heading(app: &App, g: &crate::gfx::Gfx, col: Col) -> f32 {
+    let both = right_aligned(col) && (crate::sieve::holds(app.tab(), col) || matches!(col, Col::Media(Prop::Win(_))));
+    g.measure(title(&app.tab().loc, col), Font::Small) + if both { 48.0 } else { 34.0 }
+}
+
 /// The width a column needs for its title and what it shows. A big folder is measured around
 /// what is on the screen: no one waits for 100 000 names.
 fn fitting(app: &App, col: Col) -> f32 {
     let t = app.tab();
     let Some(g) = app.gfx() else { return width(app, col) };
-    let head = g.measure(title(&t.loc, col), Font::Small) + 34.0 + if col == Col::Name { 28.0 } else { 0.0 };
+    let head = heading(app, g, col) + if col == Col::Name { 28.0 } else { 0.0 };
     const MOST: usize = 1000;
     let from = app.visible_items().first().map_or(0, |&i| i).saturating_sub(MOST / 2).min(t.entries.len().saturating_sub(MOST));
     let dir = t.dir();
@@ -418,7 +473,10 @@ fn done(app: &mut App) {
 /// Shows or hides a column. A new one goes where its place's menu order puts it, at the end when
 /// the user has moved columns around.
 pub fn toggle(app: &mut App, col: Col) {
-    let w = width(app, col);
+    let mut w = width(app, col);
+    if let (Col::Media(Prop::Win(_)), Some(g)) = (col, app.gfx()) {
+        w = w.max(heading(app, g, col)).min(MAX_W);
+    }
     let set = keep_flexible(app);
     match set.iter().position(|c| c.0 == col) {
         Some(k) => {
@@ -427,6 +485,7 @@ pub fn toggle(app: &mut App, col: Col) {
         None => set.push((col, w)),
     }
     let shown = set.iter().any(|c| c.0 == col);
+    crate::sieve::headless(app);
     done(app);
     // Creation dates are not in the index; the search fetches them when they are shown.
     if shown && col == Col::Created && matches!(app.tab().loc, Loc::Search { .. }) {
@@ -434,16 +493,35 @@ pub fn toggle(app: &mut App, col: Col) {
     }
 }
 
+/// The place's own columns again.
+fn reset(app: &mut App) {
+    app.tab_mut().cols.clear();
+    crate::sieve::headless(app);
+    done(app);
+}
+
 /// Right-click on the header.
 pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
     const FIT: u32 = 1;
     const FIT_ALL: u32 = 2;
     const RESET: u32 = 3;
+    const FILTER: u32 = 4;
+    const UNFILTER: u32 = 5;
+    const MORE: u32 = 6;
     const COL0: u32 = 10;
     let cols = choices(app);
     let set = shown(app);
     let cmd = unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
+        if let Some(c) = over.filter(|c| crate::sieve::offered(app.tab(), *c)) {
+            append(m, FILTER, "Filtrovat…\tŠipka dolů", crate::sieve::holds(app.tab(), c), true);
+        }
+        if crate::sieve::on(app.tab()) {
+            append(m, UNFILTER, "Zrušit filtr\tEsc", false, true);
+        }
+        if GetMenuItemCount(Some(m)) > 0 {
+            sep(m);
+        }
         if over.is_some() {
             append(m, FIT, "Přizpůsobit šířku sloupce", false, true);
         }
@@ -455,6 +533,9 @@ pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
             }
             append(m, COL0 + k as u32, title(&app.tab().loc, *c), set.iter().any(|s| s.0 == *c), !matches!(c, Col::Name | Col::Ticked));
         }
+        if has_more(app) {
+            append(m, MORE, "Další…", false, true);
+        }
         sep(m);
         append(m, RESET, "Výchozí sloupce", false, !app.tab().cols.is_empty());
         let cmd = track(app, m, pt);
@@ -462,16 +543,16 @@ pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
         cmd
     };
     match cmd {
+        FILTER => over.into_iter().for_each(|c| crate::sieve::open(app, c)),
+        UNFILTER => crate::sieve::clear(app),
+        MORE => crate::palette::columns(app),
         FIT => over.into_iter().for_each(|c| fit(app, c)),
         FIT_ALL => {
             let set = shown(app).iter().map(|c| (c.0, fitting(app, c.0))).collect();
             app.tab_mut().cols = set;
             done(app);
         }
-        RESET => {
-            app.tab_mut().cols.clear();
-            done(app);
-        }
+        RESET => reset(app),
         c if c >= COL0 => cols.get((c - COL0) as usize).into_iter().for_each(|&c| toggle(app, c)),
         _ => {}
     }
@@ -531,6 +612,27 @@ mod tests {
         assert_eq!(app.tab().cols.iter().find(|c| c.0 == Col::Size).unwrap().1, MIN_W);
     }
 
+    /// What hides rows has a header to say so, and a column without a filter goes quietly.
+    #[test]
+    fn a_column_that_goes_takes_its_filter_along_and_nothing_else() {
+        let names: Vec<String> = (0..200).map(|i| format!("{i:03}.{}", if i % 2 == 0 { "txt" } else { "log" })).collect();
+        let mut app = app_with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        app.tab_mut().sel.select_only(0);
+        app.tab_mut().scroll = 2000.0;
+        toggle(&mut app, Col::Size);
+        assert_eq!(app.tab().scroll, 2000.0, "the list stays where it is");
+        let tick = |app: &mut App, c, v: &str| crate::sieve::set(app, c, vec![v.into()]);
+        toggle(&mut app, Col::Ext);
+        tick(&mut app, Col::Ext, "log");
+        toggle(&mut app, Col::Ext);
+        assert!(!crate::sieve::on(app.tab()) && app.tab().entries.len() == 200);
+        toggle(&mut app, Col::Ext);
+        tick(&mut app, Col::Ext, "log");
+        tick(&mut app, Col::Name, "0–9");
+        reset(&mut app);
+        assert_eq!((crate::sieve::holds(app.tab(), Col::Ext), crate::sieve::holds(app.tab(), Col::Name), app.tab().entries.len()), (false, true, 200));
+    }
+
     #[test]
     fn a_header_moves_and_a_click_sorts() {
         let mut app = app_with(&["a.txt", "b.txt"]);
@@ -565,6 +667,31 @@ mod tests {
         }
     }
 
+    /// Search results and the other lists from many places, down to the narrowest pane.
+    #[test]
+    fn the_place_stays_in_a_narrow_window() {
+        let mut app = app_with(&["a.txt", "a.txt"]);
+        let mut cols = |loc: Loc, w: f32| {
+            app.tab_mut().loc = loc;
+            app.lay.body.w = w;
+            let r = rects(&app);
+            assert!(r.last().map(|c| c.1 + c.2 - app.lay.body.x).unwrap() <= w - layout::INSET + 0.01, "{w}: nothing to scroll sideways to");
+            r.into_iter().map(|c| (c.0, c.2)).collect::<Vec<_>>()
+        };
+        let search = || Loc::Search { text: "a".into(), scope: None };
+        for loc in [search, || Loc::Shelf] {
+            assert_eq!(cols(loc(), 480.0)[1], (Col::Location, 220.0));
+            for w in [479.0, 404.0, 316.0, 260.0] {
+                let v = cols(loc(), w);
+                assert_eq!(v.iter().map(|c| c.0).collect::<Vec<_>>(), [Col::Name, Col::Location], "{w}");
+                assert!(v[0].1 >= 130.0 && v[1].1 >= 110.0, "{w}: {v:?}");
+            }
+            assert!(cols(loc(), 640.0).len() == 3 && cols(loc(), 900.0).len() == 5, "with room for them the others are there");
+        }
+        // A folder has no such column.
+        assert_eq!(cols(Loc::Folder(PathBuf::from(r"Q:\sloupce")), 400.0).len(), 1);
+    }
+
     #[test]
     fn fitting_shows_the_whole_name_and_columns_come_and_go() {
         let long = "Velmi dlouhý název souboru, který se do sloupce jen tak nevejde, protože je opravdu dlouhý a pokračuje dál a dál.txt";
@@ -579,9 +706,38 @@ mod tests {
         assert!(!shown(&app).iter().any(|c| c.0 == Col::Modified));
         let all = choices(&app);
         assert!(all.contains(&Col::Ext) && !all.contains(&Col::Location) && !all.contains(&Col::Free));
-        assert!(DEFS.iter().all(|d| all.contains(&d.col) != only_in_places(d.col)));
+        // (The state of sync waits in the list Další….)
+        assert!(DEFS.iter().filter(|d| d.id != "cloud").all(|d| all.contains(&d.col) != only_in_places(d.col)));
         for c in all.into_iter().filter(|c| *c != Col::Name) {
             assert_eq!(from_id(id(c)), Some(c));
         }
+    }
+
+    /// Další…: Enter shows and hides, the list stays; the look of the folder keeps the column.
+    #[test]
+    fn a_column_from_the_list_of_all() {
+        let mut app = app_with(&["a.txt", "b.txt"]);
+        let author = from_id("System.Author").unwrap();
+        assert!(!choices(&app).contains(&author) && right_aligned(from_id("System.Music.TrackNumber").unwrap()));
+        let every = every(&app);
+        assert_eq!(every[..3].iter().map(|e| e.2).collect::<Vec<_>>(), [Col::Modified, Col::Size, Col::Kind], "those shown come first");
+        for c in [author, Col::Ext, Col::Media(Prop::Cloud)] {
+            assert_eq!(every.iter().filter(|e| e.2 == c).count(), 1, "{c:?}");
+        }
+        crate::palette::columns(&mut app);
+        let name = title(&app.tab().loc, author);
+        crate::palette::filter(&mut app, name);
+        assert_eq!(crate::palette::rows(&app)[0], (name.into(), true));
+        crate::palette::run(&mut app, None);
+        assert_eq!(crate::palette::rows(&app)[0], (format!("{name}, zobrazeno"), true));
+        assert!(shown(&app).last().unwrap().0 == author && choices(&app).last() == Some(&author));
+        let look = crate::viewstore::Look::of(app.tab());
+        assert_eq!(crate::viewstore::Look::read(&look.write()), Some(look));
+        crate::palette::run(&mut app, Some(0));
+        assert!(!shown(&app).iter().any(|c| c.0 == author) && !choices(&app).contains(&author));
+        crate::palette::close(&mut app);
+        // A place of things that are not files has no such columns.
+        app.tab_mut().loc = Loc::Computer;
+        assert!(!has_more(&app));
     }
 }

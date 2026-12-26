@@ -31,6 +31,9 @@ impl App {
         if let Some(h) = crate::progress::view::hit(self, x, y) {
             return h;
         }
+        if let Some(h) = crate::sieve::hit(self, x, y) {
+            return h;
+        }
         if l.pick.is_some_and(|b| b.contains(x, y)) {
             return crate::pick::hit(self, x, y);
         }
@@ -272,6 +275,9 @@ impl App {
         }
         self.pressed = h;
         self.kb = false;
+        if !matches!(h, Hit::Sieve(_) | Hit::HeaderMenu(_)) {
+            crate::sieve::close(self);
+        }
         // (A click in the preview leaves the arrows with it, or with the list.)
         if matches!(self.focus, Focus::Bar(f) if !matches!((f, h), (Hit::Preview(_), Hit::Preview(_)))) {
             self.focus = Focus::Content;
@@ -497,6 +503,10 @@ impl App {
             }
             Hit::TabList => crate::tabs::list_menu(self),
             Hit::Header(c) => self.set_sort(c),
+            Hit::HeaderMenu(c) if self.sieve.as_ref().is_some_and(|m| m.col == c) => _ = crate::sieve::close(self),
+            Hit::HeaderMenu(c) => crate::sieve::open(self, c),
+            Hit::Sieve(k) => crate::sieve::pick(self, k),
+            Hit::SieveOff => crate::sieve::clear(self),
             Hit::CheckAll => crate::boxes::toggle_all(self),
             Hit::Batch(code) => {
                 self.eat_dblclk = true;
@@ -614,9 +624,12 @@ impl App {
         if matches!(h, Hit::Progress | Hit::ProgressBtn(..) | Hit::ProgressCard) {
             return;
         }
+        if !matches!(h, Hit::Sieve(_)) {
+            crate::sieve::close(self);
+        }
         if self.lay.header.is_some_and(|r| r.contains(x, y)) {
             let over = match h {
-                Hit::Header(c) | Hit::HeaderEdge(c) => Some(c),
+                Hit::Header(c) | Hit::HeaderEdge(c) | Hit::HeaderMenu(c) => Some(c),
                 _ => None,
             };
             return crate::columns::menu(self, over, screen);
@@ -674,6 +687,9 @@ impl App {
         if self.batch.is_some() || self.resize.is_some() || matches!(self.hit(x, y), Hit::ProgressBtn(..) | Hit::ProgressCard) {
             return;
         }
+        if matches!(self.hit(x, y), Hit::Sieve(_)) {
+            return crate::sieve::wheel(self, delta);
+        }
         if ctrl {
             if matches!(self.hit(x, y), Hit::Preview(_)) && self.pane.wheel_zoom(x, y, delta / 120.0) {
                 return self.invalidate();
@@ -698,6 +714,17 @@ impl App {
             if vk == VK_ESCAPE {
                 crate::tabs::cancel(self);
             }
+            return true;
+        }
+        // Esc ends a rubber band and nothing else: it goes by row numbers, so the filter has to stay.
+        if vk == VK_ESCAPE
+            && let Drag::Band { keep, .. } = &mut self.drag
+        {
+            let keep = std::mem::take(keep);
+            self.tab_mut().sel.set_many([], &keep);
+            (self.drag, self.pressed) = (Drag::None, Hit::None);
+            self.flush_deferred();
+            self.invalidate();
             return true;
         }
         // Alt+F4 and Alt+Space are the window's, also under a sheet.
@@ -730,7 +757,7 @@ impl App {
             self.invalidate();
             return true;
         }
-        if crate::focus::key(self, vk, ctrl, shift, alt) {
+        if crate::sieve::key(self, vk, ctrl, alt) || crate::focus::key(self, vk, ctrl, shift, alt) {
             return true;
         }
         let n = self.tab().entries.len();
@@ -905,7 +932,10 @@ impl App {
                 self.wheel(0.0, 0.0, 120.0 * keys::zoom(vk).unwrap_or(0.0), true)
             }
             (VK_ESCAPE, ..) => {
-                if crate::search::on(self.tab()) {
+                // The filter first: its button, menu and empty list say so.
+                if crate::sieve::on(self.tab()) {
+                    crate::sieve::clear(self);
+                } else if crate::search::on(self.tab()) {
                     crate::win::clear_search(self);
                 } else if self.pick.is_some() {
                     crate::pick::cancel(self);
@@ -937,6 +967,9 @@ impl App {
     pub fn char_typed(&mut self, ch: char) {
         if self.sheet_open() || matches!(self.drag, Drag::Pending { .. }) {
             return;
+        }
+        if !ch.is_control() && crate::sieve::menu(self).is_some() {
+            return crate::sieve::letter(self, ch);
         }
         if ch.is_control() || (ch == ' ' && !self.tsel.active(Instant::now())) {
             return;

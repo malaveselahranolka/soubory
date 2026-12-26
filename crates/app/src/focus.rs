@@ -19,6 +19,7 @@ fn parts(app: &App) -> Vec<Vec<Hit>> {
     let l = &app.lay;
     let hist = &app.tab().hist;
     let mut v = vec![std::iter::once(Hit::PathMore).filter(|h| rect(app, *h).is_some()).chain((0..).map(Hit::Crumb).take_while(|h| rect(app, *h).is_some())).collect::<Vec<_>>()];
+    v.push(crate::sieve::pill(app).map(|_| Hit::SieveOff).into_iter().collect());
     v.push(crate::progress::view::strip_rect(app).map(|_| Hit::Progress).into_iter().collect());
     v.push(crate::progress::view::controls(app));
     v.push(crate::shelfbar::stops(app));
@@ -36,6 +37,7 @@ fn parts(app: &App) -> Vec<Vec<Hit>> {
     v.push(if l.tabs.is_some() { panes::starts(&app.tabs).map(Hit::Tab).collect() } else { Vec::new() });
     v.push(if l.scope.is_some() { (0..app.scope_rects.borrow().len()).map(Hit::Scope).collect() } else { Vec::new() });
     v.push(if l.header.is_some() { crate::boxes::head(app).map(|_| Hit::CheckAll).into_iter().chain(crate::columns::shown(app).into_iter().map(|c| Hit::Header(c.0))).collect() } else { Vec::new() });
+    v.push(crate::sieve::stops(app));
     v.push(if l.pick.is_some() { crate::pick::buttons(app).into_iter().filter(|&k| crate::pick::button_enabled(app, k)).map(Hit::Pick).collect() } else { Vec::new() });
     v.push(l.divider.map(|_| Hit::PaneResize).into_iter().collect());
     // Last, so that Shift+Tab from the list comes to them at once. Each is a stop of its own.
@@ -64,6 +66,8 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
         Hit::Tab(k) => crate::paint::tab_rect(app, k),
         Hit::Scope(k) => app.scope_rects.borrow().get(k).copied(),
         Hit::Header(c) => crate::columns::header_rect(app, c),
+        Hit::Sieve(k) => crate::sieve::rect(app, k),
+        Hit::SieveOff => crate::sieve::pill(app),
         Hit::CheckAll => crate::boxes::head(app).map(|r| r.inset(-4.0, -4.0)),
         Hit::Pick(k) => crate::pick::button_rect(app, k),
         Hit::Progress => crate::progress::view::strip_rect(app),
@@ -77,6 +81,8 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
 
 /// Tab from where the focus is; `back` with Shift.
 pub fn next(app: &mut App, back: bool) {
+    // From the open filter it goes on from its header.
+    crate::sieve::close(app);
     let mut lists: Vec<usize> = panes::shown(app).collect();
     // The way goes on past the list Tab came to from the other one, not back to that.
     if app.side.second {
@@ -171,6 +177,9 @@ fn set(app: &mut App, h: Hit) {
     if let Hit::Tab(k) = h {
         crate::tabs::reveal(app, k);
     }
+    if let Hit::Sieve(k) = h {
+        crate::sieve::reveal(app, k);
+    }
     app.invalidate();
 }
 
@@ -223,6 +232,14 @@ pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
             VK_HOME => panes::move_share(app, None),
             _ => {}
         }
+    }
+    if let Hit::Header(c) = h
+        && vk == VK_DOWN
+        && !ctrl
+        && crate::sieve::offered(app.tab(), c)
+    {
+        crate::sieve::open(app, c);
+        return true;
     }
     let step = match vk {
         VK_UP | VK_LEFT => -1isize,
@@ -293,7 +310,7 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme) {
     };
     let (r, rad) = match h {
         Hit::Tab(k) if t.glass.is_some() => (crate::paint::tab_capsule(rect(app, h).unwrap_or(r), k), 12.5),
-        Hit::PathMore | Hit::Crumb(_) | Hit::Header(_) | Hit::SideRow(_) => (r, 6.0),
+        Hit::PathMore | Hit::Crumb(_) | Hit::Header(_) | Hit::SideRow(_) | Hit::Sieve(_) => (r, 6.0),
         _ => (r, t.round(6.0, r.h)),
     };
     c.round_stroke(r, rad, t.focus, if matches!(h, Hit::Shelf(_)) && t.mode == crate::theme::Mode::HighContrast { 2.0 } else { 1.5 });

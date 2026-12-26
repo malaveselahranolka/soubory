@@ -146,6 +146,7 @@ pub(super) fn create_edit(
             EditKind::Path => "Cesta",
             EditKind::BatchA => batch.0.trim_end_matches(':'),
             EditKind::BatchB => batch.1.trim_end_matches(':'),
+            EditKind::Palette if crate::palette::of_columns(app) => "Hledat sloupec",
             EditKind::Palette => "Příkaz nebo místo",
             EditKind::Side => "Delší strana nejvýš v pixelech",
         });
@@ -813,11 +814,14 @@ fn renamed(app: &mut App, old: &Path, name: &str, r: std::result::Result<(), Str
     let Some(i) = row else { return };
     let folders_first = app.prefs.folders_first;
     let t = app.tab_mut();
+    let was = t.entries[i].clone();
     t.entries[i].name = name.to_string();
     t.names_w.take();
     if let Some(f) = &mut t.entries[i].full {
         *f = crate::fsys::named(&f.with_file_name(name));
     }
+    let now = t.entries[i].clone();
+    crate::sieve::renamed(t, &was, &now);
     // Search and Recents patch the item in place: its sort place and group follow.
     t.resort(folders_first);
     if here {
@@ -1142,6 +1146,7 @@ fn field_key(app: &mut App, h: HWND, id: usize, vk: VIRTUAL_KEY) -> bool {
     match (vk, ctrl, shift, alt) {
         (VK_ESCAPE, false, false, false) if crate::progress::view::close(app) => {}
         (VK_ESCAPE, false, false, false) if address => close_address(app),
+        (VK_ESCAPE, false, false, false) if crate::sieve::on(app.tab()) => crate::sieve::clear(app),
         (VK_ESCAPE, false, false, false) => clear_search(app),
         (VK_RETURN, ..) if address => {
             let how = match (ctrl, shift, alt) {

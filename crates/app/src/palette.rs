@@ -13,6 +13,8 @@ enum Act {
     Go(Loc),
     /// Puts tag i on the picked items, or takes it off.
     Tag(usize),
+    /// Shows or hides a column; the list stays open (`columns`).
+    Column(crate::fsys::SortKey),
 }
 
 #[derive(Clone)]
@@ -303,10 +305,28 @@ pub fn open(app: &mut App) {
         return;
     }
     let all = items(app);
+    show(app, all);
+}
+
+fn show(app: &mut App, all: Vec<Item>) {
     let shown = (0..all.len()).collect();
     app.palette = Some(Palette { all, shown, sel: 0, top: 0 });
     crate::win::palette_field(app, true);
     app.invalidate();
+}
+
+/// Další… in the header's menu: every column there is, with a tick at those shown.
+pub fn columns(app: &mut App) {
+    if app.sheet_open() {
+        return;
+    }
+    let all: Vec<Item> = crate::columns::every(app).into_iter().map(|(label, keys, c)| Item { label, keys, act: Act::Column(c) }).collect();
+    show(app, all);
+}
+
+/// It lists the columns.
+pub fn of_columns(app: &App) -> bool {
+    app.palette.as_ref().is_some_and(|p| matches!(p.all.first(), Some(Item { act: Act::Column(_), .. })))
 }
 
 pub fn close(app: &mut App) {
@@ -377,11 +397,17 @@ pub fn run(app: &mut App, row: Option<usize>) {
     let Some(p) = app.palette.as_ref() else { return };
     let k = row.map_or(p.sel, |r| p.top + r);
     let Some(item) = p.shown.get(k).and_then(|&i| p.all.get(i)).cloned() else { return };
+    if let Act::Column(c) = item.act {
+        crate::columns::toggle(app, c);
+        app.palette.as_mut().into_iter().for_each(|p| p.sel = k);
+        return;
+    }
     close(app);
     match item.act {
         Act::Own(c) => crate::shell::run_command(app, c),
         Act::F(f) => f(app),
         Act::Tag(i) => crate::shell::toggle_tag(app, i),
+        Act::Column(_) => {}
         Act::Go(loc) => match loc {
             Loc::Search { text, scope } => app.open_search(text, scope),
             other => app.go(other),
@@ -415,7 +441,14 @@ pub fn edit_rect(app: &App) -> Rect {
 /// The visible rows: label and whether Enter runs it (for screen readers).
 pub fn rows(app: &App) -> Vec<(String, bool)> {
     let Some(p) = &app.palette else { return Vec::new() };
-    p.shown.iter().enumerate().skip(p.top).take(fits(app)).map(|(i, &j)| (p.all[j].label.clone(), i == p.sel)).collect()
+    let label = |i: &Item| if ticked(app, i) == Some(true) { format!("{}, zobrazeno", i.label) } else { i.label.clone() };
+    p.shown.iter().enumerate().skip(p.top).take(fits(app)).map(|(i, &j)| (label(&p.all[j]), i == p.sel)).collect()
+}
+
+/// A column's box; None for a command.
+fn ticked(app: &App, i: &Item) -> Option<bool> {
+    let Act::Column(c) = i.act else { return None };
+    Some(crate::columns::shown(app).iter().any(|s| s.0 == c))
 }
 
 pub fn hit(app: &App, x: f32, y: f32) -> Hit {
@@ -443,7 +476,7 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
     c.icon(crate::paint::g::SEARCH, crate::phosphor::Weight::Bold, Rect::new(card.x + 14.0, card.y, 20.0, FIELD), 14.0, t.ink3);
     if p.shown.is_empty() {
         let r = Rect::new(card.x + 16.0, card.y + FIELD + 6.0, card.w - 32.0, ROW);
-        c.text("Žádný příkaz neodpovídá", r, Font::Body, t.ink3, Align::Start);
+        c.text(if of_columns(app) { "Žádný sloupec neodpovídá" } else { "Žádný příkaz neodpovídá" }, r, Font::Body, t.ink3, Align::Start);
         return;
     }
     for (k, r) in parts.rows.iter().enumerate() {
@@ -456,7 +489,11 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
             c.round(*r, t.round(6.0, 20.0), t.hover);
         }
         let (ink, ink2) = if on { (t.on_accent, t.on_accent) } else { (t.ink, t.ink3) };
-        let text = r.inset(10.0, 0.0);
+        let mut text = r.inset(10.0, 0.0);
+        if let Some(shown) = ticked(app, item) {
+            crate::dups::tick_box(c, t, *r, shown, ink, t.accent, on);
+            text = text.cut_left(24.0);
+        }
         let kw = if item.keys.is_empty() { 0.0 } else { c.measure(item.keys, Font::Small) + 8.0 };
         c.text(&item.label, Rect::new(text.x, text.y, text.w - kw, text.h), Font::Body, ink, Align::Start);
         if kw > 0.0 {

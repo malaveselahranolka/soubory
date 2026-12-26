@@ -213,6 +213,10 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
         *log += &crate::dups::dump(app);
     } else if let (true, Some(s)) = (cfg!(debug_assertions), step.strip_prefix("place:")) {
         place(app, s);
+    } else if step == "columns" {
+        crate::palette::columns(app);
+    } else if let Some(s) = step.strip_prefix("sieve:") {
+        crate::sieve::dev(app, s);
     } else if let Some(s) = step.strip_prefix("shelve:") {
         shelve(app, s);
     } else if let Some((what, (at, src))) = step.strip_prefix("drop;").and_then(|s| Some((s, s.split_once(';')?))) {

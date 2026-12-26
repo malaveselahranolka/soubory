@@ -584,6 +584,26 @@ fn a_click_on_the_strip_opens_the_panel_above_it() {
     }
 }
 
+/// In a view without headers nothing else says that a filter hides files.
+#[test]
+fn a_filter_keeps_its_button_beside_the_strip() {
+    let mut app = window_with(1100.0, 700.0, &["run:42"]);
+    let t = app.tab_mut();
+    (t.loc, t.view) = (crate::app::Loc::Folder(r"Q:\a".into()), crate::app::View::Icons);
+    t.entries = ["a.txt", "b.log"].map(crate::app::tests::test_entry).to_vec();
+    t.sel = crate::sel::Selection::new(2);
+    crate::sieve::set(&mut app, crate::fsys::SortKey::Ext, vec!["log".into()]);
+    let mut narrow = 0;
+    for w in (700..=1100).step_by(10) {
+        app.w = w as f32;
+        app.relayout();
+        let r = crate::sieve::pill(&app).unwrap_or_else(|| panic!("no button at {w}"));
+        assert!(r.w >= crate::sieve::PILL && app.hit(r.cx(), r.cy()) == crate::app::Hit::SieveOff, "{w} {r:?}");
+        narrow += (r.w == crate::sieve::PILL) as usize;
+    }
+    assert!(narrow > 0, "narrow enough for the mark alone");
+}
+
 #[test]
 fn the_panel_holds_five_and_says_how_many_more() {
     let mut app = window_with(1100.0, 900.0, &["run:42"; 7]);
