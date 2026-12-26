@@ -314,6 +314,25 @@ fn what_takes_up_space_counts_each_folder_by_itself() {
     assert_eq!((app.tab().loc.clone(), size(&app, "in")), (Loc::Usage { dir: d.row("", "D."), files: false }, (r"D.\in\c".len() as u64, d.row("D.", "in"))));
 }
 
+/// Also where no other folder lies at the path without the dot, and after a change in it.
+#[test]
+fn what_takes_up_space_in_a_folder_without_a_twin() {
+    let d = Dir::new("sizes-alone");
+    d.fill(&[r"D.\much longer", r"D.\in\c"]);
+    let at = d.row("", "D.");
+    let mut app = Box::new(App::new(Loc::Usage { dir: at.clone(), files: false }));
+    app.offscreen = true;
+    app.reload(None);
+    let names = |a: &App| a.tab().entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    assert_eq!((names(&app), app.tab().error.clone()), (vec!["much longer".to_string(), "in".into()], None));
+    let old = d.row("D.", "in");
+    let new = old.with_file_name("out");
+    std::fs::rename(&old, &new).unwrap();
+    crate::usage::changed(&crate::shell::ops::Report { facts: vec![crate::shell::ops::Fact::Moved(old, new)], ..Default::default() });
+    crate::usage::after_operation(&mut app);
+    assert_eq!(names(&app), ["much longer", "out"]);
+}
+
 /// What is shown of a file is its own: a picture (decoded by its path) and a text.
 #[test]
 fn a_preview_shows_the_file_itself() {

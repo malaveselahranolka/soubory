@@ -123,7 +123,7 @@ fn in_computer(r: &Row) -> bool {
 
 /// `p` is `dir` or in it, however either is spelt.
 fn within(p: &Path, dir: &Path) -> bool {
-    let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let low = |p: &Path| PathBuf::from(crate::shell::plain(p).to_string_lossy().to_lowercase());
     low(p).starts_with(low(dir))
 }
 
@@ -1052,6 +1052,14 @@ mod tests {
             assert_eq!(show(&app.side_rows[1..5])[2..], ["  v Data", "    (Není připojeno)"]);
         }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A folder with a dot at its end has its path written the other way.
+    #[test]
+    fn a_folder_is_within_another_however_either_is_written() {
+        for (p, dir, is) in [(r"\\?\C:\x\D.", r"C:\", true), (r"\\?\C:\x\D.", r"c:\X", true), (r"\\?\C:\x\D.", r"C:\x\D", false), (r"\\?\UNC\nas\s\D.", r"\\nas\s", true)] {
+            assert_eq!(within(Path::new(p), Path::new(dir)), is, "{p} {dir}");
+        }
     }
 
     #[test]

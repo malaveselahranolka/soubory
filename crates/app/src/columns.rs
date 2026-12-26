@@ -531,7 +531,7 @@ pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
             if matches!(c, Col::Media(_)) && k > 0 && !matches!(cols[k - 1], Col::Media(_)) {
                 sep(m);
             }
-            append(m, COL0 + k as u32, title(&app.tab().loc, *c), set.iter().any(|s| s.0 == *c), !matches!(c, Col::Name | Col::Ticked));
+            append(m, COL0 + k as u32, menu_title(&app.tab().loc, *c), set.iter().any(|s| s.0 == *c), !matches!(c, Col::Name | Col::Ticked));
         }
         if has_more(app) {
             append(m, MORE, "Další…", false, true);

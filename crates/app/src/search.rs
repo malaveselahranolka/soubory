@@ -1453,7 +1453,8 @@ thread_local! {
 pub fn declines_part(app: &mut App) -> bool {
     let t = app.tab();
     let n = t.sel.count();
-    let all = n == t.entries.len() || n > 0 && t.find.whole == Some(chosen(t));
+    // (One row alone was clicked, not taken for the whole list.)
+    let all = n > 1 && n == t.entries.len() || n > 0 && t.find.whole == Some(chosen(t));
     let Some(of) = cut(t).filter(|_| all) else { return false };
     let ask = format!("Vybráno je {} z {of} nalezených položek. Ostatní v seznamu nejsou a nic se s nimi nestane.\n\nPokračovat s vybranými?", thousands(n));
     #[cfg(test)]
@@ -2072,8 +2073,13 @@ mod tests {
         assert_eq!(app.tab().sel.count(), 1);
         assert!(declines_part(&mut app), "a part of them is all that is left");
         assert!(app.status_note.as_ref().unwrap().text.starts_with("Vybráno je 1 z 603 nalezených"));
+        // One row alone is no whole list (a filter in the header has left it).
+        answer(&mut app, &["a0.txt"]);
+        app.tab_mut().sel.clear();
+        app.tab_mut().sel.select_only(0);
+        assert!(!declines_part(&mut app));
         // The user picks some himself.
-        app.tab_mut().sel.select_only(1);
+        app.tab_mut().sel.select_only(0);
         answer(&mut app, &["a.0.txt", "a0.txt", "a1.txt"]);
         assert!(!declines_part(&mut app));
         std::fs::remove_dir_all(&d).unwrap();

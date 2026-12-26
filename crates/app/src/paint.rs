@@ -487,21 +487,39 @@ pub fn sidebar_height(app: &App) -> f32 {
 
 // ---- search scope bar ------------------------------------------------------------------------------
 
-/// The scope pills (search::pills); the filter menu's stands apart, with an arrow.
-fn scope_pills(app: &App, c: &Canvas) -> Vec<(Rect, String, bool)> {
-    let Some(bar) = app.lay.scope else { return Vec::new() };
-    let mut x = bar.x + 16.0 + 52.0;
-    crate::search::pills(app)
-        .into_iter()
-        .filter(|p| p.0 != crate::search::Pill::Rest)
-        .map(|(pill, label, on)| {
-            let menu = if pill == crate::search::Pill::Filter { 14.0 } else { 0.0 };
-            x += menu;
-            let r = Rect::new(x, bar.cy() - 12.0, (c.measure(&label, Font::Small) + 20.0).min(320.0) + menu, 24.0);
-            x = r.r() + 6.0;
-            (r, label, on)
-        })
-        .collect()
+/// The scope pills (search::pills); the filter menu's stands apart, with an arrow. In a narrow bar the
+/// folder's name gives way, then the word before them, then all the names.
+fn scope_pills(app: &App, bar: Rect, measure: impl Fn(&str) -> f32) -> Vec<(Rect, String, bool)> {
+    use crate::search::Pill;
+    let own: Vec<_> = crate::search::pills(app).into_iter().filter(|p| p.0 != Pill::Rest).map(|p| (measure(&p.1) + 20.0, p)).collect();
+    let wide = |k: usize, here: f32, all: f32| match own[k].1.0 {
+        Pill::Filter => own[k].0 + 14.0,
+        Pill::Here => own[k].0.min(here).min(all),
+        _ => own[k].0.min(all),
+    };
+    // (With the gaps between them.)
+    let over = |x: f32, here: f32, all: f32| x + (0..own.len()).map(|k| wide(k, here, all) + 6.0).sum::<f32>() + 8.0 > bar.r() - 12.0;
+    let (mut x, mut here, mut all) = (0.0, 0.0, 320.0);
+    for from in [68.0, 16.0] {
+        (x, here) = (bar.x + from, 320.0);
+        while here > 60.0 && over(x, here, all) {
+            here -= 1.0;
+        }
+        if !over(x, here, all) {
+            break;
+        }
+    }
+    while all > 40.0 && over(x, here, all) {
+        all -= 1.0;
+    }
+    let mut v = Vec::new();
+    for (k, (_, (pill, label, on))) in own.iter().enumerate() {
+        x += if *pill == Pill::Filter { 14.0 } else { 0.0 };
+        let r = Rect::new(x, bar.cy() - 12.0, wide(k, here, all), 24.0);
+        x = r.r() + 6.0;
+        v.push((r, label.clone(), *on));
+    }
+    v
 }
 
 pub fn scope_hit(app: &App, x: f32, y: f32) -> Hit {
@@ -538,8 +556,10 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
         Some(Above::Duplicates) => return crate::dups::draw(app, c, t, bar),
         Some(Above::Place) | None => return crate::placebar::draw(app, c, t, bar),
     }
-    c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
-    let pills = scope_pills(app, c);
+    let pills = scope_pills(app, bar, |s| c.measure(s, Font::Small));
+    if pills.first().is_none_or(|p| p.0.x > bar.x + 60.0) {
+        c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
+    }
     let left = pills.last().map_or(bar.x, |p| p.0.r()) + 12.0;
     // The button for what the index does not have, where there is room for it; else the ⋯ menu has it.
     let button = crate::search::elsewhere::button(app.tab()).map(|b| (bar.right(c.measure(b, Font::Small) + 40.0).cut_right(16.0), b)).filter(|b| b.0.x >= left);
@@ -557,7 +577,7 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
             c.text(label, r.inset(10.0, 0.0), Font::Small, ink, Align::Center);
         }
     }
-    if let Some(s) = crate::search::status(app).filter(|_| end - left > 60.0) {
+    if let Some(s) = crate::search::status(app).filter(|_| end - left > 130.0) {
         c.text(&s, Rect::new(left, bar.y, end - left, bar.h), Font::Caption, t.ink3, Align::End);
     }
     c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
@@ -2063,6 +2083,26 @@ pub fn menu_point_for_focus(app: &App) -> POINT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pills stay in their bar at every width of a pane, and what there is room for is whole.
+    #[test]
+    fn the_pills_of_the_search_stay_in_their_bar() {
+        let mut app = App::new(Loc::Folder(r"X:\První velmi dlouhý název složky".into()));
+        app.offscreen = true;
+        crate::search::typed(&mut app, "cil");
+        let labels: Vec<String> = crate::search::pills(&app).into_iter().map(|p| p.1).collect();
+        assert_eq!(labels.len(), 4);
+        for w in 220..1200 {
+            let bar = Rect::new(500.0, 0.0, w as f32, 36.0);
+            let measure = |s: &str| s.chars().count() as f32 * 6.0;
+            let v = scope_pills(&app, bar, measure);
+            assert!(v.windows(2).all(|p| p[0].0.r() + 6.0 <= p[1].0.x), "{w}");
+            assert!(v.last().unwrap().0.r() <= bar.r() - 11.9 || w < 260, "{w}: {}", v.last().unwrap().0.r());
+            // The filter always whole; the others give way one after another.
+            let whole: Vec<bool> = v.iter().map(|p| p.0.w >= measure(&p.1) + 20.0).collect();
+            assert!(whole[3] && (whole[0] || !whole[1]) && (w < 700 || whole.iter().all(|&x| x)), "{w} {whole:?}");
+        }
+    }
 
     /// What is left out of a long path stands behind „…“: all of it, at every width with room for a folder.
     #[test]

@@ -837,7 +837,7 @@ fn takes_from(me: &Plan, earlier: &Plan) -> bool {
 
 /// They have the same item, or one inside the other.
 fn meet(a: &[PathBuf], b: &[PathBuf]) -> bool {
-    let key = |p: &Path| p.to_string_lossy().to_lowercase();
+    let key = crate::shell::ops::key;
     let within = |a: &[PathBuf], b: &[PathBuf]| {
         let b: HashSet<String> = b.iter().map(|p| key(p)).collect();
         a.iter().any(|p| p.ancestors().any(|x| b.contains(&key(x))))

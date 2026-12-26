@@ -880,7 +880,7 @@ fn walk(ask: &Ask, s: &Shared) {
         }
         let u = t.usage(&ask.dir, &t.others(), s)?;
         // (Deleted or moved while it was walked, it is not to come back with what was read by then.)
-        ask.dir.exists().then_some((t, u))
+        fsys::named(&ask.dir).exists().then_some((t, u))
     });
     let Some((tree, u)) = read else {
         // It went while it was walked. Without a last word it would be measured for ever.
@@ -1055,7 +1055,8 @@ impl Tree {
             }
         }
         for d in &changed {
-            let Some(at) = self.index.lookup(&d.to_string_lossy()) else { continue };
+            // (As the tree writes it.)
+            let Some(at) = self.index.lookup(&crate::shell::plain(d).to_string_lossy()) else { continue };
             let hold = crate::preview::reading([&**d]);
             let there = match fsys::list_all(d) {
                 Ok(v) => v,

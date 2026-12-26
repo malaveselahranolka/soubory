@@ -388,10 +388,23 @@ pub fn stops(app: &App) -> Vec<Hit> {
 pub fn rect(app: &App, k: usize) -> Option<Rect> {
     let (c, m, n) = (card(app)?, menu(app)?, rows(app).len());
     match k {
-        _ if k < n => Some(Rect::new(c.list.x, c.list.y + (k as f32 - top(m, n, c.fit) as f32) * ROW, c.list.w, ROW)),
+        // (Beside the thumb, where there is one.)
+        _ if k < n => Some(Rect::new(c.list.x, c.list.y + (k as f32 - top(m, n, c.fit) as f32) * ROW, c.list.w - if n > c.fit { 6.0 } else { 0.0 }, ROW)),
         _ if k == n => Some(c.off),
         _ => None,
     }
+}
+
+/// The value in a row, before its number `w` wide.
+fn words_at(line: Rect, w: f32) -> Rect {
+    line.cut_left(34.0).cut_right(w + 22.0)
+}
+
+/// The value in row `k` and the room it has.
+pub fn value(app: &App, k: usize) -> Option<(String, f32)> {
+    let (all, g) = (rows(app), app.gfx()?);
+    let r = all.get(k)?;
+    Some((r.label.clone(), words_at(rect(app, k)?, g.measure(&r.n.to_string(), Font::Caption)).w))
 }
 
 fn top(m: &Menu, n: usize, fit: usize) -> usize {
@@ -492,10 +505,9 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         }
         crate::dups::tick_box(c, t, line, x.on, t.ink, t.card, false);
         let n = x.n.to_string();
-        let tail = line.cut_right(if more { 14.0 } else { 10.0 });
         let w = c.measure(&n, Font::Caption);
-        c.text(&n, tail.right(w + 2.0), Font::Caption, t.ink3, Align::End);
-        c.text(&x.label, tail.cut_left(34.0).cut_right(w + 12.0), Font::Body, t.ink, Align::Start);
+        c.text(&n, line.cut_right(10.0).right(w + 2.0), Font::Caption, t.ink3, Align::End);
+        c.text(&x.label, words_at(line, w), Font::Body, t.ink, Align::Start);
     }
     if more {
         let h = k.list.h * k.fit as f32 / r.len() as f32;

@@ -758,7 +758,11 @@ fn loses_type(old: &str, new: &str) -> bool {
 }
 
 pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
-    if app.refuses() || crate::shellns::rename(app, i, &text) {
+    // (Whether a part of a cut list was meant, `begin_rename` has asked.)
+    if let Some(why) = app.tab().loc.refusal() {
+        return app.fail(why);
+    }
+    if crate::shellns::rename(app, i, &text) {
         return;
     }
     let old = app.tab().path_of(i);

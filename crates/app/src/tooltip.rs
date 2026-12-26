@@ -235,6 +235,11 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
         Hit::Shelf(p) => crate::shelfbar::tip(app, p)?,
         Hit::Scope(k) if app.tab().compare.is_some() => crate::compare::tip(app, k)?,
         Hit::Scope(k) if matches!(app.tab().loc, Loc::Search { .. }) && crate::search::pills(app).get(k)?.0 == crate::search::Pill::Rest => crate::search::status(app)?,
+        Hit::Scope(k) if crate::placebar::above(app) == Some(crate::placebar::Above::Search) => {
+            let w = app.scope_rects.borrow().get(k)?.w;
+            cut(app, &crate::search::pills(app).get(k)?.1, Font::Small, w - 20.0)?
+        }
+        Hit::Sieve(k) => crate::sieve::value(app, k).and_then(|(s, w)| cut(app, &s, Font::Body, w))?,
         Hit::Preview(p) => app.pane.tip(p)?,
         Hit::TabClose(_) => "Zavřít kartu (Ctrl+W)".into(),
         Hit::PaneClose(_) => "Zavřít panel".into(),

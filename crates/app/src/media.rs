@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::StructuredStorage::*;
 use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, GPS_FASTPROPERTIESONLY, IPropertyStore};
 use windows::Win32::UI::Shell::*;
@@ -465,6 +466,9 @@ fn online(p: &Path) -> bool {
 /// `ids` of one file.
 fn props(p: &Path, ids: &[u16], shut: bool) -> Vec<(u16, String, u64)> {
     let w = fsys::wide(&p.to_string_lossy());
+    // (Of a folder the owner is not among the fast ones.)
+    let folder = |a: u32| a & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && !fm_fs::attrs::is_cloud_placeholder(a);
+    let shut = shut && !(ids.iter().any(|&i| props::id(i) == "System.FileOwner") && crate::shell::ops::attrs(p).is_some_and(folder));
     let flags = if shut { GPS_FASTPROPERTIESONLY } else { GPS_DEFAULT };
     let store: Option<IPropertyStore> = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem2>(PCWSTR(w.as_ptr()), None).and_then(|i| i.GetPropertyStore(flags)) }.ok();
     let of = |i: u16| store.as_ref().map_or_else(Default::default, |s| props::value(s, i));
@@ -648,6 +652,13 @@ mod tests {
 
     /// The rows of a search outside the index keep the old time, and the size of a turned picture is
     /// another one: also in a list that is sorted by it.
+    #[test]
+    fn a_folder_has_an_owner() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let owner = props::by_id("System.FileOwner").unwrap();
+        assert!(!props(Path::new(r"C:\Windows"), &[owner], true)[0].1.is_empty());
+    }
+
     #[test]
     fn a_turned_picture_is_read_again_whatever_its_row_says() {
         let d = crate::swap::tests::Dir::new("media-turn");
