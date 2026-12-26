@@ -218,6 +218,14 @@ pub fn shown(app: &App) -> Set {
         }
         return v;
     }
+    // Of two items of one name only the place tells which is which: it stays, narrower if need be,
+    // when nothing else does.
+    if let Some(k) = v.iter().position(|c| c.0 == Col::Location).filter(|&k| app.lay.body.w - 260.0 < v[k].1) {
+        const NAME: f32 = 190.0;
+        let room = app.lay.body.w - 2.0 * layout::INSET;
+        let w = (room - NAME).clamp(110.0, v[k].1);
+        return vec![(Col::Name, (room - w).max(MIN_W)), (Col::Location, w)];
+    }
     let mut budget = app.lay.body.w - 260.0;
     v.retain(|(c, w)| {
         if *c == Col::Name {
@@ -563,6 +571,31 @@ mod tests {
             app.mouse_up(x, y, false, false);
             assert_eq!((app.tab().sort, app.tab().asc), (Col::Size, asc));
         }
+    }
+
+    /// Search results and the other lists from many places, down to the narrowest pane.
+    #[test]
+    fn the_place_stays_in_a_narrow_window() {
+        let mut app = app_with(&["a.txt", "a.txt"]);
+        let mut cols = |loc: Loc, w: f32| {
+            app.tab_mut().loc = loc;
+            app.lay.body.w = w;
+            let r = rects(&app);
+            assert!(r.last().map(|c| c.1 + c.2 - app.lay.body.x).unwrap() <= w - layout::INSET + 0.01, "{w}: nothing to scroll sideways to");
+            r.into_iter().map(|c| (c.0, c.2)).collect::<Vec<_>>()
+        };
+        let search = || Loc::Search { text: "a".into(), scope: None };
+        for loc in [search, || Loc::Shelf] {
+            assert_eq!(cols(loc(), 480.0)[1], (Col::Location, 220.0));
+            for w in [479.0, 404.0, 316.0, 260.0] {
+                let v = cols(loc(), w);
+                assert_eq!(v.iter().map(|c| c.0).collect::<Vec<_>>(), [Col::Name, Col::Location], "{w}");
+                assert!(v[0].1 >= 130.0 && v[1].1 >= 110.0, "{w}: {v:?}");
+            }
+            assert!(cols(loc(), 640.0).len() == 3 && cols(loc(), 900.0).len() == 5, "with room for them the others are there");
+        }
+        // A folder has no such column.
+        assert_eq!(cols(Loc::Folder(PathBuf::from(r"Q:\sloupce")), 400.0).len(), 1);
     }
 
     #[test]
