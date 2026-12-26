@@ -310,11 +310,36 @@ fn as_string(v: &VARIANT) -> Option<String> {
     (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
 }
 
+/// The archive file `id` is or lies in, by the names alone.
+fn in_archive(id: &ShellId) -> Option<PathBuf> {
+    let mut at = Some(id.clone());
+    while let Some(i) = at.filter(|i| i.0.len() > 2) {
+        if let Some(p) = fs_path(&i).filter(|p| crate::open::archive_type(p) && p.is_file()) {
+            return Some(p);
+        }
+        at = i.parent();
+    }
+    None
+}
+
+/// Why Windows opens no archive `p`: it tells a damaged one only as an "unspecified error".
+fn no_archive(p: &Path) -> String {
+    let crypts = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("7z") || x.eq_ignore_ascii_case("rar"));
+    match std::fs::File::open(p) {
+        Err(e) => format!("Archiv nelze otevřít: {}.", crate::app::io_reason(&e)),
+        Ok(_) if crypts => "Archiv nelze otevřít. Může být poškozený nebo zašifrovaný.".into(),
+        Ok(_) => "Archiv nelze otevřít. Může být poškozený.".into(),
+    }
+}
+
 /// Lists a shell folder (call on an STA thread).
 pub fn list(owner: HWND, id: &ShellId, hidden: bool) -> std::result::Result<Vec<Entry>, String> {
     let f = folder(id).ok_or_else(|| "Umístění nelze otevřít.".to_string())?;
     let f2: Option<IShellFolder2> = f.cast().ok();
     let bin = is_recycle_bin(id);
+    let zip = in_archive(id);
+    // With a window Windows shows a box of its own over a damaged archive, and then calls it cancelled.
+    let owner = if zip.is_some() { HWND::default() } else { owner };
     let mut flags = SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0;
     if hidden {
         flags |= SHCONTF_INCLUDEHIDDEN.0;
@@ -327,7 +352,7 @@ pub fn list(owner: HWND, id: &ShellId, hidden: bool) -> std::result::Result<Vec<
         let mut en: Option<IEnumIDList> = None;
         let hr = f.EnumObjects(owner, flags as u32, &mut en);
         if hr.is_err() {
-            return Err(format!("Obsah nelze načíst ({}).", hr.message()));
+            return Err(zip.map_or_else(|| format!("Obsah nelze načíst ({}).", hr.message().trim_end_matches(['.', ' '])), |p| no_archive(&p)));
         }
         let Some(en) = en else { return Ok(out) }; // S_FALSE: nothing to list
         loop {
@@ -996,6 +1021,30 @@ mod tests {
             crate::shell::more_menu(&mut app);
             let log = crate::shell::menudev::log();
             assert!(log.lines().any(|l| l.starts_with("Přejmenovat") && l.contains("šedá")) && log.lines().any(|l| l.starts_with("Kopírovat |") && !l.contains("šedá")), "{log}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A damaged archive says so in fm's words: no box of Windows', no "unspecified error". What is only
+    /// locked or gone is told apart.
+    #[test]
+    fn a_damaged_archive_says_so() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _ = unsafe { OleInitialize(None) };
+        let d = std::env::temp_dir().join(format!("fm-zipbad-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("in")).unwrap();
+        std::fs::write(d.join("in/x.txt"), "x".repeat(5000)).unwrap();
+        for (a, says) in [("a.zip", "Archiv nelze otevřít. Může být poškozený."), ("a.7z", "Archiv nelze otevřít. Může být poškozený nebo zašifrovaný."), ("a.tar.gz", "Archiv nelze otevřít. Může být poškozený.")] {
+            assert!(crate::helper::quiet(r"C:\Windows\System32\tar.exe").args(["-a", "-cf", a, "-C", "in", "x.txt"]).current_dir(&d).status().unwrap().success());
+            let p = d.join(a);
+            let read = || list(HWND::default(), &ShellId::parse(&p.to_string_lossy()).unwrap(), false).map(|v| v.len());
+            assert_eq!(read(), Ok(1), "{a}");
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+            assert!(read().is_err_and(|e| e.starts_with("Archiv nelze otevřít: ") && !e.contains("..")), "{a}");
+            drop(lock);
+            let v = std::fs::read(&p).unwrap();
+            std::fs::write(&p, &v[..v.len() / 2]).unwrap();
+            assert_eq!(read().unwrap_err(), says);
         }
         std::fs::remove_dir_all(&d).unwrap();
     }

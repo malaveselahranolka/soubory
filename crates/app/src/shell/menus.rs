@@ -297,7 +297,7 @@ const OWN_FOLDER: &[&str] = &[
 
 /// The rows of the item menu that change the items or make files beside them: not offered where
 /// they are only shown (Loc::only_shows). Whoever adds such a row adds it here.
-const CHANGES: [u32; 6] = [C_CUT, C_PANE_MOVE, C_RENAME, C_DELETE, C_UNPACK, C_PACK];
+const CHANGES: [u32; 7] = [C_CUT, C_PANE_MOVE, C_RENAME, C_DELETE, C_UNPACK, C_UNPACK_TO, C_PACK];
 
 /// Right-click on items: fm's own entries at once, then what the shell and its extensions add.
 pub fn item_menu(app: &mut App, pt: POINT) {
@@ -431,6 +431,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             }
             if zips {
                 append(m, C_UNPACK, "Rozbalit vše", false, true);
+                append(m, C_UNPACK_TO, "Rozbalit do…", false, true);
             }
             append(m, C_PACK, "Zabalit do ZIP", false, true);
             if crate::share::can(app) {
@@ -474,6 +475,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_RESTORE => crate::placebar::restore(app),
             C_BROWSE => crate::open::browse(app, paths[0].clone()),
             C_UNPACK => crate::archive::unpack(app, paths[0].clone()),
+            C_UNPACK_TO => crate::archive::unpack_to(app, paths[0].clone()),
             C_PACK => crate::archive::pack(app),
             C_TURN_RIGHT..=C_TO_PNG | C_CROP | C_MERGE | C_TO_PDF => crate::actions::command(app, cmd),
             C_SHARE => crate::share::share(app),
@@ -622,6 +624,7 @@ pub fn background_menu(app: &mut App, pt: POINT) {
                 append(m, C_EMPTY_BIN, "Vysypat koš…", false, app.pick.is_none());
             } else if app.pick.is_none() && crate::shellns::archive_of(id).is_some() {
                 append(m, C_UNPACK, "Rozbalit vše", false, true);
+                append(m, C_UNPACK_TO, "Rozbalit do…", false, true);
             }
         }
         sep(m);
@@ -945,7 +948,8 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_REVEAL => reveal(app),
         C_PACK => crate::archive::pack(app),
         C_TURN_RIGHT..=C_TO_PNG | C_CROP | C_MERGE | C_TO_PDF => crate::actions::command(app, cmd),
-        C_UNPACK => crate::placebar::unpack(app),
+        C_UNPACK => crate::placebar::unpack(app, crate::archive::unpack),
+        C_UNPACK_TO => crate::placebar::unpack(app, crate::archive::unpack_to),
         C_NEW_TAB => {
             let loc = app.tab().loc.clone();
             app.new_tab(loc);

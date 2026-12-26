@@ -105,8 +105,12 @@ fn paste_place(app: &App) -> (Option<PathBuf>, Option<crate::shellns::ShellId>) 
     (t.loc.folder().map(Path::to_path_buf).or_else(one), shell)
 }
 
+/// Text and pictures become files only in a folder.
 pub(super) fn takes_paste(app: &App) -> bool {
-    matches!(paste_place(app), (Some(_), _) | (_, Some(_)))
+    match paste_place(app) {
+        (Some(_), _) => true,
+        (None, shell) => shell.is_some() && !matches!(content(), Some(Content::Text | Content::Image)),
+    }
 }
 
 /// `place`: the folder whose menu was used, otherwise what the window shows.

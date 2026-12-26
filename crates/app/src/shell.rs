@@ -140,7 +140,9 @@ pub(crate) const C_TO_PNG: u32 = OWN + 179;
 pub(crate) const C_CROP: u32 = OWN + 180;
 pub(crate) const C_MERGE: u32 = OWN + 185;
 pub(crate) const C_TO_PDF: u32 = OWN + 186;
-// The highest one in use is C_SHELF_EMPTY; the shelf has 200 to 207. Given out to what is being built
+/// Archives and network locations: 210 to 219.
+const C_UNPACK_TO: u32 = OWN + 210;
+// The highest one in use is C_UNPACK_TO; the shelf has 200 to 207. Given out to what is being built
 // next: 190 to 194 duplicates, 208 and 209 „Domů“.
 
 /// Recent-folder shortcuts read before: path -> (the .lnk's write time, its target). Reading

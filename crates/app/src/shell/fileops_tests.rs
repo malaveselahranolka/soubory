@@ -1105,6 +1105,36 @@ fn undo_knows_the_disk_it_is_for() {
     DISKS.lock().unwrap().retain(|d| d.0 != e);
 }
 
+/// "Rozbalit do…" makes a folder of its own in the chosen one and mixes nothing into what is there;
+/// where none can be made, the reason is told and nothing comes out.
+#[test]
+fn an_archive_unpacks_into_a_chosen_folder() {
+    let mut b = Bench::new("unpackto");
+    b.w("in/kun.txt", "ahoj");
+    b.w("cil/a/kun.txt", "můj");
+    b.w("cil/x.txt", "x");
+    let zip = b.p("a.zip");
+    assert!(crate::helper::quiet(r"C:\Windows\System32\tar.exe").args(["-a", "-cf", "a.zip", "-C", "in", "kun.txt"]).current_dir(&b.root).status().unwrap().success());
+    let tree = |b: &Bench| b.tree_names("cil");
+    unsafe { std::env::set_var("FM_FAKE_FOLDER", b.p("cil")) };
+    crate::archive::unpack_to(&mut b.app, zip.clone());
+    assert_eq!(tree(&b), ["a", "a (2)", "x.txt"]);
+    assert_eq!((std::fs::read(b.p("cil/a (2)/kun.txt")).unwrap(), std::fs::read(b.p("cil/a/kun.txt")).unwrap()), (b"ahoj".to_vec(), "můj".into()));
+    assert_eq!(b.app.tab().loc, Loc::Folder(b.p("cil/a (2)")), "what came out is shown");
+    b.undo();
+    assert_eq!(tree(&b), ["a", "x.txt"]);
+    // Nobody may write there.
+    let cil = b.p("cil");
+    let icacls = |args: &[&str]| assert!(crate::helper::quiet("icacls").arg(&cil).args(args).output().unwrap().status.success());
+    icacls(&["/deny", "*S-1-1-0:(AD,WD)"]);
+    crate::archive::unpack_to(&mut b.app, zip);
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    unsafe { std::env::remove_var("FM_FAKE_FOLDER") };
+    let note = b.note();
+    assert!(note.starts_with("Do složky „cil“ nelze rozbalovat: "), "{note}");
+    assert_eq!(tree(&b), ["a", "x.txt"]);
+}
+
 const FILES: [&str; 2] = ["a.txt", "b.jpg"];
 
 fn doors_bench(tag: &str) -> (Bench, [Loc; 2]) {
@@ -1389,7 +1419,7 @@ fn door_item_menu() {
     let v = menus::own_verbs(true, false, true, true);
     assert_eq!((out(v), v.contains(&"rotate90"), v.contains(&"rotate270"), v.contains(&"link")), (6, true, true, false));
     let (mut b, places) = doors_bench("door-menu");
-    let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
+    let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše", "Rozbalit do…"];
     let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];
     b.w("one/c.zip", "");
     let other = b.p("sub");
