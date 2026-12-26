@@ -654,11 +654,35 @@ pub fn begin_rename(app: &mut App) {
         None if matches!(t.loc, Loc::Shell { .. } | Loc::Computer) => return crate::shellns::no_rename(app),
         None => e.name.clone(),
     };
-    let stem = stem_len(&name, e.is_dir);
+    let (name, stem) = to_type(app, i, &name);
     app.tab_mut().sel.select_only(i);
     app.reveal_focus();
     create_edit(app, EditKind::Rename, i, &name, (0, stem));
     app.invalidate();
+}
+
+/// The end of a name that lists do not show (the user's setting): the field leaves it out, and it stays.
+fn hidden_ext(app: &App, i: usize) -> &str {
+    let e = &app.tab().entries[i];
+    if e.label.is_some() { "" } else { &e.name[e.shown(app.prefs.show_ext).len()..] }
+}
+
+/// What of `name` stands in the field of item `i`, and how much of it is selected.
+fn to_type(app: &App, i: usize, name: &str) -> (String, i32) {
+    let ext = hidden_ext(app, i);
+    let shown = name.strip_suffix(ext).unwrap_or(name);
+    (shown.into(), stem_len(shown, !ext.is_empty() || app.tab().entries[i].is_dir))
+}
+
+/// The whole name that `text` in the field of item `i` stands for.
+fn typed(app: &App, i: usize, text: String) -> String {
+    let (ext, name) = (hidden_ext(app, i), &app.tab().entries[i].name);
+    match text.trim_end() {
+        "" => text,
+        _ if ext.is_empty() => text,
+        _ if name.strip_suffix(ext) == Some(&text) => name.clone(),
+        t => format!("{t}{ext}"),
+    }
 }
 
 /// Commits an open rename (before anything reorders the list under it).
@@ -676,9 +700,10 @@ fn close_rename(app: &mut App, cancel: bool, keep: bool) -> bool {
         return true;
     };
     let text = edit_text(h);
+    let text = if let Some(i) = row { typed(app, i, text) } else { text };
     // A drive's label and a phone's item are the shell's to judge.
     let own = !matches!(app.tab().loc, Loc::Shell { .. } | Loc::Computer);
-    let bad = row.filter(|_| !cancel && own).and_then(|i| name_problem(app, i, text.trim_end()));
+    let bad = row.filter(|_| !cancel && own).and_then(|i| name_problem(app, i, &text));
     if let Some(msg) = &bad {
         app.fail(msg);
         if keep {
@@ -711,9 +736,11 @@ fn close_rename(app: &mut App, cancel: bool, keep: bool) -> bool {
 /// Why item `i` cannot be called `name`, as far as the window knows without asking the disk.
 fn name_problem(app: &App, i: usize, name: &str) -> Option<String> {
     let t = app.tab();
-    if name.is_empty() || name == t.entries[i].name {
+    // (Its own name may end in a space.)
+    if [name, name.trim_end()].iter().any(|n| n.is_empty() || *n == t.entries[i].name) {
         return None;
     }
+    let name = name.trim_end();
     if let Err(e) = fm_fs::validate_name(name) {
         return Some(e.to_string());
     }
@@ -735,7 +762,7 @@ pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
     let old = app.tab().path_of(i);
     let (old_name, is_dir) = (app.tab().entries[i].name.clone(), app.tab().entries[i].is_dir);
     let new_name = text.trim_end().to_string();
-    if new_name == old_name || new_name.is_empty() {
+    if text == old_name || new_name == old_name || new_name.is_empty() {
         return;
     }
     if !is_dir && loses_type(&old_name, &new_name) && !confirm(app, "Pokud změníte příponu názvu souboru, nemusí jít soubor otevřít.\n\nChcete ji opravdu změnit?") {
@@ -767,15 +794,17 @@ fn renamed(app: &mut App, old: &Path, name: &str, r: std::result::Result<(), Str
         {
             app.tab_mut().sel.select_only(i);
             app.reveal_focus();
-            create_edit(app, EditKind::Rename, i, name, (0, stem_len(name, app.tab().entries[i].is_dir)));
+            let (name, stem) = to_type(app, i, name);
+            create_edit(app, EditKind::Rename, i, &name, (0, stem));
         }
         return;
     }
+    app.past_error();
     // Its new place in the order; the selection only if it is still on it.
     let sel = &app.tab().sel;
     let here = if row.is_some() { row == sel.focus } else { sel.count() == 0 };
     if matches!(app.tab().loc, Loc::Folder(_)) {
-        if app.tab().loc.folder() == old.parent() {
+        if app.tab().loc.folder() == crate::fsys::parent(old).as_deref() {
             app.reload(here.then_some(name));
         }
         return;
@@ -786,7 +815,7 @@ fn renamed(app: &mut App, old: &Path, name: &str, r: std::result::Result<(), Str
     t.entries[i].name = name.to_string();
     t.names_w.take();
     if let Some(f) = &mut t.entries[i].full {
-        f.set_file_name(name);
+        *f = crate::fsys::named(&f.with_file_name(name));
     }
     // Search and Recents patch the item in place: its sort place and group follow.
     t.resort(folders_first);
@@ -982,8 +1011,8 @@ pub(super) unsafe fn edit_proc_inner(
                         return LRESULT(0);
                     }
                     if !is_char && vk == VK_F2 {
-                        let is_dir = rename_edit(app).and_then(|e| e.1).is_some_and(|i| app.tab().entries[i].is_dir);
-                        next_part(h, stem_len(&edit_text(h), is_dir));
+                        let whole = rename_edit(app).and_then(|e| e.1).is_some_and(|i| app.tab().entries[i].is_dir || !hidden_ext(app, i).is_empty());
+                        next_part(h, stem_len(&edit_text(h), whole));
                         return LRESULT(0);
                     }
                     if is_char && matches!(w.0, 9 | 13 | 27) {
@@ -1309,6 +1338,47 @@ mod tests {
             assert_eq!(app.status_note.take().unwrap().text, loc.refusal().unwrap());
         }
         assert!(!dir.join("jinak.txt").exists() && crate::undo::next(true).unwrap() == "přejmenování na „k.txt“");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With extensions hidden the field has what the list shows, and the rest of the name stays; and what
+    /// was wrong with a name is not told on after a good one.
+    #[test]
+    fn a_hidden_extension_stays_and_a_good_name_ends_the_error() {
+        let dir = std::env::temp_dir().join(format!("fm-rename-ext-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Složka.d")).unwrap();
+        ["data.json", "x.y.txt", ".env"].iter().for_each(|n| std::fs::write(dir.join(n), n).unwrap());
+        let mut app = Box::new(App::new(Loc::Folder(dir.clone())));
+        (app.offscreen, app.prefs.show_ext) = (true, false);
+        app.reload(None);
+        super::super::stand_in(&mut app);
+        let rename = |app: &mut App, n: &str, to: &str| {
+            let i = app.tab().entries.iter().position(|e| e.name == n).unwrap();
+            app.tab_mut().sel.select_only(i);
+            begin_rename(app);
+            let h = rename_edit(app).unwrap().0;
+            let (mut a, mut b) = (0u32, 0u32);
+            unsafe { SendMessageW(h, EM_GETSEL, Some(WPARAM(&mut a as *mut u32 as usize)), Some(LPARAM(&mut b as *mut u32 as isize))) };
+            let was = (edit_text(h), a, b);
+            let _ = unsafe { SetWindowTextW(h, PCWSTR(wide(to).as_ptr())) };
+            (was, commit_rename(app, false))
+        };
+        assert_eq!(rename(&mut app, "data.json", "co:je?to"), (("data".to_string(), 0, 4), false));
+        assert!(app.status_note.as_ref().unwrap().bad);
+        assert_eq!(rename(&mut app, "data.json", "data tri"), (("data".to_string(), 0, 4), true));
+        assert!(app.status_note.is_none(), "{:?}", app.status_note.as_ref().map(|n| &n.text));
+        assert_eq!(rename(&mut app, "x.y.txt", "x.y").0, ("x.y".to_string(), 0, 3));
+        assert_eq!(rename(&mut app, ".env", ".env").0.0, ".env");
+        assert_eq!(rename(&mut app, "Složka.d", "Složka.e").0, ("Složka.d".to_string(), 0, 8));
+        let mut left = crate::shell::names(&dir).into_iter().collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(left, [".env", "data tri.json", "složka.e", "x.y.txt"]);
+        app.fail("Cesta neexistuje.");
+        app.go(Loc::Computer);
+        assert!(app.status_note.is_none());
+        app.fail("Cesta neexistuje.");
+        app.back();
+        assert!(app.status_note.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

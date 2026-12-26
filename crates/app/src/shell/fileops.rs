@@ -284,10 +284,10 @@ pub fn settle(tmp: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
 /// holds the file and offers another try.
 pub fn rename_now(owner: HWND, old: &Path, new_name: impl AsRef<std::ffi::OsStr>) -> Report {
     let new_name = new_name.as_ref();
-    let new = old.with_file_name(new_name);
+    let new = fsys::named(&old.with_file_name(new_name));
     match rename_raw(old, &new) {
         Ok(()) => Report { facts: vec![ops::Fact::Moved(old.to_path_buf(), new.clone())], made: vec![new], ..Default::default() },
-        Err(hr) if matches!(hr.0 as u32 & 0xFFFF, 5 | 32 | 33) && (ops::same(old, &new) || !ops::there(&new)) => {
+        Err(hr) if matches!(hr.0 as u32 & 0xFFFF, 5 | 32 | 33) && !fsys::odd(old) && !fsys::odd(&new) && (ops::same(old, &new) || !ops::there(&new)) => {
             ops::run(owner, Kind::Rename, vec![Item { src: old.to_path_buf(), name: Some(new_name.into()), dir: None }])
         }
         Err(hr) => ops::failed(old.to_path_buf(), Some(new), hr),
@@ -324,7 +324,7 @@ pub fn rename(app: &mut App, old: &Path, new_name: &str, then: impl FnOnce(&mut 
 // ---- new items -----------------------------------------------------------------------------------
 
 /// A new folder called `stem` (or "stem (2)"…), by an administrator where that is needed.
-fn make_named_dir(owner: HWND, dir: &Path, stem: &str) -> Report {
+pub(super) fn make_named_dir(owner: HWND, dir: &Path, stem: &str) -> Report {
     match fm_fs::create_new_dir(dir, stem) {
         Ok(p) => {
             notify_created(&p, true);
@@ -492,7 +492,7 @@ pub fn make_links(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, after: After) 
     }));
 }
 
-fn write_link(target: &Path, lnk: &Path) -> Result<()> {
+pub(super) fn write_link(target: &Path, lnk: &Path) -> Result<()> {
     unsafe {
         let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let id = pidl(target).ok_or_else(|| not_found(target))?;
@@ -549,7 +549,7 @@ pub fn listed(app: &mut App) {
         return;
     };
     let dir = app.tab().loc.folder().map(Path::to_path_buf);
-    let set: HashSet<String> = want.paths.iter().filter(|p| p.parent() == dir.as_deref()).map(|p| ops::name(p).to_lowercase()).collect();
+    let set: HashSet<String> = want.paths.iter().filter(|p| fsys::parent(p) == dir).map(|p| ops::name(p).to_lowercase()).collect();
     if set.is_empty() {
         return;
     }

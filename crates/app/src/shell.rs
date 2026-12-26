@@ -345,10 +345,22 @@ pub(crate) fn on_menu_thread(f: impl FnOnce(HWND) + Send + 'static) {
 
 // ---- public commands ---------------------------------------------------------------------------------------
 
+/// Says so when a program would get another item for one of these (`ops::mistaken`).
+pub fn refused(hwnd: HWND, paths: &[PathBuf]) -> bool {
+    let why = ops::no_use(paths);
+    why.is_some_and(|w| {
+        ops::task_dialog(hwnd, &w, "", &[], windows::Win32::UI::Controls::TD_INFORMATION_ICON);
+        true
+    })
+}
+
 /// Opens a file with its program, on a thread of its own: the disk, a cloud download or the
 /// program's start may take long. Windows itself says what went wrong. A second call for a file
 /// that is still being opened does nothing.
 pub fn open_path(hwnd: HWND, path: &Path) {
+    if refused(hwnd, &[path.into()]) {
+        return;
+    }
     // Debug builds: with `FM_FAKE_OPEN` set a test run starts no program on the user's desktop.
     if cfg!(test) || cfg!(debug_assertions) && std::env::var_os("FM_FAKE_OPEN").is_some() {
         return crate::prefs::log(&format!("open: {}", path.display()));
@@ -386,6 +398,9 @@ pub fn open_path(hwnd: HWND, path: &Path) {
 /// Several files of one type at once, through the default command of their menu: a player gets
 /// them as one playlist.
 pub fn open_together(hwnd: HWND, paths: Vec<PathBuf>) {
+    if refused(hwnd, &paths) {
+        return;
+    }
     let (owner, op) = (hwnd.0 as isize, crate::win::Launch::new());
     host::run(move |own| unsafe {
         let _op = crate::guard::Run::new(op);
@@ -461,6 +476,9 @@ fn note_left_out(app: &mut App) {
 
 /// On the menus' thread: pages of installed programs load with it.
 fn show_properties(hwnd: HWND, p: &Path) {
+    if refused(hwnd, &[p.into()]) {
+        return;
+    }
     let (w, owner) = (fsys::wide_os(p), hwnd.0 as isize);
     host::run(move |_| unsafe {
         let _ = SHObjectProperties(Some(HWND(owner as *mut c_void)), SHOP_FILEPATH, PCWSTR(w.as_ptr()), PCWSTR::null());
@@ -550,6 +568,9 @@ pub fn open_terminal(app: &mut App) {
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         return;
     };
+    if refused(app.hwnd, std::slice::from_ref(&dir)) {
+        return;
+    }
     if !["wt.exe", "powershell.exe"].iter().any(|exe| terminal(exe, &dir).spawn().is_ok()) {
         app.fail("Terminál se nepodařilo spustit.");
     }

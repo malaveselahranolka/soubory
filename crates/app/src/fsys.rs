@@ -337,7 +337,7 @@ pub(crate) fn bare_entry(p: &Path) -> Entry {
         modified: 0,
         created: 0,
         attrs: 0,
-        full: Some(p.to_path_buf()),
+        full: Some(named(p)),
         shell: None,
         origin: None,
         sized: false,
@@ -488,13 +488,40 @@ pub fn wide_os(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
 }
 
 pub fn wide_path(p: &Path) -> Vec<u16> {
-    let (s, w) = (p.to_string_lossy(), wide_os(p));
     // Long paths need the \\?\ prefix for the Find* APIs.
-    if s.len() > 240 && !s.starts_with(r"\\?\") {
-        let (head, skip) = if s.starts_with(r"\\") { (r"\\?\UNC\", 2) } else { (r"\\?\", 0) };
-        return head.encode_utf16().chain(w[skip..].iter().copied()).collect();
+    if p.as_os_str().len() > 240 || odd(p) { wide_os(exact(p)) } else { wide_os(p) }
+}
+
+/// The path as Windows takes it word for word: otherwise "a.txt." is a.txt and "con" may be the console.
+pub fn exact(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if s.starts_with(r"\\?\") {
+        return p.to_path_buf();
     }
-    w
+    let (head, skip) = if s.starts_with(r"\\") { (r"\\?\UNC\", 2) } else { (r"\\?\", 0) };
+    let w: Vec<u16> = head.encode_utf16().chain(std::os::windows::ffi::OsStrExt::encode_wide(p.as_os_str()).skip(skip)).collect();
+    <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&w).into()
+}
+
+/// A name in `p` ends in a dot or a space (from Linux, a Mac, an archive), or is one Windows keeps for a
+/// device: written as usual, the path leads to another item, "x.txt." to x.txt beside it. The shell and
+/// most programs know no other way to write it, so nothing of theirs may get such a path.
+pub fn odd(p: &Path) -> bool {
+    let of = |n: &std::ffi::OsStr| matches!(n.as_encoded_bytes().last(), Some(b'.' | b' ')) || fm_fs::is_reserved(&n.to_string_lossy()) && is_device(p);
+    p.is_absolute() && p.components().any(|c| matches!(c, std::path::Component::Normal(n) if of(n)))
+}
+
+/// Windows 11 takes only the bare name for the device, older ones do so in any folder.
+fn is_device(p: &Path) -> bool {
+    let (w, mut out) = (wide_os(crate::shell::plain(p)), [0u16; 16]);
+    let n = unsafe { GetFullPathNameW(PCWSTR(w.as_ptr()), Some(&mut out), None) } as usize;
+    n < out.len() && from_wide(&out).starts_with(r"\\.\")
+}
+
+/// The path that leads to this very item however it is asked about: the exact one of an [`odd`] name, the
+/// usual one of any other. So paths in our lists compare, and `std` reads what is meant.
+pub fn named(p: &Path) -> PathBuf {
+    if odd(p) { exact(p) } else { crate::shell::plain(p) }
 }
 
 pub fn from_wide(buf: &[u16]) -> String {
@@ -503,11 +530,11 @@ pub fn from_wide(buf: &[u16]) -> String {
 }
 
 /// The path of an item whose name is no valid text (a downloader cut it inside an emoji): `name`
-/// only looks like it, and another file may really be called so.
+/// only looks like it, and another file may really be called so. And of one Windows takes for another ([`odd`]).
 fn odd_path(dir: &Path, raw: &[u16], name: &str) -> Option<PathBuf> {
     let n = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
-    let odd = name.contains('\u{FFFD}') && String::from_utf16(&raw[..n]).is_err();
-    odd.then(|| dir.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&raw[..n])))
+    let cut = name.contains('\u{FFFD}') && String::from_utf16(&raw[..n]).is_err();
+    (cut || name.ends_with(['.', ' ']) || fm_fs::is_reserved(name)).then(|| named(&dir.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&raw[..n])))).filter(|p| cut || odd(p))
 }
 
 /// The setting "chráněné soubory systému", for every listing in the process (prefs.rs keeps it).
@@ -550,7 +577,7 @@ pub fn list_shown(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> 
 pub(crate) fn localize(v: &mut [Entry], dir: &Path) {
     let start = Instant::now();
     for e in v.iter_mut().filter(|e| e.is_dir && e.attrs & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0) {
-        let p = dir.join(&e.name);
+        let p = e.path_in(dir);
         let known = NAMES.lock().unwrap().get(&p).filter(|n| n.fresh && !n.missing).map(|n| n.name.clone());
         let name = match known {
             Some(n) => n,
@@ -861,7 +888,7 @@ fn read_name(p: &Path) -> Name {
 }
 
 fn shell_name(p: &Path) -> Option<String> {
-    let w = wide(&p.to_string_lossy());
+    let w = wide_os(p);
     let mut info = SHFILEINFOW::default();
     let ok = unsafe {
         SHGetFileInfoW(
@@ -904,12 +931,18 @@ fn read_here(key: &str) -> bool {
 /// What is known about a folder's name; asks for it when it is not known yet. Never waits for a
 /// disk or a server: the answer comes as WM_APP_KNOWN.
 fn name_of(p: &Path) -> Option<Name> {
+    name_on_way(p, &mut false)
+}
+
+/// `looked`: the links on the way to `p` were looked for already, with a folder below it. (Each folder of a
+/// deep path would look for all of them above it once more.)
+fn name_on_way(p: &Path, looked: &mut bool) -> Option<Name> {
     let known = NAMES.lock().unwrap().get(p).cloned();
     if known.as_ref().is_some_and(|n| n.fresh) {
         return known;
     }
     let Some(mut key) = links::key(p) else { return known };
-    if read_here(&key) {
+    if read_here(&key) && !std::mem::replace(looked, true) {
         links::place(p);
         key = links::key(p).unwrap_or(key);
     }
@@ -972,6 +1005,10 @@ pub fn missing(p: &Path) -> bool {
 /// Explorer's display name for a folder ("Dokumenty" for ...\Documents); its own name until a
 /// slow disk or server has told.
 pub fn display_name(p: &Path) -> String {
+    label_on_way(p, &mut false)
+}
+
+fn label_on_way(p: &Path, looked: &mut bool) -> String {
     if p.parent().is_none()
         && let Some(key) = root_key(p)
     {
@@ -982,7 +1019,7 @@ pub fn display_name(p: &Path) -> String {
             return fallback_display_name(p);
         }
     }
-    name_of(p).map_or_else(|| fallback_display_name(p), |n| n.name)
+    name_on_way(p, looked).map_or_else(|| fallback_display_name(p), |n| n.name)
 }
 
 /// "820 položek", "45 tis. položek", "4,2 mil. položek".
@@ -2010,18 +2047,20 @@ pub fn onedrives() -> Vec<PathBuf> {
     out
 }
 
-/// Parent of a folder; `None` at a drive root.
+/// Parent of a folder; `None` at a drive root. As lists know it, also when `p` is [`odd`] and it is not.
 pub fn parent(p: &Path) -> Option<PathBuf> {
     p.parent()
-        .map(Path::to_path_buf)
+        .map(named)
         .filter(|q| !q.as_os_str().is_empty())
 }
 
 /// Breadcrumb components from the root: (path, label).
 pub fn crumbs(p: &Path) -> Vec<(PathBuf, String)> {
+    let mut looked = false;
     let mut v: Vec<(PathBuf, String)> = p
         .ancestors()
-        .map(|a| (a.to_path_buf(), display_name(a)))
+        .map(named)
+        .map(|a| (a.clone(), label_on_way(&a, &mut looked)))
         .collect();
     v.reverse();
     v
@@ -2030,6 +2069,34 @@ pub fn crumbs(p: &Path) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every folder of a path is on the way to the ones below it: it is asked once whether it is a link.
+    #[test]
+    fn the_names_on_a_deep_path_cost_no_more_than_its_folders() {
+        let d = std::env::temp_dir().join(format!("fm-deep-{}", std::process::id()));
+        let p = d.join(vec!["a"; 60].join(r"\"));
+        std::fs::create_dir_all(exact(&p)).unwrap();
+        let deep = p.ancestors().count();
+        let asks = |f: &dyn Fn()| {
+            links::ASKED.set(0);
+            f();
+            links::ASKED.get()
+        };
+        let first = asks(&|| assert_eq!(crumbs(&p).len(), deep));
+        let again = asks(&|| drop(crumbs(&p)));
+        // (Other tests may forget the names meanwhile.)
+        std::fs::remove_dir_all(exact(&d)).unwrap();
+        assert!(first < 2 * deep && again < 2 * deep, "{deep} folders: {first}, then {again}");
+    }
+
+    /// The names with a number are longer than the others. (By itself every Windows takes it for the port.)
+    #[test]
+    fn every_name_of_a_device_is_known() {
+        for n in ["con", "nul", "com1", "LPT9"] {
+            assert!(is_device(Path::new(n)), "{n}");
+        }
+        assert!(!is_device(Path::new("com10")) && !is_device(Path::new(r"C:\x\a.txt")));
+    }
 
     fn e(name: &str, dir: bool, size: u64, m: u64) -> Entry {
         Entry {

@@ -97,7 +97,7 @@ impl Id {
             return Err(std::io::Error::last_os_error());
         }
         let p: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&buf[..len]);
-        Ok(Some(crate::shell::plain(Path::new(&p))))
+        Ok(Some(crate::fsys::named(Path::new(&p))))
     }
 }
 

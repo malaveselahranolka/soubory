@@ -883,7 +883,11 @@ pub fn launch_explorer(args: &str) {
 /// "Otevřít v Průzkumníkovi": the escape hatch to Explorer for what this window shows.
 pub fn open_in_explorer(app: &mut App) {
     let t = app.tab();
-    let focused = t.sel.focus.filter(|&f| t.sel.is(f) && f < t.entries.len()).map(|f| t.path_of(f));
+    if t.loc.folder().is_some_and(|d| crate::shell::refused(app.hwnd, &[d.into()])) {
+        return;
+    }
+    // (It would select the twin of an odd one.)
+    let focused = t.sel.focus.filter(|&f| t.sel.is(f) && f < t.entries.len()).map(|f| t.path_of(f)).filter(|p| !crate::fsys::odd(p));
     launch_explorer(&crate::target::explorer_args(&t.loc, focused.as_deref()));
 }
 

@@ -112,7 +112,8 @@ pub fn pack_as(app: &mut App, format: Option<Format>) {
     if paths.iter().any(|p| crate::fsys::hung(p)) {
         return app.fail(crate::shell::HUNG);
     }
-    if let Some(why) = twins(&paths) {
+    // (Other formats fm reads by itself, so names Windows would mistake go in as they are.)
+    if let Some(why) = twins(&paths).or_else(|| crate::shell::ops::no_use(&paths).filter(|_| format.is_none())) {
         return app.fail(&why);
     }
     let Some(dir) = pack_dir(&app.tab().loc, &paths) else { return };
@@ -328,6 +329,9 @@ fn choose_folder(app: &App, title: &str, at: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn unpack_in(app: &mut App, zip: PathBuf, dir: PathBuf) {
+    if let Some(why) = crate::shell::ops::no_use(&[zip.clone(), dir.clone()]) {
+        return app.fail(&why);
+    }
     let from = app.tab().loc.clone();
     app.note("Rozbaluje se…");
     let plan = Plan { sources: vec![zip.clone()], target: Some(dir.clone()), kind: None, ..Default::default() };

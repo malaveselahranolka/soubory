@@ -341,7 +341,8 @@ pub fn still(app: &App, id: u64, loc: &Loc) -> Option<usize> {
 
 /// The pane that shows this folder, the one in use before the other.
 pub fn with_folder(app: &App, dir: Option<&Path>) -> Option<usize> {
-    shown(app).find(|&k| dir.is_some() && app.tabs[k].loc.folder() == dir)
+    let dir = dir.map(crate::fsys::named);
+    shown(app).find(|&k| dir.is_some() && app.tabs[k].loc.folder() == dir.as_deref())
 }
 
 fn swap(app: &mut App) {

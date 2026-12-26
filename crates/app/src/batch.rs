@@ -187,7 +187,7 @@ pub fn open(app: &mut App) {
 }
 
 fn lower(p: &Path) -> String {
-    p.to_string_lossy().to_lowercase()
+    ops::key(p)
 }
 
 /// Moves the keyboard to a control: a text field takes the window's focus.
@@ -364,7 +364,7 @@ fn plan(items: &[PathBuf], dirs: &[bool], mode: Mode, a: &str, b: &str, before: 
             return Err(format!("„{n}“: {e}"));
         }
         let Some(parent) = p.parent() else { continue };
-        let target = parent.join(n);
+        let target = crate::fsys::named(&parent.join(n));
         let key = lower(&target);
         if !seen.insert(key.clone()) {
             return Err(format!("Dvě položky by se jmenovaly „{n}“."));
@@ -736,6 +736,15 @@ mod tests {
         assert_eq!(new_names(&names, &dirs, Mode::Add, " (kopie)", "", false), n(&["IMG_001 (kopie).jpg", "IMG_002 (kopie).JPG", "Složka (kopie)"]));
         assert_eq!(new_names(&names, &dirs, Mode::Format, "Dovolená", "7", false), n(&["Dovolená 7.jpg", "Dovolená 8.JPG", "Dovolená 9"]));
         assert_eq!(new_names(&n(&[".gitignore"]), &[false], Mode::Add, "x", "", true), n(&["x.gitignore"]));
+    }
+
+    /// The path of an item that Windows takes for another one is written in another way.
+    #[test]
+    fn two_items_of_one_folder_do_not_get_one_name() {
+        let items = [r"\\?\C:\x\a.", r"C:\x\b"].map(PathBuf::from);
+        let of = |to: &str, taken: &[&str]| plan(&items, &[true, true], Mode::Replace, "a.", to, false, &taken.iter().map(|p| lower(Path::new(p))).collect());
+        assert_eq!(of("c", &[]), Ok(vec![(items[0].clone(), r"C:\x\c".into())]));
+        assert!(of("b", &[]).unwrap_err().contains("Dvě položky") && of("c", &[r"C:\x\c"]).unwrap_err().contains("už v té složce je"));
     }
 
     /// A pane that stands in one of the folders is not watched again before all of them have their names: its

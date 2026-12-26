@@ -156,12 +156,13 @@ pub fn start_loc(start: &str) -> Loc {
 
 /// `s` as a place to open; `select`: open its parent with it selected (`/select,`).
 fn resolve(s: &str, cwd: &Path, select: bool, raw: &str) -> Target {
-    let s = s.trim();
+    let (whole, s) = (s.trim_start(), s.trim());
     if s.is_empty() {
         return Target::Open { loc: default_loc(), select: None };
     }
-    // The name as given first: a folder can really be called `%APPDATA%`.
-    if let Some(p) = existing(s, cwd) {
+    // The name as given first: a folder can really be called `%APPDATA%`, or end in a space.
+    let spaced = whole.ends_with(' ').then(|| existing(whole, cwd)).flatten();
+    if let Some(p) = spaced.or_else(|| existing(s, cwd)) {
         return found(p, select);
     }
     let x = crate::win::expand_env(s);
@@ -208,16 +209,27 @@ pub fn existing(s: &str, cwd: &Path) -> Option<PathBuf> {
     } else {
         cwd.join(s)
     };
+    // A name that Windows reads as another one: `absolute` would lead to its twin.
+    if let Some(p) = to_odd(&p).filter(|p| p.is_dir() || p.is_file()) {
+        return Some(crate::shell::long_form(&p));
+    }
     // `..` resolved; `C:/x\` and `C:\x\` are the folder `C:\x`; a root keeps its backslash.
     let p: PathBuf = std::path::absolute(&p).unwrap_or(p).components().collect();
-    (p.is_dir() || p.is_file()).then(|| crate::shell::long_form(&p))
+    (p.is_dir() || p.is_file()).then(|| crate::fsys::named(&crate::shell::long_form(&p)))
+}
+
+/// `p` word for word, when it is an odd one ([`crate::fsys::odd`]). (`..` is resolved by the join.)
+fn to_odd(p: &Path) -> Option<PathBuf> {
+    let p: PathBuf = p.components().collect();
+    let root = p.ancestors().last().filter(|_| p.is_absolute())?;
+    Some(crate::fsys::exact(root).join(p.strip_prefix(root).ok()?)).filter(|p| crate::fsys::odd(p))
 }
 
 /// A file-system item: the folder itself, or its parent with it selected.
 pub fn open_path(p: PathBuf, select: bool) -> Target {
-    match (select, p.parent(), p.file_name()) {
+    match (select, crate::fsys::parent(&p), p.file_name()) {
         (true, Some(parent), Some(name)) => Target::Open {
-            loc: Loc::Folder(parent.to_path_buf()),
+            loc: Loc::Folder(parent),
             select: Some(name.to_string_lossy().into_owned()),
         },
         // A drive root to select: Explorer shows it in This PC.

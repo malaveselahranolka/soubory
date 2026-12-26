@@ -739,6 +739,28 @@ pub(crate) mod tests {
         (r, std::fs::read(&p).unwrap() == theirs)
     }
 
+    /// A picture whose name Windows reads as another one, and one in such a folder.
+    #[test]
+    fn the_picture_itself_is_turned_and_copied_not_its_twin() {
+        crate::picture::tests::com();
+        let d = Dir::new("odd");
+        for dir in ["D", "D."] {
+            let dir = crate::fsys::exact(&d.0.join(dir));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("a.jpg"), jpeg(Some(1), 40, 24)).unwrap();
+        }
+        let list = |n: &str| crate::fsys::list_dir(&crate::fsys::named(&d.0.join(n)), true).unwrap();
+        let (twin, p) = (d.0.join(r"D\a.jpg"), list("D.")[0].path_in(&crate::fsys::named(&d.0.join("D."))));
+        let was = std::fs::read(&twin).unwrap();
+        for act in [Act::Turn(1), Act::Resize(20), Act::Convert(Format::Png)] {
+            let r = work(HWND::default(), act, std::slice::from_ref(&p), false, &mut Told::default());
+            assert!(r.failed.is_empty() && r.facts.len() == 1, "{act:?} {r:?}");
+        }
+        assert!(std::fs::read(&twin).unwrap() == was && std::fs::read(&p).unwrap() != was);
+        assert_eq!(list("D").len(), 1);
+        assert!(list("D.").iter().any(|e| e.name == "a.png"), "{:?}", list("D.").iter().map(|e| e.name.clone()).collect::<Vec<_>>());
+    }
+
     /// Both while undo waits for the previews and right after the turn.
     #[test]
     fn what_others_save_is_never_turned_back() {

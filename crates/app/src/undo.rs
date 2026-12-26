@@ -690,8 +690,8 @@ fn reverse(owner: HWND, Step { facts, of, other, waits, .. }: Step) -> Outcome {
                 }
                 i += 1;
             }
-            Fact::Moved(a, b) if a.parent() == b.parent() => {
-                let n = rev[i..].iter().take_while(|f| matches!(f, Fact::Moved(x, y) if x.parent() == y.parent())).count();
+            Fact::Moved(a, b) if ops::in_place(a, b) => {
+                let n = rev[i..].iter().take_while(|f| matches!(f, Fact::Moved(x, y) if ops::in_place(x, y))).count();
                 let aside = |f: &&Fact| matches!(f, Fact::Moved(x, y) if crate::batch::is_aside(x) || crate::batch::is_aside(y));
                 if rev[i..i + n].iter().any(aside) {
                     swap_back(owner, &rev[i..i + n], &mut out, &mut kept, &mut why);
@@ -779,7 +779,7 @@ fn tagged_move(f: &Fact) -> Option<(PathBuf, PathBuf)> {
 
 fn same_kind(a: &Fact, b: &Fact) -> bool {
     match (a, b) {
-        (Fact::Moved(x, y), Fact::Moved(first, _)) => x.parent() != y.parent() && goes_to_bin(x) == goes_to_bin(first),
+        (Fact::Moved(x, y), Fact::Moved(first, _)) => !ops::in_place(x, y) && goes_to_bin(x) == goes_to_bin(first),
         (Fact::Created(_), Fact::Created(_)) | (Fact::Recycled(..), Fact::Recycled(..)) => true,
         _ => false,
     }
@@ -842,7 +842,7 @@ fn both(f: &Fact) -> impl Iterator<Item = &Path> {
 /// names: like what is on a drive that is out, its part stays.
 fn reverse_there(owner: HWND, step: Step) -> Outcome {
     // (As in `batch::rename_all`.)
-    let _away = crate::preview::let_go(step.facts.iter().filter_map(|f| if let Fact::Moved(a, b) = f { Some(&**b).filter(|_| a.parent() == b.parent()) } else { None }));
+    let _away = crate::preview::let_go(step.facts.iter().filter_map(|f| if let Fact::Moved(a, b) = f { Some(&**b).filter(|_| ops::in_place(a, b)) } else { None }));
     let (then, now) = (step.disks.clone(), disks(&step.facts));
     let strange = |p: &Path| drive(p).filter(|k| then.get(k).zip(now.get(k)).is_some_and(|(a, b)| a != b));
     let Some(k) = step.facts.iter().flat_map(both).find_map(strange) else { return reverse(owner, step) };

@@ -44,7 +44,7 @@ pub struct Pane {
 
 impl Pane {
     pub fn new(dir: PathBuf) -> Pane {
-        Pane { dir, place: None, order: None, kept: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, link: false, took: Duration::ZERO, want: None }
+        Pane { dir: crate::fsys::named(&dir), place: None, order: None, kept: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, link: false, took: Duration::ZERO, want: None }
     }
 
     pub fn loc(&self) -> Loc {
@@ -149,7 +149,7 @@ pub fn follow(t: &mut crate::app::Tab, ways: &crate::follow::Ways, mut any: bool
             (t.cols_left, t.chain) = (Vec::new(), chain);
         }
         let folder = t.loc.folder();
-        t.col_right.take_if(|p| folder.is_some() && p.dir.parent() != folder);
+        t.col_right.take_if(|p| folder.is_some() && crate::fsys::parent(&p.dir).as_deref() != folder);
     }
     any
 }
@@ -345,7 +345,7 @@ pub fn sync_columns(app: &mut App) {
     }
     let t = app.tab_mut();
     let chain = std::mem::take(&mut t.chain);
-    if t.cols_left.is_empty() && chain.last().is_some_and(|l| t.loc.folder().and_then(Path::parent) == Some(l)) {
+    if t.cols_left.is_empty() && chain.last().is_some_and(|l| t.loc.folder().and_then(crate::fsys::parent).as_ref() == Some(l)) {
         let next = chain.iter().skip(1).cloned().chain([t.dir()]);
         t.cols_left = chain.iter().zip(next).map(|(d, n)| Pane { want: n.file_name().map(|n| n.to_string_lossy().into_owned()), ..Pane::new(d.clone()) }).collect();
         load_panes(app);

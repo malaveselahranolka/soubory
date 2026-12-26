@@ -101,7 +101,9 @@ pub fn open_as_admin(app: &mut App) {
     let Some(i) = t.sel.focus.filter(|&f| t.sel.is(f) && t.sel.count() == 1 && app.pick.is_none()) else { return };
     let (p, dir) = (t.path_of(i), t.entries[i].is_dir);
     let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    if !dir && matches!(ext.as_str(), "exe" | "com" | "bat" | "cmd" | "msi" | "msc" | "lnk") {
+    if crate::shell::refused(app.hwnd, std::slice::from_ref(&p)) {
+        // It has said why.
+    } else if !dir && matches!(ext.as_str(), "exe" | "com" | "bat" | "cmd" | "msi" | "msc" | "lnk") {
         crate::commands::start(app.hwnd, &p.to_string_lossy(), "", p.parent(), true);
     } else {
         app.fail("Jako správce lze spustit jen program.");

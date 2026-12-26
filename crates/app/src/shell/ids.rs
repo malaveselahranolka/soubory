@@ -33,12 +33,13 @@ impl IFileSystemBindData_Impl for Known_Impl {
     }
 }
 
+/// Without the `\\?\` in front, unless it is all that says what it is (`\\?\Volume{…}\`).
 pub fn plain(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     let cut = |n: usize, head: &str| [OsStr::new(head), &OsString::from_wide(&p.as_os_str().encode_wide().skip(n).collect::<Vec<_>>())].into_iter().collect::<OsString>().into();
     match (s.starts_with(r"\\?\UNC\"), s.starts_with(r"\\?\")) {
         (true, _) => cut(8, r"\\"),
-        (_, true) => cut(4, ""),
+        (_, true) if s.as_bytes().get(5) == Some(&b':') => cut(4, ""),
         _ => p.to_path_buf(),
     }
 }
@@ -56,7 +57,7 @@ pub fn long_form(p: &Path) -> PathBuf {
     let mut buf = vec![0u16; 32_768];
     let n = unsafe { GetLongPathNameW(PCWSTR(w.as_ptr()), Some(&mut buf)) } as usize;
     if n > 0 && n < buf.len() {
-        return plain(Path::new(&OsString::from_wide(&buf[..n])));
+        return fsys::named(Path::new(&OsString::from_wide(&buf[..n])));
     }
     match (p.parent(), p.file_name()) {
         (Some(d), Some(n)) => long_form(d).join(n),
@@ -64,18 +65,19 @@ pub fn long_form(p: &Path) -> PathBuf {
     }
 }
 
-/// The ID list of one path. A path over MAX_PATH is built from its parent where the shell's
-/// parser refuses it (systems without long paths turned on).
+/// The ID list of one path. One that the shell's parser refuses (over MAX_PATH where long paths are not
+/// turned on, a folder called "con") is built from its parent. None for an [`fsys::odd`] one: the shell
+/// writes it down as it is and then takes its twin.
 pub(super) fn pidl(p: &Path) -> Option<Pidl> {
+    if fsys::odd(p) {
+        return None;
+    }
     let p = plain(p);
     let w = fsys::wide_os(&p);
     let mut out: *mut ITEMIDLIST = std::ptr::null_mut();
     unsafe {
         if SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut out, 0, None).is_ok() {
             return Some(Pidl(out));
-        }
-        if w.len() < 240 {
-            return None;
         }
         let data = find_data(&p)?;
         let parent = pidl(p.parent()?)?;
@@ -143,7 +145,11 @@ pub(super) fn ids(paths: &[PathBuf]) -> Ids {
         }).push(p);
     }
     for dir in order {
-        let items = &by[&dir];
+        let (odd, items): (Vec<&PathBuf>, Vec<&PathBuf>) = by[&dir].iter().partition(|p| fsys::odd(p));
+        out.missing.extend(odd.into_iter().cloned());
+        if items.is_empty() {
+            continue;
+        }
         if fsys::hung(items[0]) {
             out.missing.extend(items.iter().map(|p| p.to_path_buf()));
             continue;
@@ -153,7 +159,7 @@ pub(super) fn ids(paths: &[PathBuf]) -> Ids {
         // in it (Dokumenty, Plocha, Obrázky).
         let parent = if dir.as_os_str().is_empty() { None } else { pidl(&dir).and_then(|id| bind(&id).map(|f| (id, f))) };
         let Some((id, folder)) = parent else {
-            for p in items {
+            for p in items.iter() {
                 match pidl(p).and_then(|full| split_last(&full)) {
                     Some(f) => out.folders.push(f),
                     None => out.missing.push(p.to_path_buf()),
@@ -166,7 +172,7 @@ pub(super) fn ids(paths: &[PathBuf]) -> Ids {
             .flatten()
             .map(|v| v.into_iter().map(|e| (ops::key(Path::new(e.full.as_ref().and_then(|p| p.file_name()).unwrap_or(OsStr::new(&e.name)))), entry_data(&e))).collect());
         let mut children = Vec::with_capacity(items.len());
-        for p in items {
+        for p in items.iter() {
             let name = p.file_name().unwrap_or_default();
             let data = match &listed {
                 Some(m) => m.get(&ops::key(Path::new(name))).copied(),
@@ -233,10 +239,11 @@ impl Ids {
         Lists { ids: self.absolute().iter().map(|p| ShellId::from_raw(p.0)).collect(), one: self.folders.len() < 2, away: self.away() }
     }
 
-    /// Why one of those that were not found cannot be reached (an error of Windows): it may be there.
+    /// Why one of those that were not found cannot be reached (an error of Windows, or of [`ops::mistaken`]):
+    /// it may be there.
     pub fn away(&self) -> Option<u32> {
         let mut ways = fsys::Ways::default();
-        self.missing.iter().find_map(|p| ways.blocked(p))
+        self.missing.iter().find_map(|p| ops::mistaken(p).map(|h| h.0 as u32).or_else(|| ways.blocked(p)))
     }
 
     pub fn menu(&self, hwnd: HWND, dirs: usize) -> Option<IContextMenu> {
@@ -323,8 +330,11 @@ pub fn data_object(hwnd: HWND, paths: &[PathBuf]) -> Option<IDataObject> {
     ids(paths).data_object(hwnd)
 }
 
-/// Why the shell knows nothing at `p`: what its disk or server says of it.
+/// Why the shell knows nothing at `p`: its name, or what its disk or server says of it.
 pub(super) fn not_found(p: &Path) -> Error {
+    if let Some(hr) = ops::mistaken(p) {
+        return Error::from_hresult(hr);
+    }
     std::fs::symlink_metadata(p).err().map_or_else(|| E_FAIL.into(), Error::from)
 }
 
@@ -337,6 +347,9 @@ pub(super) struct Items {
 
 impl Items {
     pub fn get(&mut self, p: &Path) -> Result<IShellItem> {
+        if let Some(hr) = ops::mistaken(p) {
+            return Err(Error::from_hresult(hr));
+        }
         // The parent may forbid the look the parser takes, but not the operation itself.
         let id = find_data(p).and_then(|data| {
             let Some(dir) = p.parent() else { return pidl(p) };
@@ -412,3 +425,7 @@ mod tests {
         std::fs::remove_dir_all(long(&root)).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "names_tests.rs"]
+mod names_tests;

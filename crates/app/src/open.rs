@@ -105,6 +105,9 @@ pub fn place(p: &Path) -> Option<Loc> {
         None
     } else if has_ext(p, &["lnk"]) {
         linked(p).map(Loc::Folder)
+    } else if crate::fsys::odd(p) {
+        // (`shell::open_path` says why.)
+        None
     } else if is_image(p) {
         mount(p).map(Loc::Folder)
     } else {
@@ -198,6 +201,9 @@ pub fn as_folder(p: &Path) -> Option<Loc> {
 
 /// "Procházet jako složku": an archive opens in fm whatever program its type belongs to.
 pub fn browse(app: &mut App, p: PathBuf) {
+    if let Some(why) = crate::shell::ops::no_use(std::slice::from_ref(&p)) {
+        return app.fail(&why);
+    }
     let (id, from) = (app.tab().id, app.tab().loc.clone());
     crate::bg::run(
         app,

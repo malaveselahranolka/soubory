@@ -583,7 +583,7 @@ fn utf8_in(page: u32, w: &[u16]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
@@ -693,7 +693,7 @@ mod tests {
     }
 
     /// A ZIP of stored files, each its name with a line end. `flags`: 1 a password, 0x800 UTF-8.
-    fn zip(names: &[(&[u8], u16)]) -> Vec<u8> {
+    pub fn zip(names: &[(&[u8], u16)]) -> Vec<u8> {
         let (mut out, mut index) = (Vec::new(), Vec::new());
         for (name, flags) in names {
             let data = if name.ends_with(b"/") { Vec::new() } else { [name, &b"\n"[..]].concat() };

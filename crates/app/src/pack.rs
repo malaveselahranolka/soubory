@@ -146,7 +146,7 @@ fn find(paths: &[PathBuf]) -> Result<Option<Found>, String> {
         Some(n) if n.to_str().is_none() => Err(format!("„{}“ nelze zabalit: název obsahuje neplatné znaky. Archiv nevznikl.", ops::name(p))),
         _ => Ok(ops::name(p)),
     };
-    let mut todo = paths.iter().rev().map(|p| Ok((crate::content::exact(p), named(p)?))).collect::<Result<Vec<_>, String>>()?;
+    let mut todo = paths.iter().rev().map(|p| Ok((crate::fsys::exact(p), named(p)?))).collect::<Result<Vec<_>, String>>()?;
     while let Some((path, name)) = todo.pop() {
         if progress::stopped() {
             return Ok(None);

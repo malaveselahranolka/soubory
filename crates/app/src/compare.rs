@@ -435,7 +435,7 @@ enum Read {
 }
 
 pub fn at(root: &Path, rel: &Path) -> PathBuf {
-    if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) }
+    if rel.as_os_str().is_empty() { root.to_path_buf() } else { fsys::named(&root.join(rel)) }
 }
 
 /// The name of `p` as the disk has it: a path finds its item with other capitals too.

@@ -417,7 +417,7 @@ fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_wri
     let (work, old) = (Cell::new(5), Cell::new("old one"));
     let ended = |answer: i32, writes: &str, cancelled: bool| {
         d.w("dst/a.log", old.get());
-        let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false });
+        let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), taken: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), stray: Default::default(), warns: false });
         let says = sink.to_interface::<IFileOperationProgressSink>();
         let (i, dir) = (shell(&from), shell(&d.p("dst")));
         let pre = || unsafe { says.PreCopyItem(0, &i, &dir, PCWSTR::null()) }.unwrap();
@@ -1180,4 +1180,33 @@ fn who_has_the_old_version_open_is_asked_and_not_who_has_the_new_one() {
         assert!(SAID.take().starts_with("Položku „a.txt“ se nepodařilo přesunout do koše."));
         assert_eq!((d.r("a.txt"), d.r("bin/a.txt")), ("nová".into(), "stará".into()));
     }
+}
+
+/// Each file of a copy asks whether the engine took it before: that must not cost more with every file.
+/// (Counted in the thread's own cycles, the best of many, so a busy machine changes nothing.)
+#[test]
+fn the_last_file_of_a_big_copy_costs_as_much_as_the_first() {
+    windows_core::link!("kernel32.dll" "system" fn QueryThreadCycleTime(thread: windows::Win32::Foundation::HANDLE, cycles: *mut u64) -> windows_core::BOOL);
+    let cycles = || {
+        let mut c = 0;
+        assert!(unsafe { QueryThreadCycleTime(windows::Win32::System::Threading::GetCurrentThread(), &mut c) }.as_bool());
+        c
+    };
+    let d = Dir::new("many");
+    let from = d.w("src/a.txt", "a");
+    std::fs::create_dir(d.p("dst")).unwrap();
+    let (i, dir) = (Items::default().get(&from).unwrap(), Items::default().get(&d.p("dst")).unwrap());
+    let one = |earlier: usize| {
+        let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), taken: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), stray: Default::default(), warns: false });
+        sink.events.borrow_mut().extend((0..earlier).map(|k| Event { src: d.p(&format!("src/{k}")), want: Some(d.p(&format!("dst/{k}"))), before: None, to: None, dir: false, hr: 0 }));
+        let says = sink.to_interface::<IFileOperationProgressSink>();
+        (0..20).map(|_| {
+            let was = cycles();
+            unsafe { says.PreCopyItem(0, &i, &dir, PCWSTR::null()) }.unwrap();
+            cycles() - was
+        }).min().unwrap()
+    };
+    let (first, last) = (one(0), one(50_000));
+    println!("cycles: {first} for the first file, {last} after 50000");
+    assert!(last < 20 * first, "{first}, after 50000 files {last}");
 }

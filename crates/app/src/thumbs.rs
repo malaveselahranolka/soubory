@@ -2,7 +2,6 @@
 //!
 //! Cloud placeholders only get what is already in the thumbnail cache, or an icon; their content
 //! is never read. Results come back as WM_APP_THUMB and are kept within a memory budget.
-use crate::fsys::wide;
 use crate::pool::Pool;
 use std::{
     cell::RefCell,
@@ -297,10 +296,10 @@ pub fn forget_dc(dc: usize) {
     S.with(|s| s.borrow_mut().bitmaps.retain(|k, _| k.0 != dc));
 }
 
-fn load(path: &std::path::Path, px: u32, placeholder: bool, icon: bool) -> Option<Img> {
+pub(crate) fn load(path: &std::path::Path, px: u32, placeholder: bool, icon: bool) -> Option<Img> {
     crate::pool::maybe_fake_stuck(path);
     unsafe {
-        let w = wide(&path.to_string_lossy());
+        let w = crate::fsys::wide_os(path);
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         let size = SIZE { cx: px as i32, cy: px as i32 };
         let thumb_flags = if placeholder { SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY } else { SIIGBF_THUMBNAILONLY };

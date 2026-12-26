@@ -9,11 +9,10 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{Error, Result},
     os::windows::{
-        ffi::{OsStrExt, OsStringExt},
         fs::{FileExt, OpenOptionsExt},
         io::AsRawHandle,
     },
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 use windows::Win32::{
@@ -124,7 +123,7 @@ pub fn open_sharing(p: &Path, share: FILE_SHARE_MODE) -> std::result::Result<Ope
     }
     #[cfg(debug_assertions)]
     fsys::maybe_fake_hang(p);
-    let p = exact(p);
+    let p = fsys::exact(p);
     // The folder's list says what the file is without opening it, which alone could fetch it.
     refuse(listed_attrs(&p)?)?;
     let file = std::fs::OpenOptions::new().read(true).share_mode(share.0).custom_flags((FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OPEN_NO_RECALL).0).open(&p)?;
@@ -183,17 +182,6 @@ fn listed_attrs(p: &Path) -> Result<u32> {
         let _ = FindClose(h.map_err(|e| Error::from_raw_os_error(e.code().0 & 0xFFFF))?);
     }
     Ok(overlay::attrs(&d))
-}
-
-/// The path as Windows takes it word for word: otherwise "a.txt." opens a.txt and "con" the console.
-pub(crate) fn exact(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    if s.starts_with(r"\\?\") {
-        return p.to_path_buf();
-    }
-    let (head, skip) = if s.starts_with(r"\\") { (r"\\?\UNC\", 2) } else { (r"\\?\", 0) };
-    let w: Vec<u16> = head.encode_utf16().chain(p.as_os_str().encode_wide().skip(skip)).collect();
-    std::ffi::OsString::from_wide(&w).into()
 }
 
 const PIECE: u64 = 64 << 10;
@@ -283,7 +271,7 @@ fn fill(f: &File, buf: &mut [u8], off: u64) -> Result<usize> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::{cell::Cell, fs, io::Write};
+    use std::{cell::Cell, fs, io::Write, path::PathBuf};
 
     thread_local! {
         /// Files have no number and no time of change, as on FAT (on this thread).
@@ -464,14 +452,14 @@ pub mod tests {
     fn a_file_is_known_by_its_number_and_opened_by_its_exact_name() {
         let d = Dir::new("name");
         let (a, b) = (d.file("a.txt", b"abc"), d.0.join("a.txt."));
-        fs::write(exact(&b), b"other").unwrap();
+        fs::write(fsys::exact(&b), b"other").unwrap();
         assert_eq!((open(&a).unwrap().facts.size, open(&b).unwrap().facts.size), (3, 5));
         assert_ne!(open(&a).unwrap().facts.id, open(&b).unwrap().facts.id);
         fs::hard_link(&a, d.0.join("c")).unwrap();
         let (one, two) = (open(&a).unwrap().facts, open(&d.0.join("c")).unwrap().facts);
         assert!(one == two && one.links == 2);
-        fs::remove_file(exact(&b)).unwrap();
-        assert_eq!(exact(Path::new(r"\\s\share\a")), Path::new(r"\\?\UNC\s\share\a"));
-        assert_eq!(exact(Path::new(r"\\?\C:\a")), Path::new(r"\\?\C:\a"));
+        fs::remove_file(fsys::exact(&b)).unwrap();
+        assert_eq!(fsys::exact(Path::new(r"\\s\share\a")), Path::new(r"\\?\UNC\s\share\a"));
+        assert_eq!(fsys::exact(Path::new(r"\\?\C:\a")), Path::new(r"\\?\C:\a"));
     }
 }

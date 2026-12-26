@@ -9,4 +9,4 @@ pub mod name;
 
 pub use create::{create_new_dir, create_new_file};
 pub use fold::{fold, fold_into};
-pub use name::{NameError, unique_name, validate_name};
+pub use name::{NameError, is_reserved, unique_name, validate_name};
