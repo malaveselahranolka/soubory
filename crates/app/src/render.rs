@@ -285,6 +285,10 @@ pub fn cli(args: &[String]) -> i32 {
     if let Some(hs) = arg(args, "--hover-side").and_then(|v| v.parse::<usize>().ok()) {
         app.hover = Hit::SideRow(hs);
     }
+    // The pointer on the sidebar's edge.
+    if args.iter().any(|a| a == "--hover-edge") {
+        app.hover = Hit::SideResize;
+    }
     if args.iter().any(|a| a == "--focus-search") {
         app.focus = Focus::Search;
         app.relayout();
