@@ -54,6 +54,7 @@ pub fn look() -> bool {
     if let (true, Ok(p)) = (cfg!(debug_assertions), std::env::var("FM_FAKE_CLOUD")) {
         dirs.push(("Dropbox".into(), p.into()));
     }
+    crate::cloudstate::learn(&dirs.iter().map(|d| d.1.clone()).collect::<Vec<_>>());
     let distribution = crate::defaultfm::children(WSL).iter().any(|k| value(&format!(r"{WSL}\{k}"), "DistributionName").is_some());
     // "0": taken out of Explorer's pane.
     let linux = (distribution && value(&format!(r"Software\Classes\CLSID\{LINUX}"), PINNED).as_deref() != Some("0"))

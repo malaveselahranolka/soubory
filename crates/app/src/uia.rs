@@ -1130,6 +1130,10 @@ fn describe(app: &App, e: &crate::fsys::Entry) -> String {
     if !date.is_empty() {
         parts.push(format!("{} {date}", crate::columns::title(&app.tab().loc, fsys::SortKey::Modified).to_lowercase()));
     }
+    let cloud = crate::cloudstate::text(&e.path_in(&app.tab().dir()), e);
+    if !cloud.is_empty() {
+        parts.push(cloud);
+    }
     if let Some(c) = &app.tab().compare {
         parts.push(crate::compare::mark(app.tab(), e).spoken(c.side));
     }

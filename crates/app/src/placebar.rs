@@ -54,7 +54,7 @@ fn acts(app: &App) -> Vec<(Act, &'static str)> {
         Loc::Shell { id, .. } if app.pick.is_none() && crate::shellns::is_recycle_bin(id) => {
             vec![(Act::Restore, if app.tab().sel.count() > 0 { "Obnovit vybrané" } else { "Obnovit vše" }), (Act::EmptyBin, "Vysypat koš")]
         }
-        Loc::Shell { id, .. } if app.pick.is_none() && crate::shellns::archive_of(id).is_some() => vec![(Act::Unpack, "Rozbalit vše")],
+        Loc::Shell { id, .. } if app.pick.is_none() && app.tab().error.is_none() && crate::shellns::archive_of(id).is_some() => vec![(Act::Unpack, "Rozbalit vše")],
         _ => Vec::new(),
     }
 }
@@ -147,7 +147,7 @@ pub fn click(app: &mut App, k: usize) {
     match a {
         Act::Restore => restore(app),
         Act::EmptyBin => empty_bin(app),
-        Act::Unpack => unpack(app),
+        Act::Unpack => unpack(app, crate::archive::unpack),
         Act::Admin => {
             if let Some((p, _)) = error(app) {
                 open_elevated(app, &p);
@@ -166,12 +166,12 @@ pub fn click(app: &mut App, k: usize) {
     }
 }
 
-/// Unpacks the archive on show.
-pub fn unpack(app: &mut App) {
+/// Unpacks the archive on show, `how` beside itself or elsewhere.
+pub fn unpack(app: &mut App, how: fn(&mut App, std::path::PathBuf)) {
     if let Loc::Shell { id, .. } = &app.tab().loc
         && let Some(zip) = crate::shellns::archive_of(id)
     {
-        crate::archive::unpack(app, zip);
+        how(app, zip);
     }
 }
 

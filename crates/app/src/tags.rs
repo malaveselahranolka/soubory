@@ -31,8 +31,8 @@ fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
 }
 
 pub fn dir() -> PathBuf {
-    // Unit tests keep away from the user's tags.
-    if cfg!(test) { std::env::temp_dir().join("fm-test-tags") } else { crate::prefs::data_dir() }
+    // Unit tests keep away from the user's tags, and from those of a test run of another build.
+    if cfg!(test) { std::env::current_exe().unwrap().with_file_name("fm-test-tags") } else { crate::prefs::data_dir() }
 }
 
 fn key(p: &Path) -> String {

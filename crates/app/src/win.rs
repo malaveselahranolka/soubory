@@ -1631,8 +1631,8 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 }
                 log += &format!("{step}\n{}", crate::shell::menudev::log());
             }
-        } else if cfg!(debug_assertions) && (step.starts_with("menu:") || step.starts_with("bgmenu:")) {
-            // The context menu of the selection, of the folder: MS on screen, then written out.
+        } else if cfg!(debug_assertions) && (step.starts_with("menu:") || step.starts_with("bgmenu:") || step.starts_with("moremenu:")) {
+            // The context menu of the selection, of the folder, the ⋯ menu: MS on screen, then written out.
             #[cfg(debug_assertions)]
             {
                 let (kind, rest) = step.split_once(':').unwrap_or_default();
@@ -1642,7 +1642,11 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                     pt.y = unsafe { GetSystemMetrics(SM_CYSCREEN) } - 300;
                 }
                 let t = std::time::Instant::now();
-                if kind == "menu" { crate::shell::item_menu(app, pt) } else { crate::shell::background_menu(app, pt) }
+                match kind {
+                    "menu" => crate::shell::item_menu(app, pt),
+                    "moremenu" => crate::shell::more_menu(app),
+                    _ => crate::shell::background_menu(app, pt),
+                }
                 log += &format!("{step} {} ms\n{}", t.elapsed().as_millis(), crate::shell::menudev::log());
             }
         } else if let Some(spec) = step.strip_prefix("batch:") {

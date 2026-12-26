@@ -1133,11 +1133,8 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                     }
                     crate::overlay::draw(app, c, &path, &e, ir, dim);
                     let mut nr = Rect::new(cell.x + 28.0, r.y, cell.w - 36.0, r.h);
-                    let status = cloud_glyph(&e);
-                    if let Some(gl) = status {
-                        c.icon(gl, crate::phosphor::Weight::Bold, nr.right(18.0), 12.0, if selected { look.ink } else { t.ink3 });
-                        nr = nr.cut_right(22.0);
-                    }
+                    let cloud = crate::cloudstate::of(&path, &e);
+                    nr = nr.cut_right(crate::cloudstate::marks(c, t, nr, cloud, if selected { look.ink } else { t.ink3 }, on, on.map_or(t.card, |_| look.ground(t))));
                     let mask = crate::tags::mask(&app.tab().path_of(i));
                     if mask != 0 {
                         let bg = if selected {
@@ -1244,17 +1241,6 @@ fn group_header(app: &App, c: &mut Canvas, t: &Theme, r: Rect, g: usize, gr: &cr
     }
     c.icon(if gr.closed { g::RIGHT } else { g::DOWN }, crate::phosphor::Weight::Bold, fold, 10.0, t.ink3);
     c.hline(text.x, text.r(), r.b() - 1.0, t.edge);
-}
-
-pub fn cloud_glyph(e: &fsys::Entry) -> Option<crate::phosphor::Ico> {
-    use fm_fs::attrs::*;
-    if e.attrs & PINNED != 0 {
-        Some(g::PINNED)
-    } else if is_cloud_placeholder(e.attrs) {
-        Some(g::CLOUD)
-    } else {
-        None
-    }
 }
 
 pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {

@@ -26,12 +26,12 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Row height: Nízká, Běžná, Vysoká | Nastavení › Vzhled | ✅ |
 | Scroll bars that appear when needed, wheel glide, horizontal wheel | `scroll.rs` | ✅ (posted messages), 🔶 real touchpad |
 | Tooltips: buttons with their shortcut, cut names whole, kind, size and date of files | `tooltip.rs` | ✅ |
-| Marks over icons: links, and what TortoiseGit or a cloud drive says | `overlay.rs` | 🔶 (only Windows' own mark came up) |
+| Marks over icons: links, and what TortoiseGit or a cloud drive says. In the folders of OneDrive and other sync clients every item says how it stands, as in Explorer: only online, on this device, always kept there, waiting, synchronising, an error, a warning, left out, shared; as a mark beside the name (list, names, columns) or on the icon (icons, tiles, gallery), in words in the tooltip and for screen readers. Read on a thread without opening the file | `overlay.rs`, `cloudstate.rs` | 🔶 (only Windows' own mark came up; the states only pretended and from a store packed by a test, not on a real OneDrive) |
 | Small windows, down to 420 × 320: the toolbar folds into menus, the sidebar hides | `layout.rs` | ✅ |
 | Newest first where people come for the newest: Downloads (grouped by date), Screenshots, Camera Roll, game and screen recordings, the Recycle Bin (by deletion); the user's own choice for a folder or "Použít pro všechny složky" wins | `viewstore.rs` | ✅ (unit tests, harness in a window and in the picker) |
 | Full shell context menu (Open with, Send to, Compress to ZIP, Extract all, 7-Zip, Git…) | fm's own entries at once, `IContextMenu` on a thread of its own; items of several folders too | ✅ (harness: slow, crashing and several-folder menus) |
 | The Bin, archives and folders that did not open have a slim bar with what can be done there (empty, unpack, sign in, unlock, open as administrator) | `placebar.rs` | ✅ (captures), 🔶 the commands themselves |
-| ZIP and other archives opened as folders; pack, unpack, copy out and paste in | the shell's archive folder, `archive.rs` | ✅ (end to end; unpacking not exercised) |
+| ZIP and other archives opened as folders; pack, unpack, copy out and paste in. „Rozbalit do…“ asks for a folder and makes one named after the archive in it, never mixing into what is there; the same choice is offered when nothing can be written beside the archive. A damaged archive says so (one that is only locked or gone says that) instead of Windows' box and „Uživatel operaci zrušil“. | the shell's archive folder, `archive.rs` (`FM_FAKE_FOLDER` answers for the dialog in debug builds), `shellns::no_archive` | ✅ (unit tests; dialog and unpacking on a hidden desktop) |
 | Phones, cameras, network locations, disconnected drives | `devices.rs`, `shellns.rs` | 🔶 (no phone tried) |
 | Sharing (Sdílet…) | Windows' share dialog, `share.rs` | 🔶 |
 | Favourites pinned and ordered by dragging in the sidebar | `sidebar.rs` | 🔶 (pinning in the harness; reordering and saving not exercised) |
@@ -58,7 +58,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Network | shell namespace folder (empty while network discovery is off) | 🔶 |
 | Disk images (`.iso`) open as a drive | Windows API, `open.rs` | 🔶 |
 | Drive menu: rename, format, unlock, properties | Windows' own dialogs | 🔶 (never run on a real drive) |
-| Map / disconnect network drive | More menu → Windows' own dialogs | 🔶 |
+| Map / disconnect network drive, add a network location („Přidat síťové umístění…“) | More menu → Windows' own dialogs and wizard | 🔶 (the wizard opens; it was not gone through to a real server) |
 | Open folders, drives, This PC, Recycle Bin and Network instead of Explorer; Win+E; Explorer windows other apps start with `explorer.exe` | `fm --set-default` (HKCU, undo with `fm --restore-explorer`; the scripts `set-default-fm.ps1` / `restore-explorer.ps1` do the same) and the fm-dialogkit watcher; Control Panel stays Explorer's | ✅ sandbox |
 | "Show in folder" (browsers' downloads, Office, Start's "Open file location") selects the item in fm | fm windows join the shell's window list (IShellWindows) like Explorer's; scripts see them in `Shell.Application.Windows()` (LocationURL, Navigate, Quit) | ✅ (window already open; a cold start is the user's check) |
 | Explorer's command line: a folder, a file (opens its folder, selects it), `/select,`, `/root,`, `::{CLSID}`, `shell:Name`, `file:///`, `\\server` | `target.rs`; what fm cannot show goes to Explorer | ✅ (unit tests, end-to-end runs) |
@@ -117,6 +117,9 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Filter the current folder as you type | 🔶 (search scoped to the folder) |
 | Welcome note at the very first start; folders pinned in Explorer are taken over once | ✅ (empty profile) |
 | Command palette (Ctrl+K): every command (also by its other name: "obnovit" finds Aktualizovat) plus every sidebar place, diacritics-insensitive | 🔶 (filtering tested and captured; running uses the menu handlers) |
+| ⋯ menu: Vyjmout, Kopírovat, Vložit, Přejmenovat, Přesunout do koše and Aktualizovat for who does not know the keys or the right button. Grey where the place or the selection does not allow it, asked of Windows in archives and phones (the menu waits 2 s for the answer at most). In the Bin, an archive and a phone the row says „Trvale odstranit…“. | `shell/menus.rs` `edits`, `shellns::allows`, `clip::takes_paste` | ✅ (unit tests; harness step `moremenu:`) |
+| F2 on what cannot be renamed says why: in an archive, on a virtual item, on several items at once in such a place | `win/edits.rs` `begin_rename`, `shellns::no_rename` | ✅ (unit test) |
+| „Zabalit do jiného formátu“: 7Z and TAR, by the library of Windows' own tar.exe, only where Windows has it. Names of any script, long paths, empty folders; progress by bytes with pause and cancel, all or nothing, never over an archive that is there. Links are left out and counted; files that are only in the cloud are asked about first, and so is a 7z that may not fit on the disk with the temporary files. Names ending in a dot or a space go in with their own contents. A 7z of photos, films and archives is made the quick way, those do not get smaller anyway. | `pack.rs`, `archive::pack_as` | ✅ (unit tests; both read back by Windows' archive folder; harness) |
 
 ## Keyboard
 Policy (2026-12): keys that already work in fm stay as they are, except Backspace, which goes Back as in Explorer. Every other standard Explorer key gets Explorer's meaning. A shortcut shown in a menu must work on a Czech keyboard: one named by a character (`/`, `[`, `+`) asks the layout which key types it (`keys.rs`), and AltGr (Ctrl+Alt) is never a shortcut.
@@ -147,7 +150,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | In Quick Look on a picture | R turns it right, Shift+R left, C crops it, Ctrl+Z undoes, Ctrl+Y and Ctrl+Shift+Z redo. In the crop the arrows move the frame by 1 px, Shift with an arrow moves its right or bottom edge, Ctrl adds ten times; Ctrl+A takes the whole picture, Shift while a corner is dragged keeps the ratio, Enter saves, Esc leaves only the crop |
 | In Quick Look on a video or a sound | K plays and pauses, as a click on the picture; Shift+← and → jump 5 s; Shift+↑ and ↓ change the volume by 5 %, and so does the wheel over the speaker or the volume; M mutes. Tab goes to the controls, there Space presses and the arrows move a slider |
 | Ctrl+K; Ctrl+, | Command palette; settings |
-| Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Ctrl+C, X, V, A; Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
+| Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Ctrl+C, X, V, A; Ctrl+Insert, Shift+Insert (copy, paste); Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
 | Ctrl+Shift+E | The folder tree in the sidebar opens the way to the open folder; a tree or a sidebar that is off is switched on, and a place that is not in it is said. A hidden folder on the way ends it at the folder above |
 | ← →; number pad + − * in the folder tree | Open and close, step in and out; open, close, open everything inside (300 folders at most, then it says so) |
 

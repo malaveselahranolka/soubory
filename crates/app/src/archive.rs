@@ -2,6 +2,7 @@
 //! passwords, the mark of files from the internet, and no way out of the target folder for names
 //! like `..\x` (the shell does not even list those).
 use crate::app::{App, Loc};
+use crate::pack::{Format, Packed};
 use crate::progress::Plan;
 use crate::shell::ops::{Fact, Report};
 use crate::shellns::{self, ShellId};
@@ -19,20 +20,34 @@ use windows::Win32::{
 };
 use windows::core::PCWSTR;
 
-type Outcome = Result<Option<PathBuf>, String>;
+pub(crate) type Outcome<E = String> = Result<Option<PathBuf>, E>;
+
+/// Why nothing was unpacked.
+#[derive(Debug)]
+pub(crate) enum Bad {
+    Said(String),
+    /// No folder can be made where the archive is to go: another place may do.
+    Here(String),
+}
+
+impl From<String> for Bad {
+    fn from(s: String) -> Bad {
+        Bad::Said(s)
+    }
+}
 
 /// Runs `work` on a thread that serves OLE, then `done` in this window. What it made is one step
 /// for undo. `plan`: what it reads, so that a later deletion of that waits.
-fn run(app: &App, what: &str, plan: Plan, work: impl FnOnce(HWND) -> Outcome + Send + 'static, done: impl FnOnce(&mut App, Outcome) + Send + 'static) {
+fn run<T: AsRef<Path> + Send + 'static, E: Send + 'static>(app: &mut App, what: &str, plan: Plan, work: impl FnOnce(HWND) -> Result<Option<T>, E> + Send + 'static, done: impl FnOnce(&mut App, Result<Option<T>, E>) + Send + 'static) {
     let said = Arc::new(Mutex::new(None));
     let out = said.clone();
-    crate::undo::run_plan(app.hwnd, what.into(), plan, move |owner| {
+    crate::undo::run_here(app, what.into(), plan, move |owner| {
         let ole = unsafe { OleInitialize(None) }.is_ok();
         let r = work(owner);
         if ole {
             unsafe { OleUninitialize() };
         }
-        let facts = r.iter().flatten().map(|p| Fact::Created(p.clone())).collect();
+        let facts = r.iter().flatten().map(|p| Fact::Created(p.as_ref().to_path_buf())).collect();
         *out.lock().unwrap() = Some(r);
         Report { facts, ..Default::default() }
     }, Box::new(move |app, _| {
@@ -82,6 +97,11 @@ pub(crate) fn twins(paths: &[PathBuf]) -> Option<String> {
 
 /// Packs the selection into a new ZIP (`pack_dir`); its rename starts when it is done.
 pub fn pack(app: &mut App) {
+    pack_as(app, None);
+}
+
+/// `format`: other than ZIP, by fm itself.
+pub fn pack_as(app: &mut App, format: Option<Format>) {
     if app.refuses() {
         return;
     }
@@ -101,22 +121,30 @@ pub fn pack(app: &mut App) {
         [p] => stem(p),
         _ => dir.file_name().map_or_else(|| "Archiv".into(), |n| n.to_string_lossy().into_owned()),
     };
-    app.note("Balí se do ZIP…");
+    let ext = format.map_or("ZIP".into(), |f| f.ext().to_uppercase());
+    app.note(&format!("Balí se do {ext}…"));
     let from = app.tab().loc.clone();
     let plan = Plan { sources: paths.clone(), target: Some(dir.clone()), ..Default::default() };
     run(
         app,
-        "zabalení do ZIP",
+        &format!("zabalení do {ext}"),
         plan,
-        move |owner| pack_into(owner, &dir, &name, &paths),
+        move |owner| match format {
+            None => pack_into(owner, &dir, &name, &paths).map(|p| p.map(|path| Packed { path, links: 0 })),
+            Some(f) => crate::pack::pack(owner, &dir, &name, f, &paths),
+        },
         move |app, r| {
             app.pass_note();
             match r {
-                Ok(Some(zip)) => {
+                Ok(Some(Packed { path: zip, links })) => {
+                    let left = if links > 0 { format!("Vynechány jsou odkazy jinam ({links}).") } else { String::new() };
                     if app.tab().loc == from && from.folder().is_some() && !app.busy() {
                         crate::shell::show(app, vec![zip], true);
+                        if links > 0 {
+                            app.note(&left);
+                        }
                     } else {
-                        app.note(&format!("Vytvořen archiv {}", zip.display()));
+                        app.note(&format!("Vytvořen archiv {}{}{left}", zip.display(), if links > 0 { ". " } else { "" }));
                     }
                 }
                 Ok(None) => {}
@@ -258,14 +286,57 @@ fn pump(ms: u32) {
 
 /// Unpacks `zip` into a new folder next to it, named after it; the folder is shown then.
 pub fn unpack(app: &mut App, zip: PathBuf) {
+    if let Some(dir) = zip.parent().map(Path::to_path_buf) {
+        unpack_in(app, zip, dir);
+    }
+}
+
+/// "Rozbalit do…": the new folder is made in one the user chooses.
+pub fn unpack_to(app: &mut App, zip: PathBuf) {
+    if let Some(dir) = choose_folder(app, &format!("Kam rozbalit „{}“", crate::shell::ops::name(&zip)), zip.parent()) {
+        unpack_in(app, zip, dir);
+    }
+}
+
+/// Windows' dialog for a folder on a disk or a server; opens at `at`.
+fn choose_folder(app: &App, title: &str, at: Option<&Path>) -> Option<PathBuf> {
+    // No dialog of Windows' own opens in tests and scripts.
+    #[cfg(debug_assertions)]
+    if app.offscreen || std::env::var_os("FM_FAKE_FOLDER").is_some() {
+        return std::env::var_os("FM_FAKE_FOLDER").map(PathBuf::from);
+    }
+    let shown = || -> windows::core::Result<PathBuf> {
+        unsafe {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)?;
+            d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+            d.SetTitle(&windows::core::HSTRING::from(title))?;
+            d.SetOkButtonLabel(windows::core::w!("Rozbalit"))?;
+            if let Some(at) = at.filter(|p| !crate::fsys::hung(p)) {
+                let w = crate::fsys::wide(&at.to_string_lossy());
+                if let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None) {
+                    let _ = d.SetFolder(&i);
+                }
+            }
+            d.Show(Some(app.hwnd))?;
+            let s = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let p = PathBuf::from(s.to_string().unwrap_or_default());
+            windows::Win32::System::Com::CoTaskMemFree(Some(s.0 as *const _));
+            Ok(p)
+        }
+    };
+    shown().ok().filter(|p| p.is_absolute())
+}
+
+fn unpack_in(app: &mut App, zip: PathBuf, dir: PathBuf) {
     let from = app.tab().loc.clone();
     app.note("Rozbaluje se…");
-    let plan = Plan { sources: vec![zip.clone()], ..Default::default() };
+    let plan = Plan { sources: vec![zip.clone()], target: Some(dir.clone()), kind: None, ..Default::default() };
+    let again = zip.clone();
     run(
         app,
         "rozbalení archivu",
         plan,
-        move |owner| unpack_beside(owner, &zip, true),
+        move |owner| unpack_into(owner, &zip, &dir, true),
         move |app, r| {
             app.pass_note();
             match r {
@@ -282,7 +353,13 @@ pub fn unpack(app: &mut App, zip: PathBuf) {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => app.fail(&e),
+                Err(Bad::Said(e)) => app.fail(&e),
+                Err(Bad::Here(e)) => {
+                    if !app.offscreen && crate::win::confirm(app, &format!("{e}\n\nChcete vybrat jinou složku?")) {
+                        return unpack_to(app, again);
+                    }
+                    app.fail(&e);
+                }
             }
             app.invalidate();
         },
@@ -290,15 +367,14 @@ pub fn unpack(app: &mut App, zip: PathBuf) {
 }
 
 /// The new folder, or None when the user stopped it before anything came out.
-fn unpack_beside(owner: HWND, zip: &Path, ui: bool) -> Outcome {
+pub(crate) fn unpack_into(owner: HWND, zip: &Path, dir: &Path, ui: bool) -> Outcome<Bad> {
     const BAD: &str = "Archiv nelze otevřít. Může být poškozený.";
-    let id = ShellId::parse(&zip.to_string_lossy()).filter(shellns::is_folder).ok_or(BAD)?;
+    let id = ShellId::parse(&zip.to_string_lossy()).filter(shellns::is_folder).ok_or_else(|| BAD.to_string())?;
     let items: Vec<ShellId> = shellns::list(owner, &id, true)?.into_iter().filter_map(|e| e.shell).collect();
     if items.is_empty() {
-        return Err("V archivu nejsou žádné soubory.".into());
+        return Err("V archivu nejsou žádné soubory.".to_string().into());
     }
-    let dir = zip.parent().ok_or(BAD)?;
-    let out = fm_fs::create_new_dir(dir, &stem(zip)).map_err(|e| format!("Sem nelze rozbalovat: {}.", crate::app::io_reason(&e)))?;
+    let out = fm_fs::create_new_dir(dir, &stem(zip)).map_err(|e| Bad::Here(format!("Do složky „{}“ nelze rozbalovat: {}.", crate::shell::ops::name(dir), crate::app::io_reason(&e))))?;
     let run = || -> windows::core::Result<()> {
         unsafe {
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
@@ -320,7 +396,7 @@ fn unpack_beside(owner: HWND, zip: &Path, ui: bool) -> Outcome {
                 crate::prefs::log(&format!("unpacking failed: {e}"));
                 Ok(None)
             }
-            Err(e) => Err(e.message()),
+            Err(e) => Err(e.message().into()),
             Ok(()) => Ok(None),
         };
     }
@@ -389,7 +465,7 @@ mod tests {
                 let second = pack_into(none, &d, "balík", &[d.join("Příliš žluťoučký")]).unwrap().unwrap();
                 assert_eq!(second, d.join("balík (2).zip"), "never over an existing one");
                 std::fs::create_dir(d.join("balík")).unwrap();
-                let out = unpack_beside(none, &zip, false).unwrap().unwrap();
+                let out = unpack_into(none, &zip, &d, false).unwrap().unwrap();
                 assert_ne!(out, d.join("balík"));
                 assert_eq!(std::fs::read(out.join(r"Příliš žluťoučký\uvnitř\kůň.txt")).unwrap(), b"ahoj");
                 assert_eq!(std::fs::read_dir(d.join("balík")).unwrap().count(), 0);
@@ -398,8 +474,8 @@ mod tests {
                     pack_into(HWND::default(), &d, n, &[d.join("Příliš žluťoučký")]).unwrap().is_some()
                 })).collect();
                 assert!(both.into_iter().all(|t| t.join().unwrap()), "two at once");
-                let r = unpack_beside(none, &d.join(r"venku\zlý.zip"), false);
-                assert!(r.is_err());
+                let r = unpack_into(none, &d.join(r"venku\zlý.zip"), &d, false);
+                assert!(matches!(r, Err(Bad::Said(_))));
                 assert!(!d.join(r"venku\ven.txt").exists() && !d.join("ven.txt").exists());
             }
         })

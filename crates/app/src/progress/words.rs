@@ -92,7 +92,7 @@ impl State {
 
     pub(super) fn detail(&self) -> String {
         let done = || {
-            if self.own.is_some() {
+            if self.own.is_some() && self.bytes.1 == 0 {
                 format!("{} z{NB}{}", self.items.0, self.items.1)
             } else if self.by_items() { part_of(self.items.0, self.items.1) } else { format!("{} z{NB}{}", size(self.bytes.0), size(self.bytes.1)) }
         };

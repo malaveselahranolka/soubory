@@ -183,9 +183,10 @@ fn content(app: &mut App) {
     app.invalidate();
 }
 
-/// What acts on the list's selection must not do so from another part.
-fn for_the_list(vk: VIRTUAL_KEY) -> bool {
-    matches!(vk, VK_DELETE | VK_INSERT | VK_F2 | VK_PRIOR | VK_NEXT | VK_RETURN | VK_SPACE | VK_DOWN)
+/// What acts on the list's selection must not do so from another part. (`with` Ctrl or Shift, Insert
+/// stands for Ctrl+C and Ctrl+V, which work everywhere.)
+fn for_the_list(vk: VIRTUAL_KEY, with: bool) -> bool {
+    vk == VK_INSERT && !with || matches!(vk, VK_DELETE | VK_F2 | VK_PRIOR | VK_NEXT | VK_RETURN | VK_SPACE | VK_DOWN)
 }
 
 /// A key while no sheet is open. True: taken here.
@@ -202,7 +203,7 @@ pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
         if vk == VK_ESCAPE || !matches!(h, Hit::Preview(_)) || !app.pane.returns() {
             content(app);
         }
-        return steps || vk == VK_ESCAPE || for_the_list(vk);
+        return steps || vk == VK_ESCAPE || for_the_list(vk, ctrl || shift);
     };
     if !ctrl && !alt && crate::tree::keys(app, h, vk) {
         return true;
@@ -260,7 +261,7 @@ pub fn key(app: &mut App, vk: VIRTUAL_KEY, ctrl: bool, shift: bool, alt: bool) -
             content(app);
             true
         }
-        vk if for_the_list(vk) => true,
+        vk if for_the_list(vk, ctrl || shift) => true,
         // Shortcuts work everywhere; letters look for a name in the list again.
         _ => {
             if (VK_0.0..=VK_Z.0).contains(&vk.0) && !ctrl && !alt {
@@ -352,6 +353,8 @@ mod tests {
             assert!(key(&mut app, vk, false, false, false) && app.focus == Focus::Bar(play), "{vk:?}");
         }
         assert!(!key(&mut app, VK_ADD, true, false, false), "Ctrl+plus is the list's");
+        assert!(key(&mut app, VK_INSERT, false, false, false));
+        assert!(!key(&mut app, VK_INSERT, true, false, false) && !key(&mut app, VK_INSERT, false, true, false), "as Ctrl+C and Ctrl+V");
         app.mouse_down(p.cx(), p.cy(), false, false);
         app.mouse_up(p.cx(), p.cy(), false, false);
         assert_eq!(app.focus, Focus::Bar(play), "a click never moves the keyboard");
@@ -378,6 +381,7 @@ mod tests {
             assert!(!key(&mut app, vk, false, false, false), "{vk:?}: the next one is the list's");
         }
         (app.pane.content, app.focus) = (crate::preview::Content::Loading, play);
+        assert!(!key(&mut app, VK_INSERT, true, false, false) && app.focus == play);
         assert!(!key(&mut app, VK_F5, false, false, false) && app.focus == play, "shortcuts work everywhere");
         assert!(key(&mut app, VK_ESCAPE, false, false, false) && app.focus == Focus::Content);
     }

@@ -297,7 +297,7 @@ const OWN_FOLDER: &[&str] = &[
 
 /// The rows of the item menu that change the items or make files beside them: not offered where
 /// they are only shown (Loc::only_shows). Whoever adds such a row adds it here.
-const CHANGES: [u32; 6] = [C_CUT, C_PANE_MOVE, C_RENAME, C_DELETE, C_UNPACK, C_PACK];
+const CHANGES: [u32; 7] = [C_CUT, C_PANE_MOVE, C_RENAME, C_DELETE, C_UNPACK, C_UNPACK_TO, C_PACK];
 
 /// Right-click on items: fm's own entries at once, then what the shell and its extensions add.
 pub fn item_menu(app: &mut App, pt: POINT) {
@@ -431,8 +431,14 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             }
             if zips {
                 append(m, C_UNPACK, "Rozbalit vše", false, true);
+                append(m, C_UNPACK_TO, "Rozbalit do…", false, true);
             }
             append(m, C_PACK, "Zabalit do ZIP", false, true);
+            if crate::pack::can() && !t.loc.only_shows() {
+                let sub = submenu(m, "Zabalit do jiného formátu");
+                append(sub, C_PACK_7Z, "7Z (menší soubor)", false, true);
+                append(sub, C_PACK_TAR, "TAR (bez komprese)", false, true);
+            }
             if crate::share::can(app) {
                 append(m, C_SHARE, "Sdílet…", false, true);
             }
@@ -474,7 +480,10 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_RESTORE => crate::placebar::restore(app),
             C_BROWSE => crate::open::browse(app, paths[0].clone()),
             C_UNPACK => crate::archive::unpack(app, paths[0].clone()),
+            C_UNPACK_TO => crate::archive::unpack_to(app, paths[0].clone()),
             C_PACK => crate::archive::pack(app),
+            C_PACK_7Z => crate::archive::pack_as(app, Some(crate::pack::Format::SevenZip)),
+            C_PACK_TAR => crate::archive::pack_as(app, Some(crate::pack::Format::Tar)),
             C_TURN_RIGHT..=C_TO_PNG | C_CROP | C_MERGE | C_TO_PDF => crate::actions::command(app, cmd),
             C_SHARE => crate::share::share(app),
             C_QUICKLOOK => crate::quicklook::toggle(app),
@@ -622,6 +631,7 @@ pub fn background_menu(app: &mut App, pt: POINT) {
                 append(m, C_EMPTY_BIN, "Vysypat koš…", false, app.pick.is_none());
             } else if app.pick.is_none() && crate::shellns::archive_of(id).is_some() {
                 append(m, C_UNPACK, "Rozbalit vše", false, true);
+                append(m, C_UNPACK_TO, "Rozbalit do…", false, true);
             }
         }
         sep(m);
@@ -804,6 +814,26 @@ pub fn more_menu(app: &mut App) {
     more_menu_at(app, pt);
 }
 
+/// Whether the selection can be cut, copied, renamed and deleted here.
+fn edits(app: &App) -> [bool; 4] {
+    let t = app.tab();
+    let n = t.sel.indices().iter().filter(|&&i| !t.bin_row(i)).count();
+    if n == 0 {
+        return [false; 4];
+    }
+    if matches!(t.loc, Loc::Shell { .. }) {
+        let [cut, copy, rename, delete] = crate::shellns::allows(app);
+        return [cut, copy, rename && n == 1, delete];
+    }
+    if crate::shellns::selected_files(app).is_some() {
+        let ours = !t.loc.only_shows();
+        return [ours, true, ours, ours];
+    }
+    // The label of a drive, the name of a phone. Nobody is asked: F2 says when it cannot be.
+    let named = n == 1 && t.loc == Loc::Computer && t.sel.first().is_some_and(|i| t.entries[i].shell.is_some() || t.entries[i].full.as_deref().is_some_and(crate::shellns::near));
+    [false, false, named, false]
+}
+
 pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
@@ -818,6 +848,17 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         append(m, crate::viewmenu::C_NEW_ITEM, "Nový soubor…", false, in_folder);
         append(m, C_NEW_TAB, "Nová karta\tCtrl+T", false, true);
         append(m, C_NEW_WINDOW, "Nové okno\tCtrl+N", false, app.pick.is_none());
+        sep(m);
+        let [cut, copy, rename, delete] = edits(app);
+        append(m, C_CUT, "Vyjmout\tCtrl+X", false, cut);
+        append(m, C_COPY, "Kopírovat\tCtrl+C", false, copy);
+        append(m, C_PASTE, paste_label(), false, takes_paste(app) && can_paste());
+        append(m, C_RENAME, "Přejmenovat\tF2", false, rename);
+        let t = app.tab();
+        // What is in the Bin, an archive or a phone goes for good, after Windows' own question.
+        let gone = matches!(&t.loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id) || t.sel.indices().iter().any(|&i| t.entries[i].full.is_none()));
+        // On the shelf the key is not for files.
+        append(m, C_DELETE, if t.loc == Loc::Shelf { "Přesunout do koše" } else if gone { "Trvale odstranit…\tDelete" } else { "Přesunout do koše\tDelete" }, false, delete);
         sep(m);
         crate::viewmenu::view_items(app, m);
         crate::viewmenu::selection_items(app, m);
@@ -867,6 +908,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         if app.tab().loc.dir_shown().is_some_and(|p| crate::dups::offered(app, p)) {
             append(m, C_DUPS, "Najít duplicity", matches!(app.tab().loc, Loc::Duplicates(_)), true);
         }
+        append(m, C_REFRESH, "Aktualizovat\tF5", false, true);
         append(m, crate::viewmenu::C_UP, "Nahoru\tAlt+↑", false, app.can_up());
         append(m, C_GOTO, "Přejít na složku…\tCtrl+L", false, true);
         append(m, C_TERMINAL, "Otevřít v Terminálu", false, in_folder);
@@ -881,6 +923,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         sep(m);
         append(m, C_MAP_DRIVE, "Připojit síťovou jednotku…", false, true);
         append(m, C_UNMAP_DRIVE, "Odpojit síťovou jednotku…", false, true);
+        append(m, C_ADD_PLACE, "Přidat síťové umístění…", false, true);
         sep(m);
         append(m, C_SETTINGS, "Nastavení\tCtrl+,", false, app.pick.is_none());
         let cmd = track(app, m, pt);
@@ -907,6 +950,17 @@ pub fn run_command(app: &mut App, cmd: u32) {
     own_command(app, cmd);
 }
 
+/// Explorer's „Přidat síťové umístění“: Windows' wizard in a process of its own. The place it makes
+/// is a shortcut in a folder that devices.rs watches, so it shows up in Tento počítač by itself.
+fn add_network_place(app: &App) {
+    // As in `open_path`: a test run starts no program on the user's desktop.
+    if cfg!(test) || cfg!(debug_assertions) && std::env::var_os("FM_FAKE_OPEN").is_some() {
+        return crate::prefs::log("wizard: network place");
+    }
+    let sys = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+    crate::commands::start(app.hwnd, &sys.join("rundll32.exe").to_string_lossy(), "shwebsvc.dll,AddNetPlaceRunDll", Some(&sys), false);
+}
+
 pub(super) fn own_command(app: &mut App, cmd: u32) {
     match cmd {
         C_NEW_FOLDER => new_folder(app),
@@ -916,13 +970,19 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_REVEAL => reveal(app),
         C_PACK => crate::archive::pack(app),
         C_TURN_RIGHT..=C_TO_PNG | C_CROP | C_MERGE | C_TO_PDF => crate::actions::command(app, cmd),
-        C_UNPACK => crate::placebar::unpack(app),
+        C_UNPACK => crate::placebar::unpack(app, crate::archive::unpack),
+        C_UNPACK_TO => crate::placebar::unpack(app, crate::archive::unpack_to),
         C_NEW_TAB => {
             let loc = app.tab().loc.clone();
             app.new_tab(loc);
         }
         C_NEW_WINDOW => crate::win::new_window(app),
         C_PASTE => paste(app),
+        C_CUT => verb_on_selection(app, "cut"),
+        C_COPY => verb_on_selection(app, "copy"),
+        C_RENAME => crate::win::begin_rename(app),
+        C_DELETE if app.tab().loc == Loc::Shelf => crate::shelf::recycle_selection(app),
+        C_DELETE => delete(app, false),
         C_TERMINAL => open_terminal(app),
         C_EXPLORER => crate::win::open_in_explorer(app),
         C_USAGE => crate::usage::toggle(app),
@@ -959,6 +1019,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_UNMAP_DRIVE => unsafe {
             let _ = windows::Win32::NetworkManagement::WNet::WNetDisconnectDialog(Some(app.hwnd), windows::Win32::NetworkManagement::WNet::RESOURCETYPE_DISK.0);
         },
+        C_ADD_PLACE => add_network_place(app),
         C_REFRESH => {
             // As the key F5.
             app.ask_again();

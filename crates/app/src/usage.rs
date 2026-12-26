@@ -1869,6 +1869,7 @@ mod tests {
 
     #[test]
     fn a_walked_folder_is_what_std_counts_and_no_junction_is_followed() {
+        let _alone = REMEMBERED.lock().unwrap_or_else(|e| e.into_inner());
         let (d, other) = (Dir::new("walk"), Dir::new("walk-other"));
         other.file("daleko.bin", 900_000);
         d.file(r"a\x.bin", 5000).file(r"a\deep\er\y.bin", 7000).file(r"node_modules\m\z.js", 20_000).file("b.txt", 3000).file("empty.txt", 0);

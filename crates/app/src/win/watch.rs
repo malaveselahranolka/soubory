@@ -240,6 +240,8 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
             }
             changed();
             if unsafe { FindNextChangeNotification(ch) }.is_err() {
+                // It went meanwhile, and what was told may have been listed before that.
+                changed();
                 break (false, false);
             }
         };
@@ -561,6 +563,31 @@ mod tests {
         a.wait();
         assert!(a.up());
         assert!(!a.up());
+    }
+
+    /// The folder goes before the watch looks further: the change that was told may have been listed already.
+    #[test]
+    fn a_folder_that_goes_right_after_a_change_is_told() {
+        let dir = std::env::temp_dir().join(format!("fm-watch-went-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ev = Arc::new(StopEvent(unsafe { CreateEventW(None, true, false, None) }.unwrap()));
+        let armed = Armed::default();
+        let t = std::thread::spawn({
+            let (ev, dir, armed) = (ev.clone(), dir.clone(), armed.clone());
+            move || {
+                watch(&ev, &dir, &armed, false, &|| {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    let _ = tx.send(());
+                })
+            }
+        });
+        armed.wait();
+        std::fs::write(dir.join("a"), "x").unwrap();
+        rx.recv_timeout(Duration::from_secs(60)).expect("a new file");
+        rx.recv_timeout(Duration::from_secs(20)).expect("the folder went away");
+        unsafe { SetEvent(ev.0) }.unwrap();
+        t.join().unwrap();
     }
 
     /// Nothing that happens after the watch is up is missed, a deleted folder is watched again

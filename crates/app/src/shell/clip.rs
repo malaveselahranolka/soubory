@@ -93,19 +93,33 @@ pub fn paste(app: &mut App) {
     paste_into(app, None);
 }
 
-/// `place`: the folder whose menu was used, otherwise what the window shows.
-pub(super) fn paste_into(app: &mut App, place: Option<PathBuf>) {
-    if app.offscreen {
-        return;
-    }
-    // Outside a folder, the one selected folder is the place (Explorer's menu of a folder).
+/// Where Ctrl+V puts things: what the window shows or, outside a folder, the one selected folder
+/// (Explorer's menu of a folder).
+fn paste_place(app: &App) -> (Option<PathBuf>, Option<crate::shellns::ShellId>) {
     let t = app.tab();
     let one = || match &t.sel.indices()[..] {
         [i] if t.entries.get(*i).is_some_and(|e| e.is_dir && e.shell.is_none()) => Some(t.path_of(*i)),
         _ => None,
     };
-    let dir = place.or_else(|| t.loc.folder().map(Path::to_path_buf)).or_else(one);
     let shell = if let Loc::Shell { id, .. } = &t.loc { Some(id.clone()).filter(|id| !crate::shellns::is_recycle_bin(id)) } else { None };
+    (t.loc.folder().map(Path::to_path_buf).or_else(one), shell)
+}
+
+/// Text and pictures become files only in a folder.
+pub(super) fn takes_paste(app: &App) -> bool {
+    match paste_place(app) {
+        (Some(_), _) => true,
+        (None, shell) => shell.is_some() && !matches!(content(), Some(Content::Text | Content::Image)),
+    }
+}
+
+/// `place`: the folder whose menu was used, otherwise what the window shows.
+pub(super) fn paste_into(app: &mut App, place: Option<PathBuf>) {
+    if app.offscreen {
+        return;
+    }
+    let (here, shell) = paste_place(app);
+    let dir = place.or(here);
     if dir.is_none() && shell.is_none() {
         app.fail("Sem nelze vkládat. Otevřete složku.");
         return;

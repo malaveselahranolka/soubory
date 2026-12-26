@@ -273,14 +273,14 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             let e = app.tab().entries.get(i)?;
             let whole = match app.tab().view {
                 View::List => {
-                    let marks = if crate::paint::cloud_glyph(e).is_some() { 22.0 } else { 0.0 };
+                    let marks = crate::cloudstate::width(crate::cloudstate::of(&app.tab().path_of(i), e));
                     cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::paint::name_col_width(app) - 36.0 - marks - crate::boxes::indent(app))
                 }
                 // Two lines; a word may leave some of the first one empty.
                 View::Icons => cut(app, e.shown(app.prefs.show_ext), Font::Small, 1.7 * (crate::paint::tile_parts(app, i).1.w - 8.0)),
                 View::Tiles => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::paint::tiles_parts(app, i).1.w),
                 View::Columns => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0 - crate::boxes::indent(app)),
-                View::Names => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::names::name_rect(app, app.item_rect(i)).w),
+                View::Names => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::names::name_rect(app, app.item_rect(i)).w - crate::cloudstate::width(crate::cloudstate::known(&app.tab().path_of(i), e))),
                 View::Gallery => Some(e.shown(app.prefs.show_ext).to_string()),
             };
             // Why this copy, in whole also where its column has no room.
@@ -315,6 +315,10 @@ fn about(p: &std::path::Path, e: &Entry, name: Option<String>) -> String {
     v.extend(crate::media::tip(p, e));
     if e.is_placeholder() {
         v.push("Jen online, stáhne se při otevření".into());
+    }
+    let cloud = crate::cloudstate::text(p, e);
+    if !cloud.is_empty() && cloud != "K dispozici online" {
+        v.push(format!("Stav dostupnosti: {cloud}"));
     }
     // Attributes 0x800 and 0x4000: the only place that tells them.
     if e.attrs & 0x800 != 0 {

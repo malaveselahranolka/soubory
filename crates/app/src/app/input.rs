@@ -837,9 +837,9 @@ impl App {
                 self.deselect_folded();
                 self.invalidate();
             }
-            (VK_C, true, false, false) => crate::shell::verb_on_selection(self, "copy"),
+            (VK_C | VK_INSERT, true, false, false) => crate::shell::verb_on_selection(self, "copy"),
             (VK_X, true, false, false) => crate::shell::verb_on_selection(self, "cut"),
-            (VK_V, true, false, false) => crate::shell::paste(self),
+            (VK_V, true, false, false) | (VK_INSERT, false, true, false) => crate::shell::paste(self),
             (VK_C, true, true, false) => crate::shell::copy_path(self),
             (VK_Z, true, false, false) => crate::undo::undo(self),
             (VK_Y, true, false, false) | (VK_Z, true, true, false) => crate::undo::redo(self),

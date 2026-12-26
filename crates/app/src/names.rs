@@ -142,9 +142,10 @@ fn longest(app: &App) -> f32 {
     }
     let one = |&(n, i): &(usize, usize)| {
         let e = &t.entries[i];
-        let dots = crate::tags::mask(&e.path_in(&dir)).count_ones() as f32;
+        let path = e.path_in(&dir);
+        let dots = crate::tags::mask(&path).count_ones() as f32;
         let name = app.gfx().map_or(n as f32 * 7.0, |g| g.measure(e.shown(app.prefs.show_ext), Font::Body));
-        name + if dots > 0.0 { 14.0 + 6.0 * dots } else { 0.0 }
+        name + crate::cloudstate::room(&path, e) + if dots > 0.0 { 14.0 + 6.0 * dots } else { 0.0 }
     };
     by.iter().map(one).fold(0.0, f32::max)
 }
@@ -235,6 +236,9 @@ pub fn paint(app: &mut App, c: &mut Canvas, t: &Theme) {
         crate::paint::item_icon(app, c, t, i, &e, own, icon, look.glyph.filter(|_| selected), dim);
         crate::overlay::draw(app, c, &path, &e, icon, dim);
         let mut name = name_rect(app, r);
+        let on = look.glyph.filter(|_| selected);
+        let cloud = crate::cloudstate::of(&path, &e);
+        name = name.cut_right(crate::cloudstate::marks(c, t, name, cloud, if selected { look.ink } else { t.ink3 }, on, on.map_or(t.card, |_| ground)));
         let shown = e.shown(app.prefs.show_ext);
         let mask = crate::tags::mask(&path);
         if mask != 0 {

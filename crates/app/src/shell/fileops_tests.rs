@@ -1105,6 +1105,36 @@ fn undo_knows_the_disk_it_is_for() {
     DISKS.lock().unwrap().retain(|d| d.0 != e);
 }
 
+/// "Rozbalit do…" makes a folder of its own in the chosen one and mixes nothing into what is there;
+/// where none can be made, the reason is told and nothing comes out.
+#[test]
+fn an_archive_unpacks_into_a_chosen_folder() {
+    let mut b = Bench::new("unpackto");
+    b.w("in/kun.txt", "ahoj");
+    b.w("cil/a/kun.txt", "můj");
+    b.w("cil/x.txt", "x");
+    let zip = b.p("a.zip");
+    assert!(crate::helper::quiet(r"C:\Windows\System32\tar.exe").args(["-a", "-cf", "a.zip", "-C", "in", "kun.txt"]).current_dir(&b.root).status().unwrap().success());
+    let tree = |b: &Bench| b.tree_names("cil");
+    unsafe { std::env::set_var("FM_FAKE_FOLDER", b.p("cil")) };
+    crate::archive::unpack_to(&mut b.app, zip.clone());
+    assert_eq!(tree(&b), ["a", "a (2)", "x.txt"]);
+    assert_eq!((std::fs::read(b.p("cil/a (2)/kun.txt")).unwrap(), std::fs::read(b.p("cil/a/kun.txt")).unwrap()), (b"ahoj".to_vec(), "můj".into()));
+    assert_eq!(b.app.tab().loc, Loc::Folder(b.p("cil/a (2)")), "what came out is shown");
+    b.undo();
+    assert_eq!(tree(&b), ["a", "x.txt"]);
+    // Nobody may write there.
+    let cil = b.p("cil");
+    let icacls = |args: &[&str]| assert!(crate::helper::quiet("icacls").arg(&cil).args(args).output().unwrap().status.success());
+    icacls(&["/deny", "*S-1-1-0:(AD,WD)"]);
+    crate::archive::unpack_to(&mut b.app, zip);
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    unsafe { std::env::remove_var("FM_FAKE_FOLDER") };
+    let note = b.note();
+    assert!(note.starts_with("Do složky „cil“ nelze rozbalovat: "), "{note}");
+    assert_eq!(tree(&b), ["a", "x.txt"]);
+}
+
 const FILES: [&str; 2] = ["a.txt", "b.jpg"];
 
 fn doors_bench(tag: &str) -> (Bench, [Loc; 2]) {
@@ -1389,7 +1419,7 @@ fn door_item_menu() {
     let v = menus::own_verbs(true, false, true, true);
     assert_eq!((out(v), v.contains(&"rotate90"), v.contains(&"rotate270"), v.contains(&"link")), (6, true, true, false));
     let (mut b, places) = doors_bench("door-menu");
-    let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše"];
+    let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Zabalit do jiného formátu", "Rozbalit vše", "Rozbalit do…"];
     let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];
     b.w("one/c.zip", "");
     let other = b.p("sub");
@@ -1410,6 +1440,68 @@ fn door_item_menu() {
     // (Duplicates have a menu of their own, with a test beside it.)
     let (n, m, log) = menu(&mut b, places[1].clone());
     assert_eq!((n, m), (0, stays.len()), "{log}");
+}
+
+/// The ⋯ menu edits what is selected, and its rows are grey where they could do nothing.
+#[test]
+fn the_more_menu_edits_the_selection() {
+    let mut b = Bench::new("more");
+    b.w("a.txt", "a");
+    b.w("sub/in.txt", "in");
+    let grey = |b: &mut Bench| {
+        menudev::log();
+        more_menu_at(&mut b.app, POINT::default());
+        let log = menudev::log();
+        ["Vyjmout |", "Kopírovat |", "Přejmenovat |", "Přesunout do koše", "Aktualizovat |"].map(|s| log.lines().find(|l| l.starts_with(s)).unwrap().contains("šedá"))
+    };
+    b.app.reload(None);
+    assert_eq!(grey(&mut b), [true, true, true, true, false], "nothing is selected");
+    b.select(&["a.txt", "sub"]);
+    assert_eq!(grey(&mut b), [false; 5]);
+    // The rows do what the keys do.
+    b.app.prefs.ask_delete = false;
+    b.select(&["a.txt"]);
+    own_command(&mut b.app, C_DELETE);
+    assert_eq!(b.tree(), ["sub/", "sub/in.txt=in"]);
+    b.undo();
+    let (mut b, places) = doors_bench("more2");
+    for loc in places.into_iter().chain([Loc::Shelf, Loc::Recents]) {
+        b.shown_in(loc.clone());
+        b.pick(&["a.txt"]);
+        let shows = loc.only_shows();
+        assert_eq!(grey(&mut b), [shows, false, shows, shows, false], "{loc:?}");
+        assert!(!takes_paste(&b.app));
+        b.pick(&["sub"]);
+        assert!(takes_paste(&b.app), "into the selected folder");
+    }
+    // From the Bin a thing goes for good, though it has a path; from a library it goes there.
+    let bin = crate::shellns::ShellId::known(&windows::Win32::UI::Shell::FOLDERID_RecycleBinFolder).unwrap();
+    let other = crate::shellns::ShellId::parse(&b.root.to_string_lossy()).unwrap();
+    for (id, says) in [(bin, "Trvale odstranit…"), (other, "Přesunout do koše")] {
+        // (Rows of our own: the real Bin is not listed.)
+        super::picture_tests::listed(&mut b, Loc::Shell { id: id.clone(), name: "x".into() }, &["one/a.txt"]);
+        b.app.tab_mut().entries[0].shell = Some(id);
+        menudev::log();
+        more_menu_at(&mut b.app, POINT::default());
+        let log = menudev::log();
+        assert!(log.lines().any(|l| l.starts_with(says)), "{says}: {log}");
+    }
+    // A network location, a drive: what they are called is asked of nobody, their server may be off.
+    b.shown_in(Loc::Computer);
+    let mut e = b.app.tab().entries[0].clone();
+    for (at, off) in [(b.root.clone(), true), (fsys::free_drive(0), false)] {
+        (e.full, e.shell) = (Some(at), None);
+        b.app.tab_mut().entries[0] = e.clone();
+        b.app.tab_mut().sel.select_only(0);
+        crate::shellns::ASKED.set(0);
+        assert_eq!((grey(&mut b)[2], crate::shellns::ASKED.get()), (off, 0), "{:?}", e.full);
+    }
+    // It lists the real drives; only the label of one can be edited.
+    b.shown_in(Loc::Computer);
+    b.app.tab_mut().sel.select_only(0);
+    assert_eq!(grey(&mut b), [true, true, false, true, false]);
+    more_menu_at(&mut b.app, POINT::default());
+    assert!(menudev::log().lines().any(|l| l.starts_with("Přidat síťové umístění…") && !l.contains("šedá")));
 }
 
 /// „Domů“ as it lists itself, with folders of the bench as favourites, two of its files as the

@@ -577,7 +577,7 @@ pub(crate) mod tests {
             crate::shell::item_menu(&mut app, Default::default());
             let log = crate::shell::menudev::log();
             let has = |s: &&str| log.lines().any(|l| l.strip_prefix(*s).is_some_and(|r| r.starts_with(" | ") || r.starts_with(" [")));
-            let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše", "Duplikovat"];
+            let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Zabalit do jiného formátu", "Rozbalit vše", "Rozbalit do…", "Duplikovat"];
             assert_eq!(changes.iter().filter(|s| has(s)).count(), 0, "{picked:?}\n{log}");
             assert!(["Otevřít", "Kopírovat cestu", "Vlastnosti"].iter().all(|s| has(s)), "{picked:?}\n{log}");
             // A drive among them is not copied, as in "Tento počítač"; what is with it can be put aside.
