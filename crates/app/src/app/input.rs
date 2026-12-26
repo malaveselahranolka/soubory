@@ -95,6 +95,9 @@ impl App {
         }
         if let Some(h) = l.header {
             if h.contains(x, y) {
+                if crate::boxes::head(self).is_some_and(|r| r.inset(-4.0, -4.0).contains(x, y)) {
+                    return Hit::CheckAll;
+                }
                 return crate::columns::hit(self, x);
             }
         }
@@ -227,7 +230,7 @@ impl App {
     fn band_offset(&self) -> (f32, f32) {
         let t = self.tab();
         match t.view {
-            View::Gallery => (t.scroll, 0.0),
+            v if v.sideways() => (t.scroll, 0.0),
             View::Columns => (t.col_scroll, t.scroll),
             View::List => (t.scroll_x, t.scroll),
             _ => (0.0, t.scroll),
@@ -243,11 +246,17 @@ impl App {
     /// The part of row `i` that is the item itself: icon and name. In the list the rest of the row
     /// selects on a click too, but a drag from there is a rubber band.
     pub fn on_name(&self, i: usize, x: f32) -> bool {
-        if self.tab().view != View::List {
+        let view = self.tab().view;
+        if !matches!(view, View::List | View::Names) {
             return true;
         }
         let w = self.gfx().map_or(f32::MAX, |g| g.measure(self.tab().entries[i].shown(self.prefs.show_ext), crate::gfx::Font::Body));
-        x < self.row_rect(i).x + layout::INSET + 28.0 + w.min(crate::paint::name_col_width(self) - 36.0) + 6.0
+        if view == View::Names {
+            let n = crate::names::name_rect(self, self.item_rect(i));
+            return x < n.x + w.min(n.w) + 6.0;
+        }
+        let pad = crate::boxes::indent(self);
+        x < self.row_rect(i).x + layout::INSET + 28.0 + pad + w.min(crate::paint::name_col_width(self) - 36.0 - pad) + 6.0
     }
 
     pub fn mouse_down(&mut self, x: f32, y: f32, ctrl: bool, shift: bool) {
@@ -281,7 +290,7 @@ impl App {
                 self.drag = Drag::Preview;
             }
             Hit::SideRow(_) if crate::tree::press(self, h, x) => self.pressed = Hit::None,
-            Hit::Row(i) if crate::dups::press(self, i, x) => self.pressed = Hit::None,
+            Hit::Row(i) if crate::dups::press(self, i, x) || crate::boxes::press(self, i, x, y) => self.pressed = Hit::None,
             Hit::Row(i) => {
                 if !ctrl && !shift {
                     crate::win::slow_press(self, i, x, y);
@@ -488,6 +497,7 @@ impl App {
             }
             Hit::TabList => crate::tabs::list_menu(self),
             Hit::Header(c) => self.set_sort(c),
+            Hit::CheckAll => crate::boxes::toggle_all(self),
             Hit::Batch(code) => {
                 self.eat_dblclk = true;
                 crate::batch::click(self, code)
@@ -532,20 +542,33 @@ impl App {
         self.invalidate();
     }
 
+    /// The second press of a quick pair (no WM_LBUTTONDOWN comes for it): a press like any other,
+    /// and what a double click does besides.
+    pub fn second_press(&mut self, x: f32, y: f32, ctrl: bool, shift: bool) {
+        // The first click left only its item selected: another item under the pointer
+        // means the list moved in between (a re-sort, live results), so this is a click.
+        let moved = !ctrl && !shift && matches!(self.hit(x, y), Hit::Row(i) if !self.down_on_row || !self.tab().sel.is(i));
+        self.mouse_down(x, y, ctrl, shift);
+        self.drag = Drag::None;
+        if !moved {
+            self.double_click(x, y);
+        }
+    }
+
     pub fn double_click(&mut self, x: f32, y: f32) {
         match self.hit(x, y) {
+            // The press itself turned the box.
+            Hit::Row(i) if crate::dups::at(self, i, x) || crate::boxes::at(self, i, x, y) => {}
             Hit::Row(i) if self.tab().view == View::Columns && self.tab().entries[i].is_dir => {
                 crate::views::column_right(self, true);
                 self.invalidate();
             }
-            // Quick clicks tick and untick.
-            Hit::Row(i) if crate::dups::press(self, i, x) => {}
             // With Ctrl in a new tab, as Explorer.
             Hit::Row(i) => self.open(i, !self.offscreen && crate::win::mods().0),
             Hit::HeaderEdge(c) => crate::columns::fit(self, c),
             Hit::PaneResize => panes::move_share(self, None),
-            // The first press of the pair already turned the arrow; quick clicks each turn it.
-            Hit::Group(g) | Hit::GroupFold(g) => self.fold(g),
+            // (The arrow turns with each press.)
+            Hit::Group(g) => self.fold(g),
             Hit::Drag => crate::win::caption(self, Cap::Max),
             Hit::Empty if self.lay.tabs.is_some_and(|t| t.contains(x, y)) => {
                 let loc = self.tab().loc.clone();
@@ -754,6 +777,13 @@ impl App {
                 };
                 mv(self, d)
             }
+            (VK_LEFT, _, _, false) | (VK_RIGHT, _, _, false) | (VK_PRIOR, ..) | (VK_NEXT, ..) if view == View::Names => {
+                // Without a focus the first step is the usual one.
+                let on = matches!(vk, VK_RIGHT | VK_NEXT);
+                let page = matches!(vk, VK_PRIOR | VK_NEXT);
+                let d = self.tab().sel.focus.map_or(if on { 1 } else { -1 }, |f| crate::names::beside(self, f, on, page) as isize - f as isize);
+                mv(self, d)
+            }
             (VK_LEFT, _, _, false) if cols > 1 || view == View::Gallery => mv(self, -1),
             (VK_RIGHT, _, _, false) if cols > 1 || view == View::Gallery => mv(self, 1),
             (VK_LEFT, false, false, false) if view == View::Columns => {
@@ -794,6 +824,12 @@ impl App {
                     self.tab_mut().sel.toggle(f);
                     self.invalidate();
                 }
+            }
+            // With check boxes Space ticks what is not selected yet, as in Explorer; of a ticked item
+            // it stays fm's quick look.
+            (VK_SPACE, false, false, false) if crate::boxes::on(self) && self.tab().sel.focus.is_some_and(|f| f < n && !self.tab().sel.is(f)) => {
+                let f = self.tab().sel.focus.unwrap_or_default();
+                crate::boxes::toggle(self, f)
             }
             (VK_SPACE, false, false, false) => crate::quicklook::toggle(self),
             (VK_A, true, false, false) => {
@@ -846,7 +882,9 @@ impl App {
             (VK_3, true, false, false) => self.set_view(View::Columns),
             (VK_4, true, false, false) => self.set_view(View::Gallery),
             (VK_5, true, false, false) => self.set_view(View::Tiles),
+            (VK_6, true, false, false) => self.set_view(View::Names),
             (VK_OEM_PERIOD, true, true, false) => self.toggle_hidden(),
+            (VK_E, true, true, false) => crate::tree::show_open(self),
             (VK_F, true, true, false) => keys::search_other(self),
             (VK_F, true, false, false)
             | (VK_E, true, false, false)
@@ -900,6 +938,10 @@ impl App {
             return;
         }
         if ch.is_control() || (ch == ' ' && !self.tsel.active(Instant::now())) {
+            return;
+        }
+        // Keys of the tree (tree::keys), not the start of a name.
+        if self.prefs.side_tree && matches!(self.focus, Focus::Bar(Hit::SideRow(_))) && "+-*".contains(ch) {
             return;
         }
         let prefix = self.tsel.push(ch, Instant::now());

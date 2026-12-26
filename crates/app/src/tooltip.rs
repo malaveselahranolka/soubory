@@ -252,6 +252,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             Loc::Folder(p) | Loc::Usage { dir: p, .. } => cut(app, &fsys::display_name(&p), Font::Small, crate::paint::crumb_rect(app, k)?.w - 10.0).map(|_| p.to_string_lossy().into_owned())?,
             _ => return None,
         },
+        Hit::CheckAll => "Vybrat vše (Ctrl+A)".into(),
         Hit::Header(c) => {
             let w = columns::rects(app).iter().find(|x| x.0 == c)?.2;
             cut(app, columns::title(&app.tab().loc, c), Font::Small, w - 30.0)?
@@ -273,12 +274,13 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             let whole = match app.tab().view {
                 View::List => {
                     let marks = if crate::paint::cloud_glyph(e).is_some() { 22.0 } else { 0.0 };
-                    cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::paint::name_col_width(app) - 36.0 - marks)
+                    cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::paint::name_col_width(app) - 36.0 - marks - crate::boxes::indent(app))
                 }
                 // Two lines; a word may leave some of the first one empty.
                 View::Icons => cut(app, e.shown(app.prefs.show_ext), Font::Small, 1.7 * (crate::paint::tile_parts(app, i).1.w - 8.0)),
                 View::Tiles => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::paint::tiles_parts(app, i).1.w),
-                View::Columns => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0),
+                View::Columns => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0 - crate::boxes::indent(app)),
+                View::Names => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::names::name_rect(app, app.item_rect(i)).w),
                 View::Gallery => Some(e.shown(app.prefs.show_ext).to_string()),
             };
             // Why this copy, in whole also where its column has no room.
@@ -290,7 +292,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             let t = app.tab();
             let p = if k < t.cols_left.len() { t.cols_left.get(k) } else { t.col_right.as_ref() }?;
             let e = p.entries.get(i)?;
-            about(&e.path_in(&p.dir), e, cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0))
+            about(&e.path_in(&p.dir), e, cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0 - crate::boxes::indent(app)))
         }
         _ => return None,
     })

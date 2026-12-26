@@ -37,7 +37,7 @@ impl Default for Look {
     }
 }
 
-const VIEWS: [(View, &str); 5] = [(View::Icons, "icons"), (View::List, "list"), (View::Columns, "columns"), (View::Gallery, "gallery"), (View::Tiles, "tiles")];
+const VIEWS: [(View, &str); 6] = [(View::Icons, "icons"), (View::List, "list"), (View::Columns, "columns"), (View::Gallery, "gallery"), (View::Tiles, "tiles"), (View::Names, "names")];
 
 pub fn view_id(v: View) -> &'static str {
     VIEWS.iter().find(|x| x.0 == v).map_or("list", |x| x.1)

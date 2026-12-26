@@ -1429,6 +1429,7 @@ fn dev_flags(app: &mut App) {
             "columns" => crate::app::View::Columns,
             "gallery" => crate::app::View::Gallery,
             "tiles" => crate::app::View::Tiles,
+            "names" => crate::app::View::Names,
             _ => crate::app::View::List,
         };
         app.set_view(view);
@@ -1780,7 +1781,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 } else {
                     (r.x + 40.0, r.cy())
                 };
-                if y < b.y || y > b.b() || pinned.is_some_and(|p| p.contains(x, y)) {
+                if !b.contains(x, y) || pinned.is_some_and(|p| p.contains(x, y)) {
                     continue;
                 }
                 if app.hit(x, y) == crate::app::Hit::Row(i) { ok += 1 } else { bad.push(i) }
@@ -1788,7 +1789,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             for g in 0..app.shown_groups().len() {
                 let r = app.group_header_rect(g);
                 let (x, y) = (r.x + 30.0, r.cy());
-                if y > b.y && y < b.b() && !pinned.is_some_and(|p| p.contains(x, y)) && app.hit(x, y) != crate::app::Hit::Group(g) {
+                if b.contains(x, y) && !pinned.is_some_and(|p| p.contains(x, y)) && app.hit(x, y) != crate::app::Hit::Group(g) {
                     bad.push(10_000 + g);
                 }
             }
@@ -1841,6 +1842,9 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 "down" => VK_DOWN,
                 "up" => VK_UP,
                 "back" => VK_BACK,
+                "add" => VK_ADD,
+                "sub" => VK_SUBTRACT,
+                "mul" => VK_MULTIPLY,
                 k if k.len() == 1 => VIRTUAL_KEY(k.to_ascii_uppercase().as_bytes()[0] as u16),
                 _ => continue,
             };
@@ -2064,7 +2068,17 @@ fn setup_dwm(app: &mut App) {
     }
 }
 
-pub fn set_title(app: &App) {
+/// The window's name for Windows.
+fn title(app: &App) -> String {
+    match &app.tab().loc {
+        Loc::Folder(p) if app.prefs.path_title => p.display().to_string(),
+        loc => loc.title(),
+    }
+}
+
+pub fn set_title(app: &mut App) {
+    // Every navigation, tab switch and change of the pane passes here.
+    crate::tree::follow_open(app);
     if app.offscreen || app.hwnd.is_invalid() {
         return;
     }
@@ -2081,10 +2095,9 @@ pub fn set_title(app: &App) {
         }
         return;
     }
-    // Every navigation and tab switch passes here.
     crate::shellwin::sync(app);
     crate::session::touch();
-    let t = wide(&app.tab().loc.title());
+    let t = wide(&title(app));
     unsafe {
         let _ = SetWindowTextW(app.hwnd, PCWSTR(t.as_ptr()));
     }
@@ -2648,15 +2661,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     return LRESULT(0);
                 }
                 app.down_on_row &= app.cur == before;
-                // The first click left only its item selected: another item under the pointer
-                // means the list moved in between (a re-sort, live results), so this is a click.
-                let moved = !ctrl && !shift && matches!(app.hit(x, y), Hit::Row(i) if !app.down_on_row || !app.tab().sel.is(i));
                 SetCapture(hwnd);
-                app.mouse_down(x, y, ctrl, shift);
-                app.drag = Drag::None;
-                if !moved {
-                    app.double_click(x, y);
-                }
+                app.second_press(x, y, ctrl, shift);
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
@@ -2741,10 +2747,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
                 let _ = ScreenToClient(hwnd, &mut p);
+                // The field would go away with its row, to the side even out of the list.
+                if edit_of(app.hwnd, EditKind::Rename).is_some() {
+                    end_rename(app);
+                }
                 if msg == WM_MOUSEWHEEL {
-                    if edit_of(app.hwnd, EditKind::Rename).is_some() {
-                        end_rename(app);
-                    }
                     let (ctrl, shift, _) = mods();
                     let (x, y) = (p.x as f32 / app.scale, p.y as f32 / app.scale);
                     crate::panes::under(app, x, y, |app| {
@@ -3005,6 +3012,36 @@ pub fn arm_note_timer(app: &App, ms: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_is_the_name_or_the_whole_path() {
+        let mut app = App::new(Loc::Folder(r"Q:\Práce\Smlouvy".into()));
+        app.offscreen = true;
+        assert_eq!(title(&app), "Smlouvy");
+        app.prefs.path_title = true;
+        assert_eq!(title(&app), r"Q:\Práce\Smlouvy");
+        app.tab_mut().loc = Loc::Computer;
+        assert_eq!(title(&app), "Tento počítač");
+    }
+
+    /// Windows' own mark for a compressed file comes through the listing to the colour.
+    #[test]
+    fn a_compressed_file_is_coloured_when_asked() {
+        let d = std::env::temp_dir().join(format!("fm-ntfs-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), "x".repeat(100_000)).unwrap();
+        std::fs::write(d.join("b.txt"), "x").unwrap();
+        assert!(crate::helper::quiet("compact").arg("/c").arg(d.join("a.txt")).output().unwrap().status.success());
+        let mut app = App::new(Loc::Folder(d.clone()));
+        app.offscreen = true;
+        app.reload(None);
+        let t = crate::theme::Theme::light(&crate::theme::AccentPalette::default());
+        let blue = |app: &App| app.tab().entries.iter().map(|e| crate::paint::name_ink(app, &t, e) != t.ink).collect::<Vec<_>>();
+        assert_eq!(blue(&app), [false, false]);
+        app.prefs.ntfs_colors = true;
+        assert_eq!(blue(&app), [true, false]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn a_new_window_stays_on_the_screen() {

@@ -159,7 +159,7 @@ fn places(app: &App) -> Vec<usize> {
     if !app.sidebar_on {
         return Vec::new();
     }
-    (0..app.side_rows.len()).filter(|&k| !matches!(app.side_rows[k], Row::Divider | Row::Spacer)).collect()
+    (0..app.side_rows.len()).filter(|&k| !matches!(app.side_rows[k], Row::Divider | Row::Spacer) && !crate::tree::folded(&app.side_rows[k])).collect()
 }
 
 fn item_index(app: &App, hint: usize, path: &Path) -> Option<usize> {
@@ -248,7 +248,7 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
         Kind::Toolbar => BUTTONS.iter().copied().filter(|&h| crate::focus::rect(app, h).is_some() && !(h == Hit::Search && crate::win::search_active(app))).collect(),
         Kind::Tabs if app.lay.tabs.is_some() => crate::panes::starts(&app.tabs).map(Hit::Tab).chain(crate::tabs::list_rect(app).map(|_| Hit::TabList)).chain([Hit::NewTab]).collect(),
         Kind::Scope if app.lay.scope.is_some() => (0..).take_while(|&k| pill(app, k).is_some()).map(Hit::Scope).collect(),
-        Kind::Headers if app.lay.header.is_some() => crate::columns::rects(app).iter().map(|c| Hit::Header(c.0)).collect(),
+        Kind::Headers if app.lay.header.is_some() => crate::boxes::head(app).map(|_| Hit::CheckAll).into_iter().chain(crate::columns::rects(app).iter().map(|c| Hit::Header(c.0))).collect(),
         // So is the address being edited.
         Kind::Path if crate::win::path_editing(app) => Vec::new(),
         Kind::Path => {
@@ -290,7 +290,7 @@ fn bar_of(h: Hit) -> Kind {
         Hit::Tab(_) | Hit::NewTab | Hit::TabList => Kind::Tabs,
         Hit::Suggest(_) => Kind::Suggest,
         Hit::Scope(_) => Kind::Scope,
-        Hit::Header(_) => Kind::Headers,
+        Hit::Header(_) | Hit::CheckAll => Kind::Headers,
         Hit::Crumb(_) | Hit::CrumbMenu(_) | Hit::PathBar => Kind::Path,
         Hit::IconSlider | Hit::Progress | Hit::PaneClose(_) => Kind::Status,
         Hit::ProgressBtn(..) => Kind::Progress,
@@ -484,6 +484,7 @@ pub fn button_name(app: &App, h: Hit) -> String {
         Hit::PaneClose(_) => "Zavřít panel",
         Hit::Pick(k) => return crate::pick::button_name(app, k),
         Hit::Shelf(p) => crate::shelfbar::label(p),
+        Hit::CheckAll => "Vybrat vše",
         Hit::Progress => return format!("Průběh operací: {}", crate::progress::strip().map(|s| s.text).unwrap_or_default()),
         // Which operation: "Zrušit" alone says little to who does not see the row.
         Hit::ProgressBtn(id, what) => return format!("{}: {}", what.label(), operation(app, id).map(|r| r.1.title).unwrap_or_default()),
@@ -534,6 +535,7 @@ fn button_type(app: &App, h: Hit) -> UIA_CONTROLTYPE_ID {
     match h {
         Hit::Tab(_) => UIA_TabItemControlTypeId,
         Hit::Header(_) => UIA_HeaderItemControlTypeId,
+        Hit::CheckAll => UIA_CheckBoxControlTypeId,
         Hit::Palette(_) | Hit::Suggest(_) | Hit::Merge(crate::actions::merge::C_ROW..) => UIA_ListItemControlTypeId,
         Hit::IconSlider => UIA_SliderControlTypeId,
         _ if button_picked(app, h).is_some() => UIA_RadioButtonControlTypeId,
@@ -948,7 +950,8 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             Kind::Pane => pattern == UIA_ScrollPatternId && scroll_bar(app, &k, true).is_some(),
             Kind::Content | Kind::Sidebar | Kind::Tabs => pattern == UIA_SelectionPatternId,
             Kind::Group(..) => [UIA_ExpandCollapsePatternId, UIA_ScrollItemPatternId].contains(&pattern),
-            Kind::Item(i, _) if pattern == UIA_TogglePatternId => crate::dups::ticked(app.tab(), i).is_some(),
+            Kind::Item(i, _) if pattern == UIA_TogglePatternId => crate::dups::ticked(app.tab(), i).is_some() || crate::boxes::on(app),
+            Kind::Button(Hit::CheckAll) => pattern == UIA_TogglePatternId,
             Kind::Item(..) => [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern),
             Kind::Place(i, _) => twig(app, i).is_some_and(|t| {
                 [UIA_SelectionItemPatternId, UIA_InvokePatternId, UIA_ScrollItemPatternId].contains(&pattern) || pattern == UIA_ExpandCollapsePatternId && t.open.is_some()
@@ -1301,7 +1304,8 @@ impl IToggleProvider_Impl for Node_Impl {
         let on = match k {
             Kind::Setting(c) => matches!(setting(app, c), Some((_, crate::settings::Role::Check(true), _))),
             Kind::Part(p, _) => app.pane.value(p) == Value::Toggle(true),
-            Kind::Item(i, _) => crate::dups::ticked(app.tab(), i) == Some(true),
+            Kind::Item(i, _) => crate::dups::ticked(app.tab(), i).unwrap_or(app.tab().sel.is(i)),
+            Kind::Button(Hit::CheckAll) => crate::boxes::all(app),
             _ => false,
         };
         Ok(if on { ToggleState_On } else { ToggleState_Off })
@@ -1557,6 +1561,7 @@ pub fn act(app: &mut App, l: LPARAM) {
     match (a, k) {
         (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Setting(c)) => crate::settings::click(app, c),
         (Action::Invoke(_), Kind::Item(i, _)) => app.open(i, false),
+        (Action::Tick(_), Kind::Item(i, _)) if crate::boxes::on(app) => crate::boxes::toggle(app, i),
         (Action::Tick(_), Kind::Item(i, _)) => crate::dups::turn(app, &[i]),
         (Action::Invoke(_) | Action::Select(_, SelOp::Only), Kind::Place(i, _)) => app.activate(Hit::SideRow(i)),
         (Action::Set(_, v), Kind::Button(Hit::IconSlider)) => {
@@ -1613,7 +1618,7 @@ pub fn act(app: &mut App, l: LPARAM) {
         (Action::Reveal(_), Kind::Item(i, _)) => app.reveal(i),
         (Action::Reveal(_), Kind::Place(i, _)) => crate::focus::reveal_side(app, i),
         (Action::Reveal(_), Kind::Group(g, _)) => {
-            let top = app.geo().top(g);
+            let top = if app.tab().view == crate::app::View::Names { crate::names::group_x(app, g) } else { app.geo().top(g) };
             crate::scroll::set(app, crate::scroll::Area::Main, top);
         }
         _ => {}

@@ -21,6 +21,8 @@ pub struct Twig {
     pub depth: usize,
     /// The chevron: open or closed. None on what has no folders inside.
     pub open: Option<bool>,
+    /// A drive while „Tento počítač“ is closed: still one of the places, but not on show.
+    pub folded: bool,
 }
 
 #[derive(Default)]
@@ -33,7 +35,32 @@ pub struct Tree {
     /// that was last.
     pub stamp: (u64, u64),
     turned: Option<(PathBuf, PathBuf, bool)>,
+    /// „Tento počítač“ is closed, the drives under it are away.
+    shut: bool,
+    /// The folder the tree was last opened to by itself.
+    at: Option<PathBuf>,
+    way: Option<Way>,
+    whole: Option<Whole>,
 }
+
+/// Opening the way to a folder: the place it starts from and what was listed for it so far.
+struct Way {
+    root: PathBuf,
+    to: PathBuf,
+    asked: HashSet<PathBuf>,
+}
+
+/// Opening everything in a folder, level by level: how many more may open, whether some did not,
+/// and whose folders are awaited.
+struct Whole {
+    root: PathBuf,
+    left: usize,
+    cut: bool,
+    asked: HashSet<PathBuf>,
+}
+
+/// So many folders at most open with one key: under a drive there may be a million.
+const MANY: usize = 300;
 
 /// What is known of the folders in one folder.
 #[derive(Default)]
@@ -66,6 +93,7 @@ const SILENT: &str = "Neodpovídá";
 fn key(r: &Row) -> Option<(&Path, &Path)> {
     match r {
         Row::Item { loc: Loc::Folder(p), twig, .. } => Some((twig.root.as_deref().unwrap_or(p), p)),
+        Row::Item { loc: Loc::Computer, .. } => Some((Path::new(""), Path::new(""))),
         _ => None,
     }
 }
@@ -81,6 +109,22 @@ fn same(a: &Row, b: &Row) -> bool {
 /// Grown under a place, not a place of the sidebar itself.
 pub fn grown(r: &Row) -> bool {
     matches!(r, Row::Note { .. }) || matches!(r, Row::Item { twig, .. } if twig.root.is_some())
+}
+
+pub fn folded(r: &Row) -> bool {
+    matches!(r, Row::Item { twig, .. } if twig.folded)
+}
+
+/// What „Tento počítač“ holds: the drives and phones that follow it.
+fn in_computer(r: &Row) -> bool {
+    let Row::Item { loc, .. } = r else { return false };
+    matches!(loc, Loc::Folder(p) if p.parent().is_none() && !p.to_string_lossy().starts_with(r"\\")) || crate::devices::found().iter().any(|f| f.loc == *loc)
+}
+
+/// `p` is `dir` or in it, however either is spelt.
+fn within(p: &Path, dir: &Path) -> bool {
+    let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    low(p).starts_with(low(dir))
 }
 
 /// The last row of what grows under row `k`.
@@ -101,17 +145,26 @@ impl Tree {
     /// The sidebar's places with what is open under them.
     fn grow(&self, places: Vec<Row>) -> Vec<Row> {
         let mut out = Vec::with_capacity(places.len());
-        for mut r in places {
+        let drives = places.iter().position(|r| matches!(r, Row::Item { loc: Loc::Computer, .. })).map_or(0..0, |k| k + 1..k + 1 + places[k + 1..].iter().take_while(|r| in_computer(r)).count());
+        for (k, mut r) in places.into_iter().enumerate() {
+            let mut depth = 0;
+            if let Row::Item { twig, .. } = &mut r {
+                if drives.contains(&k) {
+                    (depth, twig.folded) = (1, self.shut);
+                }
+                twig.depth = depth;
+                twig.open = (k + 1 == drives.start && !drives.is_empty()).then_some(!self.shut);
+            }
             let Row::Item { loc: Loc::Folder(p), twig, .. } = &mut r else {
                 out.push(r);
                 continue;
             };
             let root: Rc<Path> = p.as_path().into();
             twig.open = self.chevron(&root, &root);
-            let open = twig.open == Some(true);
+            let open = twig.open == Some(true) && !twig.folded;
             out.push(r);
             if open {
-                self.branch(&mut out, &root, &root, 1);
+                self.branch(&mut out, &root, &root, depth + 1);
             }
         }
         out
@@ -130,7 +183,7 @@ impl Tree {
                 loc: Loc::Folder(kid.path.clone()),
                 eject: false,
                 usage: None,
-                twig: Twig { root: Some(root.clone()), depth, open },
+                twig: Twig { root: Some(root.clone()), depth, open, folded: false },
             });
             if open == Some(true) {
                 self.branch(out, root, &kid.path, depth + 1);
@@ -167,9 +220,10 @@ pub fn put(app: &mut App, places: Vec<Row>) {
         // A row that went away leaves the focus to the nearest folder above it.
         let up = || {
             let (root, p) = key(old.get(k)?)?;
-            p.ancestors().skip(1).find_map(|p| app.side_rows.iter().position(|r| key(r) == Some((root, p))))
+            let on_show = |p: &Path| app.side_rows.iter().position(|r| key(r) == Some((root, p)) && !folded(r));
+            p.ancestors().skip(1).find_map(on_show).or_else(|| app.side_rows.iter().position(|r| matches!(r, Row::Item { loc: Loc::Computer, .. })).filter(|_| app.tree.shut))
         };
-        app.focus = find(app, k).or_else(up).map_or(Focus::Content, |k| Focus::Bar(Hit::SideRow(k)));
+        app.focus = find(app, k).filter(|&k| !folded(&app.side_rows[k])).or_else(up).map_or(Focus::Content, |k| Focus::Bar(Hit::SideRow(k)));
     }
     if let Hit::SideRow(k) = app.pressed {
         app.pressed = find(app, k).map_or(Hit::None, Hit::SideRow);
@@ -234,6 +288,7 @@ fn arrived(app: &mut App, n: u64, got: Vec<(std::io::Result<Vec<Kid>>, PathBuf)>
         return;
     }
     let (mut changed, mut again) = (false, Vec::new());
+    let dirs: Vec<PathBuf> = got.iter().map(|g| g.1.clone()).collect();
     for (r, dir) in got {
         let k = app.tree.kids.entry(dir.clone()).or_default();
         if n < k.shown {
@@ -259,12 +314,14 @@ fn arrived(app: &mut App, n: u64, got: Vec<(std::io::Result<Vec<Kid>>, PathBuf)>
     if !again.is_empty() {
         load(app, again);
     }
+    deeper(app, dirs);
+    step(app);
 }
 
 /// The open folders on show; also those that turned out to have none inside.
 fn open_now(app: &App) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
-    let open = app.side_rows.iter().filter_map(key).filter(|(root, p)| app.tree.is_open(root, p));
+    let open = app.side_rows.iter().filter(|r| !folded(r)).filter_map(key).filter(|(root, p)| app.tree.is_open(root, p));
     open.filter(|(_, p)| seen.insert(*p)).map(|(_, p)| p.to_path_buf()).collect()
 }
 
@@ -356,10 +413,143 @@ pub fn answered(app: &mut App) {
     }
 }
 
+// ---- opening more at once -------------------------------------------------------------------------------
+
+/// With "Rozbalit k otevřené složce" on: another folder is open now. What the user closes afterwards
+/// stays closed.
+pub fn follow_open(app: &mut App) {
+    // Before the window is there no answer would find it.
+    if !app.prefs.side_tree || !app.prefs.side_follow || app.guest || !app.offscreen && app.hwnd.is_invalid() {
+        return;
+    }
+    let at = app.tab().loc.folder().map(Path::to_path_buf);
+    if app.tree.at != at {
+        app.tree.at = at;
+        expand(app);
+    }
+}
+
+/// Ctrl+Shift+E: the tree, and the way to the open folder in it.
+pub fn show_open(app: &mut App) {
+    if !app.sidebar_on {
+        app.toggle_sidebar();
+    }
+    let off = !app.prefs.side_tree;
+    if off {
+        crate::prefs::change(app, |p| p.side_tree = true);
+    }
+    match (expand(app), off) {
+        (false, false) => app.note("Toto místo ve stromu složek není."),
+        (false, true) => app.note("Toto místo ve stromu složek není. Strom je teď zapnutý, vypnete ho v Nastavení › Postranní panel."),
+        (true, true) => app.note("Strom složek je zapnutý. Vypnete ho v Nastavení › Postranní panel."),
+        _ => {}
+    }
+}
+
+/// The folders above the open one open, from the nearest place. False when it is in none of them.
+fn expand(app: &mut App) -> bool {
+    app.tree.way = None;
+    let Some(to) = app.tab().loc.folder().map(Path::to_path_buf) else { return false };
+    let folder = |r: &Row| if let Row::Item { loc: Loc::Folder(p), .. } = r { Some(p.clone()) } else { None };
+    let there = |p: &Path| within(p, &to) && within(&to, p);
+    if let Some(k) = app.side_rows.iter().position(|r| !folded(r) && folder(r).is_some_and(|p| there(&p))) {
+        crate::focus::reveal_side(app, k);
+        return true;
+    }
+    let places = app.side_rows.iter().filter(|r| !grown(r));
+    let Some((away, root)) = places.filter_map(|r| Some((folded(r), folder(r)?))).filter(|p| within(&to, &p.1)).min_by_key(|p| std::cmp::Reverse(p.1.components().count())) else { return false };
+    app.tree.shut &= !away;
+    app.tree.way = Some(Way { root, to, asked: HashSet::new() });
+    step(app);
+    if away {
+        refresh(app);
+    }
+    true
+}
+
+/// One step on the way: opens as far as the folders are known and has the rest listed.
+fn step(app: &mut App) {
+    let Some(mut w) = app.tree.way.take() else { return };
+    let (mut d, mut ask, mut waits) = (w.root.clone(), Vec::new(), false);
+    while !within(&d, &w.to) {
+        let opened = app.tree.open.entry(w.root.clone()).or_default().insert(d.clone());
+        let kids = app.tree.kids.get(&d);
+        let next = kids.and_then(|k| k.dirs.iter().flatten().find(|k| within(&w.to, &k.path))).map(|k| k.path.clone());
+        waits = next.is_none() && kids.is_some_and(|k| k.asked > k.shown);
+        if (opened || next.is_none()) && w.asked.insert(d.clone()) {
+            ask.push(d.clone());
+            waits |= next.is_none();
+        }
+        // A folder not shown there (a hidden one) ends it.
+        let Some(next) = next else { break };
+        d = next;
+    }
+    let root = w.root.clone();
+    app.tree.way = waits.then_some(w);
+    regrow(app);
+    if !waits && let Some(k) = app.side_rows.iter().position(|r| key(r) == Some((&root, &d))) {
+        crate::focus::reveal_side(app, k);
+    }
+    if !ask.is_empty() {
+        load(app, ask);
+        let n = app.tree.asked;
+        late(app, d, n, &WAITS);
+    }
+}
+
+/// `*` on the number pad: everything in row `k` opens, [`MANY`] folders at most.
+fn open_all(app: &mut App, k: usize) {
+    let Some((root, p)) = app.side_rows.get(k).and_then(key).map(|(r, p)| (r.to_path_buf(), p.to_path_buf())) else { return };
+    if p.as_os_str().is_empty() {
+        return fold(app, k, true);
+    }
+    app.tree.whole = Some(Whole { root, left: MANY, cut: false, asked: [p.clone()].into() });
+    if matches!(&app.side_rows[k], Row::Item { twig, .. } if twig.open == Some(false)) { fold(app, k, true) } else { load(app, vec![p]) }
+}
+
+/// The folders in `dirs` are known: on with those of them that everything is to open in.
+fn deeper(app: &mut App, dirs: Vec<PathBuf>) {
+    let Some(mut w) = app.tree.whole.take() else { return };
+    let mut next = Vec::new();
+    for d in dirs.iter().filter(|d| w.asked.remove(*d)) {
+        next.extend(app.tree.kids.get(d).and_then(|k| k.dirs.as_ref()).into_iter().flatten().map(|k| k.path.clone()));
+    }
+    w.cut |= next.len() > w.left;
+    next.truncate(w.left);
+    w.left -= next.len();
+    w.asked.extend(next.iter().cloned());
+    app.tree.open.entry(w.root.clone()).or_default().extend(next.iter().cloned());
+    if w.asked.is_empty() {
+        if w.cut {
+            app.note(&format!("Otevřelo se prvních {MANY} složek, další otevřete šipkou."));
+        }
+        return;
+    }
+    app.tree.whole = Some(w);
+    if !next.is_empty() {
+        regrow(app);
+        load(app, next);
+    }
+}
+
 /// Opens or closes row `k`.
 pub fn fold(app: &mut App, k: usize, open: bool) {
     let Some((root, p)) = app.side_rows.get(k).filter(|r| matches!(r, Row::Item { twig, .. } if twig.open == Some(!open))).and_then(key) else { return };
     let (root, p) = (root.to_path_buf(), p.to_path_buf());
+    if !open {
+        (app.tree.way, app.tree.whole) = (None, None);
+    }
+    if p.as_os_str().is_empty() {
+        app.tree.shut = !open;
+        app.tree.stamp.1 += 1;
+        app.tree.turned = Some((root, p, open));
+        regrow(app);
+        if open {
+            // What is open under the drives was not looked at while they were away.
+            refresh(app);
+        }
+        return;
+    }
     let set = app.tree.open.entry(root.clone()).or_default();
     if open { set.insert(p.clone()) } else { set.remove(&p) };
     app.tree.stamp.1 += 1;
@@ -379,9 +569,11 @@ pub fn fold(app: &mut App, k: usize, open: bool) {
     dirs.insert(0, p.clone());
     load(app, dirs);
     let n = app.tree.asked;
-    // Most answers come before the first would only flash by; the second when the list says so too.
-    late(app, p, n, &[(400, "Načítání…"), (30_000, SILENT)]);
+    late(app, p, n, &WAITS);
 }
+
+/// Most answers come before the first would only flash by; the second when the list says so too.
+const WAITS: [(u64, &str); 2] = [(400, "Načítání…"), (30_000, SILENT)];
 
 /// While request `n` for the folders in `p` waits, says each of `notes` after its time (ms).
 fn late(app: &mut App, p: PathBuf, n: u64, notes: &'static [(u64, &'static str)]) {
@@ -423,14 +615,16 @@ pub fn press(app: &mut App, h: Hit, x: f32) -> bool {
     true
 }
 
-/// Left and Right on row `h`: opens, closes, steps in and out. True when it is a key of the tree.
+/// Left and Right on row `h`: opens, closes, steps in and out; + − * on the number pad as in
+/// Explorer: opens, closes, opens everything inside. True when it is a key of the tree.
 pub fn keys(app: &mut App, h: Hit, vk: VIRTUAL_KEY) -> bool {
     let Hit::SideRow(k) = h else { return false };
     let Some(Row::Item { twig, .. }) = app.side_rows.get(k).filter(|_| app.prefs.side_tree) else { return false };
     let (open, depth) = (twig.open, twig.depth);
     match (vk, open) {
-        (VK_RIGHT, Some(false)) => fold(app, k, true),
-        (VK_LEFT, Some(true)) => fold(app, k, false),
+        (VK_MULTIPLY, Some(_)) => open_all(app, k),
+        (VK_RIGHT | VK_ADD, Some(false)) => fold(app, k, true),
+        (VK_LEFT | VK_SUBTRACT, Some(true)) => fold(app, k, false),
         (VK_RIGHT, Some(true)) => {
             if matches!(app.side_rows.get(k + 1), Some(Row::Item { twig, .. }) if twig.depth > depth) {
                 crate::focus::to(app, Hit::SideRow(k + 1));
@@ -441,7 +635,7 @@ pub fn keys(app: &mut App, h: Hit, vk: VIRTUAL_KEY) -> bool {
                 crate::focus::to(app, Hit::SideRow(up));
             }
         }
-        (VK_LEFT | VK_RIGHT, _) => {}
+        (VK_LEFT | VK_RIGHT | VK_ADD | VK_SUBTRACT | VK_MULTIPLY, _) => {}
         _ => return false,
     }
     app.kb = true;
@@ -816,6 +1010,125 @@ mod tests {
         arrived(&mut app, n, vec![(Ok(Vec::new()), d.clone())]);
         late(&mut app, d.clone(), n, &[(1, SILENT)]);
         assert!(under(&app).is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn this_computer_opens_and_closes_over_its_drives() {
+        let pc = || Row::Item { label: "Tento počítač".into(), ico: Ico::DesktopTower, loc: Loc::Computer, eject: false, usage: None, twig: Twig::default() };
+        let base = || vec![folder("Dům", r"C:\dum"), pc(), folder("Disk", r"C:\"), folder("Data", r"Q:\"), folder("Linux", r"\\wsl.localhost\"), Row::Divider];
+        let mut t = Tree::default();
+        put_kids(&mut t, r"Q:\", &["a"]);
+        open(&mut t, r"Q:\", r"Q:\");
+        assert_eq!(show(&t.grow(base())), ["> Dům", "v Tento počítač", "  > Disk", "  v Data", "    > a", "> Linux", "-"]);
+        t.shut = true;
+        let rows = t.grow(base());
+        assert_eq!(show(&rows[1..2]), ["> Tento počítač"]);
+        assert_eq!(rows.iter().map(folded).collect::<Vec<_>>(), [false, false, true, true, false, false]);
+
+        let d = scratch("pc", &[]);
+        let mut app = window(&d);
+        put(&mut app, base());
+        app.focus = Focus::Bar(Hit::SideRow(3));
+        assert!(keys(&mut app, Hit::SideRow(1), VK_SUBTRACT));
+        assert_eq!(app.focus, Focus::Bar(Hit::SideRow(1)), "a drive that went leaves the keyboard to its parent");
+        assert_eq!(turned(&app), Some((1, false)));
+        assert!(!crate::focus::reaches(&app, Hit::SideRow(2)) && crate::focus::reaches(&app, Hit::SideRow(4)));
+        let (pc, next) = (crate::paint::side_row_rect(&app, 1), crate::paint::side_row_rect(&app, 4));
+        assert_eq!((pc.b(), crate::paint::side_row_at(&app, next.cx(), next.cy())), (next.y, Some(4)));
+        // Its rows are still the window's places: „Domů“ and the palette name them.
+        assert!(app.side_rows.iter().any(|r| matches!(r, Row::Item { label, .. } if label == "Data") && !grown(r)));
+        assert!(keys(&mut app, Hit::SideRow(1), VK_ADD));
+        assert!(!app.side_rows.iter().any(folded));
+
+        // What was open under a drive is looked at again (this drive is gone meanwhile), also when
+        // the way to the open folder opens it.
+        for by_key in [true, false] {
+            put_kids(&mut app.tree, r"Q:\", &["a"]);
+            open(&mut app.tree, r"Q:\", r"Q:\");
+            fold(&mut app, 1, false);
+            app.tab_mut().loc = Loc::Folder(r"Q:\a".into());
+            if by_key { fold(&mut app, 1, true) } else { assert!(expand(&mut app)) }
+            assert_eq!(show(&app.side_rows[1..5])[2..], ["  v Data", "    (Není připojeno)"]);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_way_to_the_open_folder_opens() {
+        let d = scratch("way", &[r"a\b\c", r"a\x", "z"]);
+        let mut app = window(&d);
+        app.tab_mut().loc = Loc::Folder(d.join("A").join("b"));
+        crate::win::set_title(&mut app);
+        assert!(under(&app).is_empty(), "only when switched on");
+        crate::prefs::change(&mut app, |p| p.side_follow = true);
+        assert_eq!(under(&app), ["v a", "  > b", "  > x", "> z"]);
+        // Closed by the user it stays so, until another folder is open or the user asks.
+        let k = row(&app, &d.join("a"));
+        fold(&mut app, k, false);
+        crate::win::set_title(&mut app);
+        assert_eq!(under(&app), ["> a", "> z"]);
+        app.key(VK_E, true, true, false);
+        assert_eq!(under(&app), ["v a", "  > b", "  > x", "> z"]);
+        // A folder made since the tree was read, and one that is hidden there.
+        std::fs::create_dir_all(d.join(r"a\b\new\in")).unwrap();
+        app.tab_mut().loc = Loc::Folder(d.join(r"a\b\new\in"));
+        crate::win::set_title(&mut app);
+        assert_eq!(under(&app)[..6], ["v a", "  v b", "    > c", "    v new", "      > in", "  > x"]);
+        app.tab_mut().loc = Loc::Folder(d.join(r"z\gone\deep"));
+        crate::win::set_title(&mut app);
+        assert!(app.tree.way.is_none() && !under(&app).iter().any(|r| r.contains("gone")));
+        // No place holds it.
+        app.tab_mut().loc = Loc::Folder(r"\\?\nikde\x".into());
+        assert!(!expand(&mut app));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn show_open_switches_the_tree_on() {
+        let d = scratch("on", &["a"]);
+        let mut app = window(&d);
+        crate::prefs::change(&mut app, |p| p.side_tree = false);
+        (app.tab_mut().loc, app.side_pref) = (Loc::Folder(d.join("a")), false);
+        app.relayout();
+        show_open(&mut app);
+        assert!(app.sidebar_on && app.prefs.side_tree && !app.prefs.side_follow);
+        assert_eq!(under(&app), ["> a"]);
+        // Also where the place is not in it.
+        crate::prefs::change(&mut app, |p| p.side_tree = false);
+        app.tab_mut().loc = Loc::Home;
+        show_open(&mut app);
+        let note = app.status_note.take().unwrap().text;
+        assert!(app.prefs.side_tree && note.contains("není") && note.contains("Nastavení"), "{note}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_number_pad_opens_closes_and_opens_everything() {
+        let many: Vec<String> = (0..MANY + 5).map(|i| format!(r"b\{i:03}")).collect();
+        let d = scratch("num", &many.iter().map(String::as_str).chain([r"a\b\c"]).collect::<Vec<_>>());
+        let mut app = window(&d);
+        let fav = Hit::SideRow(row(&app, &d));
+        assert!(keys(&mut app, fav, VK_ADD));
+        assert_eq!(under(&app), ["> a", "> b"]);
+        assert!(keys(&mut app, fav, VK_SUBTRACT) && keys(&mut app, fav, VK_SUBTRACT));
+        assert!(under(&app).is_empty());
+        let a = |app: &App| Hit::SideRow(row(app, &d.join("a")));
+        keys(&mut app, fav, VK_ADD);
+        let h = a(&app);
+        assert!(keys(&mut app, h, VK_MULTIPLY));
+        assert_eq!(under(&app), ["v a", "  v b", "    c", "> b"]);
+        assert!(app.tree.whole.is_none() && app.status_note.is_none());
+        // Too many: it says so and stops.
+        let h = Hit::SideRow(row(&app, &d.join("b")));
+        keys(&mut app, h, VK_MULTIPLY);
+        assert!(app.tree.whole.is_none() && app.status_note.is_some());
+        assert_eq!(app.tree.open[&d].len(), MANY + 5);
+        // Not the start of a name for the list.
+        app.focus = Focus::Bar(fav);
+        let sel = app.tab().sel.indices();
+        app.char_typed('+');
+        assert_eq!(app.tab().sel.indices(), sel);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

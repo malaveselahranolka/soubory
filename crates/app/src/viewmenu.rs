@@ -6,12 +6,13 @@ use crate::fsys::SortKey;
 use crate::shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const VIEWS: [(&str, View); 5] = [
-    ("Ikony\tCtrl+1", View::Icons),
-    ("Seznam\tCtrl+2", View::List),
-    ("Sloupce\tCtrl+3", View::Columns),
-    ("Galerie\tCtrl+4", View::Gallery),
-    ("Dlaždice\tCtrl+5", View::Tiles),
+const VIEWS: [(&str, View, u32); 6] = [
+    ("Ikony\tCtrl+1", View::Icons, C_VIEW0),
+    ("Seznam\tCtrl+2", View::List, C_VIEW0 + 1),
+    ("Sloupce\tCtrl+3", View::Columns, C_VIEW0 + 2),
+    ("Galerie\tCtrl+4", View::Gallery, C_VIEW0 + 3),
+    ("Dlaždice\tCtrl+5", View::Tiles, C_VIEW0 + 4),
+    ("Názvy\tCtrl+6", View::Names, C_NAMES),
 ];
 
 /// C_SORT0 + the place here.
@@ -48,8 +49,8 @@ pub fn selection_items(app: &App, m: HMENU) {
 /// The submenus Zobrazení, Řadit podle and Seskupit podle, appended to `m`.
 pub fn view_items(app: &App, m: HMENU) {
     let v = submenu(m, "Zobrazení");
-    for (k, (name, view)) in VIEWS.iter().enumerate() {
-        append(v, C_VIEW0 + k as u32, name, app.tab().view == *view, true);
+    for (name, view, id) in &VIEWS {
+        append(v, *id, name, app.tab().view == *view, true);
     }
     view_defaults(app, v);
     sort_items(app, submenu(m, "Řadit podle"));
@@ -58,6 +59,8 @@ pub fn view_items(app: &App, m: HMENU) {
 
 /// How the whole of Zobrazení is kept: one look for every folder, or fm's own.
 fn view_defaults(app: &App, m: HMENU) {
+    sep(m);
+    append(m, C_BOXES, "Zaškrtávací políčka položek", app.prefs.boxes, true);
     sep(m);
     // How an overview looks is not for folders, nor how a place with groups of its own does.
     append(m, C_VIEW_ALL, "Použít pro všechny složky", false, !matches!(app.tab().loc, Loc::Usage { .. }) && !app.tab().loc.gives_groups());
@@ -116,8 +119,8 @@ pub fn view_menu(app: &mut App) {
     let pt = crate::win::to_screen(app, r.x, r.b() + 4.0);
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        for (k, (name, view)) in VIEWS.iter().enumerate() {
-            append(m, C_VIEW0 + k as u32, name, app.tab().view == *view, true);
+        for (name, view, id) in &VIEWS {
+            append(m, *id, name, app.tab().view == *view, true);
         }
         sep(m);
         sort_items(app, submenu(m, "Řadit podle"));
@@ -132,8 +135,9 @@ pub fn view_menu(app: &mut App) {
 /// Runs a command of these menus; other ids do nothing.
 pub fn command(app: &mut App, cmd: u32) {
     match cmd {
+        C_BOXES => crate::prefs::change(app, |p| p.boxes = !p.boxes),
         C_FOLDERS_FIRST => crate::prefs::change(app, |p| p.folders_first = !p.folders_first),
-        c if (C_VIEW0..C_VIEW0 + 5).contains(&c) => app.set_view(VIEWS[(c - C_VIEW0) as usize].1),
+        c if VIEWS.iter().any(|v| v.2 == c) => VIEWS.iter().filter(|v| v.2 == c).for_each(|v| app.set_view(v.1)),
         c if (C_GROUP0..C_GROUP0 + crate::groups::KEYS.len() as u32).contains(&c) => app.set_group(crate::groups::KEYS[(c - C_GROUP0) as usize].0),
         C_SORT_ASC | C_SORT_DESC => {
             let key = app.tab().sort;

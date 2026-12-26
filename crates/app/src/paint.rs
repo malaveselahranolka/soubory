@@ -147,6 +147,7 @@ fn paint_pane(app: &mut App, c: &mut Canvas, t: &Theme) {
         View::Gallery => crate::views::paint_gallery(app, c, t),
         View::List => list_view(app, c, t),
         View::Tiles => tiles_view(app, c, t),
+        View::Names => crate::names::paint(app, c, t),
     }
     band(app, c, t);
     if let Some(r) = crate::win::rename_rect(app) {
@@ -261,11 +262,12 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
 
     let glyphs = [g::VIEW_ICONS, g::VIEW_LIST, g::VIEW_COLUMNS, g::VIEW_GALLERY];
     if l.view_btn.w > 0.0 {
-        let k = [View::Icons, View::List, View::Columns, View::Gallery].iter().position(|v| *v == tab.view);
+        let like = if tab.view == View::Names { View::List } else { tab.view };
+        let k = [View::Icons, View::List, View::Columns, View::Gallery].iter().position(|v| *v == like);
         if let (Some(g), false) = (&t.glass, l.search_icon) {
             capsule(c, t, l.view_btn, g.control);
         }
-        // Tiles has no glyph of its own: the grid's.
+        // Tiles and names have no glyph of their own: the grid's and the list's.
         button(app, c, t, l.view_btn, Hit::ViewMenu, glyphs[k.unwrap_or(0)], true);
     }
     if l.views[0].w > 0.0 {
@@ -329,6 +331,8 @@ fn view_switcher(app: &App, c: &mut Canvas, t: &Theme, glyphs: [crate::phosphor:
         View::Gallery => 3,
         // Tiles has no segment (Finder's four); it lives in the View menu and Ctrl+5.
         View::Tiles => usize::MAX,
+        // Nor have names (Ctrl+6).
+        View::Names => usize::MAX,
     };
     for (k, (r, gl)) in l
         .views
@@ -456,7 +460,9 @@ fn side_rects(app: &App) -> Vec<Rect> {
                 y += DIVIDER;
             }
             Row::Item { .. } | Row::Note { .. } => {
-                let h = if matches!(&rows[k], Row::Item { usage: Some(_), .. }) { DRIVE_ROW } else { SIDE_ROW };
+                let h = if crate::tree::folded(&rows[k]) {
+                    0.0
+                } else if matches!(&rows[k], Row::Item { usage: Some(_), .. }) { DRIVE_ROW } else { SIDE_ROW };
                 out.push(Rect::new(INSET, y, w - 2.0 * INSET, h));
                 y += h;
             }
@@ -649,7 +655,7 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
     let mut hover_tag = None;
     for (rr, (k, row)) in side_rects(app).into_iter().zip(app.side_rows.iter().enumerate()) {
         let r = Rect::new(s.x + rr.x, top + rr.y, rr.w, rr.h);
-        if r.b() < s.y || r.y > s.b() {
+        if r.b() < s.y || r.y > s.b() || crate::tree::folded(row) {
             continue;
         }
         let selected = side_selected(app, row);
@@ -896,11 +902,13 @@ fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
         if app.hover == Hit::Header(col) {
             c.round(r.inset(2.0, 3.0), 5.0, t.hover);
         }
-        header_cell(c, t, r, columns::title(&tab.loc, col), col, sorted_by(app, col), moving.is_some_and(|m| m.0 == col));
+        let room = if col == Col::Name { crate::boxes::indent(app) } else { 0.0 };
+        header_cell(c, t, r.cut_left(room), columns::title(&tab.loc, col), col, sorted_by(app, col), moving.is_some_and(|m| m.0 == col));
         if k > 0 {
             c.vline(r.x, r.y + 8.0, r.b() - 8.0, t.edge);
         }
     }
+    crate::boxes::draw_head(app, c, t);
     if let Some((col, x, line)) = moving {
         let w = columns::rects(app).iter().find(|c| c.0 == col).map_or(0.0, |c| c.2);
         let r = Rect::new(x, h.y, w, h.h);
@@ -975,9 +983,23 @@ pub fn thumb(c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<cr
     crate::thumbs::image(c, path, e.modified, e.attrs, px, own.is_some())
 }
 
+/// `thumb` for an item among others: none with "Vždy ikony, nikdy miniatury", but the icon a
+/// program or a shortcut has in itself comes the same way.
+pub fn thumb_in_list(app: &App, c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<crate::fileicons::Own>, px: f32) -> Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap, f32, f32, bool)> {
+    if app.prefs.icons_only && (e.is_dir || !crate::fileicons::SHELL_EXT.contains(&crate::fileicons::ext_of(e).as_str())) {
+        return None;
+    }
+    thumb(c, path, e, own, px)
+}
+
+/// The colour of a name that is not selected.
+pub fn name_ink(app: &App, t: &Theme, e: &fsys::Entry) -> Color {
+    if app.prefs.ntfs_colors { t.name(e.attrs) } else { t.ink }
+}
+
 /// Entry `i`'s icon in `r`: fm's own, or the shell's.
 #[allow(clippy::too_many_arguments)]
-fn item_icon(app: &mut App, c: &mut Canvas, t: &Theme, i: usize, e: &fsys::Entry, own: Option<crate::fileicons::Own>, r: Rect, on: Option<Color>, dim: f32) {
+pub fn item_icon(app: &mut App, c: &mut Canvas, t: &Theme, i: usize, e: &fsys::Entry, own: Option<crate::fileicons::Own>, r: Rect, on: Option<Color>, dim: f32) {
     match own {
         Some(o) => crate::fileicons::draw(c, t, o, e, r, on, dim),
         None => {
@@ -1090,7 +1112,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         }
         let e = app.tab().entries[i].clone();
         let (dim, faint) = crate::shell::dim(&e, || app.tab().path_of(i));
-        let ink = if selected { look.ink } else { t.ink };
+        let ink = if selected { look.ink } else { name_ink(app, t, &e) };
         let ink2 = if selected { look.ink } else { t.ink2 };
         let own = own_icon(app, &e);
         let on = look.glyph.filter(|_| selected);
@@ -1099,6 +1121,8 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             let cell = Rect::new(*cx, r.y, *cw, r.h);
             match col {
                 Col::Name => {
+                    crate::boxes::draw(app, c, t, i, selected.then_some(look));
+                    let cell = cell.cut_left(crate::boxes::indent(app));
                     let ir = Rect::new(cell.x + 6.0, r.cy() - 8.0, 16.0, 16.0);
                     match own {
                         Some(o) => crate::fileicons::draw(c, t, o, &e, ir, on, dim),
@@ -1170,7 +1194,7 @@ fn pin_clip(app: &App, c: &mut Canvas) -> bool {
 }
 
 /// Group by headers, then the one pinned to the top over the rows scrolling under it.
-fn group_headers(app: &App, c: &mut Canvas, t: &Theme) {
+pub fn group_headers(app: &App, c: &mut Canvas, t: &Theme) {
     let groups = app.shown_groups();
     if groups.is_empty() {
         return;
@@ -1388,7 +1412,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let (icon, name) = tiles_parts(app, i);
         let own = own_icon(app, &e);
         let path = app.tab().path_of(i);
-        match thumb(c, &path, &e, own, icon.w) {
+        match thumb_in_list(app, c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
                 let is_thumb = is_thumb && !e.is_dir && !crate::overlay::is_link(&e);
                 let k = (icon.w / w).min(icon.h / h);
@@ -1402,7 +1426,8 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             None => item_icon(app, c, t, i, &e, own, icon, look.glyph.filter(|_| selected), dim),
         }
         crate::overlay::draw(app, c, &path, &e, icon, dim);
-        let (ink, ink2) = if selected { (look.ink, look.ink) } else { (t.ink, t.ink2) };
+        crate::boxes::draw(app, c, t, i, selected.then_some(look));
+        let (ink, ink2) = if selected { (look.ink, look.ink) } else { (name_ink(app, t, &e), t.ink2) };
         let mut name_r = name;
         let mask = crate::tags::mask(&path);
         if mask != 0 {
@@ -1449,7 +1474,7 @@ pub fn tile_parts(app: &App, i: usize) -> (Rect, Rect) {
 
 pub fn tile_hit(app: &App, i: usize, x: f32, y: f32) -> bool {
     let (icon, name) = tile_parts(app, i);
-    icon.inset(-4.0, -4.0).contains(x, y) || name.contains(x, y)
+    icon.inset(-4.0, -4.0).contains(x, y) || name.contains(x, y) || crate::boxes::at(app, i, x, y)
 }
 
 fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
@@ -1496,7 +1521,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let own = own_icon(app, &e);
         let (dim, faint) = crate::shell::dim(&e, || app.tab().path_of(i));
         let path = app.tab().path_of(i);
-        match thumb(c, &path, &e, own, icon.w) {
+        match thumb_in_list(app, c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
                 let is_thumb = is_thumb && !e.is_dir && !crate::overlay::is_link(&e);
                 let k = (icon.w / w).min(icon.h / h);
@@ -1511,6 +1536,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             None => item_icon(app, c, t, i, &e, own, icon, None, dim),
         }
         crate::overlay::draw(app, c, &path, &e, icon, dim);
+        crate::boxes::draw(app, c, t, i, None);
         if renaming == Some(i) {
             continue;
         }
@@ -1536,7 +1562,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             };
             look.draw(c, cap, 5.0);
         }
-        let ink = if selected { look.ink } else { t.ink };
+        let ink = if selected { look.ink } else { name_ink(app, t, &e) };
         if one_line {
             c.text(
                 e.shown(app.prefs.show_ext),

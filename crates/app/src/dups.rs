@@ -1201,10 +1201,15 @@ fn settle(app: &mut App, id: u64, now: &HashMap<PathBuf, bool>) {
 
 const LAST_ONE: &str = "Aspoň jedna kopie musí zůstat.";
 
+/// Whether `x` on row `i` is in the column with the boxes.
+pub fn at(app: &App, i: usize, x: f32) -> bool {
+    ticked(app.tab(), i).is_some() && in_column(app, SortKey::Ticked, x)
+}
+
 /// A press on row `i`. True: it was in the column with the boxes and is dealt with; the selection
 /// stays as it is.
 pub fn press(app: &mut App, i: usize, x: f32) -> bool {
-    let on = ticked(app.tab(), i).is_some() && in_column(app, SortKey::Ticked, x);
+    let on = at(app, i, x);
     if on {
         app.focus = crate::app::Focus::Content;
         turn(app, &[i]);
@@ -2626,12 +2631,16 @@ mod tests {
         assert_eq!((ticks(&app).as_str(), note(&mut app).as_str()), ("-x---", LAST_ONE));
         press(&mut app, 1, SortKey::Ticked);
         assert_eq!((ticks(&app).as_str(), note(&mut app).as_str()), ("-----", ""));
-        // The second click of a quick pair is one too.
+        // The second click of a quick pair is one too, on the selected row as on another.
         let (_, x, _) = crate::columns::rects(&app).into_iter().find(|c| c.0 == SortKey::Ticked).unwrap();
-        let y = app.item_rect(3).cy();
-        app.double_click(x + 9.0, y);
-        assert_eq!(ticks(&app), "---x-");
-        app.double_click(x + 9.0, y);
+        for i in [3, 4] {
+            let y = app.item_rect(i).cy();
+            press(&mut app, i, SortKey::Ticked);
+            app.down_on_row = true;
+            app.second_press(x + 9.0, y, false, false);
+            app.mouse_up(x + 9.0, y, false, false);
+            assert_eq!((ticks(&app).as_str(), app.tab().sel.indices()), ("-----", vec![3]));
+        }
         // Insert on one row, then on all: as many as can be, the first one stays.
         let insert = |app: &mut App| assert!(app.key(windows::Win32::UI::Input::KeyboardAndMouse::VK_INSERT, false, false, false));
         insert(&mut app);

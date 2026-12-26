@@ -312,6 +312,15 @@ impl Theme {
         }
     }
 
+    /// A file's name by its attributes, as in Explorer: green when encrypted, blue when compressed.
+    pub fn name(&self, attrs: u32) -> Color {
+        match attrs {
+            a if a & 0x4000 != 0 => self.code(Class::Text),
+            a if a & 0x800 != 0 => self.code(Class::Key),
+            _ => self.ink,
+        }
+    }
+
     pub fn tag(i: usize) -> Color {
         rgb(TAGS[i % TAGS.len()].0)
     }
@@ -473,6 +482,22 @@ pub fn high_contrast() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coloured_names_are_readable_and_yield_to_high_contrast() {
+        let p = AccentPalette::default();
+        for t in [Theme::light(&p), Theme::dark(&p)] {
+            assert_eq!(t.name(0x20), t.ink);
+            for attrs in [0x800, 0x4000, 0x4800] {
+                for ground in [t.card, crate::paint::over(t.stripe, t.card), crate::paint::over(t.hover, t.card)] {
+                    assert!(contrast(t.name(attrs), ground) >= 4.5, "{attrs:x}");
+                }
+            }
+            assert!(t.name(0x4800) == t.name(0x4000) && t.name(0x800) != t.name(0x4000));
+        }
+        let hc = Theme::high_contrast();
+        assert!(hc.name(0x800) == hc.ink && hc.name(0x4000) == hc.ink);
+    }
 
     #[test]
     fn default_accent_fill_meets_contrast() {

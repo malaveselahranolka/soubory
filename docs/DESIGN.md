@@ -103,4 +103,12 @@ High contrast: system colours (`COLOR_WINDOW`, `COLOR_WINDOWTEXT`, `COLOR_HIGHLI
 
 **Motion:** every action shows its result in the next frame. Only a whole notch of the wheel glides (120 ms) and scroll bars fade (180 ms); neither when animations are off in Windows. Sheets do not fade in either: their text fields are native windows, which cannot fade along with the drawing.
 
+**Pointer over the list:** a row does not light up under it, on purpose: the list stays quiet, and the only fill in it is the selection. What a row offers under the pointer is shown by the thing itself (a check box when they are on, a tooltip for a name cut short). Buttons, the sidebar and the column headers do answer to the pointer.
+
+**Names side by side** ("Názvy", `names.rs`): rows as in the list, columns as wide as the longest name (112–320 px, at least 200 when grouped), scrolling sideways. A selected item is a capsule of its own column, never of the whole width. A group's header keeps to the left edge while its columns go by.
+
+**Check boxes** (off by default, `boxes.rs`): in rows before the icon, which moves in by 22 px, so nothing jumps when one appears; in icons, tiles and the gallery at the icon's top left corner. Empty under the pointer and on the keyboard's item, ticked on what is selected, in the selection's own two colours. The square is the one of the duplicates.
+
+**Coloured names** (off by default): the blue and green of code in the preview, checked against the card, its stripe and hover. On a selected item and in high contrast a name has the colour of any other.
+
 **Words:** Czech, sentence case, verbs on actions ("Nová složka", "Přesunout do koše"), Windows names for Windows things ("Koš", "Vlastnosti").

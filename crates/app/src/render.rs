@@ -121,10 +121,18 @@ pub fn cli(args: &[String]) -> i32 {
         "columns" => View::Columns,
         "gallery" => View::Gallery,
         "tiles" => View::Tiles,
+        "names" => View::Names,
         _ => View::List,
     };
+    // Lines of prefs.txt: "boxes=1;rows=2".
+    if let Some(v) = arg(args, "--prefs") {
+        crate::prefs::parse(&mut app, &v.replace(';', "\n"));
+    }
     if let Some(v) = arg(args, "--view") {
         app.tab_mut().view = view(v);
+    }
+    if let Some(g) = arg(args, "--group") {
+        app.set_group(crate::groups::GroupKey::from_pref(g));
     }
     app.side_pref = !args.iter().any(|a| a == "--nosidebar");
     app.preview_on = args.iter().any(|a| a == "--preview");
@@ -207,6 +215,12 @@ pub fn cli(args: &[String]) -> i32 {
         }
     } else {
         select(&mut app, arg(args, "--select"));
+    }
+    // `--attrs "3=800;4=4000"`: rows with attributes they do not have (hex).
+    for (k, a) in arg(args, "--attrs").unwrap_or_default().split(';').filter_map(|p| p.split_once('=')) {
+        if let (Ok(k), Ok(a)) = (k.parse::<usize>(), u32::from_str_radix(a, 16)) {
+            app.tab_mut().entries[k].attrs |= a;
+        }
     }
     if let Some(stage) = arg(args, "--compare") {
         crate::compare::demo(&mut app, stage);
