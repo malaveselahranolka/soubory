@@ -65,6 +65,7 @@ mod player;
 mod playhost;
 mod png;
 mod media;
+mod names;
 mod overlay;
 mod pool;
 mod palette;

@@ -121,10 +121,14 @@ pub fn cli(args: &[String]) -> i32 {
         "columns" => View::Columns,
         "gallery" => View::Gallery,
         "tiles" => View::Tiles,
+        "names" => View::Names,
         _ => View::List,
     };
     if let Some(v) = arg(args, "--view") {
         app.tab_mut().view = view(v);
+    }
+    if let Some(g) = arg(args, "--group") {
+        app.set_group(crate::groups::GroupKey::from_pref(g));
     }
     app.side_pref = !args.iter().any(|a| a == "--nosidebar");
     app.preview_on = args.iter().any(|a| a == "--preview");

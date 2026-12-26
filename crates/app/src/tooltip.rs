@@ -279,6 +279,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
                 View::Icons => cut(app, e.shown(app.prefs.show_ext), Font::Small, 1.7 * (crate::paint::tile_parts(app, i).1.w - 8.0)),
                 View::Tiles => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::paint::tiles_parts(app, i).1.w),
                 View::Columns => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0),
+                View::Names => cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::names::name_rect(app.item_rect(i)).w),
                 View::Gallery => Some(e.shown(app.prefs.show_ext).to_string()),
             };
             // Why this copy, in whole also where its column has no room.

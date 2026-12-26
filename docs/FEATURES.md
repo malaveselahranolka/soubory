@@ -65,6 +65,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Open in Explorer (escape hatch) | More menu, palette | 🔶 |
 | Open/Save dialogs: New file / New folder button | fm-dialogkit | ✅ |
 | Replace the system Open dialog (Option 2) | `fm_dialog_shim.dll` and fm's own picker (`pick.rs`), only for Claude and Chrome unless `shim-allow.txt` names more | ✅ (end-to-end tests with a host window, tried in both apps) |
+| Explorer's List as „Názvy“ (Ctrl+6, Ctrl+Shift+5): names with small icons in columns side by side, scrolling sideways; arrows go both ways, Page Up and Down by a window; groups stand beside each other under their headers | `names.rs` | ✅ (unit tests, captures), 🔶 by hand |
 
 ## From Finder
 | Feature | Status |
@@ -120,7 +121,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 
 | Keys | What they do |
 |---|---|
-| Ctrl+D; Ctrl+1–5; Ctrl+I | fm's own, different from Explorer: duplicate; icons, list, columns, gallery, tiles; properties |
+| Ctrl+D; Ctrl+1–6; Ctrl+I | fm's own, different from Explorer: duplicate; icons, list, columns, gallery, tiles, names; properties |
 | Backspace, Alt+←, Alt+→, Alt+↑ or Ctrl+↑ | Back, Back, Forward, Up (an Up arrow in the toolbar is an option in Nastavení › Vzhled; also Ctrl+[ and Ctrl+] where the keyboard has them, and the browser keys) |
 | Alt+Home, or the keyboard's own key for the home page | Domů |
 | F4, Alt+D, Ctrl+L, Ctrl+Shift+G | Address (F4 with the ones used before) |
@@ -135,7 +136,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | F11 | Full screen |
 | Ctrl+T, Ctrl+W or Ctrl+F4, Ctrl+Shift+T, Ctrl+(Shift+)Tab, Ctrl+N | Tabs and windows |
 | Enter or Ctrl+↓; Ctrl+Enter; Shift+Enter; Ctrl+Shift+Enter; Alt+Enter | Open; in a new tab; in a new window; as administrator; properties. In the address field Ctrl+Enter and Alt+Enter open a new tab |
-| Ctrl+Shift+1–8 | Explorer's views: icons of 256, 96, 64 and 32 px, list, list, tiles, tiles |
+| Ctrl+Shift+1–8 | Explorer's views: icons of 256, 96, 64 and 32 px, names (Explorer's list), list (its details), tiles, tiles |
 | Alt+P, Ctrl+Shift+P; Ctrl+Shift+S (Ctrl+/ where the keyboard has it) | Preview pane; sidebar |
 | Ctrl with + and −, also on the number pad | Icon size. On a Czech keyboard + is the 1 key, which stays Ctrl+1: use the number pad |
 | Space; Ctrl+Space | Quick Look; adds or takes the focused item |

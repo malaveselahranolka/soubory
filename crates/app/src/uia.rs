@@ -1613,7 +1613,7 @@ pub fn act(app: &mut App, l: LPARAM) {
         (Action::Reveal(_), Kind::Item(i, _)) => app.reveal(i),
         (Action::Reveal(_), Kind::Place(i, _)) => crate::focus::reveal_side(app, i),
         (Action::Reveal(_), Kind::Group(g, _)) => {
-            let top = app.geo().top(g);
+            let top = if app.tab().view == crate::app::View::Names { crate::names::group_x(app, g) } else { app.geo().top(g) };
             crate::scroll::set(app, crate::scroll::Area::Main, top);
         }
         _ => {}

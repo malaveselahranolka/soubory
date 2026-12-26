@@ -100,6 +100,8 @@ pub enum View {
     Gallery,
     /// Explorer's Tiles: a 48 px icon with name, kind and size beside it, in a grid.
     Tiles,
+    /// Explorer's List: names in columns side by side (names.rs).
+    Names,
 }
 
 impl View {
@@ -109,7 +111,11 @@ impl View {
     }
     /// Views that show Group by headers.
     pub fn shows_groups(self) -> bool {
-        matches!(self, View::Icons | View::List | View::Tiles)
+        matches!(self, View::Icons | View::List | View::Tiles | View::Names)
+    }
+    /// Views whose items go on to the right: `Tab::scroll` is sideways there.
+    pub fn sideways(self) -> bool {
+        matches!(self, View::Gallery | View::Names)
     }
 }
 
@@ -193,6 +199,8 @@ pub struct Tab {
     /// Where the user was in this list when they left it.
     pub back: Option<At>,
     pub view: View,
+    /// The longest name's width, for the columns of names.rs.
+    pub names_w: crate::names::Measured,
     pub sort: SortKey,
     pub asc: bool,
     pub icon: f32,
@@ -299,6 +307,7 @@ impl Tab {
             right_on: false,
             loc,
             entries: Vec::new(),
+            names_w: Default::default(),
             icon_idx: Vec::new(),
             sel: Selection::new(0),
             scroll: 0.0,
@@ -1625,7 +1634,7 @@ impl App {
         if !self.tab().view.shows_groups() {
             // Columns and gallery show no groups; the key applies when the view comes back.
             if key != GroupKey::None {
-                self.note("Skupiny se zobrazují v ikonách, seznamu a dlaždicích");
+                self.note("Skupiny se zobrazují v ikonách, seznamu, názvech a dlaždicích");
             }
             return;
         }
@@ -1729,6 +1738,9 @@ impl App {
     }
 
     pub fn group_header_rect(&self, g: usize) -> Rect {
+        if self.tab().view == View::Names {
+            return crate::names::header_rect(self, g);
+        }
         let geo = self.geo();
         let b = self.lay.body;
         Rect::new(b.x, self.content_y0() + geo.top(g), b.w, geo.header_h)
@@ -1736,6 +1748,9 @@ impl App {
 
     /// The header pinned to the top of the view while its group scrolls under it.
     pub fn pinned_header(&self) -> Option<(usize, Rect)> {
+        if self.tab().view == View::Names {
+            return None;
+        }
         let geo = self.geo();
         let y0 = self.content_y0();
         let b = self.lay.body;
@@ -1745,6 +1760,9 @@ impl App {
     pub fn group_header_at(&self, x: f32, y: f32) -> Option<usize> {
         if self.shown_groups().is_empty() || !self.lay.body.contains(x, y) {
             return None;
+        }
+        if self.tab().view == View::Names {
+            return (0..self.shown_groups().len()).find(|&g| self.group_header_rect(g).contains(x, y));
         }
         if let Some((g, r)) = self.pinned_header() {
             if r.contains(x, y) {
@@ -1760,8 +1778,8 @@ impl App {
     /// Items whose rows intersect the view, in order.
     pub fn visible_items(&self) -> Vec<usize> {
         let b = self.lay.body;
-        if self.tab().view == View::Gallery {
-            return self.items_from(|r| r.r() > b.x, |r| r.x >= b.r()).collect();
+        if self.tab().view.sideways() {
+            return self.unfolded(self.items_from(|r| r.r() > b.x, |r| r.x >= b.r()));
         }
         self.unfolded(self.items_from(|r| r.b() > b.y, |r| r.y >= b.b()))
     }
@@ -1809,7 +1827,7 @@ impl App {
     }
 
     /// The items from the first whose rect is `in_` up to the first that is `out`. Rects only move
-    /// down (in the gallery's strip right) with the index, so both ends are binary searches.
+    /// down (in sideways views right) with the index, so both ends are binary searches.
     fn items_from(&self, in_: impl Fn(Rect) -> bool, out: impl Fn(Rect) -> bool) -> std::ops::Range<usize> {
         let first_true = |pred: &dyn Fn(Rect) -> bool| {
             let (mut lo, mut hi) = (0, self.tab().entries.len());
@@ -1853,16 +1871,17 @@ impl App {
         match self.tab().view {
             View::Icons | View::Tiles => 16.0 + self.geo().height(),
             View::Gallery => crate::views::strip_width(self),
+            View::Names => crate::names::width(self),
             // A free row at the end, where the folder itself can be reached.
             View::List => self.geo().height() + 8.0 + layout::row_h(),
             View::Columns => crate::views::column_height(n),
         }
     }
 
-    /// Visible extent along the scroll axis (gallery scrolls its strip horizontally).
+    /// Visible extent along the scroll axis.
     fn viewport(&self) -> f32 {
         match self.tab().view {
-            View::Gallery => crate::views::gallery_parts(self).1.w,
+            v if v.sideways() => self.lay.body.w,
             _ => self.lay.body.h,
         }
     }
@@ -1879,6 +1898,7 @@ impl App {
         match self.tab().view {
             View::Icons | View::Tiles => self.tile_rect(i),
             View::Gallery => crate::views::strip_tile(self, i),
+            View::Names => crate::names::item_rect(self, i),
             _ => self.row_rect(i),
         }
     }
@@ -1899,8 +1919,8 @@ impl App {
             self.fold(self.geo().group_of(f));
         }
         let r = self.item_rect(f);
-        if self.tab().view == View::Gallery {
-            let s = crate::views::gallery_parts(self).1;
+        if self.tab().view.sideways() {
+            let s = self.lay.body;
             let t = self.tab_mut();
             if r.x < s.x + 8.0 {
                 t.scroll -= s.x + 8.0 - r.x;
@@ -1946,6 +1966,7 @@ impl App {
                 }
             }
             View::Gallery => self.items_from(|r| r.r() > x, |r| r.x > x).find(|&i| self.item_rect(i).contains(x, y)),
+            View::Names => crate::names::item_at(self, x, y),
             View::Columns => {
                 let cx = crate::views::col_x(self, t.cols_left.len());
                 if x < cx || x >= cx + layout::COL_W {
@@ -1963,7 +1984,7 @@ impl App {
     }
 
     pub fn items_in(&self, band: &Rect) -> Vec<usize> {
-        let near = if self.tab().view == View::Gallery {
+        let near = if self.tab().view.sideways() {
             self.items_from(|r| r.r() > band.x, |r| r.x > band.r())
         } else {
             self.items_from(|r| r.b() > band.y, |r| r.y > band.b())

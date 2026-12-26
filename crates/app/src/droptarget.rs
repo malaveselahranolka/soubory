@@ -838,10 +838,11 @@ fn autoscroll(app: &mut App, x: f32, y: f32) {
         return;
     }
     const EDGE: f32 = 24.0;
-    let d = if y < b.y + EDGE {
-        -(b.y + EDGE - y) * 0.5
-    } else if y > b.b() - EDGE {
-        (y - (b.b() - EDGE)) * 0.5
+    let (at, from, to) = if app.tab().view.sideways() { (x, b.x, b.r()) } else { (y, b.y, b.b()) };
+    let d = if at < from + EDGE {
+        -(from + EDGE - at) * 0.5
+    } else if at > to - EDGE {
+        (at - (to - EDGE)) * 0.5
     } else {
         0.0
     };
@@ -1386,7 +1387,7 @@ mod tests {
         std::fs::write(dir.join("a.zip"), "x").unwrap();
         let mut app = crate::home::tests::page(&[dir.join("in")], &[dir.join("a.zip")]);
         let dragged = dir.join("x.txt");
-        for view in [View::Tiles, View::List, View::Icons] {
+        for view in [View::Tiles, View::List, View::Icons, View::Names] {
             app.set_view(view);
             app.relayout();
             let at = |app: &mut App, r: Rect, keys: u32| {

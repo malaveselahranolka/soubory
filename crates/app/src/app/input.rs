@@ -227,7 +227,7 @@ impl App {
     fn band_offset(&self) -> (f32, f32) {
         let t = self.tab();
         match t.view {
-            View::Gallery => (t.scroll, 0.0),
+            v if v.sideways() => (t.scroll, 0.0),
             View::Columns => (t.col_scroll, t.scroll),
             View::List => (t.scroll_x, t.scroll),
             _ => (0.0, t.scroll),
@@ -243,10 +243,15 @@ impl App {
     /// The part of row `i` that is the item itself: icon and name. In the list the rest of the row
     /// selects on a click too, but a drag from there is a rubber band.
     pub fn on_name(&self, i: usize, x: f32) -> bool {
-        if self.tab().view != View::List {
+        let view = self.tab().view;
+        if !matches!(view, View::List | View::Names) {
             return true;
         }
         let w = self.gfx().map_or(f32::MAX, |g| g.measure(self.tab().entries[i].shown(self.prefs.show_ext), crate::gfx::Font::Body));
+        if view == View::Names {
+            let n = crate::names::name_rect(self.item_rect(i));
+            return x < n.x + w.min(n.w) + 6.0;
+        }
         x < self.row_rect(i).x + layout::INSET + 28.0 + w.min(crate::paint::name_col_width(self) - 36.0) + 6.0
     }
 
@@ -754,6 +759,13 @@ impl App {
                 };
                 mv(self, d)
             }
+            (VK_LEFT, _, _, false) | (VK_RIGHT, _, _, false) | (VK_PRIOR, ..) | (VK_NEXT, ..) if view == View::Names => {
+                // Without a focus the first step is the usual one.
+                let on = matches!(vk, VK_RIGHT | VK_NEXT);
+                let page = matches!(vk, VK_PRIOR | VK_NEXT);
+                let d = self.tab().sel.focus.map_or(if on { 1 } else { -1 }, |f| crate::names::beside(self, f, on, page) as isize - f as isize);
+                mv(self, d)
+            }
             (VK_LEFT, _, _, false) if cols > 1 || view == View::Gallery => mv(self, -1),
             (VK_RIGHT, _, _, false) if cols > 1 || view == View::Gallery => mv(self, 1),
             (VK_LEFT, false, false, false) if view == View::Columns => {
@@ -846,6 +858,7 @@ impl App {
             (VK_3, true, false, false) => self.set_view(View::Columns),
             (VK_4, true, false, false) => self.set_view(View::Gallery),
             (VK_5, true, false, false) => self.set_view(View::Tiles),
+            (VK_6, true, false, false) => self.set_view(View::Names),
             (VK_OEM_PERIOD, true, true, false) => self.toggle_hidden(),
             (VK_F, true, true, false) => keys::search_other(self),
             (VK_F, true, false, false)

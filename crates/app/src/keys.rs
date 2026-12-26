@@ -32,15 +32,16 @@ fn zoom_in(vk: VIRTUAL_KEY, layout: HKL) -> Option<f32> {
     }
 }
 
-/// Explorer's Ctrl+Shift+1 to 8: four icon sizes, list, details, tiles, content. fm's list is
-/// both list and details, its tiles stand for content too.
+/// Explorer's Ctrl+Shift+1 to 8: four icon sizes, list, details, tiles, content. Its list are
+/// fm's names, its details fm's list; the tiles stand for content too.
 pub fn explorer_view(app: &mut App, n: u16) {
     let (view, icon) = match n {
         1 => (View::Icons, 256.0),
         2 => (View::Icons, 96.0),
         3 => (View::Icons, 64.0),
         4 => (View::Icons, 32.0),
-        5 | 6 => (View::List, 0.0),
+        5 => (View::Names, 0.0),
+        6 => (View::List, 0.0),
         _ => (View::Tiles, 0.0),
     };
     if view == View::Icons {
@@ -146,7 +147,7 @@ mod tests {
         a.go(Loc::Folder(r"X:\a\b".into()));
         key(&mut a, VK_BACK, false, false, false);
         assert_eq!(a.tab().loc, Loc::Folder(r"X:\a".into()));
-        for (vk, view) in [(VK_1, View::Icons), (VK_6, View::List), (VK_7, View::Tiles), (VK_5, View::List)] {
+        for (vk, view) in [(VK_1, View::Icons), (VK_6, View::List), (VK_7, View::Tiles), (VK_5, View::Names)] {
             key(&mut a, vk, true, true, false);
             assert_eq!(a.tab().view, view);
         }

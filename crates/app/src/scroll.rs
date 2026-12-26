@@ -43,7 +43,7 @@ pub struct Bar {
 }
 
 /// Strip width, and the thumb's widths at rest and under the pointer.
-const STRIP: f32 = 12.0;
+pub const STRIP: f32 = 12.0;
 const THIN: f32 = 3.0;
 const WIDE: f32 = 7.0;
 const THUMB_MIN: f32 = 32.0;
@@ -125,6 +125,7 @@ pub fn bars(app: &App) -> Vec<Bar> {
             let s = crate::views::gallery_parts(app).1;
             add(Area::Main, false, s.bottom(STRIP), crate::views::strip_width(app), s.w, t.scroll);
         }
+        View::Names => add(Area::Main, false, b.bottom(STRIP), app.content_height(), b.w, t.scroll),
         View::Columns => {
             let across = crate::views::columns_width(app);
             let h = if across > b.w + 0.5 { b.cut_bottom(STRIP) } else { b };
@@ -230,7 +231,7 @@ fn under(app: &App, x: f32, y: f32, across: bool) -> Area {
         return Area::Preview;
     }
     match app.tab().view {
-        View::Gallery => Area::Main,
+        v if v.sideways() => Area::Main,
         _ if across => Area::Across,
         View::Columns => {
             let k = ((x - l.body.x + app.tab().col_scroll) / COL_W).floor().max(0.0) as usize;
@@ -260,6 +261,8 @@ impl App {
         // Tall tiles move by their own measure: three rows of text would be a crawl.
         let line = match self.tab().view {
             View::Icons | View::Tiles if area == Area::Main => (self.grid().tile_h.min(self.lay.body.h) / 3.0).max(row_h()),
+            // A notch of the usual three lines is one column.
+            View::Names if area == Area::Main => crate::names::column(self) / 3.0,
             _ => row_h(),
         };
         let step = delta / 120.0 * lines * line * if across { 1.0 } else { -1.0 };
@@ -317,7 +320,7 @@ impl App {
                 View::Icons
             }
             View::Tiles => View::List,
-            View::List | View::Columns if up => View::Tiles,
+            View::List | View::Columns | View::Names if up => View::Tiles,
             View::Gallery if !up => View::Icons,
             v => v,
         };
@@ -327,7 +330,7 @@ impl App {
             self.relayout();
         }
         if let (Some(i), Some(was)) = (anchor.filter(|&i| i < self.tab().entries.len()), before) {
-            if !matches!(self.tab().view, View::Gallery) {
+            if !self.tab().view.sideways() {
                 self.tab_mut().scroll += self.item_rect(i).cy() - was;
                 self.clamp_scroll();
             }
@@ -422,7 +425,7 @@ impl App {
         let speed = |d: f32| (d * 0.3).clamp(-36.0, 36.0) + d.signum() * f32::from(d != 0.0) * 2.0;
         let (dx, dy) = (speed(past(x, b.x, b.r())), speed(past(y, b.y, b.b())));
         let (main, across) = match self.tab().view {
-            View::Gallery => (dx, 0.0),
+            v if v.sideways() => (dx, 0.0),
             _ => (dy, dx),
         };
         for (area, d) in [(Area::Main, main), (Area::Across, across)] {
@@ -619,17 +622,17 @@ mod tests {
     #[test]
     fn a_bar_only_where_there_is_more() {
         assert!(bar(&app_with(5, View::List), Area::Main).is_none());
-        for v in [View::List, View::Icons, View::Tiles, View::Gallery, View::Columns] {
+        for v in [View::List, View::Icons, View::Tiles, View::Gallery, View::Columns, View::Names] {
             let app = app_with(500, v);
             let b = bar(&app, Area::Main).unwrap_or_else(|| panic!("{v:?}"));
-            assert_eq!(b.vertical, v != View::Gallery);
+            assert_eq!(b.vertical, !v.sideways());
             assert_eq!(app.hit(b.thumb().cx(), b.thumb().cy()), Hit::Scroll(Area::Main), "{v:?}");
         }
     }
 
     #[test]
     fn the_thumb_drags_from_end_to_end_and_the_track_pages() {
-        for v in [View::List, View::Gallery] {
+        for v in [View::List, View::Gallery, View::Names] {
             let mut app = app_with(500, v);
             let b = bar(&app, Area::Main).unwrap();
             let t = b.thumb();

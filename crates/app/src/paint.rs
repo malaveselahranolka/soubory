@@ -147,6 +147,7 @@ fn paint_pane(app: &mut App, c: &mut Canvas, t: &Theme) {
         View::Gallery => crate::views::paint_gallery(app, c, t),
         View::List => list_view(app, c, t),
         View::Tiles => tiles_view(app, c, t),
+        View::Names => crate::names::paint(app, c, t),
     }
     band(app, c, t);
     if let Some(r) = crate::win::rename_rect(app) {
@@ -261,11 +262,12 @@ fn toolbar(app: &App, c: &mut Canvas, t: &Theme) {
 
     let glyphs = [g::VIEW_ICONS, g::VIEW_LIST, g::VIEW_COLUMNS, g::VIEW_GALLERY];
     if l.view_btn.w > 0.0 {
-        let k = [View::Icons, View::List, View::Columns, View::Gallery].iter().position(|v| *v == tab.view);
+        let like = if tab.view == View::Names { View::List } else { tab.view };
+        let k = [View::Icons, View::List, View::Columns, View::Gallery].iter().position(|v| *v == like);
         if let (Some(g), false) = (&t.glass, l.search_icon) {
             capsule(c, t, l.view_btn, g.control);
         }
-        // Tiles has no glyph of its own: the grid's.
+        // Tiles and names have no glyph of their own: the grid's and the list's.
         button(app, c, t, l.view_btn, Hit::ViewMenu, glyphs[k.unwrap_or(0)], true);
     }
     if l.views[0].w > 0.0 {
@@ -329,6 +331,8 @@ fn view_switcher(app: &App, c: &mut Canvas, t: &Theme, glyphs: [crate::phosphor:
         View::Gallery => 3,
         // Tiles has no segment (Finder's four); it lives in the View menu and Ctrl+5.
         View::Tiles => usize::MAX,
+        // Nor have names (Ctrl+6).
+        View::Names => usize::MAX,
     };
     for (k, (r, gl)) in l
         .views
@@ -977,7 +981,7 @@ pub fn thumb(c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<cr
 
 /// Entry `i`'s icon in `r`: fm's own, or the shell's.
 #[allow(clippy::too_many_arguments)]
-fn item_icon(app: &mut App, c: &mut Canvas, t: &Theme, i: usize, e: &fsys::Entry, own: Option<crate::fileicons::Own>, r: Rect, on: Option<Color>, dim: f32) {
+pub fn item_icon(app: &mut App, c: &mut Canvas, t: &Theme, i: usize, e: &fsys::Entry, own: Option<crate::fileicons::Own>, r: Rect, on: Option<Color>, dim: f32) {
     match own {
         Some(o) => crate::fileicons::draw(c, t, o, e, r, on, dim),
         None => {
@@ -1170,7 +1174,7 @@ fn pin_clip(app: &App, c: &mut Canvas) -> bool {
 }
 
 /// Group by headers, then the one pinned to the top over the rows scrolling under it.
-fn group_headers(app: &App, c: &mut Canvas, t: &Theme) {
+pub fn group_headers(app: &App, c: &mut Canvas, t: &Theme) {
     let groups = app.shown_groups();
     if groups.is_empty() {
         return;

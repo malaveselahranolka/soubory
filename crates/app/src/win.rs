@@ -1429,6 +1429,7 @@ fn dev_flags(app: &mut App) {
             "columns" => crate::app::View::Columns,
             "gallery" => crate::app::View::Gallery,
             "tiles" => crate::app::View::Tiles,
+            "names" => crate::app::View::Names,
             _ => crate::app::View::List,
         };
         app.set_view(view);
@@ -1780,7 +1781,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 } else {
                     (r.x + 40.0, r.cy())
                 };
-                if y < b.y || y > b.b() || pinned.is_some_and(|p| p.contains(x, y)) {
+                if !b.contains(x, y) || pinned.is_some_and(|p| p.contains(x, y)) {
                     continue;
                 }
                 if app.hit(x, y) == crate::app::Hit::Row(i) { ok += 1 } else { bad.push(i) }
@@ -1788,7 +1789,7 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
             for g in 0..app.shown_groups().len() {
                 let r = app.group_header_rect(g);
                 let (x, y) = (r.x + 30.0, r.cy());
-                if y > b.y && y < b.b() && !pinned.is_some_and(|p| p.contains(x, y)) && app.hit(x, y) != crate::app::Hit::Group(g) {
+                if b.contains(x, y) && !pinned.is_some_and(|p| p.contains(x, y)) && app.hit(x, y) != crate::app::Hit::Group(g) {
                     bad.push(10_000 + g);
                 }
             }
