@@ -579,11 +579,20 @@ pub fn bodies(app: &App) -> Rect {
     if both(app) { app.lay.body.union(&app.side.lay.body) } else { app.lay.body }
 }
 
+/// The line is held or under the pointer.
+fn line_lit(app: &App) -> bool {
+    app.hover == Hit::PaneResize || matches!(app.drag, Drag::Panes { .. })
+}
+
 /// What two panes have more than one: the line between them, and one along the top of the pane in
 /// use, from the end of one round corner to the start of the other.
 pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
     let Some(d) = app.lay.divider else { return };
     c.vline(d.cx(), d.y, d.b(), t.edge);
+    // Under the pointer it is two pixels wide, as the edge of the sidebar is.
+    if line_lit(app) {
+        c.vline(d.cx() - 1.0 / c.scale, d.y, d.b(), t.edge);
+    }
     let p = app.lay.pane.inset(if t.glass.is_some() { layout::PANE_RADIUS } else { layout::CARD_RADIUS }, 0.0);
     let ink = if !app.active { t.ink4 } else if t.mode == Mode::HighContrast { t.accent } else { t.accent_glyph };
     c.round(Rect::new(p.x, p.y, p.w, 2.0).snap(c.scale), 1.0, ink);
@@ -857,6 +866,9 @@ pub(crate) mod tests {
         let was = share(&app).unwrap();
         assert!((was - 0.5).abs() < 0.01);
         let at = app.lay.divider.unwrap();
+        assert!(!line_lit(&app));
+        app.mouse_move(at.x + 1.0, 300.0);
+        assert!(line_lit(&app));
         app.mouse_down(at.x + 1.0, 300.0, false, false);
         app.mouse_move(at.x + 81.0, 300.0);
         assert!((app.lay.divider.unwrap().x - at.x - 80.0).abs() <= 1.0);
@@ -865,7 +877,10 @@ pub(crate) mod tests {
         assert_eq!(app.side.lay.pane.w, PANE_MIN);
         app.mouse_move(-5000.0, 300.0);
         assert_eq!(app.lay.pane.w, PANE_MIN);
+        assert!(line_lit(&app));
         app.mouse_up(-5000.0, 300.0, false, false);
+        app.mouse_move(app.lay.pane.x + 60.0, 300.0);
+        assert!(!line_lit(&app));
         let left = share(&app).unwrap();
         crate::focus::to(&mut app, Hit::PaneResize);
         assert!(crate::focus::key(&mut app, VK_RIGHT, false, false, false));
