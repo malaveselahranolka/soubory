@@ -12,7 +12,7 @@ use std::{
         fs::{FileExt, OpenOptionsExt},
         io::AsRawHandle,
     },
-    path::{Path, PathBuf},
+    path::Path,
     time::Duration,
 };
 use windows::Win32::{
@@ -271,7 +271,7 @@ fn fill(f: &File, buf: &mut [u8], off: u64) -> Result<usize> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::{cell::Cell, fs, io::Write};
+    use std::{cell::Cell, fs, io::Write, path::PathBuf};
 
     thread_local! {
         /// Files have no number and no time of change, as on FAT (on this thread).
