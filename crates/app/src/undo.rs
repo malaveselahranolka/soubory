@@ -59,7 +59,7 @@ struct Kept {
     why: Vec<String>,
     /// Old versions that are out of the bin and wait beside their places („~fm-a.txt“), by where they lay there.
     waits: HashMap<String, Back>,
-    /// One of them is the only one left in its folder: the step stays until it has its name.
+    /// The new version of one of them is not in the folder any more: the step stays until this one has its name.
     nameless: bool,
 }
 
@@ -398,9 +398,22 @@ pub fn redo(app: &mut App) {
     step(app, false);
 }
 
+/// The next step of `from` needs a file that has only half gone the other way: its new version is in the bin, and the
+/// old one waits for its name in a step of `to`. What it is and what waits; `key` ends that.
+fn half(from: &[Step], to: &[Step], key: &str) -> Option<String> {
+    let step = from.last()?;
+    let waits: HashMap<String, (&PathBuf, &Back)> = to.iter().filter(|s| s.id != step.id).flat_map(|s| s.waits.values()).filter_map(|b| b.its.as_ref().map(|i| (ops::key(&i.0), (&i.0, b)))).collect();
+    let (p, b) = step.facts.iter().flat_map(both).find_map(|p| waits.get(&ops::key(p)))?;
+    Some(format!("{} („{}“ zatím čeká jako „{}“, dokončí to {key})", step.what, ops::name(p), ops::name(&b.to)))
+}
+
 fn step(app: &mut App, back: bool) {
     if let Some(why) = progress::no_undo() {
         app.fail(&why);
+        return;
+    }
+    if let Some(why) = S.with_borrow(|s| if back { half(&s.undo, &s.redo, "Ctrl+Y") } else { half(&s.redo, &s.undo, "Ctrl+Z") }) {
+        app.fail(&format!("Nejde {} {why}.", if back { "vrátit" } else { "zopakovat" }));
         return;
     }
     let (step, next) = S.with(|s| {
@@ -717,25 +730,30 @@ fn reverse(owner: HWND, Step { facts, of, other, waits, .. }: Step) -> Outcome {
     late.retain(|k| out.other.get(k).is_some_and(|o| ways.blocked(o).is_none()));
     kept.retain(|f| !is_of(f, &late, &out.other));
     // (Nobody knows where one went that waited in the folder.)
-    let (mut waited, mut n) = (Vec::new(), 0);
+    let (mut waited, mut here, mut binned) = (Vec::new(), 0, 0);
     for k in lone.iter().chain(&late) {
         let bin = &out.other[k];
         match (came.borrow().get(&ops::key(bin)), out.other.get(&ops::key(bin))) {
             (Some(b), Some(p)) => waited.push(format!("„{}“ zůstává, druhá verze „{}“ tu už není", ops::name(p), ops::name(&b.to))),
-            _ => n += 1,
+            _ if crate::tags::binned(bin) => binned += 1,
+            // (Deleted from the folder, maybe into the bin.)
+            _ => here += 1,
         }
     }
     why.splice(0..0, waited);
-    match n {
-        0 => {}
-        1 => why.insert(0, "1 položka zůstává, druhá verze už v koši není".into()),
-        n => why.insert(0, format!("{} {}, druhé verze už v koši nejsou", ops::items(n), if n < 5 { "zůstávají" } else { "zůstává" })),
+    for (n, from) in [(here, "tu už"), (binned, "už v koši")] {
+        match n {
+            0 => {}
+            1 => why.insert(0, format!("1 položka zůstává, druhá verze {from} není")),
+            n => why.insert(0, format!("{} {}, druhé verze {from} nejsou", ops::items(n), if n < 5 { "zůstávají" } else { "zůstává" })),
+        }
     }
     kept.reverse();
     let (mut waits, mut nameless) = (HashMap::new(), false);
     for f in &kept {
         if let Fact::Recycled(was, bin) = f && let Some((k, b)) = came.borrow_mut().remove_entry(&ops::key(bin)) {
-            nameless |= ops::there(&b.to) && !ops::there(was);
+            // (Its name may be taken by another file, that is not its new version.)
+            nameless |= ops::there(&b.to) && (b.its.is_some() || !ops::there(was));
             drop_record(bin);
             waits.insert(k, b);
         }
@@ -950,7 +968,9 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<(&[&Fact], &Late)>, came:
             }
             let there = ops::there(&b.to);
             let away = if there { None } else { away(&b.to, &mut ways) };
-            if there && (beside || b.stuck.is_some()) || away.is_some() {
+            // (What was done before its disk went out is done.)
+            let done = b.its.is_some() && b.stuck.is_none();
+            if there && (beside || b.stuck.is_some()) || away.is_some() && !done {
                 came.borrow_mut().insert(ops::key(bin), b);
                 kept.push((*f).clone());
                 blocked = blocked.or(away);
@@ -962,10 +982,12 @@ fn run_back(owner: HWND, run: &[&Fact], to_bin: Option<(&[&Fact], &Late)>, came:
             if let Some((_, new)) = &b.its {
                 out.other.insert(ops::key(bin), new.clone());
             }
-            if there {
+            if there || away.is_some() {
                 back.push(Fact::Moved(bin.clone(), b.to));
                 asked.push((f, item));
             } else {
+                // (Nobody knows where this one is: no path, so that it is not taken for one the bin has lost.)
+                out.other.extend(new.map(|(_, new)| (ops::key(new), PathBuf::new())));
                 let other = new.map_or(String::new(), |_| format!(", druhá verze „{}“ je v koši", ops::name(was)));
                 why.push(format!("„{}“ tu už není{other}", ops::name(&b.to)));
             }

@@ -737,8 +737,10 @@ fn a_new_version_stays_while_the_old_one_cannot_come_back() {
 /// Exchanged, and undone too with `back`: which way it goes next, and the way after that.
 type Way = fn(&mut App);
 fn one(tag: &str, back: bool) -> (Own, App, [Way; 2]) {
+    one_in(Own::new(tag), back)
+}
+fn one_in(t: Own, back: bool) -> (Own, App, [Way; 2]) {
     crate::undo::forget_steps();
-    let t = Own::new(tag);
     t.0.file(LEFT, "a.txt", "nová verze", 0.0);
     t.0.file(RIGHT, "a.txt", "stará", 50.0);
     let mut app = app();
@@ -761,7 +763,7 @@ fn a_version_in_the_place_of_a_deleted_one_is_the_only_one() {
         assert_eq!(is["a.txt"].0, if back { "nová verze" } else { "stará" }, "{}", said(&app));
         again(&mut app);
         assert_eq!(t.all(RIGHT), is, "{}", said(&app));
-        assert!(said(&app).ends_with("(1 položka zůstává, druhá verze už v koši není)"), "{}", said(&app));
+        assert!(said(&app).ends_with("(1 položka zůstává, druhá verze tu už není)"), "{}", said(&app));
     }
 }
 
@@ -881,7 +883,27 @@ fn stuck(t: &Own, how: &'static [(&'static str, &'static [bool])], again: bool) 
 }
 
 fn texts(t: &Own) -> Vec<(String, String)> {
+    if let Ok(d) = std::fs::read_dir(t.0.0.join("venku")) {
+        let mut all: Vec<_> = d.map(|e| e.unwrap()).map(|e| (e.file_name().into_string().unwrap(), std::fs::read_to_string(e.path()).unwrap())).collect();
+        all.sort();
+        return all;
+    }
     t.all(RIGHT).into_iter().map(|(n, v)| (n, v.0)).collect()
+}
+
+/// The disk with the right side is taken out, or is back: its files are in „venku“ meanwhile, and a link leads to a
+/// drive that is not there.
+fn plug(dir: &Path, out: bool) {
+    let (p, away) = (long_form(dir).join("vpravo"), dir.join("venku"));
+    if out {
+        // (Somebody may just be reading it.)
+        assert!(patiently(|| std::fs::rename(&p, &away).is_ok()));
+        crate::links::tests::junction(&p, &fsys::free_drive(0).join("nic").to_string_lossy());
+    } else {
+        std::fs::remove_dir(&p).unwrap();
+        assert!(patiently(|| std::fs::rename(&away, &p).is_ok()));
+    }
+    assert_eq!((crate::links::leaves(&p), fsys::Ways::default().blocked(&p.join("a.txt")).is_some()), (out, out));
 }
 
 /// After a press: what is in the folder, what was said, and what each stack has, the one `one` goes on with first.
@@ -1221,6 +1243,9 @@ fn a_nameless_version_that_was_deleted_leaves_the_one_in_the_bin() {
         after(&t, &app, back, &[], &format!("{}: {A} („~fm-a.txt“ tu už není, druhá verze „a.txt“ je v koši)", w[0]), [&[], &[&["a.txt > koš"]]]);
         again(&mut app);
         after(&t, &app, back, &[("a.txt", is)], &format!("{}: {A}", v[0]), [&[&["koš > a.txt"]], &[]]);
+        // Of the bin nothing is said: who deleted the other one may have put it there.
+        go(&mut app);
+        after(&t, &app, back, &[("a.txt", is)], &format!("{}: {A} (1 položka zůstává, druhá verze tu už není)", w[2]), [&[], &[]]);
     }
 }
 
@@ -1244,7 +1269,7 @@ fn the_only_version_left_gets_the_name() {
         }
         assert_eq!(said(&app), format!("Vráceno: {A}"));
         again(&mut app);
-        after(&t, &app, false, files, &format!("Zopakovat se nepodařilo: {A} (1 položka zůstává, druhá verze už v koši není)"), [&[], &[]]);
+        after(&t, &app, false, files, &format!("Zopakovat se nepodařilo: {A} (1 položka zůstává, druhá verze tu už není)"), [&[], &[]]);
     }
 }
 
@@ -1264,6 +1289,213 @@ fn two_versions_beside_each_other_do_not_stand_in_the_way_for_ever() {
     go(&mut app);
     after(&t, &app, false, &both, &format!("{note}. Znovu se to už zkoušet nebude."), [&[], &[]]);
     drop(used);
+}
+
+/// Another file has the name of the one that waits, which is still open: the step stays for it all the same, or it
+/// would be „~fm-a.txt“ for ever.
+#[test]
+fn a_version_whose_name_was_taken_is_not_given_up() {
+    for back in [false, true] {
+        let (t, mut app, [go, _]) = one(&format!("nametaken{back}"), back);
+        let (_, [w, _]) = words(back);
+        let comes = if back { "nová verze" } else { "stará" };
+        let open = stuck(&t, &[("a.txt", &[true])], false);
+        let note = |head: &str| format!("{head}: {A} („a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: {IN_USE})");
+        go(&mut app);
+        after(&t, &app, back, &[("~fm-a.txt", comes)], &note(w[1]), [&[&["a.txt > koš"]], &[]]);
+        std::fs::write(t.p(RIGHT, "a.txt"), "cizí").unwrap();
+        for _ in 0..3 {
+            go(&mut app);
+            after(&t, &app, back, &[("a.txt", "cizí"), ("~fm-a.txt", comes)], &note(w[2]), [&[&["a.txt > koš"]], &[]]);
+        }
+        open.lock().unwrap().clear();
+        go(&mut app);
+        let note = format!("{}: {A} („a.txt“ je teď „a (2).txt“, to jméno už tu bylo)", w[0]);
+        after(&t, &app, back, &[("a (2).txt", comes), ("a.txt", "cizí")], &note, [&[], &[&["a.txt > koš", "koš > a (2).txt"]]]);
+    }
+}
+
+/// But on a disk that is out: it may never come back, and the older steps wait behind this one. Its note names the
+/// file to the last.
+#[test]
+fn a_version_that_waits_on_a_disk_that_is_out_makes_way() {
+    let (t, mut app, [go, _]) = one("nameout", false);
+    let open = stuck(&t, &[("a.txt", &[true])], false);
+    let old = [("~fm-a.txt", "stará")];
+    go(&mut app);
+    after(&t, &app, false, &old, &format!("Vráceno jen zčásti: {A} („a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: {IN_USE})"), [&[&["a.txt > koš"]], &[]]);
+    open.lock().unwrap().clear();
+    plug(&t.0.0, true);
+    let out = ops::reason(HRESULT::from_win32(15));
+    let note = format!("Vrátit se nepodařilo: {A} („a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: {IN_USE}, „~fm-a.txt“: {out})");
+    go(&mut app);
+    after(&t, &app, false, &old, &note, [&[&["a.txt > koš"]], &[]]);
+    go(&mut app);
+    after(&t, &app, false, &old, &format!("{note}. Znovu se to už zkoušet nebude."), [&[], &[]]);
+    plug(&t.0.0, false);
+}
+
+/// The disk goes out in the middle: what was exchanged by then is done, and the other way takes it back.
+#[test]
+fn files_done_before_their_disk_went_out_can_go_the_other_way() {
+    let (new, old, all) = ("nová verze", "stará", "kopírování 2 položek");
+    for back in [false, true] {
+        crate::undo::forget_steps();
+        let (t, mut app) = some(&format!("pulled{back}"), &["a.txt", "b.txt"]);
+        if back {
+            crate::undo::undo(&mut app);
+        }
+        let ([go, again], (is, comes)): ([Way; 2], _) = if back { ([crate::undo::redo, crate::undo::undo], (old, new)) } else { ([crate::undo::undo, crate::undo::redo], (new, old)) };
+        let (_, [w, v]) = words(back);
+        let (dir, mut n) = (t.0.0.clone(), 0);
+        progress::hook_next(move |_| {
+            n += 1;
+            if n == 2 {
+                plug(&dir, true);
+            }
+        });
+        go(&mut app);
+        // (Last first.)
+        let [first, second] = if back { ["a.txt", "b.txt"] } else { ["b.txt", "a.txt"] };
+        let half = [("a.txt", if back { comes } else { is }), ("b.txt", if back { is } else { comes })];
+        let mut stacks = crate::undo::stacks();
+        if back {
+            stacks.reverse();
+        }
+        let done = vec![vec![format!("{first} > koš"), format!("koš > {first}")]];
+        assert_eq!(texts(&t).iter().map(|f| (&*f.0, &*f.1)).collect::<Vec<_>>(), half, "{}", said(&app));
+        assert_eq!(stacks[1], done, "{}", said(&app));
+        assert!(stacks[0].len() == 1 && stacks[0][0].iter().all(|f| f.contains(second)), "{stacks:?}");
+        assert!(said(&app).starts_with(&format!("{}: {all} („{second}“: ", w[1])) && !said(&app).contains(first), "{}", said(&app));
+        for last in [false, true] {
+            go(&mut app);
+            assert!(said(&app).starts_with(&format!("{}: {all} (", w[2])) && said(&app).ends_with("nebude.") == last && !said(&app).contains(first), "{}", said(&app));
+            let mut stacks = crate::undo::stacks();
+            if back {
+                stacks.reverse();
+            }
+            assert_eq!((stacks[0].len(), &stacks[1]), (!last as usize, &done), "{}", said(&app));
+            assert_eq!(texts(&t).iter().map(|f| (&*f.0, &*f.1)).collect::<Vec<_>>(), half, "{}", said(&app));
+        }
+        plug(&t.0.0, false);
+        again(&mut app);
+        after(&t, &app, back, &["a.txt", "b.txt"].map(|n| (n, is)), &format!("{}: {all}", v[0]), [&[&[&format!("{first} > koš"), &format!("koš > {first}")]], &[]]);
+    }
+}
+
+/// Two exchanges of one file and one of another between them. While the file has only half gone one way, nothing goes
+/// the other way that needs it, and the note says what does; the other file is free to go.
+#[test]
+fn a_step_that_needs_a_file_half_exchanged_waits_for_it() {
+    let b = "kopírování „b.txt“";
+    let exchanged = |tag: &str| {
+        crate::undo::forget_steps();
+        let (t, app) = (Own::new(tag), app());
+        t.0.file(RIGHT, "a.txt", "1", 90.0);
+        t.0.file(RIGHT, "b.txt", "1", 90.0);
+        for (n, text, age) in [("a.txt", "2", 50.0), ("b.txt", "2", 50.0), ("a.txt", "3", 10.0)] {
+            t.0.file(LEFT, n, text, age);
+            start(&app, t.roots(), LEFT, t.plan(LEFT));
+        }
+        assert_eq!(texts(&t), [("a.txt", "3"), ("b.txt", "2")].map(|(n, v)| (n.to_string(), v.to_string())), "{}", said(&app));
+        (t, app)
+    };
+    let (undo, redo): (Way, Way) = (crate::undo::undo, crate::undo::redo);
+    let (half, bb, waits): (&[&str], &[&str], _) = (&["a.txt > koš"], &["b.txt > koš", "koš > b.txt"], "„a.txt“ zatím čeká jako „~fm-a.txt“, dokončí to Ctrl+");
+    let [afirst, bfirst]: [&[&str]; 2] = [&["a.txt > koš", "+ a.txt"], &["b.txt > koš", "+ b.txt"]];
+    let stays = format!("(„a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: {IN_USE})");
+
+    let (t, mut app) = exchanged("needs");
+    undo(&mut app);
+    after(&t, &app, false, &[("a.txt", "2"), ("b.txt", "2")], &format!("Vráceno: {A}"), [&[bfirst, afirst], &[BACK]]);
+    undo(&mut app);
+    after(&t, &app, false, &[("a.txt", "2"), ("b.txt", "1")], &format!("Vráceno: {b}"), [&[afirst], &[bb, BACK]]);
+    let open = stuck(&t, &[("a.txt", &[true])], false);
+    undo(&mut app);
+    after(&t, &app, false, &[("b.txt", "1"), ("~fm-a.txt", "1")], &format!("Vráceno jen zčásti: {A} {stays}"), [&[half], &[bb, BACK]]);
+    redo(&mut app);
+    after(&t, &app, false, &[("b.txt", "2"), ("~fm-a.txt", "1")], &format!("Opakováno: {b}"), [&[bb, half], &[BACK]]);
+    for _ in 0..2 {
+        redo(&mut app);
+        after(&t, &app, false, &[("b.txt", "2"), ("~fm-a.txt", "1")], &format!("Nejde zopakovat {A} ({waits}Z)."), [&[bb, half], &[BACK]]);
+    }
+    open.lock().unwrap().clear();
+    undo(&mut app);
+    after(&t, &app, false, &[("b.txt", "1"), ("~fm-a.txt", "1")], &format!("Vráceno: {b}"), [&[half], &[bb, BACK]]);
+    undo(&mut app);
+    after(&t, &app, false, &[("a.txt", "1"), ("b.txt", "1")], &format!("Vráceno: {A}"), [&[], &[BACK, bb, BACK]]);
+    redo(&mut app);
+    after(&t, &app, false, &[("a.txt", "2"), ("b.txt", "1")], &format!("Opakováno: {A}"), [&[BACK], &[bb, BACK]]);
+    redo(&mut app);
+    after(&t, &app, false, &[("a.txt", "2"), ("b.txt", "2")], &format!("Opakováno: {b}"), [&[bb, BACK], &[BACK]]);
+    redo(&mut app);
+    after(&t, &app, false, &[("a.txt", "3"), ("b.txt", "2")], &format!("Opakováno: {A}"), [&[BACK, bb, BACK], &[]]);
+
+    // (One such folder at a time.)
+    drop(t);
+    let (t, mut app) = exchanged("needsback");
+    undo(&mut app);
+    after(&t, &app, true, &[("a.txt", "2"), ("b.txt", "2")], &format!("Vráceno: {A}"), [&[BACK], &[bfirst, afirst]]);
+    let open = stuck(&t, &[("a.txt", &[true])], false);
+    redo(&mut app);
+    after(&t, &app, true, &[("b.txt", "2"), ("~fm-a.txt", "3")], &format!("Opakováno jen zčásti: {A} {stays}"), [&[half], &[bfirst, afirst]]);
+    undo(&mut app);
+    after(&t, &app, true, &[("b.txt", "1"), ("~fm-a.txt", "3")], &format!("Vráceno: {b}"), [&[bb, half], &[afirst]]);
+    undo(&mut app);
+    after(&t, &app, true, &[("b.txt", "1"), ("~fm-a.txt", "3")], &format!("Nejde vrátit {A} ({waits}Y)."), [&[bb, half], &[afirst]]);
+    open.lock().unwrap().clear();
+    redo(&mut app);
+    after(&t, &app, true, &[("b.txt", "2"), ("~fm-a.txt", "3")], &format!("Opakováno: {b}"), [&[half], &[bb, afirst]]);
+    redo(&mut app);
+    after(&t, &app, true, &[("a.txt", "3"), ("b.txt", "2")], &format!("Opakováno: {A}"), [&[], &[BACK, bb, afirst]]);
+}
+
+/// Two sticks take turns under one letter while a file waits on the first: it is not touched on the other, the note
+/// names it, and it gets its name once the first is back. The other stick may stay, so this step makes way as any does.
+#[test]
+fn a_file_that_waits_on_a_disk_that_was_swapped_is_kept() {
+    use crate::undo::DISKS;
+    for (back, goes) in [(false, false), (false, true), (true, false), (true, true)] {
+        let t = Own::new(&format!("swapped{back}{goes}"));
+        let drive = long_form(&t.0.root(RIGHT));
+        let stick = |n: u32| {
+            let mut v = DISKS.lock().unwrap();
+            v.retain(|d| d.0 != drive);
+            v.push((drive.clone(), n));
+        };
+        stick(1);
+        let (t, mut app, [go, again]) = one_in(t, back);
+        let (first, [w, v]) = words(back);
+        let (is, comes) = if back { ("stará", "nová verze") } else { ("nová verze", "stará") };
+        let open = stuck(&t, if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
+        go(&mut app);
+        let half: &[(&str, &str)] = if goes { &[("~fm-a.txt", comes)] } else { &[("a.txt", is), ("~fm-a.txt", comes)] };
+        let left: &[&str] = if goes { &["a.txt > koš"] } else { first };
+        let waits = if goes { format!("„a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: {IN_USE}") } else { "druhá verze „a.txt“ je teď ve složce jako „~fm-a.txt“".into() };
+        let note = format!("{}: {A} ({waits}, v jednotce {} je teď jiný disk)", w[2], drive.display().to_string().to_uppercase());
+        let first_note = format!("{}: {A} ({waits}{})", w[1], if goes { String::new() } else { format!(", „a.txt“: {IN_USE}") });
+        after(&t, &app, back, half, &first_note, [&[left], &[]]);
+        open.lock().unwrap().clear();
+        stick(2);
+        go(&mut app);
+        after(&t, &app, back, half, &note, [&[left], &[]]);
+        stick(1);
+        go(&mut app);
+        after(&t, &app, back, &[("a.txt", comes)], &format!("{}: {A}", w[0]), [&[], &[BACK]]);
+        again(&mut app);
+        after(&t, &app, back, &[("a.txt", is)], &format!("{}: {A}", v[0]), [&[BACK], &[]]);
+        let open = stuck(&t, if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
+        let left: &[&str] = if goes { &["a.txt > koš"] } else { BACK };
+        go(&mut app);
+        after(&t, &app, back, half, &first_note, [&[left], &[]]);
+        open.lock().unwrap().clear();
+        stick(2);
+        go(&mut app);
+        after(&t, &app, back, half, &note, [&[left], &[]]);
+        go(&mut app);
+        after(&t, &app, back, half, &format!("{note}. Znovu se to už zkoušet nebude."), [&[], &[]]);
+        DISKS.lock().unwrap().retain(|d| d.0 != drive);
+    }
 }
 
 /// „Zkusit znovu“ in the message: the old version is not taken for one that is gone from the bin, and it can still go
