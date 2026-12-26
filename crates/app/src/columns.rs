@@ -421,12 +421,19 @@ fn keep_flexible(app: &mut App) -> &mut Set {
     &mut t.cols
 }
 
+/// The width of a title with the marks beside it. At the right edge the one of a filter and the
+/// arrow of the sorting stand side by side.
+fn heading(app: &App, g: &crate::gfx::Gfx, col: Col) -> f32 {
+    let both = right_aligned(col) && (crate::sieve::holds(app.tab(), col) || matches!(col, Col::Media(Prop::Win(_))));
+    g.measure(title(&app.tab().loc, col), Font::Small) + if both { 48.0 } else { 34.0 }
+}
+
 /// The width a column needs for its title and what it shows. A big folder is measured around
 /// what is on the screen: no one waits for 100 000 names.
 fn fitting(app: &App, col: Col) -> f32 {
     let t = app.tab();
     let Some(g) = app.gfx() else { return width(app, col) };
-    let head = g.measure(title(&t.loc, col), Font::Small) + 34.0 + if col == Col::Name { 28.0 } else { 0.0 };
+    let head = heading(app, g, col) + if col == Col::Name { 28.0 } else { 0.0 };
     const MOST: usize = 1000;
     let from = app.visible_items().first().map_or(0, |&i| i).saturating_sub(MOST / 2).min(t.entries.len().saturating_sub(MOST));
     let dir = t.dir();
@@ -468,7 +475,7 @@ fn done(app: &mut App) {
 pub fn toggle(app: &mut App, col: Col) {
     let mut w = width(app, col);
     if let (Col::Media(Prop::Win(_)), Some(g)) = (col, app.gfx()) {
-        w = w.max(g.measure(title(&app.tab().loc, col), Font::Small) + 34.0).min(MAX_W);
+        w = w.max(heading(app, g, col)).min(MAX_W);
     }
     let set = keep_flexible(app);
     match set.iter().position(|c| c.0 == col) {
@@ -677,9 +684,38 @@ mod tests {
         assert!(!shown(&app).iter().any(|c| c.0 == Col::Modified));
         let all = choices(&app);
         assert!(all.contains(&Col::Ext) && !all.contains(&Col::Location) && !all.contains(&Col::Free));
-        assert!(DEFS.iter().all(|d| all.contains(&d.col) != only_in_places(d.col)));
+        // (The state of sync waits in the list Další….)
+        assert!(DEFS.iter().filter(|d| d.id != "cloud").all(|d| all.contains(&d.col) != only_in_places(d.col)));
         for c in all.into_iter().filter(|c| *c != Col::Name) {
             assert_eq!(from_id(id(c)), Some(c));
         }
+    }
+
+    /// Další…: Enter shows and hides, the list stays; the look of the folder keeps the column.
+    #[test]
+    fn a_column_from_the_list_of_all() {
+        let mut app = app_with(&["a.txt", "b.txt"]);
+        let author = from_id("System.Author").unwrap();
+        assert!(!choices(&app).contains(&author) && right_aligned(from_id("System.Music.TrackNumber").unwrap()));
+        let every = every(&app);
+        assert_eq!(every[..3].iter().map(|e| e.2).collect::<Vec<_>>(), [Col::Modified, Col::Size, Col::Kind], "those shown come first");
+        for c in [author, Col::Ext, Col::Media(Prop::Cloud)] {
+            assert_eq!(every.iter().filter(|e| e.2 == c).count(), 1, "{c:?}");
+        }
+        crate::palette::columns(&mut app);
+        let name = title(&app.tab().loc, author);
+        crate::palette::filter(&mut app, name);
+        assert_eq!(crate::palette::rows(&app)[0], (name.into(), true));
+        crate::palette::run(&mut app, None);
+        assert_eq!(crate::palette::rows(&app)[0], (format!("{name}, zobrazeno"), true));
+        assert!(shown(&app).last().unwrap().0 == author && choices(&app).last() == Some(&author));
+        let look = crate::viewstore::Look::of(app.tab());
+        assert_eq!(crate::viewstore::Look::read(&look.write()), Some(look));
+        crate::palette::run(&mut app, Some(0));
+        assert!(!shown(&app).iter().any(|c| c.0 == author) && !choices(&app).contains(&author));
+        crate::palette::close(&mut app);
+        // A place of things that are not files has no such columns.
+        app.tab_mut().loc = Loc::Computer;
+        assert!(!has_more(&app));
     }
 }

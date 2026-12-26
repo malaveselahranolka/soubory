@@ -496,6 +496,35 @@ mod tests {
     }
 
     #[test]
+    fn any_other_column_makes_groups_of_its_values() {
+        let by = |c: SortKey, sort: SortKey, asc: bool| Ctx { sort, asc, ..ctx(GroupKey::By(c)) };
+        let dir = std::path::Path::new(r"Q:\x");
+        let mut v = vec![entry("b.txt", 1, 1), entry("bez", 1, 1), entry("a.LOG", 1, 1), entry("c.log", 1, 1), Entry { is_dir: true, ..entry("s.log", 0, 1) }];
+        let g = make(&mut v, &by(SortKey::Ext, SortKey::Name, true), dir);
+        assert_eq!(labels(&g), [("Složky", 0, 1), ("log", 1, 2), ("txt", 3, 1), ("Bez přípony", 4, 1)]);
+        let g = make(&mut v, &by(SortKey::Ext, SortKey::Ext, false), dir);
+        assert_eq!(labels(&g), [("Složky", 0, 1), ("txt", 1, 1), ("log", 2, 2), ("Bez přípony", 4, 1)]);
+        // Results of a search by the folder they are in.
+        let at = |p: &str| Entry { full: Some(p.into()), ..entry("a.txt", 1, 1) };
+        let mut v = vec![at(r"Q:\b\a.txt"), at(r"Q:\a\a.txt"), at(r"Q:\b\b.txt")];
+        let g = make(&mut v, &by(SortKey::Location, SortKey::Name, true), dir);
+        assert_eq!(labels(&g), [(r"Q:\a", 0, 1), (r"Q:\b", 1, 2)]);
+        // Kept with the folder; a column that makes none is no key.
+        let artist = GroupKey::By(SortKey::Media(crate::media::Prop::Artist));
+        assert!(GroupKey::from_pref(artist.pref()) == artist && GroupKey::from_pref("share") == GroupKey::None);
+        assert_eq!(GroupKey::from_pref("size"), GroupKey::Size);
+    }
+
+    /// Two numbers may look the same: one group, at the lower one's place.
+    #[test]
+    fn values_that_look_the_same_are_one_group() {
+        let c = ctx(GroupKey::By(SortKey::Media(crate::media::Prop::Dimensions)));
+        let mut v = vec![entry("a", 30, 0), entry("b", 10, 0), entry("c", 20, 0), entry("d", 40, 0)];
+        let g = in_groups(&mut v, &c, |e| bucket(0, e.size as i64, if e.size == 20 { "x" } else if e.size == 40 { "z" } else { "y" }));
+        assert_eq!(labels(&g), [("y", 0, 2), ("x", 2, 1), ("z", 3, 1)]);
+    }
+
+    #[test]
     fn folded_groups_take_no_room_and_are_stepped_over() {
         let g = |start, len, closed| Group { label: String::new(), start, len, closed };
         let groups = [g(0, 4, false), g(4, 5, true), g(9, 1, true), g(10, 3, false)];

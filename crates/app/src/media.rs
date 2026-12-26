@@ -496,6 +496,35 @@ pub fn columns_of(loc: &Loc) -> Option<&'static [SortKey]> {
 mod tests {
     use super::*;
 
+    /// The version of a program is in the file, its attributes are not: a file that is only online
+    /// is asked for no more than what Windows knows without opening it.
+    #[test]
+    fn a_file_that_is_only_online_is_not_opened_for_a_column() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let p = Path::new(r"C:\Windows\System32\where.exe");
+        let ids = ["System.FileVersion", "System.Size"].map(|i| props::by_id(i).unwrap());
+        let of = |shut| props(p, &ids, shut).into_iter().map(|v| !v.1.is_empty()).collect::<Vec<_>>();
+        assert_eq!(of(false), [true, true]);
+        assert_eq!(of(true), [false, true]);
+    }
+
+    /// Sorted by a column of Windows, as `ask` reads it.
+    #[test]
+    fn a_list_sorts_by_what_windows_says() {
+        let d = crate::swap::tests::Dir::new("props-sort");
+        for (n, len) in [("a.bin", 30), ("b.bin", 4), ("c.bin", 200)] {
+            d.file(n, &vec![0u8; len]);
+        }
+        let i = props::by_id("System.Size").unwrap();
+        let mut v: Vec<Entry> = crate::fsys::list_dir(&d.0, false).unwrap();
+        let key = SortKey::Media(Prop::Win(i));
+        assert!(v.iter().all(|e| !settled(&e.path_in(&d.0), e, Prop::Win(i))));
+        read_all(v.iter().map(|e| Want { p: e.path_in(&d.0), modified: e.modified, prop: Some(i), shut: false }).collect());
+        assert!(v.iter().all(|e| settled(&e.path_in(&d.0), e, Prop::Win(i))));
+        crate::listsort::sort_in(&mut v, &d.0, key, true, true);
+        assert_eq!(v.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["b.bin", "a.bin", "c.bin"]);
+    }
+
     /// A second of silence as a WAV file, and a 3 × 2 picture: the lengths and sizes come back.
     #[test]
     fn windows_reads_length_and_dimensions() {

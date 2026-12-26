@@ -185,7 +185,8 @@ pub fn value(s: &IPropertyStore, i: u16) -> (String, u64) {
     }
     let Some(text) = taken(unsafe { PSFormatForDisplayAlloc(&t.key, &v, PDFF_DEFAULT) }) else { return none };
     let n = if t.sort != Sort::Text { unsafe { PropVariantToDouble(&v) }.unwrap_or(0.0) } else { 0.0 };
-    (text, ordered(n))
+    // Windows puts marks of the direction of writing around numbers.
+    (text.replace(['\u{200e}', '\u{200f}'], ""), ordered(n))
 }
 
 /// The bits of a number so that they compare as it does, never 0.
