@@ -295,6 +295,26 @@ fn a_drive_that_is_silent_from_the_start_is_said_and_can_be_left() {
     assert!(silent && left.is_ok(), "silent {silent}, left {left:?}");
 }
 
+/// No drive is silent: the folder is not there, and the walk is over with that.
+#[test]
+fn a_folder_that_is_not_there_is_no_silent_drive() {
+    for side in [LEFT, RIGHT] {
+        let t = Trees::new(&format!("nowhere{side}"));
+        t.both("a.txt", "x");
+        std::fs::remove_dir_all(t.root(side)).unwrap();
+        let w = Walk::new([t.root(LEFT), t.root(RIGHT)]);
+        let its = w.clone();
+        let run = std::thread::spawn(move || its.run(|| {}));
+        while !w.found().silent && !run.is_finished() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let silent = w.found().silent;
+        w.token.cancel();
+        run.join().unwrap();
+        assert!(!silent && w.found().done && w.found().gone == Some(side) && w.found().diffs.is_empty());
+    }
+}
+
 /// A folder that is only in the cloud is not fetched to learn how big it is, and that is said.
 #[test]
 fn a_folder_that_is_only_in_the_cloud_is_not_opened() {

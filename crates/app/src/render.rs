@@ -4,7 +4,7 @@
 //! --tree Projekty,Web --pick [--ok Nahrát] --settings 1 --palette --up
 //! --split D:\y --split-active left --split-view list --split-select 1
 //! --progress run:42,own:30,prepare,pause,wait,ask,windows,cancel,open]`
-//! `--split D:\y --compare done|walk|read|hang|much`: the two panes compared.
+//! `--split D:\y --compare done|walk|read|hang|gone|much`: the two panes compared.
 //! `--usage C:\x [--usage-files]` or `--usage-demo folders|files|measuring`: what takes up space.
 //! `--path C:\x --place dup` (debug builds): duplicates, searched for. `--place home [--favorite C:\x;D:\y]`: „Domů“.
 //! `--shelf 3;X:\a.txt [--place shelf]`: the first rows and this path are on the shelf; the place itself.
