@@ -488,6 +488,191 @@ fn what_waits_for_a_turn_is_done_wherever_the_user_is() {
     assert!(!l.names().contains(&"b – výřez.jpg".to_string()));
 }
 
+/// The last window closes too: fm goes on without one until what was asked for is done.
+#[test]
+fn what_waits_for_a_turn_is_done_without_a_window() {
+    let mut l = Look::new("ql-alone");
+    let (p, b) = (l.put("a.jpg", &jpeg(Some(1), 60, 40)), l.put("b.bmp", &a_bmp()));
+    let was = seen(&p);
+    l.on("a.jpg");
+    l.keys("r");
+    assert_eq!(turn::begin(), [(p.clone(), 1)]);
+    run(l.keys("c").pop().unwrap());
+    l.keys("ctrl+shift+left");
+    run(l.keys("enter").pop().unwrap());
+    close();
+    assert!(crate::win::windows().is_empty());
+    l.written(&p, 1);
+    let new = l.dir.0.join("a – výřez.jpg");
+    assert!(new.exists(), "{:?}", l.names());
+    assert_eq!((seen(&new).0, seen(&new).1), (30, 60));
+    // A turn that was taken back, also where only a copy is turned: that one goes.
+    for (name, p) in [("a.jpg", &p), ("b.bmp", &b)] {
+        let was = seen(p);
+        l.reopen(name);
+        l.keys("r");
+        assert_eq!(turn::begin(), [(p.clone(), 1)]);
+        run(l.keys("ctrl+z").pop().unwrap());
+        close();
+        l.written(p, 1);
+        assert!(seen(p) == was, "{name}");
+    }
+    assert!(seen(&p) == by_hand(&was, 1) && !l.names().contains(&"b – otočené.png".to_string()), "{:?}", l.names());
+}
+
+/// Ctrl+Z while the turn is still being written is for that one, and what is pressed after it comes after
+/// it, wherever the user is by then.
+#[test]
+fn an_undo_that_waits_has_its_place_among_the_presses() {
+    let mut l = Look::new("ql-undo-waits");
+    l.window();
+    let (a, c) = (l.put("a.jpg", &jpeg(Some(1), 60, 40)), l.put("c.bmp", &a_bmp()));
+    l.put("d.jpg", &jpeg(Some(1), 60, 40));
+    let was = seen(&a);
+    for closed in [false, true] {
+        l.reopen("a.jpg");
+        l.keys("r");
+        assert_eq!(turn::begin(), [(a.clone(), 1)]);
+        run(l.keys("ctrl+z").pop().unwrap());
+        assert!(on_show() == was, "it goes back at once");
+        l.keys("shift+r");
+        assert!(on_show() == by_hand(&was, 3));
+        if closed {
+            close();
+        }
+        l.written(&a, 1);
+        if !closed {
+            write();
+            l.done();
+            assert!(on_show() == by_hand(&was, 3));
+        }
+        assert!(seen(&a) == by_hand(&was, 3), "{closed}");
+        crate::undo::undo(&mut l.app);
+        assert!(seen(&a) == was, "{closed}");
+        l.app.reload(None);
+    }
+    // Ctrl+Y takes the undo back.
+    l.reopen("a.jpg");
+    l.keys("r");
+    turn::begin();
+    run(l.keys("ctrl+z").pop().unwrap());
+    run(l.keys("ctrl+y").pop().unwrap());
+    assert!(on_show() == by_hand(&was, 1));
+    l.written(&a, 1);
+    l.done();
+    assert!(seen(&a) == by_hand(&was, 1));
+    crate::undo::undo(&mut l.app);
+    // The frame of a crop comes once the picture is as it was, and what it saves is of that one.
+    l.reopen("a.jpg");
+    l.keys("r");
+    turn::begin();
+    run(l.keys("ctrl+z").pop().unwrap());
+    l.keys("c");
+    assert!(ql(|q| { q.settle_picture(); q.crop.is_none() }), "not yet");
+    l.written(&a, 1);
+    l.done();
+    l.keys("ctrl+shift+left");
+    run(l.keys("enter").pop().unwrap());
+    let new = seen(&l.dir.0.join("a – výřez.jpg"));
+    assert_eq!((new.0, new.1), (50, 40));
+    assert!(seen(&a) == was);
+    // Of what gets a copy the original is on show again, and the next press is for that one.
+    let was = seen(&c);
+    l.reopen("c.bmp");
+    l.keys("r");
+    turn::begin();
+    run(l.keys("ctrl+z").pop().unwrap());
+    l.written(&c, 1);
+    l.done();
+    l.app.reload(None);
+    l.follow();
+    assert_eq!((l.names().iter().filter(|n| n.starts_with('c')).count(), l.shown()), (1, "c.bmp".to_string()));
+    assert!(on_show() == was);
+    l.reopen("c.bmp");
+    l.keys("r");
+    turn::begin();
+    run(l.keys("ctrl+z").pop().unwrap());
+    l.keys("shift+r");
+    l.on("d.jpg");
+    l.written(&c, 1);
+    assert_eq!(l.names().iter().filter(|n| n.starts_with('c')).collect::<Vec<_>>(), ["c – otočené.png", "c.bmp"]);
+    assert!(seen(&l.dir.0.join("c – otočené.png")) == by_hand(&was, 3));
+}
+
+/// Quick Look lies over another window by the time the turn is over, with the same picture.
+#[test]
+fn a_turn_ends_where_its_picture_is_on_show() {
+    let mut l = Look::new("ql-other");
+    let a = l.put("a.jpg", &jpeg(Some(1), 60, 40));
+    let was = seen(&a);
+    let first = l.app.hwnd;
+    let h = unseen_window();
+    let timer = || unsafe { KillTimer(Some(h), TIMER_TURN) }.is_ok();
+    let begin = |l: &mut Look| {
+        l.app.hwnd = first;
+        l.reopen("a.jpg");
+        l.keys("r");
+        assert_eq!(turn::begin(), [(a.clone(), 1)]);
+        l.app.hwnd = HWND(2 as _);
+        l.reopen("a.jpg");
+        ql(|q| q.hwnd = h);
+    };
+    begin(&mut l);
+    // „Otevřít“ waits for the turn.
+    run(After::Press(Part::Open));
+    assert!(ql(|q| q.opens) && !timer());
+    actions::look(first, Act::Turn(1), a.clone());
+    assert!(ql(|q| q.opens && q.stands == 1 && q.left.is_some()) && timer(), "nothing would open it");
+    ql(|q| (q.opens, q.hwnd) = (false, HWND::default()));
+    assert!(on_show() == by_hand(&was, 1));
+    // One that fails says why where the picture turns back.
+    begin(&mut l);
+    let lock = |on| {
+        let mut m = std::fs::metadata(&a).unwrap().permissions();
+        m.set_readonly(on);
+        std::fs::set_permissions(&a, m).unwrap();
+    };
+    lock(true);
+    actions::look(first, Act::Turn(1), a.clone());
+    lock(false);
+    ql(|q| q.hwnd = HWND::default());
+    let _ = unsafe { DestroyWindow(h) };
+    assert_eq!(said(), "„a.jpg“ je jen pro čtení.");
+}
+
+/// The same file in another place, as „Otevřít umístění souboru“ leaves it: what may be done there counts.
+#[test]
+fn the_buttons_follow_the_place() {
+    let mut l = Look::new("ql-place");
+    let a = l.put("a.bmp", &a_bmp());
+    l.put("b.bmp", &a_bmp());
+    l.on("a.bmp");
+    let folder = l.app.tab().loc.clone();
+    l.app.tab_mut().entries.iter_mut().for_each(|e| e.full = Some(l.dir.0.join(&e.name)));
+    let rows = l.app.tab().entries.clone();
+    l.reopen("b.bmp");
+    l.app.tab_mut().entries = rows.clone();
+    l.app.tab_mut().loc = Loc::Home;
+    l.app.tab_mut().sel.select_only(0);
+    l.follow();
+    assert_eq!((l.shown(), ql(|q| q.edits)), ("a.bmp".into(), false));
+    // In the same row there, and in another one.
+    for swapped in [false, true] {
+        l.app.tab_mut().loc = folder.clone();
+        if swapped {
+            l.app.tab_mut().entries.swap(0, 1);
+            l.app.tab_mut().sel.select_only(1);
+        }
+        l.follow();
+        assert!(ql(|q| q.path == a && q.edits), "{swapped}");
+        run(l.keys("c").pop().unwrap());
+        assert!(ql(|q| q.crop.is_some()));
+        l.app.tab_mut().loc = Loc::Home;
+        l.follow();
+        assert!(ql(|q| !q.edits && q.crop.is_none()), "{swapped}");
+    }
+}
+
 /// Its drive does not answer, and Quick Look is gone from the picture in the same moment.
 #[test]
 fn a_turn_that_cannot_begin_is_said_in_the_window() {

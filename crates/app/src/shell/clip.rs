@@ -287,7 +287,7 @@ fn paste_by_shell(app: &mut App, dir: Option<PathBuf>, shell: Option<crate::shel
         return;
     }
     let target = dir.clone().or_else(|| Some(zip.as_ref()?.parent()?.to_path_buf()));
-    let plan = crate::progress::Plan { sources, target, kind: None };
+    let plan = crate::progress::Plan { sources, target, ..Default::default() };
     let used = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let used2 = used.clone();
     run_plan(app.hwnd, "vložení".into(), plan, move |h| {

@@ -31,7 +31,7 @@ pub fn transfer(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, moving: bool, af
     let deleted = paths.iter().any(|p| crate::undo::deleted(p));
     let label = if deleted { format!("{verb} z koše") } else { what(verb, &paths) };
     let kind = if moving { Kind::Move } else { Kind::Copy };
-    let plan = Plan { kind: Some(kind), sources: paths.clone(), target: Some(dir.clone()) };
+    let plan = Plan { kind: Some(kind), sources: paths.clone(), target: Some(dir.clone()), ..Default::default() };
     let after: After = if deleted {
         Box::new(move |mut app, r| {
             after(app.as_deref_mut(), r);
@@ -191,7 +191,7 @@ pub fn discard(owner: HWND, mut paths: Vec<PathBuf>, permanent: bool, after: Aft
     paths.retain(|p| !inside(p, &goes));
     let label = if permanent { what("trvalé odstranění", &paths) } else { what("přesun do koše", &paths) };
     let kind = if permanent { Kind::Delete } else { Kind::Recycle };
-    let plan = Plan { kind: Some(kind), sources: paths.clone(), target: None };
+    let plan = Plan { kind: Some(kind), sources: paths.clone(), ..Default::default() };
     run_plan(owner, label, plan, move |h| ops::run(h, kind, paths.iter().map(Item::new).collect()), after);
 }
 
@@ -303,6 +303,9 @@ pub fn rename(app: &mut App, old: &Path, new_name: &str, then: impl FnOnce(&mut 
     if old.parent().is_none() {
         app.fail("Kořen disku nelze přejmenovat.");
         return;
+    }
+    if let Some(why) = crate::progress::no_rename(&[old.to_path_buf()]) {
+        return then(app, old, new_name, Err(why));
     }
     let (o, n) = (old.to_path_buf(), new_name.to_string());
     let (o2, n2) = (o.clone(), n.clone());
@@ -563,8 +566,8 @@ pub fn listed(app: &mut App) {
     let sel = &mut app.tab_mut().sel;
     (sel.focus, sel.anchor) = (Some(first), Some(first));
     app.reveal_focus();
-    // The user may have gone to the other pane meanwhile.
-    if want.rename && !app.guest {
+    // The user may have gone to the other pane meanwhile, or opened a sheet, which has the keyboard.
+    if want.rename && !app.guest && !app.sheet_open() {
         crate::win::begin_rename(app);
     }
 }

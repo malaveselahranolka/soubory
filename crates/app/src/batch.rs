@@ -581,6 +581,9 @@ pub fn apply(app: &mut App) {
             return;
         }
     };
+    if let Some(why) = crate::progress::no_rename(&b.items) {
+        return app.fail(&why);
+    }
     close(app);
     if plan.is_empty() {
         return;

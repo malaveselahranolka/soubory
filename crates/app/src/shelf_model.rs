@@ -235,7 +235,10 @@ impl World {
             self.steps[way].push(Step { facts: kept, tried: facts.is_empty(), ..s.clone() });
         }
         if !facts.is_empty() {
-            self.steps[1 - way].push(Step { facts, tried: false, ..s });
+            match self.steps[1 - way].last_mut().filter(|l| l.id == s.id) {
+                Some(l) => l.facts.extend(facts),
+                None => self.steps[1 - way].push(Step { facts, tried: false, ..s }),
+            }
         }
     }
 

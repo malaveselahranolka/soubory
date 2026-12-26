@@ -206,6 +206,7 @@ pub fn done(mut app: Option<&mut App>, r: &Report) {
 
 fn window(app: &mut App, ways: &Ways, asked: bool) -> bool {
     crate::tree::follow(app, ways);
+    crate::actions::merge::follow(app, ways);
     crate::win::follow_rename(app.hwnd, ways);
     crate::compare::moved(app, ways);
     let cur = app.cur;
