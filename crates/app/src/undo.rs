@@ -153,6 +153,7 @@ fn spawn(op: Arc<Op>, owner: HWND, goal: Goal, work: impl FnOnce(HWND) -> Outcom
     std::thread::spawn(move || unsafe {
         let _guard = guard;
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let began = Some(Instant::now());
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| progress::work(&op, work)));
         let (report, kept) = r.unwrap_or_else(|e| {
             crate::prefs::log(&format!("panic in a file operation: {}", crate::win::panic_text(&e)));
@@ -163,7 +164,7 @@ fn spawn(op: Arc<Op>, owner: HWND, goal: Goal, work: impl FnOnce(HWND) -> Outcom
         CoUninitialize();
         let facts = to_reverse(&report.facts);
         let disks = if matches!(goal, Goal::New) { disks(&facts) } else { HashMap::new() };
-        let done = Box::new(Done { owner, op, goal, report, facts, disks, kept, after });
+        let done = Box::new(Done { owner, op, goal, report: Report { began, ..report }, facts, disks, kept, after });
         let mut s = theirs.0.lock().unwrap();
         if s.late {
             let b = Box::into_raw(done);
@@ -228,7 +229,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
     }
-    crate::follow::done(app.as_deref_mut(), &d.report.facts);
+    crate::follow::done(app.as_deref_mut(), &d.report.facts, d.report.began);
     let mut beside = Report::default();
     match d.goal {
         Goal::New => {
@@ -391,29 +392,37 @@ pub fn next(back: bool) -> Option<String> {
 }
 
 pub fn undo(app: &mut App) {
-    step(app, true);
+    step(Some(app), true);
 }
 
 pub fn redo(app: &mut App) {
-    step(app, false);
+    step(Some(app), false);
 }
 
-/// The next step of `from` needs a file that has only half gone the other way: its new version is in the bin, and the
-/// old one waits for its name in a step of `to`. What it is and what waits; `key` ends that.
+/// The next step of `from` needs a file that has only half gone the other way, or a folder around it: its new version is
+/// in the bin, and the old one waits for its name in a step of `to`. What it is and what waits; `key` ends that.
 fn half(from: &[Step], to: &[Step], key: &str) -> Option<String> {
     let step = from.last()?;
     let waits: HashMap<String, (&PathBuf, &Back)> = to.iter().filter(|s| s.id != step.id).flat_map(|s| s.waits.values()).filter_map(|b| b.its.as_ref().map(|i| (ops::key(&i.0), (&i.0, b)))).collect();
-    let (p, b) = step.facts.iter().flat_map(both).find_map(|p| waits.get(&ops::key(p)))?;
+    let (p, b) = step.facts.iter().flat_map(both).find_map(|p| {
+        let k = ops::key(p);
+        waits.iter().find(|(w, _)| w.strip_prefix(&*k).is_some_and(|r| r.is_empty() || r.starts_with('\\'))).map(|(_, v)| *v)
+    })?;
     Some(format!("{} („{}“ zatím čeká jako „{}“, dokončí to {key})", step.what, ops::name(p), ops::name(&b.to)))
 }
 
-fn step(app: &mut App, back: bool) {
+/// It was asked for in time, but no window is left by now.
+pub fn undo_alone() {
+    step(None, true);
+}
+
+fn step(mut app: Option<&mut App>, back: bool) {
     if let Some(why) = progress::no_undo() {
-        app.fail(&why);
+        app.iter_mut().for_each(|a| a.fail(&why));
         return;
     }
     if let Some(why) = S.with_borrow(|s| if back { half(&s.undo, &s.redo, "Ctrl+Y") } else { half(&s.redo, &s.undo, "Ctrl+Z") }) {
-        app.fail(&format!("Nejde {} {why}.", if back { "vrátit" } else { "zopakovat" }));
+        app.iter_mut().for_each(|a| a.fail(&format!("Nejde {} {why}.", if back { "vrátit" } else { "zopakovat" })));
         return;
     }
     let (step, next) = S.with(|s| {
@@ -422,22 +431,23 @@ fn step(app: &mut App, back: bool) {
         (from.pop(), from.last().map(|s| s.what.clone()))
     });
     let Some(step) = step else {
-        app.note(if back { "Není co vrátit." } else { "Není co opakovat." });
+        app.iter_mut().for_each(|a| a.note(if back { "Není co vrátit." } else { "Není co opakovat." }));
         return;
     };
     if step.facts.is_empty() {
         let next = next.map(|n| format!(" Další Ctrl+Z vrátí {n}.")).unwrap_or_default();
-        app.fail(&format!("Nejde vrátit {} ({}).{next}", step.what, step.lost.as_deref().unwrap_or_default()));
+        app.iter_mut().for_each(|a| a.fail(&format!("Nejde vrátit {} ({}).{next}", step.what, step.lost.as_deref().unwrap_or_default())));
         return;
     }
     let its = step.clone();
-    let op = progress::begin(app.hwnd, step.what.clone(), Some(back), Plan::default());
+    let owner = app.as_ref().map_or(HWND::default(), |a| a.hwnd);
+    let op = progress::begin(owner, step.what.clone(), Some(back), Plan::default());
     let since = Instant::now();
     // The engine says itself what it reads.
     op.reads(step.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(path.clone()) } else { None }).collect());
     let after: After = Box::new(move |app, r| select_back(app, r, since));
-    if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse_there(h, its), after, MOMENT) {
-        finish(*d, Some(app));
+    if let Some(d) = spawn(op, owner, Goal::Back(back, step), move |h| reverse_there(h, its), after, MOMENT) {
+        finish(*d, app);
     }
 }
 
@@ -497,7 +507,7 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Kept) -> (String, bool)
         let Stacks { undo, redo } = &mut *s;
         let (from, to) = if back { (undo, redo) } else { (redo, undo) };
         if !kept.facts.is_empty() && !dropped {
-            from.push(Step { facts: kept.facts, tried: in_vain || step.tried && !done, other: r.other.clone(), waits: kept.waits, ..step.clone() });
+            from.push(Step { facts: kept.facts, tried: !kept.nameless && (in_vain || step.tried && !done), other: r.other.clone(), waits: kept.waits, ..step.clone() });
         }
         if some && !step.once {
             // What of it was done before is there already: it is one step again.

@@ -341,7 +341,7 @@ pub fn message(w: WPARAM, l: LPARAM) {
                 Err(why) => {
                     take_back(&e.root);
                     if let Some(app) = unsafe { crate::win::app_of(hwnd).as_mut() } {
-                        app.status_note = None;
+                        app.pass_note();
                         app.invalidate();
                         let _busy = crate::win::Busy::new();
                         crate::win::alert(app, &refused(&e.label, &why));

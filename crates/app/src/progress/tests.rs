@@ -674,7 +674,7 @@ fn a_big_copy_waits_for_an_earlier_big_one_on_the_same_drive() {
 
 #[test]
 fn what_makes_a_big_one() {
-    let plan = |kind, from: &str, to: Option<&str>| Plan { kind: Some(kind), sources: vec![from.into()], target: to.map(Into::into) };
+    let plan = |kind, from: &str, to: Option<&str>| Plan { kind: Some(kind), sources: vec![from.into()], target: to.map(Into::into), ..Default::default() };
     let big = |plan: Plan, bytes: u64, items: u64| State { plan, bytes: (0, bytes), items: (0, items), ..Default::default() }.load().big;
     assert!(big(plan(Kind::Copy, r"C:\a", Some(r"C:\b")), BIG.0, 1));
     assert!(big(plan(Kind::Copy, r"C:\a", Some(r"D:\b")), 0, BIG.1));
@@ -686,7 +686,7 @@ fn what_makes_a_big_one() {
 
 #[test]
 fn what_an_unfinished_copy_still_reads_is_left_alone() {
-    let plan = |kind, from: &[&str]| Plan { kind: Some(kind), sources: from.iter().map(Into::into).collect(), target: None };
+    let plan = |kind, from: &[&str]| Plan { kind: Some(kind), sources: from.iter().map(Into::into).collect(), ..Default::default() };
     let copy = plan(Kind::Copy, &[r"C:\foto\Léto", r"C:\film.mkv"]);
     for kind in [Kind::Delete, Kind::Recycle, Kind::Move] {
         assert!(takes_from(&plan(kind, &[r"c:\FILM.mkv"]), &copy));
@@ -712,7 +712,7 @@ fn no_three_operations_ever_wait_for_each_other() {
         .collect();
     let n = all.len();
     for i in 0..n * n * n {
-        let ops: Vec<State> = [&all[i / n / n], &all[i / n % n], &all[i % n]].map(|(kind, from, to, big)| State { plan: Plan { kind: Some(*kind), sources: vec![from.into()], target: Some(to.into()) }, bytes: (0, if *big { BIG.0 } else { 1 }), ..Default::default() }).into();
+        let ops: Vec<State> = [&all[i / n / n], &all[i / n % n], &all[i % n]].map(|(kind, from, to, big)| State { plan: Plan { kind: Some(*kind), sources: vec![from.into()], target: Some(to.into()), ..Default::default() }, bytes: (0, if *big { BIG.0 } else { 1 }), ..Default::default() }).into();
         let mut over = [false; 3];
         while over != [true; 3] {
             // The first one that waits for nobody ends.
@@ -815,7 +815,7 @@ fn what_waits_for_a_disk_before_the_engine_starts_is_seen() {
 
 /// An earlier operation of which only the plan is real.
 fn earlier(kind: Kind, src: PathBuf) -> Arc<Op> {
-    begin(HWND::default(), "kopírování „a.bin“".into(), None, Plan { kind: Some(kind), sources: vec![src], target: None })
+    begin(HWND::default(), "kopírování „a.bin“".into(), None, Plan { kind: Some(kind), sources: vec![src], ..Default::default() })
 }
 
 #[test]
@@ -994,7 +994,7 @@ fn what_others_are_told_while_something_runs() {
     // One that works says more than one that stands.
     assert!(words(&["pause", "run:42"]).0.starts_with("Probíhá přesun „film.mkv“"));
     clear();
-    let op = begin(HWND::default(), "přesun „a“".into(), None, Plan { kind: Some(Kind::Move), sources: vec![r"E:\a".into()], target: Some(r"F:\b".into()) });
+    let op = begin(HWND::default(), "přesun „a“".into(), None, Plan { kind: Some(Kind::Move), sources: vec![r"E:\a".into()], target: Some(r"F:\b".into()), ..Default::default() });
     for drive in [r"E:\", r"f:\"] {
         assert_eq!(uses(Path::new(drive)).as_deref(), Some("Na této jednotce ještě probíhá přesun. Nejdřív ho dokončete, nebo zrušte."));
     }
@@ -1002,7 +1002,7 @@ fn what_others_are_told_while_something_runs() {
     end(&op);
     // Also what lies behind a link to it.
     let (_d, link) = crate::links::tests::elsewhere("uses");
-    let op = begin(HWND::default(), "kopírování „a“".into(), None, Plan { kind: Some(Kind::Copy), sources: vec![r"E:\a".into()], target: Some(link.join("b")) });
+    let op = begin(HWND::default(), "kopírování „a“".into(), None, Plan { kind: Some(Kind::Copy), sources: vec![r"E:\a".into()], target: Some(link.join("b")), ..Default::default() });
     assert!(uses(Path::new(r"N:\")).is_some() && uses(Path::new(r"M:\")).is_none());
     end(&op);
     assert_eq!(uses(Path::new(r"E:\")), None);

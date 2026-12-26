@@ -328,7 +328,7 @@ pub fn runs_in(roots: &[PathBuf; 2]) -> bool {
 pub fn start(app: &App, roots: [PathBuf; 2], side: usize, plan: Vec<Diff>) {
     let sources: Vec<PathBuf> = plan.iter().map(|d| at(&roots[side], &d.rel)).collect();
     let what = crate::shell::what("kopírování", &sources);
-    let known = progress::Plan { kind: Some(ops::Kind::Copy), sources, target: Some(roots[1 - side].clone()) };
+    let known = progress::Plan { kind: Some(ops::Kind::Copy), sources, target: Some(roots[1 - side].clone()), ..Default::default() };
     let out = Arc::new(Mutex::new(Outcome::default()));
     let its = out.clone();
     let running = Running::new(&roots);

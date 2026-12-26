@@ -774,6 +774,7 @@ struct Found {
     stopped: Option<String>,
     /// The folder did not open (a Windows error).
     error: Option<i32>,
+    ended: Option<Instant>,
     /// Something may have happened to the files: they are looked for again before they are shown.
     due: bool,
     /// Added up by `count`: groups, what they can free, ticked files on show and their size.
@@ -795,6 +796,9 @@ impl Found {
 
     /// fm renamed or moved something. False: this says nothing about the folder that is there now.
     fn follow(&mut self, ways: &Ways) -> bool {
+        if self.stopped.is_none() && ways.spoils(&self.root, self.ended) {
+            return false;
+        }
         match ways.to(&self.root) {
             // On another drive all of them are new files, and one that was merged has others too.
             Some((to, merged)) if merged || crate::links::key(&to) != crate::links::key(&self.root) => return false,
@@ -1014,7 +1018,7 @@ fn run(root: PathBuf, hidden: bool, downloads: Vec<PathBuf>, s: &Arc<Shared>) {
         _ => Some(String::new()),
     };
     // (What was found first may be gone by now.)
-    let mut f = Found { root, online: n.online, unread: n.unread, stopped, error: n.error, due: true, ..Default::default() };
+    let mut f = Found { root, online: n.online, unread: n.unread, stopped, error: n.error, ended: Some(Instant::now()), due: true, ..Default::default() };
     let found = std::mem::take(&mut n.found);
     drop(n);
     f.classes = classes(found, &downloads);
@@ -1087,10 +1091,9 @@ pub fn ask_again(app: &mut App) {
 /// True: it has to be searched anew.
 pub fn follow(t: &mut Tab, ways: &Ways, moved: bool) -> bool {
     // (What the worker has says the old paths.)
-    t.dups.job.take_if(|_| moved);
-    let anew = t.dups.found.take_if(|f| !f.follow(ways)).is_some();
-    t.stale |= anew;
-    anew
+    let anew = t.dups.job.is_some() && (moved || root_of(t).is_some_and(|r| ways.spoils(r, None)));
+    t.dups.job.take_if(|_| anew);
+    anew | t.dups.found.take_if(|f| !f.follow(ways)).is_some()
 }
 
 /// The same for what is kept for the way back.
@@ -1304,7 +1307,7 @@ fn throw(app: &mut App, parts: Vec<Part>) {
     let paths: Vec<PathBuf> = parts.iter().flat_map(|p| &p.go).map(|f| f.path().to_path_buf()).collect();
     let asked = paths.len();
     let what = crate::shell::what("přesun do koše", &paths);
-    let plan = progress::Plan { kind: Some(ops::Kind::Recycle), sources: paths, target: None };
+    let plan = progress::Plan { kind: Some(ops::Kind::Recycle), sources: paths, ..Default::default() };
     crate::undo::run_plan(app.hwnd, what, plan, move |h| to_bin(h, &parts), Box::new(move |app, r| over(app, asked, r)));
 }
 
@@ -2068,7 +2071,7 @@ mod tests {
         (1..=2).for_each(|i| drop(d.file(&format!("a{i}"), b"content")));
         let p = parts(&classes_in(&d), &named(&d, &["a2"]));
         let file = d.0.join("a2");
-        let first = progress::begin(HWND::default(), "kopírování".into(), None, progress::Plan { kind: Some(ops::Kind::Copy), sources: vec![file.clone()], target: None });
+        let first = progress::begin(HWND::default(), "kopírování".into(), None, progress::Plan { kind: Some(ops::Kind::Copy), sources: vec![file.clone()], ..Default::default() });
         let op = progress::begin(HWND::default(), "přesun do koše".into(), None, progress::Plan::default());
         let its = op.clone();
         let t = std::thread::spawn(move || {
@@ -2506,6 +2509,51 @@ mod tests {
         t.join().unwrap();
         assert_eq!((found(&s), s.now().unread), (vec![3], 0));
         assert!(steps(&s) > steps(&plain), "it began again");
+    }
+
+    /// fm renames a folder in the one that is searched while files in it are compared: the paths the search
+    /// has lead nowhere any more, so it begins anew. Also when its last word comes before that of the
+    /// operation.
+    #[test]
+    fn a_folder_renamed_during_the_search_loses_no_group() {
+        use crate::preview::hold::tests as hold;
+        for word_first in [false, true] {
+            let d = Dir::new(&format!("renamed-in-{word_first}"));
+            [r"p\in\1", r"p\in\2"].iter().for_each(|n| drop(d.file(n, &vec![7; 9 << 20])));
+            let mut app = opened(&d);
+            app.tab_mut().loc = Loc::Duplicates(d.0.join("p"));
+            let (s, id) = (Arc::<Shared>::default(), app.tab().id);
+            (app.tab_mut().dups.found, app.tab_mut().dups.job) = (None, Some(Job { s: s.clone(), hwnd: 0 }));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (mut tx, from, to) = (Some(tx), d.0.join(r"p\in"), d.0.join(r"p\jinde"));
+            let dir = from.clone();
+            *s.hook.lock().unwrap() = Some(Box::new(move |n, _| {
+                if matches!(n.at, At::Bytes { done, .. } if done > 0)
+                    && let Some(tx) = tx.take()
+                {
+                    tx.send(()).unwrap();
+                    hold::asked_for(&dir);
+                }
+                false
+            }));
+            let (its, root) = (s.clone(), d.0.join("p"));
+            let t = std::thread::spawn(move || run(root, false, Vec::new(), &its));
+            rx.recv().unwrap();
+            let began = Instant::now();
+            if word_first {
+                crate::shell::rename_raw(&from, &to).unwrap();
+            } else {
+                crate::shell::rename(&mut app, &from, "jinde", |_, _, _, r| assert_eq!(r, Ok(())));
+            }
+            t.join().unwrap();
+            arrived(&mut app, id, &s);
+            if word_first {
+                assert_eq!(rows_of(&app).len(), 0, "it found nothing at the old paths");
+                crate::follow::done(Some(&mut app), &[Fact::Moved(from, to)], Some(began));
+            }
+            let rows = rows_of(&app);
+            assert!(rows.len() == 3 && rows[1..].iter().all(|r| r.contains(r"jinde\")), "word first: {word_first}, {rows:?}");
+        }
     }
 
     /// A search that is under way begins anew where the folder is now.

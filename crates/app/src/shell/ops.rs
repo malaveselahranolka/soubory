@@ -121,6 +121,8 @@ pub struct Report {
     /// The two versions of each exchanged file, by the `key` of the place where one lies the place of the other,
     /// in the bin or not. Undo takes one of two away only while it has the other.
     pub other: HashMap<String, PathBuf>,
+    /// When the operation began, before it looked at anything. None: a moment ago.
+    pub began: Option<Instant>,
 }
 
 /// The size of a file and when it was written.

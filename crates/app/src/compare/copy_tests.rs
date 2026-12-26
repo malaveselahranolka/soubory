@@ -16,7 +16,9 @@ pub static ONE: Mutex<()> = Mutex::new(());
 impl Own {
     fn new(tag: &str) -> Own {
         let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
-        Own(Trees::new(&format!("copy-{tag}")), ONE.lock().unwrap_or_else(|e| e.into_inner()))
+        // First the turn: a test with the same tag would empty the folder of the one that runs.
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        Own(Trees::new(&format!("copy-{tag}")), one)
     }
 
     fn p(&self, side: usize, rel: &str) -> PathBuf {
@@ -856,9 +858,9 @@ fn an_old_version_goes_back_into_the_bin_when_the_new_one_stays() {
 /// In the next operation somebody opens the old versions of these files as soon as each waits beside its new one, and
 /// has them open until what this returns is emptied. The new ones go into the bin, or cannot, as is said for each
 /// try. `again`: „Zkusit znovu“, once the files are closed.
-fn stuck(t: &Own, how: &'static [(&'static str, &'static [bool])], again: bool) -> Arc<Mutex<Vec<std::fs::File>>> {
+fn stuck(how: &'static [(&'static str, &'static [bool])], again: bool) -> Arc<Mutex<Vec<std::fs::File>>> {
     let open = Arc::new(Mutex::new(Vec::new()));
-    let (its, dir) = (open.clone(), t.p(RIGHT, ""));
+    let its = open.clone();
     progress::hook_next(move |_| {
         if ops::tests::PUT.with_borrow(Option::is_some) {
             return;
@@ -867,14 +869,14 @@ fn stuck(t: &Own, how: &'static [(&'static str, &'static [bool])], again: bool) 
             let its = its.clone();
             ops::next_answer(move || its.lock().unwrap().clear());
         }
-        let (its, dir, tries) = (its.clone(), dir.clone(), std::cell::RefCell::new(HashMap::new()));
+        let (its, tries) = (its.clone(), std::cell::RefCell::new(HashMap::new()));
         ops::tests::PUT.set(Some(Box::new(move |p, _| {
             let (name, goes) = how.iter().find(|h| h.0 == ops::name(p))?;
             let mut tries = tries.borrow_mut();
             let n = tries.entry(*name).or_insert(0);
             *n += 1;
             if *n == 1 {
-                its.lock().unwrap().push(held(&dir.join(format!("~fm-{name}"))));
+                its.lock().unwrap().push(held(&p.with_file_name(format!("~fm-{name}"))));
             }
             (!goes[*n - 1]).then(|| Err(HRESULT::from_win32(32).into()))
         })));
@@ -939,7 +941,7 @@ fn two_versions_left_beside_each_other_stay_on_ctrl_z() {
             let (t, mut app, [go, again]) = one(&format!("beside{back}{emptied}"), back);
             let (first, [w, v]) = words(back);
             let (is, comes) = if back { ("stará", "nová verze") } else { ("nová verze", "stará") };
-            let open = stuck(&t, &[("a.txt", &[false])], false);
+            let open = stuck(&[("a.txt", &[false])], false);
             go(&mut app);
             let both = [("a.txt", is), ("~fm-a.txt", comes)];
             let waits = "druhá verze „a.txt“ je teď ve složce jako „~fm-a.txt“";
@@ -978,7 +980,7 @@ fn an_old_version_that_could_not_be_renamed_gets_its_name_back() {
             let (t, mut app, [go, again]) = one(&format!("noname{back}{emptied}"), back);
             let (_, [w, v]) = words(back);
             let (is, comes) = if back { ("stará", "nová verze") } else { ("nová verze", "stará") };
-            let open = stuck(&t, &[("a.txt", &[true])], false);
+            let open = stuck(&[("a.txt", &[true])], false);
             let waits = format!("„a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: {IN_USE}");
             for n in 0..4 {
                 go(&mut app);
@@ -1006,7 +1008,7 @@ fn an_old_version_that_could_not_be_renamed_gets_its_name_back() {
 fn a_version_waits_in_the_bin_also_after_an_exchange_in_two_parts() {
     for goes in [&[false], &[true]] as [&'static [bool; 1]; 2] {
         let (t, mut app, [go, again]) = one(&format!("taken{}", goes[0]), false);
-        let open = stuck(&t, if goes[0] { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
+        let open = stuck(if goes[0] { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
         go(&mut app);
         open.lock().unwrap().clear();
         go(&mut app);
@@ -1036,7 +1038,7 @@ fn some(tag: &str, names: &[&str]) -> (Own, App) {
 #[test]
 fn every_version_that_waits_in_the_folder_is_named() {
     let (t, mut app) = some("named", &["a.txt", "b.txt", "c.txt", "d.txt"]);
-    let open = stuck(&t, &[("a.txt", &[false]), ("d.txt", &[true])], false);
+    let open = stuck(&[("a.txt", &[false]), ("d.txt", &[true])], false);
     let used = held(&t.p(RIGHT, "b.txt"));
     crate::undo::undo(&mut app);
     let (new, old) = ("nová verze", "stará");
@@ -1066,7 +1068,7 @@ fn the_other_way_says_which_version_still_waits() {
     for goes in [false, true] {
         crate::undo::forget_steps();
         let (t, mut app) = some(&format!("still{goes}"), &["a.txt", "b.txt"]);
-        let open = stuck(&t, if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
+        let open = stuck(if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
         crate::undo::undo(&mut app);
         crate::undo::redo(&mut app);
         open.lock().unwrap().clear();
@@ -1083,7 +1085,7 @@ fn the_other_way_says_which_version_still_waits() {
 #[test]
 fn many_versions_that_wait_in_the_folder_are_counted() {
     let (t, mut app) = some("counted", &["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
-    let open = stuck(&t, &[("a.txt", &[false]), ("b.txt", &[false]), ("c.txt", &[false]), ("d.txt", &[false]), ("e.txt", &[false])], false);
+    let open = stuck(&[("a.txt", &[false]), ("b.txt", &[false]), ("c.txt", &[false]), ("d.txt", &[false]), ("e.txt", &[false])], false);
     crate::undo::undo(&mut app);
     open.lock().unwrap().clear();
     let of = |n: &str| format!("druhá verze „{n}.txt“ je teď ve složce jako „~fm-{n}.txt“");
@@ -1099,7 +1101,7 @@ fn a_file_exchanged_in_two_parts_stays_on_the_shelf() {
             let (t, mut app, [go, again]) = one(&format!("shelf{back}{goes}"), back);
             let (p, waits) = (long_form(&t.p(RIGHT, "a.txt")), long_form(&t.p(RIGHT, "")).join("~fm-a.txt"));
             crate::shelf::add(&mut app, vec![p.clone()], 1);
-            let open = stuck(&t, if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
+            let open = stuck(if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
             // The second time the new version can go, but the old one is still open.
             for goes in [goes, true] {
                 go(&mut app);
@@ -1145,7 +1147,7 @@ fn whatever_is_in_use_no_version_and_no_name_is_lost() {
                 }
                 log.push(format!("{n} {what}"));
             }
-            let open = stuck(&t, how.leak(), false);
+            let open = stuck(how.leak(), false);
             let steps = crate::undo::stacks();
             let back = !steps[0].is_empty() && (steps[1].is_empty() || roll(3) > 0);
             if back { crate::undo::undo(&mut app) } else { crate::undo::redo(&mut app) };
@@ -1198,7 +1200,7 @@ fn an_exchange_in_two_parts_never_goes_past_a_full_bin() {
     let step: &[&str] = &["a.txt > koš", "+ a.txt", "+ x.txt"];
     let (new, old) = ("nová verze", "stará");
     assert_eq!(crate::undo::stacks()[0], [step]);
-    let (open, used) = (stuck(&t, &[("a.txt", &[false])], false), held(&x));
+    let (open, used) = (stuck(&[("a.txt", &[false])], false), held(&x));
     crate::undo::undo(&mut app);
     open.lock().unwrap().clear();
     drop(used);
@@ -1219,7 +1221,7 @@ fn a_waiting_version_that_was_deleted_is_not_said_to_be_gone_from_the_bin() {
         let (t, mut app, [go, _]) = one(&format!("rubbish{back}"), back);
         let (first, [w, _]) = words(back);
         let is = if back { "stará" } else { "nová verze" };
-        stuck(&t, &[("a.txt", &[false])], false);
+        stuck(&[("a.txt", &[false])], false);
         go(&mut app);
         assert_eq!(crate::undo::stacks()[back as usize], [first]);
         std::fs::remove_file(t.p(RIGHT, "~fm-a.txt")).unwrap();
@@ -1235,7 +1237,7 @@ fn a_nameless_version_that_was_deleted_leaves_the_one_in_the_bin() {
         let (t, mut app, [go, again]) = one(&format!("lost{back}"), back);
         let (_, [w, v]) = words(back);
         let is = if back { "stará" } else { "nová verze" };
-        let open = stuck(&t, &[("a.txt", &[true])], false);
+        let open = stuck(&[("a.txt", &[true])], false);
         go(&mut app);
         open.lock().unwrap().clear();
         std::fs::remove_file(t.p(RIGHT, "~fm-a.txt")).unwrap();
@@ -1255,7 +1257,7 @@ fn a_nameless_version_that_was_deleted_leaves_the_one_in_the_bin() {
 fn the_only_version_left_gets_the_name() {
     for taken in [false, true] {
         let (t, mut app, [go, again]) = one(&format!("onlyleft{taken}"), false);
-        let open = stuck(&t, if taken { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
+        let open = stuck(if taken { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
         go(&mut app);
         open.lock().unwrap().clear();
         let p = t.p(RIGHT, "a.txt");
@@ -1278,7 +1280,7 @@ fn the_only_version_left_gets_the_name() {
 #[test]
 fn two_versions_beside_each_other_do_not_stand_in_the_way_for_ever() {
     let (t, mut app, [go, _]) = one("forever", false);
-    let open = stuck(&t, &[("a.txt", &[false])], false);
+    let open = stuck(&[("a.txt", &[false])], false);
     go(&mut app);
     open.lock().unwrap().clear();
     let used = held(&t.p(RIGHT, "a.txt"));
@@ -1299,7 +1301,7 @@ fn a_version_whose_name_was_taken_is_not_given_up() {
         let (t, mut app, [go, _]) = one(&format!("nametaken{back}"), back);
         let (_, [w, _]) = words(back);
         let comes = if back { "nová verze" } else { "stará" };
-        let open = stuck(&t, &[("a.txt", &[true])], false);
+        let open = stuck(&[("a.txt", &[true])], false);
         let note = |head: &str| format!("{head}: {A} („a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: {IN_USE})");
         go(&mut app);
         after(&t, &app, back, &[("~fm-a.txt", comes)], &note(w[1]), [&[&["a.txt > koš"]], &[]]);
@@ -1320,10 +1322,14 @@ fn a_version_whose_name_was_taken_is_not_given_up() {
 #[test]
 fn a_version_that_waits_on_a_disk_that_is_out_makes_way() {
     let (t, mut app, [go, _]) = one("nameout", false);
-    let open = stuck(&t, &[("a.txt", &[true])], false);
+    let open = stuck(&[("a.txt", &[true])], false);
     let old = [("~fm-a.txt", "stará")];
-    go(&mut app);
-    after(&t, &app, false, &old, &format!("Vráceno jen zčásti: {A} („a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: {IN_USE})"), [&[&["a.txt > koš"]], &[]]);
+    let held = format!("{A} („a.txt“ je teď „~fm-a.txt“, přejmenovat ji nešlo: {IN_USE})");
+    // (A try while it is only in use is not one of the two.)
+    for said in ["Vráceno jen zčásti", "Vrátit se nepodařilo"] {
+        go(&mut app);
+        after(&t, &app, false, &old, &format!("{said}: {held}"), [&[&["a.txt > koš"]], &[]]);
+    }
     open.lock().unwrap().clear();
     plug(&t.0.0, true);
     let out = ops::reason(HRESULT::from_win32(15));
@@ -1410,7 +1416,7 @@ fn a_step_that_needs_a_file_half_exchanged_waits_for_it() {
     after(&t, &app, false, &[("a.txt", "2"), ("b.txt", "2")], &format!("Vráceno: {A}"), [&[bfirst, afirst], &[BACK]]);
     undo(&mut app);
     after(&t, &app, false, &[("a.txt", "2"), ("b.txt", "1")], &format!("Vráceno: {b}"), [&[afirst], &[bb, BACK]]);
-    let open = stuck(&t, &[("a.txt", &[true])], false);
+    let open = stuck(&[("a.txt", &[true])], false);
     undo(&mut app);
     after(&t, &app, false, &[("b.txt", "1"), ("~fm-a.txt", "1")], &format!("Vráceno jen zčásti: {A} {stays}"), [&[half], &[bb, BACK]]);
     redo(&mut app);
@@ -1436,7 +1442,7 @@ fn a_step_that_needs_a_file_half_exchanged_waits_for_it() {
     let (t, mut app) = exchanged("needsback");
     undo(&mut app);
     after(&t, &app, true, &[("a.txt", "2"), ("b.txt", "2")], &format!("Vráceno: {A}"), [&[BACK], &[bfirst, afirst]]);
-    let open = stuck(&t, &[("a.txt", &[true])], false);
+    let open = stuck(&[("a.txt", &[true])], false);
     redo(&mut app);
     after(&t, &app, true, &[("b.txt", "2"), ("~fm-a.txt", "3")], &format!("Opakováno jen zčásti: {A} {stays}"), [&[half], &[bfirst, afirst]]);
     undo(&mut app);
@@ -1448,6 +1454,42 @@ fn a_step_that_needs_a_file_half_exchanged_waits_for_it() {
     after(&t, &app, true, &[("b.txt", "2"), ("~fm-a.txt", "3")], &format!("Opakováno: {b}"), [&[half], &[bb, afirst]]);
     redo(&mut app);
     after(&t, &app, true, &[("a.txt", "3"), ("b.txt", "2")], &format!("Opakováno: {A}"), [&[], &[BACK, bb, afirst]]);
+}
+
+/// The same with the folder renamed between the two exchanges: that step waits too, or the file would have another path.
+#[test]
+fn a_renamed_folder_waits_for_a_file_half_exchanged_in_it() {
+    crate::undo::forget_steps();
+    let (t, mut app) = (Own::new("needsdir"), app());
+    let (undo, redo): (Way, Way) = (crate::undo::undo, crate::undo::redo);
+    t.0.file(RIGHT, r"D\a.txt", "1", 90.0);
+    for (dir, text, age) in [("D", "2", 50.0), ("E", "3", 10.0)] {
+        if dir == "E" {
+            crate::shell::rename(&mut app, &t.p(RIGHT, "D"), "E", |_, _, _, r| assert_eq!(r, Ok(())));
+            std::fs::rename(t.p(LEFT, "D"), t.p(LEFT, "E")).unwrap();
+        }
+        t.0.file(LEFT, &format!(r"{dir}\a.txt"), text, age);
+        start(&app, t.roots(), LEFT, t.plan(LEFT));
+    }
+    let is = |f: &str, v: &str, app: &App| assert_eq!(texts(&t).pop(), Some((f.to_string(), v.to_string())), "{} {:?}", said(app), crate::undo::stacks());
+    is(r"E\a.txt", "3", &app);
+    undo(&mut app);
+    is(r"E\a.txt", "2", &app);
+    undo(&mut app);
+    is(r"D\a.txt", "2", &app);
+    let open = stuck(&[("a.txt", &[true])], false);
+    undo(&mut app);
+    is(r"D\~fm-a.txt", "1", &app);
+    redo(&mut app);
+    assert!(said(&app).ends_with("(„a.txt“ zatím čeká jako „~fm-a.txt“, dokončí to Ctrl+Z)."), "{}", said(&app));
+    is(r"D\~fm-a.txt", "1", &app);
+    open.lock().unwrap().clear();
+    undo(&mut app);
+    is(r"D\a.txt", "1", &app);
+    for (f, v) in [(r"D\a.txt", "2"), (r"E\a.txt", "2"), (r"E\a.txt", "3")] {
+        redo(&mut app);
+        is(f, v, &app);
+    }
 }
 
 /// Two sticks take turns under one letter while a file waits on the first: it is not touched on the other, the note
@@ -1467,7 +1509,7 @@ fn a_file_that_waits_on_a_disk_that_was_swapped_is_kept() {
         let (t, mut app, [go, again]) = one_in(t, back);
         let (first, [w, v]) = words(back);
         let (is, comes) = if back { ("stará", "nová verze") } else { ("nová verze", "stará") };
-        let open = stuck(&t, if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
+        let open = stuck(if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
         go(&mut app);
         let half: &[(&str, &str)] = if goes { &[("~fm-a.txt", comes)] } else { &[("a.txt", is), ("~fm-a.txt", comes)] };
         let left: &[&str] = if goes { &["a.txt > koš"] } else { first };
@@ -1484,7 +1526,7 @@ fn a_file_that_waits_on_a_disk_that_was_swapped_is_kept() {
         after(&t, &app, back, &[("a.txt", comes)], &format!("{}: {A}", w[0]), [&[], &[BACK]]);
         again(&mut app);
         after(&t, &app, back, &[("a.txt", is)], &format!("{}: {A}", v[0]), [&[BACK], &[]]);
-        let open = stuck(&t, if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
+        let open = stuck(if goes { &[("a.txt", &[true])] } else { &[("a.txt", &[false])] }, false);
         let left: &[&str] = if goes { &["a.txt > koš"] } else { BACK };
         go(&mut app);
         after(&t, &app, back, half, &first_note, [&[left], &[]]);
@@ -1505,11 +1547,11 @@ fn another_try_knows_the_version_that_waits_in_the_folder() {
     let (t, mut app, _) = one("beside-again", false);
     let p = long_form(&t.p(RIGHT, "a.txt"));
     let bin = crate::undo::BINNED.lock().unwrap().iter().find(|b| crate::undo::info_record(b).is_some_and(|r| long_form(&r.0) == p)).cloned().unwrap();
-    stuck(&t, &[("a.txt", &[false, false])], true);
+    stuck(&[("a.txt", &[false, false])], true);
     crate::undo::undo(&mut app);
     after(&t, &app, false, &[("a.txt", "nová verze")], &format!("Vrátit se nepodařilo: {A} („a.txt“: {IN_USE})"), [&[&["a.txt > koš", "+ a.txt"]], &[]]);
     assert!(ops::there(&bin) && crate::undo::info_record(&bin).is_some());
-    stuck(&t, &[("a.txt", &[false, true])], true);
+    stuck(&[("a.txt", &[false, true])], true);
     crate::undo::undo(&mut app);
     after(&t, &app, false, &[("a.txt", "stará")], &format!("Vráceno: {A}"), [&[], &[BACK]]);
     assert!(!ops::there(&bin) && crate::undo::info_record(&bin).is_none());

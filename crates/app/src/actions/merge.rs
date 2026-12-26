@@ -420,7 +420,7 @@ pub fn apply(app: &mut App) {
 /// „Vytvořit PDF“ of the selected picture, beside it.
 pub fn one(app: &mut App) {
     let Some(items) = super::ready(app) else { return };
-    let [(p, _)] = &items[..] else { return };
+    let [(p, _)] = &items[..] else { return app.fail("Nejdřív vyberte jeden obrázek.") };
     let (p, Some(dir)) = (p.clone(), p.parent().map(Path::to_path_buf)) else { return };
     let Some(fetch) = allowed(app, &items) else { return };
     let (name, of) = (format!("{}.pdf", p.file_stem().unwrap_or_default().to_string_lossy()), ops::name(&p));
@@ -437,6 +437,16 @@ struct Job {
     name: String,
     items: Vec<PathBuf>,
     fetch: bool,
+}
+
+/// The sheet, and those whose merge is under way, go along with folders and files that fm renames or moves.
+pub fn follow(app: &mut App, ways: &crate::follow::Ways) {
+    for m in app.merge.iter_mut().chain(&mut app.merging) {
+        ways.loc(&mut m.loc);
+        for r in &mut m.rows {
+            ways.path(&r.path).into_iter().for_each(|p| r.path = p);
+        }
+    }
 }
 
 /// What there is to say at the end.
@@ -456,9 +466,14 @@ struct Told {
 fn start(app: &mut App, job: Job, sheet: Option<Merge>) {
     let out = sheet.iter().flat_map(|m| &m.rows).filter_map(|r| if let Is::Out(why) = r.is { Some(format!("„{}“ ({why})", ops::name(&r.path))) } else { None }).collect();
     let told = Arc::new(Mutex::new(Told { out, ..Default::default() }));
-    let plan = Plan { sources: job.items.clone(), target: Some(job.dir.clone()), kind: None };
+    let plan = Plan { sources: job.items.clone(), target: Some(job.dir.clone()), ..Default::default() };
     let (theirs, since) = (told.clone(), Instant::now());
-    crate::undo::run_here(app, job.what.clone(), plan, move |owner| work(owner, &job, &mut theirs.lock().unwrap()), Box::new(move |app, r| over(app, r, &told.lock().unwrap_or_else(|e| e.into_inner()), since, sheet)));
+    let mine = sheet.as_ref().map(|m| m.stop.clone());
+    app.merging.extend(sheet);
+    crate::undo::run_here(app, job.what.clone(), plan, move |owner| work(owner, &job, &mut theirs.lock().unwrap()), Box::new(move |mut app, r| {
+        let sheet = app.as_mut().and_then(|a| a.merging.extract_if(.., |m| mine.as_ref().is_some_and(|s| Arc::ptr_eq(s, &m.stop))).next());
+        over(app, r, &told.lock().unwrap_or_else(|e| e.into_inner()), since, sheet)
+    }));
 }
 
 fn work(owner: HWND, job: &Job, told: &mut Told) -> Report {
@@ -527,7 +542,11 @@ fn write(job: &Job, dir: &Path) -> Result<pdfmerge::Made, (usize, Failed)> {
     }
     #[cfg(test)]
     assert!(!ops::there(&dir.join("pád")), "for a test");
+    let before = super::before(true);
     let step = |i: usize, all: usize, name: &str| {
+        if let Some(p) = job.items.get(i) {
+            super::after(&before, p, |why| progress::step(i, all, why));
+        }
         progress::step(i, all, name);
         #[cfg(test)]
         if i == 1 && ops::there(&dir.join("dost")) {
@@ -603,9 +622,11 @@ fn over(app: Option<&mut App>, r: &Report, told: &Told, since: Instant, sheet: O
     if lost(told, 1).is_empty() {
         return place.into_iter().for_each(|s| app.note(&s));
     }
+    // What an earlier one has left out and the user has not seen yet stays above it.
+    let was = app.kept().map(|n| n.text.clone());
     // As many names as leave a part of the list in sight.
     for most in [usize::MAX, 30, 10, 3, 1] {
-        app.keep(&place.iter().cloned().chain(lost(told, most)).collect::<Vec<_>>().join("\n"));
+        app.keep(&was.iter().chain(&place).cloned().chain(lost(told, most)).collect::<Vec<_>>().join("\n"));
         if crate::paint::note_rect(app).is_none_or(|n| n.h < crate::panes::bodies(app).h * 0.7) {
             break;
         }
@@ -860,6 +881,22 @@ pub(crate) mod tests {
         over(None, &r, &some(1), late, None);
     }
 
+    /// The folder moved while the merge was at work, which failed for it: the order comes back all the same,
+    /// with nothing left out that is fine where it is now.
+    #[test]
+    fn a_sheet_that_is_merged_goes_along_with_its_folder() {
+        let mut app = App::new(crate::app::Loc::Folder(r"X:\a".into()));
+        app.offscreen = true;
+        let rows = ["2.pdf", "1.pdf"].map(|n| Row { path: Path::new(r"X:\a").join(n), is: Is::Pages(1), size: 1 }).into();
+        app.merging.push(Merge { rows, picked: 0, scroll: 0.0, focus: Control::Ok, fetch: false, stop: Arc::default(), loc: app.tab().loc.clone(), silent: HashSet::new() });
+        crate::follow::done(Some(&mut app), &[Fact::Moved(r"X:\a".into(), r"X:\b".into())], None);
+        let m = app.merging.pop();
+        let told = Told { failed: Some("Ne.".into()), bad: Some((r"X:\a\2.pdf".into(), "nejde přečíst")), ..Default::default() };
+        over(Some(&mut app), &Report::default(), &told, Instant::now(), m);
+        let m = app.merge.take().unwrap();
+        assert_eq!(m.rows.iter().map(|r| (r.path.to_str().unwrap(), r.is)).collect::<Vec<_>>(), [(r"X:\b\2.pdf", Is::Pages(1)), (r"X:\b\1.pdf", Is::Pages(1))]);
+    }
+
     /// Its window has closed meanwhile: one that is left says what went wrong or stays out.
     #[test]
     fn how_it_ended_is_said_in_a_window_that_is_left() {
@@ -889,6 +926,24 @@ pub(crate) mod tests {
         made.sort();
         assert_eq!(made.map(|p| ops::name(&p)), ["x (2).pdf", "x.pdf"]);
         assert_eq!(d.names(), ["a.jpg", "b.jpg", "x (2).pdf", "x.pdf"]);
+    }
+
+    /// The pictures are taken as the user has seen them: turned, though that is still being written.
+    #[test]
+    fn a_merge_waits_for_the_turns_of_its_pictures() {
+        let _com = crate::picture::tests::com();
+        let d = crate::swap::tests::Dir::new("merge-turns");
+        let jpg = crate::picture::tests::jpeg(None, 40, 24);
+        let job = Job { dir: d.0.clone(), items: vec![d.file("a.jpg", &jpg), d.file("b.jpg", &jpg)], ..job() };
+        for turns in [true, false] {
+            let long = progress::begin(HWND::default(), "dlouhé".into(), None, Plan { sources: vec![job.items[1].clone()], turns, ..Default::default() });
+            progress::hook_next(|o| if progress::tests::said(o).contains("čeká, až doběhne dlouhé") { progress::tests::cancel_mine() });
+            let op = progress::begin(HWND::default(), "sloučení".into(), None, Plan { sources: job.items.clone(), ..Default::default() });
+            let r = progress::work(&op, |h| work(h, &job, &mut Told::default()));
+            progress::end(&op);
+            assert_eq!((r.cancelled, r.made.len()), (turns, !turns as usize));
+            progress::end(&long);
+        }
     }
 
     /// Esc, a merge and a closed window all end the reading.

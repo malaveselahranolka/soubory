@@ -235,7 +235,7 @@ pub fn list(app: &mut App, select: Option<&str>) -> bool {
             Some(c) => Err(std::io::Error::from_raw_os_error(c)),
             None => Ok(entries(n, files)),
         };
-        let old = u.job.is_none() && u.asked.is_some_and(|a| if n.live { a.elapsed() > REFRESH } else { !changed_since(a, &dir).is_empty() });
+        let old = u.job.is_none() && u.asked.is_some_and(|a| if n.live { a.elapsed() > REFRESH } else { !changed_since(a, &dir).0.is_empty() });
         app.tab_mut().pending_list = Some((key, rows));
         if old && !app.offscreen && !app.hwnd.is_invalid() {
             start(app);
@@ -492,7 +492,7 @@ pub fn after_operation(app: &mut App) -> bool {
     live
 }
 
-/// `from` was renamed in place; the index sees it a moment later.
+/// `from` was renamed in place; the index sees it a moment later, a walked tree goes along by itself.
 pub fn after_rename(app: &mut App, from: &Path, name: &str) {
     let to = from.with_file_name(name);
     let u = &mut app.tab_mut().usage;
@@ -509,16 +509,6 @@ pub fn after_rename(app: &mut App, from: &Path, name: &str) {
         }
     }
     u.due = n.live;
-    let (from, name) = (from.to_path_buf(), name.to_string());
-    // A tree may be being added up just now; the window does not wait for that.
-    std::thread::spawn(move || {
-        for t in trees_with(&from) {
-            let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(id) = t.index.lookup(&from.to_string_lossy()) {
-                t.index.rename(id, &name);
-            }
-        }
-    });
 }
 
 // ---- measuring (on the worker) ----------------------------------------------------------------------
@@ -573,10 +563,13 @@ fn measure(ask: &Ask, s: &Shared) {
 const HEARS: Duration = Duration::from_secs(5);
 
 /// fm changed something in a folder above `dir` a moment ago, so `dir` may have its name only since then.
-/// The index does not know it yet, and to read the whole folder for that would be far slower.
+/// The index does not know it yet, and to read the whole folder for that would be far slower. (Not when it
+/// is gone by now.)
 pub fn just_moved(dir: &Path) -> bool {
     let all = CHANGED.lock().unwrap();
-    dir.ancestors().skip(1).any(|d| all.get(d).is_some_and(|at| at.elapsed() < HEARS))
+    let new = dir.ancestors().skip(1).any(|d| all.dirs.get(d).is_some_and(|at| at.elapsed() < HEARS));
+    drop(all);
+    new && dir.exists()
 }
 
 fn failed(e: &std::io::Error) -> News {
@@ -875,7 +868,7 @@ fn walk(ask: &Ask, s: &Shared) {
     let ids = if crate::links::remote(&ask.dir) { None } else { Some(opened(&ask.dir)).filter(|p| unique_ids(p)) };
     let tree = if ids.is_some() { Tree::walk(&Win32DirSource, &ask.dir, ids.as_deref(), ask, s, false, Some(&sink), &mut on) } else { Tree::walk(&FindSource, &ask.dir, None, ask, s, false, Some(&sink), &mut on) };
     let read = tree.and_then(|mut t| {
-        t.follow();
+        t.follow(s);
         let u = t.usage(&ask.dir, &t.others(), s)?;
         Some((t, u))
     });
@@ -899,8 +892,8 @@ fn walk(ask: &Ask, s: &Shared) {
 struct Tree {
     root: PathBuf,
     index: Index,
-    /// Folders that could not be read.
-    denied: Vec<String>,
+    /// Folders that could not be read, by their numbers in the index.
+    denied: Vec<u32>,
     /// File ids are unique there.
     links: bool,
     /// Its files may count under names outside of it: ids are unique, and no link leads there. Behind
@@ -910,6 +903,8 @@ struct Tree {
     elsewhere: HashSet<u64>,
     /// What it says was true then; where fm changed something since is listed again (`follow`).
     asof: Instant,
+    /// Until then something was read into it.
+    read: Instant,
 }
 
 type Held = Arc<Mutex<Tree>>;
@@ -925,18 +920,32 @@ fn trees_with(p: &Path) -> Vec<Held> {
 fn from_tree(dir: &Path, s: &Shared) -> Option<Usage> {
     trees_with(dir).iter().find_map(|t| {
         let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
-        t.follow();
+        t.follow(s);
         t.usage(dir, &t.others(), s)
     })
 }
 
-/// The folders fm changed something in, in whichever pane or window, and when last. The index hears
-/// of changes by itself, a walked tree does not.
-static CHANGED: Mutex<std::collections::BTreeMap<PathBuf, Instant>> = Mutex::new(std::collections::BTreeMap::new());
+/// What fm changed, in whichever pane or window. The index hears of changes by itself, a walked tree does
+/// not.
+struct Changed {
+    /// The folders it changed something in, and when last.
+    dirs: std::collections::BTreeMap<PathBuf, Instant>,
+    /// What it put to a place, one after another. On a stick nothing else tells it from what had the name
+    /// before.
+    brought: Vec<Brought>,
+}
 
-/// What fm put to a place, by `ops::key`, and when last. On a stick nothing else tells it from what had
-/// the name before.
-static CAME: Mutex<std::collections::BTreeMap<String, Instant>> = Mutex::new(std::collections::BTreeMap::new());
+#[derive(Clone)]
+struct Brought {
+    /// None: it is new.
+    from: Option<PathBuf>,
+    to: PathBuf,
+    /// When the operation began, and when it was heard that it is over.
+    began: Instant,
+    over: Instant,
+}
+
+static CHANGED: Mutex<Changed> = Mutex::new(Changed { dirs: std::collections::BTreeMap::new(), brought: Vec::new() });
 
 /// An operation of fm's ended: `r` is what it did.
 pub fn changed(r: &crate::shell::ops::Report) {
@@ -945,26 +954,33 @@ pub fn changed(r: &crate::shell::ops::Report) {
         Moved(a, b) | Recycled(a, b) => [Some(a), Some(b)],
         Created(p) | NewDir(p) | DirGone(p) | Turned { path: p, .. } => [Some(p), None],
     });
-    let (mut dirs, now) = (CHANGED.lock().unwrap(), Instant::now());
+    let (mut all, now) = (CHANGED.lock().unwrap(), Instant::now());
     let new: std::collections::HashSet<&Path> = facts.clone().flatten().chain(&r.nuked).chain(&r.made).filter_map(|p| p.parent()).collect();
     TOTALS.lock().unwrap().retain(|p, _| !new.iter().any(|d| under(d, Path::new(p))));
-    dirs.extend(new.into_iter().map(|d| (d.to_path_buf(), now)));
+    all.dirs.extend(new.into_iter().map(|d| (d.to_path_buf(), now)));
     // Known by their paths, and something else may lie there now.
     let named: HashSet<String> = facts.flatten().chain(&r.nuked).map(|p| ops::key(p)).collect();
     let stays = |p: &Path| !p.ancestors().any(|d| named.contains(&ops::key(d)));
     TOTALS.lock().unwrap().retain(|p, _| stays(Path::new(p)));
     TREES.lock().unwrap().retain(|t| stays(&t.0));
-    let came = r.facts.iter().filter_map(|f| if let Moved(_, p) | Created(p) | NewDir(p) = f { Some((ops::key(p), now)) } else { None });
-    CAME.lock().unwrap().extend(came);
+    let brought = r.facts.iter().filter_map(|f| match f {
+        Moved(a, b) | Recycled(a, b) => Some((Some(a.clone()), b.clone())),
+        Created(p) | NewDir(p) => Some((None, p.clone())),
+        _ => None,
+    });
+    all.brought.extend(brought.map(|(from, to)| Brought { from, to, began: r.began.unwrap_or(now), over: now }));
     // Which files inside a merged folder were replaced nobody says: measured anew.
     if !r.replaced.is_empty() || r.unsure {
         TREES.lock().unwrap().retain(|t| !r.made.iter().any(|p| under(p, &t.0)));
     }
 }
 
-/// Where in `dir` fm changed something after `then`.
-fn changed_since(then: Instant, dir: &Path) -> Vec<PathBuf> {
-    CHANGED.lock().unwrap().iter().filter(|(d, at)| **at > then && under(d, dir)).map(|x| x.0.clone()).collect()
+/// Where in `dir` fm changed something after `then`, and what it brought anywhere.
+fn changed_since(then: Instant, dir: &Path) -> (Vec<PathBuf>, Vec<Brought>) {
+    let all = CHANGED.lock().unwrap();
+    let dirs: Vec<PathBuf> = all.dirs.iter().filter(|(d, at)| **at > then && under(d, dir)).map(|x| x.0.clone()).collect();
+    let brought = all.brought.iter().filter(|b| !dirs.is_empty() && b.over > then).cloned().collect();
+    (dirs, brought)
 }
 
 impl Tree {
@@ -987,7 +1003,7 @@ impl Tree {
         let links = ids.is_some();
         // (What the index has or is to have there it knows by its ids, under the old name or by now under
         // this one: they are no other files.)
-        let has = !spare && ask.covered && ask.svc.as_ref().and_then(Weak::upgrade).is_some_and(|v| !v.leaves_out(&root.to_string_lossy()));
+        let has = !spare && ask.covered && ask.svc.as_ref().and_then(Weak::upgrade).is_some_and(|v| v.covers(&root.to_string_lossy()));
         let own = links && !has && !crate::links::behind(root);
         let (index, _, report) = walk_with_source_streaming(&heard, &path, opts, &s.stop, |n| on(n, heard.silent()), sink)?;
         let ids: Vec<u64> = index.iter_ids().filter(|&i| !index.is_dir(i)).map(|i| index.file_id(i)).filter(|&f| f != 0).collect();
@@ -1001,30 +1017,47 @@ impl Tree {
                 None => break,
             }
         }
-        let denied = report.denied.into_iter().chain(report.failed).map(|f| f.rel_path).collect();
-        Some(Tree { root: root.to_path_buf(), index, denied, links, own, elsewhere, asof })
+        let denied = report.denied.into_iter().chain(report.failed).filter(|f| !f.rel_path.is_empty()).filter_map(|f| index.lookup(&root.join(f.rel_path).to_string_lossy())).collect();
+        Some(Tree { root: root.to_path_buf(), index, denied, links, own, elsewhere, asof, read: Instant::now() })
     }
 
-    /// Lists again the folders fm changed something in.
-    fn follow(&mut self) {
+    /// Goes along with what fm did since: what it moved has its new place, and the folders it changed
+    /// something in are listed again.
+    fn follow(&mut self, s: &Shared) {
         let now = Instant::now();
-        let changed = changed_since(self.asof, &self.root);
-        // Without ids: what came under the name of another folder.
-        let new: HashSet<String> = if self.links || changed.is_empty() { HashSet::new() } else { CAME.lock().unwrap().iter().filter(|c| *c.1 > self.asof).map(|c| c.0.clone()).collect() };
-        for d in changed {
+        let (changed, brought) = changed_since(self.asof, &self.root);
+        for b in brought {
+            let at = |p: &Path| self.index.lookup(&p.to_string_lossy());
+            let (node, had, dir) = (b.from.as_deref().and_then(at), at(&b.to), b.to.parent().and_then(at));
+            // What was read while the operation ran may be of before or after it, or of half of it: once more.
+            match node.filter(|&n| b.began > self.read && self.index.parent(n).is_some()).zip(dir) {
+                Some((n, dir)) => self.index.move_to(n, dir, &crate::shell::ops::name(&b.to)),
+                None => node.into_iter().chain(had).for_each(|n| self.index.remove(n)),
+            }
+        }
+        for d in &changed {
             let Some(at) = self.index.lookup(&d.to_string_lossy()) else { continue };
-            let Ok(there) = fsys::list_all(&d) else { continue };
-            let ids = self.links.then(|| ids_in(&d));
+            let hold = crate::preview::reading([&**d]);
+            let Ok(there) = fsys::list_all(d) else { continue };
+            let ids = self.links.then(|| ids_in(d));
+            drop(hold);
             let names: HashMap<&str, bool> = there.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
             // One with another id is another item: the one that was there may have moved on.
-            let came = |c: u32| !new.is_empty() && self.index.is_dir(c) && new.contains(&crate::shell::ops::key(&d.join(self.index.name(c))));
-            let other = |c: u32| came(c) || ids.as_ref().and_then(|m| m.get(self.index.name(c))).is_some_and(|&f| f != self.index.file_id(c));
+            let other = |c: u32| ids.as_ref().and_then(|m| m.get(self.index.name(c))).is_some_and(|&f| f != self.index.file_id(c));
             let gone: Vec<u32> = self.index.children(at).filter(|&c| names.get(self.index.name(c)) != Some(&self.index.is_dir(c)) || other(c)).collect();
             gone.into_iter().for_each(|c| self.index.remove(c));
             for e in &there {
                 let p = d.join(&e.name);
                 match self.index.lookup(&p.to_string_lossy()) {
-                    None => graft(&mut self.index, at, &p, e, ids.as_ref().and_then(|m| m.get(&e.name)).copied()),
+                    None => {
+                        graft(&mut self.index, at, &p, e, ids.as_ref().and_then(|m| m.get(&e.name)).copied(), s);
+                        // Half of a folder is nothing to keep, and all of this is done again the next time.
+                        if s.stopped() {
+                            self.index.lookup(&p.to_string_lossy()).into_iter().for_each(|n| self.index.remove(n));
+                            self.read = Instant::now();
+                            return;
+                        }
+                    }
                     Some(id) if !e.is_dir => {
                         let was = self.index.meta(id);
                         self.index.update_meta(id, fm_index::Meta { size: e.size, mtime: e.modified as i64, ..was });
@@ -1034,6 +1067,9 @@ impl Tree {
             }
         }
         self.asof = now;
+        if !changed.is_empty() {
+            self.read = Instant::now();
+        }
     }
 
     /// Its files for [`Total::files`]: what [`Index::usage`] counts here, each once.
@@ -1069,8 +1105,7 @@ impl Tree {
     /// outside the tree, besides those the index knows.
     fn usage(&self, dir: &Path, others: &HashSet<u64>, s: &Shared) -> Option<Usage> {
         let id = self.index.lookup(&dir.to_string_lossy())?;
-        let at = |rel: &String| if rel.is_empty() { None } else { self.index.lookup(&self.root.join(rel).to_string_lossy()) };
-        let denied: Vec<_> = self.denied.iter().filter_map(at).collect();
+        let denied: Vec<u32> = self.denied.iter().copied().filter(|&d| self.index.is_alive(d)).collect();
         // Inside its own tree a refused folder looks empty; asked for itself it says why.
         if dir != self.root && (denied.contains(&id) || self.index.meta(id).attrs & LINKED != 0 && self.index.subtree_size(id).1 == 0) {
             return None;
@@ -1094,13 +1129,17 @@ fn ids_in(dir: &Path) -> HashMap<String, u64> {
     ids
 }
 
-/// A new item with everything below it. `file_id`: where they are unique, its own.
-fn graft(to: &mut Index, at: u32, p: &Path, e: &Entry, file_id: Option<u64>) {
+/// A new item with everything below it, or half of that after a stop. `file_id`: where they are unique, its
+/// own.
+fn graft(to: &mut Index, at: u32, p: &Path, e: &Entry, file_id: Option<u64>, s: &Shared) {
     let id = to.insert(at, &e.name, fm_index::Meta { attrs: e.attrs & !LINK, size: if e.is_dir { 0 } else { e.size }, mtime: e.modified as i64, file_id: file_id.unwrap_or(0) });
-    if e.is_dir && e.attrs & LINK == 0 {
+    if e.is_dir && e.attrs & LINK == 0 && !s.stopped() {
+        let hold = crate::preview::reading([p]);
         let ids = file_id.map(|_| ids_in(p));
-        for c in fsys::list_all(p).unwrap_or_default() {
-            graft(to, id, &p.join(&c.name), &c, ids.as_ref().and_then(|m| m.get(&c.name)).copied());
+        let there = fsys::list_all(p).unwrap_or_default();
+        drop(hold);
+        for c in there {
+            graft(to, id, &p.join(&c.name), &c, ids.as_ref().and_then(|m| m.get(&c.name)).copied(), s);
         }
     }
 }
@@ -2490,21 +2529,79 @@ mod tests {
     #[test]
     fn folders_that_changed_names_on_a_stick_do_not_change_contents() {
         use crate::shell::ops::{Fact, Report};
-        let d = Dir::new("swap");
-        d.file(r"a\x.bin", 5000).file(r"b\y.bin", 700);
-        let (ask, s) = (Ask { dir: d.0.clone(), svc: None, covered: false, skipped: true }, shared());
-        let mut t = Tree::walk(&FindSource, &d.0, None, &ask, &s, false, None, &mut |_, _| ()).unwrap();
-        let mut facts = Vec::new();
-        for (from, to) in [("a", "~"), ("b", "a"), ("~", "b")] {
-            std::fs::rename(d.0.join(from), d.0.join(to)).unwrap();
-            facts.push(Fact::Moved(d.0.join(from), d.0.join(to)));
+        // Walked before, or while the operation ran: then it may have seen the new names already.
+        for meanwhile in [false, true] {
+            let d = Dir::new("swap");
+            d.file(r"a\x.bin", 5000).file(r"b\y.bin", 700);
+            let (ask, s) = (Ask { dir: d.0.clone(), svc: None, covered: false, skipped: true }, shared());
+            let walk = || Tree::walk(&FindSource, &d.0, None, &ask, &s, false, None, &mut |_, _| ()).unwrap();
+            let mut t = walk();
+            let (mut facts, began) = (Vec::new(), Some(Instant::now()));
+            for (from, to) in [("a", "~"), ("b", "a"), ("~", "b")] {
+                std::fs::rename(d.0.join(from), d.0.join(to)).unwrap();
+                facts.push(Fact::Moved(d.0.join(from), d.0.join(to)));
+            }
+            if meanwhile {
+                t = walk();
+            }
+            changed(&Report { facts, began, ..Default::default() });
+            t.follow(&s);
+            let u = t.usage(&d.0, &HashSet::new(), &s).unwrap();
+            let mut rows: Vec<_> = u.rows.iter().map(|r| (&*r.name, r.sum.bytes)).collect();
+            rows.sort();
+            assert_eq!(rows, [("a", 700), ("b", 5000)], "meanwhile: {meanwhile}");
         }
-        changed(&Report { facts, ..Default::default() });
-        t.follow();
-        let u = t.usage(&d.0, &HashSet::new(), &s).unwrap();
-        let mut rows: Vec<_> = u.rows.iter().map(|r| (&*r.name, r.sum.bytes)).collect();
-        rows.sort();
-        assert_eq!(rows, [("a", 700), ("b", 5000)]);
+    }
+
+    /// A folder fm renames or moves in what was walked is the same one: nobody reads it again. (That one more
+    /// file is in it shows that.)
+    #[test]
+    fn a_walked_folder_is_not_read_again_for_its_new_name() {
+        use crate::shell::ops::{Fact, Report};
+        let d = Dir::new("led");
+        d.file(r"a\in\x.bin", 5000).file(r"b\y.bin", 700);
+        let shift = |from: &str, to: &str| {
+            std::fs::rename(d.0.join(from), d.0.join(to)).unwrap();
+            changed(&Report { facts: vec![Fact::Moved(d.0.join(from), d.0.join(to))], ..Default::default() });
+        };
+        let (ask, s) = (Ask { dir: d.0.clone(), svc: None, covered: false, skipped: true }, shared());
+        let id = d.0.to_string_lossy().into_owned();
+        for ids in [None, Some(&*id)] {
+            let mut t = if ids.is_some() { Tree::walk(&Win32DirSource, &d.0, ids, &ask, &s, false, None, &mut |_, _| ()) } else { Tree::walk(&FindSource, &d.0, None, &ask, &s, false, None, &mut |_, _| ()) }.unwrap();
+            d.file(r"a\in\potaji.bin", 9);
+            shift("a", "c");
+            shift(r"c\in", r"b\sem");
+            t.follow(&s);
+            let u = t.usage(&d.0, &HashSet::new(), &s).unwrap();
+            let mut rows: Vec<_> = u.rows.iter().map(|r| (&*r.name, r.sum.bytes)).collect();
+            rows.sort();
+            assert_eq!(rows, [("b", 5700), ("c", 0)]);
+            shift(r"b\sem", r"c\in");
+            shift("c", "a");
+            std::fs::remove_file(d.0.join(r"a\in\potaji.bin")).unwrap();
+        }
+    }
+
+    /// What came into a walked folder is read like everything else: not while an operation has it, and not
+    /// after a stop.
+    #[test]
+    fn what_came_into_a_walked_folder_is_read_only_when_nothing_moves_it() {
+        use crate::shell::ops::{Fact, Report};
+        let d = Dir::new("came");
+        d.file(r"tam\a.bin", 700).file(r"jinde\in\deep\x.bin", 5000);
+        let (ask, s) = (Ask { dir: d.0.join("tam"), svc: None, covered: false, skipped: true }, shared());
+        let mut t = Tree::walk(&FindSource, &ask.dir, None, &ask, &s, false, None, &mut |_, _| ()).unwrap();
+        std::fs::rename(d.0.join("jinde"), d.0.join(r"tam\sem")).unwrap();
+        changed(&Report { facts: vec![Fact::Moved(d.0.join("jinde"), d.0.join(r"tam\sem"))], ..Default::default() });
+        // Stopped in the middle, nothing of it stays, and the next one reads all.
+        s.stop.store(true, Ordering::Relaxed);
+        t.follow(&s);
+        assert_eq!(t.index.lookup(&d.0.join(r"tam\sem").to_string_lossy()), None);
+        let (s, root) = (shared(), ask.dir.clone());
+        crate::preview::hold::tests::waits(&d.0.join(r"tam\sem\in"), move || {
+            t.follow(&s);
+            assert_eq!(t.usage(&root, &HashSet::new(), &s).unwrap().total().bytes, 5700);
+        });
     }
 
     /// The index hears of a rename a moment after fm has made it. Until then it is asked again, and nothing
@@ -2555,7 +2652,7 @@ mod tests {
         let (d, link) = crate::links::tests::elsewhere("usage-out");
         let mut there = Vec::new();
         for p in [d.0.join("tady"), link.join("tam")] {
-            let tree = Tree { root: p.clone(), index: Index::new(), denied: Vec::new(), links: false, own: false, elsewhere: HashSet::new(), asof: Instant::now() };
+            let tree = Tree { root: p.clone(), index: Index::new(), denied: Vec::new(), links: false, own: false, elsewhere: HashSet::new(), asof: Instant::now(), read: Instant::now() };
             TREES.lock().unwrap().push((p.clone(), Arc::new(Mutex::new(tree))));
             TOTALS.lock().unwrap().insert(p.to_string_lossy().to_lowercase(), Arc::new(Total { sum: Default::default(), big: Vec::new(), denied: 0, files: Vec::new(), at: Instant::now() }));
             there.push(p);

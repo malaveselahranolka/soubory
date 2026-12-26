@@ -161,7 +161,7 @@ fn ask(app: &App, text: &str) -> bool {
 /// `fetch`: files that are only online may be downloaded.
 fn start(app: &mut App, act: Act, paths: Vec<PathBuf>, fetch: bool) {
     let told = Arc::new(Mutex::new(Told { all: paths.len(), ..Default::default() }));
-    let plan = Plan { sources: paths.clone(), ..Default::default() };
+    let plan = Plan { sources: paths.clone(), turns: matches!(act, Act::Turn(_)), ..Default::default() };
     let theirs = told.clone();
     let since = Instant::now();
     crate::undo::run_here(app, act.what(&paths), plan, move |owner| work(owner, act, &paths, fetch, &mut theirs.lock().unwrap()), Box::new(move |app, r| over(app, act, r, &told.lock().unwrap(), since)));
@@ -180,7 +180,7 @@ pub fn look(owner: HWND, act: Act, path: PathBuf) {
         return;
     }
     let told = Arc::new(Mutex::new((Told { all: 1, ..Default::default() }, None, None)));
-    let (what, plan, asked) = (act.what(std::slice::from_ref(&path)), Plan { sources: vec![path.clone()], ..Default::default() }, owner.0 as isize);
+    let (what, plan, asked) = (act.what(std::slice::from_ref(&path)), Plan { sources: vec![path.clone()], turns: matches!(act, Act::Turn(_)), ..Default::default() }, owner.0 as isize);
     let (theirs, one, since) = (told.clone(), path.clone(), Instant::now());
     let work = move |h| {
         let mut t = theirs.lock().unwrap();
@@ -207,7 +207,7 @@ pub fn look(owner: HWND, act: Act, path: PathBuf) {
             Look::Closed => to_window(None, |a| say(a, act, r, &told, true)),
         }
         if let Some(then) = then {
-            to_window(app, |a| crate::quicklook::after(a, now, left, then));
+            crate::quicklook::after(some_window(app), HWND(asked as *mut _), now, left, then);
         }
     };
     crate::undo::run_plan(owner, what, plan, work, Box::new(after));
@@ -222,9 +222,12 @@ pub enum Look {
 }
 
 /// The window that asked, or any other one when it has closed.
+fn some_window(app: Option<&mut App>) -> Option<&mut App> {
+    app.or_else(|| crate::win::windows().first().and_then(|&h| unsafe { crate::win::app_of(h).as_mut() }))
+}
+
 fn to_window(app: Option<&mut App>, f: impl FnOnce(&mut App)) {
-    let any = || crate::win::windows().first().and_then(|&h| unsafe { crate::win::app_of(h).as_mut() });
-    if let Some(a) = app.or_else(any) {
+    if let Some(a) = some_window(app) {
         f(a);
     }
 }
@@ -288,9 +291,11 @@ fn mine(p: &Path) -> Option<Mine> {
 /// What began earlier, with its files by their keys.
 type Before = Vec<(Arc<progress::Op>, BTreeSet<String>)>;
 
-fn before() -> Before {
+/// `turns`: only what turns its files. Whoever just reads a picture waits for that alone, for the user
+/// has seen it turned since the key was pressed.
+fn before(turns: bool) -> Before {
     let keys = |o: &progress::Op| o.sources().iter().filter(|p| !crate::fsys::hung(p)).map(|p| swap::key(p)).collect();
-    progress::own_before().into_iter().map(|o| (o.clone(), keys(&o))).collect()
+    progress::own_before().into_iter().filter(|o| !turns || o.turns()).map(|o| (o.clone(), keys(&o))).collect()
 }
 
 /// Waits for all of an earlier run that has the file too, not only for its turn: a file can be turned
@@ -317,22 +322,31 @@ impl Drop for Mine {
 
 fn work(owner: HWND, act: Act, paths: &[PathBuf], fetch: bool, told: &mut Told) -> Report {
     progress::own(&act.title(paths));
-    // The previews let go of what changes, until it has.
-    let _ours = matches!(act, Act::Turn(_)).then(|| crate::preview::let_go(paths.iter().map(|p| &**p)));
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let apart = std::env::temp_dir().join(format!("fm-obrazky-{}-{}", std::process::id(), RUNS.fetch_add(1, Relaxed)));
     let (next, done, all) = (AtomicUsize::new(0), AtomicUsize::new(0), Mutex::new(Vec::new()));
     // By their keys, for those that come once more under another name.
     let turned = Mutex::new(BTreeSet::new());
-    let before = if let Act::Turn(_) = act { before() } else { Vec::new() };
+    let before = match act {
+        Act::Turn(_) => before(false),
+        // (It knows what its picture looked like, and is told when a turn is to come first: `turn::Then`.)
+        Act::Crop(..) => Vec::new(),
+        _ => before(true),
+    };
     let some = || {
         while !progress::stopped() {
             let i = next.fetch_add(1, Relaxed);
             let Some(p) = paths.get(i) else { return };
             progress::step(done.load(Relaxed), paths.len(), &ops::name(p));
             after(&before, p, |why| progress::step(done.load(Relaxed), paths.len(), why));
+            if progress::stopped() {
+                return;
+            }
             let mine = if let Act::Turn(_) = act { mine(p).map(Some) } else { Some(None) };
             let Some(mine) = mine else { return };
+            // The previews let go of what changes, until it has. (Not before its turn has come, which may
+            // take minutes.)
+            let _ours = mine.as_ref().map(|_| crate::preview::let_go([&**p]));
             let again = mine.as_ref().is_some_and(|m| turned.lock().unwrap().contains(&m.0));
             // One file must not take the record of the others with it.
             let one = || if again { Ok((Made::Same, Why::Asked, false, false)) } else { one(act, p, fetch, &apart) };
@@ -859,6 +873,36 @@ pub(crate) mod tests {
         assert_eq!(turn(&y), (false, 1, false));
         assert_eq!(turn(&x), (true, 0, true));
         assert!(seen(&x) == was);
+    }
+
+    /// What reads a picture waits for the turns of it that began earlier, and for nothing else: the user
+    /// has seen it turned. Meanwhile it is none of its business who looks at the file.
+    #[test]
+    fn whoever_reads_a_picture_waits_for_its_turn() {
+        crate::picture::tests::com();
+        let d = Dir::new("overlap-read");
+        let [x, y] = ["x.jpg", "y.jpg"].map(|n| d.file(n, &jpeg(Some(1), 40, 24)));
+        for (turns, act, waits) in [(true, Act::Convert(Format::Png), true), (true, Act::Resize(9), true), (false, Act::Convert(Format::Png), false), (false, Act::Turn(1), true)] {
+            let long = progress::begin(HWND::default(), "dlouhé".into(), None, Plan { sources: vec![x.clone()], turns, ..Default::default() });
+            let run = |p: &PathBuf| {
+                let (says, words) = std::sync::mpsc::channel();
+                let its = p.clone();
+                progress::hook_next(move |o| {
+                    if progress::tests::said(o).contains("čeká, až doběhne dlouhé") {
+                        let _ = says.send(crate::preview::away(&its));
+                        progress::tests::cancel_mine();
+                    }
+                });
+                let op = progress::begin(HWND::default(), "krátké".into(), None, Plan { sources: vec![p.clone()], ..Default::default() });
+                let r = progress::work(&op, |h| work(h, act, std::slice::from_ref(p), false, &mut Told::default()));
+                progress::end(&op);
+                (r.cancelled, words.try_iter().next())
+            };
+            assert_eq!(run(&y), (false, None), "{act:?}");
+            // While it only stands in line the file can be looked at.
+            assert_eq!(run(&x), (waits, waits.then_some(false)), "{turns} {act:?}");
+            progress::end(&long);
+        }
     }
 
     #[test]

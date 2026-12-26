@@ -125,6 +125,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Změnit velikost obrázků…", "", Act::Own(crate::shell::C_RESIZE)),
     ("Převést na JPG", "", Act::Own(crate::shell::C_TO_JPG)),
     ("Převést na PNG", "", Act::Own(crate::shell::C_TO_PNG)),
+    ("Vytvořit PDF", "", Act::Own(crate::shell::C_TO_PDF)),
     ("Sloučit do PDF…", "", Act::Own(crate::shell::C_MERGE)),
     ("Vysypat koš…", "", Act::Own(cmd::EMPTY_BIN)),
     ("Připojit síťovou jednotku…", "", Act::Own(cmd::MAP_DRIVE)),
@@ -143,7 +144,7 @@ fn offered(app: &App, name: &str, act: &Act) -> bool {
     match act {
         Act::Own(cmd::SPLIT) => app.pick.is_none(),
         Act::Own(cmd::PANE_COPY | cmd::PANE_MOVE) => app.pick.is_none() && crate::panes::other(app).is_some(),
-        Act::Own(crate::shell::C_TURN_RIGHT..=crate::shell::C_TO_PNG | crate::shell::C_CROP | crate::shell::C_MERGE) => app.pick.is_none(),
+        Act::Own(crate::shell::C_TURN_RIGHT..=crate::shell::C_TO_PNG | crate::shell::C_CROP | crate::shell::C_MERGE | crate::shell::C_TO_PDF) => app.pick.is_none(),
         _ if name == UNSHELVE => app.tab().loc == Loc::Shelf,
         _ if name == COMPARE => app.pick.is_none() && app.tab().compare.is_none(),
         Act::Own(cmd::COMPARE | cmd::COMPARE_PICK | cmd::COMPARE_CONTENT) => app.tab().compare.is_some(),

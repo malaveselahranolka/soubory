@@ -513,9 +513,9 @@ fn others_know_which_pictures_are_worked_with() {
     let p = b.put("a.bmp", &a_bmp());
     for c in [C_TURN_RIGHT, C_TO_PNG] {
         let (tx, rx) = std::sync::mpsc::channel();
-        crate::progress::hook_next(move |o| tx.send(o.sources()).unwrap());
+        crate::progress::hook_next(move |o| tx.send((o.sources(), o.turns())).unwrap());
         assert_ne!(run(&mut b, &["a.bmp"], c), "Nejdřív vyberte obrázky.");
-        assert_eq!(rx.recv().unwrap(), [p.clone()]);
+        assert_eq!(rx.recv().unwrap(), (vec![p.clone()], c == C_TURN_RIGHT));
     }
 }
 
@@ -528,12 +528,49 @@ fn others_know_which_pictures_are_turned_back() {
     run(&mut b, &["a.jpg", "b.bmp"], C_TURN_RIGHT);
     for back in [true, false] {
         let (tx, rx) = std::sync::mpsc::channel();
-        crate::progress::hook_next(move |o| tx.send(o.sources()).unwrap());
+        crate::progress::hook_next(move |o| tx.send(if o.turns() { o.sources() } else { Vec::new() }).unwrap());
         let note = if back { b.undo() } else { b.redo() };
         assert!(note.ends_with(": otočení 2 obrázků"), "{note}");
         let told: Vec<_> = rx.try_iter().collect();
         assert!(!told.is_empty() && told.iter().all(|s| s.contains(&p)), "{back}: {told:?}");
     }
+}
+
+/// A name is not changed under fm's own work, which knows its files by their paths: it would turn another
+/// picture, or none. The reason is said, and what was typed is not lost.
+#[test]
+fn what_is_worked_with_keeps_its_name() {
+    use crate::progress::{self, Plan};
+    let mut b = Bench::new("pic-names");
+    for n in ["1.jpg", "2.jpg", "3.jpg", "sub/4.jpg"] {
+        b.put(n, n.as_bytes());
+    }
+    let wait = "Nejdřív počkejte, až doběhne otočení „2.jpg“.";
+    let before = b.tree();
+    let op = progress::begin(HWND::default(), "otočení „2.jpg“".into(), None, Plan { sources: vec![b.p("2.jpg"), b.p("sub/4.jpg")], turns: true, ..Default::default() });
+    let rename = |b: &mut Bench, old: &str, new: &str| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let old = b.p(old);
+        crate::shell::rename(&mut b.app, &old, new, move |_, _, _, r| tx.send(r).unwrap());
+        rx.recv().unwrap()
+    };
+    let batch = |b: &mut Bench| {
+        b.select(&["1.jpg", "2.jpg"]);
+        crate::batch::open(&mut b.app);
+        let s = b.app.batch.as_mut().unwrap();
+        (s.mode, s.a) = (crate::batch::Mode::Add, "x".into());
+        crate::batch::apply(&mut b.app);
+        (b.note(), b.app.batch.take().is_some())
+    };
+    for n in ["2.jpg", "sub"] {
+        assert_eq!(rename(&mut b, n, "jinak"), Err(wait.into()), "{n}");
+    }
+    assert_eq!(batch(&mut b), (wait.into(), true));
+    assert_eq!((b.tree(), crate::undo::next(true)), (before, None));
+    assert_eq!(rename(&mut b, "3.jpg", "33.jpg"), Ok(()));
+    progress::end(&op);
+    assert_eq!(rename(&mut b, "sub", "jinak"), Ok(()));
+    assert_eq!(batch(&mut b).1, false);
 }
 
 /// So what takes them away (the Bin, duplicates, a move) waits until they are done, and a copy that runs

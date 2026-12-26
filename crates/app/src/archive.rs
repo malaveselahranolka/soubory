@@ -103,14 +103,14 @@ pub fn pack(app: &mut App) {
     };
     app.note("Balí se do ZIP…");
     let from = app.tab().loc.clone();
-    let plan = Plan { sources: paths.clone(), target: Some(dir.clone()), kind: None };
+    let plan = Plan { sources: paths.clone(), target: Some(dir.clone()), ..Default::default() };
     run(
         app,
         "zabalení do ZIP",
         plan,
         move |owner| pack_into(owner, &dir, &name, &paths),
         move |app, r| {
-            app.status_note = None;
+            app.pass_note();
             match r {
                 Ok(Some(zip)) => {
                     if app.tab().loc == from && from.folder().is_some() && !app.busy() {
@@ -227,7 +227,7 @@ pub(crate) fn hand_over(zip: Option<&Path>, put: impl FnOnce() -> bool) -> bool 
 /// turn, and a deletion of the files waits too. `done` runs then, on another thread. `before`,
 /// `old`: from ahead of the drop.
 pub(crate) fn dropped(owner: HWND, files: Vec<PathBuf>, zip: PathBuf, (before, old): Before, done: impl FnOnce() + Send + 'static) {
-    let plan = Plan { sources: files, target: zip.parent().map(Path::to_path_buf), kind: None };
+    let plan = Plan { sources: files, target: zip.parent().map(Path::to_path_buf), ..Default::default() };
     crate::undo::run_plan(owner, "přetažení".into(), plan, move |_| {
         let _turn = turn();
         settled(&zip, before, || stamp(&zip).is_some_and(|s| Some(s) != old));
@@ -267,7 +267,7 @@ pub fn unpack(app: &mut App, zip: PathBuf) {
         plan,
         move |owner| unpack_beside(owner, &zip, true),
         move |app, r| {
-            app.status_note = None;
+            app.pass_note();
             match r {
                 Ok(Some(out)) => {
                     if app.tab().loc == from && !app.busy() {
