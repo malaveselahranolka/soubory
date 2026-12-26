@@ -252,6 +252,8 @@ thread_local! {
     static WINDOWS: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
     /// Message-only window for process-wide events: thumbnails, the index, a second launch.
     static HUB: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// The window whose TIMER_AWAKE runs.
+    static AWAKE: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
 }
 
 const MAIN_CLASS: PCWSTR = w!("FmMainWindow");
@@ -2249,6 +2251,16 @@ fn draw_failed(app: &mut App, e: &Error) {
     }
 }
 
+/// The graphics card of this window stays awake after a frame in it or in one it owns ([`Gfx::nudge`]).
+/// One window does it for all, and a frame does not put its next time off: Quick Look may draw on
+/// another card, and the one that is to stay awake fell asleep meanwhile.
+pub fn keep_awake(window: HWND) {
+    let runs = AWAKE.get().is_some_and(|w| unsafe { IsWindow(Some(HWND(w as _))) }.as_bool());
+    if !runs && !window.is_invalid() && unsafe { SetTimer(Some(window), TIMER_AWAKE, crate::gfx::NUDGE, None) } != 0 {
+        AWAKE.set(Some(window.0 as isize));
+    }
+}
+
 /// DWM was late with the blurred desktop: a new device tries it again, unless the look is another one
 /// by now or has it already.
 fn glass_again(app: &mut App) {
@@ -2307,9 +2319,7 @@ fn paint_now(app: &mut App) {
             if let Some(g) = app.gfx.as_mut() {
                 g.trouble.over();
             }
-            unsafe {
-                SetTimer(Some(app.hwnd), TIMER_AWAKE, crate::gfx::NUDGE, None);
-            }
+            keep_awake(app.hwnd);
             startup_probe();
         }
         Ok(Err(e)) => draw_failed(app, &e),
@@ -2905,6 +2915,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     TIMER_AWAKE => {
                         if !app.gfx.as_ref().is_some_and(|g| g.nudge()) {
                             let _ = KillTimer(Some(hwnd), TIMER_AWAKE);
+                            AWAKE.set(None);
                         }
                     }
                     TIMER_DRAW => {
@@ -3092,6 +3103,25 @@ mod tests {
         assert_eq!(cascade(r(-3000, 0, 1000, 2000), work, 26), r(0, 0, 1920, 1040));
         // A monitor left of the primary one.
         assert_eq!(cascade(r(-1900, 50, -900, 700), r(-1920, 0, 0, 1080), 26), r(-1874, 76, -874, 726));
+    }
+
+    /// A frame does not put the next order for the graphics card off, and when the window that gives it
+    /// is gone, the next one that draws goes on.
+    #[test]
+    fn one_window_keeps_the_graphics_card_awake() {
+        let [a, b] = [(); 2].map(|_| crate::gfx::tests::window());
+        let runs = |h: HWND| unsafe { KillTimer(Some(h), TIMER_AWAKE) }.is_ok();
+        keep_awake(HWND::default());
+        keep_awake(a);
+        keep_awake(b);
+        assert_eq!((AWAKE.get(), runs(b)), (Some(a.0 as isize), false));
+        assert!(runs(a));
+        keep_awake(a);
+        assert!(!runs(a), "started anew");
+        unsafe { DestroyWindow(a) }.unwrap();
+        keep_awake(b);
+        assert_eq!((AWAKE.get(), runs(b)), (Some(b.0 as isize), true));
+        let _ = unsafe { DestroyWindow(b) };
     }
 
     /// fm in the glass look with a real window that is not shown yet.

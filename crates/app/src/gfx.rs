@@ -174,9 +174,8 @@ struct Device {
     comp: Option<Comp>,
     size: (u32, u32),
     _gone: Option<Gone>,
-    /// For [`Gfx::nudge`]; none in software. And when the last frame was drawn.
+    /// For [`Gfx::nudge`]; none in software.
     awake: Option<(ID3D11DeviceContext, ID3D11Query)>,
-    last: std::cell::Cell<Instant>,
 }
 
 /// How often the graphics card gets something to do after a frame, and for how long. Some fall asleep 0.2 s
@@ -184,6 +183,11 @@ struct Device {
 /// Intel UHD and a program of nothing else: none waited while there was work every 0.15 s).
 pub const NUDGE: u32 = 120;
 const AWAKE: Duration = Duration::from_secs(3);
+
+thread_local! {
+    /// When the last frame was drawn, in whichever window.
+    static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
 
 /// Asks the window for a frame when the graphics device is gone (a new driver, a card that hung
 /// or came back changed from sleep). An idle window would learn it from its next frame only.
@@ -523,7 +527,6 @@ impl Gfx {
                 size: (w.max(1), h.max(1)),
                 _gone: Gone::watch(&d3d, hwnd).ok(),
                 awake: if software { None } else { awake(&d3d).ok() },
-                last: Instant::now().into(),
             });
             Ok(())
         }
@@ -604,6 +607,7 @@ impl Gfx {
         }
         let Ok(dc) = rt.cast::<ID2D1DeviceContext>() else { return false };
         unsafe { dc.SetDpi(96.0 * scale, 96.0 * scale) };
+        LAST.set(Some(Instant::now()));
         draw_into(self, &dc, scale, paint).is_ok()
     }
 
@@ -670,19 +674,19 @@ impl Gfx {
             d.dc.SetTarget(None);
             drawn?;
             crate::thumbs::drawn(d.dc.as_raw() as usize);
-            d.last.set(Instant::now());
+            LAST.set(Some(Instant::now()));
             d.swap.Present(1, DXGI_PRESENT(0)).ok()
         }
     }
 
     /// Keeps the graphics card awake between frames, so that the next one does not wait. False: long enough.
     pub fn nudge(&self) -> bool {
-        let Some((d, (c, q))) = self.dev.as_ref().and_then(|d| Some((d, d.awake.as_ref()?))) else { return false };
+        let Some((c, q)) = self.dev.as_ref().and_then(|d| d.awake.as_ref()) else { return false };
         unsafe {
             c.End(q);
             c.Flush();
         }
-        d.last.get().elapsed() < AWAKE
+        LAST.get().is_some_and(|t| t.elapsed() < AWAKE)
     }
 
     /// The next frame needs a new device. What this one drew stays on the window until then.

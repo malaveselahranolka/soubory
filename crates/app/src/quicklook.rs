@@ -1126,6 +1126,8 @@ fn paint(ql: &mut Ql) -> bool {
         return failed(ql);
     }
     ql.gfx.trouble.over();
+    // (The time of what is being played comes every 0.25 s.)
+    crate::win::keep_awake(ql.owner);
     let lost = covered(&rt);
     if lost {
         unsafe { SetTimer(Some(ql.hwnd), TIMER_LOST, 500, None) };

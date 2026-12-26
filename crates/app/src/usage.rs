@@ -1044,8 +1044,10 @@ impl Tree {
         // Where something changed is known by the path it had then: a folder that moved after that, or with it, is
         // read again as a whole.
         let touched: HashSet<String> = changed.iter().flat_map(|d| d.ancestors()).map(key).collect();
+        // (As the tree writes it.)
+        let look = |index: &Index, p: &Path| index.lookup(&crate::shell::plain(p).to_string_lossy());
         for b in brought {
-            let at = |p: &Path| self.index.lookup(&p.to_string_lossy());
+            let at = |p: &Path| look(&self.index, p);
             let (node, had, dir) = (b.from.as_deref().and_then(at), at(&b.to), b.to.parent().and_then(at));
             // What was read while the operation ran may be of before or after it, or of half of it: once more.
             let whole = b.began > self.read && !b.from.as_deref().is_some_and(|p| touched.contains(&key(p)));
@@ -1055,8 +1057,7 @@ impl Tree {
             }
         }
         for d in &changed {
-            // (As the tree writes it.)
-            let Some(at) = self.index.lookup(&crate::shell::plain(d).to_string_lossy()) else { continue };
+            let Some(at) = look(&self.index, d) else { continue };
             let hold = crate::preview::reading([&**d]);
             let there = match fsys::list_all(d) {
                 Ok(v) => v,
@@ -1075,12 +1076,12 @@ impl Tree {
             gone.into_iter().for_each(|c| self.index.remove(c));
             for e in &there {
                 let p = d.join(&e.name);
-                match self.index.lookup(&p.to_string_lossy()) {
+                match look(&self.index, &p) {
                     None => {
                         graft(&mut self.index, &mut self.denied, at, &p, e, ids.as_ref().and_then(|m| m.get(&e.name)).copied(), s);
                         // Half of a folder is nothing to keep.
                         if s.stopped() {
-                            self.index.lookup(&p.to_string_lossy()).into_iter().for_each(|n| self.index.remove(n));
+                            look(&self.index, &p).into_iter().for_each(|n| self.index.remove(n));
                             self.read = Instant::now();
                             return false;
                         }
@@ -2611,6 +2612,31 @@ mod tests {
             shift("c", "a");
             std::fs::remove_file(d.0.join(r"a\in\potaji.bin")).unwrap();
         }
+    }
+
+    /// The same in one whose name ends in a dot: an operation says its exact path, the tree has the plain one.
+    #[test]
+    fn a_walked_folder_without_a_twin_goes_along_too() {
+        use crate::shell::ops::{Fact, Report};
+        let d = Dir::new("led-dot");
+        let dir = d.0.join("D.");
+        let real = |p: &str| PathBuf::from(format!(r"\\?\{}\{p}", dir.display()));
+        for (p, n) in [("a", 5000), ("b", 700)] {
+            std::fs::create_dir_all(real(p)).unwrap();
+            std::fs::write(real(p).join("x.bin"), vec![0; n]).unwrap();
+        }
+        let (ask, s) = (Ask { dir: dir.clone(), svc: None, covered: false, skipped: true }, shared());
+        let mut t = Tree::walk(&FindSource, &dir, None, &ask, &s, false, None, &mut |_, _| ()).unwrap();
+        std::fs::write(real("a").join("potaji.bin"), [0; 9]).unwrap();
+        for (from, to) in [("a", "c"), ("b", "a")] {
+            std::fs::rename(real(from), real(to)).unwrap();
+            changed(&Report { facts: vec![Fact::Moved(real(from), real(to))], ..Default::default() });
+        }
+        t.follow(&s);
+        let u = t.usage(&dir, &HashSet::new(), &s).unwrap();
+        let mut rows: Vec<_> = u.rows.iter().map(|r| (&*r.name, r.sum.bytes)).collect();
+        rows.sort();
+        assert_eq!(rows, [("a", 700), ("c", 5000)]);
     }
 
     /// What came into a walked folder is read like everything else: not while an operation has it, and not
