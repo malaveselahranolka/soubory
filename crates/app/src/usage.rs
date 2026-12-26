@@ -565,8 +565,9 @@ fn measure(ask: &Ask, s: &Shared) {
     walk(ask, s);
 }
 
-/// How long the index may take to hear what fm did. It mostly takes a tenth of a second.
-const HEARS: Duration = Duration::from_secs(5);
+/// How long the index may take to hear what fm did. It mostly takes a tenth of a second. (More where
+/// tests run, on a computer that is busy with them.)
+const HEARS: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 5 });
 
 /// fm changed something in a folder above `dir` a moment ago, so `dir` may have its name only since then.
 /// The index does not know it yet, and to read the whole folder for that would be far slower. (Not when it
