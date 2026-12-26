@@ -186,24 +186,17 @@ fn a_seven_zip_that_may_not_fit_among_temporary_files_is_asked_about() {
 fn a_finished_archive_somebody_holds_is_not_thrown_away() {
     let b = Bench::new("packheld");
     b.w("a.txt", "a");
-    let held = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let hold = |for_a_while: bool| {
-        let (p, held) = (b.p("~fm-x.tar"), held.clone());
-        progress::tests::at_ask(2, move || {
-            *held.lock().unwrap() = Some(std::fs::OpenOptions::new().read(true).share_mode(3).open(&p).unwrap());
-            if for_a_while {
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(600));
-                    held.lock().unwrap().take();
-                });
-            }
-        });
+    thread_local!(static STAYS: std::cell::Cell<Option<std::fs::File>> = const { std::cell::Cell::new(None) });
+    let hold = |by: &'static std::thread::LocalKey<std::cell::Cell<Option<std::fs::File>>>| {
+        let p = b.p("~fm-x.tar");
+        progress::tests::at_ask(2, move || by.set(Some(std::fs::OpenOptions::new().read(true).share_mode(3).open(&p).unwrap())));
         pack(NONE, &b.root, "x", Format::Tar, &[b.p("a.txt")]).map(|p| p.unwrap().path)
     };
-    assert_eq!(op(|| hold(true)), Ok(b.p("x.tar")));
+    assert_eq!(op(|| hold(&crate::pack::HELD)), Ok(b.p("x.tar")));
+    assert!(crate::pack::HELD.take().is_none(), "the first try failed");
     std::fs::remove_file(b.p("x.tar")).unwrap();
-    let e = op(|| hold(false)).unwrap_err();
+    let e = op(|| hold(&STAYS)).unwrap_err();
     assert!(e.starts_with("Archiv je hotový, ale zůstal pod názvem „~fm-x.tar“: "), "{e}");
     assert!(std::fs::read(b.p("~fm-x.tar")).is_ok_and(|v| v.len() > 1000));
-    held.lock().unwrap().take();
+    STAYS.take();
 }

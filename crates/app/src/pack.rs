@@ -222,6 +222,10 @@ pub fn pack(owner: HWND, dir: &Path, name: &str, format: Format, paths: &[PathBu
     }
 }
 
+// Closed after the first try that fails.
+#[cfg(test)]
+thread_local!(pub(crate) static HELD: std::cell::Cell<Option<std::fs::File>> = const { std::cell::Cell::new(None) });
+
 /// `settle` for a whole archive. A program that reads every new file (a scanner, a sync client) may hold it
 /// for a moment; if it does not let go, the archive stays under the name it has, and that is said.
 fn place(tmp: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
@@ -230,6 +234,8 @@ fn place(tmp: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
         match shell::settle(tmp, dir, name) {
             Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && tries < 20 => {
                 tries += 1;
+                #[cfg(test)]
+                HELD.take();
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
             Err(e) => {
