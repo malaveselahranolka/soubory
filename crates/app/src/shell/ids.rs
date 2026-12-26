@@ -33,13 +33,13 @@ impl IFileSystemBindData_Impl for Known_Impl {
     }
 }
 
-/// Without the `\\?\` in front.
+/// Without the `\\?\` in front, unless it is all that says what it is (`\\?\Volume{…}\`).
 pub fn plain(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     let cut = |n: usize, head: &str| [OsStr::new(head), &OsString::from_wide(&p.as_os_str().encode_wide().skip(n).collect::<Vec<_>>())].into_iter().collect::<OsString>().into();
     match (s.starts_with(r"\\?\UNC\"), s.starts_with(r"\\?\")) {
         (true, _) => cut(8, r"\\"),
-        (_, true) => cut(4, ""),
+        (_, true) if s.as_bytes().get(5) == Some(&b':') => cut(4, ""),
         _ => p.to_path_buf(),
     }
 }

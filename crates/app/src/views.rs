@@ -44,7 +44,7 @@ pub struct Pane {
 
 impl Pane {
     pub fn new(dir: PathBuf) -> Pane {
-        Pane { dir, place: None, order: None, kept: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, link: false, took: Duration::ZERO, want: None }
+        Pane { dir: crate::fsys::named(&dir), place: None, order: None, kept: None, entries: Vec::new(), sel: Selection::new(0), scroll: 0.0, icon_idx: Vec::new(), since: Some(Instant::now()), error: None, req: 0, waiting: false, due: true, link: false, took: Duration::ZERO, want: None }
     }
 
     pub fn loc(&self) -> Loc {

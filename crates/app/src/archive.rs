@@ -258,6 +258,9 @@ fn pump(ms: u32) {
 
 /// Unpacks `zip` into a new folder next to it, named after it; the folder is shown then.
 pub fn unpack(app: &mut App, zip: PathBuf) {
+    if let Some(why) = crate::shell::ops::no_use(std::slice::from_ref(&zip)) {
+        return app.fail(&why);
+    }
     let from = app.tab().loc.clone();
     app.note("Rozbaluje se…");
     let plan = Plan { sources: vec![zip.clone()], ..Default::default() };

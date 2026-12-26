@@ -51,6 +51,14 @@ impl Loc {
             _ => None,
         }
     }
+    /// The same place with its folder written as lists have it (`fsys::named`). What is done in a place goes
+    /// by that path, so every place a tab comes to goes through here, whoever wrote it.
+    pub fn named(mut self) -> Loc {
+        if let Loc::Folder(p) | Loc::Usage { dir: p, .. } | Loc::Duplicates(p) | Loc::Search { scope: Some(p), .. } = &mut self {
+            *p = fsys::named(p);
+        }
+        self
+    }
     pub fn title(&self) -> String {
         match self {
             Loc::Folder(p) => fsys::display_name(p),
@@ -297,7 +305,7 @@ impl Tab {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             right: false,
             right_on: false,
-            loc,
+            loc: loc.named(),
             entries: Vec::new(),
             icon_idx: Vec::new(),
             sel: Selection::new(0),
@@ -1273,6 +1281,7 @@ impl App {
 
     pub fn go_select(&mut self, loc: Loc, select: Option<String>) {
         self.past_error();
+        let loc = loc.named();
         let t = self.tab_mut();
         if t.loc == loc {
             // Already here: an item asked for by name is still brought up.

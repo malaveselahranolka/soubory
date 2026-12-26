@@ -296,7 +296,7 @@ pub fn forget_dc(dc: usize) {
     S.with(|s| s.borrow_mut().bitmaps.retain(|k, _| k.0 != dc));
 }
 
-fn load(path: &std::path::Path, px: u32, placeholder: bool, icon: bool) -> Option<Img> {
+pub(crate) fn load(path: &std::path::Path, px: u32, placeholder: bool, icon: bool) -> Option<Img> {
     crate::pool::maybe_fake_stuck(path);
     unsafe {
         let w = crate::fsys::wide_os(path);

@@ -337,7 +337,7 @@ pub(crate) fn bare_entry(p: &Path) -> Entry {
         modified: 0,
         created: 0,
         attrs: 0,
-        full: Some(p.to_path_buf()),
+        full: Some(named(p)),
         shell: None,
         origin: None,
         sized: false,
@@ -513,7 +513,7 @@ pub fn odd(p: &Path) -> bool {
 
 /// Windows 11 takes only the bare name for the device, older ones do so in any folder.
 fn is_device(p: &Path) -> bool {
-    let (w, mut out) = (wide_os(crate::shell::plain(p)), [0u16; 8]);
+    let (w, mut out) = (wide_os(crate::shell::plain(p)), [0u16; 16]);
     let n = unsafe { GetFullPathNameW(PCWSTR(w.as_ptr()), Some(&mut out), None) } as usize;
     n < out.len() && from_wide(&out).starts_with(r"\\.\")
 }
@@ -2087,6 +2087,15 @@ mod tests {
         // (Other tests may forget the names meanwhile.)
         std::fs::remove_dir_all(exact(&d)).unwrap();
         assert!(first < 2 * deep && again < 2 * deep, "{deep} folders: {first}, then {again}");
+    }
+
+    /// The names with a number are longer than the others. (By itself every Windows takes it for the port.)
+    #[test]
+    fn every_name_of_a_device_is_known() {
+        for n in ["con", "nul", "com1", "LPT9"] {
+            assert!(is_device(Path::new(n)), "{n}");
+        }
+        assert!(!is_device(Path::new("com10")) && !is_device(Path::new(r"C:\x\a.txt")));
     }
 
     fn e(name: &str, dir: bool, size: u64, m: u64) -> Entry {

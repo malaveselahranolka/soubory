@@ -166,7 +166,7 @@ impl Ways {
 /// The folders that lead to `loc`, as many as `chain` had.
 pub fn lead(chain: &mut Vec<PathBuf>, loc: &Loc) {
     if let Some(p) = loc.folder() {
-        *chain = p.ancestors().skip(1).take(chain.len()).map(Path::to_path_buf).collect();
+        *chain = p.ancestors().skip(1).take(chain.len()).map(crate::fsys::named).collect();
         chain.reverse();
     }
 }

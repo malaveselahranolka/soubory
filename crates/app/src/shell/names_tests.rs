@@ -347,3 +347,131 @@ fn packing_says_which_name_is_in_the_way() {
     assert!(app.status_note.as_ref().unwrap().text.contains(WHY));
     assert_eq!(d.all(), before);
 }
+
+/// The menu of the path bar, a path an older fm or a library kept, a search below it: whatever leads to
+/// a place, it is written so that all that is done there by its path is done in the folder on show.
+#[test]
+fn every_way_to_such_a_folder_leads_into_it() {
+    let d = Dir::new("ways");
+    d.fill(&[r"D\a.txt", r"D.\b.txt", "x.txt."]);
+    let (row, spelt) = (d.row("", "D."), d.0.join("D."));
+    let mut app = Box::new(App::new(Loc::Folder(spelt.clone())));
+    app.offscreen = true;
+    assert_eq!(app.tab().loc, Loc::Folder(row.clone()));
+    let menu = menus::subfolders(&d.0, false).into_iter().find(|s| s.0 == "D.").unwrap().1;
+    for loc in [menu, Loc::Folder(spelt.clone())] {
+        app.go(Loc::Computer);
+        app.go(loc);
+        let dir = app.tab().loc.folder().unwrap().to_path_buf();
+        assert_eq!(app.tab().entries.iter().map(|e| std::fs::read_to_string(dir.join(&e.name)).unwrap()).collect::<Vec<_>>(), [r"D.\b.txt"]);
+    }
+    let of = |p: &Path| [Loc::Usage { dir: p.into(), files: true }, Loc::Duplicates(p.into()), Loc::Search { text: "b".into(), scope: Some(p.into()) }];
+    for (loc, want) in of(&spelt).into_iter().zip(of(&row)) {
+        app.go(loc);
+        assert_eq!(app.tab().loc, want);
+    }
+    assert_eq!(fsys::entry_of(&spelt.join("b.txt")).unwrap().full, Some(row.join("b.txt")));
+    // The columns that lead to it, too.
+    let mut chain = vec![PathBuf::new()];
+    crate::follow::lead(&mut chain, &Loc::Folder(row.clone()));
+    assert_eq!((chain, crate::views::Pane::new(spelt).dir), (vec![d.0.clone()], row));
+    // (No drive: nothing but its prefix says what it is.)
+    let volume = Path::new(r"\\?\Volume{0a}\x");
+    assert_eq!(fsys::named(volume), volume);
+}
+
+/// The way from a found item to its folder: that is an ordinary one, though the item is not.
+#[test]
+fn the_folder_of_such_an_item_is_written_the_usual_way() {
+    let d = Dir::new("reveal");
+    d.fill(&["x.txt."]);
+    let mut app = Box::new(App::new(Loc::Search { text: "x".into(), scope: None }));
+    app.offscreen = true;
+    app.tab_mut().entries = vec![fsys::entry_of(&d.row("", "x.txt.")).unwrap()];
+    app.tab_mut().sel = crate::sel::Selection::new(1);
+    app.tab_mut().sel.select_only(0);
+    menus::reveal(&mut app);
+    assert_eq!((&app.tab().loc, app.tab().focused_name().as_deref()), (&Loc::Folder(d.0.clone()), Some("x.txt.")));
+}
+
+/// What the address field offers is what it opens, with a twin and without.
+#[test]
+fn the_address_field_opens_what_it_offers() {
+    use crate::address::{Found, resolve};
+    use crate::target::{Target, existing, parse};
+    let d = Dir::new("address");
+    let place = |p: &Path| Found::Place(Target::Open { loc: Loc::Folder(p.into()), select: None });
+    for files in [&[r"D\a", r"D.\in\b", r"E\a", r"E \b", "x", "x."][..], &[r"D.\in\b", r"E \b", "x."]] {
+        d.fill(files);
+        let at = |n: &str| d.0.join(n).to_string_lossy().into_owned();
+        for n in ["D.", "E "] {
+            assert_eq!(resolve(&at(n), None), place(&d.row("", n)), "{n:?}");
+            assert_eq!(resolve(n, Some(&d.0)), place(&d.row("", n)), "{n:?}");
+        }
+        for s in [r"D.\in", r"cil\..\D.\in\.", "D./in/"] {
+            assert_eq!(resolve(&at(s), None), place(&d.row("D.", "in")), "{s}");
+        }
+        assert_eq!(resolve("..", Some(&d.row("", "D."))), place(&d.0));
+        assert_eq!(resolve(&at("x."), None), Found::File(d.row("", "x.")));
+        assert_eq!(parse(&format!("/select,\"{}\"", at("x.")), &d.0), Target::Open { loc: Loc::Folder(d.0.clone()), select: Some("x.".into()) });
+        assert_eq!(parse(&format!("\"{}\"", at("E ")), &d.0), Target::Open { loc: Loc::Folder(d.row("", "E ")), select: None });
+    }
+    // Typed into the field, whose space at the end is mostly a slip: only such a folder keeps it.
+    let e = d.0.join("E ").to_string_lossy().into_owned();
+    let mut app = Box::new(App::new(Loc::Folder(d.0.clone())));
+    app.offscreen = true;
+    crate::address::enter(&mut app, &e, crate::address::How::Here);
+    assert_eq!(app.tab().loc, Loc::Folder(d.row("", "E ")));
+    assert!(!crate::history::list(crate::history::Kind::Address).iter().any(|s| s == e.trim()));
+    // The twin by its own name, and by Windows' way of reading a name that is not there.
+    d.fill(&[r"D\a"]);
+    for n in ["D", "D.", "D "] {
+        assert_eq!(resolve(&d.0.join(n).to_string_lossy(), None), place(&d.0.join("D")), "{n:?}");
+    }
+    assert_eq!(existing(&format!(r"\\?\{}", d.0.join("D").display()), &d.0), Some(d.0.join("D")));
+}
+
+/// Nothing is unpacked from the archive's twin, nor changed in it.
+#[test]
+fn an_archive_in_such_a_folder_is_not_opened_as_its_twin() {
+    let d = Dir::new("archive");
+    d.fill(&[r"D\a.txt", r"D.\b.txt"]);
+    let zip = |n: &[u8]| crate::listing::tests::zip(&[(n, 0)]);
+    std::fs::write(d.row("", "D").join("a.zip"), zip(b"twin.txt")).unwrap();
+    std::fs::write(d.row("", "D.").join("a.zip"), zip(b"own.txt")).unwrap();
+    let p = d.row("D.", "a.zip");
+    let shell = |p: &Path| crate::open::as_folder(p).map(|l| match l {
+        Loc::Shell { id, .. } => crate::shellns::list(HWND::default(), &id, true).map(|v| v.into_iter().map(|e| e.name).collect::<Vec<_>>()),
+        l => panic!("{l:?}"),
+    });
+    assert_eq!(shell(&d.row("D", "a.zip")), Some(Ok(vec!["twin.txt".into()])));
+    // (It finds nothing there by the exact path: seen, not documented.)
+    assert_eq!(shell(&p), None);
+    assert_eq!(crate::open::place(&p), None);
+    let mut app = Box::new(App::new(Loc::Folder(d.row("", "D."))));
+    app.offscreen = true;
+    app.reload(None);
+    let was = |d: &Dir| (fsys::list_all(&d.row("", "D")).unwrap().len(), fsys::list_all(&d.row("", "D.")).unwrap().len());
+    let before = was(&d);
+    for f in [crate::archive::unpack, crate::open::browse] {
+        ops::said();
+        f(&mut app, p.clone());
+        assert!(ops::said().contains(INSIDE) || app.status_note.take().is_some_and(|n| n.text.contains(INSIDE)));
+    }
+    assert_eq!((was(&d), app.tab().loc.clone()), (before, Loc::Folder(d.row("", "D."))));
+}
+
+/// Asked for by the exact path the shell finds nothing at all (seen, not documented): a plain icon, not
+/// the picture of the twin.
+#[test]
+fn no_thumbnail_is_the_one_of_the_twin() {
+    let _com = crate::picture::tests::com();
+    let d = Dir::new("thumbs");
+    d.fill(&[r"D\x", r"D.\x", r"E\x", r"E \x"]);
+    let files = [r"D\a.jpg", r"D.\a.jpg", r"E\a.jpg", r"E \a.jpg", "b.jpg", "b.jpg.", "c.jpg", "c.jpg "];
+    for (k, n) in files.iter().enumerate() {
+        std::fs::write(real(&d.0).join(n), crate::picture::tests::jpeg(None, [40, 60][k % 2], 24)).unwrap();
+        let size = crate::thumbs::load(&fsys::named(&d.0.join(n)), 256, false, true).map(|i| i.w);
+        assert_eq!(size, [Some(40), None][k % 2], "{n:?}");
+    }
+}

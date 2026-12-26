@@ -140,7 +140,7 @@ fn parse(app: &mut App, text: &str) {
                 }
             }
             "favorite" => {
-                let p = PathBuf::from(v);
+                let p = crate::fsys::named(std::path::Path::new(v));
                 if !app.prefs.favorites.contains(&p) {
                     app.prefs.favorites.push(p);
                 }
@@ -381,6 +381,9 @@ mod tests {
         let mut b = App::new(Loc::Computer);
         parse(&mut b, &text(&a));
         assert!(b.prefs == prefs);
+        // One kept by an older fm: things are dropped and made in it by this path.
+        parse(&mut b, "favorite=C:\\x\\D.\n");
+        assert_eq!(b.prefs.favorites.pop(), Some(PathBuf::from(r"\\?\C:\x\D.")));
         assert_eq!((b.sidebar_w, b.side_pref, b.preview_on), (222.0, false, true));
         // One switch at a time: two that swapped their places in the file would pass above.
         let switches: [fn(&mut Prefs) -> &mut bool; 11] = [

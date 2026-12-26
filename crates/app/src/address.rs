@@ -66,7 +66,7 @@ pub fn of(loc: &Loc) -> String {
 
 /// Enter in the field.
 pub fn enter(app: &mut App, text: &str, how: How) {
-    let text = text.trim().to_string();
+    let (typed, text) = (text.to_string(), text.trim().to_string());
     if text.is_empty() {
         return;
     }
@@ -89,7 +89,7 @@ pub fn enter(app: &mut App, text: &str, how: How) {
         }
     }
     // In a picker an archive or a shortcut is a file to pick, not a place to go.
-    let (typed, dir, picks) = (text.clone(), cwd.clone(), app.pick.is_some());
+    let (dir, picks) = (cwd.clone(), app.pick.is_some());
     crate::bg::run(
         app,
         move || match resolve(&typed, dir.as_deref()) {
@@ -110,7 +110,7 @@ pub fn enter(app: &mut App, text: &str, how: How) {
                 (None, _) => {}
                 // ... to the other pane: the place still opens where it was asked for.
                 (Some(k), Found::Place(Target::Open { loc, select })) if k != app.cur && how == How::Here => {
-                    history::add(Kind::Address, &text);
+                    remember(&loc, &text);
                     crate::panes::with_pane(app, k, |app| app.go_select(loc, select));
                 }
                 // A field with the text would open in the pane in use, whose folder it is not from.
@@ -121,9 +121,19 @@ pub fn enter(app: &mut App, text: &str, how: How) {
     );
 }
 
-fn arrive(app: &mut App, found: Found, text: &str, cwd: Option<&Path>, how: How) {
-    if !matches!(found, Found::Place(Target::Missing(_))) && app.pick.is_none() {
+/// The history keeps no space at the end: such a folder's address would lead to its twin there.
+fn remember(loc: &Loc, text: &str) {
+    if !loc.folder().is_some_and(|p| p.as_os_str().as_encoded_bytes().ends_with(b" ")) {
         history::add(Kind::Address, text);
+    }
+}
+
+fn arrive(app: &mut App, found: Found, text: &str, cwd: Option<&Path>, how: How) {
+    match &found {
+        _ if app.pick.is_some() => {}
+        Found::Place(Target::Missing(_)) => {}
+        Found::Place(Target::Open { loc, .. }) => remember(loc, text),
+        _ => history::add(Kind::Address, text),
     }
     match found {
         Found::Place(Target::Open { loc, select }) => {
@@ -183,7 +193,11 @@ pub fn tick(app: &mut App) {
 /// Reads the typed text as Explorer does: a place first, then a program, so a folder called
 /// `cmd` still opens. Waits for disks and servers.
 pub fn resolve(text: &str, cwd: Option<&Path>) -> Found {
-    let raw = unquoted(text.trim());
+    // As typed: a name may end in a space (from Linux, an archive).
+    let whole = text.trim_start();
+    let whole = whole.strip_prefix('"').and_then(|t| t.trim_end().strip_suffix('"')).unwrap_or(whole);
+    let text = text.trim();
+    let raw = unquoted(text);
     if is_link(raw) {
         return Found::Link(raw.to_string());
     }
@@ -204,7 +218,7 @@ pub fn resolve(text: &str, cwd: Option<&Path>) -> Found {
     }
     let expanded = crate::win::expand_env(&home(raw));
     // The name as given first: a folder can really be called `%APPDATA%`.
-    for s in [raw, expanded.as_str()] {
+    for s in [whole, raw, expanded.as_str()].into_iter().skip(!whole.ends_with(' ') as usize) {
         if cwd.is_none() && is_relative(s) {
             continue;
         }
@@ -225,7 +239,7 @@ pub fn resolve(text: &str, cwd: Option<&Path>) -> Found {
             return Found::Place(Target::Open { loc: Loc::Folder(p), select: None });
         }
         // A program in the shown folder never starts by its bare name; it is only selected.
-        if !s.contains(['\\', '/']) && commands::is_program(s) {
+        if !s.contains(['\\', '/']) && commands::is_program(s.trim_end()) {
             return Found::Place(target::open_path(p, true));
         }
         return Found::File(p);
@@ -247,7 +261,7 @@ pub fn resolve(text: &str, cwd: Option<&Path>) -> Found {
             t => Found::Place(t),
         };
     }
-    if let Some(c) = commands::find(if raw == text.trim() { &expanded } else { text }, cwd) {
+    if let Some(c) = commands::find(if raw == text { &expanded } else { text }, cwd) {
         return Found::Run(c);
     }
     // Names only the shell knows.

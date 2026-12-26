@@ -355,7 +355,7 @@ pub fn list(owner: HWND, id: &ShellId, hidden: bool) -> std::result::Result<Vec<
                 modified: 0,
                 created: 0,
                 attrs: if is_dir { 0x10 } else { 0 } | if a & SFGAO_HIDDEN.0 != 0 { 2 } else { 0 },
-                full: parsing.filter(|_| real).map(PathBuf::from),
+                full: parsing.filter(|_| real).map(|p| crate::fsys::named(Path::new(&p))),
                 shell,
                 origin: None,
                 sized: false,
