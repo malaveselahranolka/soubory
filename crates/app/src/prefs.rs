@@ -99,6 +99,9 @@ pub fn parse(app: &mut App, text: &str) {
             "muted" => app.prefs.muted = v == "1",
             "boxes" => app.prefs.boxes = v == "1",
             "side_follow" => app.prefs.side_follow = v == "1",
+            "path_title" => app.prefs.path_title = v == "1",
+            "icons_only" => app.prefs.icons_only = v == "1",
+            "ntfs_colors" => app.prefs.ntfs_colors = v == "1",
             "start" => app.prefs.start = v.to_string(),
             "side_hidden" => app.prefs.side_hidden = v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
             "side_tree" => app.prefs.side_tree = v == "1",
@@ -203,6 +206,7 @@ fn adopt(app: &mut App, new: Prefs) {
     let p = &app.prefs;
     let sidebar = p.side_hidden != old.side_hidden || p.side_tree != old.side_tree || p.side_follow != old.side_follow || p.favorites != old.favorites || p.saved != old.saved || p.start != old.start;
     let rows = p.rows != old.rows;
+    let title = p.path_title != old.path_title;
     let bar = p.up_btn != old.up_btn || p.split != old.split;
     crate::fsys::SHOW_PROTECTED.store(p.show_protected, std::sync::atomic::Ordering::Relaxed);
     let list = p.show_hidden != old.show_hidden || p.show_protected != old.show_protected || p.folders_first != old.folders_first;
@@ -215,6 +219,9 @@ fn adopt(app: &mut App, new: Prefs) {
     }
     if bar {
         app.relayout();
+    }
+    if title {
+        crate::win::set_title(app);
     }
     if rows {
         // The same rows stay on the screen.
@@ -329,7 +336,7 @@ fn text(app: &App) -> String {
     if p.volume != 100.0 || p.muted {
         s.push_str(&format!("volume={}\nmuted={}\n", p.volume, p.muted as u8));
     }
-    for (key, on) in [("boxes", p.boxes), ("side_follow", p.side_follow)] {
+    for (key, on) in [("boxes", p.boxes), ("side_follow", p.side_follow), ("path_title", p.path_title), ("icons_only", p.icons_only), ("ntfs_colors", p.ntfs_colors)] {
         if on {
             s.push_str(&format!("{key}=1\n"));
         }
@@ -383,6 +390,9 @@ mod tests {
             muted: true,
             boxes: true,
             side_follow: true,
+            path_title: true,
+            icons_only: true,
+            ntfs_colors: true,
         };
         let mut a = App::new(Loc::Computer);
         a.prefs = prefs.clone();
@@ -392,10 +402,10 @@ mod tests {
         assert!(b.prefs == prefs);
         assert_eq!((b.sidebar_w, b.side_pref, b.preview_on), (222.0, false, true));
         // One switch at a time: two that swapped their places in the file would pass above.
-        let switches: [fn(&mut Prefs) -> &mut bool; 13] = [
+        let switches: [fn(&mut Prefs) -> &mut bool; 16] = [
             |p| &mut p.show_hidden, |p| &mut p.show_protected, |p| &mut p.folders_first, |p| &mut p.show_ext,
             |p| &mut p.ask_delete, |p| &mut p.single_click, |p| &mut p.open_in_tab, |p| &mut p.search_here,
-            |p| &mut p.up_btn, |p| &mut p.side_tree, |p| &mut p.muted, |p| &mut p.boxes, |p| &mut p.side_follow,
+            |p| &mut p.up_btn, |p| &mut p.side_tree, |p| &mut p.muted, |p| &mut p.boxes, |p| &mut p.side_follow, |p| &mut p.path_title, |p| &mut p.icons_only, |p| &mut p.ntfs_colors,
         ];
         for f in switches {
             a.prefs = Prefs::default();

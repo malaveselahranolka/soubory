@@ -2068,6 +2068,14 @@ fn setup_dwm(app: &mut App) {
     }
 }
 
+/// The window's name for Windows.
+fn title(app: &App) -> String {
+    match &app.tab().loc {
+        Loc::Folder(p) if app.prefs.path_title => p.display().to_string(),
+        loc => loc.title(),
+    }
+}
+
 pub fn set_title(app: &mut App) {
     // Every navigation, tab switch and change of the pane passes here.
     crate::tree::follow_open(app);
@@ -2089,7 +2097,7 @@ pub fn set_title(app: &mut App) {
     }
     crate::shellwin::sync(app);
     crate::session::touch();
-    let t = wide(&app.tab().loc.title());
+    let t = wide(&title(app));
     unsafe {
         let _ = SetWindowTextW(app.hwnd, PCWSTR(t.as_ptr()));
     }
@@ -3010,6 +3018,36 @@ pub fn arm_note_timer(app: &App, ms: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_title_is_the_name_or_the_whole_path() {
+        let mut app = App::new(Loc::Folder(r"Q:\Práce\Smlouvy".into()));
+        app.offscreen = true;
+        assert_eq!(title(&app), "Smlouvy");
+        app.prefs.path_title = true;
+        assert_eq!(title(&app), r"Q:\Práce\Smlouvy");
+        app.tab_mut().loc = Loc::Computer;
+        assert_eq!(title(&app), "Tento počítač");
+    }
+
+    /// Windows' own mark for a compressed file comes through the listing to the colour.
+    #[test]
+    fn a_compressed_file_is_coloured_when_asked() {
+        let d = std::env::temp_dir().join(format!("fm-ntfs-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), "x".repeat(100_000)).unwrap();
+        std::fs::write(d.join("b.txt"), "x").unwrap();
+        assert!(crate::helper::quiet("compact").arg("/c").arg(d.join("a.txt")).output().unwrap().status.success());
+        let mut app = App::new(Loc::Folder(d.clone()));
+        app.offscreen = true;
+        app.reload(None);
+        let t = crate::theme::Theme::light(&crate::theme::AccentPalette::default());
+        let blue = |app: &App| app.tab().entries.iter().map(|e| crate::paint::name_ink(app, &t, e) != t.ink).collect::<Vec<_>>();
+        assert_eq!(blue(&app), [false, false]);
+        app.prefs.ntfs_colors = true;
+        assert_eq!(blue(&app), [true, false]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn a_new_window_stays_on_the_screen() {

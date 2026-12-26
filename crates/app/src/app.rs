@@ -638,6 +638,12 @@ pub struct Prefs {
     pub boxes: bool,
     /// The tree opens the way to the open folder by itself.
     pub side_follow: bool,
+    /// The window's title is the whole path.
+    pub path_title: bool,
+    /// Files show their icon, never a thumbnail (the preview still does).
+    pub icons_only: bool,
+    /// Names of compressed and encrypted files in colour.
+    pub ntfs_colors: bool,
 }
 
 impl Default for Prefs {
@@ -665,6 +671,9 @@ impl Default for Prefs {
             muted: false,
             boxes: false,
             side_follow: false,
+            path_title: false,
+            icons_only: false,
+            ntfs_colors: false,
         }
     }
 }

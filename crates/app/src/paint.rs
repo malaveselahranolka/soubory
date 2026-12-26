@@ -983,6 +983,20 @@ pub fn thumb(c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<cr
     crate::thumbs::image(c, path, e.modified, e.attrs, px, own.is_some())
 }
 
+/// `thumb` for an item among others: none with "Vždy ikony, nikdy miniatury". A program's own icon
+/// comes from the shell the same way.
+pub fn thumb_in_list(app: &App, c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<crate::fileicons::Own>, px: f32) -> Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap, f32, f32, bool)> {
+    if app.prefs.icons_only && matches!(own, Some(crate::fileicons::Own::File(_))) {
+        return None;
+    }
+    thumb(c, path, e, own, px)
+}
+
+/// The colour of a name that is not selected.
+pub fn name_ink(app: &App, t: &Theme, e: &fsys::Entry) -> Color {
+    if app.prefs.ntfs_colors { t.name(e.attrs) } else { t.ink }
+}
+
 /// Entry `i`'s icon in `r`: fm's own, or the shell's.
 #[allow(clippy::too_many_arguments)]
 pub fn item_icon(app: &mut App, c: &mut Canvas, t: &Theme, i: usize, e: &fsys::Entry, own: Option<crate::fileicons::Own>, r: Rect, on: Option<Color>, dim: f32) {
@@ -1098,7 +1112,7 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         }
         let e = app.tab().entries[i].clone();
         let (dim, faint) = crate::shell::dim(&e, || app.tab().path_of(i));
-        let ink = if selected { look.ink } else { t.ink };
+        let ink = if selected { look.ink } else { name_ink(app, t, &e) };
         let ink2 = if selected { look.ink } else { t.ink2 };
         let own = own_icon(app, &e);
         let on = look.glyph.filter(|_| selected);
@@ -1398,7 +1412,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let (icon, name) = tiles_parts(app, i);
         let own = own_icon(app, &e);
         let path = app.tab().path_of(i);
-        match thumb(c, &path, &e, own, icon.w) {
+        match thumb_in_list(app, c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
                 let is_thumb = is_thumb && !e.is_dir && !crate::overlay::is_link(&e);
                 let k = (icon.w / w).min(icon.h / h);
@@ -1413,7 +1427,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         }
         crate::overlay::draw(app, c, &path, &e, icon, dim);
         crate::boxes::draw(app, c, t, i, selected.then_some(look));
-        let (ink, ink2) = if selected { (look.ink, look.ink) } else { (t.ink, t.ink2) };
+        let (ink, ink2) = if selected { (look.ink, look.ink) } else { (name_ink(app, t, &e), t.ink2) };
         let mut name_r = name;
         let mask = crate::tags::mask(&path);
         if mask != 0 {
@@ -1507,7 +1521,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
         let own = own_icon(app, &e);
         let (dim, faint) = crate::shell::dim(&e, || app.tab().path_of(i));
         let path = app.tab().path_of(i);
-        match thumb(c, &path, &e, own, icon.w) {
+        match thumb_in_list(app, c, &path, &e, own, icon.w) {
             Some((bmp, w, h, is_thumb)) => {
                 let is_thumb = is_thumb && !e.is_dir && !crate::overlay::is_link(&e);
                 let k = (icon.w / w).min(icon.h / h);
@@ -1548,7 +1562,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             };
             look.draw(c, cap, 5.0);
         }
-        let ink = if selected { look.ink } else { t.ink };
+        let ink = if selected { look.ink } else { name_ink(app, t, &e) };
         if one_line {
             c.text(
                 e.shown(app.prefs.show_ext),

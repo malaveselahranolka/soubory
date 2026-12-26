@@ -40,6 +40,9 @@ enum Opt {
     FoldersFirst,
     AskDelete,
     Boxes,
+    Icons,
+    Colors,
+    Title,
     Tree,
     Follow,
     Side(usize),
@@ -100,6 +103,7 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
             }
             v.push(row(Opt::Rows, "Výška řádků", "V seznamu a ve sloupcích.", Ctl::Pick(&["Nízká", "Běžná", "Vysoká"], p.rows as usize)));
             v.push(row(Opt::Up, "Tlačítko Nahoru v liště", "Vedle šipek Zpět a Vpřed otevře nadřazenou složku.", Ctl::Toggle(p.up_btn)));
+            v.push(row(Opt::Title, "Úplná cesta v názvu okna", "Na hlavním panelu a při přepínání oken.", Ctl::Toggle(p.path_title)));
             v
         }
         2 => vec![
@@ -108,7 +112,9 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
             row(Opt::Protected, "Zobrazovat i chráněné soubory systému", "Jen spolu se skrytými. Windows je potřebuje ke své práci.", Ctl::Toggle(p.show_protected)),
             row(Opt::FoldersFirst, "Složky vždy před soubory", "", Ctl::Toggle(p.folders_first)),
             row(Opt::AskDelete, "Ptát se před přesunem do koše", "Před trvalým odstraněním se program zeptá vždy.", Ctl::Toggle(p.ask_delete)),
-            row(Opt::Boxes, "Zaškrtávací políčka položek", "Políčko u položky pod ukazatelem a u každé vybrané.", Ctl::Toggle(p.boxes)),
+            row(Opt::Boxes, "Zaškrtávací políčka položek", "", Ctl::Toggle(p.boxes)),
+            row(Opt::Icons, "Vždy ikony, nikdy miniatury", "", Ctl::Toggle(p.icons_only)),
+            row(Opt::Colors, "Barevné názvy komprimovaných a šifrovaných souborů", "Komprimované modře, šifrované zeleně.", Ctl::Toggle(p.ntfs_colors)),
         ],
         3 => std::iter::once(row(Opt::Tree, "Rozbalovací složky v postranním panelu", "Šipka u složky nebo disku ukáže složky uvnitř.", Ctl::Toggle(p.side_tree)))
             .chain(p.side_tree.then(|| row(Opt::Follow, "Rozbalit k otevřené složce", "Strom se sám otevře až ke složce, ve které jste.", Ctl::Toggle(p.side_follow))))
@@ -211,6 +217,9 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
         Opt::FoldersFirst => change(app, |p| p.folders_first = !p.folders_first),
         Opt::AskDelete => change(app, |p| p.ask_delete = !p.ask_delete),
         Opt::Boxes => change(app, |p| p.boxes = !p.boxes),
+        Opt::Icons => change(app, |p| p.icons_only = !p.icons_only),
+        Opt::Colors => change(app, |p| p.ntfs_colors = !p.ntfs_colors),
+        Opt::Title => change(app, |p| p.path_title = !p.path_title),
         Opt::Tree => change(app, |p| p.side_tree = !p.side_tree),
         Opt::Follow => change(app, |p| p.side_follow = !p.side_follow),
         Opt::Side(n) => {

@@ -755,7 +755,7 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
             s.draw(c, cap, 6.0);
             (s.ink, s.ground(t))
         }
-        None => (t.ink, t.card),
+        None => (crate::paint::name_ink(app, t, e), t.card),
     };
     let ir = row_icon(app, r);
     match icon {
@@ -829,7 +829,7 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
         let selected = app.tab().sel.is(i);
         let path = app.tab().path_of(i);
         let own = crate::paint::own_icon(app, &e);
-        match crate::paint::thumb(c, &path, &e, own, TILE) {
+        match crate::paint::thumb_in_list(app, c, &path, &e, own, TILE) {
             Some((bmp, w, h, _)) => {
                 let k = (TILE / w).min(TILE / h);
                 c.bitmap(&bmp, r.center(w * k, h * k).snap(c.scale), 1.0);

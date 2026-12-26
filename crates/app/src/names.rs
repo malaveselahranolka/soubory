@@ -228,7 +228,7 @@ pub fn paint(app: &mut App, c: &mut Canvas, t: &Theme) {
         let e = app.tab().entries[i].clone();
         let path = app.tab().path_of(i);
         let (dim, faint) = crate::shell::dim(&e, || path.clone());
-        let (ink, ground) = if selected { (look.ink, look.ground(t)) } else { (t.ink, t.card) };
+        let (ink, ground) = if selected { (look.ink, look.ground(t)) } else { (crate::paint::name_ink(app, t, &e), t.card) };
         crate::boxes::draw(app, c, t, i, selected.then_some(look));
         let icon = Rect::new(cap.x + 6.0 + crate::boxes::indent(app), r.cy() - 8.0, 16.0, 16.0);
         let own = crate::paint::own_icon(app, &e);
