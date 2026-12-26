@@ -42,11 +42,13 @@ thread_local! {
 /// Marks may have changed (the folder was read again, the user comes back from another program):
 /// what is on screen is asked for again, the old mark stays until then.
 pub fn stale() {
+    crate::cloudstate::stale();
     ROUND.with(|r| r.set(r.get() + 1));
 }
 
 /// Over the icon drawn in `r`.
 pub fn draw(app: &mut App, c: &mut Canvas, path: &Path, e: &Entry, r: Rect, opacity: f32) {
+    crate::cloudstate::over_icon(app, c, path, e, r);
     let known = KNOWN.with(|k| k.borrow().get(path).copied());
     // An online-only file is left out: a handler may look into it, and that downloads it.
     if known.is_none_or(|k| k.0 != ROUND.with(Cell::get)) && !e.is_placeholder() && e.shell.is_none() && path.parent().is_some() {
@@ -71,6 +73,7 @@ fn link_overlay() -> Option<i32> {
 
 /// Asks for the marks of what was just painted.
 pub fn ask(app: &mut App) {
+    crate::cloudstate::ask(app);
     let list = WANTED.with(|w| std::mem::take(&mut *w.borrow_mut()));
     if app.offscreen || BUSY.with(Cell::get) || !handlers() {
         return;
@@ -120,7 +123,7 @@ fn handlers() -> bool {
     })
 }
 
-fn subkeys(key: &str) -> Vec<String> {
+pub fn subkeys(key: &str) -> Vec<String> {
     use windows::Win32::System::Registry::*;
     let w = fsys::wide(key);
     let mut out = Vec::new();

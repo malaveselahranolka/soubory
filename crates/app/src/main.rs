@@ -14,6 +14,7 @@ mod batch;
 mod bg;
 mod brand;
 mod cloud;
+mod cloudstate;
 mod commands;
 mod content;
 mod contents;

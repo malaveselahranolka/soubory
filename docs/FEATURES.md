@@ -26,7 +26,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Row height: Nízká, Běžná, Vysoká | Nastavení › Vzhled | ✅ |
 | Scroll bars that appear when needed, wheel glide, horizontal wheel | `scroll.rs` | ✅ (posted messages), 🔶 real touchpad |
 | Tooltips: buttons with their shortcut, cut names whole, kind, size and date of files | `tooltip.rs` | ✅ |
-| Marks over icons: links, and what TortoiseGit or a cloud drive says | `overlay.rs` | 🔶 (only Windows' own mark came up) |
+| Marks over icons: links, and what TortoiseGit or a cloud drive says. In the folders of OneDrive and other sync clients every item says how it stands, as in Explorer: only online, on this device, always kept there, waiting, synchronising, an error, a warning, left out, shared; as a mark beside the name (list, columns) or on the icon (icons, tiles, gallery), in words in the tooltip and for screen readers. Read on a thread without opening the file | `overlay.rs`, `cloudstate.rs` | 🔶 (only Windows' own mark came up; the states only pretended and from a store packed by a test, not on a real OneDrive) |
 | Small windows, down to 420 × 320: the toolbar folds into menus, the sidebar hides | `layout.rs` | ✅ |
 | Newest first where people come for the newest: Downloads (grouped by date), Screenshots, Camera Roll, game and screen recordings, the Recycle Bin (by deletion); the user's own choice for a folder or "Použít pro všechny složky" wins | `viewstore.rs` | ✅ (unit tests, harness in a window and in the picker) |
 | Full shell context menu (Open with, Send to, Compress to ZIP, Extract all, 7-Zip, Git…) | fm's own entries at once, `IContextMenu` on a thread of its own; items of several folders too | ✅ (harness: slow, crashing and several-folder menus) |

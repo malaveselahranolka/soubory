@@ -272,7 +272,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             let e = app.tab().entries.get(i)?;
             let whole = match app.tab().view {
                 View::List => {
-                    let marks = if crate::paint::cloud_glyph(e).is_some() { 22.0 } else { 0.0 };
+                    let marks = crate::cloudstate::width(&app.tab().path_of(i), e);
                     cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::paint::name_col_width(app) - 36.0 - marks)
                 }
                 // Two lines; a word may leave some of the first one empty.
@@ -313,6 +313,10 @@ fn about(p: &std::path::Path, e: &Entry, name: Option<String>) -> String {
     v.extend(crate::media::tip(p, e));
     if e.is_placeholder() {
         v.push("Jen online, stáhne se při otevření".into());
+    }
+    let cloud = crate::cloudstate::text(p, e);
+    if !cloud.is_empty() && cloud != "K dispozici online" {
+        v.push(format!("Stav dostupnosti: {cloud}"));
     }
     // Attributes 0x800 and 0x4000: the only place that tells them.
     if e.attrs & 0x800 != 0 {

@@ -1109,11 +1109,8 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
                     }
                     crate::overlay::draw(app, c, &path, &e, ir, dim);
                     let mut nr = Rect::new(cell.x + 28.0, r.y, cell.w - 36.0, r.h);
-                    let status = cloud_glyph(&e);
-                    if let Some(gl) = status {
-                        c.icon(gl, crate::phosphor::Weight::Bold, nr.right(18.0), 12.0, if selected { look.ink } else { t.ink3 });
-                        nr = nr.cut_right(22.0);
-                    }
+                    let cloud = crate::cloudstate::of(&path, &e);
+                    nr = nr.cut_right(crate::cloudstate::marks(c, t, nr, cloud, if selected { look.ink } else { t.ink3 }, on, on.map_or(t.card, |_| look.ground(t))));
                     let mask = crate::tags::mask(&app.tab().path_of(i));
                     if mask != 0 {
                         let bg = if selected {

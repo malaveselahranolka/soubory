@@ -142,6 +142,10 @@ pub(super) fn step(app: &mut App, step: &str, log: &mut String) -> bool {
     let point = |s: &str| s.split_once(':').and_then(|(x, y)| Some((from(x.parse().ok()?, w), from(y.parse().ok()?, h))));
     if let Some(combo) = step.strip_prefix("edit:") {
         press(focused(app), combo);
+    } else if cfg!(debug_assertions) && step == "cloudstate" {
+        // What Windows says of the selected files of a sync client.
+        #[cfg(debug_assertions)]
+        app.tab().selected_paths().iter().for_each(|p| *log += &crate::cloudstate::told_raw(p));
     } else if step == "quit" {
         unsafe {
             let _ = PostMessageW(Some(hub()), WM_APP_QUIT, WPARAM(0), LPARAM(0));
