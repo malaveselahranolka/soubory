@@ -379,7 +379,8 @@ pub(crate) fn unpack_into(owner: HWND, zip: &Path, dir: &Path, ui: bool) -> Outc
         return Err("V archivu nejsou žádné soubory.".to_string().into());
     }
     let out = fm_fs::create_new_dir(dir, &stem(zip)).map_err(|e| Bad::Here(format!("Do složky „{}“ nelze rozbalovat: {}.", crate::shell::ops::name(dir), crate::app::io_reason(&e))))?;
-    let run = || -> windows::core::Result<()> {
+    // Whether all of it came out.
+    let run = || -> windows::core::Result<bool> {
         unsafe {
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             op.SetOwnerWindow(owner)?;
@@ -389,23 +390,38 @@ pub(crate) fn unpack_into(owner: HWND, zip: &Path, dir: &Path, ui: bool) -> Outc
             let w = crate::fsys::wide(&out.to_string_lossy());
             let to: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None)?;
             op.CopyItems(&all, &to)?;
-            op.PerformOperations()
+            op.PerformOperations()?;
+            Ok(!op.GetAnyOperationsAborted()?.as_bool())
         }
     };
     let r = run();
-    // Only when it stayed empty (stopped, a wrong password): what did come out is kept.
-    if std::fs::remove_dir(&out).is_ok() {
+    // Only when no file came out (stopped, a wrong password, a damaged archive): what did come out is kept.
+    if !matches!(r, Ok(true)) && bare(&out) {
+        sweep(&out);
+    }
+    if !out.exists() || std::fs::remove_dir(&out).is_ok() {
         return match r {
             Err(e) if ui => {
                 crate::prefs::log(&format!("unpacking failed: {e}"));
                 Ok(None)
             }
             Err(e) => Err(e.message().into()),
-            Ok(()) => Ok(None),
+            Ok(_) => Ok(None),
         };
     }
     crate::shell::notify_created(&out, true);
     Ok(Some(out))
+}
+
+/// Nothing in it but folders of which the same is true.
+fn bare(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut l| l.all(|e| e.is_ok_and(|e| e.file_type().is_ok_and(|t| t.is_dir()) && bare(&e.path()))))
+}
+
+/// Takes such a folder away, and never a file.
+fn sweep(dir: &Path) {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().for_each(|e| sweep(&e.path()));
+    let _ = std::fs::remove_dir(dir);
 }
 
 #[cfg(test)]
@@ -478,6 +494,12 @@ mod tests {
                     pack_into(HWND::default(), &d, n, &[d.join("Příliš žluťoučký")]).unwrap().is_some()
                 })).collect();
                 assert!(both.into_iter().all(|t| t.join().unwrap()), "two at once");
+                let mut hurt = std::fs::read(&zip).unwrap();
+                let at = hurt.windows(4).rposition(|w| w == b"PK\x03\x04").unwrap();
+                hurt[at..at + 4].fill(0);
+                std::fs::write(d.join(r"venku\vadný.zip"), hurt).unwrap();
+                let r = unpack_into(none, &d.join(r"venku\vadný.zip"), &d, false);
+                assert!(matches!(r, Ok(None)) && !d.join("vadný").exists(), "{r:?}");
                 let r = unpack_into(none, &d.join(r"venku\zlý.zip"), &d, false);
                 assert!(matches!(r, Err(Bad::Said(_))));
                 assert!(!d.join(r"venku\ven.txt").exists() && !d.join("ven.txt").exists());

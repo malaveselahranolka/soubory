@@ -287,6 +287,13 @@ pub fn header_rect(app: &App, col: Col) -> Option<crate::geom::Rect> {
     rects(app).into_iter().find(|c| c.0 == col).map(|(_, x, w)| crate::geom::Rect::new(x, h.y, w, h.h))
 }
 
+/// The list goes sideways as far as this header needs.
+pub fn reveal(app: &mut App, col: Col) {
+    let (b, Some(r)) = (app.lay.body, header_rect(app, col)) else { return };
+    app.tab_mut().scroll_x += (r.r() - b.r()).max(0.0).min(r.x - b.x);
+    app.clamp_scroll();
+}
+
 /// The user's set from now on, with every width as it is on the screen.
 fn own(app: &mut App) -> &mut Set {
     let now: Set = rects(app).into_iter().map(|(c, _, w)| (c, w)).collect();
@@ -602,6 +609,13 @@ mod tests {
         app.tab_mut().scroll_x = f32::MAX;
         app.clamp_scroll();
         assert!((edge(&app, Col::Kind) + layout::INSET - app.lay.body.r()).abs() < 0.01, "the last column comes into view");
+        // The keyboard on a header brings it into view, from either side.
+        app.tab_mut().scroll_x = 0.0;
+        for col in [Col::Kind, Col::Modified] {
+            crate::focus::to(&mut app, Hit::Header(col));
+            let (b, r) = (app.lay.body, header_rect(&app, col).unwrap());
+            assert!(r.x >= b.x && r.r() <= b.r() + 0.01, "{col:?} {r:?}");
+        }
         // Never narrower than a handle to pull it back by.
         app.tab_mut().cols.clear();
         app.clamp_scroll();

@@ -147,21 +147,25 @@ thread_local! {
 /// Which of copy, move and link make sense for these files in `dir`. Only the paths are looked
 /// at. (A move to where everything already is, or into itself, is no option.)
 fn possible(files: &[PathBuf], dir: &Path, allowed: u32) -> u32 {
-    let d = ops::key(dir);
-    let into_itself = files.iter().any(|f| {
-        let f = ops::key(f);
-        d.strip_prefix(&f).is_some_and(|r| r.is_empty() || r.starts_with('\\') || f.ends_with('\\'))
-    });
     let here = files.iter().all(|f| f.parent().is_some_and(|p| ops::same(p, dir)));
     let root = files.iter().any(|f| f.parent().is_none());
     let mut e = allowed & (COPY | MOVE | LINK);
-    if into_itself {
+    if into_itself(files, dir) {
         e &= LINK;
     }
     if here || root {
         e &= !MOVE;
     }
     e
+}
+
+/// `dir` is one of these or lies in one.
+fn into_itself(files: &[PathBuf], dir: &Path) -> bool {
+    let d = ops::key(dir);
+    files.iter().any(|f| {
+        let f = ops::key(f);
+        d.strip_prefix(&f).is_some_and(|r| r.is_empty() || r.starts_with('\\') || f.ends_with('\\'))
+    })
 }
 
 /// What the drop will do, by Explorer's rules: Ctrl copies, Shift moves, Alt or Ctrl+Shift makes
@@ -190,6 +194,9 @@ fn effect_for(what: &What, dir: &Path, keys: u32, alt: bool, allowed: u32) -> u3
     let want = what.wish.unwrap_or(if same { MOVE } else { COPY });
     if want == MOVE && what.files.iter().all(|f| f.parent().is_some_and(|p| ops::same(p, dir))) {
         return 0; // Dropped where it already is.
+    }
+    if into_itself(&what.files, dir) && what.files.iter().all(|f| f.parent().is_some()) {
+        return 0; // Let go on its own row. A shortcut in there is made only for its keys.
     }
     [want, COPY, MOVE, LINK].into_iter().find(|w| can & w != 0).unwrap_or(0)
 }
@@ -1208,6 +1215,9 @@ mod tests {
             assert_eq!(e(&d, r"Q:\a\dir\in", keys, COPY | MOVE), 0);
         }
         assert_eq!(e(&d, r"Q:\a\dir 2", 0, all), MOVE);
+        // Not even where a shortcut is possible: that needs its keys, or the menu.
+        let with = what(&[r"Q:\a\x.txt", r"Q:\a\dir"]);
+        assert_eq!([&d, &with].map(|w| [0, ctrl, shift, ctrl | shift, right].map(|k| e(w, r"Q:\a\dir", k, all))), [[0, 0, 0, LINK, LINK]; 2]);
         // A whole drive is never moved, nor copied into itself.
         assert_eq!(e(&what(&[r"Q:\"]), r"R:\b", shift, all), 0);
         assert_eq!(e(&what(&[r"Q:\"]), r"Q:\b", 0, all), LINK);

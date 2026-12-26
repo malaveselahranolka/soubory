@@ -1627,8 +1627,9 @@ pub fn decode_text(b: &[u8]) -> Option<String> {
     }
     match std::str::from_utf8(b) {
         Ok(s) => Some(s.to_string()),
-        // Only a multibyte sequence cut off by the size limit: still UTF-8.
-        Err(e) if e.error_len().is_none() => Some(String::from_utf8_lossy(b).into_owned()),
+        // Only a multibyte sequence cut off by the size limit: still UTF-8. (Without another one before it
+        // rather a word that ends in an ANSI letter.)
+        Err(e) if e.error_len().is_none() && !b[..e.valid_up_to()].is_ascii() => Some(String::from_utf8_lossy(b).into_owned()),
         Err(_) => Some(cp1250(b)),
     }
 }
@@ -2198,6 +2199,8 @@ pub(crate) mod tests {
         let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("Kůň".encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
         assert_eq!(decode_text(&utf16).unwrap(), "Kůň");
         assert_eq!(decode_text(&[0x8A, b'k', 0x9E]).unwrap(), "Škž"); // Windows-1250
+        assert_eq!(decode_text(b"pomeran\xE8").unwrap(), "pomeranč");
+        assert!(decode_text(b"p\xC5\x99\xC3\xAD\xC5").unwrap().starts_with("pří"), "cut in the middle of a letter");
         assert!(decode_text(&[0, 1, 2, 3]).is_none());
         assert!(is_text("rs") && is_image("heic") && !is_text("pdf"));
     }

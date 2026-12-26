@@ -1066,6 +1066,7 @@ fn set_scope(app: &mut App, text: String, scope: Option<PathBuf>) {
 pub fn retype(app: &mut App, text: String) {
     typed(app, &text);
     crate::win::sync_search_field(app);
+    crate::win::set_title(app);
 }
 
 /// What the scope bar says on its right: the index being built, or how far a walk is.

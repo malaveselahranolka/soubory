@@ -180,6 +180,9 @@ fn set(app: &mut App, h: Hit) {
     if let Hit::Sieve(k) = h {
         crate::sieve::reveal(app, k);
     }
+    if let Hit::Header(c) = h {
+        crate::columns::reveal(app, c);
+    }
     app.invalidate();
 }
 

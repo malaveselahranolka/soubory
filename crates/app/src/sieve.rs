@@ -37,6 +37,8 @@ pub struct Menu {
     tab: u64,
     loc: Loc,
     pub col: Col,
+    /// The keyboard opened it.
+    kb: bool,
     /// The first row on show.
     top: usize,
     rows: RefCell<((u64, u64), Rc<Vec<Row>>)>,
@@ -293,16 +295,16 @@ pub fn open(app: &mut App, col: Col) {
     crate::suggest::close(app);
     crate::progress::view::close(app);
     let t = app.tab();
-    app.sieve = Some(Menu { tab: t.id, loc: t.loc.clone(), col, top: 0, rows: Default::default() });
+    app.sieve = Some(Menu { tab: t.id, loc: t.loc.clone(), col, kb: app.kb, top: 0, rows: Default::default() });
     app.focus = Focus::Bar(Hit::Sieve(0));
     app.invalidate();
 }
 
-/// The keyboard goes back to the header it came from. False when it was not open.
+/// The keyboard goes back to the header it came from, or to the list. False when it was not open.
 pub fn close(app: &mut App) -> bool {
     let Some(m) = app.sieve.take() else { return false };
     if matches!(app.focus, Focus::Bar(Hit::Sieve(_))) {
-        app.focus = if app.kb && crate::columns::header_rect(app, m.col).is_some() { Focus::Bar(Hit::Header(m.col)) } else { Focus::Content };
+        app.focus = if m.kb && crate::columns::header_rect(app, m.col).is_some() { Focus::Bar(Hit::Header(m.col)) } else { Focus::Content };
     }
     app.invalidate();
     true
@@ -721,6 +723,10 @@ mod tests {
         // The arrow again closes it, and so does a click beside it.
         click(&mut app, arrow);
         assert!(menu(&app).is_none() && on(app.tab()));
+        // Esc closes it too, and the keys are the list's: it was not opened from the header.
+        click(&mut app, arrow);
+        app.key(VK_ESCAPE, false, false, false);
+        assert_eq!((menu(&app).is_none(), app.focus, on(app.tab())), (true, Focus::Content, true));
         click(&mut app, arrow);
         let b = app.lay.body;
         app.mouse_down(b.x + 20.0, b.b() - 20.0, false, false);
