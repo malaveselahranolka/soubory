@@ -331,13 +331,14 @@ fn parts(app: &App) -> Parts {
         let at = y - s.scroll;
         if let Ctl::Looks(_) = r.ctl {
             let gap = 14.0;
-            // Side by side, or one under the other in a small window; they keep their shape.
+            // Side by side, or one under the other in a small window.
             let side = w >= 320.0;
             let pw = if side { (w - gap) / 2.0 } else { w };
-            let ph = LOOK_H.min(pw * 0.62);
-            // A description breaks when it has to; both keep the same room, so that the pictures stay in line.
+            // A description breaks when it has to; both keep the same room, so that the pictures stay in line,
+            // and take it from the pictures: a higher page would scroll by a few pixels.
             let nw = pw - LOOK_TEXT;
             let nh = LOOKS.iter().map(|l| g.measure_wrapped(l.1, Font::Small, nw).ceil() + 2.0).fold(18.0, f32::max);
+            let ph = LOOK_H.min(pw * 0.62) - (nh - 18.0);
             let h = ph + LOOK_NAME + nh;
             let (dx, dy) = if side { (pw + gap, 0.0) } else { (0.0, h + gap) };
             let pics = (0..2).map(|k| Rect::new(x + dx * k as f32, at + 6.0 + dy * k as f32, pw, h)).collect();
@@ -838,10 +839,15 @@ mod tests {
             app.prefs.style.look = look;
             for page in 0..PAGES.len() {
                 app.settings = Some(Settings { page, focus: None, scroll: 0.0, default: false, autostart: false });
-                let p = parts(&app);
-                assert_eq!(p.card.h, H);
-                let over = max_scroll(&p);
-                assert!(over == 0.0 || over > 24.0, "{look:?}, {}: {over}", PAGES[page]);
+                // The looks in every width; the texts of the other pages can break into a few pixels too much below 610.
+                for w in if page == 1 { 420..=1200 } else { 1120..=1120 } {
+                    app.w = w as f32;
+                    app.relayout();
+                    let p = parts(&app);
+                    assert_eq!(p.card.h, H);
+                    let over = max_scroll(&p);
+                    assert!(over == 0.0 || over > 24.0, "{look:?}, {}, {w}: {over}", PAGES[page]);
+                }
             }
         }
     }
