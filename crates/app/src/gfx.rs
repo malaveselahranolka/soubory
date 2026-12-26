@@ -658,6 +658,7 @@ impl Gfx {
             let drawn = draw_into(self, &d.dc, scale, paint);
             d.dc.SetTarget(None);
             drawn?;
+            crate::thumbs::drawn(d.dc.as_raw() as usize);
             d.swap.Present(1, DXGI_PRESENT(0)).ok()
         }
     }
