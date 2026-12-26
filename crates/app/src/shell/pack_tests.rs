@@ -143,7 +143,7 @@ fn a_name_that_ends_in_a_dot_is_packed_with_its_own_contents() {
         let out = crate::helper::quiet(r"C:\Windows\System32\tar.exe").arg("-xOf").arg(&made.path).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "second", "{f:?}");
     }
-    ["s", "t"].map(|d| std::fs::remove_dir_all(raw(d)).unwrap());
+    ["s", "t"].iter().for_each(|d| std::fs::remove_dir_all(raw(d)).unwrap());
 }
 
 /// A name cut inside an emoji is no text an archive could hold: said, not packed under another one.
@@ -186,20 +186,24 @@ fn a_seven_zip_that_may_not_fit_among_temporary_files_is_asked_about() {
 fn a_finished_archive_somebody_holds_is_not_thrown_away() {
     let b = Bench::new("packheld");
     b.w("a.txt", "a");
-    let hold = |ms: u64| {
-        let p = b.p("~fm-x.tar");
+    let held = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let hold = |for_a_while: bool| {
+        let (p, held) = (b.p("~fm-x.tar"), held.clone());
         progress::tests::at_ask(2, move || {
-            let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(&p).unwrap();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-                drop(held);
-            });
+            *held.lock().unwrap() = Some(std::fs::OpenOptions::new().read(true).share_mode(3).open(&p).unwrap());
+            if for_a_while {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    held.lock().unwrap().take();
+                });
+            }
         });
         pack(NONE, &b.root, "x", Format::Tar, &[b.p("a.txt")]).map(|p| p.unwrap().path)
     };
-    assert_eq!(op(|| hold(600)), Ok(b.p("x.tar")));
+    assert_eq!(op(|| hold(true)), Ok(b.p("x.tar")));
     std::fs::remove_file(b.p("x.tar")).unwrap();
-    let e = op(|| hold(20_000)).unwrap_err();
+    let e = op(|| hold(false)).unwrap_err();
     assert!(e.starts_with("Archiv je hotový, ale zůstal pod názvem „~fm-x.tar“: "), "{e}");
     assert!(std::fs::read(b.p("~fm-x.tar")).is_ok_and(|v| v.len() > 1000));
+    held.lock().unwrap().take();
 }
