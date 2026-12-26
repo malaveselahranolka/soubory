@@ -315,8 +315,11 @@ pub fn for_each_other_app(except: HWND, mut f: impl FnMut(&mut App)) {
     }
 }
 
+/// (No App is touched: the caller may hold one.)
 pub fn invalidate_all() {
-    for_each_app(|a| a.invalidate());
+    for h in windows() {
+        unsafe { _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(h), None, false) };
+    }
 }
 
 pub fn hub() -> HWND {
@@ -1185,6 +1188,7 @@ fn drives_ready() {
 
 /// Drives or shares that kept someone waiting answered, or failed after all.
 fn answered() {
+    crate::media::recheck();
     for_each_app(crate::app::roots_answered);
     if crate::fsys::owed() {
         known(crate::fsys::KNOWN_ITEMS);

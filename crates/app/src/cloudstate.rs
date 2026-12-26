@@ -195,23 +195,18 @@ pub fn ask(app: &mut App) {
     }
     let round = ROUND.get();
     BUSY.set(true);
-    let free = Free(&BUSY);
+    let free = Free;
     crate::bg::run(app, move || read_all(list), move |app, got| {
-        drop(free);
         let moves = got.iter().any(|g| on_its_way(g.1));
         // Waiting may take days: a client that is paused or full.
         let wait = Duration::from_secs(if got.iter().any(|g| g.1.state == Some(Syncs)) { 2 } else { 10 });
         learned(got, round);
         if moves && !AGAIN.replace(true) {
             // No client tells when it is done.
-            let free = Free(&AGAIN);
-            crate::bg::run(app, move || std::thread::sleep(wait), move |app, ()| {
-                drop(free);
-                again();
-                app.invalidate();
-            });
+            let later = Later;
+            crate::bg::run(app, move || std::thread::sleep(wait), move |_, ()| drop(later));
         }
-        app.invalidate();
+        drop(free);
     });
 }
 
@@ -231,10 +226,21 @@ fn learned(got: Vec<(PathBuf, Cloud)>, round: u32) {
 }
 
 /// The next question may be asked: this one came back, or its window has closed.
-struct Free(&'static std::thread::LocalKey<Cell<bool>>);
+struct Free;
 impl Drop for Free {
     fn drop(&mut self) {
-        self.0.set(false);
+        BUSY.set(false);
+        crate::win::invalidate_all();
+    }
+}
+
+/// The wait is over, or its window has closed.
+struct Later;
+impl Drop for Later {
+    fn drop(&mut self) {
+        AGAIN.set(false);
+        again();
+        crate::win::invalidate_all();
     }
 }
 

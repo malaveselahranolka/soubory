@@ -496,8 +496,8 @@ fn rowless(app: &mut App) {
         if t.loading || ql.index.0 == 0 || ours || ql.entry.id_only() || row(t, ql).is_some() {
             return None;
         }
-        // (Where it was stands in the other one.)
-        ql.index = (0, ql.index.0);
+        // (The other one: whether the focus stands before where it was.)
+        ql.index = (0, t.sel.focus.is_some_and(|f| f + 1 < ql.index.0) as usize);
         ql.invalidate();
         Some(ql.path.clone())
     });
@@ -547,8 +547,7 @@ fn step(app: &mut App, vk: VIRTUAL_KEY) {
         let sel = &mut app.tab_mut().sel;
         let up = matches!(vk, VK_LEFT | VK_UP);
         // The file on show has gone from the list: the next one has its place by now, or the one before it.
-        let gone = with_ql(|ql| ql.index).filter(|i| i.0 == 0 && sel.count() == 0);
-        let there = gone.zip(sel.focus).is_some_and(|(i, f)| up == (f + 1 < i.1));
+        let there = sel.count() == 0 && sel.focus.is_some() && with_ql(|ql| ql.index) == Some((0, up as usize));
         sel.move_by(if there { 0 } else if up { -1 } else { 1 }, false, false);
         app.reveal_focus();
     }
