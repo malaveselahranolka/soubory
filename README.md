@@ -49,14 +49,25 @@ reg delete "HKCU\Software\fm" /v Redirect /f
 
 ## Co umí
 
-- Zobrazení ikony, seznam, sloupce, galerie a dlaždice; karty; postranní panel s disky a štítky.
+- Zobrazení ikony, seznam, sloupce, galerie, dlaždice a názvy; karty; dva panely vedle sebe
+  i s porovnáním jejich obsahu; postranní panel s disky a štítky, volitelně strom složek.
 - Stažené soubory a snímky obrazovky od nejnovějších; každá složka si pamatuje své zobrazení.
-- Vyhledávání v názvech souborů na všech discích (vlastní index; co v něm není, prohledá na vyžádání) i v obsahu souborů, uložená hledání.
-- Rychlý náhled (mezerník) obrázků, textu, PDF a dokumentů Office.
-- Archivy ZIP jako složky, telefony a síťová místa, bezpečné vysunutí disků.
-- Barevné štítky, kopírování a přesun s průběhem, Koš, zpět/znovu (Ctrl+Z / Ctrl+Y).
+- V seznamu filtr v záhlaví sloupců, sloupce ze všech vlastností, které Windows znají, a seskupení
+  podle kteréhokoli z nich.
+- Vyhledávání v názvech souborů na pevných discích (vlastní index; co v něm není, prohledá na
+  vyžádání) i v obsahu souborů, uložená hledání.
+- Rychlý náhled (mezerník): obrázky s otočením a ořezem, PDF, Word, Excel, PowerPoint, video, hudba,
+  kód, Markdown, složky a archivy.
+- Domů s tím, na čem jsi naposledy pracoval, „Co zabírá místo“, hledání duplicit a polička na
+  soubory z různých složek.
+- Kopírování a přesun s průběhem, pauzou a frontou; Koš; zpět/znovu (Ctrl+Z / Ctrl+Y).
+- Obrázky zmenší, převede na JPG nebo PNG a spolu s PDF spojí do jednoho PDF.
+- Archivy ZIP jako složky, rozbalení a zabalení i 7Z a TAR; telefony a síťová místa; bezpečné
+  vysunutí disků.
+- Barevné štítky a paleta příkazů.
+- Dva vzhledy: klasický a skleněný. Světlý, tmavý a vysoce kontrastní režim; čtečky obrazovky přes
+  UI Automation.
 - Volitelně tlačítko „Nový ▾“ v oknech Otevřít/Uložit ostatních aplikací (dialogkit).
-- Světlý, tmavý a vysoce kontrastní režim; čtečky obrazovky přes UI Automation.
 
 Podrobný přehled: [docs/FEATURES.md](docs/FEATURES.md). Návrh vzhledu: [docs/DESIGN.md](docs/DESIGN.md).
 
