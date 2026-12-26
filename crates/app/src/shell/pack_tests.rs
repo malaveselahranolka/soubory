@@ -55,7 +55,13 @@ fn seven_zip_and_tar_keep_everything() {
         assert!(off.as_secs() <= 2, "{f:?} {off:?}");
         std::fs::remove_dir_all(format!(r"\\?\{}", b.p("ven").display())).unwrap();
         for k in ["", " (2)"] {
-            std::fs::remove_file(b.p(&format!("{dir}{k}.{}", f.ext()))).unwrap();
+            // Windows' archive folder opens it with a handle that programs started meanwhile inherit: a
+            // console tool of another test keeps it until it ends.
+            let (zip, since) = (b.p(&format!("{dir}{k}.{}", f.ext())), std::time::Instant::now());
+            while let Err(e) = std::fs::remove_file(&zip) {
+                assert!(e.raw_os_error() == Some(32) && since.elapsed().as_secs() < 10, "{e}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
     }
     std::fs::remove_dir(b.p("Příliš žluťoučký/odkaz")).unwrap();
