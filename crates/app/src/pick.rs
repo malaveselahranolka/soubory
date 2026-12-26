@@ -715,9 +715,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// For tests that look at `LAST`: it is one for all of them.
+    static ALONE: Mutex<()> = Mutex::new(());
+
     /// Another program waits for a file: Enter in Quick Look gives it the one shown and starts none.
     #[test]
     fn quick_look_picks_too() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let d = crate::links::tests::Dir::new("ql-pick");
         std::fs::create_dir_all(d.0.join("složka")).unwrap();
         std::fs::write(d.0.join("a.txt"), "x").unwrap();
@@ -741,6 +745,7 @@ mod tests {
 
     #[test]
     fn picker_window_lists_and_selects_as_asked() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("fm-pick-app-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("složka")).unwrap();
         for f in ["a.png", "b.txt", "c.jpg"] {
