@@ -292,7 +292,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             let t = app.tab();
             let p = if k < t.cols_left.len() { t.cols_left.get(k) } else { t.col_right.as_ref() }?;
             let e = p.entries.get(i)?;
-            about(&e.path_in(&p.dir), e, cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0))
+            about(&e.path_in(&p.dir), e, cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::layout::COL_W - 70.0 - crate::boxes::indent(app)))
         }
         _ => return None,
     })

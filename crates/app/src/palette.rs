@@ -84,6 +84,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Řadit vzestupně", "", Act::F(|a| a.sort_by(a.tab().sort, true))),
     ("Řadit sestupně", "", Act::F(|a| a.sort_by(a.tab().sort, false))),
     ("Složky nahoře", "", Act::Own(crate::shell::C_FOLDERS_FIRST)),
+    ("Zaškrtávací políčka položek", "", Act::Own(crate::shell::C_BOXES)),
     ("Seskupit podle názvu", "", Act::Own(cmd::GROUP0 + 1)),
     ("Seskupit podle druhu", "", Act::Own(cmd::GROUP0 + 2)),
     ("Seskupit podle data změny", "", Act::Own(cmd::GROUP0 + 3)),

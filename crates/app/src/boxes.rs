@@ -191,6 +191,15 @@ mod tests {
     }
 
     #[test]
+    fn the_view_menu_switches_them() {
+        let mut a = app(View::List);
+        for on in [false, true] {
+            crate::viewmenu::command(&mut a, crate::shell::C_BOXES);
+            assert_eq!((a.prefs.boxes, head(&a).is_some()), (on, on));
+        }
+    }
+
+    #[test]
     fn space_ticks_what_is_not_ticked() {
         let mut a = app(View::List);
         a.tab_mut().sel.select_only(2);

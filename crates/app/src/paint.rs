@@ -983,10 +983,10 @@ pub fn thumb(c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<cr
     crate::thumbs::image(c, path, e.modified, e.attrs, px, own.is_some())
 }
 
-/// `thumb` for an item among others: none with "Vždy ikony, nikdy miniatury". A program's own icon
-/// comes from the shell the same way.
+/// `thumb` for an item among others: none with "Vždy ikony, nikdy miniatury", but the icon a
+/// program or a shortcut has in itself comes the same way.
 pub fn thumb_in_list(app: &App, c: &Canvas, path: &std::path::Path, e: &fsys::Entry, own: Option<crate::fileicons::Own>, px: f32) -> Option<(windows::Win32::Graphics::Direct2D::ID2D1Bitmap, f32, f32, bool)> {
-    if app.prefs.icons_only && matches!(own, Some(crate::fileicons::Own::File(_))) {
+    if app.prefs.icons_only && (e.is_dir || !crate::fileicons::SHELL_EXT.contains(&crate::fileicons::ext_of(e).as_str())) {
         return None;
     }
     thumb(c, path, e, own, px)
