@@ -46,14 +46,15 @@ struct Info {
     song: String,
 }
 
-/// By path, with the change time of the file that was read.
-type Known = HashMap<PathBuf, (u64, Arc<Info>)>;
+/// By path, with the change time of the file that was read: the last two, as a list that nothing follows
+/// (a tag, results) may still have the older one.
+type Known = HashMap<PathBuf, Vec<(u64, Arc<Info>)>>;
 static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
 
 /// The other columns: what Windows said of a file, by the number of the property (props.rs). Last:
 /// None when the file was opened for it, else whether its entry was `shut` then. (OneDrive downloads
 /// and frees a file without changing its time.)
-type Said = HashMap<PathBuf, (u64, Vec<(u16, String, u64, Option<bool>)>)>;
+type Said = HashMap<PathBuf, Vec<(u64, Vec<(u16, String, u64, Option<bool>)>)>>;
 static SAID: LazyLock<Mutex<Said>> = LazyLock::new(Default::default);
 
 /// Something to be read of a file.
@@ -156,12 +157,12 @@ pub fn length_class(length: u64) -> (i64, String) {
 }
 
 fn known(p: &Path, e: &Entry) -> Option<Arc<Info>> {
-    KNOWN.lock().unwrap().get(p).filter(|x| x.0 == e.modified).map(|x| x.1.clone())
+    KNOWN.lock().unwrap().get(p)?.iter().find(|x| x.0 == e.modified).map(|x| x.1.clone())
 }
 
 fn said(p: &Path, e: &Entry, i: u16) -> Option<(String, u64)> {
     let k = SAID.lock().unwrap();
-    k.get(p).filter(|x| x.0 == e.modified)?.1.iter().find(|v| v.0 == i && v.3.is_none_or(|s| s == shut(e))).map(|v| (v.1.clone(), v.2))
+    k.get(p)?.iter().find(|x| x.0 == e.modified)?.1.iter().find(|v| v.0 == i && v.3.is_none_or(|s| s == shut(e))).map(|v| (v.1.clone(), v.2))
 }
 
 fn shut(e: &Entry) -> bool {
@@ -173,7 +174,7 @@ fn shut(e: &Entry) -> bool {
 fn away(p: &Path, e: &Entry) -> bool {
     if e.is_placeholder() {
         let mut k = KNOWN.lock().unwrap();
-        if k.get(p).is_some_and(|x| *x.1 == Info::default()) {
+        if k.get(p).is_some_and(|x| x.iter().any(|x| *x.1 == Info::default())) {
             k.remove(p);
         }
     }
@@ -185,7 +186,7 @@ fn settled(p: &Path, e: &Entry, prop: Prop) -> bool {
     match prop {
         Prop::Cloud => !crate::cloudstate::missing(p, e),
         Prop::Win(i) => e.shell.is_some() || said(p, e, i).is_some(),
-        _ => away(p, e) || !has(e) || KNOWN.lock().unwrap().get(p).is_some_and(|x| x.0 == e.modified),
+        _ => away(p, e) || !has(e) || known(p, e).is_some(),
     }
 }
 
@@ -473,7 +474,7 @@ fn read_one(w: &[Want]) {
         if k.len() > 200_000 {
             k.clear();
         }
-        k.insert(p.clone(), (modified, Arc::new(i)));
+        *of_time(k.entry(p.clone()).or_default(), modified) = Arc::new(i);
         return;
     }
     let ids: Vec<u16> = w.iter().filter_map(|w| w.prop).collect();
@@ -483,12 +484,20 @@ fn read_one(w: &[Want]) {
     if k.len() > 200_000 {
         k.clear();
     }
-    let of = k.entry(p.clone()).or_default();
-    if of.0 != modified {
-        *of = (modified, Vec::new());
-    }
-    of.1.retain(|v| !ids.contains(&v.0));
-    of.1.extend(new.into_iter().map(|(i, text, n)| (i, text, n, part)));
+    let of = of_time(k.entry(p.clone()).or_default(), modified);
+    // (Two lists may differ in whether it is online.)
+    of.retain(|v| !ids.contains(&v.0) || part.is_some() && v.3 != part);
+    of.extend(new.into_iter().map(|(i, text, n)| (i, text, n, part)));
+}
+
+/// What is known of a file as it was at `modified`.
+fn of_time<T: Default>(v: &mut Vec<(u64, T)>, modified: u64) -> &mut T {
+    let i = v.iter().position(|x| x.0 == modified).unwrap_or_else(|| {
+        v.insert(0, (modified, T::default()));
+        v.truncate(2);
+        0
+    });
+    &mut v[i].1
 }
 
 fn online(p: &Path) -> bool {
@@ -602,7 +611,7 @@ mod tests {
     #[test]
     fn a_picture_that_was_online_when_it_was_to_be_read_is_read_once_it_is_here() {
         let (p, here) = (Path::new(r"Q:\mrak\a.jpg"), Entry { modified: 7, ..crate::app::tests::test_entry("a.jpg") });
-        KNOWN.lock().unwrap().insert(p.into(), (7, Default::default()));
+        KNOWN.lock().unwrap().insert(p.into(), vec![(7, Default::default())]);
         assert!(settled(p, &here, Prop::Dimensions), "not over and over");
         assert!(settled(p, &Entry { attrs: fm_fs::attrs::OFFLINE, ..here.clone() }, Prop::Dimensions));
         assert!(!settled(p, &here, Prop::Dimensions));
@@ -615,7 +624,7 @@ mod tests {
         let songs = [("a.mp3", "Queen", 80), ("b.mp3", "ABBA", 190), ("c.mp3", "Beatles", 125), ("d.mp3", "ABBA", 200)];
         let mut v: Vec<Entry> = songs.iter().map(|s| Entry { modified: 7, ..crate::app::tests::test_entry(s.0) }).collect();
         for (n, artist, s) in songs {
-            KNOWN.lock().unwrap().insert(dir.join(n), (7, Arc::new(Info { artist: artist.into(), length: s * 10_000_000, ..Default::default() })));
+            KNOWN.lock().unwrap().insert(dir.join(n), vec![(7, Arc::new(Info { artist: artist.into(), length: s * 10_000_000, ..Default::default() }))]);
         }
         let mut groups = |p| {
             let ctx = crate::groups::Ctx { key: crate::groups::GroupKey::By(SortKey::Media(p)), sort: SortKey::Name, asc: true, group_asc: Some(true), ranked: false, folders_first: true, today: (0, 2026, 1) };
@@ -637,7 +646,7 @@ mod tests {
         };
         let mut a = window(r"Q:\hudba-a");
         let e = a.tab().entries[0].clone();
-        KNOWN.lock().unwrap().insert(PathBuf::from(r"Q:\hudba-a\a.mp3"), (e.modified, Arc::new(Info::default())));
+        KNOWN.lock().unwrap().insert(PathBuf::from(r"Q:\hudba-a\a.mp3"), vec![(e.modified, Arc::new(Info::default()))]);
         let mut b = window(r"Q:\hudba-b");
         ask(&mut a);
         ask(&mut b);
@@ -670,6 +679,24 @@ mod tests {
         }
     }
 
+    /// A file changed under a list that nothing follows: its old row and the new one elsewhere both keep what
+    /// was read for them, or two windows would read it in turns for ever.
+    #[test]
+    fn an_old_row_and_a_new_one_of_a_file_are_both_known() {
+        let d = crate::swap::tests::Dir::new("media-rows");
+        let p = d.file("a.txt", b"x");
+        let mut row = crate::app::tests::test_entry("a.txt");
+        let i = props::by_id("System.Size").unwrap();
+        let both = |row: &Entry| (known(&p, row).is_some(), said(&p, row, i).is_some());
+        for modified in [1, 2, 1] {
+            row.modified = modified;
+            if both(&row) != (true, true) {
+                read_all([None, Some(i)].map(|prop| Want { p: p.clone(), modified, prop, shut: false }).into());
+            }
+        }
+        assert_eq!([1, 2, 3].map(|modified| both(&Entry { modified, ..row.clone() })), [(true, true), (true, true), (false, false)]);
+    }
+
     /// A drive stops answering while it is read: what was not read is neither taken for empty nor keeps the
     /// rest from being put in order.
     #[test]
@@ -679,7 +706,7 @@ mod tests {
         let all = ["a.mp3", "b.mp3", "c.mp3"].map(crate::app::tests::test_entry);
         (t.view, t.sort, t.asc, t.entries, t.loading) = (crate::app::View::List, SortKey::Media(Prop::Artist), true, all.to_vec(), false);
         for (n, artist) in [("b.mp3", "Queen"), ("c.mp3", "ABBA")] {
-            KNOWN.lock().unwrap().insert(Path::new(r"Y:\hudba").join(n), (0, Arc::new(Info { artist: artist.into(), ..Default::default() })));
+            KNOWN.lock().unwrap().insert(Path::new(r"Y:\hudba").join(n), vec![(0, Arc::new(Info { artist: artist.into(), ..Default::default() }))]);
         }
         fsys::pretend_dead(r"Y:\");
         let p = PathBuf::from(r"Y:\hudba\a.mp3");
