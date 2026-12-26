@@ -23,7 +23,7 @@ fn parts(app: &App) -> Vec<Vec<Hit>> {
     v.push(crate::progress::view::controls(app));
     v.push(crate::shelfbar::stops(app));
     if app.sidebar_on {
-        v.push((0..app.side_rows.len()).filter(|&k| matches!(app.side_rows[k], Row::Item { .. } | Row::Tag(_))).map(Hit::SideRow).collect());
+        v.push((0..app.side_rows.len()).filter(|&k| matches!(app.side_rows[k], Row::Item { .. } | Row::Tag(_)) && !crate::tree::folded(&app.side_rows[k])).map(Hit::SideRow).collect());
     }
     let mut bar = vec![Hit::SidebarBtn];
     bar.extend(hist.can_back().then_some(Hit::Back));

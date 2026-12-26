@@ -41,6 +41,7 @@ enum Opt {
     AskDelete,
     Boxes,
     Tree,
+    Follow,
     Side(usize),
     Info,
     Releases,
@@ -110,6 +111,7 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
             row(Opt::Boxes, "Zaškrtávací políčka položek", "Políčko u položky pod ukazatelem a u každé vybrané.", Ctl::Toggle(p.boxes)),
         ],
         3 => std::iter::once(row(Opt::Tree, "Rozbalovací složky v postranním panelu", "Šipka u složky nebo disku ukáže složky uvnitř.", Ctl::Toggle(p.side_tree)))
+            .chain(p.side_tree.then(|| row(Opt::Follow, "Rozbalit k otevřené složce", "Strom se sám otevře až ke složce, ve které jste.", Ctl::Toggle(p.side_follow))))
             .chain(crate::sidebar::OPTIONAL.iter().enumerate().map(|(k, (key, name))| row(Opt::Side(k), name, "", Ctl::Toggle(!p.side_hidden.iter().any(|h| h == key)))))
             .collect(),
         _ => vec![
@@ -210,6 +212,7 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
         Opt::AskDelete => change(app, |p| p.ask_delete = !p.ask_delete),
         Opt::Boxes => change(app, |p| p.boxes = !p.boxes),
         Opt::Tree => change(app, |p| p.side_tree = !p.side_tree),
+        Opt::Follow => change(app, |p| p.side_follow = !p.side_follow),
         Opt::Side(n) => {
             let key = crate::sidebar::OPTIONAL[n].0;
             change(app, |p| match p.side_hidden.iter().position(|h| h == key) {

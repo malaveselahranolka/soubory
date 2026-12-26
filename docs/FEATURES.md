@@ -7,7 +7,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 ## From Explorer
 | Feature | How | Status |
 |---|---|---|
-| Navigation pane: Home, Desktop…Videos, OneDrive and other sync folders that register there (`cloud.rs`), This PC, drives, Network, Linux (WSL), Recycle Bin, tags; follows drives being plugged in, mapped or ejected; reached by keyboard. Drives and folders open in place as a tree (`tree.rs`; Nastavení › Postranní panel, off by default) | sidebar sections, shell drive notifications | ✅ (drive events not exercised) |
+| Navigation pane: Home, Desktop…Videos, OneDrive and other sync folders that register there (`cloud.rs`), This PC, drives, Network, Linux (WSL), Recycle Bin, tags; follows drives being plugged in, mapped or ejected; reached by keyboard. Drives and folders open in place as a tree (`tree.rs`; Nastavení › Postranní panel, off by default), „Tento počítač“ closes over its drives, and with „Rozbalit k otevřené složce“ (off, as in Explorer) the tree opens the way to the open folder by itself, in the place nearest to it | sidebar sections, shell drive notifications | ✅ (drive events not exercised) |
 | Vysunout for USB disks, sticks, cards and discs: fm lets go of the drive first, also of what is open through a link to it, says when it can be unplugged or which program holds it | `removal.rs` | ✅ (simulated; no real drive ejected). Thunderbolt and eSATA disks get no sign |
 | Folder names in Windows' language (Dokumenty, Uživatelé), real names in paths | `Entry::label` | ✅ |
 | Listing a slow or dead drive never freezes a window: it says what it waits for, F5 asks again | `fsys.rs`, `win/watch.rs`, `bg.rs` | ✅ (simulated) |
@@ -148,7 +148,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | Ctrl+K; Ctrl+, | Command palette; settings |
 | Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Ctrl+C, X, V, A; Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
 
-From the search and address fields every shortcut works that does not edit text. Not taken over: Ctrl+Shift+E (there is no folder tree to expand to), number pad * + − (the same).
+From the search and address fields every shortcut works that does not edit text.
 
 ## Not verified
 - By hand: real drags from Explorer, the desktop and a browser; the Mica look on the user's machine; idle CPU over hours.

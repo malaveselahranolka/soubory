@@ -96,6 +96,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Zobrazit nebo skrýt skryté soubory", "Ctrl+Shift+.", Act::Own(cmd::HIDDEN)),
     ("Náhledový panel", "Alt+P", Act::Own(cmd::PREVIEW)),
     ("Postranní panel", "Ctrl+Shift+S", Act::Own(cmd::SIDEBAR)),
+    ("Rozbalit strom k otevřené složce", "Ctrl+Shift+E", Act::F(crate::tree::show_open)),
     ("Dva panely", "Ctrl+Shift+D", Act::Own(cmd::SPLIT)),
     (COMPARE, "Shift+F2", Act::F(crate::compare::start)),
     ("Vybrat rozdíly", "", Act::Own(cmd::COMPARE_PICK)),

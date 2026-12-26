@@ -872,6 +872,7 @@ impl App {
             (VK_5, true, false, false) => self.set_view(View::Tiles),
             (VK_6, true, false, false) => self.set_view(View::Names),
             (VK_OEM_PERIOD, true, true, false) => self.toggle_hidden(),
+            (VK_E, true, true, false) => crate::tree::show_open(self),
             (VK_F, true, true, false) => keys::search_other(self),
             (VK_F, true, false, false)
             | (VK_E, true, false, false)
@@ -925,6 +926,10 @@ impl App {
             return;
         }
         if ch.is_control() || (ch == ' ' && !self.tsel.active(Instant::now())) {
+            return;
+        }
+        // Keys of the tree (tree::keys), not the start of a name.
+        if self.prefs.side_tree && matches!(self.focus, Focus::Bar(Hit::SideRow(_))) && "+-*".contains(ch) {
             return;
         }
         let prefix = self.tsel.push(ch, Instant::now());

@@ -1842,6 +1842,9 @@ fn dev_keys(app: &mut App, script: &str, out: Option<String>) -> bool {
                 "down" => VK_DOWN,
                 "up" => VK_UP,
                 "back" => VK_BACK,
+                "add" => VK_ADD,
+                "sub" => VK_SUBTRACT,
+                "mul" => VK_MULTIPLY,
                 k if k.len() == 1 => VIRTUAL_KEY(k.to_ascii_uppercase().as_bytes()[0] as u16),
                 _ => continue,
             };
@@ -2065,7 +2068,9 @@ fn setup_dwm(app: &mut App) {
     }
 }
 
-pub fn set_title(app: &App) {
+pub fn set_title(app: &mut App) {
+    // Every navigation, tab switch and change of the pane passes here.
+    crate::tree::follow_open(app);
     if app.offscreen || app.hwnd.is_invalid() {
         return;
     }
@@ -2082,7 +2087,6 @@ pub fn set_title(app: &App) {
         }
         return;
     }
-    // Every navigation and tab switch passes here.
     crate::shellwin::sync(app);
     crate::session::touch();
     let t = wide(&app.tab().loc.title());

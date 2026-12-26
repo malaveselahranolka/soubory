@@ -636,6 +636,8 @@ pub struct Prefs {
     pub muted: bool,
     /// Check boxes at the items (boxes.rs).
     pub boxes: bool,
+    /// The tree opens the way to the open folder by itself.
+    pub side_follow: bool,
 }
 
 impl Default for Prefs {
@@ -662,6 +664,7 @@ impl Default for Prefs {
             volume: 100.0,
             muted: false,
             boxes: false,
+            side_follow: false,
         }
     }
 }

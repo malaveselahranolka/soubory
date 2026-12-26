@@ -98,6 +98,7 @@ pub fn parse(app: &mut App, text: &str) {
             "volume" => app.prefs.volume = v.parse().ok().filter(|v: &f32| (0.0..=100.0).contains(v)).unwrap_or(100.0),
             "muted" => app.prefs.muted = v == "1",
             "boxes" => app.prefs.boxes = v == "1",
+            "side_follow" => app.prefs.side_follow = v == "1",
             "start" => app.prefs.start = v.to_string(),
             "side_hidden" => app.prefs.side_hidden = v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
             "side_tree" => app.prefs.side_tree = v == "1",
@@ -200,7 +201,7 @@ pub fn follow(app: Option<&mut App>, ways: &crate::follow::Ways) {
 fn adopt(app: &mut App, new: Prefs) {
     let old = std::mem::replace(&mut app.prefs, new);
     let p = &app.prefs;
-    let sidebar = p.side_hidden != old.side_hidden || p.side_tree != old.side_tree || p.favorites != old.favorites || p.saved != old.saved || p.start != old.start;
+    let sidebar = p.side_hidden != old.side_hidden || p.side_tree != old.side_tree || p.side_follow != old.side_follow || p.favorites != old.favorites || p.saved != old.saved || p.start != old.start;
     let rows = p.rows != old.rows;
     let bar = p.up_btn != old.up_btn || p.split != old.split;
     crate::fsys::SHOW_PROTECTED.store(p.show_protected, std::sync::atomic::Ordering::Relaxed);
@@ -328,7 +329,7 @@ fn text(app: &App) -> String {
     if p.volume != 100.0 || p.muted {
         s.push_str(&format!("volume={}\nmuted={}\n", p.volume, p.muted as u8));
     }
-    for (key, on) in [("boxes", p.boxes)] {
+    for (key, on) in [("boxes", p.boxes), ("side_follow", p.side_follow)] {
         if on {
             s.push_str(&format!("{key}=1\n"));
         }
@@ -381,6 +382,7 @@ mod tests {
             volume: 35.0,
             muted: true,
             boxes: true,
+            side_follow: true,
         };
         let mut a = App::new(Loc::Computer);
         a.prefs = prefs.clone();
@@ -390,10 +392,10 @@ mod tests {
         assert!(b.prefs == prefs);
         assert_eq!((b.sidebar_w, b.side_pref, b.preview_on), (222.0, false, true));
         // One switch at a time: two that swapped their places in the file would pass above.
-        let switches: [fn(&mut Prefs) -> &mut bool; 12] = [
+        let switches: [fn(&mut Prefs) -> &mut bool; 13] = [
             |p| &mut p.show_hidden, |p| &mut p.show_protected, |p| &mut p.folders_first, |p| &mut p.show_ext,
             |p| &mut p.ask_delete, |p| &mut p.single_click, |p| &mut p.open_in_tab, |p| &mut p.search_here,
-            |p| &mut p.up_btn, |p| &mut p.side_tree, |p| &mut p.muted, |p| &mut p.boxes,
+            |p| &mut p.up_btn, |p| &mut p.side_tree, |p| &mut p.muted, |p| &mut p.boxes, |p| &mut p.side_follow,
         ];
         for f in switches {
             a.prefs = Prefs::default();

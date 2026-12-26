@@ -460,7 +460,9 @@ fn side_rects(app: &App) -> Vec<Rect> {
                 y += DIVIDER;
             }
             Row::Item { .. } | Row::Note { .. } => {
-                let h = if matches!(&rows[k], Row::Item { usage: Some(_), .. }) { DRIVE_ROW } else { SIDE_ROW };
+                let h = if crate::tree::folded(&rows[k]) {
+                    0.0
+                } else if matches!(&rows[k], Row::Item { usage: Some(_), .. }) { DRIVE_ROW } else { SIDE_ROW };
                 out.push(Rect::new(INSET, y, w - 2.0 * INSET, h));
                 y += h;
             }
@@ -653,7 +655,7 @@ fn sidebar(app: &App, c: &mut Canvas, t: &Theme) {
     let mut hover_tag = None;
     for (rr, (k, row)) in side_rects(app).into_iter().zip(app.side_rows.iter().enumerate()) {
         let r = Rect::new(s.x + rr.x, top + rr.y, rr.w, rr.h);
-        if r.b() < s.y || r.y > s.b() {
+        if r.b() < s.y || r.y > s.b() || crate::tree::folded(row) {
             continue;
         }
         let selected = side_selected(app, row);

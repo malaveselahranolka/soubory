@@ -159,7 +159,7 @@ fn places(app: &App) -> Vec<usize> {
     if !app.sidebar_on {
         return Vec::new();
     }
-    (0..app.side_rows.len()).filter(|&k| !matches!(app.side_rows[k], Row::Divider | Row::Spacer)).collect()
+    (0..app.side_rows.len()).filter(|&k| !matches!(app.side_rows[k], Row::Divider | Row::Spacer) && !crate::tree::folded(&app.side_rows[k])).collect()
 }
 
 fn item_index(app: &App, hint: usize, path: &Path) -> Option<usize> {
