@@ -133,6 +133,30 @@ fn said() -> String {
     ql(|q| q.said.take()).map_or(String::new(), |s| s.0)
 }
 
+/// Another program deleted the file on show, or a cancelled copy took it away.
+#[test]
+fn a_file_that_is_gone_is_not_shown_any_longer() {
+    let mut l = Look::new("ql-gone");
+    let (a, _) = (l.put("a.txt", b"obsah"), l.put("b.txt", b"jiny"));
+    l.on("a.txt");
+    let state = || ql(|q| (q.view.state().to_string(), q.index.0));
+    assert_eq!(state(), ("text".into(), 1));
+    // Nothing is selected: the file is there all the same.
+    l.app.tab_mut().sel.clear();
+    l.follow();
+    assert_eq!(state(), ("text".into(), 1));
+    let aside = l.dir.0.with_extension("aside");
+    std::fs::rename(&a, &aside).unwrap();
+    l.app.reload(None);
+    l.follow();
+    let now = state();
+    std::fs::rename(&aside, &a).unwrap();
+    assert_eq!(now, (crate::preview::GONE.into(), 0));
+    // Here it is again, not changed at all.
+    l.on("a.txt");
+    assert_eq!(state(), ("text".into(), 1));
+}
+
 fn a_bmp() -> Vec<u8> {
     file(&GUID_ContainerFormatBmp, GUID_WICPixelFormat24bppBGR, (60, 40), &[&colours(60, 40)], &[])
 }

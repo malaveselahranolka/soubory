@@ -209,6 +209,7 @@ pub const BUSY: &str = "Se souborem se právě pracuje.";
 pub const GONE: &str = "Soubor tu už není.";
 pub const EMPTY: &str = "Soubor je prázdný.";
 pub const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
+const NO_TEXT: &str = "Soubor nelze přečíst jako text. Může být poškozený.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
 /// It changes faster than it can be opened.
 pub const WRITTEN: &str = "Soubor se právě zapisuje.";
@@ -725,11 +726,17 @@ impl Preview {
             if there {
                 self.start();
             } else {
-                self.content = Content::Cannot(GONE.into());
-                self.missing = Some(hold::missing(&self.path));
+                self.lost();
             }
         }
         was
+    }
+
+    /// There is no such file any more.
+    pub fn lost(&mut self) {
+        self.reset();
+        self.content = Content::Cannot(GONE.into());
+        self.missing = Some(hold::missing(&self.path));
     }
 
     /// The file is another one now, whatever its row says. A picture stays until the new one is there.
@@ -1515,6 +1522,8 @@ fn read_text(j: &Job) -> Made {
             }
             Content::Flow(doc).into()
         }
+        // („ts“ may be a video, and that comes next.)
+        Ok(None) if is_text(&j.entry.ext().to_ascii_lowercase()) && !j.entry.ext().eq_ignore_ascii_case("ts") => cannot(NO_TEXT),
         Ok(None) => Content::Icon.into(),
         Err(e) => unread(&e),
     }
@@ -2027,11 +2036,14 @@ pub(crate) mod tests {
         assert_eq!(why("zamcen.txt", 4).0.unwrap(), "Soubor nelze přečíst: používá ho jiný program.");
         drop(held);
         assert_eq!(why("zamcen.txt", 4), (None, "text".into()));
-        // A binary file with the name of a text has no reason, there is just no preview; the other
-        // kind of file with this ending is a video.
+        // The type can be shown, only not what is in this file; the other kind of file with this ending
+        // is a video. Without an ending nobody has said that it is a text.
         std::fs::write(d.join("data.log"), [0x47, 0, 0, 1]).unwrap();
+        std::fs::write(d.join("popis.md"), [0x47, 0, 0, 1]).unwrap();
         std::fs::write(d.join("film.ts"), [0x47, 0, 0, 1]).unwrap();
-        assert_eq!((why("data.log", 4), why("film.ts", 4)), ((None, "icon".into()), (None, "media".into())));
+        std::fs::write(d.join("data"), [0x47, 0, 0, 1]).unwrap();
+        assert_eq!((why("data.log", 4).0.as_deref(), why("popis.md", 4).0.as_deref()), (Some(NO_TEXT), Some(NO_TEXT)));
+        assert_eq!((why("data", 4), why("film.ts", 4)), ((None, "icon".into()), (None, "media".into())));
         // In the pane a picture is the thumbnail's matter, until there is none.
         std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/wizard-small-100.png"), d.join("dobry.png")).unwrap();
         for (name, reason) in [("zlom.png", Some(BAD_PICTURE)), ("dobry.png", None), ("neznamy.qqz", None)] {

@@ -58,6 +58,7 @@ struct Ql {
     quiet: bool,
     path: PathBuf,
     entry: Entry,
+    /// Its row, from 1 (0: it has none), and how many there are.
     index: (usize, usize),
     /// The inside of the window in DIPs.
     size: (f32, f32),
@@ -419,7 +420,7 @@ pub fn follow(app: &mut App) {
     if !is_open() || OWNER.get() != app.hwnd {
         return;
     }
-    let Some((path, entry, index)) = current_item(app) else { return };
+    let Some((path, entry, index)) = current_item(app) else { return rowless(app) };
     let (hidden, edits) = (app.prefs.show_hidden, actions::in_look(app, index.0 - 1));
     let same = with_ql(|ql| {
         ql.view.hidden = hidden;
@@ -442,13 +443,41 @@ pub fn follow(app: &mut App) {
         // keeps playing. Else it changed, or the user wants to see other items of a folder.
         Some((true, false)) => {
             with_ql(|ql| {
-                ql.index = index;
+                if std::mem::replace(&mut ql.index, index).0 == 0 && ql.view.why() == Some(crate::preview::GONE) {
+                    ql.view.anew();
+                }
                 ql.entry = entry;
                 ql.invalidate();
             });
         }
         _ => load(app, path, entry, index),
     }
+}
+
+/// Nothing is selected. The file stays on show, unless it has lost its row for being gone.
+fn rowless(app: &mut App) {
+    let t = app.tab();
+    let lost = with_ql(|ql| {
+        let row = |(i, e): (usize, &Entry)| e.name == ql.entry.name && t.path_of(i) == ql.path;
+        let ours = turn::writing(&ql.path) || ql.from.is_some() || ql.view.returns();
+        if t.loading || ql.index.0 == 0 || ours || t.entries.iter().enumerate().any(row) {
+            return None;
+        }
+        ql.index.0 = 0;
+        ql.invalidate();
+        Some(ql.path.clone())
+    });
+    // (A filter may hide it, or the list is of another folder by now.)
+    let Some(path) = lost.flatten() else { return };
+    let there = path.clone();
+    crate::bg::run(app, move || fsys::hung(&there) || crate::shell::ops::there(&there), move |_, there| {
+        with_ql(|ql| {
+            if !there && ql.path == path && ql.index.0 == 0 {
+                ql.view.lost();
+                ql.invalidate();
+            }
+        });
+    });
 }
 
 fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
@@ -1100,7 +1129,7 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
     c.fill(top, t.chrome);
     c.hline(0.0, w, BAR_H - 1.0 / c.scale, t.edge);
     let bar = bar(ql);
-    if bar.counter {
+    if bar.counter && ql.index.0 > 0 {
         let (i, n) = ql.index;
         c.text(&format!("{i} z {n}"), top.inset(16.0, 0.0), Font::Small, t.ink2, Align::Start);
     }
