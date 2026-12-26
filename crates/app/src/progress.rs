@@ -493,6 +493,7 @@ pub fn work<R>(op: &Arc<Op>, f: impl FnOnce(HWND) -> R) -> R {
 /// It has ended (UI thread). Returns the window it belonged to.
 pub fn end(op: &Op) -> HWND {
     op.list.lock().unwrap().retain(|o| o.id != op.id);
+    crate::preview::written();
     let home = window(op.anchor());
     let _ = unsafe { DestroyWindow(op.anchor()) };
     home

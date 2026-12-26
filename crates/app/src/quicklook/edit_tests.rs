@@ -157,6 +157,23 @@ fn a_file_that_is_gone_is_not_shown_any_longer() {
     assert_eq!(state(), ("text".into(), 1));
 }
 
+/// Its row was listed as it is at the end while the copy still had it open: nothing else would read it again.
+#[test]
+fn a_file_that_was_being_copied_is_shown_when_the_copy_is_over() {
+    use crate::progress::{self, Plan};
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut l = Look::new("ql-copied");
+    let a = l.put("a.txt", b"obsah");
+    let plan = Plan { kind: Some(crate::shell::ops::Kind::Copy), sources: vec![r"C:\z\a.txt".into()], target: Some(l.dir.0.clone()), ..Default::default() };
+    let op = progress::begin(HWND::default(), "kopírování 1 položky".into(), None, plan);
+    let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&a).unwrap();
+    l.on("a.txt");
+    assert_eq!(ql(|q| q.view.state().to_string()), "Soubor se právě kopíruje, náhled bude k dispozici potom.");
+    drop(held);
+    progress::end(&op);
+    assert_eq!(ql(|q| q.view.state().to_string()), "text");
+}
+
 fn a_bmp() -> Vec<u8> {
     file(&GUID_ContainerFormatBmp, GUID_WICPixelFormat24bppBGR, (60, 40), &[&colours(60, 40)], &[])
 }

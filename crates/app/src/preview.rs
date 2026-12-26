@@ -209,6 +209,8 @@ pub const BUSY: &str = "Se souborem se právě pracuje.";
 pub const GONE: &str = "Soubor tu už není.";
 pub const EMPTY: &str = "Soubor je prázdný.";
 pub const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
+/// Until [`written`].
+const COPIED: &str = "Soubor se právě ";
 const NO_TEXT: &str = "Soubor nelze přečíst jako text. Může být poškozený.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
 /// It changes faster than it can be opened.
@@ -583,7 +585,7 @@ impl Preview {
         // Half a file is neither damaged nor in the hands of another program.
         let written = if let Content::Cannot(_) = m.content { crate::progress::writes(&self.path) } else { None };
         if let Some(does) = written {
-            m = cannot(format!("Soubor se právě {does}, náhled bude k dispozici potom."));
+            m = cannot(format!("{COPIED}{does}, náhled bude k dispozici potom."));
         }
         if !m.note.is_empty() {
             self.note = m.note;
@@ -1366,6 +1368,11 @@ pub fn changed(paths: &HashSet<&Path>) {
     if !paths.is_empty() {
         send(Arrived { id: 0, generation: 0, what: What::Changed(paths.iter().map(|p| p.to_path_buf()).collect()) });
     }
+}
+
+/// A copy or a move is over: what waited for it is whole now.
+pub fn written() {
+    each(|p| p.why().is_some_and(|w| w.starts_with(COPIED)) && p.anew());
 }
 
 fn read(j: &Job) -> Made {
