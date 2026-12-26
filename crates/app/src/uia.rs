@@ -1308,6 +1308,18 @@ impl IInvokeProvider_Impl for Node_Impl {
     }) }
 }
 
+/// A box, a switch or a value of a filter.
+fn ticked(app: &App, k: &Kind) -> bool {
+    match *k {
+        Kind::Setting(c) => matches!(setting(app, c), Some((_, crate::settings::Role::Check(true), _))),
+        Kind::Part(p, _) => app.pane.value(p) == Value::Toggle(true),
+        Kind::Item(i, _) => crate::dups::ticked(app.tab(), i).unwrap_or(app.tab().sel.is(i)),
+        Kind::Button(Hit::CheckAll) => crate::boxes::all(app),
+        Kind::Button(Hit::Sieve(k)) => crate::sieve::rows(app).get(k).is_some_and(|r| r.on),
+        _ => false,
+    }
+}
+
 impl IToggleProvider_Impl for Node_Impl {
     fn Toggle(&self) -> Result<()> { crate::health::guard(|| {
         let (_, k) = self.live()?;
@@ -1317,16 +1329,7 @@ impl IToggleProvider_Impl for Node_Impl {
     }) }
     fn ToggleState(&self) -> Result<ToggleState> { crate::health::guard(|| {
         let (look, k) = self.live()?;
-        let app = &*look;
-        let on = match k {
-            Kind::Setting(c) => matches!(setting(app, c), Some((_, crate::settings::Role::Check(true), _))),
-            Kind::Part(p, _) => app.pane.value(p) == Value::Toggle(true),
-            Kind::Item(i, _) => crate::dups::ticked(app.tab(), i).unwrap_or(app.tab().sel.is(i)),
-            Kind::Button(Hit::CheckAll) => crate::boxes::all(app),
-            Kind::Button(Hit::Sieve(k)) => crate::sieve::rows(app).get(k).is_some_and(|r| r.on),
-            _ => false,
-        };
-        Ok(if on { ToggleState_On } else { ToggleState_Off })
+        Ok(if ticked(&look, &k) { ToggleState_On } else { ToggleState_Off })
     }) }
 }
 
@@ -1691,6 +1694,10 @@ struct Seen {
     /// The left (or only) and the right pane: which of them is in use only moves the focus.
     panes: [Option<Shown>; 2],
     focus: Option<(Kind, bool)>,
+    /// What has the focus is ticked. (The rows of duplicates say so by themselves.)
+    on: bool,
+    /// The open filter list and what is ticked in all of them.
+    sieve: (Option<crate::fsys::SortKey>, Vec<(crate::fsys::SortKey, Vec<String>)>),
     /// What the left pane has of the room.
     share: f64,
     /// The sidebar's folder tree (Tree::stamp).
@@ -1725,9 +1732,15 @@ fn shown(app: &App) -> Shown {
 
 fn seen(app: &mut App) -> Seen {
     let panes = [false, true].map(|right| panes::half(app, right).map(|k| shown(&panes::look(app, k))));
+    let focus = if has_focus(app) { focus_at(app) } else { None };
     Seen {
         panes,
-        focus: if has_focus(app) { focus_at(app) } else { None },
+        on: focus.as_ref().is_some_and(|(k, _)| match k {
+            Kind::Item(..) => crate::boxes::on(app) && ticked(app, k),
+            _ => ticked(app, k),
+        }),
+        focus,
+        sieve: (crate::sieve::menu(app).map(|m| m.col), app.tab().sieve.picks.clone()),
         share: percent_left(app),
         note: app.status_note.clone(),
         row: crate::palette::rows(app).into_iter().chain(crate::suggest::labels(app)).find(|r| r.1).map(|r| r.0),
@@ -1800,6 +1813,11 @@ pub fn after_paint(app: &mut App) {
             let p: IRawElementProviderSimple = node(hwnd, k, panes::is_right(app)).into();
             let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ToggleToggleStatePropertyId, &state(!on), &state(on));
         }
+        for c in [prev.sieve.0, now.sieve.0].into_iter().flatten().filter(|c| prev.sieve.0 != now.sieve.0 && crate::columns::header_rect(app, *c).is_some()) {
+            let open = now.sieve.0 == Some(c);
+            let p: IRawElementProviderSimple = node(hwnd, Kind::Button(Hit::Header(c)), panes::is_right(app)).into();
+            let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ExpandCollapseExpandCollapseStatePropertyId, &state(open), &state(!open));
+        }
         if prev.progress.0 != now.progress.0 {
             let p: IRawElementProviderSimple = node(hwnd, Kind::Button(Hit::Progress), panes::both(app)).into();
             let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ExpandCollapseExpandCollapseStatePropertyId, &state(!prev.progress.0), &state(!now.progress.0));
@@ -1835,6 +1853,14 @@ pub fn after_paint(app: &mut App) {
                 let p: IRawElementProviderSimple = node(hwnd, k.clone(), *right).into();
                 let _ = UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId);
             }
+        } else if let Some((k, right)) = now.focus.as_ref().filter(|_| prev.on != now.on && !matches!(app.tab().loc, crate::app::Loc::Duplicates(_))) {
+            let state = |on: bool| VARIANT::from(if on { ToggleState_On.0 } else { ToggleState_Off.0 });
+            let p: IRawElementProviderSimple = node(hwnd, k.clone(), *right).into();
+            let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ToggleToggleStatePropertyId, &state(prev.on), &state(now.on));
+        }
+        // How many are left is said nowhere near the ticks.
+        if prev.sieve.1 != now.sieve.1 && prev.panes.iter().zip(&now.panes).all(|(a, b)| a.as_ref().map(|s| &s.list.0) == b.as_ref().map(|s| &s.list.0)) {
+            say(&if crate::sieve::on(app.tab()) { crate::sieve::count(app.tab()) } else { crate::paint::status_text(app, app.cur) }, NotificationKind_Other);
         }
         for (right, was, is) in [(false, &prev.panes[0], &now.panes[0]), (true, &prev.panes[1], &now.panes[1])] {
             let (Some(was), Some(is)) = (was, is) else { continue };

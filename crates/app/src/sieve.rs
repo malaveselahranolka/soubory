@@ -428,8 +428,9 @@ pub fn reveal(app: &mut App, k: usize) {
 
 /// What lies under the pointer; None: not the list.
 pub fn hit(app: &App, x: f32, y: f32) -> Option<Hit> {
-    let c = card(app)?;
-    let k = (0..=rows(app).len()).find(|&k| seen(app, k) && rect(app, k).is_some_and(|r| r.contains(x, y)));
+    let (c, m, n) = (card(app)?, menu(app)?, rows(app).len());
+    let from = top(m, n, c.fit);
+    let k = (from..n.min(from + c.fit)).chain([n]).find(|&k| rect(app, k).is_some_and(|r| r.contains(x, y)));
     c.whole.contains(x, y).then(|| Hit::Sieve(k.unwrap_or(usize::MAX)))
 }
 

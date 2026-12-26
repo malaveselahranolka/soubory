@@ -2035,10 +2035,12 @@ pub fn status_text(app: &App, k: usize) -> String {
             _ => count + if k == app.cur && crate::search::elsewhere::folded(app) == Some(crate::search::elsewhere::READ) { ", ne odevšad" } else { "" },
         }
     };
-    match tab.loc.folder().and_then(crate::facts::free_in) {
+    let base = match tab.loc.folder().and_then(crate::facts::free_in) {
         Some(free) if sel == 0 && !crate::sieve::on(tab) => format!("{base}, {} volných", fsys::format_size(free)),
         _ => base,
-    }
+    };
+    // Until then it is not in the order of its column.
+    if k == app.cur && crate::media::reading(app) { base + ", načítám hodnoty…" } else { base }
 }
 
 /// What the selected items take together. Added up once: every frame and every move over the

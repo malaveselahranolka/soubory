@@ -543,7 +543,10 @@ fn step(app: &mut App, vk: VIRTUAL_KEY) {
     if grid && matches!(vk, VK_UP | VK_DOWN) || matches!(vk, VK_HOME | VK_END) {
         app.key(vk, false, false, false);
     } else {
-        app.tab_mut().sel.move_by(if matches!(vk, VK_LEFT | VK_UP) { -1 } else { 1 }, false, false);
+        let sel = &mut app.tab_mut().sel;
+        // The file on show has gone from the list: the next one has its place by now.
+        let there = with_ql(|ql| ql.index.0 == 0) == Some(true) && sel.count() == 0 && sel.focus.is_some();
+        sel.move_by(if matches!(vk, VK_LEFT | VK_UP) { -1 } else { !there as isize }, false, false);
         app.reveal_focus();
     }
     app.invalidate();

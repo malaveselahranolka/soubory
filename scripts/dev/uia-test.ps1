@@ -15,6 +15,8 @@ public static class Ev {
   public static void OnSaid(object s, AutomationEventArgs e) { var n = e as NotificationEventArgs; if (n != null) lock (Said) Said.Add(n.DisplayString); }
   public static void OnSel(object s, AutomationEventArgs e) { try { var n = ((AutomationElement)s).Current.Name; lock (Sel) Sel.Add(n); } catch { } }
   public static void OnStruct(object s, StructureChangedEventArgs e) { System.Threading.Interlocked.Increment(ref Struct); }
+  public static List<string> Prop = new List<string>();
+  public static void OnProp(object s, AutomationPropertyChangedEventArgs e) { try { var n = ((AutomationElement)s).Current.Name; lock (Prop) Prop.Add(n + ": " + e.NewValue); } catch { } }
   // Desktop-wide by nature: anything not from fm's process is dropped before it is read.
   public static void OnFocus(object s, AutomationFocusChangedEventArgs e) { try { var el = (AutomationElement)s; if (el.Current.ProcessId != Pid) return; var n = el.Current.Name; lock (Focus) Focus.Add(n); } catch { } }
 }
@@ -621,6 +623,23 @@ try {
       for ($i = 0; $i -lt 300 -and -not ([Ev]::Said -like '*V PDF chyb*'); $i++) { Start-Sleep -Milliseconds 100 }
       "  said: $([Ev]::Said -join ' | ')"
       Check 'what is missing is announced' ([bool]([Ev]::Said -like '*V PDF chybí „c.pdf“ (nejde přečíst).'))
+    }
+  } finally { Remove-Item -Recurse -Force $d; $d = $all }
+  # 22. The filter of a column with the keys: its header says that it is open (1) and closed (0), a value that it is ticked (1), and how many
+  # files are left is announced.
+  $all = $d; $d = Join-Path $env:TEMP "fm-uia-filter-$PID"; New-Item -ItemType Directory $d | Out-Null
+  try {
+    foreach ($n in 'a.txt', 'z.txt') { [IO.File]::WriteAllText("$d\$n", 'text') }
+    Other @('--dev-view', 'list', '--dev-keys', 'size:1100:700,sel:0,wait:6000,shift+tab,wait:500,down,wait:800,space,wait:800,esc,wait:60000') {
+      param($r)
+      [Ev]::Said.Clear(); [Ev]::Prop.Clear()
+      [System.Windows.Automation.Automation]::AddAutomationEventHandler([System.Windows.Automation.AutomationElement]::NotificationEvent, $r, [System.Windows.Automation.TreeScope]::Subtree, [Delegate]::CreateDelegate([System.Windows.Automation.AutomationEventHandler], [Ev].GetMethod('OnSaid')))
+      [System.Windows.Automation.Automation]::AddAutomationPropertyChangedEventHandler($r, [System.Windows.Automation.TreeScope]::Subtree, [Delegate]::CreateDelegate([System.Windows.Automation.AutomationPropertyChangedEventHandler], [Ev].GetMethod('OnProp')), @([System.Windows.Automation.TogglePattern]::ToggleStateProperty, [System.Windows.Automation.ExpandCollapsePattern]::ExpandCollapseStateProperty))
+      for ($i = 0; $i -lt 200 -and [Ev]::Prop.Count -lt 3; $i++) { Start-Sleep -Milliseconds 100 }
+      Start-Sleep -Milliseconds 500
+      "  filter: $([Ev]::Prop -join ' | '); said: $([Ev]::Said -join ' | ')"
+      Check 'a filter says its states' ([Ev]::Prop.Count -eq 3 -and [Ev]::Prop[0] -like 'Název*: 1' -and [Ev]::Prop[1] -eq 'A–H, 1: 1' -and [Ev]::Prop[2] -like 'Název, filtrováno*: 0')
+      Check 'what is left is announced once' (@([Ev]::Said | Where-Object { $_ -eq '1 z 2 položek' }).Count -eq 1)
     }
   } finally { Remove-Item -Recurse -Force $d; $d = $all }
   "RESULT ok=$ok bad=[$($bad -join ', ')]"

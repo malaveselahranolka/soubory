@@ -76,6 +76,8 @@ thread_local! {
     static WHOLE: RefCell<[Whole; 2]> = RefCell::default();
     /// Something was read for it since it was put in order.
     static PART: [Cell<bool>; 2] = const { [Cell::new(false), Cell::new(false)] };
+    /// The first item that still missed something when it was last looked for.
+    static FROM: [Cell<usize>; 2] = const { [Cell::new(0), Cell::new(0)] };
 }
 
 /// Files that have any of this. The rest is never opened.
@@ -328,8 +330,10 @@ pub fn ask(app: &mut App) {
         let dir = t.dir();
         let known: HashSet<(PathBuf, Option<u16>)> = list.iter().map(|x| (x.p.clone(), x.prop)).collect();
         let (mut cloud, mut more) = (Vec::new(), Vec::new());
-        // Enough for this round and to know whether there is more.
-        for e in crate::sieve::whole(t) {
+        // Enough for this round and to know whether there is more: from where the last one began, and
+        // all of it before nothing is said to be missing.
+        let from = FROM.with(|f| f[side].get());
+        for (i, e) in crate::sieve::whole(t).iter().enumerate().skip(from).chain(crate::sieve::whole(t).iter().enumerate().take(from)) {
             let p = e.path_in(&dir);
             for &prop in by.iter().filter(|b| !settled(&p, e, **b)) {
                 match prop {
@@ -339,6 +343,9 @@ pub fn ask(app: &mut App) {
                     _ => more.push(Want { p: p.clone(), modified: e.modified, prop: None, shut: false }),
                 }
             }
+            if more.is_empty() && cloud.is_empty() {
+                FROM.with(|f| f[side].set(i + 1));
+            }
             if more.len() >= 200 || cloud.len() >= 200 {
                 break;
             }
@@ -346,9 +353,7 @@ pub fn ask(app: &mut App) {
         if more.is_empty() && cloud.is_empty() && list.is_empty() {
             let now = list_of(app);
             WHOLE.with_borrow_mut(|w| w[side] = now);
-            if PART.with(|p| p[side].take()) {
-                in_order(app, by);
-            }
+            in_order(app, by, PART.with(|p| p[side].take()));
         } else {
             // (States of sync clients tell when they are others: `unsorted`.)
             if !more.is_empty() || !list.is_empty() {
@@ -378,12 +383,12 @@ pub fn ask(app: &mut App) {
     });
 }
 
-/// The last part of the folder has come: now it can be put in order. Not from within a frame.
-fn in_order(app: &mut App, by: Vec<Prop>) {
+/// The last part of the folder has come: now it can be put in order, if it is not. Not from within a frame.
+fn in_order(app: &mut App, by: Vec<Prop>, late: bool) {
     let loc = app.tab().loc.clone();
     crate::bg::run(app, || (), move |app, ()| {
         crate::panes::showing(app, &loc, |app| {
-            if demand(app) == by {
+            if late && demand(app) == by {
                 app.tab_mut().resort_pending = true;
                 app.flush_deferred();
             }

@@ -157,6 +157,34 @@ fn a_file_that_is_gone_is_not_shown_any_longer() {
     assert_eq!(state(), ("text".into(), 1));
 }
 
+/// The file on show is deleted by another program: the arrow goes to the one after it, and to none twice.
+#[test]
+fn the_arrow_goes_on_from_a_file_that_is_gone() {
+    let mut l = Look::new("ql-next");
+    let v = ["a.txt", "b.txt", "c.txt", "d.txt"].map(|n| l.put(n, b"obsah"));
+    l.on("b.txt");
+    let shown = |l: &mut Look, vk| {
+        step(&mut l.app, vk);
+        l.follow();
+        ql(|q| q.path.clone())
+    };
+    let aside = l.dir.0.with_extension("aside");
+    std::fs::rename(&v[1], &aside).unwrap();
+    l.app.reload(None);
+    l.follow();
+    assert_eq!(shown(&mut l, VK_DOWN), v[2]);
+    assert_eq!(shown(&mut l, VK_DOWN), v[3]);
+    assert_eq!(shown(&mut l, VK_UP), v[2]);
+    std::fs::rename(&aside, &v[1]).unwrap();
+    l.app.reload(None);
+    l.on("c.txt");
+    std::fs::rename(&v[2], &aside).unwrap();
+    l.app.reload(None);
+    l.follow();
+    assert_eq!(shown(&mut l, VK_UP), v[1]);
+    std::fs::rename(&aside, &v[2]).unwrap();
+}
+
 /// Another program deletes a file and writes it anew: nobody has to select it for the preview to follow.
 #[test]
 fn a_file_that_is_there_again_is_shown_again() {
