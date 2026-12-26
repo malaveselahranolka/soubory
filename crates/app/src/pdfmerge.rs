@@ -100,7 +100,12 @@ pub fn write(items: &[PathBuf], target: &Path, step: &dyn Fn(usize, usize, &str)
         must(ours == doc.pages && seen.len() == want.len() && seen.iter().zip(&want).all(|(a, b)| (a - b).abs() < 0.5), Unfit(BAD, "the new file"))?;
         Ok(Made { path: shell::settle(&aside, dir, &name)?, left: doc.left })
     };
-    work().map_err(|e| {
+    // Also what breaks down leaves nothing behind.
+    let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|e| {
+        crate::prefs::log(&format!("panic in a merge: {}", crate::win::panic_text(&e)));
+        Err(Unfit(BAD, "a panic"))
+    });
+    made.map_err(|e| {
         let _ = std::fs::remove_file(&aside);
         (at, e)
     })

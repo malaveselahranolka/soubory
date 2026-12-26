@@ -2857,7 +2857,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     TIMER_FS => {}
                     TIMER_NOTE => {
                         let _ = KillTimer(Some(hwnd), TIMER_NOTE);
-                        app.status_note = None;
+                        app.pass_note();
                         app.invalidate();
                     }
                     TIMER_DRAW => {

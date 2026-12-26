@@ -561,7 +561,7 @@ fn many(n: usize, words: [&'static str; 3]) -> &'static str {
 /// „Odebrat z poličky“: the selected rows of „Polička“. The files stay where they are.
 pub fn remove_selection(app: &mut App) {
     let paths = app.tab().selected_paths();
-    app.status_note = None;
+    app.pass_note();
     change(Some(app), |s| s.take(&paths));
 }
 
@@ -701,7 +701,7 @@ fn moved_off(p: &Path) -> bool {
 /// „Vyprázdnit poličku“.
 pub fn empty(app: &mut App) {
     if count() < 2 || crate::win::confirm(app, "Vyprázdnit poličku? Soubory zůstanou, kde jsou.") {
-        app.status_note = None;
+        app.pass_note();
         change(Some(app), |s| *s = Shelf::default());
     }
 }

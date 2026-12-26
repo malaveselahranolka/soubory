@@ -523,7 +523,7 @@ impl App {
             Hit::PathBar => crate::win::go_to_folder(self),
             Hit::Suggest(k) => crate::suggest::pick(self, k),
             Hit::Pick(k) => crate::pick::click(self, k),
-            Hit::Note => self.status_note = None,
+            Hit::Note => self.close_note(),
             Hit::Progress => crate::progress::view::toggle(self),
             Hit::ProgressBtn(id, what) => crate::progress::view::press(self, id, what),
             Hit::Shelf(p) => crate::shelfbar::click(self, p),

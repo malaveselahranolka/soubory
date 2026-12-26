@@ -169,6 +169,7 @@ pub fn done(mut app: Option<&mut App>, facts: &[Fact]) {
 
 fn window(app: &mut App, ways: &Ways, asked: bool) -> bool {
     crate::tree::follow(app, ways);
+    crate::actions::merge::follow(app, ways);
     let cur = app.cur;
     let moved: Vec<bool> = app.tabs.iter_mut().enumerate().map(|(k, t)| tab(t, ways, asked && k == cur)).collect();
     if !moved.contains(&true) {

@@ -363,16 +363,21 @@ pub fn next(back: bool) -> Option<String> {
 }
 
 pub fn undo(app: &mut App) {
-    step(app, true);
+    step(Some(app), true);
 }
 
 pub fn redo(app: &mut App) {
-    step(app, false);
+    step(Some(app), false);
 }
 
-fn step(app: &mut App, back: bool) {
+/// It was asked for in time, but no window is left by now.
+pub fn undo_alone() {
+    step(None, true);
+}
+
+fn step(mut app: Option<&mut App>, back: bool) {
     if let Some(why) = progress::no_undo() {
-        app.fail(&why);
+        app.iter_mut().for_each(|a| a.fail(&why));
         return;
     }
     let (step, next) = S.with(|s| {
@@ -381,22 +386,23 @@ fn step(app: &mut App, back: bool) {
         (from.pop(), from.last().map(|s| s.what.clone()))
     });
     let Some(step) = step else {
-        app.note(if back { "Není co vrátit." } else { "Není co opakovat." });
+        app.iter_mut().for_each(|a| a.note(if back { "Není co vrátit." } else { "Není co opakovat." }));
         return;
     };
     if step.facts.is_empty() {
         let next = next.map(|n| format!(" Další Ctrl+Z vrátí {n}.")).unwrap_or_default();
-        app.fail(&format!("Nejde vrátit {} ({}).{next}", step.what, step.lost.as_deref().unwrap_or_default()));
+        app.iter_mut().for_each(|a| a.fail(&format!("Nejde vrátit {} ({}).{next}", step.what, step.lost.as_deref().unwrap_or_default())));
         return;
     }
     let (facts, of, other) = (step.facts.clone(), step.of.clone(), step.other.clone());
-    let op = progress::begin(app.hwnd, step.what.clone(), Some(back), Plan::default());
+    let owner = app.as_ref().map_or(HWND::default(), |a| a.hwnd);
+    let op = progress::begin(owner, step.what.clone(), Some(back), Plan::default());
     let since = Instant::now();
     // The engine says itself what it reads.
     op.reads(step.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(path.clone()) } else { None }).collect());
     let after: After = Box::new(move |app, r| select_back(app, r, since));
-    if let Some(d) = spawn(op, app.hwnd, Goal::Back(back, step), move |h| reverse(h, &facts, &of, other), after, MOMENT) {
-        finish(*d, Some(app));
+    if let Some(d) = spawn(op, owner, Goal::Back(back, step), move |h| reverse(h, &facts, &of, other), after, MOMENT) {
+        finish(*d, app);
     }
 }
 

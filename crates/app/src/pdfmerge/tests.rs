@@ -1790,3 +1790,18 @@ fn kinds(p: &mut Pdf) -> Res<Vec<(String, usize)>> {
     all.extend(count.into_iter().flat_map(|(k, n)| [(k.to_owned(), n), (format!("documents: {k}"), 1)]));
     Ok(all)
 }
+
+/// A fault of fm's own while a file is read: what was written so far goes, and it is an error like any
+/// other, of that file.
+#[test]
+fn a_breakdown_leaves_nothing() {
+    let _com = crate::picture::tests::com();
+    let d = Dir::new("panic");
+    let items = ["a.pdf", "b.pdf"].map(|n| d.file(n, &document(KINDS[0], &book(), "/Root 1 0 R")));
+    for at in [1, 2] {
+        let step = |i: usize, _: usize, _: &str| assert!(i != at, "for a test");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(&items, &d.0.join("x.pdf"), &step, GO).map(|m| m.path)));
+        assert_eq!(d.names(), ["a.pdf", "b.pdf"], "{at}");
+        assert_eq!(r.unwrap(), Err((at, Unfit(BAD, "a panic"))));
+    }
+}

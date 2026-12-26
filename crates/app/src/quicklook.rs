@@ -420,9 +420,14 @@ pub fn follow(app: &mut App) {
         return;
     }
     let Some((path, entry, index)) = current_item(app) else { return };
-    let hidden = app.prefs.show_hidden;
+    let (hidden, edits) = (app.prefs.show_hidden, actions::in_look(app, index.0 - 1));
     let same = with_ql(|ql| {
         ql.view.hidden = hidden;
+        // The same file in another place, which may only show it.
+        if ql.path == path && std::mem::replace(&mut ql.edits, edits) != edits {
+            (ql.crop, ql.crops) = Default::default();
+            ql.invalidate();
+        }
         if ql.path == path {
             // A copy has a row of its own by now.
             _ = ql.from.as_mut().is_some_and(|f| std::mem::take(&mut f.1));
@@ -514,28 +519,38 @@ fn save() {
         Some((ql.owner, c.wic(), was, ql.path.clone()))
     });
     let Some((owner, part, was, path)) = job.flatten() else { return };
-    if turn::then(&path, Then::Save(part)) {
+    if turn::save(&path, part) {
         write();
     } else {
         actions::look(owner, Act::Crop(part, was), path);
     }
 }
 
-/// What has waited for a turn of `path`, which is over now and has left the file like this.
-pub fn after(app: &mut App, path: PathBuf, left: Option<Stamp>, then: Then) {
+/// What has waited for a turn of `path`, which is over now and has left the file like this. Without
+/// `app` no window is left: fm ends when this is done.
+pub fn after(app: Option<&mut App>, owner: HWND, path: PathBuf, left: Option<Stamp>, then: Then) {
     match then {
-        Then::Save(part) => actions::look(app.hwnd, Act::Crop(part, left), path),
-        Then::Undo(back) => undo(app, back),
+        Then::Save(part) => actions::look(app.map_or(owner, |a| a.hwnd), Act::Crop(part, left), path),
+        Then::Undo => {
+            // Where the picture is on show it is said, too.
+            let there = with_ql(|ql| (ql.path == path).then_some(ql.owner)).flatten();
+            let other = there.filter(|h| app.as_ref().is_some_and(|a| a.hwnd != *h)).and_then(crate::win::app_at);
+            match other.or(app) {
+                Some(app) => undo(app, true),
+                None => crate::undo::undo_alone(),
+            }
+            // What was pressed since; it waits for the undo.
+            write_for(owner);
+        }
     }
 }
 
 fn undo(app: &mut App, back: bool) {
-    let was = app.status_note.take();
+    let was = app.status_note.as_ref().map(|n| n.at);
     if back { crate::undo::undo(app) } else { crate::undo::redo(app) }
     // Why it does not even begin.
-    match &app.status_note {
-        Some(n) => _ = with_ql(|ql| ql.say_of_undo(&n.text, n.bad)),
-        None => app.status_note = was,
+    if let Some(n) = app.status_note.as_ref().filter(|n| Some(n.at) != was) {
+        with_ql(|ql| ql.say_of_undo(&n.text, n.bad));
     }
 }
 
@@ -578,13 +593,14 @@ pub fn saves(path: &Path) -> bool {
     turn::saves(path)
 }
 
-/// A turn or a crop of `path` for Quick Look over `owner` is over. `new`: the file that came of it;
-/// `left`: how that one is now, or the one that was turned. Comes back with what has waited for it.
+/// A turn or a crop of `path` that Quick Look over `owner` has asked for is over. `new`: the file that
+/// came of it; `left`: how that one is now, or the one that was turned. Comes back with what has waited
+/// for it. (By the time it may lie over another window: the picture counts.)
 pub fn over(owner: HWND, act: Act, path: &Path, done: bool, new: Option<(PathBuf, Entry)>, left: Option<Stamp>, text: &str) -> (Look, Option<Then>) {
     let turned = if let Act::Turn(q) = act { Some(q) } else { None };
     let (rest, then) = if turned.is_some() { turn::over(path, done, new.as_ref().map(|n| &*n.0)) } else { Default::default() };
     let here = with_ql(|ql| {
-        if ql.owner != owner || ql.path != path {
+        if ql.path != path {
             return false;
         }
         // The frame goes with a crop that is saved, and with a turn that never came about.
@@ -616,8 +632,8 @@ pub fn over(owner: HWND, act: Act, path: &Path, done: bool, new: Option<(PathBuf
     });
     match here {
         Some(true) => return (Look::Here, then),
-        // Nobody looks at it any more.
-        _ if rest => write_for(owner),
+        // Nobody looks at it any more. (An undo goes first: `after`.)
+        _ if rest && then.is_none() => write_for(owner),
         _ => {}
     }
     (if here.is_some() { Look::Elsewhere } else { Look::Closed }, then)
@@ -705,7 +721,8 @@ impl Ql {
             }
             return;
         };
-        if std::mem::take(&mut self.crops) && self.crop.is_none() || self.crop.as_ref().is_some_and(|c| !c.is_of(full)) {
+        // (What is to be taken back first would turn it below the frame.)
+        if !turn::undoes(&self.path) && std::mem::take(&mut self.crops) && self.crop.is_none() || self.crop.as_ref().is_some_and(|c| !c.is_of(full)) {
             self.crop = Some(Crop::new(full));
             self.focus = Some(Part::Frame);
         }
@@ -742,6 +759,9 @@ impl Ql {
                 self.soon(REST);
             }
             Part::Crop if self.picture() => {
+                if turn::undoes(&self.path) && let Some(why) = crate::progress::no_undo() {
+                    self.say(&why, true);
+                }
                 self.crops = true;
                 self.settle_picture();
                 return After::Write;
@@ -967,8 +987,9 @@ fn run(a: After) {
         }
         After::Save => save(),
         After::Undo(back) => {
-            if with_ql(|ql| turn::then(&ql.path, Then::Undo(back))) == Some(true) {
-                write();
+            write();
+            if with_ql(|ql| turn::undo(&ql.path, back)) == Some(true) {
+                with_ql(|ql| ql.invalidate());
             } else if let Some(app) = unsafe { crate::win::app_of(OWNER.get()).as_mut() } {
                 undo(app, back);
             }

@@ -31,7 +31,7 @@ pub fn toggle_full(app: &mut App) {
         };
         if let Some(f) = app.full.take() {
             corner(DWMWCP_ROUND);
-            app.status_note = None;
+            app.pass_note();
             SetWindowLongPtrW(app.hwnd, GWL_STYLE, f.style);
             let _ = SetWindowPlacement(app.hwnd, &f.before);
             let _ = SetWindowPos(app.hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);

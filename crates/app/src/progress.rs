@@ -30,12 +30,14 @@ pub struct Plan {
     pub kind: Option<Kind>,
     pub sources: Vec<PathBuf>,
     pub target: Option<PathBuf>,
+    /// It turns the sources in their files: whoever reads one of them waits for it.
+    pub turns: bool,
 }
 
 impl Plan {
     fn of(kind: Kind, items: &[Item]) -> Plan {
         let target = items.first().and_then(|i| i.dir.clone()).filter(|d| items.iter().all(|i| i.dir.as_ref() == Some(d)));
-        Plan { kind: Some(kind), sources: items.iter().map(|i| i.src.clone()).collect(), target }
+        Plan { kind: Some(kind), sources: items.iter().map(|i| i.src.clone()).collect(), target, ..Default::default() }
     }
 
     /// The drives it reads and writes.
@@ -548,6 +550,13 @@ pub fn holds_shutdown() -> Option<String> {
     first().map(|o| words::holds(&o.what, &o.lock()))
 }
 
+/// Why these cannot get other names now: work of fm's own has them, or something in them, and knows its
+/// files by their paths. (Refused and not put off: what is started meanwhile would go by the old names.)
+pub fn no_rename(paths: &[PathBuf]) -> Option<String> {
+    let mut busy = all().into_iter().filter(|o| o.has_files());
+    busy.find(|o| meet(paths, &o.sources())).map(|o| words::no_undo(&o.what, o.lock().now() == Now::Paused))
+}
+
 /// Why the drive `root` cannot be ejected now.
 pub fn uses(root: &Path) -> Option<String> {
     let drive = fsys::root_key(root)?;
@@ -671,9 +680,14 @@ pub fn own_before() -> Vec<Arc<Op>> {
 }
 
 impl Op {
-    /// The files that fm itself is going to read in it, before its thread starts.
+    /// The pictures that fm itself is going to turn back in it, before its thread starts.
     pub fn reads(&self, files: Vec<PathBuf>) {
-        self.lock().plan.sources = files;
+        let plan = &mut self.lock().plan;
+        (plan.turns, plan.sources) = (!files.is_empty(), files);
+    }
+
+    pub fn turns(&self) -> bool {
+        self.lock().plan.turns
     }
 
     /// (What the engine does with files has a kind once it is there.)
@@ -782,13 +796,17 @@ fn takes_from(me: &Plan, earlier: &Plan) -> bool {
     if !matches!(me.kind, Some(Kind::Delete | Kind::Recycle | Kind::Move)) || !matches!(earlier.kind, None | Some(Kind::Copy | Kind::Move)) {
         return false;
     }
+    meet(&me.sources, &earlier.sources)
+}
+
+/// They have the same item, or one inside the other.
+fn meet(a: &[PathBuf], b: &[PathBuf]) -> bool {
     let key = |p: &Path| p.to_string_lossy().to_lowercase();
-    // The same item, or one inside the other.
     let within = |a: &[PathBuf], b: &[PathBuf]| {
         let b: HashSet<String> = b.iter().map(|p| key(p)).collect();
         a.iter().any(|p| p.ancestors().any(|x| b.contains(&key(x))))
     };
-    within(&me.sources, &earlier.sources) || within(&earlier.sources, &me.sources)
+    within(a, b) || within(b, a)
 }
 
 /// "do složky Záloha", "na Data (D:)".

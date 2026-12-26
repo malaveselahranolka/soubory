@@ -703,6 +703,8 @@ pub struct App {
     pub batch: Option<crate::batch::Batch>,
     pub resize: Option<crate::resize::Resize>,
     pub merge: Option<crate::actions::merge::Merge>,
+    /// Sheets whose merge is under way: one that fails comes back.
+    pub merging: Vec<crate::actions::merge::Merge>,
     pub palette: Option<crate::palette::Palette>,
     pub settings: Option<crate::settings::Settings>,
     /// The click that just ran a palette row or sheet button: its double-click half is dropped.
@@ -724,6 +726,8 @@ pub struct App {
     pub tsel: TypeSelect,
     pub search_text: String,
     pub status_note: Option<Note>,
+    /// One that is kept, while another one passes by over it.
+    under_note: Option<Note>,
     /// The panel of running file operations is open.
     pub progress_open: bool,
     /// The selection's size as the status bar last added it up, and what for (paint.rs).
@@ -786,6 +790,7 @@ impl App {
             batch: None,
             resize: None,
             merge: None,
+            merging: Vec::new(),
             palette: None,
             settings: None,
             eat_dblclk: false,
@@ -803,6 +808,7 @@ impl App {
             tsel: TypeSelect::default(),
             search_text: String::new(),
             status_note: None,
+            under_note: None,
             progress_open: false,
             picked_sum: Default::default(),
             last_click: None,
@@ -1678,9 +1684,20 @@ impl App {
         self.show_note(s, true, 9000);
     }
 
-    /// Something is not as the user may think, and nobody will say it again.
+    /// Something is not as the user may think, and nobody will say it again. It takes the place of an
+    /// earlier one, whose text ([`App::kept`]) belongs into it.
     pub fn keep(&mut self, s: &str) {
         self.show_note(s, true, KEPT);
+    }
+
+    /// The time of the note is over, or what it told of. One that is kept stays, or is seen again.
+    pub fn pass_note(&mut self) {
+        self.status_note = self.status_note.take().filter(|n| n.kept).or_else(|| self.under_note.take());
+    }
+
+    /// The user has seen the note.
+    pub fn close_note(&mut self) {
+        self.status_note = self.under_note.take();
     }
 
     /// Asked by everything that changes the selected files: true, with the reason on screen, where
@@ -1691,7 +1708,13 @@ impl App {
         why.is_some()
     }
 
+    /// What the user still has to read.
+    pub fn kept(&self) -> Option<&Note> {
+        self.status_note.as_ref().filter(|n| n.kept).or(self.under_note.as_ref())
+    }
+
     fn show_note(&mut self, s: &str, bad: bool, ms: u32) {
+        self.under_note = self.kept().filter(|_| ms != KEPT).cloned();
         self.status_note = (!s.is_empty()).then(|| Note { text: s.to_string(), bad, at: Instant::now(), kept: ms == KEPT });
         crate::win::arm_note_timer(self, ms);
         self.invalidate();
@@ -2028,8 +2051,9 @@ fn take_dir_list(app: &mut App, listed: fsys::DirListed) {
 /// The new item somebody waits to name is in the list now, unless that is still being sorted
 /// (listsort::away, which comes here too).
 pub fn rename_listed(app: &mut App) {
-    // In the pane that is not in use the item is only selected: its field would take the keyboard.
-    if !app.tab().loading && std::mem::take(&mut app.tab_mut().rename_on_load) && !app.offscreen && !app.hwnd.is_invalid() && !app.guest {
+    // In the pane that is not in use, or below a sheet, the item is only selected: its field would take
+    // the keyboard.
+    if !app.tab().loading && std::mem::take(&mut app.tab_mut().rename_on_load) && !app.offscreen && !app.hwnd.is_invalid() && !app.guest && !app.sheet_open() {
         crate::win::begin_rename(app);
     }
 }

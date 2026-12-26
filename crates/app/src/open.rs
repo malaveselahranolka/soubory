@@ -54,7 +54,7 @@ pub fn items(app: &mut App, idx: &[usize], new_tab: bool) {
         move || items.into_iter().map(resolve).collect::<Vec<_>>(),
         move |app, what| {
             if mount {
-                app.status_note = None;
+                app.pass_note();
             }
             // The user went on in the meantime: programs still start, places no longer interest.
             // One opens in the pane it was asked for in, though the user may be in the other now.

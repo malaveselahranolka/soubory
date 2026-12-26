@@ -490,3 +490,118 @@ fn hundreds_of_rows_are_reached_by_keyboard_and_mouse() {
     press(&mut b, &[(VK_RETURN, false)]);
     assert_eq!(pages(&b.p(&format!("{}.pdf", ops::name(&b.root)))), 300);
 }
+
+/// What a merge left out is on screen until the user has seen it: other notes come over it and go, and
+/// what ends meanwhile does not take it away.
+#[test]
+fn what_is_missing_stays_until_the_user_has_seen_it() {
+    let mut b = bench("merge-kept");
+    crate::win::stand_in(&mut b.app);
+    let shown = |b: &Bench| b.app.status_note.as_ref().map(|n| (n.text.clone(), n.kept));
+    let one = Some(("V PDF chybí „d.pdf“ (zabezpečené).".to_string(), true));
+    opened(&mut b, &["a.pdf", "f.pdf", "d.pdf"]);
+    press(&mut b, &[(VK_RETURN, false)]);
+    assert_eq!(shown(&b), one);
+    b.app.note("Hotovo: kopírování „x“");
+    assert_eq!(shown(&b), Some(("Hotovo: kopírování „x“".into(), false)));
+    b.app.fail("Nejde to.");
+    b.app.pass_note();
+    assert_eq!(shown(&b), one);
+    b.app.pass_note();
+    assert_eq!(shown(&b), one, "nothing passes by");
+    // The end of an archive takes only its own note away.
+    b.app.tab_mut().sel.select_only(0);
+    crate::archive::pack(&mut b.app);
+    b.app.pass_note();
+    assert_eq!(shown(&b), one);
+    // A second one that says so, too: both.
+    crate::win::end_rename(&mut b.app);
+    opened_over(&mut b, &["a.pdf", "f.pdf", "e.pdf"]);
+    press(&mut b, &[(VK_RETURN, false)]);
+    assert_eq!(shown(&b), Some(("V PDF chybí „d.pdf“ (zabezpečené).\nV PDF chybí „e.pdf“ (nejde přečíst).".into(), true)));
+    // Seen: a click on what lies over it, then one on it, or Esc.
+    b.app.note("Krátce.");
+    for left in [true, false] {
+        (b.app.w, b.app.h) = (1000.0, 700.0);
+        b.app.relayout();
+        let at = crate::paint::note_rect(&b.app).unwrap();
+        assert_eq!(b.app.hit(at.cx(), at.cy()), Hit::Note);
+        b.app.mouse_move(at.cx(), at.cy());
+        b.app.mouse_down(at.cx(), at.cy(), false, false);
+        b.app.mouse_up(at.cx(), at.cy(), false, false);
+        assert_eq!(shown(&b).is_some_and(|n| n.1), left);
+    }
+    b.app.keep("Něco chybí.");
+    assert!(b.app.key(VK_ESCAPE, false, false, false) && shown(&b).is_none());
+}
+
+/// [`opened`] with a note on screen.
+fn opened_over(b: &mut Bench, names: &[&str]) {
+    b.select(names);
+    run_command(&mut b.app, C_MERGE);
+    assert!(b.app.merge.is_some());
+}
+
+/// The folder below the open sheet gets another name, from another window: tab and sheet go along.
+#[test]
+fn the_sheet_goes_along_with_its_folder() {
+    let mut b = Bench::new("merge-follow");
+    for n in ["a.pdf", "b.pdf", "c.pdf"] {
+        b.put(&format!("Akce/{n}"), &pdf(1, "", ""));
+    }
+    let (old, new) = (b.p("Akce"), b.p("Akce 2026"));
+    b.app.go(Loc::Folder(old.clone()));
+    opened(&mut b, &["a.pdf", "b.pdf", "c.pdf"]);
+    press(&mut b, &[(VK_DOWN, true)]);
+    crate::win::stand_in(&mut b.app);
+    let mut other = App::new(Loc::Folder(b.root.clone()));
+    other.offscreen = true;
+    crate::shell::rename(&mut other, &old, "Akce 2026", |_, _, _, r| assert_eq!(r, Ok(())));
+    assert_eq!(b.app.tab().loc, Loc::Folder(new.clone()));
+    press(&mut b, &[(VK_RETURN, false)]);
+    assert_eq!((b.note().as_str(), pages(&new.join("Akce 2026.pdf"))), ("", 3));
+    let text = std::fs::read(new.join("Akce 2026.pdf")).unwrap();
+    assert!(!text.is_empty() && !old.exists());
+}
+
+/// The user has opened something else before the slow folder has listed the new file: its name does not
+/// take the keyboard away.
+#[test]
+fn no_name_field_opens_over_a_sheet() {
+    let mut b = bench("merge-field");
+    crate::win::stand_in(&mut b.app);
+    let made = b.p("a.pdf");
+    for sheet in [true, false] {
+        b.app.reload(None);
+        if sheet {
+            crate::palette::open(&mut b.app);
+            assert!(b.app.sheet_open());
+        }
+        show(&mut b.app, vec![made.clone()], true);
+        assert_eq!((crate::win::renaming(&b.app), b.picked()), (!sheet, vec!["a.pdf".to_string()]));
+        crate::win::end_rename(&mut b.app);
+        // The other way to it: the list that came late.
+        b.app.offscreen = false;
+        b.app.tab_mut().rename_on_load = true;
+        crate::app::rename_listed(&mut b.app);
+        b.app.offscreen = true;
+        assert_eq!(crate::win::renaming(&b.app), !sheet);
+        crate::win::end_rename(&mut b.app);
+        crate::palette::close(&mut b.app);
+    }
+}
+
+/// It is for one picture, and says so.
+#[test]
+fn a_pdf_of_one_picture_from_the_palette() {
+    let mut b = bench("merge-one");
+    b.put("g.bmp", &a_bmp());
+    crate::palette::open(&mut b.app);
+    crate::palette::filter(&mut b.app, "pdf");
+    let rows: Vec<String> = crate::palette::rows(&b.app).into_iter().map(|r| r.0).collect();
+    assert_eq!(rows, ["Vytvořit PDF", "Sloučit do PDF…"]);
+    crate::palette::close(&mut b.app);
+    b.select(&["b.bmp", "g.bmp"]);
+    run_command(&mut b.app, C_TO_PDF);
+    assert_eq!((b.note().as_str(), b.names().len()), ("Nejdřív vyberte jeden obrázek.", 7));
+}

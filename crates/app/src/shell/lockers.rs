@@ -149,7 +149,7 @@ pub fn ask(app: &mut App, paths: Vec<PathBuf>) {
             app.note("Nenašel se žádný program, který by to používal.");
             return;
         }
-        app.status_note = None;
+        app.pass_note();
         app.invalidate();
         let many = many(&l);
         let button = [(100, end_it(&l))];

@@ -1230,7 +1230,7 @@ fn throw(app: &mut App, parts: Vec<Part>) {
     let paths: Vec<PathBuf> = parts.iter().flat_map(|p| &p.go).map(|f| f.path().to_path_buf()).collect();
     let asked = paths.len();
     let what = crate::shell::what("přesun do koše", &paths);
-    let plan = progress::Plan { kind: Some(ops::Kind::Recycle), sources: paths, target: None };
+    let plan = progress::Plan { kind: Some(ops::Kind::Recycle), sources: paths, ..Default::default() };
     crate::undo::run_plan(app.hwnd, what, plan, move |h| to_bin(h, &parts), Box::new(move |app, r| over(app, asked, r)));
 }
 
@@ -1994,7 +1994,7 @@ mod tests {
         (1..=2).for_each(|i| drop(d.file(&format!("a{i}"), b"content")));
         let p = parts(&classes_in(&d), &named(&d, &["a2"]));
         let file = d.0.join("a2");
-        let first = progress::begin(HWND::default(), "kopírování".into(), None, progress::Plan { kind: Some(ops::Kind::Copy), sources: vec![file.clone()], target: None });
+        let first = progress::begin(HWND::default(), "kopírování".into(), None, progress::Plan { kind: Some(ops::Kind::Copy), sources: vec![file.clone()], ..Default::default() });
         let op = progress::begin(HWND::default(), "přesun do koše".into(), None, progress::Plan::default());
         let its = op.clone();
         let t = std::thread::spawn(move || {
