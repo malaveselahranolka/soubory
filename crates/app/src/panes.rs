@@ -547,6 +547,10 @@ pub fn keep_share(app: &mut App, was: f32) {
     let now = std::mem::replace(&mut app.prefs.split, was);
     crate::prefs::change(app, |p| p.split = now);
     app.relayout();
+    // It may have gone from under the pointer.
+    if app.hover == Hit::PaneResize {
+        app.hover = app.hit(app.bars.mouse.0, app.bars.mouse.1);
+    }
 }
 
 /// By a step or, with None, to the middle.
@@ -878,8 +882,8 @@ pub(crate) mod tests {
         app.mouse_move(-5000.0, 300.0);
         assert_eq!(app.lay.pane.w, PANE_MIN);
         assert!(line_lit(&app));
+        // The line stopped before the pointer did: it goes out without another move.
         app.mouse_up(-5000.0, 300.0, false, false);
-        app.mouse_move(app.lay.pane.x + 60.0, 300.0);
         assert!(!line_lit(&app));
         let left = share(&app).unwrap();
         crate::focus::to(&mut app, Hit::PaneResize);
@@ -889,8 +893,13 @@ pub(crate) mod tests {
         crate::focus::key(&mut app, VK_HOME, false, false, false);
         assert_eq!(app.prefs.split, 0.5);
         crate::focus::key(&mut app, VK_LEFT, false, false, false);
-        app.double_click(app.lay.divider.unwrap().cx(), 300.0);
+        // A double click takes it to the middle, away from the pointer.
+        let x = app.lay.divider.unwrap().cx();
+        app.mouse_move(x, 300.0);
+        assert!(line_lit(&app));
+        app.second_press(x, 300.0, false, false);
         assert_eq!(app.prefs.split, 0.5);
+        assert!(!line_lit(&app));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
