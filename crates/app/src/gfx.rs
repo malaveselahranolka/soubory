@@ -1366,6 +1366,16 @@ pub mod tests {
         assert!(!device_lost(&E_INVALIDARG.into()) && !device_lost(&D2DERR_WRONG_RESOURCE_DOMAIN.into()));
     }
 
+    /// What `paint` draws, four bytes a pixel.
+    pub fn drawn((w, h): (u32, u32), paint: impl FnOnce(&mut Canvas)) -> Vec<u8> {
+        let out = std::env::temp_dir().join(format!("fm-drawn-{}-{:?}.png", std::process::id(), std::thread::current().id()));
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        Gfx::new().unwrap().render_png(&out, w as f32, h as f32, 1.0, paint).unwrap();
+        let px = crate::preview::decode_image(&out, 4096).unwrap().2;
+        let _ = std::fs::remove_file(out);
+        px
+    }
+
     thread_local! {
         /// The next drawing step of this name fails in this thread, once (`fake_failure`).
         pub static FAKE: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };

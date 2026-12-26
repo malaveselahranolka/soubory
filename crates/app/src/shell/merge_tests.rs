@@ -75,7 +75,7 @@ fn the_menu_offers_a_merge_for_pictures_and_pdfs() {
         assert_eq!(has("Otočit doprava"), names.iter().all(|n| n.ends_with("bmp") || n.ends_with("jpg")) && !names.is_empty(), "{names:?}");
     }
     // From the palette, which offers it everywhere.
-    for (names, note) in [(&["a.pdf", "g.txt"][..], "Nejdřív vyberte obrázky nebo PDF."), (&[], "Nejdřív vyberte obrázky nebo PDF."), (&["i.pdf", "a.pdf"], "Nejdřív vyberte obrázky nebo PDF."), (&["a.pdf"], "Ke sloučení jsou potřeba aspoň dva soubory.")] {
+    for (names, note) in [(&["a.pdf", "g.txt"][..], "Vybrané jsou i jiné položky než obrázky a PDF."), (&[], "Nejdřív vyberte obrázky nebo PDF."), (&["i.pdf", "a.pdf"], "Vybrané jsou i jiné položky než obrázky a PDF."), (&["g.txt", "i.pdf"], "Nejdřív vyberte obrázky nebo PDF."), (&["a.pdf"], "Ke sloučení jsou potřeba aspoň dva soubory.")] {
         b.select(names);
         run_command(&mut b.app, C_MERGE);
         assert_eq!((b.note().as_str(), b.app.merge.is_none()), (note, true), "{names:?}");

@@ -54,9 +54,18 @@ pub type Files = Vec<(PathBuf, bool)>;
 /// search lists it) is none: a new file would lie there unseen, and one brought back would be turned.
 fn chosen(app: &App, fits: fn(&Path) -> bool) -> Option<Files> {
     crate::shellns::selected_files(app)?;
+    app.tab().sel.indices().into_iter().map(|i| row(app, fits, i)).collect()
+}
+
+/// Some of the selected files fit and some are something else.
+fn mixed(app: &App, fits: fn(&Path) -> bool) -> bool {
+    let (t, all) = (app.tab(), app.tab().sel.indices());
+    crate::shellns::selected_files(app).is_some() && all.iter().any(|&i| row(app, fits, i).is_some()) && all.iter().any(|&i| t.entries[i].is_dir || !fits(&t.path_of(i)))
+}
+
+fn row(app: &App, fits: fn(&Path) -> bool, i: usize) -> Option<(PathBuf, bool)> {
     let t = app.tab();
-    let one = |i: usize| (!t.entries[i].is_dir && fits(&t.path_of(i)) && !crate::tags::binned(&t.path_of(i))).then(|| (t.path_of(i), fm_fs::attrs::is_cloud_placeholder(t.entries[i].attrs)));
-    t.sel.indices().into_iter().map(one).collect()
+    (!t.entries[i].is_dir && fits(&t.path_of(i)) && !crate::tags::binned(&t.path_of(i))).then(|| (t.path_of(i), fm_fs::attrs::is_cloud_placeholder(t.entries[i].attrs)))
 }
 
 /// Whether Quick Look may turn and crop this row: a picture on a disk, where fm changes files, and not
@@ -109,16 +118,18 @@ pub fn command(app: &mut App, id: u32) {
 
 /// The pictures to work with, or the reason on screen.
 pub fn ready(app: &mut App) -> Option<Files> {
-    checked(app, is_picture, "Nejdřív vyberte obrázky.")
+    checked(app, is_picture, "obrázky", "obrázky")
 }
 
-fn checked(app: &mut App, fits: fn(&Path) -> bool, none: &str) -> Option<Files> {
+/// `what` is to be selected, and nothing but `only`.
+fn checked(app: &mut App, fits: fn(&Path) -> bool, what: &str, only: &str) -> Option<Files> {
     if app.refuses() {
         return None;
     }
     let paths = chosen(app, fits);
     match &paths {
-        None => app.fail(none),
+        None if mixed(app, fits) => app.fail(&format!("Vybrané jsou i jiné položky než {only}.")),
+        None => app.fail(&format!("Nejdřív vyberte {what}.")),
         Some(p) if p.iter().any(|p| crate::fsys::hung(&p.0)) => {
             app.fail(shell::HUNG);
             return None;

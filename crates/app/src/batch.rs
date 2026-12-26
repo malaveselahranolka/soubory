@@ -633,7 +633,12 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
     let (r7, r6) = (t.round(7.0, ROW), t.round(6.0, ROW));
     // Mode switch (segmented, like the view switcher).
     let seg = Rect::new(p.modes[0].x, p.modes[0].y, p.modes[2].r() - p.modes[0].x, ROW);
-    let ground = |c: &mut Canvas, seg: Rect| if glass { crate::paint::track(c, t, seg) } else { c.round(seg, 7.0, crate::paint::over(t.field, t.card)) };
+    let ground = |c: &mut Canvas, seg: Rect| {
+        if glass { crate::paint::track(c, t, seg) } else { c.round(seg, 7.0, crate::paint::over(t.field, t.card)) }
+        if t.mode == ThemeMode::HighContrast {
+            c.round_stroke(seg, 7.0, t.edge, 0.0);
+        }
+    };
     ground(c, seg);
     for (k, r) in p.modes.iter().enumerate() {
         let on = MODE[k].1 == b.mode;
@@ -785,6 +790,24 @@ mod tests {
             assert_eq!(controls(&app).iter().filter(|c| c.0 >= C_POS && c.3 == Some(true)).map(|c| c.1).collect::<Vec<_>>(), [name]);
             let plan = app.batch.as_ref().unwrap().plan();
             assert_eq!(plan.as_ref().as_ref().unwrap()[0].1, PathBuf::from(r"C:\x").join(want));
+        }
+    }
+
+    /// High contrast has lines where the other looks have tints: without one the parts that are not picked
+    /// are loose words.
+    #[test]
+    fn in_high_contrast_the_switches_have_a_frame() {
+        let mut app = App::new(crate::app::Loc::Folder(r"C:\x".into()));
+        app.batch = Some(Batch { mode: Mode::Add, a: String::new(), b: String::new(), before: false, items: vec![r"C:\x\a.txt".into()], dirs: vec![false], focus: Control::A, taken: None, plan: RefCell::default() });
+        let (p, t) = (parts(&app), Theme::high_contrast());
+        let (w, h) = (app.w as u32, app.h as u32);
+        let px = crate::gfx::tests::drawn((w, h), |c| {
+            c.fill(Rect::new(0.0, 0.0, w as f32, h as f32), t.card);
+            paint(&app, c, &t);
+        });
+        for r in [p.modes[2], p.pos[1]] {
+            let at = |y: f32| px[((y as u32 * w + r.cx() as u32) * 4) as usize..][..3].to_vec();
+            assert_ne!(at(r.y.round()), at(r.y.round() + 3.0), "{r:?}");
         }
     }
 

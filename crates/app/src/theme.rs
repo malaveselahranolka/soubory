@@ -541,7 +541,7 @@ mod tests {
                     check("the preview", sheet, &code);
                     check("a block of code", over(t.field, sheet), &code);
                     check("the picked tab", over(lifted(&t), sheet), &[("ink", t.ink, 4.5)]);
-                    check("an inactive selection", over(t.sel_inactive, sheet), &[("ink", t.ink, 4.5)]);
+                    check("an inactive selection", over(t.sel_inactive, sheet), &[("ink", t.ink, 4.5), ("a file left out", crate::actions::merge::out_ink(&t, true), 4.5)]);
                     check("a button on the sheet", over(g.control, sheet), &[("ink", t.ink, 4.5)]);
                     check("the sidebar", panel, &[("ink", t.ink, 4.5), ("ink2", t.ink2, 4.5), ("ink3", t.ink3, 3.0), ("accent", t.accent_glyph, 3.0)]);
                     check("the picked place", over(place_tint(&t), panel), &[("ink", t.ink, 4.5), ("accent", t.accent_glyph, 3.0)]);

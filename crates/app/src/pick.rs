@@ -476,9 +476,10 @@ pub fn parts(app: &App) -> Option<Parts> {
     let cancel_w = (m("Zrušit", Font::Body) + 32.0).max(88.0);
     let ok = Rect::new(bar.r() - 16.0 - ok_w, y, ok_w, BTN_H);
     let cancel = Rect::new(ok.x - 8.0 - cancel_w, y, cancel_w, BTN_H);
-    let new = Rect::new(app.lay.card.x + 12.0, y, (m("Nový", Font::Body) + 44.0).max(72.0), BTN_H);
-    // shortcut: a bar too narrow for the file types drops the field (the chosen type still
-    // filters); widen the window to change it.
+    let new_w = (m("Nový", Font::Body) + 44.0).max(72.0);
+    // The file types say why some files are not there: they go over the edge of the sidebar before they go.
+    let last = if p.req.filters.is_empty() { cancel.x } else { cancel.x - 16.0 - 120.0 - 8.0 - new_w };
+    let new = Rect::new((app.lay.card.x + 12.0).min(last).max(bar.x + 12.0), y, new_w, BTN_H);
     let types = p.req.filters.get(p.filter).and_then(|(name, spec)| {
         let x = new.r() + 8.0;
         let room = cancel.x - 16.0 - x;
@@ -710,14 +711,24 @@ mod tests {
         app.relayout();
         let p = parts(&app).unwrap();
         assert!(p.types.is_none_or(|t| t.r() < p.cancel.x) && p.new.r() < p.cancel.x, "{:?} {:?} {:?}", p.new, p.types, p.cancel);
+        // One not so narrow says which files are left out, and Nový gives up its place above the list for it.
+        (app.w, app.sidebar_w) = (600.0, 220.0);
+        app.relayout();
+        let p = parts(&app).unwrap();
+        let types = p.types.expect("the file types");
+        assert!(p.new.x >= app.lay.pick.unwrap().x + 12.0 && p.new.r() < types.x && types.r() < p.cancel.x, "{:?} {types:?} {:?}", p.new, p.cancel);
         app.tab_mut().loc = Loc::Computer;
         assert!(!button_enabled(&app, H_NEW), "nothing is made outside a folder");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// For the tests that pick: [`LAST`] is one for all.
+    static ONE: Mutex<()> = Mutex::new(());
+
     /// Another program waits for a file: Enter in Quick Look gives it the one shown and starts none.
     #[test]
     fn quick_look_picks_too() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let d = crate::links::tests::Dir::new("ql-pick");
         std::fs::create_dir_all(d.0.join("složka")).unwrap();
         std::fs::write(d.0.join("a.txt"), "x").unwrap();
@@ -741,6 +752,7 @@ mod tests {
 
     #[test]
     fn picker_window_lists_and_selects_as_asked() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("fm-pick-app-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("složka")).unwrap();
         for f in ["a.png", "b.txt", "c.jpg"] {

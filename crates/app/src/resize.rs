@@ -272,6 +272,9 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
     };
     let seg = Rect::new(p.sizes[0].x, p.sizes[0].y, p.sizes[OWN].r() - p.sizes[0].x, ROW);
     if glass { crate::paint::track(c, t, seg) } else { c.round(seg, 7.0, crate::paint::over(t.field, t.card)) }
+    if t.mode == ThemeMode::HighContrast {
+        c.round_stroke(seg, 7.0, t.edge, 0.0);
+    }
     // Too narrow for the words: the numbers say it as well.
     let short = NAMES.iter().any(|n| c.measure(n, Font::Small) > p.sizes[0].w - 12.0);
     for (k, at) in p.sizes.iter().enumerate() {
@@ -344,6 +347,23 @@ mod tests {
         let items = vec![(r"C:\x\daleko.heic".into(), true), (r"C:\x\a.jpg".into(), false), (r"C:\x\b.jpg".into(), false)];
         app.resize = Some(Resize { items, picked: 1, side: "1920".into(), focus: Control::Sizes, size: Some((3024, 4032)) });
         app
+    }
+
+    /// High contrast has lines where the other looks have tints: without one the parts that are not picked
+    /// are loose words.
+    #[test]
+    fn in_high_contrast_the_sizes_have_a_frame() {
+        let app = sheet();
+        let (p, t) = (parts(&app), Theme::high_contrast());
+        let (w, h) = (app.w as u32, app.h as u32);
+        let px = crate::gfx::tests::drawn((w, h), |c| {
+            c.fill(Rect::new(0.0, 0.0, w as f32, h as f32), t.card);
+            paint(&app, c, &t);
+        });
+        for r in [p.sizes[OWN]] {
+            let at = |y: f32| px[((y as u32 * w + r.cx() as u32) * 4) as usize..][..3].to_vec();
+            assert_ne!(at(r.y.round()), at(r.y.round() + 3.0), "{r:?}");
+        }
     }
 
     #[test]
