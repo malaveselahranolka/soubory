@@ -261,7 +261,7 @@ Every file starts with what it is for; this is the map.
 | Drawing | `gfx`, `glass`, `theme`, `layout`, `geom`, `paint`, `views` (columns, gallery, preview card), `icons`, `fileicons`, `overlay` (marks over icons), `phosphor`, `svgpath`, `thumbs`, `brand`, `render` |
 | Listing and how it looks | `fsys`, `listsort`, `groups`, `columns`, `links` (where a link leads, and what hangs then), `media` (columns read from the files), `facts` (free space, last opened), `viewstore` (how each place was last shown), `viewmenu`, `sel` |
 | Places | `sidebar`, `tree` (folders open in place there), `home` („Domů“), `devices` (phones, network), `cloud` (sync folders, Linux), `shellns` (places without paths), `archive`, `placebar`, `tabs`, `follow` (tabs, history, tree and looks go with a folder fm moves), `session`, `address`, `suggest`, `history`, `commands`, `target` (Explorer's command line), `open`, `tags`, `trace` (tagged items in the Bin), `removal`, `usage` (what takes up space), `dups` (duplicate files) over `content` (files compared through open handles), `shelf` (paths put aside) with `shelfbar` |
-| Search | `search`, `filters` (words of the field), `walk` (folders outside the index), `contents` (inside files) |
+| Search | `search`, `filters` (words of the field), `walk` (folders outside the index), `search/elsewhere` (what the index lacks when everything is searched), `contents` (inside files) |
 | Shell and file operations | `shell`, `shell/ops` (the engine and its results), `shell/fileops`, `shell/clip`, `shell/ids`, `shell/lockers`, `shell/host` (menus on their own thread), `shell/menus`, `shell/places`, `shell/site`, `droptarget`, `undo`, `progress` (running operations: registry, engine object, texts, strip and panel), `batch`, `actions` (quick actions on pictures) with `actions/merge` (the sheet for one PDF) over `picture`, `exif`, `png` and `swap` (new contents under an old name), `share`, `pdfmerge` (PDFs into one) |
 | Previews | `preview` (which reader, the pool, handlers), `preview/controls` (what can be pressed), `preview/hold` (files that fm itself has open, folders it watches), `flow` (what scrolls), `highlight`, `markdown`, `listing` (what they read into it), `pdf` with `pdf/engine`, `docread` with `docread/{word,sheet,slides,odf}` (documents), `docread/host` and `docread/wire` (their process) over `zip` and `xml`, `quicklook` with `quicklook/uia`, `picture`, `player` and `playhost` (videos and sounds) |
 | Sheets | `settings`, `palette`, `batch`, `resize`, `actions/merge` |
@@ -303,6 +303,7 @@ Kept in `%LOCALAPPDATA%\fm\`: `prefs.txt`, `views.txt` (view, sort, groups and c
 | `FM_FAKE_SERVER=<ms>` | a `\\server` answers only after this long; none is really asked |
 | `FM_FAKE_SLOW_PLACE=<ms>` | the first listing of a shell place (ZIP, phone) takes this long |
 | `FM_FAKE_SILENT=<part of a name>` | the preview handler of such files never answers |
+| `FM_FAKE_UNINDEXED=<dir>;<dir>` | these folders are the drives outside the index, in place of the real ones; `--render --search TEXT --everywhere` shows them |
 | `FM_FAKE_OPEN=1` | files are not opened in their programs, the log says which would be |
 | `FM_FAKE_DOC=1`, `pages` | the preview of any text file shows one of each kind of piece, or blank pages |
 | `FM_FAKE_PLAYER=playing`, `paused`, `3:HEVC` | with `--render`, where nothing plays: the player in this state, or with this `playhost::Problem` and codec |
@@ -557,6 +558,7 @@ Preconditions:
 - **`trash`, `notify`, `walkdir`, `jwalk`, `rkyv`, `bincode`, `memmap2`, `criterion`:** IFileOperation, Win32, std and ignored tests cover these.
 - **Regex in searches:** not requested. (Content search and the `size:`/`date:`/`kind:` filters came in 2026-12: `contents.rs`, `fm-index/src/query.rs`.)
 - **Network drives in the index:** RDCW is unreliable over SMB. Searches there read the folders (`walk.rs`).
+- **What a search of the whole computer leaves out:** every answer of the index comes with the list of it, put together on the query's own thread (`elsewhere::missing`: drives Windows knows without asking them, volumes with no whole index and folders skipped on purpose, `Service::lacks`; about 10 ms for two million entries). The bar offers to read them. Each drive then has a walk and a thread of its own, the skipped folders share one, and the list is the index's hits with theirs, every path once. They belong to one text; another one drops them.
 - **Option 2 Save, folder pickers, 32-bit and ARM64:** outside the experiment (multiselect is in since M10).
 - **`IExplorerBrowser`:** it brings Explorer's slowness and can't be reskinned.
 

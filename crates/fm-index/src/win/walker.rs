@@ -106,7 +106,7 @@ pub(crate) fn drop_skipped_contents(idx: &mut Index) -> bool {
 
 /// The folders below `root` that `idx` holds without their contents because of [`SKIPPED_DIRS`], as full
 /// paths. Hidden ones and those in a hidden folder only with `hidden`; never a link.
-pub(crate) fn skipped_folders(idx: &Index, root: &str, hidden: bool) -> Vec<String> {
+pub fn skipped_folders(idx: &Index, root: &str, hidden: bool) -> Vec<String> {
     let folder = |id: EntryId| {
         let attrs = idx.attrs[id as usize];
         attrs & DIRECTORY != 0

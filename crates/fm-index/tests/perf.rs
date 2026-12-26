@@ -315,6 +315,10 @@ fn perf_merge_wide_folder() {
 #[ignore]
 fn perf_many_hits() {
     let idx = generate(2_000_000, 0x2026_1119);
+    // With every search of the whole computer.
+    let t = Instant::now();
+    let n = fm_index::win::walker::skipped_folders(&idx, &idx.path(0), true).len();
+    println!("limit none: {n} skipped folders in {:.1?}", t.elapsed());
     let cancel = CancelToken::new();
     for q in ["a", "fa", "sm"] {
         for limit in [2_000, 10_000, 50_000, 100_000] {
