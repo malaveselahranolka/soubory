@@ -440,18 +440,41 @@ pub fn new_folder_with_selection(app: &mut App) {
     }, name_it("Složku"));
 }
 
-/// Finder's Duplicate (Ctrl+D): "name - kopie.ext" next to the original, via the shell copy engine.
+/// Finder's Duplicate (Ctrl+D): "name - kopie.ext" next to the original, via the shell copy engine; in
+/// search results next to each, wherever it lies.
 pub fn duplicate(app: &mut App) {
     if app.refuses() {
         return;
     }
     let paths = app.tab().selected_paths();
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
-        return;
+        if !matches!(app.tab().loc, Loc::Search { .. }) {
+            return app.fail("Tady nelze duplikovat.");
+        }
+        return if !paths.is_empty() { duplicate_each(app, paths) };
     };
     if !paths.is_empty() {
         transfer(app.hwnd, paths, dir.clone(), false, Box::new(select_made(dir, Instant::now())));
     }
+}
+
+fn duplicate_each(app: &mut App, paths: Vec<PathBuf>) {
+    let (plan, since) = (Plan { kind: Some(Kind::Copy), sources: paths.clone(), ..Default::default() }, Instant::now());
+    run_plan(app.hwnd, what("kopírování", &paths), plan, move |h| {
+        let mut by: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        for p in paths {
+            let Some(dir) = p.parent().map(Path::to_path_buf) else { continue };
+            match by.iter_mut().find(|b| b.0 == dir) {
+                Some(b) => b.1.push(p),
+                None => by.push((dir, vec![p])),
+            }
+        }
+        ops::run(h, Kind::Copy, by.iter().flat_map(|(dir, v)| distinct(v, dir, false)).collect())
+    }, Box::new(move |app, r| {
+        let Some(app) = app.filter(|_| !r.made.is_empty()) else { return };
+        app.note(if r.made.len() == 1 { "Duplikát leží vedle originálu." } else { "Duplikáty leží vedle originálů." });
+        crate::search::expect(app, r.made.clone(), since);
+    }));
 }
 
 /// Shortcuts to `paths` in `dir`. They are written aside first and moved in by the engine, which

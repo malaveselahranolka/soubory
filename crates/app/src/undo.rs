@@ -459,9 +459,10 @@ pub fn select_back(app: Option<&mut App>, r: &Report, since: Instant) {
     let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) | Fact::Turned { path: b, .. } = f { Some(b.clone()) } else { None }).collect();
     let pane = crate::panes::with_folder(app, back.first().and_then(|p| p.parent())).filter(|_| since.elapsed() < crate::shell::SOON);
     if pane.is_some() {
-        crate::shell::show(app, back, false);
+        crate::shell::show(app, back.clone(), false);
     }
     if pane != Some(app.cur) {
+        crate::search::expect(app, back, since);
         app.reload(None);
     }
 }

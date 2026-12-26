@@ -309,3 +309,21 @@ fn perf_merge_wide_folder() {
         );
     }
 }
+
+/// What more hits cost a query: the ones past the first are found anyway, their paths are put together.
+#[test]
+#[ignore]
+fn perf_many_hits() {
+    let idx = generate(2_000_000, 0x2026_1119);
+    let cancel = CancelToken::new();
+    for q in ["a", "fa", "sm"] {
+        for limit in [2_000, 10_000, 50_000, 100_000] {
+            let opts = SearchOptions { include_hidden: false, limit };
+            let t = Instant::now();
+            let res = idx.search(&parse_query(q), &opts, &cancel).expect("not cancelled");
+            let found = t.elapsed();
+            let bytes: usize = res.ids.iter().map(|&id| idx.path(id).len()).sum();
+            println!("{q:?} limit {limit}: {} of {}, search {found:.1?}, with paths {:.1?}, {} kB", res.ids.len(), res.total_matches, t.elapsed(), bytes >> 10);
+        }
+    }
+}

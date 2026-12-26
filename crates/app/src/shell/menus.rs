@@ -375,7 +375,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         if !paths.is_empty() {
             append(m, C_COPY_PATH, "Kopírovat cestu\tCtrl+Shift+C", false, true);
         }
-        if files && folder.is_some() {
+        if files && (folder.is_some() || matches!(t.loc, Loc::Search { .. })) {
             append(m, C_DUPLICATE, "Duplikovat\tCtrl+D", false, true);
         }
         if !acts.is_empty() {
@@ -979,7 +979,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
     }
 }
 
-pub(super) fn toggle_favorite(app: &mut App, p: &Path) {
+pub fn toggle_favorite(app: &mut App, p: &Path) {
     if app.pick.is_some() {
         return;
     }

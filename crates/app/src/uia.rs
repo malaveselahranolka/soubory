@@ -1012,11 +1012,12 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Scope, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Scope, UIA_NamePropertyId) if app.tab().compare.is_some() => VARIANT::from(format!("Porovnání: {}", crate::compare::text(app)).as_str()),
             (Kind::Scope, UIA_NamePropertyId) => VARIANT::from(match crate::placebar::above(app) {
-                Some(Above::Search) => "Kde hledat",
-                Some(Above::Usage) => "Co zabírá místo",
-                Some(Above::Duplicates) => "Duplicity",
-                Some(Above::Place | Above::Compare) | None => "Místo",
-            }),
+                // What was not searched, how far that is and what could not be read.
+                Some(Above::Search) => crate::search::elsewhere::status(app.tab()).map_or("Kde hledat".into(), |s| format!("Kde hledat. {s}")),
+                Some(Above::Usage) => "Co zabírá místo".into(),
+                Some(Above::Duplicates) => "Duplicity".into(),
+                Some(Above::Place | Above::Compare) | None => "Místo".to_string(),
+            }.as_str()),
             (Kind::Headers, UIA_ControlTypePropertyId) => control(UIA_HeaderControlTypeId),
             (Kind::Headers, UIA_NamePropertyId) => VARIANT::from("Záhlaví sloupců"),
             (Kind::Path, UIA_ControlTypePropertyId) => control(UIA_ToolBarControlTypeId),

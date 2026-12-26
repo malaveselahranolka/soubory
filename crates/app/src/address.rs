@@ -180,6 +180,23 @@ pub fn tick(app: &mut App) {
     app.invalidate();
 }
 
+/// `p` as the disk writes it. Windows opens it in any letter case, but the title shows it, and what goes by
+/// path (the selection after Up, the favourites) would know it under two names.
+fn written(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::Normal(n) => {
+                let real = crate::compare::real_name(&out.join(n)).filter(|r| n.to_str().is_some_and(|n| n.to_lowercase() == r.to_lowercase()));
+                out.push(real.map_or(n.to_os_string(), Into::into));
+            }
+            std::path::Component::Prefix(x) if matches!(x.kind(), std::path::Prefix::Disk(_)) => out.push(x.as_os_str().to_ascii_uppercase()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Reads the typed text as Explorer does: a place first, then a program, so a folder called
 /// `cmd` still opens. Waits for disks and servers.
 pub fn resolve(text: &str, cwd: Option<&Path>) -> Found {
@@ -221,6 +238,7 @@ pub fn resolve(text: &str, cwd: Option<&Path>) -> Found {
             }
             continue;
         };
+        let p = written(&p);
         if p.is_dir() {
             return Found::Place(Target::Open { loc: Loc::Folder(p), select: None });
         }
@@ -412,7 +430,7 @@ mod tests {
         assert_eq!(resolve("a b", here), folder(d.join("a b")));
         assert_eq!(resolve(&format!("  \"{}\" ", d.join("a b").display()), None), folder(d.join("a b")));
         assert_eq!(resolve("..", here), folder(d.parent().unwrap().to_path_buf()));
-        assert_eq!(resolve("%SystemRoot%", None), folder(std::env::var("SystemRoot").unwrap().into()));
+        assert_eq!(resolve("%SystemRoot%", None), folder(written(Path::new(&std::env::var("SystemRoot").unwrap()))));
         assert_eq!(resolve("~", None), folder(crate::fsys::known_folder(&windows::Win32::UI::Shell::FOLDERID_Profile).unwrap()));
         assert_eq!(resolve(&format!("file:///{}", d.display().to_string().replace('\\', "/")), None), folder(d.clone()));
         // A folder called like a program wins; a file opens; a program lying here is only shown.
@@ -420,7 +438,7 @@ mod tests {
         assert_eq!(resolve("text.txt", here), Found::File(d.join("text.txt")));
         // A folder here goes before a place of that name.
         std::fs::create_dir_all(d.join("Music")).unwrap();
-        assert_eq!(resolve("music", here), place(Loc::Folder(d.join("music"))));
+        assert_eq!(resolve("music", here), place(Loc::Folder(d.join("Music"))), "by its name on the disk");
         assert_eq!(resolve("notepad.exe", here), Found::Place(Target::Open { loc: Loc::Folder(d.clone()), select: Some("notepad.exe".into()) }));
         // Programs from anywhere, with arguments; never the one lying here.
         assert!(matches!(resolve("cmd /k dir", None), Found::Run(c) if c.args == "/k dir" && c.exe.ends_with("cmd.exe")));

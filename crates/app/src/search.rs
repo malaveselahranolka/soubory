@@ -19,8 +19,9 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer},
 };
 
-/// Ranked results kept per query; Finder shows everything, but past this nobody scrolls.
-pub const LIMIT: usize = 2000;
+/// Hits listed per query, as many as of a walk. Each answer, with every letter and change on the disk, sorts and
+/// lists all of them on the UI thread: 10 000 take 6 to 15 ms, 50 000 up to 60, 100 000 over 120 (`how_long_many_hits_take`).
+pub const LIMIT: usize = walk::LIMIT;
 pub const TIMER_RERUN: usize = 0x5E;
 /// Folder sizes follow changes on the disk at most this often: something writes all the time.
 const SIZES_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -40,6 +41,11 @@ pub struct Find {
     /// Text narrowing the shown place itself (see [`narrows`]), and all of that place's items.
     pub filter: String,
     pub all: Vec<Entry>,
+    /// The whole computer was chosen, only the search for contents took it to a folder.
+    narrowed: bool,
+    /// What fm has just made or brought back: selected once it is listed, if the selection (its number) is
+    /// still the one of then.
+    expected: Option<(Vec<PathBuf>, u64)>,
     elsewhere: elsewhere::Elsewhere,
 }
 
@@ -397,6 +403,15 @@ pub fn forget(hwnd: HWND) {
     });
 }
 
+/// `paths` are there since a moment, by a command that began at `since`: the shown search selects them when it
+/// lists them. The index hears of them only later. Not when that took long, as in a folder.
+pub fn expect(app: &mut App, paths: Vec<PathBuf>, since: std::time::Instant) {
+    let t = app.tab_mut();
+    if matches!(t.loc, Loc::Search { .. }) && since.elapsed() < crate::shell::SOON {
+        t.find.expected = Some((paths, t.sel.rev()));
+    }
+}
+
 /// `from` was renamed in place in a search tab. A reply already on its way, or a rerun due now,
 /// would still have the old name (the index sees the rename 50-100 ms later): drop it and query
 /// again later. A walk goes on; what it has already found follows here.
@@ -703,9 +718,11 @@ pub fn typed(app: &mut App, text: &str) {
         return;
     }
     if let Loc::Search { scope, .. } = &t.loc {
-        let scope = scope.clone();
-        app.tab_mut().loc = Loc::Search { text: text.to_string(), scope: contents_scope(app, text, scope) };
+        let whole = scope.is_none() || t.find.narrowed;
+        let scope = contents_scope(app, text, scope.clone().filter(|_| !whole));
         let t = app.tab_mut();
+        t.find.narrowed = whole && scope.is_some();
+        t.loc = Loc::Search { text: text.to_string(), scope };
         (t.scroll, t.back, t.find.listed) = (0.0, None, false);
         run(app);
     } else {
@@ -718,6 +735,7 @@ pub fn typed(app: &mut App, text: &str) {
 
 /// From a place into a search of it: Back returns to the place, however much was typed.
 fn begin(app: &mut App, from: Loc, text: String, scope: Option<PathBuf>) {
+    let whole = scope.is_none();
     let scope = scope.or_else(|| from.folder().filter(|_| !parse_query(&text).content().is_empty()).map(Path::to_path_buf));
     let t = app.tab_mut();
     let was = crate::app::Step::of(t);
@@ -725,7 +743,7 @@ fn begin(app: &mut App, from: Loc, text: String, scope: Option<PathBuf>) {
     // The place's rows stay until the first results: they must still know where they are.
     t.full_paths();
     t.back = None;
-    t.find = Find { from: Some(from), ..Default::default() };
+    t.find = Find { from: Some(from), narrowed: whole && scope.is_some(), ..Default::default() };
     t.loc = Loc::Search { text, scope };
     crate::viewstore::enter(t, false);
     t.groups.clear();
@@ -860,7 +878,9 @@ pub fn pick_pill(app: &mut App, k: usize) {
         }
         Pill::Contents => {
             let folder = scope_folder(app.tab());
+            let whole = app.tab().find.narrowed || matches!(app.tab().loc, Loc::Search { scope: None, .. });
             set_scope(app, crate::filters::to_contents(&text), folder);
+            app.tab_mut().find.narrowed = whole;
         }
         Pill::Computer | Pill::Here => {
             let here = pill == Pill::Here;
@@ -898,6 +918,7 @@ fn set_scope(app: &mut App, text: String, scope: Option<PathBuf>) {
     let t = app.tab_mut();
     if matches!(t.loc, Loc::Search { .. }) {
         t.loc = Loc::Search { text, scope };
+        t.find.narrowed = false;
         t.scroll = 0.0;
         app.reload(None);
     } else {
@@ -1064,6 +1085,9 @@ pub fn run(app: &mut App) {
     app.tab_mut().find.running = None;
     app.tab_mut().find.elsewhere.keep_for(&loc, hidden);
     if app.offscreen {
+        if cfg!(debug_assertions) && scope.is_none() && std::env::var_os("FM_FAKE_UNINDEXED").is_some() {
+            app.tab_mut().find.elsewhere.set_missing(elsewhere::missing(None, hidden));
+        }
         run_listing(app, &text, scope.as_deref());
         return;
     }
@@ -1258,16 +1282,34 @@ pub fn returned(app: &mut App, due: bool) {
     }
 }
 
-/// "2 000 z 48 312" when more matches than the list holds.
+/// The index has more matches than the list holds.
+fn beyond(t: &Tab) -> bool {
+    matches!(t.loc, Loc::Search { .. }) && t.find.rest > 0 && !keeps(t)
+}
+
+/// How much was found when the list holds only a part of it: "48 312", or "více" where a walk stopped at its limit.
 pub fn cut(t: &Tab) -> Option<String> {
-    let n = t.entries.len();
-    (matches!(t.loc, Loc::Search { .. }) && t.find.rest > 0 && !keeps(t)).then(|| format!("{} z {}", thousands(n), thousands(n + t.find.rest)))
+    let stopped = || matches!(t.loc, Loc::Search { .. }) && t.find.runs().filter_map(|r| r.walk.as_ref()).any(|w| w.progress.cut);
+    if beyond(t) { Some(thousands(t.entries.len() + t.find.rest)) } else { stopped().then(|| "více".into()) }
+}
+
+/// Asked by what is done with the selected files. All of a list that is only a part is selected: the rest stays out of
+/// it, and the user knows. True: he does not go on.
+pub fn declines_part(app: &mut App) -> bool {
+    let (n, t) = (app.tab().entries.len(), app.tab());
+    let Some(of) = cut(t).filter(|_| t.sel.count() == n) else { return false };
+    let ask = format!("Vybráno je {} z {of} nalezených položek. Ostatní v seznamu nejsou a nic se s nimi nestane.\n\nPokračovat s vybranými?", thousands(n));
+    if app.offscreen {
+        app.fail(&ask);
+        return true;
+    }
+    !crate::win::confirm(app, &ask)
 }
 
 /// A column header was clicked: sort the results in place, or pick the first ones anew when
 /// there are more than the list holds.
 pub fn resort(app: &mut App) {
-    if cut(app.tab()).is_some() {
+    if beyond(app.tab()) {
         run(app);
         return;
     }
@@ -1289,7 +1331,7 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     if !t.by_rank {
         fsys::sort(&mut entries, t.sort, t.asc, folders_first);
     }
-    let keep: HashSet<PathBuf> = t
+    let mut keep: HashSet<PathBuf> = t
         .sel
         .indices()
         .into_iter()
@@ -1297,7 +1339,16 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
         .collect();
     let listed = std::mem::replace(&mut t.find.listed, true);
     let was = t.sel.focus.filter(|_| listed);
-    let focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.full.clone());
+    let mut focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.full.clone());
+    let waits = t.find.expected.take().filter(|x| x.1 == t.sel.rev());
+    let (there, waits) = match waits {
+        Some((v, _)) if entries.iter().any(|e| e.full.as_ref().is_some_and(|p| v.contains(p))) => (v, None),
+        w => (Vec::new(), w),
+    };
+    if let Some(p) = there.iter().find(|p| entries.iter().any(|e| e.full.as_ref() == Some(p))) {
+        (focus, t.reveal_on_load) = (Some(p.clone()), true);
+        keep = there.into_iter().collect();
+    }
     t.entries = entries;
     crate::groups::apply(t, folders_first);
     t.icon_idx = vec![i32::MIN; t.entries.len()];
@@ -1319,6 +1370,7 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     app.clamp_scroll();
     app.stay_near(was);
     let t = app.tab_mut();
+    t.find.expected = waits.map(|w| (w.0, t.sel.rev()));
     if t.sel.focus.is_some() || t.scroll != 0.0 {
         // The user is somewhere in these results already.
         t.back = None;
@@ -1777,7 +1829,152 @@ mod tests {
         let mut t = Tab::new(Loc::Search { text: "a".into(), scope: None }, View::List);
         t.entries = vec![Entry { name: "a".into(), is_dir: false, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None }; LIMIT];
         assert_eq!(cut(&t), None);
-        t.find.rest = 46_312;
-        assert_eq!(cut(&t).unwrap(), "2\u{a0}000 z 48\u{a0}312");
+        t.find.rest = 38_312;
+        assert_eq!(cut(&t).unwrap(), "48\u{a0}312");
+        // Every answer of the index hides protected files: that does not make the list whole.
+        t.entries.pop();
+        assert!(cut(&t).is_some());
+        t.find.running = Some(Running { token: CancelToken::new(), generation: 1, walk: Some(Walk { progress: Progress { cut: true, done: true, ..Default::default() }, ..Default::default() }) });
+        assert_eq!(cut(&t).unwrap(), "více");
+    }
+
+    /// All of a list that is a part of what was found: nothing is done with it as if it were everything.
+    #[test]
+    fn what_is_done_with_a_cut_list_asks_first() {
+        let (mut app, d) = crate::panes::tests::real("find-part");
+        let search = |app: &mut App, rest: usize| {
+            let t = app.tab_mut();
+            t.loc = Loc::Search { text: "txt".into(), scope: None };
+            t.find.running = Some(Running { token: CancelToken::new(), generation: u64::MAX, walk: None });
+            let hits: Vec<_> = ["a1.txt", "a2.txt"].iter().map(|n| fm_index::win::service::Hit { path: d.join("a").join(n).to_string_lossy().into_owned(), name: n.to_string(), is_dir: false, size: 1, mtime: 1, attrs: 0x20 }).collect();
+            let found = Found { total: hits.len() + rest, hits, covered: true };
+            take(app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default(), Vec::new()) }));
+        };
+        search(&mut app, 600);
+        app.tab_mut().sel.select_all();
+        assert!(crate::paint::status_text(&app, app.cur).starts_with("Vybráno 2 z 602"));
+        let doors: [(&str, fn(&mut App)); 6] = [
+            ("delete", |a| crate::shell::delete(a, true)),
+            ("rename", crate::win::begin_rename),
+            ("copy", |a| crate::shell::verb_on_selection(a, "copy")),
+            ("pack", crate::archive::pack),
+            ("beside", |a| crate::panes::send(a, false)),
+            ("shelf", crate::shelf::add_selection),
+        ];
+        for (name, door) in doors {
+            app.status_note = None;
+            door(&mut app);
+            assert!(app.status_note.as_ref().is_some_and(|n| n.text.starts_with("Vybráno je 2 z 602 nalezených")), "{name}: {:?}", app.status_note.as_ref().map(|n| &n.text));
+        }
+        assert!(d.join(r"a\a1.txt").exists() && app.batch.is_none());
+        // A part the user picked himself, and a list with everything in it.
+        app.tab_mut().sel.select_only(0);
+        assert!(!declines_part(&mut app));
+        search(&mut app, 0);
+        app.tab_mut().sel.select_all();
+        assert!(!declines_part(&mut app) && crate::paint::status_text(&app, app.cur).starts_with("Vybráno 2 z 2"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Contents are looked for in a folder only; that does not take the whole computer from the next name.
+    #[test]
+    fn the_whole_computer_comes_back_after_contents() {
+        let (mut app, d) = crate::panes::tests::real("find-scope");
+        let scope = |app: &App| if let Loc::Search { scope, .. } = &app.tab().loc { scope.clone() } else { panic!() };
+        // (Outside the index a search begins in the folder.)
+        typed(&mut app, "faktura");
+        let whole = pills(&app).iter().position(|p| p.0 == Pill::Computer).unwrap();
+        pick_pill(&mut app, whole);
+        assert_eq!(scope(&app), None);
+        for text in ["obsah:zluty", "obsah:zlutý kůň"] {
+            typed(&mut app, text);
+            assert_eq!(scope(&app), Some(d.join("a")));
+        }
+        typed(&mut app, "faktura");
+        assert_eq!(scope(&app), None);
+        // The folder picked by hand meanwhile stays.
+        typed(&mut app, "obsah:zluty");
+        let here = pills(&app).iter().position(|p| p.0 == Pill::Here).unwrap();
+        pick_pill(&mut app, here);
+        typed(&mut app, "faktura");
+        assert_eq!(scope(&app), Some(d.join("a")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What undo brought back is selected once the search lists it, unless the user is elsewhere by then.
+    #[test]
+    fn what_came_back_is_selected_in_the_results() {
+        let (mut app, d) = crate::panes::tests::real("find-back");
+        let answer = |app: &mut App, names: &[&str]| {
+            app.tab_mut().find.running = Some(Running { token: CancelToken::new(), generation: u64::MAX, walk: None });
+            let hits: Vec<_> = names.iter().map(|n| fm_index::win::service::Hit { path: d.join("a").join(n).to_string_lossy().into_owned(), name: n.to_string(), is_dir: false, size: 1, mtime: 1, attrs: 0x20 }).collect();
+            let found = Found { total: hits.len(), hits, covered: true };
+            take(app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default(), Vec::new()) }));
+        };
+        let picked = |app: &App| app.tab().selected_paths().iter().map(|p| crate::shell::ops::name(p)).collect::<Vec<_>>();
+        let undone = |app: &mut App| crate::undo::select_back(Some(app), &Report::of(&[Fact::Moved(d.join(r"a\x.txt"), d.join(r"a\a1.txt"))]), std::time::Instant::now());
+        for elsewhere in [false, true] {
+            app.tab_mut().loc = Loc::Search { text: "a".into(), scope: None };
+            answer(&mut app, &["a2.txt", "x.txt"]);
+            app.tab_mut().sel.select_only(1);
+            undone(&mut app);
+            // The index has yet to hear of it.
+            answer(&mut app, &["a2.txt"]);
+            assert!(picked(&app).is_empty());
+            if elsewhere {
+                app.tab_mut().sel.select_only(0);
+            }
+            answer(&mut app, &["a1.txt", "a2.txt"]);
+            assert_eq!((picked(&app), app.tab().focused_name().unwrap()), if elsewhere { (vec!["a2.txt".to_string()], "a2.txt".to_string()) } else { (vec!["a1.txt".into()], "a1.txt".into()) });
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_many_hits_take() {
+        let (mut app, d) = crate::panes::tests::real("find-many");
+        crate::panes::toggle(&mut app);
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let g = crate::gfx::Gfx::new().unwrap();
+        let memory = || unsafe {
+            let mut m = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS::default();
+            _ = windows::Win32::System::ProcessStatus::K32GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m, size_of_val(&m) as u32);
+            m.PagefileUsage >> 20
+        };
+        for by_rank in [true, false] {
+            for n in [2_000, 10_000, 50_000, 100_000] {
+                app.tab_mut().loc = Loc::Search { text: "x".into(), scope: None };
+                app.tab_mut().by_rank = by_rank;
+                let hits = |g: usize| (0..n).map(|i| fm_index::win::service::Hit { path: format!(r"C:\Users\nekdo\Dokumenty\slozka {}\faktura-{:06}-{g}.pdf", i % 97, i * 7919 % 100_003), name: format!("faktura-{:06}-{g}.pdf", i * 7919 % 100_003), is_dir: false, size: i as u64, mtime: i as i64, attrs: 0x20 }).collect();
+                let mut ms = Vec::new();
+                for (g, all) in [(0, false), (0, false), (1, false), (1, true), (1, true)] {
+                    app.tab_mut().find.running = Some(Running { token: CancelToken::new(), generation: u64::MAX, walk: None });
+                    if all {
+                        app.tab_mut().sel.select_all();
+                    }
+                    let found = Found { hits: hits(g), total: n, covered: true };
+                    let t = std::time::Instant::now();
+                    take(&mut app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default(), Vec::new()) }));
+                    ms.push(t.elapsed().as_micros() as f64 / 1000.0);
+                }
+                let t = std::time::Instant::now();
+                let line = crate::paint::status_text(&app, app.cur);
+                let status = t.elapsed();
+                app.tab_mut().sel.clear();
+                let mut paint = || {
+                    let mut took = std::time::Duration::ZERO;
+                    g.render_png(&d.join("x.png"), 1100.0, 700.0, 1.0, |c| {
+                        let t = std::time::Instant::now();
+                        crate::paint::paint(&mut app, c);
+                        took = t.elapsed();
+                    }).unwrap();
+                    took
+                };
+                println!("first paint {:.1?}, next {:.1?}", paint(), paint());
+                println!("rank {by_rank} {n}: take {ms:.1?} ms, status all {:.1} ms ({line}), memory {} MB", status.as_micros() as f64 / 1000.0, memory());
+            }
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

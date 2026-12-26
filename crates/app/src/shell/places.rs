@@ -285,7 +285,7 @@ fn forget_in(dir: &Path, paths: &[PathBuf]) -> usize {
 }
 
 /// "Vymazat historii": Windows' own list of recent files, for every program.
-fn clear_recent(app: &mut App) {
+pub fn clear_recent(app: &mut App) {
     if !crate::win::confirm(app, "Vymazat historii nedávných souborů? Zmizí i z nabídky Start a z Průzkumníka. Samotné soubory zůstanou.") {
         return;
     }

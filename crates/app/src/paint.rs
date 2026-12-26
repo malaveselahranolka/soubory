@@ -1267,10 +1267,10 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             "Prohledávám…".into(),
             "Co se najde, ukáže se hned.".into(),
         ),
-        (None, Loc::Search { .. }) if crate::search::elsewhere::hint(app).is_some() => (
+        (None, Loc::Search { .. }) if crate::search::elsewhere::hint(tab).is_some() => (
             g::SEARCH,
             "Zatím nic nenalezeno".into(),
-            crate::search::elsewhere::hint(app).unwrap_or_default(),
+            crate::search::elsewhere::hint(tab).unwrap_or_default(),
         ),
         (None, Loc::Search { scope: None, .. }) if crate::search::indexing().is_some() => (
             g::SEARCH,
@@ -1914,17 +1914,15 @@ pub fn status_text(app: &App, k: usize) -> String {
         2..=4 => format!("{n} položky"),
         _ => format!("{n} položek"),
     };
+    let of = crate::search::cut(tab);
     let base = if sel > 0 {
         let bytes = picked_size(app, k);
-        if bytes > 0 {
-            format!("Vybráno {sel} z {n}, {}", fsys::format_size(bytes))
-        } else {
-            format!("Vybráno {sel} z {n}")
-        }
+        let picked = of.map_or_else(|| format!("Vybráno {sel} z {n}"), |of| format!("Vybráno {} z {of}", crate::search::thousands(sel)));
+        if bytes > 0 { format!("{picked}, {}", fsys::format_size(bytes)) } else { picked }
     } else {
         match tab.loc {
             Loc::Usage { .. } if tab.find.filter.is_empty() => crate::usage::status_line(tab),
-            _ => crate::search::cut(tab).map_or_else(|| items(n), |s| format!("{s} položek")) + if k == app.cur && crate::search::elsewhere::folded(app) == Some(crate::search::elsewhere::READ) { ", ne odevšad" } else { "" },
+            _ => of.map_or_else(|| items(n), |of| format!("{} z {of} položek", crate::search::thousands(n))) + if k == app.cur && crate::search::elsewhere::folded(app) == Some(crate::search::elsewhere::READ) { ", ne odevšad" } else { "" },
         }
     };
     match tab.loc.folder().and_then(crate::facts::free_in) {

@@ -204,7 +204,7 @@ fn put(app: &mut App, i: usize, card: Vec<Tab>) {
     app.after_tab_switch();
 }
 
-fn duplicate(app: &mut App, i: usize) {
+pub fn duplicate(app: &mut App, i: usize) {
     let c = panes::card(&app.tabs, i);
     let new = app.tabs[c.clone()].iter().map(copy).collect();
     put(app, c.end, new);

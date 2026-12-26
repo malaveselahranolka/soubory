@@ -20,6 +20,9 @@ pub fn share(app: &mut App) {
     if !can(app) {
         return app.fail("Sdílet lze jen soubory.");
     }
+    if crate::search::declines_part(app) {
+        return;
+    }
     let paths = app.tab().selected_paths();
     crate::bg::run(
         app,

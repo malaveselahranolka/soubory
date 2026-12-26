@@ -1706,7 +1706,7 @@ impl App {
     pub fn refuses(&mut self) -> bool {
         let why = self.tab().loc.refusal();
         why.into_iter().for_each(|s| self.fail(s));
-        why.is_some()
+        why.is_some() || crate::search::declines_part(self)
     }
 
     /// What the user still has to read.

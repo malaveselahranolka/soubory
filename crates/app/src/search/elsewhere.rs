@@ -152,15 +152,13 @@ pub fn left_out(t: &Tab) -> Option<String> {
 }
 
 /// The same for an empty list, but not of a drive that is only being indexed: its files come by themselves.
-pub fn hint(app: &App) -> Option<String> {
-    let t = app.tab();
+pub fn hint(t: &Tab) -> Option<String> {
     let waits = indexing().is_some() && of(t)?.offer.iter().all(|p| !matches!(p, Place::Drive(_, false)));
-    let how = if folded(app).is_some() { "příkazem v nabídce ⋯" } else { "tlačítkem nahoře" };
-    left_out(t).filter(|_| !waits).map(|s| format!("{s}.\nTaké je prohledáte {how}."))
+    left_out(t).filter(|_| !waits).map(|s| format!("{s}.\nPřidá to příkaz {READ}."))
 }
 
 /// What the bar says of it: how far the reading is, what is left out, and in the end how it went.
-pub(super) fn status(t: &Tab) -> Option<String> {
+pub fn status(t: &Tab) -> Option<String> {
     let e = of(t)?;
     let mut sum = Progress { done: true, ..Default::default() };
     let mut mute = Vec::new();
@@ -348,7 +346,7 @@ mod tests {
         // Nothing found: never without a word of what was not searched.
         index_says(&mut app, &[], &missing);
         assert_eq!(status(app.tab()).unwrap(), "Neprohledáno: usb, card, obsah složek node_modules");
-        assert!(hint(&app).unwrap().starts_with("Neprohledáno: usb, card, obsah složek node_modules.\n"));
+        assert!(hint(app.tab()).unwrap().starts_with("Neprohledáno: usb, card, obsah složek node_modules.\n"));
         assert_eq!(pills(&app).last().unwrap().1, READ);
         index_says(&mut app, &[d.join(r"c\faktura.txt")], &missing);
         app.tab_mut().sel.select_only(0);

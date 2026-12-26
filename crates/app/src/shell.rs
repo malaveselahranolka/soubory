@@ -462,6 +462,14 @@ fn show_properties(hwnd: HWND, p: &Path) {
     });
 }
 
+/// „Vytvořit zástupce“ of the selection, beside it.
+pub fn make_shortcut(app: &mut App) {
+    let paths = app.tab().selected_paths();
+    if !paths.is_empty() && !own_verb(app, "link", &paths) {
+        app.fail("Tady nelze vytvořit zástupce.");
+    }
+}
+
 /// The menu's own commands that fm does itself, so that they are undoable and take items from
 /// any folder. False: the shell's.
 fn own_verb(app: &mut App, verb: &str, paths: &[PathBuf]) -> bool {

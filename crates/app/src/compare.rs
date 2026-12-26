@@ -439,7 +439,7 @@ pub fn at(root: &Path, rel: &Path) -> PathBuf {
 }
 
 /// The name of `p` as the disk has it: a path finds its item with other capitals too.
-fn real_name(p: &Path) -> Option<String> {
+pub fn real_name(p: &Path) -> Option<String> {
     use windows::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
     let mut d = WIN32_FIND_DATAW::default();
     unsafe {

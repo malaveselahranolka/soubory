@@ -1198,6 +1198,21 @@ fn door_duplicate_and_new_folder() {
     }
 }
 
+/// In results every copy lies beside its own original, in one step for undo.
+#[test]
+fn duplicate_in_results_goes_beside_each_original() {
+    let (mut b, _) = doors_bench("dup-found");
+    b.shown_in(Loc::Shelf);
+    b.app.tab_mut().loc = Loc::Search { text: "x".into(), scope: None };
+    b.pick(&["a.txt", "b.jpg"]);
+    duplicate(&mut b.app);
+    assert!(b.p("one/a - kopie.txt").exists() && b.p("two/b - kopie.jpg").exists(), "{:?} {}", b.tree(), b.note());
+    b.shown_in(Loc::Shelf);
+    b.pick(&["a.txt"]);
+    duplicate(&mut b.app);
+    assert_eq!(b.note(), "Tady nelze duplikovat.");
+}
+
 #[test]
 fn door_delete() {
     refused("door-delete", |app| {
