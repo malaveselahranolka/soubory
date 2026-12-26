@@ -2247,7 +2247,8 @@ mod tests {
         });
         display_name(&last);
         until("not read", &|| known(&last));
-        assert!(known(&stuck) && !missing(&stuck));
+        until("not given up either", &|| known(&stuck));
+        assert!(!missing(&stuck));
         told_of(&stuck, b);
         std::fs::remove_dir_all(&root).unwrap();
     }
