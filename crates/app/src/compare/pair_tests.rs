@@ -275,6 +275,56 @@ fn an_ejected_drive_stops_the_walk() {
     assert_eq!(text(&app), "Zastaveno, F5 porovná znovu");
 }
 
+/// Another program deleted one of the two: no drive is to blame, and there is nothing to copy to or from.
+#[test]
+fn a_folder_that_is_gone_is_said_and_the_buttons_rest() {
+    let t = two("gone");
+    let mut app = window(&t);
+    toggle(&mut app);
+    assert!(labels(&app)[0].1);
+    let aside = t.0.join("jinde");
+    std::fs::rename(t.root(RIGHT), &aside).unwrap();
+    // The list of that pane follows by itself, and the comparison with it.
+    panes::with_pane(&mut app, 1, |a| a.reload(None));
+    paint(&mut app);
+    let gone = "Složka vpravo neexistuje nebo byla přesunuta.";
+    assert_eq!((text(&app).as_str(), &labels(&app)[0]), (gone, &("Kopírovat doprava".to_string(), false)));
+    panes::with_pane(&mut app, 1, |a| assert_eq!((text(a).as_str(), labels(a)[0].1), (gone, false)));
+    assert!(rows(&app, 0).iter().all(|r| r.1 == "…"));
+    // F5 and a comparison begun anew say the same.
+    app.ask_again();
+    paint(&mut app);
+    assert_eq!(text(&app), gone);
+    toggle(&mut app);
+    toggle(&mut app);
+    paint(&mut app);
+    assert_eq!(text(&app), gone);
+    // It is back: so is the comparison.
+    std::fs::rename(&aside, t.root(RIGHT)).unwrap();
+    panes::with_pane(&mut app, 1, |a| a.reload(None));
+    paint(&mut app);
+    assert_eq!((text(&app).as_str(), &labels(&app)[0]), ("Jen tady 2, novější 1", &("Kopírovat doprava (3)".to_string(), true)));
+}
+
+/// The same below the two: the marks follow once, and not again and again while its pane says so.
+#[test]
+fn a_folder_inside_that_is_gone_is_compared_once_more() {
+    let t = two("gone-inside");
+    let mut app = window(&t);
+    toggle(&mut app);
+    app.go(Loc::Folder(t.root(LEFT).join("spolu")));
+    paint(&mut app);
+    assert_eq!(places(&t, &app), ["spolu", "spolu"]);
+    std::fs::remove_dir_all(t.root(RIGHT).join("spolu")).unwrap();
+    panes::with_pane(&mut app, 1, |a| a.reload(None));
+    assert!(app.tabs[1].error.is_some());
+    paint(&mut app);
+    assert_eq!(rows(&app, 0), [row("uvnitr", "+ jen tady"), row("navic.txt", "+ jen tady")]);
+    let walk = app.compare.as_ref().unwrap().walk.found.clone();
+    paint(&mut app);
+    assert!(Arc::ptr_eq(&walk, &app.compare.as_ref().unwrap().walk.found));
+}
+
 /// The folder may be a link to the drive.
 #[test]
 fn a_walk_behind_a_link_stops_with_its_drive() {

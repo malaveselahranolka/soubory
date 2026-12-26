@@ -189,8 +189,9 @@ fn converted_pictures_lie_beside_and_replace_nothing() {
     assert_eq!(run(&mut b, &["a.jpg"], C_TO_PNG), "„a.jpg“ se nepodařilo přečíst.");
     b.w("c.txt", "text");
     std::fs::create_dir(b.p("d.png")).unwrap();
-    for names in [&["c.txt"][..], &["a.bmp", "c.txt"], &["d.png"], &[]] {
-        assert_eq!(run(&mut b, names, C_TURN_RIGHT), "Nejdřív vyberte obrázky.", "{names:?}");
+    let (none, mixed) = ("Nejdřív vyberte obrázky.", "Vybrané jsou i jiné položky než obrázky.");
+    for (names, says) in [(&["c.txt"][..], none), (&["a.bmp", "c.txt"], mixed), (&["d.png"], none), (&[], none)] {
+        assert_eq!(run(&mut b, names, C_TURN_RIGHT), says, "{names:?}");
     }
     // Two from one name.
     b.put("a.gif", &file(&GUID_ContainerFormatGif, GUID_WICPixelFormat8bppIndexed, (10, 10), &[&[7; 100]], &[]));

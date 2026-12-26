@@ -56,6 +56,7 @@ const COLOURED: usize = 1 << 20;
 /// A larger one is not taken for Markdown.
 const MARKDOWN: usize = 512 << 10;
 const HANDLER_KEY: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
+const THUMBNAIL_KEY: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
 /// How long a handler may take to show a file, and then to answer when it is asked.
 const HANDLER_LIMIT: Duration = Duration::from_secs(5);
 const PING_EVERY: u32 = 2000;
@@ -131,6 +132,8 @@ pub enum What {
     Back(HashMap<String, bool>),
     /// It has turned these pictures.
     Changed(HashSet<PathBuf>),
+    /// A copy or a move is over.
+    Over,
     /// „Prostý text“ was switched.
     Plain,
     /// The user has set how loud it plays.
@@ -209,6 +212,9 @@ pub const BUSY: &str = "Se souborem se právě pracuje.";
 pub const GONE: &str = "Soubor tu už není.";
 pub const EMPTY: &str = "Soubor je prázdný.";
 pub const NO_DRIVE: &str = "Jednotka neodpovídá, náhled teď nelze zobrazit.";
+/// Until [`written`].
+const COPIED: &str = "Soubor se právě ";
+const NO_TEXT: &str = "Soubor nelze přečíst jako text. Může být poškozený.";
 const BAD_PICTURE: &str = "Obrázek nelze zobrazit. Může být poškozený.";
 /// It changes faster than it can be opened.
 pub const WRITTEN: &str = "Soubor se právě zapisuje.";
@@ -217,7 +223,7 @@ pub const FAILED: &str = "Náhled nelze zobrazit. Soubor můžete otevřít v je
 
 /// A way to show what is in a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Way {
+pub enum Way {
     /// Not one yet: the file is a link, and it is asked first where that leads.
     Link,
     Folder,
@@ -232,6 +238,8 @@ enum Way {
     Office,
     /// Windows' text filter, for the old Office formats.
     Filter,
+    /// An SVG file, when all that is in it can be drawn.
+    Drawing,
 }
 
 /// How a file can be shown, by its type and size alone; the best way comes first.
@@ -254,6 +262,7 @@ fn ways(e: &Entry) -> Vec<Way> {
         // An installed handler shows the real layout, fm's own reading is simplified.
         "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" | "odt" | "ods" | "odp" => vec![Way::Handler, Way::Office],
         "doc" | "dot" | "xls" | "ppt" | "pps" | "rtf" => vec![Way::Handler, Way::Filter],
+        "svg" => vec![Way::Handler, Way::Drawing, Way::Text],
         _ => vec![Way::Handler],
     }
 }
@@ -284,16 +293,18 @@ pub fn is_image(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "jfif" | "png" | "gif" | "bmp" | "dib" | "tif" | "tiff" | "ico" | "webp" | "heic" | "heif" | "avif" | "jxr" | "wdp" | "dds")
 }
 
-/// The type's preview handler, from the registry once per type.
-fn handler_for(ext: &str) -> Option<GUID> {
-    thread_local! {
-        static KNOWN: RefCell<HashMap<String, Option<GUID>>> = RefCell::default();
-    }
+thread_local! {
+    static KNOWN: RefCell<HashMap<(String, &'static str), Option<GUID>>> = RefCell::default();
+}
+
+/// What the type has under `key`: its preview handler, or who makes its thumbnails. From the registry
+/// once per type.
+fn handler_for(ext: &str, key: &'static str) -> Option<GUID> {
     KNOWN.with(|k| {
-        *k.borrow_mut().entry(ext.to_string()).or_insert_with(|| unsafe {
+        *k.borrow_mut().entry((ext.to_string(), key)).or_insert_with(|| unsafe {
             let mut buf = [0u16; 64];
             let mut len = buf.len() as u32;
-            let (e, key) = (wide(&format!(".{ext}")), wide(HANDLER_KEY));
+            let (e, key) = (wide(&format!(".{ext}")), wide(key));
             AssocQueryStringW(ASSOCF_INIT_DEFAULTTOSTAR, ASSOCSTR_SHELLEXTENSION, PCWSTR(e.as_ptr()), PCWSTR(key.as_ptr()), Some(PWSTR(buf.as_mut_ptr())), &mut len).ok().ok()?;
             CLSIDFromString(PCWSTR(buf.as_ptr())).ok()
         })
@@ -576,13 +587,19 @@ impl Preview {
         if m.content.failed().is_some() && fsys::hung(&self.path) {
             m = cannot(NO_DRIVE);
         }
+        // Half a file is neither damaged nor in the hands of another program. (Nor does it ask for a password.)
+        let half = matches!(&m.content, Content::Cannot(why) if ![crate::docread::LOCKED, crate::listing::NAMES].contains(&why.as_str()));
+        let written = if half { crate::progress::writes(&self.path) } else { None };
+        if let Some(does) = written {
+            m = cannot(format!("{COPIED}{does}, náhled bude k dispozici potom."));
+        }
         if !m.note.is_empty() {
             self.note = m.note;
         }
         (self.bmp, self.rereads) = (None, false);
         let failed = m.content.failed();
         if let Some(n) = failed {
-            let last = matches!(&m.content, Content::Cannot(why) if [BUSY, GONE, NO_DRIVE, crate::links::SERVER].contains(&why.as_str()));
+            let last = written.is_some() || matches!(&m.content, Content::Cannot(why) if [BUSY, GONE, NO_DRIVE, crate::links::SERVER].contains(&why.as_str()));
             if last {
                 self.left.clear();
             }
@@ -627,6 +644,8 @@ impl Preview {
                 first.and_then(Step::made).unwrap_or(Content::Loading.into())
             }
             Way::Handler => self.ask_handler(&job, offscreen).into(),
+            // Its thumbnail says more than its source.
+            Way::Text if job.entry.ext().eq_ignore_ascii_case("svg") && handler_for("svg", THUMBNAIL_KEY).is_some() => Content::Icon.into(),
             // Offscreen renders show the final state.
             _ if offscreen => read(&job),
             _ => {
@@ -642,7 +661,7 @@ impl Preview {
             return Content::Stuck;
         }
         // A foreign window cannot be part of a PNG.
-        let Some(clsid) = handler_for(&ext).filter(|_| !offscreen) else { return Content::Icon };
+        let Some(clsid) = handler_for(&ext, HANDLER_KEY).filter(|_| !offscreen) else { return Content::Icon };
         let composed = self.composed;
         let h = self.host.get_or_insert_with(|| Host::new(composed));
         let stop = Arc::new(AtomicBool::new(false));
@@ -667,7 +686,7 @@ impl Preview {
             What::Made(m) => return self.made(m),
             What::Page(a) => self.pages.as_mut().map(|p| p.accept(a)),
             What::Player(e) => self.player.as_mut().map(|p| p.accept(e)),
-            What::Gone(_) | What::Back(_) | What::Changed(_) | What::Plain | What::Loudness => None,
+            What::Gone(_) | What::Back(_) | What::Changed(_) | What::Over | What::Plain | What::Loudness => None,
         };
         if matches!(step, Some(Step::Last(_))) {
             self.left.clear();
@@ -720,11 +739,17 @@ impl Preview {
             if there {
                 self.start();
             } else {
-                self.content = Content::Cannot(GONE.into());
-                self.missing = Some(hold::missing(&self.path));
+                self.lost();
             }
         }
         was
+    }
+
+    /// There is no such file any more.
+    pub fn lost(&mut self) {
+        self.reset();
+        self.content = Content::Cannot(GONE.into());
+        self.missing = Some(hold::missing(&self.path));
     }
 
     /// The file is another one now, whatever its row says. A picture stays until the new one is there.
@@ -1277,13 +1302,13 @@ pub struct Job {
     pub path: PathBuf,
     pub entry: Entry,
     /// Largest side of a decoded picture; 0 in the pane.
-    max_px: u32,
+    pub max_px: u32,
     /// The user has hidden items shown.
     pub hidden: bool,
     /// The preview's newest generation.
     newest: Arc<AtomicU64>,
     pub docs: Arc<crate::docread::Desk>,
-    way: Way,
+    pub way: Way,
 }
 
 impl Job {
@@ -1353,6 +1378,11 @@ pub fn changed(paths: &HashSet<&Path>) {
     }
 }
 
+/// A copy or a move is over: what waited for it is whole now.
+pub fn written() {
+    send(Arrived { id: 0, generation: 0, what: What::Over });
+}
+
 fn read(j: &Job) -> Made {
     safely(|| read_one(j))
 }
@@ -1383,6 +1413,7 @@ fn read_one(j: &Job) -> Made {
         Way::Folder => crate::listing::folder(j),
         Way::Archive => crate::listing::archive(j),
         Way::Office | Way::Filter => crate::docread::read(j),
+        Way::Drawing => crate::docread::drawing(j),
         Way::Text => read_text(j),
         Way::Picture => match std::fs::File::open(&j.path) {
             Err(e) => unread(&e),
@@ -1436,6 +1467,7 @@ pub fn arrived(l: LPARAM) {
     let a = *unsafe { Box::from_raw(l.0 as *mut Arrived) };
     match &a.what {
         What::Gone(_) | What::Back(_) | What::Changed(_) => return each(|p| p.hears(&a.what)),
+        What::Over => return each(|p| p.why().is_some_and(|w| w.starts_with(COPIED)) && p.anew()),
         What::Plain => return each(Preview::reread),
         What::Loudness => return crate::player::save_loudness(),
         _ => {}
@@ -1510,6 +1542,8 @@ fn read_text(j: &Job) -> Made {
             }
             Content::Flow(doc).into()
         }
+        // („ts“ may be a video, and that comes next.)
+        Ok(None) if is_text(&j.entry.ext().to_ascii_lowercase()) && !j.entry.ext().eq_ignore_ascii_case("ts") => cannot(NO_TEXT),
         Ok(None) => Content::Icon.into(),
         Err(e) => unread(&e),
     }
@@ -1734,7 +1768,8 @@ pub(crate) mod tests {
             (&[Pdf, Handler], "a.pdf"),
             (&[Handler, Office], "a.docx a.docm a.dotx a.xlsx a.xlsm a.pptx a.pptm a.ppsx a.odt a.ods a.odp"),
             (&[Handler, Filter], "a.doc a.dot a.xls a.ppt a.pps a.rtf"),
-            (&[Handler], "a.exe a.msg a.svg a.m3u a.m3u8 a.pls a.mid a.midi a.iso"),
+            (&[Handler, Drawing, Text], "a.svg A.SVG"),
+            (&[Handler], "a.exe a.msg a.m3u a.m3u8 a.pls a.mid a.midi a.iso"),
             (&[], "Makefile .gitignore"),
         ];
         for (want, names) in table {
@@ -2022,11 +2057,14 @@ pub(crate) mod tests {
         assert_eq!(why("zamcen.txt", 4).0.unwrap(), "Soubor nelze přečíst: používá ho jiný program.");
         drop(held);
         assert_eq!(why("zamcen.txt", 4), (None, "text".into()));
-        // A binary file with the name of a text has no reason, there is just no preview; the other
-        // kind of file with this ending is a video.
+        // The type can be shown, only not what is in this file; the other kind of file with this ending
+        // is a video. Without an ending nobody has said that it is a text.
         std::fs::write(d.join("data.log"), [0x47, 0, 0, 1]).unwrap();
+        std::fs::write(d.join("popis.md"), [0x47, 0, 0, 1]).unwrap();
         std::fs::write(d.join("film.ts"), [0x47, 0, 0, 1]).unwrap();
-        assert_eq!((why("data.log", 4), why("film.ts", 4)), ((None, "icon".into()), (None, "media".into())));
+        std::fs::write(d.join("data"), [0x47, 0, 0, 1]).unwrap();
+        assert_eq!((why("data.log", 4).0.as_deref(), why("popis.md", 4).0.as_deref()), (Some(NO_TEXT), Some(NO_TEXT)));
+        assert_eq!((why("data", 4), why("film.ts", 4)), ((None, "icon".into()), (None, "media".into())));
         // In the pane a picture is the thumbnail's matter, until there is none.
         std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/wizard-small-100.png"), d.join("dobry.png")).unwrap();
         for (name, reason) in [("zlom.png", Some(BAD_PICTURE)), ("dobry.png", None), ("neznamy.qqz", None)] {
@@ -2037,6 +2075,53 @@ pub(crate) mod tests {
             assert_eq!((p.why(), p.state()), (reason, reason.unwrap_or("icon")), "{name}");
         }
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// `makes`: whether this computer has a program for thumbnails of SVG files.
+    pub(crate) fn svg_thumbnails(makes: bool) {
+        KNOWN.with(|k| k.borrow_mut().insert(("svg".into(), THUMBNAIL_KEY), makes.then_some(GUID::zeroed())));
+    }
+
+    /// Where the shell has a picture of it, the source is not shown in its place.
+    #[test]
+    fn an_svg_with_a_thumbnail_does_not_show_its_source() {
+        assert!(handler_for("jpg", THUMBNAIL_KEY).is_some() && handler_for("qqz", THUMBNAIL_KEY).is_none());
+        let d = crate::swap::tests::Dir::new("svg-thumb");
+        let f = d.file("a.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"><text>a</text></svg>");
+        let shown = |makes| {
+            svg_thumbnails(makes);
+            let mut p = quick("", 0);
+            p.show(&f, &entry("a.svg", 60));
+            p.state().to_string()
+        };
+        assert_eq!([shown(false), shown(true)], ["text", "icon"]);
+    }
+
+    /// Half of a file that fm copies is locked by fm, or looks damaged: neither is said of it.
+    #[test]
+    fn a_file_that_is_being_copied_says_so() {
+        use crate::progress::{self, Plan};
+        let plan = Plan { kind: Some(crate::shell::ops::Kind::Copy), sources: vec![r"C:\z\film.mp4".into(), r"C:\z\Složka".into()], target: Some(r"C:\do".into()), ..Default::default() };
+        let locked = || unread(&std::io::Error::from_raw_os_error(32));
+        let says = |path: &str, m: Made| {
+            let mut p = quick(path, 9);
+            p.left = vec![Way::Handler];
+            p.made(m);
+            p.why().map(str::to_string)
+        };
+        let used = Some("Soubor nelze přečíst: používá ho jiný program.".to_string());
+        assert_eq!(says(r"C:\do\film.mp4", locked()), used);
+        let op = progress::begin(HWND::default(), "kopírování 2 položek".into(), None, plan);
+        op.runs();
+        let copied = Some("Soubor se právě kopíruje, náhled bude k dispozici potom.".to_string());
+        for (path, want) in [(r"c:\DO\Film.mp4", &copied), (r"C:\do\složka\uvnitř\a.pdf", &copied), (r"C:\do\jiný.mp4", &used), (r"C:\z\film.mp4", &used), (r"C:\dole\film.mp4", &used)] {
+            assert_eq!(&says(path, locked()), want, "{path}");
+        }
+        assert_eq!(says(r"C:\do\film.mp4", cannot(BAD_PICTURE)), copied);
+        // Half a file does not ask for a password: this one is another program's or whole.
+        assert_eq!(says(r"C:\do\film.mp4", cannot(crate::docread::LOCKED)).unwrap(), crate::docread::LOCKED);
+        progress::end(&op);
+        assert_eq!(says(r"C:\do\film.mp4", locked()), used);
     }
 
     /// Neither a folder nor a file behind a link to a server is read for being selected. And the

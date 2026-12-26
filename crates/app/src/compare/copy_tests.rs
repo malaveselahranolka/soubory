@@ -441,6 +441,21 @@ fn a_folder_that_cannot_be_reached_is_said() {
     assert_eq!(o.note(&root, false), ("Zkopírovat se nepodařilo: jednotka není připojená.".into(), true));
 }
 
+/// Its drive is there, only the folder is not: every file stays for that one reason.
+#[test]
+fn a_folder_that_is_gone_is_said_once() {
+    for side in [RIGHT, LEFT] {
+        let t = mixed(&format!("deleted{side}"));
+        let plan = t.plan(LEFT);
+        assert!(plan.iter().any(|d| d.kind == Kind::Newer(LEFT)));
+        std::fs::rename(t.0.root(side), t.0.0.join("jinde")).unwrap();
+        let (r, o) = run(HWND::default(), &t.roots(), LEFT, &plan);
+        let name = ops::name(&t.0.root(side));
+        assert_eq!(o.note(&o.to, false), (format!("Zkopírovat se nepodařilo: složka „{name}“ neexistuje nebo byla přesunuta."), true));
+        assert!(r.facts.is_empty() && r.failed.len() == 1 && !t.0.root(side).exists(), "{r:?}");
+    }
+}
+
 /// A bin throws out its oldest things for good when it gets too full: in the end the old versions this
 /// very copy has put there.
 #[test]

@@ -150,6 +150,8 @@ pub struct Found {
     pub much: bool,
     /// A drive does not answer.
     pub silent: bool,
+    /// The folder of this side is not there (any more), its drive is.
+    pub gone: Option<usize>,
     /// The contents are being read: so many bytes of so many.
     pub reading: Option<(u64, u64)>,
     /// Why the two cannot be compared after all.
@@ -457,9 +459,10 @@ pub fn refusal(a: &Path, b: &Path) -> Option<&'static str> {
     if a == b { Some(ONE) } else { (a.starts_with(&b) || b.starts_with(&a)).then_some(NESTED) }
 }
 
-/// A drive that does not answer, or a folder that cannot be read.
+/// A drive that does not answer, a compared folder that is not there, or one that cannot be read.
 enum Miss {
     Silent,
+    Gone,
     Unread,
 }
 
@@ -480,7 +483,12 @@ impl Lister {
         std::thread::spawn(move || {
             for rel in asked {
                 // The folder cannot be read, or nothing on that drive can.
-                let miss = |e: std::io::Error| if e.raw_os_error() == Some(1460) || std::fs::metadata(&root).is_err() { Miss::Silent } else { Miss::Unread };
+                let miss = |e: std::io::Error| match std::fs::metadata(&root) {
+                    _ if e.raw_os_error() == Some(1460) => Miss::Silent,
+                    Ok(_) => Miss::Unread,
+                    Err(_) if missing(&root) => Miss::Gone,
+                    Err(_) => Miss::Silent,
+                };
                 let hold = crate::preview::reading([&*at(&root, &rel)]);
                 let list = fsys::list_all(&at(&root, &rel)).map_err(miss);
                 if list.is_ok() && rel.as_os_str().is_empty() {
@@ -494,6 +502,11 @@ impl Lister {
         });
         Lister { ask, got, place }
     }
+}
+
+/// The folder is not there, and that is not for want of its drive.
+fn missing(root: &Path) -> bool {
+    std::fs::metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && fsys::Ways::default().blocked(root).is_none()
 }
 
 /// What reading one folder of both sides gave.
@@ -612,8 +625,8 @@ impl Walk {
         while let Some((rel, hidden)) = queue.pop_front() {
             // Both at once.
             listers.iter().for_each(|l| drop(l.ask.send(rel.clone())));
-            let Some(left) = self.take(&listers[LEFT], &rel, &mut told, &mut tell) else { return };
-            let Some(right) = self.take(&listers[RIGHT], &rel, &mut told, &mut tell) else { return };
+            let Some(left) = self.take(&listers, LEFT, &rel, &mut told, &mut tell) else { return };
+            let Some(right) = self.take(&listers, RIGHT, &rel, &mut told, &mut tell) else { return };
             let places = [LEFT, RIGHT].map(|s| listers[s].place.get());
             // The same folder may have two paths (a junction, a mapped drive).
             if let [Some((Some(a), _)), Some((Some(b), _))] = places
@@ -651,7 +664,7 @@ impl Walk {
             let (mut size, mut online, mut cloud, mut queue) = (0, 0, false, vec![rel]);
             while let Some(rel) = queue.pop() {
                 let _ = listers[side].ask.send(rel.clone());
-                let Some(list) = self.take(&listers[side], &rel, &mut told, &mut tell) else { return };
+                let Some(list) = self.take(&listers, side, &rel, &mut told, &mut tell) else { return };
                 let dir = at(&self.roots[side], &rel);
                 for e in list.unwrap_or_default() {
                     if !e.is_dir {
@@ -765,7 +778,8 @@ impl Walk {
     }
 
     /// The answer about `rel`. Some(None): it cannot be read. None: nobody wants to know any more.
-    fn take(&self, l: &Lister, rel: &Path, told: &mut Instant, tell: &mut impl FnMut()) -> Option<Option<Vec<Entry>>> {
+    fn take(&self, listers: &[Lister; 2], side: usize, rel: &Path, told: &mut Instant, tell: &mut impl FnMut()) -> Option<Option<Vec<Entry>>> {
+        let l = &listers[side];
         let since = Instant::now();
         let mut again: Option<Instant> = None;
         loop {
@@ -786,6 +800,11 @@ impl Walk {
                     return Some(Some(v));
                 }
                 Ok(Err(Miss::Unread)) | Err(RecvTimeoutError::Disconnected) => return Some(None),
+                Ok(Err(Miss::Gone)) => {
+                    // What was found so far is of no use without it.
+                    *self.found() = Found { gone: Some(side), done: true, ..Default::default() };
+                    return None;
+                }
                 Ok(Err(Miss::Silent)) => {
                     again = Some(Instant::now());
                     true

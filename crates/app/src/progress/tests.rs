@@ -1060,3 +1060,19 @@ fn each_change_is_said_once() {
     assert_eq!(end_in_words(&shown, &Report::default()).as_deref(), Some("Hotovo: přesun „film.mkv“"));
     assert_eq!(end_in_words(&hidden, &Report::default()), None);
 }
+
+/// Only what an operation is putting there: not what it reads, nor before its turn, nor while it asks.
+#[test]
+fn only_what_is_being_written_is_said_to_be() {
+    let plan = Plan { kind: Some(Kind::Copy), sources: vec![r"C:\do\a.pdf".into(), r"C:\do\Dok\Dok".into()], target: Some(r"C:\do".into()), ..Default::default() };
+    let op = begin(HWND::default(), "kopírování 2 položek".into(), None, plan);
+    let copies = |f: fn(&mut State)| {
+        op.change(f);
+        writes(Path::new(r"C:\do\Dok\b.pdf")).is_some()
+    };
+    let seen = [copies(|_| ()), copies(|s| s.phase = Phase::Counting), copies(|s| s.phase = Phase::Running), copies(|s| s.paused = true), copies(|s| s.asking = true), copies(|s| (s.asking, s.waits) = (false, Some(Default::default())))];
+    op.change(|s| s.waits = None);
+    let read = [r"c:\DO\A.pdf", r"C:\do\Dok\Dok\b.pdf"].map(|p| writes(Path::new(p)));
+    end(&op);
+    assert_eq!((seen, read), ([false, false, true, true, false, false], [None, None]));
+}

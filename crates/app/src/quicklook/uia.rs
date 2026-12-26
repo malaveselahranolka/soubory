@@ -90,7 +90,7 @@ impl Ql {
     /// The file, where it is in the folder, and all that the window says about it.
     fn tells(&self) -> String {
         let (i, n) = self.index;
-        let place = format!("{i} z {n}");
+        let place = if i > 0 { format!("{i} z {n}") } else { String::new() };
         [&self.entry.name, &place, &facts(self), &note(self)].into_iter().filter(|s| !s.is_empty()).map(|s| s.trim_end_matches('.')).collect::<Vec<_>>().join(", ")
     }
 }

@@ -88,6 +88,7 @@ const MEMORY: usize = 1 << 30;
 
 const PARTLY: &str = "Zobrazen jen začátek archivu, zbytek se nečetl.";
 const LOCKED: &str = "Soubory jsou chráněné heslem.";
+pub const NAMES: &str = "Názvy v archivu jsou chráněné heslem.";
 const UNPACKED: &str = "Velikost se zjistí až po rozbalení.";
 
 /// Windows' archive library reads files of strangers, so it does in a process of its own, which
@@ -129,7 +130,7 @@ enum Why {
 
 fn refused(why: Why) -> Made {
     cannot(match why {
-        Why::Names => "Názvy v archivu jsou chráněné heslem.",
+        Why::Names => NAMES,
         Why::Broken => "Archiv nelze přečíst. Může být poškozený.",
         Why::Unable => "Obsah tohoto archivu nelze zobrazit.",
     })

@@ -55,8 +55,13 @@ impl<J: Clone + Send + 'static, R: 'static> Pool<J, R> {
 
     /// Queues `job` in place of waiting ones that `old` matches.
     pub fn replace(&self, job: J, old: impl Fn(&J) -> bool) {
-        self.0.state.lock().unwrap().waiting.retain(|j| !old(j));
+        self.withdraw(old);
         self.push(job, usize::MAX);
+    }
+
+    /// Takes back the waiting jobs that `old` matches.
+    pub fn withdraw(&self, old: impl Fn(&J) -> bool) -> Vec<J> {
+        self.0.state.lock().unwrap().waiting.extract_if(.., |j| old(j)).collect()
     }
 
     /// Jobs running longer than `limit`, given up: their results will never be delivered.

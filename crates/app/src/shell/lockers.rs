@@ -99,18 +99,39 @@ fn find(paths: &[PathBuf]) -> Vec<Locker> {
             return Vec::new();
         }
         let me = std::process::id();
+        let mine = std::env::current_exe().ok();
+        // Also one of the processes that read for the previews.
+        let ours = |pid: u32| pid == me || mine.is_some() && image(pid) == mine;
         let info = &info[..count as usize];
         // fm itself is no news beside another one: it may hold the file for the very operation that asks.
         let others = info.iter().any(|i| i.process.pid != me);
         info.iter()
             .filter(|i| !others || i.process.pid != me)
-            .map(|i| Locker {
-                name: String::from_utf16_lossy(&i.app[..i.app.iter().position(|&c| c == 0).unwrap_or(0)]),
-                process: i.process,
-                closable: matches!(i.kind, 1 | 2) && i.process.pid != me,
+            .map(|i| {
+                let ours = ours(i.process.pid);
+                Locker {
+                    // Windows would call it „fm.exe“.
+                    name: if ours { OWN.into() } else { String::from_utf16_lossy(&i.app[..i.app.iter().position(|&c| c == 0).unwrap_or(0)]) },
+                    process: i.process,
+                    closable: matches!(i.kind, 1 | 2) && !ours,
+                }
             })
             .collect()
     }
+}
+
+/// The name of fm itself.
+const OWN: &str = "Soubory";
+
+/// The program that runs as `pid`.
+fn image(pid: u32) -> Option<PathBuf> {
+    use windows::Win32::System::Threading::*;
+    let (mut b, mut n) = ([0u16; 1024], 1024);
+    unsafe {
+        let p = windows::core::Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        QueryFullProcessImageNameW(*p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).ok()?;
+    }
+    Some(String::from_utf16_lossy(&b[..n as usize]).into())
 }
 
 /// Asks the programs that may be closed to close, as Windows does before a restart: each can
@@ -151,10 +172,13 @@ pub fn ask(app: &mut App, paths: Vec<PathBuf>) {
         }
         app.pass_note();
         app.invalidate();
-        let many = many(&l);
+        // The whole of it is that one word, and it is in the plural.
+        let own = list(&l) == OWN;
+        let many = many(&l) || own;
         let button = [(100, end_it(&l))];
         let close_it: &[(i32, &str)] = if l.iter().any(|l| l.closable) { &button } else { &[] };
         let text = match (close_it.is_empty(), many) {
+            _ if own => "Uvolní se, jakmile skončí právě běžící operace nebo náhled.",
             (true, false) => "Ukončit ho odsud nejde.",
             (true, true) => "Ukončit je odsud nejde.",
             (false, false) => "Neuloženou práci v něm si nejdřív uložte.",
@@ -191,6 +215,7 @@ pub fn end_it(l: &[Locker]) -> &'static str {
 pub fn using_it(l: &[Locker]) -> String {
     match list(l) {
         s if s.is_empty() => s,
+        s if s == OWN => format!("právě s ní pracují {OWN}"),
         s => format!("{} ji {s}", if many(l) { "používají" } else { "používá" }),
     }
 }
@@ -234,7 +259,8 @@ mod tests {
             let l = find(std::slice::from_ref(p));
             assert_eq!(l.len(), 1);
             assert!(!l[0].closable); // this very process
-            assert!(!list(&l).is_empty());
+            // No other program, and not the name of its file.
+            assert_eq!((using_it(&l).as_str(), list(&l).as_str()), ("právě s ní pracují Soubory", "Soubory"));
         }
         drop(held);
         let _ = std::fs::remove_dir_all(&d);

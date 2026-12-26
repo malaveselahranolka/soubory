@@ -35,6 +35,8 @@ pub struct Pair {
     /// Whose finds are shown, and the one that will take its place once it is over.
     walk: Walk,
     next: Option<Walk>,
+    /// When the newest of the two began.
+    since: Instant,
     state: State,
     counts: [Counts; 2],
     /// Something changed while fm copied or the contents were read: the folders are walked again after it.
@@ -50,6 +52,8 @@ enum State {
     /// So many bytes of so many.
     Reading(u64, u64),
     Silent,
+    /// The folder of this side is not there.
+    Gone(usize),
     /// The drive goes away.
     Stopped,
     Much,
@@ -66,6 +70,7 @@ impl State {
     fn of(f: &Found) -> State {
         match f.reading {
             _ if f.much => State::Much,
+            _ if f.gone.is_some() => State::Gone(f.gone.unwrap_or_default()),
             _ if f.done => State::Done,
             _ if f.silent => State::Silent,
             Some((done, all)) => State::Reading(done, all),
@@ -193,7 +198,7 @@ pub fn start(app: &mut App) {
         (t.view, t.group, t.group_asc, t.cols) = (View::List, GroupKey::None, None, Vec::new());
         (t.scroll, t.scroll_x) = (0.0, 0.0);
     }
-    app.compare = Some(Box::new(Pair { roots, tabs: tabs.map(|k| app.tabs[k].id), at: Default::default(), walk: walk.clone(), next: None, state: State::Walking(0), counts: Default::default(), due: false, said: String::new() }));
+    app.compare = Some(Box::new(Pair { roots, tabs: tabs.map(|k| app.tabs[k].id), at: Default::default(), walk: walk.clone(), next: None, since: Instant::now(), state: State::Walking(0), counts: Default::default(), due: false, said: String::new() }));
     relist(app, &tabs);
     let Some(p) = app.compare.as_mut().filter(|p| p.copying()) else { return run(app, walk) };
     // What a copy has only half done is no difference.
@@ -353,7 +358,7 @@ fn walk(app: &mut App, content: bool) {
     let Some(p) = &mut app.compare else { return };
     p.halt();
     let w = p.walk.anew(content);
-    (p.next, p.state) = (Some(w.clone()), State::Walking(0));
+    (p.next, p.since, p.state) = (Some(w.clone()), Instant::now(), State::Walking(0));
     run(app, w);
     app.invalidate();
 }
@@ -430,12 +435,20 @@ pub fn follow(app: &mut App) {
     let together = matches!(tabs, [Some(l), Some(r)] if r == l + 1 && app.tabs[r].right);
     let place = |s: usize| rel(&p.roots[s], &app.tabs[tabs[s]?].loc).filter(|_| together);
     let (Some(l), Some(r)) = (place(LEFT), place(RIGHT)) else { return end(app) };
+    // A folder went away since then, or is back: nothing is right any more.
+    let news = app.tabs.iter().any(|t| {
+        let away = t.compare.as_ref().filter(|_| !t.loading && t.loaded_at > Some(p.since)).map(|c| (c.side, t.error.is_some()));
+        away.is_some_and(|(side, away)| if away { p.state == State::Done } else { p.state == State::Gone(side) })
+    });
     for t in app.tabs.iter_mut() {
         if let Some(c) = t.compare.as_mut().filter(|c| c.changed.0 != t.loaded_at && !t.loading) {
             // (`listed`, but the marks are borrowed.)
             let list = if t.find.filter.is_empty() { &t.entries } else { &t.find.all };
             c.changed = (t.loaded_at, t.error.is_none() && c.marks.changed(list));
         }
+    }
+    if news {
+        again(app);
     }
     if !panes::both(app) || panes::other(app).is_none_or(|k| app.tabs[k].compare.is_none()) {
         return;
@@ -595,6 +608,7 @@ fn texts(app: &App) -> Vec<String> {
     match p.state {
         State::Stopped => vec!["Zastaveno, F5 porovná znovu".into()],
         State::Silent => vec!["Jednotka neodpovídá.".into()],
+        State::Gone(s) => vec![format!("Složka {} neexistuje nebo byla přesunuta.", if s == LEFT { "vlevo" } else { "vpravo" }), "Složka neexistuje.".into()],
         State::Walking(_) if p.copying() => vec!["Porovná se po skončení kopírování".into(), "Čeká na kopírování".into()],
         State::Walking(n) => vec![format!("Porovnává se… {}", folders(n)), "Porovnává se…".into()],
         State::Reading(done, all) => vec![format!("Porovnává se obsah: {}", amount(done, all)), "Porovnává se obsah…".into()],
@@ -765,7 +779,7 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
 }
 
-/// `--render --compare done|walk|read|hang|much`: the two panes compared, in this state.
+/// `--render --compare done|walk|read|hang|gone|much`: the two panes compared, in this state.
 pub fn demo(app: &mut App, stage: &str) {
     start(app);
     let Some(p) = &mut app.compare else { return };
@@ -773,6 +787,7 @@ pub fn demo(app: &mut App, stage: &str) {
         "walk" => p.state = State::Walking(1240),
         "read" => (p.next, p.state) = (Some(p.walk.anew(true)), State::Reading(2_254_857_830, 9_019_431_321)),
         "hang" => p.state = State::Silent,
+        "gone" => p.state = State::Gone(RIGHT),
         "much" => p.state = State::Much,
         _ => {}
     }

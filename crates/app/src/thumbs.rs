@@ -51,7 +51,8 @@ pub struct Img {
 }
 
 enum Slot {
-    Pending,
+    /// When it was asked for last, and by which window (its device context).
+    Pending(u64, usize),
     Ready(Rc<Img>, u64),
     Failed,
     /// Failed for now: `refresh` forgets it.
@@ -65,6 +66,8 @@ struct State {
     /// Pixels held by the Ready slots; `put` keeps it exact.
     bytes: usize,
     tick: u64,
+    /// The tick at the end of the last frame.
+    frame: u64,
     /// Files whose provider ran over the limit, with the time they were changed: not asked again
     /// in any size until they change.
     stuck: HashSet<(PathBuf, u64)>,
@@ -77,6 +80,7 @@ thread_local! {
         bitmaps: HashMap::new(),
         bytes: 0,
         tick: 0,
+        frame: 0,
         stuck: HashSet::new(),
     });
 }
@@ -94,6 +98,25 @@ impl State {
     fn take(&mut self, key: &Key) {
         let old = self.slots.remove(key);
         self.dropped(key, old);
+    }
+
+    /// The window `dc` draws where this belongs. True when it is on its way from now on.
+    fn ask(&mut self, key: Key, dc: usize) -> bool {
+        match self.slots.get_mut(&key) {
+            Some(Slot::Pending(asked, by)) => {
+                (*asked, *by) = (self.tick, dc);
+                return false;
+            }
+            Some(_) => return false,
+            None if self.stuck.contains(&(key.path.clone(), key.mtime)) => return false,
+            None => {}
+        }
+        self.put(key.clone(), Slot::Pending(self.tick, dc));
+        let p = self.pool.get_or_insert_with(|| pool(crate::win::hub()));
+        if let Some(old) = p.push(key, MAX_QUEUE) {
+            self.take(&old);
+        }
+        true
     }
 
     fn dropped(&mut self, key: &Key, old: Option<Slot>) {
@@ -189,21 +212,27 @@ pub fn image(c: &crate::gfx::Canvas, path: &std::path::Path, mtime: u64, attrs: 
                 };
                 Some((bmp, img.w as f32 / c.scale, img.h as f32 / c.scale, img.thumb))
             }
-            Some(_) => None,
-            None => {
-                if s.stuck.contains(&(key.path.clone(), key.mtime)) {
-                    return None;
+            _ => {
+                if s.ask(key, dc) {
+                    crate::win::watch_pools();
                 }
-                s.put(key.clone(), Slot::Pending);
-                let p = s.pool.get_or_insert_with(|| pool(crate::win::hub()));
-                if let Some(old) = p.push(key, MAX_QUEUE) {
-                    s.take(&old);
-                }
-                crate::win::watch_pools();
                 None
             }
         }
     })
+}
+
+/// The window with this device context has drawn a frame: what waits and was not asked for in it is not
+/// on screen any more, and each picture that comes has every window drawn again.
+pub fn drawn(dc: usize) {
+    S.with(|s| {
+        let State { pool, slots, tick, frame, .. } = &mut *s.borrow_mut();
+        let before = std::mem::replace(frame, *tick);
+        let Some(p) = pool else { return };
+        for k in p.withdraw(|k| matches!(slots.get(k), Some(&Slot::Pending(asked, by)) if by == dc && asked <= before)) {
+            slots.remove(&k);
+        }
+    });
 }
 
 /// `image` for the same found no real thumbnail, and none is on its way.
@@ -270,7 +299,7 @@ pub fn refresh() {
         let keep = misses <= MAX_MISSES;
         // An online-only file's miss only means "not in the thumbnail cache yet" (Explorer may
         // fill it); that lookup never downloads, so it is asked again.
-        s.slots.retain(|k, v| matches!(v, Slot::Ready(..) | Slot::Pending) || (keep && !k.icon && !k.placeholder && matches!(v, Slot::Failed)));
+        s.slots.retain(|k, v| matches!(v, Slot::Ready(..) | Slot::Pending(..)) || (keep && !k.icon && !k.placeholder && matches!(v, Slot::Failed)));
     });
 }
 
@@ -415,17 +444,55 @@ mod tests {
     fn a_refresh_does_not_ask_twice() {
         S.with(|s| {
             let mut s = s.borrow_mut();
-            s.put(key("pending", 64), Slot::Pending);
+            s.put(key("pending", 64), Slot::Pending(0, 0));
             s.put(key("offline", 64), Slot::Unavailable);
             s.put(key("none", 64), Slot::Failed);
         });
         refresh();
         S.with(|s| {
             let s = s.borrow();
-            assert!(matches!(s.slots.get(&key("pending", 64)), Some(Slot::Pending)));
+            assert!(matches!(s.slots.get(&key("pending", 64)), Some(Slot::Pending(..))));
             assert!(!s.slots.contains_key(&key("offline", 64)), "an unavailable drive is asked again");
             assert!(s.slots.contains_key(&key("none", 64)));
         });
+    }
+
+    /// Fast scrolling passes hundreds of rows: they are not worked off once nobody sees them.
+    #[test]
+    fn what_is_not_on_screen_any_more_is_not_waited_for() {
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let (began, begun) = std::sync::mpsc::channel();
+        let work = move |k: &Key| {
+            began.send(k.path.clone()).unwrap();
+            let _ = gate.lock().unwrap().recv();
+            (None, false)
+        };
+        S.with(|s| s.borrow_mut().pool = Some(Pool::new(1, |k: &Key| k.path.as_path(), work, |_, _| ())));
+        let frame = |dc: usize, names: &[&str]| {
+            for n in names {
+                S.with(|s| {
+                    let mut s = s.borrow_mut();
+                    s.tick += 1;
+                    s.ask(key(n, 64), dc);
+                });
+            }
+            drawn(dc);
+            let mut v: Vec<String> = S.with(|s| s.borrow().slots.keys().map(|k| k.path.to_string_lossy().into_owned()).collect());
+            v.sort();
+            v.join(" ")
+        };
+        assert_eq!(frame(1, &["a"]), "a");
+        assert_eq!(begun.recv().unwrap(), PathBuf::from("a"));
+        assert_eq!(frame(1, &["b", "c"]), "a b c");
+        assert_eq!(frame(2, &["g"]), "a b c g");
+        // What is under way comes; the other window still shows its row.
+        assert_eq!(frame(1, &["c", "d"]), "a c d g");
+        // Back again.
+        assert_eq!(frame(1, &["b", "c"]), "a b c g");
+        drop(go);
+        assert_eq!([(); 3].map(|_| begun.recv().unwrap().to_string_lossy().into_owned()), ["b", "g", "c"]);
+        S.with(|s| s.borrow_mut().pool = None);
     }
 
     #[test]

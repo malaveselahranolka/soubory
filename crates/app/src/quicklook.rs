@@ -16,6 +16,7 @@ use turn::Then;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -58,6 +59,7 @@ struct Ql {
     quiet: bool,
     path: PathBuf,
     entry: Entry,
+    /// Its row, from 1 (0: it has none), and how many there are.
     index: (usize, usize),
     /// The inside of the window in DIPs.
     size: (f32, f32),
@@ -97,6 +99,9 @@ thread_local! {
     /// The window whose preview is open (null: none). Apart from the state, which is away while
     /// it is worked with (`with_ql`) and must not look closed then.
     static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// Of the window closed last, and since when: a new graphics device holds the main window for a tenth of a
+    /// second and more, this one has it already.
+    static KEPT: Cell<Option<(Gfx, Instant)>> = const { Cell::new(None) };
 }
 
 fn is_open() -> bool {
@@ -119,7 +124,7 @@ fn current_item(app: &App) -> Option<(PathBuf, Entry, (usize, usize))> {
 
 fn open(app: &mut App) {
     let Some((path, entry, index)) = current_item(app) else { return };
-    let Ok(gfx) = Gfx::new() else { return };
+    let Ok(gfx) = KEPT.take().map_or_else(Gfx::new, |k| Ok(k.0)) else { return };
     unsafe {
         let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
         let class = w!("FmQuickLook");
@@ -406,12 +411,29 @@ fn destroy(mut ql: Box<Ql>) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+    let sound = ql.rt.is_some();
     ql.drop_target();
     // Takes a handler's window out of this one first (preview.rs).
-    drop(ql);
+    let gfx = {
+        let ql = *ql;
+        ql.gfx
+    };
+    if sound {
+        KEPT.set(Some((gfx, Instant::now())));
+        crate::win::watch_pools();
+    }
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
+}
+
+/// Once a second: gives the graphics device back, some 50 MB, when no window needed it for a minute. True
+/// while there is one.
+pub fn rest() -> bool {
+    let kept = KEPT.take().filter(|k| k.1.elapsed().as_secs() < 60);
+    let any = kept.is_some();
+    KEPT.set(kept);
+    any
 }
 
 /// Called after every paint of the main window: follow its selection.
@@ -419,7 +441,7 @@ pub fn follow(app: &mut App) {
     if !is_open() || OWNER.get() != app.hwnd {
         return;
     }
-    let Some((path, entry, index)) = current_item(app) else { return };
+    let Some((path, entry, index)) = current_item(app).or_else(|| again(app)) else { return rowless(app) };
     let (hidden, edits) = (app.prefs.show_hidden, actions::in_look(app, index.0 - 1));
     let same = with_ql(|ql| {
         ql.view.hidden = hidden;
@@ -442,13 +464,55 @@ pub fn follow(app: &mut App) {
         // keeps playing. Else it changed, or the user wants to see other items of a folder.
         Some((true, false)) => {
             with_ql(|ql| {
-                ql.index = index;
+                if std::mem::replace(&mut ql.index, index).0 == 0 && ql.view.why() == Some(crate::preview::GONE) {
+                    ql.view.anew();
+                }
                 ql.entry = entry;
                 ql.invalidate();
             });
         }
         _ => load(app, path, entry, index),
     }
+}
+
+/// The row of its file, wherever the selection is. None for what has no path to be asked about (a phone,
+/// a file in a ZIP): neither is it ever called gone.
+fn row(t: &crate::app::Tab, ql: &Ql) -> Option<usize> {
+    (0..t.entries.len()).find(|&i| t.entries[i].name == ql.entry.name && !ql.entry.id_only() && t.path_of(i) == ql.path)
+}
+
+/// Its file had lost its row, and here it is again: with nothing selected the preview goes on with it.
+fn again(app: &App) -> Option<(PathBuf, Entry, (usize, usize))> {
+    let t = app.tab();
+    let i = with_ql(|ql| row(t, ql).filter(|_| ql.index.0 == 0 && !t.loading)).flatten()?;
+    Some((t.path_of(i), t.entries[i].clone(), (i + 1, t.entries.len())))
+}
+
+/// Nothing is selected. The file stays on show, unless it has lost its row for being gone.
+fn rowless(app: &mut App) {
+    let t = app.tab();
+    let lost = with_ql(|ql| {
+        let ours = turn::writing(&ql.path) || ql.from.is_some() || ql.view.returns();
+        if t.loading || ql.index.0 == 0 || ours || ql.entry.id_only() || row(t, ql).is_some() {
+            return None;
+        }
+        ql.index.0 = 0;
+        ql.invalidate();
+        Some(ql.path.clone())
+    });
+    // (A filter may hide it, or the list is of another folder by now.)
+    let Some(path) = lost.flatten() else { return };
+    let p = path.clone();
+    // Windows says "not found" also when there is no way to its drive or server; then nothing is known.
+    let gone = move || fsys::Ways::default().blocked(&p).is_none() && std::fs::symlink_metadata(&p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    crate::bg::run(app, gone, move |_, gone| {
+        with_ql(|ql| {
+            if gone && ql.path == path && ql.index.0 == 0 {
+                ql.view.lost();
+                ql.invalidate();
+            }
+        });
+    });
 }
 
 fn load(app: &mut App, path: PathBuf, entry: Entry, index: (usize, usize)) {
@@ -1100,7 +1164,7 @@ fn draw(ql: &mut Ql, c: &mut Canvas, t: &Theme) {
     c.fill(top, t.chrome);
     c.hline(0.0, w, BAR_H - 1.0 / c.scale, t.edge);
     let bar = bar(ql);
-    if bar.counter {
+    if bar.counter && ql.index.0 > 0 {
         let (i, n) = ql.index;
         c.text(&format!("{i} z {n}"), top.inset(16.0, 0.0), Font::Small, t.ink2, Align::Start);
     }
@@ -1667,6 +1731,24 @@ mod tests {
         }
         close();
         assert_eq!(Some(seen), ground, "{seen:06x}");
+    }
+
+    /// The next one opens with the graphics device of the last; one that failed is not kept, nor one for ever.
+    #[test]
+    fn the_graphics_device_waits_for_the_next_window() {
+        let closed = |fails: bool| {
+            let h = window();
+            crate::gfx::tests::FAKE.set(fails.then_some("lost"));
+            unsafe {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                let _ = UpdateWindow(h);
+            }
+            close();
+            rest()
+        };
+        assert_eq!((closed(true), closed(false)), (false, true));
+        KEPT.set(KEPT.take().and_then(|k| Some((k.0, k.1.checked_sub(std::time::Duration::from_secs(60))?))));
+        assert!(!rest() && KEPT.take().is_none());
     }
 
     /// The device was lost: nothing else would ask for a frame.

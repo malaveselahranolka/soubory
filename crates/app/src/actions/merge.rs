@@ -197,7 +197,7 @@ pub fn open(app: &mut App) {
     if app.sheet_open() {
         return;
     }
-    let Some(items) = checked(app, fits, "Nejdřív vyberte obrázky nebo PDF.") else { return };
+    let Some(items) = checked(app, fits, "obrázky nebo PDF", "obrázky a PDF") else { return };
     if items.len() < 2 {
         return app.fail(FEW);
     }
@@ -703,6 +703,12 @@ pub fn hit(app: &App, x: f32, y: f32) -> Hit {
     Hit::Merge(controls(app).iter().find(|c| c.at.contains(x, y)).map_or(C_SHEET, |c| c.code))
 }
 
+/// The name of a file that is left out, on the selected row or another. In the glass look the ground of
+/// the selected one is too near the faint ink.
+pub fn out_ink(t: &Theme, on: bool) -> Color {
+    if on && t.glass.is_some() { t.ink2 } else { t.ink3 }
+}
+
 pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
     let Some(m) = &app.merge else { return };
     let p = parts(app);
@@ -759,7 +765,7 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
             c.round(at, row_r, t.hover);
         }
         let out = matches!(r.is, Is::Out(_));
-        let (ink, ink2) = if used { (t.on_accent, t.on_accent) } else if out { (t.ink3, t.ink2) } else { (t.ink, t.ink3) };
+        let (ink, ink2) = if used { (t.on_accent, t.on_accent) } else if out { (out_ink(t, on), t.ink2) } else { (t.ink, t.ink3) };
         let mut at = at.inset(10.0, 0.0);
         c.text(&(i + 1).to_string(), Rect::new(at.x, at.y, digits, at.h), Font::Small, ink2, Align::End);
         at = at.cut_left(digits + 10.0);

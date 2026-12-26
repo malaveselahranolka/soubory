@@ -201,6 +201,12 @@ impl Op {
         self.s.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// As if the engine were at work.
+    #[cfg(test)]
+    pub fn runs(&self) {
+        self.lock().phase = Phase::Running;
+    }
+
     /// The files it was asked to work on.
     pub fn sources(&self) -> Vec<PathBuf> {
         self.lock().plan.sources.clone()
@@ -494,6 +500,7 @@ pub fn work<R>(op: &Arc<Op>, f: impl FnOnce(HWND) -> R) -> R {
 /// It has ended (UI thread). Returns the window it belonged to.
 pub fn end(op: &Op) -> HWND {
     op.list.lock().unwrap().retain(|o| o.id != op.id);
+    crate::preview::written();
     let home = window(op.anchor());
     let _ = unsafe { DestroyWindow(op.anchor()) };
     home
@@ -564,6 +571,29 @@ pub fn uses(root: &Path) -> Option<String> {
     all().iter().find_map(|o| {
         let s = o.lock();
         s.plan.sources.iter().chain(&s.plan.target).any(|p| crate::links::on(p, &drive)).then(|| words::in_use(s.plan.kind))
+    })
+}
+
+/// What fm does with the file right now, as „kopíruje“, when it is what a copy or a move is putting there: it
+/// is not whole yet, and nobody else has it open. By its name alone (a copy that got another one is not known,
+/// and what only the target has in a folder that is merged is taken for a part of it).
+pub fn writes(p: &Path) -> Option<&'static str> {
+    let key = PathBuf::from(crate::shell::ops::key(p));
+    all().iter().find_map(|o| {
+        let s = o.lock();
+        // Before its turn it has written nothing, and while it asks it stands between two files.
+        if s.phase != Phase::Running || s.waits.is_some() || s.asking || s.plan.sources.iter().any(|p| key.starts_with(crate::shell::ops::key(p))) {
+            return None;
+        }
+        let does = match s.plan.kind? {
+            Kind::Copy => "kopíruje",
+            Kind::Move => "přesouvá",
+            _ => return None,
+        };
+        let rest = key.strip_prefix(crate::shell::ops::key(s.plan.target.as_ref()?)).ok()?;
+        // (Below a folder that is copied as well, and in one of two that were compared.)
+        let mut names = s.plan.sources.iter().filter_map(|p| Some(crate::shell::ops::key(Path::new(p.file_name()?))));
+        names.any(|n| rest.iter().any(|c| c == &*n)).then_some(does)
     })
 }
 

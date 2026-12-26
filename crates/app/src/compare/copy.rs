@@ -74,6 +74,10 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
             return (ops::failed(root.clone(), None, hr), out);
         }
     }
+    if let Some(root) = roots.iter().find(|r| super::missing(r)) {
+        out.blocked = Some(format!("složka „{}“ neexistuje nebo byla přesunuta", ops::name(root)));
+        return (ops::failed(root.clone(), None, HRESULT::from_win32(2)), out);
+    }
     let fat = roots.iter().any(|r| on_fat(r));
     // Names of its own, even where a file to be copied is called like one of ours.
     let theirs: HashSet<String> = plan.iter().map(|d| ops::key(&at(to, &d.rel))).collect();
