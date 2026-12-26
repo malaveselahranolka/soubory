@@ -44,8 +44,8 @@ pub struct Find {
     /// The whole computer was chosen, only the search for contents took it to a folder.
     narrowed: bool,
     /// What fm has just made or brought back: selected once it is listed, if the selection (its number) is
-    /// still the one of then.
-    expected: Option<(Vec<PathBuf>, u64)>,
+    /// still the one of then, and not long after the command began.
+    pub(crate) expected: Option<(Vec<PathBuf>, u64, std::time::Instant)>,
     elsewhere: elsewhere::Elsewhere,
 }
 
@@ -408,7 +408,7 @@ pub fn forget(hwnd: HWND) {
 pub fn expect(app: &mut App, paths: Vec<PathBuf>, since: std::time::Instant) {
     let t = app.tab_mut();
     if matches!(t.loc, Loc::Search { .. }) && since.elapsed() < crate::shell::SOON {
-        t.find.expected = Some((paths, t.sel.rev()));
+        t.find.expected = Some((paths, t.sel.rev(), since));
     }
 }
 
@@ -1340,9 +1340,9 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     let listed = std::mem::replace(&mut t.find.listed, true);
     let was = t.sel.focus.filter(|_| listed);
     let mut focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.full.clone());
-    let waits = t.find.expected.take().filter(|x| x.1 == t.sel.rev());
+    let waits = t.find.expected.take().filter(|x| x.1 == t.sel.rev() && x.2.elapsed() < crate::shell::SOON);
     let (there, waits) = match waits {
-        Some((v, _)) if entries.iter().any(|e| e.full.as_ref().is_some_and(|p| v.contains(p))) => (v, None),
+        Some((v, ..)) if entries.iter().any(|e| e.full.as_ref().is_some_and(|p| v.contains(p))) => (v, None),
         w => (Vec::new(), w),
     };
     if let Some(p) = there.iter().find(|p| entries.iter().any(|e| e.full.as_ref() == Some(p))) {
@@ -1370,7 +1370,7 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     app.clamp_scroll();
     app.stay_near(was);
     let t = app.tab_mut();
-    t.find.expected = waits.map(|w| (w.0, t.sel.rev()));
+    t.find.expected = waits.map(|w| (w.0, t.sel.rev(), w.2));
     if t.sel.focus.is_some() || t.scroll != 0.0 {
         // The user is somewhere in these results already.
         t.back = None;
@@ -1853,13 +1853,16 @@ mod tests {
         search(&mut app, 600);
         app.tab_mut().sel.select_all();
         assert!(crate::paint::status_text(&app, app.cur).starts_with("Vybráno 2 z 602"));
-        let doors: [(&str, fn(&mut App)); 6] = [
+        let doors: [(&str, fn(&mut App)); 9] = [
             ("delete", |a| crate::shell::delete(a, true)),
             ("rename", crate::win::begin_rename),
             ("copy", |a| crate::shell::verb_on_selection(a, "copy")),
             ("pack", crate::archive::pack),
             ("beside", |a| crate::panes::send(a, false)),
             ("shelf", crate::shelf::add_selection),
+            ("tag", |a| crate::shell::toggle_tag(a, 0)),
+            ("duplicate", crate::shell::duplicate),
+            ("properties", crate::shell::properties),
         ];
         for (name, door) in doors {
             app.status_note = None;
@@ -1927,6 +1930,10 @@ mod tests {
             answer(&mut app, &["a1.txt", "a2.txt"]);
             assert_eq!((picked(&app), app.tab().focused_name().unwrap()), if elsewhere { (vec!["a2.txt".to_string()], "a2.txt".to_string()) } else { (vec!["a1.txt".into()], "a1.txt".into()) });
         }
+        // Brought back, but never listed: a search made later is not about it.
+        app.tab_mut().find.expected = Some((vec![d.join(r"a\a1.txt")], app.tab().sel.rev(), std::time::Instant::now() - crate::shell::SOON));
+        answer(&mut app, &["a1.txt", "a2.txt"]);
+        assert_eq!(picked(&app), ["a2.txt"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

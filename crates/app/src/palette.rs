@@ -61,7 +61,6 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Přejmenovat", "F2", Act::F(crate::win::begin_rename)),
     (TO_BIN, "Delete", Act::F(|a| if a.tab().loc == Loc::Shelf { crate::shelf::recycle_selection(a) } else { crate::shell::delete(a, false) })),
     ("Trvale odstranit", "Shift+Delete", Act::F(|a| crate::shell::delete(a, true))),
-    (RESTORE, "", Act::F(crate::placebar::restore)),
     (crate::shelf::PUT, "Ctrl+Shift+O", Act::F(crate::shelf::add_selection)),
     (UNSHELVE, "Delete", Act::F(crate::shelf::remove_selection)),
     ("Zobrazit poličku", "", Act::F(crate::shelf::show)),
@@ -118,6 +117,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Zpět", "Alt+←", Act::F(App::back)),
     ("Vpřed", "Alt+→", Act::F(App::forward)),
     ("Nahoru o úroveň", "Alt+↑", Act::F(App::up)),
+    (RESTORE, "", Act::F(crate::placebar::restore)),
     ("Aktualizovat", "F5", Act::Own(cmd::REFRESH)),
     (VIEW_ALL, "", Act::Own(crate::viewmenu::C_VIEW_ALL)),
     ("Obnovit výchozí zobrazení", "", Act::Own(crate::viewmenu::C_VIEW_RESET)),
@@ -274,7 +274,7 @@ pub fn rank(labels: &[&str], query: &str) -> Vec<usize> {
                 return words.iter().all(|w| f.contains(w) || w.len() > 3 && parts().any(|part| stem(part) == stem(w))).then_some((3, i));
             }
             let starts = |w: &str| parts().any(|part| part.starts_with(w));
-            let score = if f.starts_with(&q) {
+            let score = if f.lines().any(|name| name.starts_with(&q)) {
                 0
             } else if words.iter().all(|w| starts(w)) {
                 1
@@ -312,8 +312,8 @@ const ALSO: &[(&str, &str)] = &[("Aktualizovat", "Obnovit"), ("Zobrazit ve sloup
 /// The field changed.
 pub fn filter(app: &mut App, query: &str) {
     if let Some(p) = app.palette.as_mut() {
-        let also = |l: &str| ALSO.iter().find(|a| a.0 == l).map_or(String::new(), |a| format!("{} ", a.1));
-        let labels: Vec<String> = p.all.iter().map(|i| format!("{}{}", also(&i.label), i.label)).collect();
+        let also = |l: &str| ALSO.iter().find(|a| a.0 == l).map_or(String::new(), |a| format!("\n{}", a.1));
+        let labels: Vec<String> = p.all.iter().map(|i| format!("{}{}", i.label, also(&i.label))).collect();
         p.shown = rank(&labels.iter().map(String::as_str).collect::<Vec<_>>(), query);
         p.sel = 0;
         p.top = 0;
@@ -466,6 +466,11 @@ mod tests {
         app.palette = Some(super::Palette { shown: Vec::new(), sel: 0, top: 0, all });
         super::filter(&mut app, "obnovit");
         assert_eq!(super::rows(&app)[0], ("Aktualizovat".into(), true));
+        super::filter(&mut app, "aktualizovat");
+        assert_eq!(super::rows(&app)[0], ("Aktualizovat".into(), true));
+        // In the Bin that word means what the Bin does.
+        let at = |n: &str| super::COMMANDS.iter().position(|c| c.0 == n);
+        assert!(at(super::RESTORE) < at("Aktualizovat") && at("Aktualizovat") < at("Obnovit výchozí zobrazení"));
     }
 
     #[test]

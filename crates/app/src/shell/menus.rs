@@ -499,6 +499,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_FAVORITE => toggle_favorite(app, &paths[0]),
             C_USAGE => crate::usage::open(app, paths[0].clone()),
             C_DUPS => crate::dups::open(app, paths[0].clone()),
+            c if (c == C_TAG_CLEAR || (C_TAG0..C_TAG0 + 7).contains(&c)) && crate::search::declines_part(app) => {}
             C_TAG_CLEAR => {
                 crate::tags::clear(&paths);
                 tags_changed(app);
@@ -517,6 +518,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                     // The shell's own would hold the drive.
                     "eject" if !paths.is_empty() => crate::removal::eject(app, &paths[0]),
                     v if !paths.is_empty() && own_verb(app, v, &paths) => {}
+                    _ if crate::search::declines_part(app) => {}
                     _ => {
                         // A single folder is its own working folder: a verb may take it from there.
                         let dir = if paths.len() == 1 && dirs { Some(paths[0].clone()) } else { paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) };

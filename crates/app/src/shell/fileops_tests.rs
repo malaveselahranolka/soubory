@@ -1207,6 +1207,10 @@ fn duplicate_in_results_goes_beside_each_original() {
     b.pick(&["a.txt", "b.jpg"]);
     duplicate(&mut b.app);
     assert!(b.p("one/a - kopie.txt").exists() && b.p("two/b - kopie.jpg").exists(), "{:?} {}", b.tree(), b.note());
+    assert_eq!(b.note(), "Duplikáty leží vedle originálů.");
+    let mut waits = b.app.tab_mut().find.expected.take().unwrap().0;
+    waits.sort();
+    assert_eq!(waits, [b.p("one/a - kopie.txt"), b.p("two/b - kopie.jpg")]);
     b.shown_in(Loc::Shelf);
     b.pick(&["a.txt"]);
     duplicate(&mut b.app);

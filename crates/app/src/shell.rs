@@ -412,6 +412,9 @@ pub fn properties(app: &mut App) {
         app.fail(HUNG);
         return;
     }
+    if crate::search::declines_part(app) {
+        return;
+    }
     note_left_out(app);
     match paths.len() {
         0 if app.tab().sel.count() > 0 => {
@@ -578,6 +581,9 @@ pub fn can_tag(app: &App) -> bool {
 
 /// The palette's tag commands, as the item menu's.
 pub fn toggle_tag(app: &mut App, i: usize) {
+    if crate::search::declines_part(app) {
+        return;
+    }
     let t = app.tab();
     let paths: Vec<PathBuf> = t.sel.indices().into_iter().map(|k| t.path_of(k)).collect();
     crate::tags::toggle(&paths, i);

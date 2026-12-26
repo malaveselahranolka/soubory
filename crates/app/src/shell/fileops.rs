@@ -447,20 +447,18 @@ pub fn duplicate(app: &mut App) {
         return;
     }
     let paths = app.tab().selected_paths();
-    let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
-        if !matches!(app.tab().loc, Loc::Search { .. }) {
-            return app.fail("Tady nelze duplikovat.");
-        }
-        return if !paths.is_empty() { duplicate_each(app, paths) };
-    };
-    if !paths.is_empty() {
-        transfer(app.hwnd, paths, dir.clone(), false, Box::new(select_made(dir, Instant::now())));
+    if paths.is_empty() {
+        return;
     }
+    let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
+        return if matches!(app.tab().loc, Loc::Search { .. }) { duplicate_each(app, paths) } else { app.fail("Tady nelze duplikovat.") };
+    };
+    transfer(app.hwnd, paths, dir.clone(), false, Box::new(select_made(dir, Instant::now())));
 }
 
 fn duplicate_each(app: &mut App, paths: Vec<PathBuf>) {
     let (plan, since) = (Plan { kind: Some(Kind::Copy), sources: paths.clone(), ..Default::default() }, Instant::now());
-    run_plan(app.hwnd, what("kopírování", &paths), plan, move |h| {
+    crate::undo::run_here(app, what("kopírování", &paths), plan, move |h| {
         let mut by: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
         for p in paths {
             let Some(dir) = p.parent().map(Path::to_path_buf) else { continue };
