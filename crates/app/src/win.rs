@@ -1378,7 +1378,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 Some(LRESULT(0))
             }
             WM_TIMER if w.0 == TIMER_POOLS => {
-                if !(crate::thumbs::watch() | crate::icons::watch() | crate::preview::watch()) {
+                if !(crate::thumbs::watch() | crate::icons::watch() | crate::preview::watch() | crate::quicklook::rest()) {
                     let _ = KillTimer(Some(hwnd), TIMER_POOLS);
                     POOLS_WATCHED.store(false, std::sync::atomic::Ordering::SeqCst);
                 }

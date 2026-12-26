@@ -16,6 +16,7 @@ use turn::Then;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -98,6 +99,9 @@ thread_local! {
     /// The window whose preview is open (null: none). Apart from the state, which is away while
     /// it is worked with (`with_ql`) and must not look closed then.
     static OWNER: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// Of the window closed last, and since when: a new graphics device holds the main window for a tenth of a
+    /// second and more, this one has it already.
+    static KEPT: Cell<Option<(Gfx, Instant)>> = const { Cell::new(None) };
 }
 
 fn is_open() -> bool {
@@ -120,7 +124,7 @@ fn current_item(app: &App) -> Option<(PathBuf, Entry, (usize, usize))> {
 
 fn open(app: &mut App) {
     let Some((path, entry, index)) = current_item(app) else { return };
-    let Ok(gfx) = Gfx::new() else { return };
+    let Ok(gfx) = KEPT.take().map_or_else(Gfx::new, |k| Ok(k.0)) else { return };
     unsafe {
         let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
         let class = w!("FmQuickLook");
@@ -407,12 +411,29 @@ fn destroy(mut ql: Box<Ql>) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+    let sound = ql.rt.is_some();
     ql.drop_target();
     // Takes a handler's window out of this one first (preview.rs).
-    drop(ql);
+    let gfx = {
+        let ql = *ql;
+        ql.gfx
+    };
+    if sound {
+        KEPT.set(Some((gfx, Instant::now())));
+        crate::win::watch_pools();
+    }
     unsafe {
         let _ = DestroyWindow(hwnd);
     }
+}
+
+/// Once a second: gives the graphics device back, some 50 MB, when no window needed it for a minute. True
+/// while there is one.
+pub fn rest() -> bool {
+    let kept = KEPT.take().filter(|k| k.1.elapsed().as_secs() < 60);
+    let any = kept.is_some();
+    KEPT.set(kept);
+    any
 }
 
 /// Called after every paint of the main window: follow its selection.
@@ -1696,6 +1717,24 @@ mod tests {
         }
         close();
         assert_eq!(Some(seen), ground, "{seen:06x}");
+    }
+
+    /// The next one opens with the graphics device of the last; one that failed is not kept, nor one for ever.
+    #[test]
+    fn the_graphics_device_waits_for_the_next_window() {
+        let closed = |fails: bool| {
+            let h = window();
+            crate::gfx::tests::FAKE.set(fails.then_some("lost"));
+            unsafe {
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                let _ = UpdateWindow(h);
+            }
+            close();
+            rest()
+        };
+        assert_eq!((closed(true), closed(false)), (false, true));
+        KEPT.set(KEPT.take().and_then(|k| Some((k.0, k.1.checked_sub(std::time::Duration::from_secs(60))?))));
+        assert!(!rest() && KEPT.take().is_none());
     }
 
     /// The device was lost: nothing else would ask for a frame.
