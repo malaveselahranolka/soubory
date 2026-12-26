@@ -920,6 +920,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         sep(m);
         append(m, C_MAP_DRIVE, "Připojit síťovou jednotku…", false, true);
         append(m, C_UNMAP_DRIVE, "Odpojit síťovou jednotku…", false, true);
+        append(m, C_ADD_PLACE, "Přidat síťové umístění…", false, true);
         sep(m);
         append(m, C_SETTINGS, "Nastavení\tCtrl+,", false, app.pick.is_none());
         let cmd = track(app, m, pt);
@@ -944,6 +945,17 @@ pub(crate) mod cmd {
 
 pub fn run_command(app: &mut App, cmd: u32) {
     own_command(app, cmd);
+}
+
+/// Explorer's „Přidat síťové umístění“: Windows' wizard in a process of its own. The place it makes
+/// is a shortcut in a folder that devices.rs watches, so it shows up in Tento počítač by itself.
+fn add_network_place(app: &App) {
+    // As in `open_path`: a test run starts no program on the user's desktop.
+    if cfg!(test) || cfg!(debug_assertions) && std::env::var_os("FM_FAKE_OPEN").is_some() {
+        return crate::prefs::log("wizard: network place");
+    }
+    let sys = std::path::Path::new(&std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+    crate::commands::start(app.hwnd, &sys.join("rundll32.exe").to_string_lossy(), "shwebsvc.dll,AddNetPlaceRunDll", Some(&sys), false);
 }
 
 pub(super) fn own_command(app: &mut App, cmd: u32) {
@@ -1004,6 +1016,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_UNMAP_DRIVE => unsafe {
             let _ = windows::Win32::NetworkManagement::WNet::WNetDisconnectDialog(Some(app.hwnd), windows::Win32::NetworkManagement::WNet::RESOURCETYPE_DISK.0);
         },
+        C_ADD_PLACE => add_network_place(app),
         C_REFRESH => {
             // As the key F5.
             app.ask_again();

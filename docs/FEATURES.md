@@ -58,7 +58,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Network | shell namespace folder (empty while network discovery is off) | 🔶 |
 | Disk images (`.iso`) open as a drive | Windows API, `open.rs` | 🔶 |
 | Drive menu: rename, format, unlock, properties | Windows' own dialogs | 🔶 (never run on a real drive) |
-| Map / disconnect network drive | More menu → Windows' own dialogs | 🔶 |
+| Map / disconnect network drive, add a network location („Přidat síťové umístění…“) | More menu → Windows' own dialogs and wizard | 🔶 (the wizard opens; it was not gone through to a real server) |
 | Open folders, drives, This PC, Recycle Bin and Network instead of Explorer; Win+E; Explorer windows other apps start with `explorer.exe` | `fm --set-default` (HKCU, undo with `fm --restore-explorer`; the scripts `set-default-fm.ps1` / `restore-explorer.ps1` do the same) and the fm-dialogkit watcher; Control Panel stays Explorer's | ✅ sandbox |
 | "Show in folder" (browsers' downloads, Office, Start's "Open file location") selects the item in fm | fm windows join the shell's window list (IShellWindows) like Explorer's; scripts see them in `Shell.Application.Windows()` (LocationURL, Navigate, Quit) | ✅ (window already open; a cold start is the user's check) |
 | Explorer's command line: a folder, a file (opens its folder, selects it), `/select,`, `/root,`, `::{CLSID}`, `shell:Name`, `file:///`, `\\server` | `target.rs`; what fm cannot show goes to Explorer | ✅ (unit tests, end-to-end runs) |

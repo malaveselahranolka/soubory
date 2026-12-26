@@ -1478,6 +1478,8 @@ fn the_more_menu_edits_the_selection() {
     b.shown_in(Loc::Computer);
     b.app.tab_mut().sel.select_only(0);
     assert_eq!(grey(&mut b), [true, true, false, true, false]);
+    more_menu_at(&mut b.app, POINT::default());
+    assert!(menudev::log().lines().any(|l| l.starts_with("Přidat síťové umístění…") && !l.contains("šedá")));
 }
 
 /// „Domů“ as it lists itself, with folders of the bench as favourites, two of its files as the
