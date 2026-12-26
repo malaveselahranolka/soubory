@@ -792,6 +792,8 @@ pub struct App {
     pub progress_open: bool,
     /// The selection's size as the status bar last added it up, and what for (paint.rs).
     pub picked_sum: std::cell::Cell<(u64, u64)>,
+    /// Of the left (or only) and the right pane.
+    pub reads: [crate::media::Reads; 2],
     pub last_click: Option<(Instant, usize)>,
     /// Set by `--render`: paint without a window.
     pub offscreen: bool,
@@ -873,6 +875,7 @@ impl App {
             under_note: None,
             progress_open: false,
             picked_sum: Default::default(),
+            reads: Default::default(),
             last_click: None,
             offscreen: false,
             pick: None,

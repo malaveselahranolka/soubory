@@ -1687,6 +1687,8 @@ struct Shown {
     selection: (usize, Option<PathBuf>),
     /// That index now.
     first: usize,
+    /// Its tab and what is ticked in the filters.
+    sieve: (u64, Vec<(crate::fsys::SortKey, Vec<String>)>),
 }
 
 #[derive(Clone)]
@@ -1696,8 +1698,8 @@ struct Seen {
     focus: Option<(Kind, bool)>,
     /// What has the focus is ticked. (The rows of duplicates say so by themselves.)
     on: bool,
-    /// The open filter list and what is ticked in all of them.
-    sieve: (Option<crate::fsys::SortKey>, Vec<(crate::fsys::SortKey, Vec<String>)>),
+    /// The open filter list.
+    sieve: Option<crate::fsys::SortKey>,
     /// What the left pane has of the room.
     share: f64,
     /// The sidebar's folder tree (Tree::stamp).
@@ -1727,6 +1729,7 @@ fn shown(app: &App) -> Shown {
         folded: app.shown_groups().iter().filter(|g| g.closed).map(|g| g.label.clone()).collect(),
         selection: (t.sel.count(), first.map(|i| t.path_of(i))),
         first: first.unwrap_or(0),
+        sieve: (t.id, t.sieve.picks.clone()),
     }
 }
 
@@ -1740,7 +1743,7 @@ fn seen(app: &mut App) -> Seen {
             _ => ticked(app, k),
         }),
         focus,
-        sieve: (crate::sieve::menu(app).map(|m| m.col), app.tab().sieve.picks.clone()),
+        sieve: crate::sieve::menu(app).map(|m| m.col),
         share: percent_left(app),
         note: app.status_note.clone(),
         row: crate::palette::rows(app).into_iter().chain(crate::suggest::labels(app)).find(|r| r.1).map(|r| r.0),
@@ -1813,8 +1816,8 @@ pub fn after_paint(app: &mut App) {
             let p: IRawElementProviderSimple = node(hwnd, k, panes::is_right(app)).into();
             let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ToggleToggleStatePropertyId, &state(!on), &state(on));
         }
-        for c in [prev.sieve.0, now.sieve.0].into_iter().flatten().filter(|c| prev.sieve.0 != now.sieve.0 && crate::columns::header_rect(app, *c).is_some()) {
-            let open = now.sieve.0 == Some(c);
+        for c in [prev.sieve, now.sieve].into_iter().flatten().filter(|c| prev.sieve != now.sieve && crate::columns::header_rect(app, *c).is_some()) {
+            let open = now.sieve == Some(c);
             let p: IRawElementProviderSimple = node(hwnd, Kind::Button(Hit::Header(c)), panes::is_right(app)).into();
             let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ExpandCollapseExpandCollapseStatePropertyId, &state(open), &state(!open));
         }
@@ -1853,17 +1856,21 @@ pub fn after_paint(app: &mut App) {
                 let p: IRawElementProviderSimple = node(hwnd, k.clone(), *right).into();
                 let _ = UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId);
             }
-        } else if let Some((k, right)) = now.focus.as_ref().filter(|_| prev.on != now.on && !matches!(app.tab().loc, crate::app::Loc::Duplicates(_))) {
+        } else if let Some((k, right)) = now.focus.as_ref().filter(|_| prev.on != now.on) {
             let state = |on: bool| VARIANT::from(if on { ToggleState_On.0 } else { ToggleState_Off.0 });
             let p: IRawElementProviderSimple = node(hwnd, k.clone(), *right).into();
             let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_ToggleToggleStatePropertyId, &state(prev.on), &state(now.on));
         }
-        // How many are left is said nowhere near the ticks.
-        if prev.sieve.1 != now.sieve.1 && prev.panes.iter().zip(&now.panes).all(|(a, b)| a.as_ref().map(|s| &s.list.0) == b.as_ref().map(|s| &s.list.0)) {
-            say(&if crate::sieve::on(app.tab()) { crate::sieve::count(app.tab()) } else { crate::paint::status_text(app, app.cur) }, NotificationKind_Other);
-        }
         for (right, was, is) in [(false, &prev.panes[0], &now.panes[0]), (true, &prev.panes[1], &now.panes[1])] {
             let (Some(was), Some(is)) = (was, is) else { continue };
+            // How many are left is said nowhere near the ticks.
+            if was.sieve.0 == is.sieve.0 && was.sieve.1 != is.sieve.1 && was.list.0 == is.list.0
+                && let Some(k) = panes::half(app, right)
+            {
+                let t = &app.tabs[k];
+                let text = if crate::sieve::on(t) { crate::sieve::count(t) } else { crate::paint::status_text(app, k) };
+                notify(hwnd, right, &text, NotificationKind_Other);
+            }
             if was.selection == is.selection {
                 continue;
             }

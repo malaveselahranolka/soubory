@@ -65,19 +65,30 @@ struct Want {
     shut: bool,
 }
 
-/// A list, whole: its entries, their number, and the values it needs of each.
-type Whole = (usize, usize, Vec<Prop>);
+/// A list, whole: its entries, their number, the values it needs of each, and the `AGAIN` of that time.
+type Whole = (usize, usize, Vec<Prop>, u64);
+
+/// What a pane of a window knows of its list.
+#[derive(Default)]
+pub struct Reads {
+    /// The list whose sorting, groups and filter have all they need.
+    whole: Whole,
+    /// The place where values nobody knows yet were missing when they were last looked for, and which.
+    missing: Option<(crate::app::Loc, Vec<Prop>)>,
+    /// Something was read for it since it was put in order, and the `LATE` of that time.
+    part: bool,
+    late: u64,
+    /// The first item that missed something then.
+    from: usize,
+}
 
 thread_local! {
     /// Shown, and not read yet.
     static WANTED: RefCell<Vec<Want>> = RefCell::default();
     static BUSY: Cell<bool> = const { Cell::new(false) };
-    /// The list whose sorting, groups and filter have all they need, of either pane.
-    static WHOLE: RefCell<[Whole; 2]> = RefCell::default();
-    /// Something was read for it since it was put in order.
-    static PART: [Cell<bool>; 2] = const { [Cell::new(false), Cell::new(false)] };
-    /// The first item that still missed something when it was last looked for.
-    static FROM: [Cell<usize>; 2] = const { [Cell::new(0), Cell::new(0)] };
+    /// How often `recheck` and `unsorted` were called.
+    static AGAIN: Cell<u64> = const { Cell::new(0) };
+    static LATE: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Files that have any of this. The rest is never opened.
@@ -112,19 +123,20 @@ fn demand(app: &App) -> Vec<Prop> {
     v
 }
 
-/// All of the place, also what a filter hides, for `WHOLE`.
+/// All of the place, also what a filter hides.
 fn list_of(app: &App) -> Whole {
     let v = crate::sieve::whole(app.tab());
-    (v.as_ptr() as usize, v.len(), demand(app))
+    (v.as_ptr() as usize, v.len(), demand(app), AGAIN.get())
 }
 
-fn whole(app: &App) -> bool {
-    WHOLE.with_borrow(|w| w[app.tab().right as usize] == list_of(app))
+pub fn whole(app: &App) -> bool {
+    app.reads[app.tab().right as usize].whole == list_of(app)
 }
 
 /// Not all of the folder is read yet.
 pub fn reading(app: &App) -> bool {
-    !app.offscreen && !demand(app).is_empty() && !whole(app)
+    let t = app.tab();
+    app.reads[t.right as usize].missing.as_ref().is_some_and(|m| m.0 == t.loc && m.1 == demand(app))
 }
 
 /// How long something plays, as a class of a filter or a group: its place and label.
@@ -297,23 +309,23 @@ pub fn forget(paths: &HashSet<&Path>) {
         KNOWN.lock().unwrap().retain(|p, _| !paths.contains(&**p));
         // A list sorted by their size has not all it needs any more.
         SAID.lock().unwrap().retain(|p, _| !paths.contains(&**p));
-        WHOLE.take();
+        recheck();
     }
 }
 
 /// Something may have to be asked again of a list that had all it needs.
 pub fn recheck() {
-    WHOLE.take();
+    AGAIN.set(AGAIN.get() + 1);
 }
 
 /// Values have changed: a list that goes by them is put in order once it has all it needs.
 pub fn unsorted() {
-    PART.with(|p| p.iter().for_each(|x| x.set(true)));
+    LATE.set(LATE.get() + 1);
 }
 
 #[cfg(test)]
 pub fn due() -> bool {
-    PART.with(|p| p[0].take())
+    LATE.take() > 0
 }
 
 /// Reads what was just painted without its values; the whole folder when it is sorted, grouped or
@@ -329,42 +341,51 @@ pub fn ask(app: &mut App) {
     if !by.is_empty() && !t.loading && !whole(app) {
         let dir = t.dir();
         let known: HashSet<(PathBuf, Option<u16>)> = list.iter().map(|x| (x.p.clone(), x.prop)).collect();
-        let (mut cloud, mut more) = (Vec::new(), Vec::new());
+        let (mut cloud, mut more, mut stuck) = (Vec::new(), Vec::new(), false);
         // Enough for this round and to know whether there is more: from where the last one began, and
         // all of it before nothing is said to be missing.
-        let from = FROM.with(|f| f[side].get());
+        let from = app.reads[side].from;
+        let mut first = from;
         for (i, e) in crate::sieve::whole(t).iter().enumerate().skip(from).chain(crate::sieve::whole(t).iter().enumerate().take(from)) {
             let p = e.path_in(&dir);
             for &prop in by.iter().filter(|b| !settled(&p, e, **b)) {
                 match prop {
-                    _ if fsys::hung(&p) => {}
+                    _ if fsys::hung(&p) => stuck = true,
                     Prop::Cloud => cloud.push(p.clone()),
                     Prop::Win(i) => more.push(Want { p: p.clone(), modified: e.modified, prop: Some(i), shut: shut(e) }),
                     _ => more.push(Want { p: p.clone(), modified: e.modified, prop: None, shut: false }),
                 }
             }
             if more.is_empty() && cloud.is_empty() {
-                FROM.with(|f| f[side].set(i + 1));
+                first = i + 1;
             }
             if more.len() >= 200 || cloud.len() >= 200 {
                 break;
             }
         }
-        if more.is_empty() && cloud.is_empty() && list.is_empty() {
-            let now = list_of(app);
-            WHOLE.with_borrow_mut(|w| w[side] = now);
-            in_order(app, by, PART.with(|p| p[side].take()));
+        // (A state on its way is asked about again and again: the last one is good enough to go by.)
+        let missing = (!more.is_empty() || cloud.iter().any(|p| !crate::cloudstate::asked(p))).then(|| (t.loc.clone(), by.clone()));
+        let now = list_of(app);
+        let r = &mut app.reads[side];
+        r.from = first;
+        let turned = std::mem::replace(&mut r.missing, missing.clone()) != missing;
+        if more.is_empty() && cloud.is_empty() && list.is_empty() && !stuck {
+            r.whole = now;
+            if std::mem::take(&mut r.part) | (std::mem::replace(&mut r.late, LATE.get()) != LATE.get()) {
+                in_order(app, by);
+            }
         } else {
             // (States of sync clients tell when they are others: `unsorted`.)
-            if !more.is_empty() || !list.is_empty() {
-                PART.with(|p| p[side].set(true));
-            }
+            r.part |= !more.is_empty() || !list.is_empty();
             more.retain(|m| !known.contains(&(m.p.clone(), m.prop)));
             list.extend(more);
             if !cloud.is_empty() {
                 crate::cloudstate::want(cloud);
                 crate::cloudstate::ask(app);
             }
+        }
+        if turned {
+            app.invalidate();
         }
     }
     list.retain(|x| !fsys::hung(&x.p));
@@ -383,12 +404,12 @@ pub fn ask(app: &mut App) {
     });
 }
 
-/// The last part of the folder has come: now it can be put in order, if it is not. Not from within a frame.
-fn in_order(app: &mut App, by: Vec<Prop>, late: bool) {
+/// The last part of the folder has come: now it can be put in order. Not from within a frame.
+fn in_order(app: &mut App, by: Vec<Prop>) {
     let loc = app.tab().loc.clone();
     crate::bg::run(app, || (), move |app, ()| {
         crate::panes::showing(app, &loc, |app| {
-            if late && demand(app) == by {
+            if demand(app) == by {
                 app.tab_mut().resort_pending = true;
                 app.flush_deferred();
             }
@@ -598,6 +619,28 @@ mod tests {
         assert_eq!(groups(Prop::Length), ["1 až 5 minut"]);
     }
 
+    /// Two windows with lists of their own, one of them not read yet: the other is not looked through again,
+    /// and only the one says that it reads.
+    #[test]
+    fn each_window_knows_its_own_list() {
+        let window = |dir: &str| {
+            let mut app = App::new(crate::app::Loc::Folder(dir.into()));
+            let t = app.tab_mut();
+            (t.view, t.sort, t.entries, t.loading) = (crate::app::View::List, SortKey::Media(Prop::Artist), vec![crate::app::tests::test_entry("a.mp3")], false);
+            app
+        };
+        let mut a = window(r"Q:\hudba-a");
+        let e = a.tab().entries[0].clone();
+        KNOWN.lock().unwrap().insert(PathBuf::from(r"Q:\hudba-a\a.mp3"), (e.modified, Arc::new(Info::default())));
+        let mut b = window(r"Q:\hudba-b");
+        ask(&mut a);
+        ask(&mut b);
+        assert_eq!([&a, &b].map(|w| (whole(w), reading(w))), [(true, false), (false, true)]);
+        // The same place anew: nothing is said before something is found to be missing.
+        a.tab_mut().entries = vec![e];
+        assert_eq!((whole(&a), reading(&a)), (false, false));
+    }
+
     /// Sorted by a column of Windows, as `ask` reads it.
     #[test]
     fn a_list_sorts_by_what_windows_says() {
@@ -681,9 +724,9 @@ mod tests {
             label(&p, &row, Prop::Dimensions)
         };
         assert_eq!(size(), "40 × 24");
-        WHOLE.with_borrow_mut(|w| w[0] = (1, 1, vec![Prop::Dimensions]));
+        let again = AGAIN.get();
         crate::shell::run_command(&mut app, crate::shell::C_TURN_RIGHT);
-        assert_eq!((size().as_str(), WHOLE.with_borrow(|w| w[0].clone())), ("24 × 40", Whole::default()));
+        assert_eq!((size().as_str(), AGAIN.get()), ("24 × 40", again + 1));
         crate::undo::undo(&mut app);
         assert_eq!(size(), "40 × 24");
         crate::undo::redo(&mut app);

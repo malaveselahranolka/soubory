@@ -324,6 +324,11 @@ pub fn missing(p: &Path, e: &Entry) -> bool {
     e.shell.is_none() && in_cloud(p) && map().get(p).is_none_or(|k| k.0 < SINCE.get()) && !crate::links::remote(p)
 }
 
+/// Some state of it is known, though it may be another one by now.
+pub fn asked(p: &Path) -> bool {
+    map().contains_key(p)
+}
+
 /// These too, though not on screen.
 pub fn want(list: Vec<PathBuf>) {
     WANTED.with_borrow_mut(|w| w.extend(list));
@@ -469,14 +474,14 @@ mod tests {
             ROOTS.lock().unwrap().push(lower(dir));
             map().insert(p.clone(), (ROUND.get(), Cloud { state: Some(state), shared: false }));
             crate::media::ask(app);
-            assert!(!missing(&p, &e) && !crate::media::reading(app), "all is known");
+            assert!(!missing(&p, &e) && crate::media::whole(app), "all is known");
         };
         says(&mut app, Local);
         again();
         assert!(!missing(&p, &e));
         map().insert(p.clone(), (ROUND.get(), Cloud { state: Some(Syncs), shared: false }));
         again();
-        assert!(missing(&p, &e) && crate::media::reading(&app), "it may be done by now");
+        assert!(missing(&p, &e) && !crate::media::whole(&app), "it may be done by now");
         says(&mut app, Local);
         app.ask_again();
         assert!(missing(&p, &e), "F5");

@@ -183,6 +183,17 @@ fn the_arrow_goes_on_from_a_file_that_is_gone() {
     l.follow();
     assert_eq!(shown(&mut l, VK_UP), v[1]);
     std::fs::rename(&aside, &v[2]).unwrap();
+    // The last one: there is none after it.
+    l.app.reload(None);
+    for (vk, to) in [(VK_UP, &v[2]), (VK_DOWN, &v[2])] {
+        l.on("d.txt");
+        std::fs::rename(&v[3], &aside).unwrap();
+        l.app.reload(None);
+        l.follow();
+        assert_eq!(shown(&mut l, vk), *to);
+        std::fs::rename(&aside, &v[3]).unwrap();
+        l.app.reload(None);
+    }
 }
 
 /// Another program deletes a file and writes it anew: nobody has to select it for the preview to follow.

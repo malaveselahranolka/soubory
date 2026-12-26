@@ -624,7 +624,8 @@ impl App {
         if matches!(h, Hit::Progress | Hit::ProgressBtn(..) | Hit::ProgressCard) {
             return;
         }
-        if !matches!(h, Hit::Sieve(_)) {
+        if !matches!(h, Hit::Sieve(_)) && self.sieve.is_some() {
+            self.kb = false;
             crate::sieve::close(self);
         }
         if self.lay.header.is_some_and(|r| r.contains(x, y)) {

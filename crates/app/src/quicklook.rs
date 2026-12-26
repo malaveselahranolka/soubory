@@ -496,7 +496,8 @@ fn rowless(app: &mut App) {
         if t.loading || ql.index.0 == 0 || ours || ql.entry.id_only() || row(t, ql).is_some() {
             return None;
         }
-        ql.index.0 = 0;
+        // (Where it was stands in the other one.)
+        ql.index = (0, ql.index.0);
         ql.invalidate();
         Some(ql.path.clone())
     });
@@ -544,9 +545,11 @@ fn step(app: &mut App, vk: VIRTUAL_KEY) {
         app.key(vk, false, false, false);
     } else {
         let sel = &mut app.tab_mut().sel;
-        // The file on show has gone from the list: the next one has its place by now.
-        let there = with_ql(|ql| ql.index.0 == 0) == Some(true) && sel.count() == 0 && sel.focus.is_some();
-        sel.move_by(if matches!(vk, VK_LEFT | VK_UP) { -1 } else { !there as isize }, false, false);
+        let up = matches!(vk, VK_LEFT | VK_UP);
+        // The file on show has gone from the list: the next one has its place by now, or the one before it.
+        let gone = with_ql(|ql| ql.index).filter(|i| i.0 == 0 && sel.count() == 0);
+        let there = gone.zip(sel.focus).is_some_and(|(i, f)| up == (f + 1 < i.1));
+        sel.move_by(if there { 0 } else if up { -1 } else { 1 }, false, false);
         app.reveal_focus();
     }
     app.invalidate();
