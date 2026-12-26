@@ -1474,6 +1474,28 @@ fn the_more_menu_edits_the_selection() {
         b.pick(&["sub"]);
         assert!(takes_paste(&b.app), "into the selected folder");
     }
+    // From the Bin a thing goes for good, though it has a path; from a library it goes there.
+    let bin = crate::shellns::ShellId::known(&windows::Win32::UI::Shell::FOLDERID_RecycleBinFolder).unwrap();
+    let other = crate::shellns::ShellId::parse(&b.root.to_string_lossy()).unwrap();
+    for (id, says) in [(bin, "Trvale odstranit…"), (other, "Přesunout do koše")] {
+        // (Rows of our own: the real Bin is not listed.)
+        super::picture_tests::listed(&mut b, Loc::Shell { id: id.clone(), name: "x".into() }, &["one/a.txt"]);
+        b.app.tab_mut().entries[0].shell = Some(id);
+        menudev::log();
+        more_menu_at(&mut b.app, POINT::default());
+        let log = menudev::log();
+        assert!(log.lines().any(|l| l.starts_with(says)), "{says}: {log}");
+    }
+    // A network location, a drive: what they are called is asked of nobody, their server may be off.
+    b.shown_in(Loc::Computer);
+    let mut e = b.app.tab().entries[0].clone();
+    for (at, off) in [(b.root.clone(), true), (fsys::free_drive(0), false)] {
+        (e.full, e.shell) = (Some(at), None);
+        b.app.tab_mut().entries[0] = e.clone();
+        b.app.tab_mut().sel.select_only(0);
+        crate::shellns::ASKED.set(0);
+        assert_eq!((grey(&mut b)[2], crate::shellns::ASKED.get()), (off, 0), "{:?}", e.full);
+    }
     // It lists the real drives; only the label of one can be edited.
     b.shown_in(Loc::Computer);
     b.app.tab_mut().sel.select_only(0);

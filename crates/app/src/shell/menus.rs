@@ -829,8 +829,8 @@ fn edits(app: &App) -> [bool; 4] {
         let ours = !t.loc.only_shows();
         return [ours, true, ours, ours];
     }
-    // The label of a drive.
-    let named = n == 1 && t.loc == Loc::Computer && crate::shellns::edit_name(app, t.sel.indices()[0]).is_some();
+    // The label of a drive, the name of a phone. Nobody is asked: F2 says when it cannot be.
+    let named = n == 1 && t.loc == Loc::Computer && t.sel.first().is_some_and(|i| t.entries[i].shell.is_some() || t.entries[i].full.as_deref().is_some_and(crate::shellns::near));
     [false, false, named, false]
 }
 
@@ -854,8 +854,11 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         append(m, C_COPY, "Kopírovat\tCtrl+C", false, copy);
         append(m, C_PASTE, paste_label(), false, takes_paste(app) && can_paste());
         append(m, C_RENAME, "Přejmenovat\tF2", false, rename);
+        let t = app.tab();
+        // What is in the Bin, an archive or a phone goes for good, after Windows' own question.
+        let gone = matches!(&t.loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id) || t.sel.indices().iter().any(|&i| t.entries[i].full.is_none()));
         // On the shelf the key is not for files.
-        append(m, C_DELETE, if app.tab().loc == Loc::Shelf { "Přesunout do koše" } else { "Přesunout do koše\tDelete" }, false, delete);
+        append(m, C_DELETE, if t.loc == Loc::Shelf { "Přesunout do koše" } else if gone { "Trvale odstranit…\tDelete" } else { "Přesunout do koše\tDelete" }, false, delete);
         sep(m);
         crate::viewmenu::view_items(app, m);
         crate::viewmenu::selection_items(app, m);

@@ -106,7 +106,13 @@ pub fn fs_path(id: &ShellId) -> Option<PathBuf> {
     })
 }
 
+// So many times this thread asked, which may take as long as a phone or a server likes.
+#[cfg(test)]
+thread_local!(pub(crate) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 fn attributes(id: &ShellId, ask: SFGAO_FLAGS) -> SFGAO_FLAGS {
+    #[cfg(test)]
+    ASKED.set(ASKED.get() + 1);
     unsafe { SHCreateItemFromIDList::<IShellItem>(id.as_ptr()).and_then(|i| i.GetAttributes(ask)).unwrap_or_default() }
 }
 
@@ -434,7 +440,6 @@ pub fn selection(app: &App) -> Option<Sel> {
     // A phone has only an ID, and the shell takes several only from one folder (ui_object). That is
     // so with the drives of this computer beside it: they get theirs too. With anything else, and
     // with a drive that would keep the window waiting for it, the phone stays out (left_out).
-    let near = |p: &Path| crate::fsys::is_letter(p) && !crate::fsys::busy(p) && crate::devices::gone(p).is_none();
     let by_id = |&i: &usize| t.entries[i].shell.is_some() || t.entries[i].full.as_deref().is_some_and(near);
     if !matches!(t.loc, Loc::Shell { .. }) && (idx.iter().all(|&i| t.entries[i].shell.is_none()) || !idx.iter().all(by_id)) {
         return Some(Sel::Paths(t.selected_paths()));
@@ -442,6 +447,11 @@ pub fn selection(app: &App) -> Option<Sel> {
     let id = |i: usize| t.entries[i].shell.clone().or_else(|| t.entries[i].full.as_ref().and_then(|p| ShellId::parse(&p.to_string_lossy())));
     let ids: Vec<ShellId> = idx.into_iter().filter_map(id).collect();
     (!ids.is_empty()).then_some(Sel::Ids(ids))
+}
+
+/// A drive that may be asked about on the UI thread.
+pub fn near(p: &Path) -> bool {
+    crate::fsys::is_letter(p) && !crate::fsys::busy(p) && crate::devices::gone(p).is_none()
 }
 
 /// What is selected and does not go along with the paths of the rest.
@@ -633,10 +643,11 @@ pub fn no_rename(app: &mut App) {
 }
 
 /// What Windows lets one do with the first selected item of a shell place: cut, copy, rename, delete.
+/// All of it when a phone or a server does not say so in time: the commands themselves tell.
 pub fn allows(app: &App) -> [bool; 4] {
-    let Some(Sel::Ids(ids)) = selection(app) else { return [false; 4] };
-    let a = attributes(&ids[0], SFGAO_CANMOVE | SFGAO_CANCOPY | SFGAO_CANRENAME | SFGAO_CANDELETE);
-    [SFGAO_CANMOVE, SFGAO_CANCOPY, SFGAO_CANRENAME, SFGAO_CANDELETE].map(|k| a.contains(k))
+    let Some(Sel::Ids(mut ids)) = selection(app) else { return [false; 4] };
+    let (id, all) = (ids.swap_remove(0), [SFGAO_CANMOVE, SFGAO_CANCOPY, SFGAO_CANRENAME, SFGAO_CANDELETE]);
+    crate::bg::within(crate::shell::DRAG_WAIT, move || attributes(&id, all[0] | all[1] | all[2] | all[3])).map_or([true; 4], |a| all.map(|k| a.contains(k)))
 }
 
 fn rename_id(app: &App, i: usize) -> Option<ShellId> {
@@ -1018,8 +1029,11 @@ mod tests {
             crate::win::begin_rename(&mut app);
             assert_eq!(app.status_note.take().unwrap().text, "V archivu nelze přejmenovávat. Nejdřív ho rozbalte.", "{rows:?}");
             crate::shell::menudev::log();
+            ASKED.set(0);
             crate::shell::more_menu(&mut app);
             let log = crate::shell::menudev::log();
+            assert_eq!(ASKED.get(), 0, "a phone or an archive on a server may let the window wait");
+            assert!(log.contains("Trvale odstranit… | Delete") && !log.contains("do koše"), "it goes nowhere it could come back from: {log}");
             assert!(log.lines().any(|l| l.starts_with("Přejmenovat") && l.contains("šedá")) && log.lines().any(|l| l.starts_with("Kopírovat |") && !l.contains("šedá")), "{log}");
         }
         std::fs::remove_dir_all(&d).unwrap();
