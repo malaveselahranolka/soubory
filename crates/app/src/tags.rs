@@ -1,9 +1,10 @@
 //! Finder colour tags, stored in `%LOCALAPPDATA%\fm\tags.tsv` (never written into the files).
 //! One line per tagged item: `<mask>\t<full path>`. Our own renames and moves carry tags along.
+use crate::bg;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex, MutexGuard, mpsc},
     time::{Duration, Instant},
 };
 
@@ -17,17 +18,105 @@ struct Store {
     map: Option<Map>,
     tried: Option<Instant>,
     backed_up: bool,
-    error: bool,
     /// What followed the user's files but could not be saved yet.
     owed: Vec<Change>,
 }
 
-/// One store for the whole process: file operations finish on threads of their own.
+/// The file's side of the tags: it is held while the disk is asked, so by `bg::save` alone.
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
-fn with<R>(f: impl FnOnce(&mut Store) -> R) -> R {
-    let mut s = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    f(s.get_or_insert_with(|| Store::new(dir().join("tags.tsv"))))
+/// The tags as this process knows them, for whoever looks (every row that is drawn) and for file
+/// operations, which finish on threads of their own. No disk is asked while it is held.
+struct Seen {
+    /// None until the file was read.
+    map: Option<Map>,
+    /// On their way to the file and in `map` already. The user's own are taken back if they cannot be saved,
+    /// and whoever made them is told.
+    todo: VecDeque<(Arc<dyn Fn(&mut Map) -> bool + Send + Sync>, Option<mpsc::Sender<bool>>)>,
+    /// The file still lacks something that could not be written.
+    owed: bool,
+    tried: Option<Instant>,
+    /// The UI thread went on without the file.
+    late: bool,
+}
+
+static SEEN: Mutex<Seen> = Mutex::new(Seen { map: None, todo: VecDeque::new(), owed: false, tried: None, late: false });
+
+fn seen() -> MutexGuard<'static, Seen> {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Asks the tags. On the UI thread the file is waited for a moment, once; when it takes longer the tags
+/// appear when they are read. An unreadable file (a lock by a virus scan or a sync) is asked again later.
+fn with<R: Default>(f: impl FnOnce(&Map) -> R) -> R {
+    let mut s = seen();
+    if s.map.is_none() || s.owed {
+        let due = s.tried.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+        if due {
+            s.tried = Some(Instant::now());
+        }
+        let (unread, ui) = (s.map.is_none(), !crate::win::hub().is_invalid());
+        drop(s);
+        if due {
+            bg::save(|| sync(false));
+        }
+        if unread && (due || !ui) {
+            bg::saved(if ui { bg::MOMENT } else { bg::LONG });
+        }
+        s = seen();
+        s.late |= unread && due && s.map.is_none();
+    }
+    s.map.as_ref().map(f).unwrap_or_default()
+}
+
+/// Makes a change: seen at once, in the file when the disk gets to it.
+fn change(c: impl Fn(&mut Map) -> bool + Send + Sync + 'static, told: Option<mpsc::Sender<bool>>) {
+    let c = Arc::new(c);
+    let mut s = seen();
+    if let Some(m) = &mut s.map {
+        c(m);
+    }
+    s.todo.push_back((c, told));
+    drop(s);
+    bg::save(|| sync(true));
+}
+
+/// [`change`] for what the user asked for: whether it was saved comes back.
+fn asked(c: impl Fn(&mut Map) -> bool + Send + Sync + 'static) -> mpsc::Receiver<bool> {
+    let (told, saved) = mpsc::channel();
+    change(c, Some(told));
+    saved
+}
+
+/// Takes the next change to the file (`next`), or reads it and writes what is owed. For `bg::save`.
+fn sync(next: bool) {
+    let next = if next { seen().todo.front().cloned() } else { None };
+    let (done, mut told) = (next.is_some(), None);
+    let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let store = store.get_or_insert_with(|| Store::new(dir().join("tags.tsv")));
+    match next {
+        Some((c, Some(tell))) => told = Some((tell, store.change(move |m| c(m)))),
+        Some((c, None)) => store.follow(move |m| c(m)),
+        None => store.read(|_| ()),
+    }
+    let mut map = store.map.clone();
+    let mut s = seen();
+    if done {
+        s.todo.pop_front();
+    }
+    if let Some(m) = &mut map {
+        s.todo.iter().for_each(|c| _ = c.0(m));
+    }
+    (s.map, s.owed) = (map, !store.owed.is_empty());
+    let late = std::mem::take(&mut s.late);
+    drop(s);
+    let back = told.is_some_and(|(tell, saved)| {
+        _ = tell.send(saved);
+        !saved
+    });
+    if late || back {
+        crate::fsys::post_hub(crate::win::WM_APP_KNOWN, crate::fsys::KNOWN_TAGS);
+    }
 }
 
 pub fn dir() -> PathBuf {
@@ -41,11 +130,10 @@ fn key(p: &Path) -> String {
 
 impl Store {
     fn new(file: PathBuf) -> Store {
-        Store { file, map: None, tried: None, backed_up: false, error: false, owed: Vec::new() }
+        Store { file, map: None, tried: None, backed_up: false, owed: Vec::new() }
     }
 
-    /// Asks the tags as this process knows them: this runs for every row that is drawn. An
-    /// unreadable file (a lock by a virus scan or a sync) looks empty and is asked again later.
+    /// Asks the tags as they are in the file, with what is owed to it. An unreadable one looks empty.
     fn read<R: Default>(&mut self, f: impl FnOnce(&Map) -> R) -> R {
         let wants = self.map.is_none() || !self.owed.is_empty();
         if wants && self.tried.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
@@ -70,6 +158,10 @@ impl Store {
         for c in self.owed.iter().chain(new) {
             changed |= c(&mut m);
         }
+        #[cfg(test)]
+        if m.values().any(|v| v.1.ends_with(UNSAVEABLE)) {
+            return Err(std::io::Error::other("a test's"));
+        }
         if changed {
             save(&self.file, &m, !self.backed_up)?;
             self.backed_up = true;
@@ -79,13 +171,13 @@ impl Store {
         Ok(())
     }
 
-    /// What the user asked for: done in the file, or said to have failed (`failed`).
-    fn change(&mut self, c: impl Fn(&mut Map) -> bool + Send + 'static) {
+    /// What the user asked for: done in the file, or not at all. Says which.
+    fn change(&mut self, c: impl Fn(&mut Map) -> bool + Send + 'static) -> bool {
         let r = self.write(Some(&(Box::new(c) as Change)), Duration::from_secs(1));
-        self.error = r.is_err();
-        if let Err(e) = r {
+        if let Err(e) = &r {
             crate::prefs::log(&format!("tags not saved: {e}"));
         }
+        r.is_ok()
     }
 
     /// What follows the user's files. When it cannot be saved now it is not lost: it holds in
@@ -103,6 +195,10 @@ impl Store {
     }
 }
 
+/// A tag of a file of this name cannot be saved, for tests.
+#[cfg(test)]
+pub const UNSAVEABLE: &str = "fm-neulozi-se.txt";
+
 /// Keeps other processes from writing the tags while it is held. A file and not a mutex: one made
 /// by a process run as administrator would be closed to the others.
 fn turn(file: &Path, wait: Duration) -> std::io::Result<std::fs::File> {
@@ -114,11 +210,6 @@ fn turn(file: &Path, wait: Duration) -> std::io::Result<std::fs::File> {
             r => return r,
         }
     }
-}
-
-/// Whether the last change could not be kept.
-pub fn failed() -> bool {
-    with(|s| std::mem::take(&mut s.error))
 }
 
 fn load(file: &Path) -> std::io::Result<Map> {
@@ -167,49 +258,61 @@ fn save(file: &Path, m: &Map, backup: bool) -> std::io::Result<()> {
 }
 
 pub fn mask(p: &Path) -> u8 {
-    with(|s| s.read(|m| m.get(&key(p)).map_or(0, |e| e.0)))
+    with(|m| m.get(&key(p)).map_or(0, |e| e.0))
 }
 
 /// Tags present on every one of `paths` (for the checkmarks in the menu).
 pub fn mask_of_all(paths: &[PathBuf]) -> u8 {
-    with(|s| s.read(|m| all(m, paths)))
+    with(|m| all(m, paths))
 }
 
 fn all(m: &Map, paths: &[PathBuf]) -> u8 {
     paths.iter().map(|p| m.get(&key(p)).map_or(0, |e| e.0)).fold(if paths.is_empty() { 0 } else { 0x7F }, |a, b| a & b)
 }
 
-/// Adds tag `i` to all paths, or removes it when all of them have it.
-pub fn toggle(paths: &[PathBuf], i: usize) {
+/// Adds tag `i` to all paths, or removes it when all of them have it. Whether it was saved comes back, as
+/// from all that the user does here (for `shell::tagged`).
+pub fn toggle(paths: &[PathBuf], i: usize) -> mpsc::Receiver<bool> {
     let (bit, on, paths) = (1u8 << i, mask_of_all(paths) & 1 << i == 0, paths.to_vec());
-    with(|s| {
-        s.change(move |m| {
-            for p in &paths {
-                let e = m.entry(key(p)).or_insert((0, p.clone()));
-                if on { e.0 |= bit } else { e.0 &= !bit }
-            }
-            m.retain(|_, v| v.0 != 0);
-            true
-        })
-    });
+    asked(move |m| {
+        for p in &paths {
+            let e = m.entry(key(p)).or_insert((0, p.clone()));
+            if on { e.0 |= bit } else { e.0 &= !bit }
+        }
+        m.retain(|_, v| v.0 != 0);
+        true
+    })
 }
 
 /// Adds tag `i` to all paths (dropping items onto a tag in the sidebar).
-pub fn add(paths: &[PathBuf], i: usize) {
+pub fn add(paths: &[PathBuf], i: usize) -> mpsc::Receiver<bool> {
     let paths = paths.to_vec();
-    with(|s| {
-        s.change(move |m| {
-            for p in &paths {
-                m.entry(key(p)).or_insert((0, p.clone())).0 |= 1 << i;
-            }
-            true
-        })
-    });
+    asked(move |m| {
+        for p in &paths {
+            m.entry(key(p)).or_insert((0, p.clone())).0 |= 1 << i;
+        }
+        true
+    })
 }
 
-pub fn clear(paths: &[PathBuf]) {
+pub fn clear(paths: &[PathBuf]) -> mpsc::Receiver<bool> {
     let paths = paths.to_vec();
-    with(|s| s.change(move |m| paths.iter().fold(false, |c, p| m.remove(&key(p)).is_some() | c)));
+    asked(move |m| paths.iter().fold(false, |c, p| m.remove(&key(p)).is_some() | c))
+}
+
+/// Files took the place of others (where, the tags of the old one) and keep their tags.
+pub fn kept(items: Vec<(PathBuf, u8)>) {
+    if !items.is_empty() {
+        change(
+            move |m| {
+                for (p, mask) in &items {
+                    m.entry(key(p)).or_insert((0, p.clone())).0 |= mask;
+                }
+                true
+            },
+            None,
+        );
+    }
 }
 
 /// Tags follow items fm moved or renamed (from, to), with everything under a moved folder. In
@@ -217,7 +320,7 @@ pub fn clear(paths: &[PathBuf]) {
 pub fn moved(pairs: &[(PathBuf, PathBuf)]) {
     if !pairs.is_empty() {
         let pairs = pairs.to_vec();
-        with(|s| s.follow(move |m| follow(m, &pairs)));
+        change(move |m| follow(m, &pairs), None);
     }
 }
 
@@ -226,13 +329,14 @@ pub fn moved(pairs: &[(PathBuf, PathBuf)]) {
 pub fn gone(paths: &[PathBuf]) {
     if !paths.is_empty() {
         let gone: std::collections::HashSet<String> = paths.iter().map(|p| key(p)).collect();
-        with(|s| {
-            s.follow(move |m| {
+        change(
+            move |m| {
                 let n = m.len();
                 m.retain(|_, (_, p)| !p.ancestors().any(|d| gone.contains(&key(d))));
                 m.len() != n
-            })
-        });
+            },
+            None,
+        );
     }
 }
 
@@ -245,15 +349,15 @@ pub fn at(p: &Path, tail: &Path) -> PathBuf {
 pub fn under(paths: &[PathBuf]) -> Vec<(usize, PathBuf, u8)> {
     let tops: HashMap<String, usize> = paths.iter().enumerate().map(|(i, p)| (key(p), i)).collect();
     let of = |(mask, p): &(u8, PathBuf)| p.ancestors().find_map(|d| Some((*tops.get(&key(d))?, p.strip_prefix(d).ok()?.to_path_buf(), *mask)));
-    with(|s| s.read(|m| m.values().filter_map(of).collect()))
+    with(|m| m.values().filter_map(of).collect())
 }
 
 /// Items came from the bin (from, to, their tags): they have exactly these, none of a file whose
 /// place they took.
 pub fn came_back(items: Vec<(PathBuf, PathBuf, u8)>) {
     if !items.is_empty() {
-        with(|s| {
-            s.follow(move |m| {
+        change(
+            move |m| {
                 let mut changed = false;
                 for (from, to, mask) in &items {
                     changed |= m.remove(&key(from)).is_some();
@@ -261,8 +365,9 @@ pub fn came_back(items: Vec<(PathBuf, PathBuf, u8)>) {
                     changed |= old.map_or(0, |o| o.0) != *mask;
                 }
                 changed
-            })
-        });
+            },
+            None,
+        );
     }
 }
 
@@ -343,13 +448,13 @@ pub fn bin_item(p: &Path) -> Option<PathBuf> {
 
 /// The tagged items that are in the Recycle Bin, as this process knows them, by their paths alone.
 pub fn in_bin() -> Vec<PathBuf> {
-    with(|s| s.read(|m| m.values().filter(|(_, p)| binned(p)).map(|(_, p)| p.clone()).collect()))
+    with(|m| m.values().filter(|(_, p)| binned(p)).map(|(_, p)| p.clone()).collect())
 }
 
 /// Every item carrying tag `i` (fsys::entries_of leaves out what no longer exists), on a worker.
 /// What is in the Recycle Bin waits there with its tags and is not listed.
 pub fn items_with(i: usize) -> Vec<PathBuf> {
-    let all: Vec<PathBuf> = with(|s| s.read(|m| m.values().filter(|(mask, _)| mask & (1 << i) != 0).map(|(_, p)| p.clone()).collect()));
+    let all: Vec<PathBuf> = with(|m| m.values().filter(|(mask, _)| mask & (1 << i) != 0).map(|(_, p)| p.clone()).collect());
     // (The windows do not wait for that disk: the tags are free again by now.)
     all.into_iter().filter(|p| !binned(p) || !crate::fsys::hung(p) && !real_bin(p)).collect()
 }
@@ -407,14 +512,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Every row that is drawn asks for its tags. They are written, flushed to the disk, by the end of an
+    /// operation on whatever thread it ran: that must keep nobody from looking.
+    #[test]
+    fn whoever_looks_does_not_wait_for_the_file() {
+        let p = PathBuf::from(format!(r"C:\fm-look-{}\a.txt", std::process::id()));
+        add(&[p.clone()], 1);
+        let writes = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let its = p.clone();
+        let looks = std::thread::spawn(move || tx.send(mask(&its)));
+        let seen = rx.recv_timeout(Duration::from_secs(10));
+        drop(writes);
+        looks.join().unwrap().ok();
+        clear(&[p]);
+        assert_eq!(seen, Ok(2));
+    }
+
+    /// The end of an operation is told to the UI thread, and there the tags follow what was moved.
+    #[test]
+    fn tags_follow_at_once_and_are_saved_later() {
+        let [a, b] = ["a", "b"].map(|n| PathBuf::from(format!(r"C:\fm-later-{}\{n}.txt", std::process::id())));
+        add(&[a.clone()], 2);
+        crate::win::stand_in_hub();
+        let slow = crate::bg::slow_disk();
+        moved(&[(a.clone(), b.clone())]);
+        let kept = || load(&dir().join("tags.tsv")).unwrap();
+        assert_eq!([&a, &b].map(|p| mask(p)), [0, 4]);
+        assert!(kept().contains_key(&key(&a)));
+        drop(slow);
+        assert!(crate::bg::saved(crate::bg::LONG));
+        assert_eq!((kept().get(&key(&a)), kept().get(&key(&b)).map(|e| e.0)), (None, Some(4)));
+        clear(&[b.clone()]);
+        assert!(crate::bg::saved(crate::bg::LONG) && !kept().contains_key(&key(&b)));
+    }
+
     fn folder(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("fm-tags-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }
-    fn set(s: &mut Store, p: &str, mask: u8) {
+    fn set(s: &mut Store, p: &str, mask: u8) -> bool {
         let p = PathBuf::from(p);
-        s.change(move |m| m.insert(key(&p), (mask, p.clone())).is_none_or(|o| o.0 != mask));
+        s.change(move |m| m.insert(key(&p), (mask, p.clone())).is_none_or(|o| o.0 != mask))
     }
 
     /// A window run as administrator is a process of its own with its own copy of the tags.
@@ -454,8 +594,7 @@ mod tests {
         set(&mut s, r"C:\x\a.txt", 1);
         let held = turn(&s.file, Duration::ZERO).unwrap();
         // The user is told, and nothing pretends to be tagged.
-        set(&mut s, r"C:\x\b.txt", 1);
-        assert!(s.error && s.map.as_ref().unwrap().len() == 1);
+        assert!(!set(&mut s, r"C:\x\b.txt", 1) && s.map.as_ref().unwrap().len() == 1);
         // A move that took its tag along is kept until it can be written.
         s.follow(|m| follow(m, &pairs(&[(r"C:\x\a.txt", r"C:\y\a.txt")])));
         let want = map(&[(r"C:\y\a.txt", 1)]);

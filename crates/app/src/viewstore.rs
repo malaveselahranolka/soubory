@@ -443,14 +443,9 @@ pub fn flush(hwnd: HWND) {
     STORE.with(|s| {
         let mut s = s.borrow_mut();
         let Some(f) = s.file.clone().filter(|_| s.changed) else { return };
-        s.changed = !write(&f, &s.text());
+        s.changed = false;
+        crate::prefs::write(&f, s.text());
     });
-}
-
-fn write(f: &Path, text: &str) -> bool {
-    let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new("")));
-    let tmp = f.with_extension("tmp");
-    std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, f).is_ok()
 }
 
 /// "Použít pro všechny složky": this look is the default and no folder keeps its own.
@@ -559,6 +554,25 @@ mod tests {
         moved(&crate::follow::Ways::of(&[crate::shell::ops::Fact::Moved(r"X:\a".into(), r"Y:\b".into())]), true);
         let text = std::fs::read_to_string(&f).unwrap_or_default();
         assert!(text.contains(r"y:\b") && !text.contains(r"x:\a"), "{text}");
+        std::fs::remove_file(&f).unwrap();
+    }
+
+    #[test]
+    fn a_slow_disk_holds_nobody_while_the_views_are_saved() {
+        crate::win::stand_in_hub();
+        let f = std::env::temp_dir().join(format!("fm-views-slow-{}.txt", std::process::id()));
+        STORE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.file = Some(f.clone());
+            s.set(r"x:\a".into(), Look { view: View::Tiles, ..Look::default() });
+            s.changed = true;
+        });
+        let slow = crate::bg::slow_disk();
+        flush(HWND::default());
+        assert!(!f.exists());
+        drop(slow);
+        assert!(crate::bg::saved(crate::bg::LONG));
+        assert!(std::fs::read_to_string(&f).unwrap().contains(r"x:\a"));
         std::fs::remove_file(&f).unwrap();
     }
 

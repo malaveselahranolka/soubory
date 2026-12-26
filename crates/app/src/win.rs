@@ -319,6 +319,13 @@ pub fn hub() -> HWND {
     HUB.with(|h| HWND(h.get() as *mut c_void))
 }
 
+/// This thread is the UI thread of a running fm, for tests; nobody reads what is posted to it.
+#[cfg(test)]
+pub fn stand_in_hub() {
+    let h = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.unwrap();
+    HUB.with(|c| c.set(h.0 as isize));
+}
+
 /// The user's environment as it is now (Explorer does the same): programs fm starts get today's
 /// PATH, not the one from sign-in or from the terminal that started fm.
 pub fn refresh_env() {
@@ -649,6 +656,8 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         }
         crate::search::stop();
         crate::shellwin::finish();
+        // (What still writes keeps the process anyway, unless Windows ends it.)
+        crate::bg::saved(std::time::Duration::from_secs(10));
         msg.wParam.0 as i32
     }
 }
@@ -1179,9 +1188,15 @@ fn answered() {
 }
 
 /// WM_APP_KNOWN: names, free space or a drive that kept everyone waiting.
-fn known(what: usize) {
+pub(crate) fn known(what: usize) {
     if what == crate::fsys::KNOWN_ANSWER {
         return answered();
+    }
+    if what == crate::fsys::KNOWN_TAGS {
+        return for_each_app(|a| crate::shell::show_tags(a, a.busy()));
+    }
+    if what == crate::fsys::KNOWN_NAMES {
+        crate::fsys::names_heard();
     }
     for_each_app(|a| match what {
         crate::fsys::KNOWN_SPACE => {
@@ -1319,6 +1334,7 @@ unsafe extern "system" fn hub_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                         crate::prefs::save(a);
                     });
                     crate::session::end(true);
+                    crate::bg::saved(std::time::Duration::from_secs(4));
                     crate::search::stop();
                     crate::progress::wait_for_end(since);
                     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);

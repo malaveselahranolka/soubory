@@ -73,11 +73,7 @@ fn save() {
         let lines = a.iter().map(|v| format!("address={v}\n")).chain(s.iter().map(|v| format!("search={v}\n")));
         lines.collect::<String>()
     });
-    let _ = std::fs::create_dir_all(crate::prefs::data_dir());
-    let tmp = file().with_extension("tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, file());
-    }
+    crate::prefs::write(&file(), text);
 }
 
 #[cfg(test)]

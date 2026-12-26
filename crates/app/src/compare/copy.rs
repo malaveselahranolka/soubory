@@ -342,14 +342,9 @@ pub fn start(app: &App, roots: [PathBuf; 2], side: usize, plan: Vec<Diff>) {
         r
     };
     let after = move |app: Option<&mut App>, r: &Report| {
-        let o = std::mem::take(&mut *out.lock().unwrap());
+        let mut o = std::mem::take(&mut *out.lock().unwrap());
         // The old versions have taken theirs into the bin by now.
-        for i in 0..8 {
-            let v: Vec<PathBuf> = o.tags.iter().filter(|t| t.1 & 1 << i != 0).map(|t| t.0.clone()).collect();
-            if !v.is_empty() {
-                crate::tags::add(&v, i);
-            }
-        }
+        crate::tags::kept(std::mem::take(&mut o.tags));
         for p in o.stuck.iter().map(|s| &s.0).chain(&o.litter) {
             crate::prefs::log(&format!("comparing: left {}", p.display()));
         }
