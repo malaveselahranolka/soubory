@@ -2008,6 +2008,37 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A header opens its filter, whose values are check boxes after the headers; the count takes it off.
+    #[test]
+    fn the_filter_of_a_column_is_in_the_tree() {
+        let mut app = App::new(crate::app::Loc::Folder(r"C:\x".into()));
+        app.offscreen = true;
+        (app.w, app.h) = (1000.0, 700.0);
+        app.tab_mut().view = View::List;
+        app.tab_mut().entries = ["a.txt", "s.txt", "t.txt"].iter().map(|n| crate::app::tests::test_entry(n)).collect();
+        app.tab_mut().sel = crate::sel::Selection::new(3);
+        app.relayout();
+        let head = Hit::Header(crate::fsys::SortKey::Name);
+        let n = controls(&app, &Kind::Headers).len();
+        let send = |app: &mut App, a: Action| act(app, LPARAM(Box::into_raw(Box::new((false, a))) as isize));
+        send(&mut app, Action::Fold(Kind::Button(head), false));
+        let v = controls(&app, &Kind::Headers);
+        assert_eq!(v[n..], [0, 1, 2].map(Hit::Sieve));
+        assert_eq!(v[n..].iter().map(|h| (button_name(&app, *h), button_type(&app, *h), button_enabled(&app, *h))).collect::<Vec<_>>(), [
+            ("A–H, 1".to_string(), UIA_CheckBoxControlTypeId, true),
+            ("Q–Z, 2".to_string(), UIA_CheckBoxControlTypeId, true),
+            ("Zrušit filtr sloupce".to_string(), UIA_ButtonControlTypeId, false),
+        ]);
+        let row = Kind::Button(Hit::Sieve(1));
+        assert_eq!((resolve(&app, &row).as_ref(), parent(&row), offscreen(&app, &row), focused(&app)), (Some(&row), Some(Kind::Headers), false, Some(Kind::Button(Hit::Sieve(0)))));
+        send(&mut app, Action::Invoke(row));
+        assert_eq!(app.tab().entries.len(), 2);
+        assert!(crate::sieve::rows(&app)[1].on && button_name(&app, head).starts_with("Název, filtrováno"));
+        send(&mut app, Action::Fold(Kind::Button(head), true));
+        assert_eq!(controls(&app, &Kind::Headers).len(), n);
+        assert_eq!(button_name(&app, Hit::SieveOff), "Zrušit filtr, 2 z 3 položek");
+    }
+
     #[test]
     fn folded_items_are_not_in_the_tree() {
         let mut app = App::new(crate::app::Loc::Folder(r"C:\x".into()));

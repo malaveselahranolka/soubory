@@ -771,4 +771,21 @@ mod tests {
         clear(&mut app);
         assert_eq!(names(&app), ["alfa.txt", "beta.log", "šneček.txt"]);
     }
+
+    #[test]
+    #[ignore = "measures"]
+    fn how_long_a_big_folder_takes() {
+        let (mut app, _d) = real("big");
+        let e = app.tab().entries[1].clone();
+        app.tab_mut().entries = (0..100_000).map(|i| Entry { name: format!("{}{i}.e{}", ["a", "k", "š", "7"][i % 4], i % 40), size: i as u64 * 999, modified: e.modified - i as u64 * 9_000_000_000, ..e.clone() }).collect();
+        app.tab_mut().sel = crate::sel::Selection::new(100_000);
+        for (c, l) in [(Col::Kind, "Soubor E7"), (Col::Modified, "Letos"), (Col::Name, "A–H"), (Col::Tags, "Bez štítku")] {
+            let at = std::time::Instant::now();
+            let n = values(app.tab(), c).len();
+            let list = at.elapsed();
+            tick(&mut app, c, &[l]);
+            println!("{c:?}: {n} values {list:?}, ticked {:?} later, {} items", at.elapsed() - list, app.tab().entries.len());
+            clear(&mut app);
+        }
+    }
 }
