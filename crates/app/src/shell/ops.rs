@@ -206,13 +206,22 @@ fn is_mistaken(hr: i32) -> bool {
 }
 
 /// The item that Windows' engine means by `p`, a path it wrote itself, when it is an [`fsys::odd`] one.
-/// It leaves out the dot at the end.
+/// It leaves out the dot at the end. A folder it cannot find something in is not found itself, so then the
+/// one in its way.
 fn odd_one(p: &Path) -> Option<PathBuf> {
     if fsys::odd(p) {
         return Some(p.to_path_buf());
     }
     let (dir, bare) = (p.parent()?, |p: &Path| name(p).trim_end_matches(['.', ' ']).to_lowercase());
-    fsys::list_all(dir).ok()?.iter().map(|e| e.path_in(dir)).find(|o| fsys::odd(o) && bare(o) == bare(p))
+    fsys::list_all(dir).ok()?.iter().map(|e| e.path_in(dir)).find(|o| fsys::odd(o) && bare(o) == bare(p)).or_else(|| odd_in(p))
+}
+
+fn odd_in(dir: &Path) -> Option<PathBuf> {
+    if !attrs(dir).is_some_and(|a| a & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && a & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0) {
+        return None;
+    }
+    let all: Vec<PathBuf> = fsys::list_all(dir).ok()?.iter().map(|e| e.path_in(dir)).collect();
+    all.iter().find(|p| fsys::odd(p)).cloned().or_else(|| all.iter().find_map(|p| odd_in(p)))
 }
 
 pub fn attrs(p: &Path) -> Option<u32> {
@@ -642,7 +651,9 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
     // did the work): only the disk can tell, and only where nothing was in the way before.
     let spoken: HashSet<&String> = last.keys().map(|k| &k.0).collect();
     for (it, before) in items.iter().zip(before) {
-        if spoken.contains(&key(&it.src)) {
+        let own = key(&it.src);
+        // (Or it stays for what was named in it.)
+        if spoken.contains(&own) || r.failed.iter().any(|f| f.hr == ODD_NAME && key(&f.src).strip_prefix(&own).is_some_and(|r| r.starts_with('\\'))) {
             continue;
         }
         let to = it.target(kind);
@@ -1039,6 +1050,7 @@ fn into_bin(items: &[Item]) -> Report {
             Ok(None) => r.no_bin.push(it.src.clone()),
             // (A refusal that cost the item was never seen. Undo would have to say so.)
             Err(e) if not_for_bin(e.code().0) => if !there(&it.src) && it.src.parent().is_some_and(there) { &mut r.nuked } else { &mut r.no_bin }.push(it.src.clone()),
+            Err(e) if is_gone(e.code().0) && let Some(src) = odd_in(&it.src) => r.failed.push(Failed { src, to: old, hr: ODD_NAME }),
             Err(e) => r.failed.push(Failed { src: it.src.clone(), to: old, hr: if e.code().is_ok() { E_FAIL.0 } else { e.code().0 } }),
         }
     }

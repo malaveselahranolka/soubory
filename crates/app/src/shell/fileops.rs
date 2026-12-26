@@ -492,7 +492,7 @@ pub fn make_links(owner: HWND, paths: Vec<PathBuf>, dir: PathBuf, after: After) 
     }));
 }
 
-fn write_link(target: &Path, lnk: &Path) -> Result<()> {
+pub(super) fn write_link(target: &Path, lnk: &Path) -> Result<()> {
     unsafe {
         let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let id = pidl(target).ok_or_else(|| not_found(target))?;

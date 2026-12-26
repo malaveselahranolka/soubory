@@ -102,6 +102,7 @@ fn nothing_happens_to_the_twin_of_a_name_that_windows_cannot_write() {
         // What a drag, the clipboard and Windows' menu get.
         let i = ids(&[d.0.join("x.txt"), d.row(in_, n)]);
         assert_eq!((i.count(), i.away().map(|c| ops::reason(HRESULT::from_win32(c)))), (1, Some(said.to_string())), "{n:?}");
+        assert_eq!(ops::reason(crate::shell::fileops::write_link(&d.row(in_, n), &d.0.join("cil").join("a.lnk")).unwrap_err().code()), said);
         assert!(data_object(HWND::default(), &[d.row(in_, n)]).is_none() && drop_target(HWND::default(), &d.row(in_, n)).is_none());
     }
     // And into such a folder.
@@ -149,6 +150,32 @@ fn a_copied_folder_says_which_of_its_files_are_missing() {
             assert_eq!(n, &format!(r"cil\{t}"));
         }
         assert_eq!(after.len(), before.len() * 2 - 1, "{after:?}");
+    }
+}
+
+/// The engine does not find such an item in a folder: then the folder stays, and what is in the way is named.
+#[test]
+fn a_folder_goes_whole_or_says_what_is_in_the_way() {
+    let d = Dir::new("whole");
+    for (files, odd) in [([r"F\x.txt", r"F\x.txt."], "x.txt."), ([r"F\S\sam.", r"F\z"], "sam."), ([r"F\y ", r"F\z"], "y "), ([r"F\D.\a", r"F\z"], "D.")] {
+        let before = d.fill(&files).all();
+        let r = act(&d, Kind::Move, &d.0.join("F"));
+        assert!(r.failed.is_empty(), "{r:?}");
+        assert_eq!(d.all().into_iter().map(|(n, t)| (n.replacen(r"cil\", "", 1), t)).collect::<Vec<_>>(), before);
+        for kind in [Kind::Recycle, Kind::NewDir, Kind::Delete] {
+            d.fill(&files);
+            let r = act(&d, kind, &d.0.join("F"));
+            let (left, told) = (d.all(), r.failed.iter().map(|f| (ops::name(&f.src), ops::reason(HRESULT(f.hr)))).collect::<Vec<_>>());
+            // (With a twin beside it the bin takes the folder.)
+            if odd == "x.txt." && kind != Kind::Delete {
+                assert_eq!((left.len(), told.len(), r.facts.len()), (0, 0, 1), "{kind:?} {r:?}");
+                continue;
+            }
+            assert!(told.contains(&(odd.into(), WHY.into())) && told.iter().all(|t| t.0 != "F"), "{kind:?} {told:?}");
+            // For good things go one by one, and this one stays.
+            let stays: Vec<_> = before.iter().filter(|b| kind != Kind::Delete || format!(r"{}\", b.0).contains(&format!(r"\{odd}\"))).cloned().collect();
+            assert_eq!(left, stays, "{kind:?} {told:?}");
+        }
     }
 }
 

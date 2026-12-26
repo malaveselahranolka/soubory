@@ -330,8 +330,11 @@ pub fn data_object(hwnd: HWND, paths: &[PathBuf]) -> Option<IDataObject> {
     ids(paths).data_object(hwnd)
 }
 
-/// Why the shell knows nothing at `p`: what its disk or server says of it.
+/// Why the shell knows nothing at `p`: its name, or what its disk or server says of it.
 pub(super) fn not_found(p: &Path) -> Error {
+    if let Some(hr) = ops::mistaken(p) {
+        return Error::from_hresult(hr);
+    }
     std::fs::symlink_metadata(p).err().map_or_else(|| E_FAIL.into(), Error::from)
 }
 
