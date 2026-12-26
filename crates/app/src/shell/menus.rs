@@ -804,6 +804,26 @@ pub fn more_menu(app: &mut App) {
     more_menu_at(app, pt);
 }
 
+/// Whether the selection can be cut, copied, renamed and deleted here.
+fn edits(app: &App) -> [bool; 4] {
+    let t = app.tab();
+    let n = t.sel.indices().iter().filter(|&&i| !t.bin_row(i)).count();
+    if n == 0 {
+        return [false; 4];
+    }
+    if matches!(t.loc, Loc::Shell { .. }) {
+        let [cut, copy, rename, delete] = crate::shellns::allows(app);
+        return [cut, copy, rename && n == 1, delete];
+    }
+    if crate::shellns::selected_files(app).is_some() {
+        let ours = !t.loc.only_shows();
+        return [ours, true, ours, ours];
+    }
+    // The label of a drive.
+    let named = n == 1 && t.loc == Loc::Computer && crate::shellns::edit_name(app, t.sel.indices()[0]).is_some();
+    [false, false, named, false]
+}
+
 pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
@@ -818,6 +838,14 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         append(m, crate::viewmenu::C_NEW_ITEM, "Nový soubor…", false, in_folder);
         append(m, C_NEW_TAB, "Nová karta\tCtrl+T", false, true);
         append(m, C_NEW_WINDOW, "Nové okno\tCtrl+N", false, app.pick.is_none());
+        sep(m);
+        let [cut, copy, rename, delete] = edits(app);
+        append(m, C_CUT, "Vyjmout\tCtrl+X", false, cut);
+        append(m, C_COPY, "Kopírovat\tCtrl+C", false, copy);
+        append(m, C_PASTE, paste_label(), false, takes_paste(app) && can_paste());
+        append(m, C_RENAME, "Přejmenovat\tF2", false, rename);
+        // On the shelf the key is not for files.
+        append(m, C_DELETE, if app.tab().loc == Loc::Shelf { "Přesunout do koše" } else { "Přesunout do koše\tDelete" }, false, delete);
         sep(m);
         crate::viewmenu::view_items(app, m);
         crate::viewmenu::selection_items(app, m);
@@ -867,6 +895,7 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
         if app.tab().loc.dir_shown().is_some_and(|p| crate::dups::offered(app, p)) {
             append(m, C_DUPS, "Najít duplicity", matches!(app.tab().loc, Loc::Duplicates(_)), true);
         }
+        append(m, C_REFRESH, "Aktualizovat\tF5", false, true);
         append(m, crate::viewmenu::C_UP, "Nahoru\tAlt+↑", false, app.can_up());
         append(m, C_GOTO, "Přejít na složku…\tCtrl+L", false, true);
         append(m, C_TERMINAL, "Otevřít v Terminálu", false, in_folder);
@@ -923,6 +952,11 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         }
         C_NEW_WINDOW => crate::win::new_window(app),
         C_PASTE => paste(app),
+        C_CUT => verb_on_selection(app, "cut"),
+        C_COPY => verb_on_selection(app, "copy"),
+        C_RENAME => crate::win::begin_rename(app),
+        C_DELETE if app.tab().loc == Loc::Shelf => crate::shelf::recycle_selection(app),
+        C_DELETE => delete(app, false),
         C_TERMINAL => open_terminal(app),
         C_EXPLORER => crate::win::open_in_explorer(app),
         C_USAGE => crate::usage::toggle(app),

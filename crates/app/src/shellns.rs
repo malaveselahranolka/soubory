@@ -597,6 +597,23 @@ pub fn edit_name(app: &App, i: usize) -> Option<String> {
     unsafe { display(&folder(&id.parent()?)?, id.last(), SHGDNF(SHGDN_INFOLDER.0 | SHGDN_FOREDITING.0)) }
 }
 
+/// Why the item stays as it is called: Windows only reads archives, and has names of its own for others.
+pub fn no_rename(app: &mut App) {
+    let zip = matches!(&app.tab().loc, Loc::Shell { id, .. } if archive_of(id).is_some());
+    app.fail(match app.tab().sel.count() {
+        _ if zip => "V archivu nelze přejmenovávat. Nejdřív ho rozbalte.",
+        0 | 1 => "Tuto položku nelze přejmenovat.",
+        _ => "Tady lze přejmenovat jen jednu položku najednou.",
+    });
+}
+
+/// What Windows lets one do with the first selected item of a shell place: cut, copy, rename, delete.
+pub fn allows(app: &App) -> [bool; 4] {
+    let Some(Sel::Ids(ids)) = selection(app) else { return [false; 4] };
+    let a = attributes(&ids[0], SFGAO_CANMOVE | SFGAO_CANCOPY | SFGAO_CANRENAME | SFGAO_CANDELETE);
+    [SFGAO_CANMOVE, SFGAO_CANCOPY, SFGAO_CANRENAME, SFGAO_CANDELETE].map(|k| a.contains(k))
+}
+
 fn rename_id(app: &App, i: usize) -> Option<ShellId> {
     let t = app.tab();
     let e = t.entries.get(i)?;
@@ -951,6 +968,36 @@ mod tests {
             assert_eq!(picked(&[0, 1, 5]), Ok(vec![c.clone(), far.clone()]), "it does not answer");
         }
         crate::fsys::hangs(&far, false);
+    }
+
+    /// F2 in an archive says why nothing happens, for one item and for more; the ⋯ menu offers it for none.
+    #[test]
+    fn renaming_in_an_archive_says_why_not() {
+        let _ = unsafe { OleInitialize(None) };
+        let d = std::env::temp_dir().join(format!("fm-zipren-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("in")).unwrap();
+        let zip = d.join("a.zip");
+        std::fs::write(d.join("in/x.txt"), "x").unwrap();
+        std::fs::write(d.join("in/y.txt"), "y").unwrap();
+        let ok = crate::helper::quiet(r"C:\Windows\System32\tar.exe").args(["-a", "-cf", "a.zip", "-C", "in", "x.txt", "y.txt"]).current_dir(&d).status().unwrap();
+        assert!(ok.success());
+        let id = ShellId::parse(&zip.to_string_lossy()).unwrap();
+        learn(&id);
+        let mut app = App::new(Loc::Shell { name: "a.zip".into(), id: id.clone() });
+        app.offscreen = true;
+        app.fill(list(HWND::default(), &id, false).unwrap());
+        assert_eq!(app.tab().entries.len(), 2);
+        for rows in [&[0][..], &[0, 1]] {
+            app.tab_mut().sel.clear();
+            app.tab_mut().sel.set_many(rows.iter().copied(), &[]);
+            crate::win::begin_rename(&mut app);
+            assert_eq!(app.status_note.take().unwrap().text, "V archivu nelze přejmenovávat. Nejdřív ho rozbalte.", "{rows:?}");
+            crate::shell::menudev::log();
+            crate::shell::more_menu(&mut app);
+            let log = crate::shell::menudev::log();
+            assert!(log.lines().any(|l| l.starts_with("Přejmenovat") && l.contains("šedá")) && log.lines().any(|l| l.starts_with("Kopírovat |") && !l.contains("šedá")), "{log}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// Windows makes no folder in an archive: fm says so, without a dialog of Windows' own.

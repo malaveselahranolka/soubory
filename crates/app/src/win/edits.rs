@@ -624,6 +624,9 @@ pub fn begin_rename(app: &mut App) {
         return;
     }
     if app.tab().sel.count() > 1 {
+        if matches!(app.tab().loc, Loc::Shell { .. } | Loc::Computer) {
+            return crate::shellns::no_rename(app);
+        }
         crate::batch::open(app);
         return;
     }
@@ -647,7 +650,7 @@ pub fn begin_rename(app: &mut App) {
     let e = &t.entries[i];
     let name = match crate::shellns::edit_name(app, i) {
         Some(n) => n,
-        None if matches!(t.loc, Loc::Shell { .. } | Loc::Computer) => return,
+        None if matches!(t.loc, Loc::Shell { .. } | Loc::Computer) => return crate::shellns::no_rename(app),
         None => e.name.clone(),
     };
     let stem = stem_len(&name, e.is_dir);
@@ -1211,9 +1214,10 @@ mod tests {
         for vk in [VK_Q, VK_V, VK_F, VK_G, VK_OEM_5] {
             assert!(!k(vk, true, false, true));
         }
-        for vk in [VK_A, VK_C, VK_X, VK_V, VK_Z, VK_LEFT, VK_BACK, VK_HOME, VK_DELETE] {
+        for vk in [VK_A, VK_C, VK_X, VK_V, VK_Z, VK_LEFT, VK_BACK, VK_HOME, VK_DELETE, VK_INSERT] {
             assert!(!k(vk, true, false, false) && !k(vk, false, false, false));
         }
+        assert!(!k(VK_INSERT, false, true, false), "Shift+Insert pastes text here, not files");
         assert!(!k(VK_T, false, false, false) && !k(VK_T, false, true, false));
         assert!(!k(VK_NUMPAD6, false, false, true));
         assert!(!k(VK_O, true, true, false) && !k(VK_V, true, true, false));

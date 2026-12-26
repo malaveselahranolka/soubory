@@ -1412,6 +1412,44 @@ fn door_item_menu() {
     assert_eq!((n, m), (0, stays.len()), "{log}");
 }
 
+/// The ⋯ menu edits what is selected, and its rows are grey where they could do nothing.
+#[test]
+fn the_more_menu_edits_the_selection() {
+    let mut b = Bench::new("more");
+    b.w("a.txt", "a");
+    b.w("sub/in.txt", "in");
+    let grey = |b: &mut Bench| {
+        menudev::log();
+        more_menu_at(&mut b.app, POINT::default());
+        let log = menudev::log();
+        ["Vyjmout |", "Kopírovat |", "Přejmenovat |", "Přesunout do koše", "Aktualizovat |"].map(|s| log.lines().find(|l| l.starts_with(s)).unwrap().contains("šedá"))
+    };
+    b.app.reload(None);
+    assert_eq!(grey(&mut b), [true, true, true, true, false], "nothing is selected");
+    b.select(&["a.txt", "sub"]);
+    assert_eq!(grey(&mut b), [false; 5]);
+    // The rows do what the keys do.
+    b.app.prefs.ask_delete = false;
+    b.select(&["a.txt"]);
+    own_command(&mut b.app, C_DELETE);
+    assert_eq!(b.tree(), ["sub/", "sub/in.txt=in"]);
+    b.undo();
+    let (mut b, places) = doors_bench("more2");
+    for loc in places.into_iter().chain([Loc::Shelf, Loc::Recents]) {
+        b.shown_in(loc.clone());
+        b.pick(&["a.txt"]);
+        let shows = loc.only_shows();
+        assert_eq!(grey(&mut b), [shows, false, shows, shows, false], "{loc:?}");
+        assert!(!takes_paste(&b.app));
+        b.pick(&["sub"]);
+        assert!(takes_paste(&b.app), "into the selected folder");
+    }
+    // It lists the real drives; only the label of one can be edited.
+    b.shown_in(Loc::Computer);
+    b.app.tab_mut().sel.select_only(0);
+    assert_eq!(grey(&mut b), [true, true, false, true, false]);
+}
+
 /// „Domů“ as it lists itself, with folders of the bench as favourites, two of its files as the
 /// recent ones and a drive: whatever is selected and whoever asks, nothing on it changes.
 #[test]

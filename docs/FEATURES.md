@@ -114,6 +114,8 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Filter the current folder as you type | 🔶 (search scoped to the folder) |
 | Welcome note at the very first start; folders pinned in Explorer are taken over once | ✅ (empty profile) |
 | Command palette (Ctrl+K): every command (also by its other name: "obnovit" finds Aktualizovat) plus every sidebar place, diacritics-insensitive | 🔶 (filtering tested and captured; running uses the menu handlers) |
+| ⋯ menu: Vyjmout, Kopírovat, Vložit, Přejmenovat, Přesunout do koše and Aktualizovat for who does not know the keys or the right button. Grey where the place or the selection does not allow it, asked of Windows in archives and phones. | `shell/menus.rs` `edits`, `shellns::allows`, `clip::takes_paste` | ✅ (unit tests; harness step `moremenu:`) |
+| F2 on what cannot be renamed says why: in an archive, on a virtual item, on several items at once in such a place | `win/edits.rs` `begin_rename`, `shellns::no_rename` | ✅ (unit test) |
 
 ## Keyboard
 Policy (2026-12): keys that already work in fm stay as they are, except Backspace, which goes Back as in Explorer. Every other standard Explorer key gets Explorer's meaning. A shortcut shown in a menu must work on a Czech keyboard: one named by a character (`/`, `[`, `+`) asks the layout which key types it (`keys.rs`), and AltGr (Ctrl+Alt) is never a shortcut.
@@ -144,7 +146,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | In Quick Look on a picture | R turns it right, Shift+R left, C crops it, Ctrl+Z undoes, Ctrl+Y and Ctrl+Shift+Z redo. In the crop the arrows move the frame by 1 px, Shift with an arrow moves its right or bottom edge, Ctrl adds ten times; Ctrl+A takes the whole picture, Shift while a corner is dragged keeps the ratio, Enter saves, Esc leaves only the crop |
 | In Quick Look on a video or a sound | K plays and pauses, as a click on the picture; Shift+← and → jump 5 s; Shift+↑ and ↓ change the volume by 5 %, and so does the wheel over the speaker or the volume; M mutes. Tab goes to the controls, there Space presses and the arrows move a slider |
 | Ctrl+K; Ctrl+, | Command palette; settings |
-| Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Ctrl+C, X, V, A; Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
+| Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Ctrl+C, X, V, A; Ctrl+Insert, Shift+Insert (copy, paste); Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
 
 From the search and address fields every shortcut works that does not edit text. Not taken over: Ctrl+Shift+E (there is no folder tree to expand to), number pad * + − (the same).
 
