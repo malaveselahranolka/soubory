@@ -352,6 +352,7 @@ pub fn fake(s: &str) {
         "ask" => s.asking = true,
         "windows" => s.rights = true,
         "cancel" => s.cancel = true,
+        "pack" => s.own = Some(("Balí se do 7Z".into(), "Dovolená 2026.mp4".into())),
         "own" => (s.bytes, s.own) = ((0, 0), Some(("Převádí se 312 obrázků".into(), "Kroměříž 014.heic".into()))),
         _ => {}
     }
@@ -602,6 +603,11 @@ pub fn own(title: &str) {
 
 /// `done` of `total` items are finished, `name` is the one it is at.
 pub fn step(done: usize, total: usize, name: &str) {
+    part((done, total), (0, 0), name);
+}
+
+/// `step` for work that goes by bytes: so many of them of all, too.
+pub fn part((done, total): (usize, usize), bytes: (u64, u64), name: &str) {
     let Some(op) = mine() else { return };
     let mut s = op.lock();
     if let Some(o) = &mut s.own {
@@ -610,15 +616,15 @@ pub fn step(done: usize, total: usize, name: &str) {
     // Several threads may say it in another order than they counted.
     let done = if s.items.1 == total as u64 { s.items.0.max(done as u64) } else { done as u64 };
     s.items = (done, total as u64);
-    s.points = s.items;
-    s.bytes = (0, 0);
+    s.points = if bytes.1 > 0 { bytes } else { s.items };
+    s.bytes = bytes;
     s.phase = Phase::Running;
     s.seen = true;
     // One item may take long: that is no disk that does not answer.
     s.heard = None;
     s.clock.go();
-    let at = s.clock.worked();
-    s.clock.mark(at, 0, done);
+    let (at, points) = (s.clock.worked(), s.points.0);
+    s.clock.mark(at, bytes.0, points);
     #[cfg(test)]
     {
         drop(s);

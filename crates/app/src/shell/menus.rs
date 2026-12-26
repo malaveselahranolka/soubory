@@ -434,6 +434,11 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                 append(m, C_UNPACK_TO, "Rozbalit do…", false, true);
             }
             append(m, C_PACK, "Zabalit do ZIP", false, true);
+            if crate::pack::can() && !t.loc.only_shows() {
+                let sub = submenu(m, "Zabalit do jiného formátu");
+                append(sub, C_PACK_7Z, "7Z (menší soubor)", false, true);
+                append(sub, C_PACK_TAR, "TAR (bez komprese)", false, true);
+            }
             if crate::share::can(app) {
                 append(m, C_SHARE, "Sdílet…", false, true);
             }
@@ -477,6 +482,8 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_UNPACK => crate::archive::unpack(app, paths[0].clone()),
             C_UNPACK_TO => crate::archive::unpack_to(app, paths[0].clone()),
             C_PACK => crate::archive::pack(app),
+            C_PACK_7Z => crate::archive::pack_as(app, Some(crate::pack::Format::SevenZip)),
+            C_PACK_TAR => crate::archive::pack_as(app, Some(crate::pack::Format::Tar)),
             C_TURN_RIGHT..=C_TO_PNG | C_CROP | C_MERGE | C_TO_PDF => crate::actions::command(app, cmd),
             C_SHARE => crate::share::share(app),
             C_QUICKLOOK => crate::quicklook::toggle(app),

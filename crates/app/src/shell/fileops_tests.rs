@@ -1419,7 +1419,7 @@ fn door_item_menu() {
     let v = menus::own_verbs(true, false, true, true);
     assert_eq!((out(v), v.contains(&"rotate90"), v.contains(&"rotate270"), v.contains(&"link")), (6, true, true, false));
     let (mut b, places) = doors_bench("door-menu");
-    let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Rozbalit vše", "Rozbalit do…"];
+    let changes = ["Vyjmout", "Přejmenovat", "Přesunout do koše", "Přesunout do druhého panelu", "Zabalit do ZIP", "Zabalit do jiného formátu", "Rozbalit vše", "Rozbalit do…"];
     let stays = ["Otevřít", "Otevřít umístění souboru", "Rychlý náhled", "Kopírovat", "Kopírovat do druhého panelu", "Kopírovat cestu", "Vlastnosti"];
     b.w("one/c.zip", "");
     let other = b.p("sub");

@@ -2,6 +2,7 @@
 //! passwords, the mark of files from the internet, and no way out of the target folder for names
 //! like `..\x` (the shell does not even list those).
 use crate::app::{App, Loc};
+use crate::pack::{Format, Packed};
 use crate::progress::Plan;
 use crate::shell::ops::{Fact, Report};
 use crate::shellns::{self, ShellId};
@@ -19,11 +20,11 @@ use windows::Win32::{
 };
 use windows::core::PCWSTR;
 
-type Outcome<E = String> = Result<Option<PathBuf>, E>;
+pub(crate) type Outcome<E = String> = Result<Option<PathBuf>, E>;
 
 /// Why nothing was unpacked.
 #[derive(Debug)]
-enum Bad {
+pub(crate) enum Bad {
     Said(String),
     /// No folder can be made where the archive is to go: another place may do.
     Here(String),
@@ -37,7 +38,7 @@ impl From<String> for Bad {
 
 /// Runs `work` on a thread that serves OLE, then `done` in this window. What it made is one step
 /// for undo. `plan`: what it reads, so that a later deletion of that waits.
-fn run<E: Send + 'static>(app: &mut App, what: &str, plan: Plan, work: impl FnOnce(HWND) -> Outcome<E> + Send + 'static, done: impl FnOnce(&mut App, Outcome<E>) + Send + 'static) {
+fn run<T: AsRef<Path> + Send + 'static, E: Send + 'static>(app: &mut App, what: &str, plan: Plan, work: impl FnOnce(HWND) -> Result<Option<T>, E> + Send + 'static, done: impl FnOnce(&mut App, Result<Option<T>, E>) + Send + 'static) {
     let said = Arc::new(Mutex::new(None));
     let out = said.clone();
     crate::undo::run_here(app, what.into(), plan, move |owner| {
@@ -46,7 +47,7 @@ fn run<E: Send + 'static>(app: &mut App, what: &str, plan: Plan, work: impl FnOn
         if ole {
             unsafe { OleUninitialize() };
         }
-        let facts = r.iter().flatten().map(|p| Fact::Created(p.clone())).collect();
+        let facts = r.iter().flatten().map(|p| Fact::Created(p.as_ref().to_path_buf())).collect();
         *out.lock().unwrap() = Some(r);
         Report { facts, ..Default::default() }
     }, Box::new(move |app, _| {
@@ -96,6 +97,11 @@ pub(crate) fn twins(paths: &[PathBuf]) -> Option<String> {
 
 /// Packs the selection into a new ZIP (`pack_dir`); its rename starts when it is done.
 pub fn pack(app: &mut App) {
+    pack_as(app, None);
+}
+
+/// `format`: other than ZIP, by fm itself.
+pub fn pack_as(app: &mut App, format: Option<Format>) {
     if app.refuses() {
         return;
     }
@@ -115,22 +121,30 @@ pub fn pack(app: &mut App) {
         [p] => stem(p),
         _ => dir.file_name().map_or_else(|| "Archiv".into(), |n| n.to_string_lossy().into_owned()),
     };
-    app.note("Balí se do ZIP…");
+    let ext = format.map_or("ZIP".into(), |f| f.ext().to_uppercase());
+    app.note(&format!("Balí se do {ext}…"));
     let from = app.tab().loc.clone();
     let plan = Plan { sources: paths.clone(), target: Some(dir.clone()), kind: None };
     run(
         app,
-        "zabalení do ZIP",
+        &format!("zabalení do {ext}"),
         plan,
-        move |owner| pack_into(owner, &dir, &name, &paths),
+        move |owner| match format {
+            None => pack_into(owner, &dir, &name, &paths).map(|p| p.map(|path| Packed { path, links: 0 })),
+            Some(f) => crate::pack::pack(owner, &dir, &name, f, &paths),
+        },
         move |app, r| {
             app.status_note = None;
             match r {
-                Ok(Some(zip)) => {
+                Ok(Some(Packed { path: zip, links })) => {
+                    let left = if links > 0 { format!("Vynechány jsou odkazy jinam ({links}).") } else { String::new() };
                     if app.tab().loc == from && from.folder().is_some() && !app.busy() {
                         crate::shell::show(app, vec![zip], true);
+                        if links > 0 {
+                            app.note(&left);
+                        }
                     } else {
-                        app.note(&format!("Vytvořen archiv {}", zip.display()));
+                        app.note(&format!("Vytvořen archiv {}{}{left}", zip.display(), if links > 0 { ". " } else { "" }));
                     }
                 }
                 Ok(None) => {}
@@ -353,7 +367,7 @@ fn unpack_in(app: &mut App, zip: PathBuf, dir: PathBuf) {
 }
 
 /// The new folder, or None when the user stopped it before anything came out.
-fn unpack_into(owner: HWND, zip: &Path, dir: &Path, ui: bool) -> Outcome<Bad> {
+pub(crate) fn unpack_into(owner: HWND, zip: &Path, dir: &Path, ui: bool) -> Outcome<Bad> {
     const BAD: &str = "Archiv nelze otevřít. Může být poškozený.";
     let id = ShellId::parse(&zip.to_string_lossy()).filter(shellns::is_folder).ok_or_else(|| BAD.to_string())?;
     let items: Vec<ShellId> = shellns::list(owner, &id, true)?.into_iter().filter_map(|e| e.shell).collect();

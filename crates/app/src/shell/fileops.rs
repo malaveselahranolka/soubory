@@ -580,5 +580,8 @@ mod picture_tests;
 #[path = "merge_tests.rs"]
 mod merge_tests;
 #[cfg(test)]
+#[path = "pack_tests.rs"]
+mod pack_tests;
+#[cfg(test)]
 #[path = "shelf_tests.rs"]
 mod shelf_tests;
