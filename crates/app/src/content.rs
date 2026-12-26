@@ -186,7 +186,7 @@ fn listed_attrs(p: &Path) -> Result<u32> {
 }
 
 /// The path as Windows takes it word for word: otherwise "a.txt." opens a.txt and "con" the console.
-fn exact(p: &Path) -> PathBuf {
+pub(crate) fn exact(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if s.starts_with(r"\\?\") {
         return p.to_path_buf();

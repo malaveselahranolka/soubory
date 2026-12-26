@@ -1,6 +1,7 @@
 //! Packing to 7z and TAR by Windows' own library, the one its tar.exe and Explorer are built on.
 //! (tar.exe itself ends with an access violation at a name outside the code page of the system,
 //! "日本" or an emoji.) All or nothing: a file that cannot be read leaves no archive that looks whole.
+use crate::fsys;
 use crate::progress;
 use crate::shell::{self, ops};
 use std::ffi::{CStr, c_void};
@@ -137,10 +138,15 @@ fn failed(p: &Path, e: &std::io::Error) -> String {
     format!("„{}“ nelze přečíst: {}. Archiv nevznikl.", ops::name(p), crate::app::io_reason(e))
 }
 
-/// Everything below `paths`. None: stopped.
+/// Everything below `paths`, by exact paths: as they are usually written, "x.txt." is the x.txt beside it.
+/// None: stopped.
 fn find(paths: &[PathBuf]) -> Result<Option<Found>, String> {
     let mut f = Found::default();
-    let mut todo: Vec<(PathBuf, String)> = paths.iter().rev().map(|p| (p.clone(), ops::name(p))).collect();
+    let named = |p: &Path| match p.file_name() {
+        Some(n) if n.to_str().is_none() => Err(format!("„{}“ nelze zabalit: název obsahuje neplatné znaky. Archiv nevznikl.", ops::name(p))),
+        _ => Ok(ops::name(p)),
+    };
+    let mut todo = paths.iter().rev().map(|p| Ok((crate::content::exact(p), named(p)?))).collect::<Result<Vec<_>, String>>()?;
     while let Some((path, name)) = todo.pop() {
         if progress::stopped() {
             return Ok(None);
@@ -153,8 +159,9 @@ fn find(paths: &[PathBuf]) -> Result<Option<Found>, String> {
         if m.is_dir() {
             let mut inside = Vec::new();
             for e in std::fs::read_dir(&path).map_err(|e| failed(&path, &e))? {
-                let e = e.map_err(|e| failed(&path, &e))?;
-                inside.push((e.path(), format!("{name}/{}", e.file_name().to_string_lossy())));
+                let p = e.map_err(|e| failed(&path, &e))?.path();
+                let n = format!("{name}/{}", named(&p)?);
+                inside.push((p, n));
             }
             todo.extend(inside.into_iter().rev());
         } else if fm_fs::attrs::is_cloud_placeholder(m.file_attributes()) {
@@ -187,22 +194,24 @@ pub fn pack(owner: HWND, dir: &Path, name: &str, format: Format, paths: &[PathBu
         return Err("Odkazy samotné se zabalit nedají.".into());
     }
     if let (n @ 1.., size) = found.far {
-        let text = format!("V cloudu {} {}. Zabalit lze jen to, co je na disku.", if n == 1 { "je jen 1 soubor".into() } else if n < 5 { format!("jsou jen {n} soubory") } else { format!("je jen {n} souborů") }, crate::fsys::format_size(size));
+        let (files, are) = if n == 1 { ("soubor", "je") } else if n < 5 { ("soubory", "jsou") } else { ("souborů", "je") };
+        let text = format!("{n} {files} ({}) {are} jen v cloudu. Před zabalením se musí stáhnout.", fsys::format_size(size));
         if ops::task_dialog(owner, "Stáhnout soubory z cloudu?", &text, &[(100, "Stáhnout a zabalit")], windows::Win32::UI::Controls::TD_WARNING_ICON) != 100 {
+            return Ok(None);
+        }
+    }
+    if let Some(free) = (format == Format::SevenZip).then(|| short_of_room(found.bytes())).flatten() {
+        let text = format!("Při balení do 7Z vzniká na disku {} dočasný soubor velký jako celý archiv. Volných je tam jen {}, balí se {}. Formát TAR ho nepotřebuje.", temp_drive(), fsys::format_size(free), fsys::format_size(found.bytes()));
+        if ops::task_dialog(owner, "Archiv se nemusí vejít", &text, &[(100, "Přesto zabalit")], windows::Win32::UI::Controls::TD_WARNING_ICON) != 100 {
             return Ok(None);
         }
     }
     let name = format!("{name}.{}", format.ext());
     let here = |e: std::io::Error| format!("Archiv tu nelze vytvořit: {}.", crate::app::io_reason(&e));
     let (tmp, file) = shell::open_aside(dir, &name).map_err(here)?;
-    let done = write(l, format, file, &found);
-    let r = match done {
-        Ok(true) => shell::settle(&tmp, dir, &name).map(Some).map_err(here),
-        Ok(false) => Ok(None),
-        Err(e) => Err(e),
-    };
-    match r {
-        Ok(Some(path)) => {
+    match write(l, format, file, &found) {
+        Ok(true) => {
+            let path = place(&tmp, dir, &name)?;
             shell::notify_created(&path, false);
             Ok(Some(Packed { path, links: found.links }))
         }
@@ -211,6 +220,35 @@ pub fn pack(owner: HWND, dir: &Path, name: &str, format: Format, paths: &[PathBu
             r.map(|_| None)
         }
     }
+}
+
+/// `settle` for a whole archive. A program that reads every new file (a scanner, a sync client) may hold it
+/// for a moment; if it does not let go, the archive stays under the name it has, and that is said.
+fn place(tmp: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let mut tries = 0;
+    loop {
+        match shell::settle(tmp, dir, name) {
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) && tries < 20 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(e) => {
+                shell::notify_created(tmp, false);
+                return Err(format!("Archiv je hotový, ale zůstal pod názvem „{}“: {}.", ops::name(tmp), crate::app::io_reason(&e)));
+            }
+            Ok(p) => return Ok(p),
+        }
+    }
+}
+
+/// Where the library keeps a whole 7z before it writes any of it.
+fn temp_drive() -> String {
+    std::env::temp_dir().components().next().map(|c| c.as_os_str().to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// What is free there, when that is less than `size`.
+fn short_of_room(size: u64) -> Option<u64> {
+    fsys::disk_space_raw(&std::env::temp_dir()).ok().map(|d| d.1).filter(|&free| free < size)
 }
 
 /// False: stopped.
@@ -247,7 +285,7 @@ fn write(l: &Lib, format: Format, file: std::fs::File, found: &Found) -> Result<
         match unsafe { (*to).err.take() } {
             Some(e) => format!("Archiv se nepodařilo zapsat: {}.", crate::app::io_reason(&e)),
             // ENOSPC
-            None if code == 28 => "Archiv se nepodařilo zapsat: na disku není dost místa.".into(),
+            None if code == 28 => format!("Archiv se nepodařilo zapsat: na disku {} není dost místa pro dočasný soubor.", temp_drive()),
             None => "Archiv se nepodařilo vytvořit.".into(),
         }
     };

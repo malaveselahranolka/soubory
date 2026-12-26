@@ -532,7 +532,7 @@ thread_local! {
     pub(crate) static PATIENCE: Cell<Duration> = const { Cell::new(Duration::from_secs(600)) };
     /// The next question is "Zkusit znovu" and hears yes, once this is done; what it said.
     pub(super) static AGAIN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    static SAID: RefCell<String> = const { RefCell::new(String::new()) };
+    pub(crate) static SAID: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 pub(super) fn fresh() -> Duration {

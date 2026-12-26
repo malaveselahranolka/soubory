@@ -115,7 +115,91 @@ fn files_in_the_cloud_are_asked_about() {
     let before = b.tree_names(".");
     assert!(matches!(op(|| pack(NONE, &b.root, "x", Format::SevenZip, &[b.p("s")])), Ok(None)), "the answer was no");
     assert_eq!(b.tree_names("."), before);
+    assert_eq!(ops::tests::SAID.take(), "Stáhnout soubory z cloudu? 1 soubor (1 bajt) je jen v cloudu. Před zabalením se musí stáhnout.");
     ops::tests::ANSWER.set(Some(Box::new(|| 100)));
     assert!(op(|| pack(NONE, &b.root, "x", Format::SevenZip, &[b.p("s")])).unwrap().is_some());
     ops::tests::ANSWER.set(None);
+}
+
+/// Names that end in a dot or a space (from Linux, a Mac): written the usual way, their paths lead to the
+/// item of the name without it. Each goes in with what is its own, or nothing does.
+#[test]
+fn a_name_that_ends_in_a_dot_is_packed_with_its_own_contents() {
+    let b = Bench::new("packdot");
+    let raw = |s: &str| PathBuf::from(format!(r"\\?\{}", b.p(s).display()));
+    let files = [("s/x.txt", "one"), ("s/x.txt.", "second"), ("s/D/a.txt", "in D"), ("s/D./a.txt", "in D dot"), ("t/sp ", "space"), ("t/alone.", "alone")];
+    for (n, t) in files {
+        std::fs::create_dir_all(raw(n).parent().unwrap()).unwrap();
+        std::fs::write(raw(n), t).unwrap();
+    }
+    for f in [Format::SevenZip, Format::Tar] {
+        for (n, t) in files {
+            let made = op(|| pack(NONE, &b.root, "x", f, &[b.p(&n[..1])])).unwrap().unwrap();
+            let out = crate::helper::quiet(r"C:\Windows\System32\tar.exe").arg("-xOf").arg(&made.path).arg(n).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), t, "{f:?} {n}");
+        }
+        // One of them alone.
+        let made = op(|| pack(NONE, &b.root, "y", f, &[b.p("s/x.txt.")])).unwrap().unwrap();
+        let out = crate::helper::quiet(r"C:\Windows\System32\tar.exe").arg("-xOf").arg(&made.path).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "second", "{f:?}");
+    }
+    ["s", "t"].map(|d| std::fs::remove_dir_all(raw(d)).unwrap());
+}
+
+/// A name cut inside an emoji is no text an archive could hold: said, not packed under another one.
+#[test]
+fn a_name_that_is_no_text_is_not_packed_under_another_one() {
+    use std::os::windows::ffi::OsStringExt;
+    let b = Bench::new("packcut");
+    let cut = b.p("s").join(std::ffi::OsString::from_wide(&[b'a' as u16, 0xD83D]));
+    b.w("s/b.txt", "b");
+    std::fs::write(&cut, "cut").unwrap();
+    for from in [b.p("s"), cut] {
+        let e = op(|| pack(NONE, &b.root, "x", Format::Tar, &[from])).err().unwrap();
+        assert_eq!(e, "„a\u{FFFD}“ nelze zabalit: název obsahuje neplatné znaky. Archiv nevznikl.");
+        assert_eq!(b.tree_names("."), ["s"]);
+    }
+}
+
+/// The library keeps a whole 7z in the folder for temporary files before it writes any of it: when that
+/// may not fit there, the user hears of it first. A TAR has no such part.
+#[test]
+fn a_seven_zip_that_may_not_fit_among_temporary_files_is_asked_about() {
+    let b = Bench::new("packtemp");
+    ops::tests::too_big(&b.p("velký.bin"));
+    let drive = std::env::temp_dir().components().next().unwrap().as_os_str().to_string_lossy().into_owned();
+    for f in [Format::Tar, Format::SevenZip] {
+        ops::tests::SAID.take();
+        let r = op(|| {
+            progress::tests::cancel_at(6);
+            pack(NONE, &b.root, "x", f, &[b.p("velký.bin")])
+        });
+        let said = ops::tests::SAID.take();
+        assert!(matches!(r, Ok(None)) && b.tree_names(".") == ["velký.bin"]);
+        assert!(if f == Format::Tar { said.is_empty() } else { said.contains(&format!("na disku {drive} dočasný soubor")) && said.contains(&fsys::format_size(4000 << 30)) }, "{f:?} {said}");
+    }
+}
+
+/// A program that reads every new file (a scanner, a sync client) may hold the finished archive when it is
+/// to get its name: fm waits a moment, and never throws the work away.
+#[test]
+fn a_finished_archive_somebody_holds_is_not_thrown_away() {
+    let b = Bench::new("packheld");
+    b.w("a.txt", "a");
+    let hold = |ms: u64| {
+        let p = b.p("~fm-x.tar");
+        progress::tests::at_ask(2, move || {
+            let held = std::fs::OpenOptions::new().read(true).share_mode(3).open(&p).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                drop(held);
+            });
+        });
+        pack(NONE, &b.root, "x", Format::Tar, &[b.p("a.txt")]).map(|p| p.unwrap().path)
+    };
+    assert_eq!(op(|| hold(600)), Ok(b.p("x.tar")));
+    std::fs::remove_file(b.p("x.tar")).unwrap();
+    let e = op(|| hold(20_000)).unwrap_err();
+    assert!(e.starts_with("Archiv je hotový, ale zůstal pod názvem „~fm-x.tar“: "), "{e}");
+    assert!(std::fs::read(b.p("~fm-x.tar")).is_ok_and(|v| v.len() > 1000));
 }
