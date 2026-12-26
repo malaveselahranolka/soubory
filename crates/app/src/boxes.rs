@@ -143,6 +143,14 @@ mod tests {
         a.mouse_up(x, y, false, false);
     }
 
+    /// Two quick clicks, as the window procedure passes them on.
+    fn click_twice(a: &mut App, x: f32, y: f32) {
+        a.down_on_row = matches!(a.hit(x, y), Hit::Row(_));
+        click(a, x, y);
+        a.second_press(x, y, false, false);
+        a.mouse_up(x, y, false, false);
+    }
+
     #[test]
     fn a_box_adds_and_takes_one_item_in_every_view() {
         for view in [View::List, View::Icons, View::Tiles, View::Names, View::Columns, View::Gallery] {
@@ -156,8 +164,11 @@ mod tests {
             }
             assert_eq!(a.tab().sel.indices(), [1, 3], "{view:?}");
             let r = rect(&a, 1).unwrap();
-            a.double_click(r.cx(), r.cy());
-            assert_eq!((a.tab().sel.indices(), a.focus), (vec![3], Focus::Content), "quick clicks each turn it, {view:?}");
+            click_twice(&mut a, r.cx(), r.cy());
+            assert_eq!((a.tab().sel.indices(), a.focus), (vec![1, 3], Focus::Content), "quick clicks take and add it, {view:?}");
+            let r = rect(&a, 2).unwrap();
+            click_twice(&mut a, r.cx(), r.cy());
+            assert_eq!(a.tab().sel.indices(), [1, 3], "and add and take it, {view:?}");
             a.prefs.single_click = false;
             let r = a.item_rect(5);
             let x = if view == View::Icons { r.cx() } else { r.x + 60.0 };
@@ -176,8 +187,10 @@ mod tests {
         assert_eq!(a.hit(r.r() + 20.0, r.cy()), Hit::Header(crate::fsys::SortKey::Name));
         click(&mut a, r.cx(), r.cy());
         assert!(all(&a) && a.tab().sel.count() == 30);
-        a.double_click(r.cx(), r.cy());
+        click(&mut a, r.cx(), r.cy());
         assert_eq!(a.tab().sel.count(), 0);
+        click_twice(&mut a, r.cx(), r.cy());
+        assert_eq!(a.tab().sel.count(), 0, "quick clicks take all and let all go");
         // What a folded group hides is not taken, and does not count.
         let g = |start, len| crate::groups::Group { label: format!("{start}"), start, len, closed: false };
         a.tab_mut().groups = vec![g(0, 10), g(10, 20)];

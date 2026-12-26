@@ -542,11 +542,23 @@ impl App {
         self.invalidate();
     }
 
+    /// The second press of a quick pair (no WM_LBUTTONDOWN comes for it): a press like any other,
+    /// and what a double click does besides.
+    pub fn second_press(&mut self, x: f32, y: f32, ctrl: bool, shift: bool) {
+        // The first click left only its item selected: another item under the pointer
+        // means the list moved in between (a re-sort, live results), so this is a click.
+        let moved = !ctrl && !shift && matches!(self.hit(x, y), Hit::Row(i) if !self.down_on_row || !self.tab().sel.is(i));
+        self.mouse_down(x, y, ctrl, shift);
+        self.drag = Drag::None;
+        if !moved {
+            self.double_click(x, y);
+        }
+    }
+
     pub fn double_click(&mut self, x: f32, y: f32) {
         match self.hit(x, y) {
-            // Quick clicks tick and untick.
-            Hit::Row(i) if crate::dups::press(self, i, x) || crate::boxes::press(self, i, x, y) => {}
-            Hit::CheckAll => crate::boxes::toggle_all(self),
+            // The press itself turned the box.
+            Hit::Row(i) if crate::dups::at(self, i, x) || crate::boxes::at(self, i, x, y) => {}
             Hit::Row(i) if self.tab().view == View::Columns && self.tab().entries[i].is_dir => {
                 crate::views::column_right(self, true);
                 self.invalidate();
@@ -555,8 +567,8 @@ impl App {
             Hit::Row(i) => self.open(i, !self.offscreen && crate::win::mods().0),
             Hit::HeaderEdge(c) => crate::columns::fit(self, c),
             Hit::PaneResize => panes::move_share(self, None),
-            // The first press of the pair already turned the arrow; quick clicks each turn it.
-            Hit::Group(g) | Hit::GroupFold(g) => self.fold(g),
+            // (The arrow turns with each press.)
+            Hit::Group(g) => self.fold(g),
             Hit::Drag => crate::win::caption(self, Cap::Max),
             Hit::Empty if self.lay.tabs.is_some_and(|t| t.contains(x, y)) => {
                 let loc = self.tab().loc.clone();

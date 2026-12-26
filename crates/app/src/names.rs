@@ -354,8 +354,23 @@ mod tests {
         let (h, b) = (a.group_header_rect(0), a.lay.body);
         assert_eq!((h.x, a.hit(h.x + 20.0, h.cy())), (b.x, Hit::Group(0)));
         assert!(a.item_rect(0).y >= h.b());
-        a.tab_mut().scroll = 0.0;
-        a.fold(0);
+        // The arrow of a header at the edge stays under the pointer: another click takes the fold back.
+        let arrow = |a: &App| crate::paint::group_parts(a, a.group_header_rect(0), &a.shown_groups()[0]).1;
+        let at = arrow(&a);
+        for closed in [true, false] {
+            assert_eq!(a.hit(at.cx(), at.cy()), Hit::GroupFold(0));
+            a.mouse_down(at.cx(), at.cy(), false, false);
+            a.mouse_up(at.cx(), at.cy(), false, false);
+            assert_eq!((a.shown_groups()[0].closed, a.group_header_rect(0).x <= b.x), (closed, true));
+        }
+        // Quick clicks on it, too; on the label they fold once.
+        for (x, closed) in [(at.cx(), false), (at.r() + 20.0, true)] {
+            a.mouse_down(x, at.cy(), false, false);
+            a.mouse_up(x, at.cy(), false, false);
+            a.second_press(x, at.cy(), false, false);
+            a.mouse_up(x, at.cy(), false, false);
+            assert_eq!(a.shown_groups()[0].closed, closed);
+        }
         assert_eq!(a.visible_items()[0], 120);
         a.tab_mut().sel.focus = Some(121);
         a.key(VK_LEFT, false, false, false);

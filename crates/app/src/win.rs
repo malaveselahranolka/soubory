@@ -2661,15 +2661,8 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     return LRESULT(0);
                 }
                 app.down_on_row &= app.cur == before;
-                // The first click left only its item selected: another item under the pointer
-                // means the list moved in between (a re-sort, live results), so this is a click.
-                let moved = !ctrl && !shift && matches!(app.hit(x, y), Hit::Row(i) if !app.down_on_row || !app.tab().sel.is(i));
                 SetCapture(hwnd);
-                app.mouse_down(x, y, ctrl, shift);
-                app.drag = Drag::None;
-                if !moved {
-                    app.double_click(x, y);
-                }
+                app.second_press(x, y, ctrl, shift);
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
@@ -2754,10 +2747,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
                 let _ = ScreenToClient(hwnd, &mut p);
+                // The field would go away with its row, to the side even out of the list.
+                if edit_of(app.hwnd, EditKind::Rename).is_some() {
+                    end_rename(app);
+                }
                 if msg == WM_MOUSEWHEEL {
-                    if edit_of(app.hwnd, EditKind::Rename).is_some() {
-                        end_rename(app);
-                    }
                     let (ctrl, shift, _) = mods();
                     let (x, y) = (p.x as f32 / app.scale, p.y as f32 / app.scale);
                     crate::panes::under(app, x, y, |app| {

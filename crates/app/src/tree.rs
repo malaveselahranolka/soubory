@@ -438,10 +438,11 @@ pub fn show_open(app: &mut App) {
     if off {
         crate::prefs::change(app, |p| p.side_tree = true);
     }
-    if !expand(app) {
-        app.note("Toto místo ve stromu složek není.");
-    } else if off {
-        app.note("Strom složek je zapnutý. Vypnete ho v Nastavení › Postranní panel.");
+    match (expand(app), off) {
+        (false, false) => app.note("Toto místo ve stromu složek není."),
+        (false, true) => app.note("Toto místo ve stromu složek není. Strom je teď zapnutý, vypnete ho v Nastavení › Postranní panel."),
+        (true, true) => app.note("Strom složek je zapnutý. Vypnete ho v Nastavení › Postranní panel."),
+        _ => {}
     }
 }
 
@@ -460,6 +461,9 @@ fn expand(app: &mut App) -> bool {
     app.tree.shut &= !away;
     app.tree.way = Some(Way { root, to, asked: HashSet::new() });
     step(app);
+    if away {
+        refresh(app);
+    }
     true
 }
 
@@ -539,7 +543,12 @@ pub fn fold(app: &mut App, k: usize, open: bool) {
         app.tree.shut = !open;
         app.tree.stamp.1 += 1;
         app.tree.turned = Some((root, p, open));
-        return regrow(app);
+        regrow(app);
+        if open {
+            // What is open under the drives was not looked at while they were away.
+            refresh(app);
+        }
+        return;
     }
     let set = app.tree.open.entry(root.clone()).or_default();
     if open { set.insert(p.clone()) } else { set.remove(&p) };
@@ -1031,6 +1040,17 @@ mod tests {
         assert!(app.side_rows.iter().any(|r| matches!(r, Row::Item { label, .. } if label == "Data") && !grown(r)));
         assert!(keys(&mut app, Hit::SideRow(1), VK_ADD));
         assert!(!app.side_rows.iter().any(folded));
+
+        // What was open under a drive is looked at again (this drive is gone meanwhile), also when
+        // the way to the open folder opens it.
+        for by_key in [true, false] {
+            put_kids(&mut app.tree, r"Q:\", &["a"]);
+            open(&mut app.tree, r"Q:\", r"Q:\");
+            fold(&mut app, 1, false);
+            app.tab_mut().loc = Loc::Folder(r"Q:\a".into());
+            if by_key { fold(&mut app, 1, true) } else { assert!(expand(&mut app)) }
+            assert_eq!(show(&app.side_rows[1..5])[2..], ["  v Data", "    (Není připojeno)"]);
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1074,6 +1094,12 @@ mod tests {
         show_open(&mut app);
         assert!(app.sidebar_on && app.prefs.side_tree && !app.prefs.side_follow);
         assert_eq!(under(&app), ["> a"]);
+        // Also where the place is not in it.
+        crate::prefs::change(&mut app, |p| p.side_tree = false);
+        app.tab_mut().loc = Loc::Home;
+        show_open(&mut app);
+        let note = app.status_note.take().unwrap().text;
+        assert!(app.prefs.side_tree && note.contains("není") && note.contains("Nastavení"), "{note}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

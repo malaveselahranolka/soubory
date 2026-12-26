@@ -1814,13 +1814,14 @@ impl App {
     /// files the user cannot see.
     pub fn fold(&mut self, g: usize) {
         let Some(gr) = self.shown_groups().get(g).cloned() else { return };
-        let pinned = self.pinned_header().is_some_and(|p| p.0 == g);
+        let names = self.tab().view == View::Names;
+        let pinned = if names { crate::names::group_x(self, g) < self.tab().scroll } else { self.pinned_header().is_some_and(|p| p.0 == g) };
         let t = self.tab_mut();
         if gr.closed { t.closed.remove(&gr.label) } else { t.closed.insert(gr.label) };
         self.refolded();
         if pinned {
-            // Its header stays where it was pressed: at the top.
-            self.tab_mut().scroll = self.geo().top(g);
+            // Its header stays where it was pressed: at the top, or at the left edge.
+            self.tab_mut().scroll = if names { crate::names::group_x(self, g) } else { self.geo().top(g) };
             self.clamp_scroll();
         }
     }

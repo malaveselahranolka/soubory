@@ -101,7 +101,7 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
                     v.push(row(Opt::Windows, "Plocha není za sklem vidět", "Ve Windows jsou vypnuté efekty průhlednosti, nebo pracujete přes vzdálenou plochu.", Ctl::Button("Otevřít nastavení Windows")));
                 }
             }
-            v.push(row(Opt::Rows, "Výška řádků", "V seznamu a ve sloupcích.", Ctl::Pick(&["Nízká", "Běžná", "Vysoká"], p.rows as usize)));
+            v.push(row(Opt::Rows, "Výška řádků", "V zobrazeních Seznam, Názvy a Sloupce.", Ctl::Pick(&["Nízká", "Běžná", "Vysoká"], p.rows as usize)));
             v.push(row(Opt::Up, "Tlačítko Nahoru v liště", "Vedle šipek Zpět a Vpřed otevře nadřazenou složku.", Ctl::Toggle(p.up_btn)));
             v.push(row(Opt::Title, "Úplná cesta v názvu okna", "Na hlavním panelu a při přepínání oken.", Ctl::Toggle(p.path_title)));
             v
