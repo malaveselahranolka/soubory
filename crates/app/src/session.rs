@@ -27,7 +27,8 @@ thread_local! {
 }
 
 thread_local! {
-    static LIVE: Cell<bool> = const { Cell::new(false) };
+    /// None until somebody had to know; false: the tabs of last time are in the file and wait for the user.
+    static LIVE: Cell<Option<bool>> = const { Cell::new(None) };
     static WRITTEN: RefCell<String> = const { RefCell::new(String::new()) };
     /// Where the window being restored goes.
     static PLACE: Cell<Option<Place>> = const { Cell::new(None) };
@@ -192,6 +193,10 @@ fn wanted() -> bool {
     dev() || crate::prefs::start() == LAST
 }
 
+fn live() -> bool {
+    LIVE.get() == Some(true)
+}
+
 /// Something about the windows or tabs changed.
 pub fn touch() {
     if crate::win::hub().is_invalid() || file().is_none() {
@@ -223,7 +228,7 @@ pub fn closing(app: &App) {
 /// Folders are somewhere else now (follow.rs), and no window writes the file: the tabs kept in it are led
 /// there as if they were open.
 pub fn follow(ways: &crate::follow::Ways) {
-    let Some(file) = file().filter(|_| !LIVE.with(|l| l.get())) else { return };
+    let Some(file) = file().filter(|_| !live()) else { return };
     let Some(was) = read(&file) else { return };
     let mut s = read_text(&was);
     let mut any = false;
@@ -239,14 +244,16 @@ pub fn follow(ways: &crate::follow::Ways) {
 /// The process ends (`open`: with its windows still open, Windows is shutting down).
 pub fn end(open: bool) {
     save(open);
-    LIVE.with(|l| l.set(false));
+    LIVE.set(None);
 }
 
 fn save(open: bool) {
     let Some(file) = file() else { return };
     let mut s = Session { open, windows: Vec::new() };
+    let mut wanted = dev();
     crate::win::for_each_app(|a| {
         if a.pick.is_none() {
+            wanted |= a.prefs.start == LAST;
             let on = |k: usize| a.tabs[k].right.then(|| a.tabs[k - 1].right_on);
             // Duplicates open as the plain folder, so in its look.
             let look = |t: &Tab| if let Loc::Duplicates(p) = &t.loc { crate::viewstore::look(&Loc::Folder(p.clone())) } else { Look::of(t) };
@@ -258,11 +265,12 @@ fn save(open: bool) {
         return;
     }
     // Whoever does not start with their last tabs has no kept set to lose.
-    if !LIVE.with(|l| l.get()) {
-        if wanted() && std::fs::exists(&file).unwrap_or(false) {
+    if !live() {
+        if wanted && !LIVE.get().unwrap_or_else(|| !std::fs::exists(&file).unwrap_or(false)) {
+            LIVE.set(Some(false));
             return;
         }
-        LIVE.with(|l| l.set(true));
+        LIVE.set(Some(true));
     }
     write(&file, write_text(&s));
 }
@@ -281,11 +289,11 @@ fn read(file: &Path) -> Option<String> {
 /// A window without a given place is asked for: the last tabs, when that is the user's choice
 /// and they are not open yet.
 pub fn start() -> Option<HWND> {
-    if LIVE.with(|l| l.get()) || !wanted() {
+    if live() || !wanted() {
         return None;
     }
     let h = restore(false);
-    LIVE.with(|l| l.set(true));
+    LIVE.set(Some(true));
     h
 }
 
@@ -300,7 +308,7 @@ pub fn resume() -> Option<HWND> {
 }
 
 fn restore(only_open: bool) -> Option<HWND> {
-    if LIVE.with(|l| l.get()) {
+    if live() {
         return None;
     }
     let s = read_text(&read(&file()?)?);
@@ -320,7 +328,7 @@ fn restore(only_open: bool) -> Option<HWND> {
         last = h;
     }
     if let Some(h) = last {
-        LIVE.with(|l| l.set(true));
+        LIVE.set(Some(true));
         unsafe {
             let _ = SetForegroundWindow(h);
         }
@@ -395,6 +403,28 @@ mod tests {
         std::fs::remove_file(&f).unwrap();
     }
 
+    /// Each change of a tab asks whether to save. While the tabs of last time are kept for the user, that is
+    /// known without the disk.
+    #[test]
+    fn kept_tabs_are_left_alone_without_asking_the_disk_again() {
+        let f = std::env::temp_dir().join(format!("fm-session-kept-{}.txt", std::process::id()));
+        FILE.with(|x| *x.borrow_mut() = Some(f.clone()));
+        std::fs::write(&f, "open=0\n").unwrap();
+        let mut app = App::new(Loc::Computer);
+        app.prefs.start = LAST.into();
+        crate::win::stand_in(&mut app);
+        save(true);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "open=0\n");
+        std::fs::remove_file(&f).unwrap();
+        save(true);
+        assert!(!f.exists());
+        // The user no longer wants them.
+        app.prefs.start = "home".into();
+        save(true);
+        assert!(f.exists());
+        std::fs::remove_file(&f).unwrap();
+    }
+
     /// A line of a place to come is left out like any other unknown one, whoever wrote it.
     #[test]
     fn places_to_come_are_not_opened() {
@@ -418,7 +448,7 @@ mod tests {
         crate::follow::done(None, &crate::shell::ops::Report::of(&[Fact::Moved(r"X:\projekt".into(), r"Y:\projekt".into())]));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), at(r"Y:\projekt"));
         // As long as there are windows it is written from them.
-        LIVE.with(|l| l.set(true));
+        LIVE.set(Some(true));
         crate::follow::done(None, &crate::shell::ops::Report::of(&[Fact::Moved(r"Y:\projekt".into(), r"Z:\projekt".into())]));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), at(r"Y:\projekt"));
         std::fs::remove_file(&f).unwrap();

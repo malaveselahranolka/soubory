@@ -4,7 +4,7 @@
 //! Explorer. Listing runs on a worker thread because network and device folders can be slow.
 use crate::app::{App, Loc};
 use crate::fsys::Entry;
-use std::{ffi::c_void, path::{Path, PathBuf}, sync::{Arc, OnceLock}};
+use std::{ffi::c_void, path::{Path, PathBuf}, sync::{Arc, Mutex}};
 use windows::{
     Win32::{
         Foundation::*,
@@ -247,24 +247,35 @@ pub fn parsing_name(id: &ShellId) -> Option<String> {
     }
 }
 
-/// A place of Windows' own by its name there. The shell is asked once: the sidebar is built again with
-/// every change of a drive.
-fn own(kept: &OnceLock<Loc>, place: &windows::core::GUID) -> Option<Loc> {
-    if kept.get().is_none() {
-        let id = ShellId::known(place)?;
-        _ = kept.set(Loc::Shell { name: id.name(), id });
+/// The Bin and the Network by their names in Windows, as asked last.
+static OWN: Mutex<[Option<Loc>; 2]> = Mutex::new([None, None]);
+
+/// The shell is asked once: the sidebar is built again all the time.
+fn own(k: usize, place: &windows::core::GUID) -> Option<Loc> {
+    if let Some(l) = &OWN.lock().unwrap()[k] {
+        return Some(l.clone());
     }
-    kept.get().cloned()
+    let id = ShellId::known(place)?;
+    let name = id.name();
+    let named = !name.is_empty();
+    let l = Loc::Shell { name, id };
+    if named {
+        OWN.lock().unwrap()[k] = Some(l.clone());
+    }
+    Some(l)
+}
+
+/// Asked again when next needed: the user may have renamed the Bin.
+pub fn recheck_names() {
+    *OWN.lock().unwrap() = [None, None];
 }
 
 pub fn recycle_bin() -> Option<Loc> {
-    static BIN: OnceLock<Loc> = OnceLock::new();
-    own(&BIN, &FOLDERID_RecycleBinFolder)
+    own(0, &FOLDERID_RecycleBinFolder)
 }
 
 pub fn network() -> Option<Loc> {
-    static NETWORK: OnceLock<Loc> = OnceLock::new();
-    own(&NETWORK, &FOLDERID_NetworkFolder)
+    own(1, &FOLDERID_NetworkFolder)
 }
 
 pub fn is_network(id: &ShellId) -> bool {
@@ -919,10 +930,25 @@ mod tests {
 
     #[test]
     fn the_sidebar_asks_the_shell_for_its_places_once() {
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
         for place in [recycle_bin, network] {
-            let [a, b] = [place(), place()].map(|l| if let Some(Loc::Shell { id, .. }) = l { id } else { panic!() });
-            assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()));
+            // (Another test may have them asked again just between the two.)
+            let once = || {
+                let [a, b] = [place(), place()].map(|l| if let Some(Loc::Shell { id, .. }) = l { id } else { panic!() });
+                std::ptr::eq(a.as_ptr(), b.as_ptr())
+            };
+            assert!((0..100).any(|_| once()));
         }
+    }
+
+    /// The user may have renamed the Bin since: after F5 or a change of a drive it is asked again.
+    #[test]
+    fn a_place_of_windows_can_get_another_name() {
+        let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
+        let id = |l: Option<Loc>| if let Some(Loc::Shell { id, .. }) = l { id } else { panic!() };
+        let was = id(recycle_bin());
+        crate::fsys::recheck_names();
+        assert!(!std::ptr::eq(was.as_ptr(), id(recycle_bin()).as_ptr()));
     }
 
     /// Both panes show the same shell place, each with a listing of its own under way.

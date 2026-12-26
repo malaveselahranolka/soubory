@@ -598,31 +598,39 @@ pub fn can_tag(app: &App) -> bool {
 pub fn toggle_tag(app: &mut App, i: usize) {
     let t = app.tab();
     let paths: Vec<PathBuf> = t.sel.indices().into_iter().map(|k| t.path_of(k)).collect();
-    crate::tags::toggle(&paths, i);
+    let saved = crate::tags::toggle(&paths, i);
+    tagged(app, saved, None);
+}
+
+/// The user gave or took tags in this window: seen at once. Once it is known whether they could be `saved`
+/// it is said here when not, and otherwise `note`.
+pub fn tagged(app: &mut App, saved: std::sync::mpsc::Receiver<bool>, note: Option<String>) {
     tags_changed(app);
+    crate::bg::run(app, move || saved.recv() == Ok(true), |app, saved| match note {
+        _ if !saved => app.fail("Štítky se teď nepodařilo uložit. Zkuste to za chvíli."),
+        Some(t) => app.note(&t),
+        None => {}
+    });
 }
 
 pub fn tags_changed(app: &mut App) {
-    if crate::tags::failed() {
-        app.fail("Štítky se teď nepodařilo uložit. Zkuste to za chvíli.");
+    show_tags(app, false);
+    crate::win::for_each_other_app(app.hwnd, |a| show_tags(a, a.busy()));
+}
+
+/// This window shows the tags as they are now. `later`: its rows are not to move under the user.
+pub fn show_tags(a: &mut App, later: bool) {
+    // Hidden tabs list again when shown.
+    let cur = a.cur;
+    for (k, t) in a.tabs.iter_mut().enumerate() {
+        if k != cur && (matches!(t.loc, Loc::Tag(_)) || t.group == crate::groups::GroupKey::Tags || t.sort == fsys::SortKey::Tags) {
+            t.stale = true;
+        }
     }
-    let me = app.hwnd;
-    let refresh = |a: &mut App| {
-        // Hidden tabs list again when shown.
-        let cur = a.cur;
-        for (k, t) in a.tabs.iter_mut().enumerate() {
-            if k != cur && (matches!(t.loc, Loc::Tag(_)) || t.group == crate::groups::GroupKey::Tags || t.sort == fsys::SortKey::Tags) {
-                t.stale = true;
-            }
-        }
-        if matches!(a.tab().loc, Loc::Tag(_)) || a.groups_by_tags() {
-            // Tags that came back from the bin may find another window in the middle of a rename.
-            if a.hwnd != me && a.busy() { a.tab_mut().stale = true } else { a.reload(None) }
-        }
-        a.invalidate();
-    };
-    refresh(app);
-    crate::win::for_each_other_app(me, refresh);
+    if matches!(a.tab().loc, Loc::Tag(_)) || a.groups_by_tags() {
+        if later { a.tab_mut().stale = true } else { a.reload(None) }
+    }
+    a.invalidate();
 }
 
 /// How long a drag waits for its disk before it is given up. (In tests longer, as `fsys::HUNG_AFTER`.)

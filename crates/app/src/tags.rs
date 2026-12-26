@@ -4,7 +4,7 @@ use crate::bg;
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, mpsc},
     time::{Duration, Instant},
 };
 
@@ -18,7 +18,6 @@ struct Store {
     map: Option<Map>,
     tried: Option<Instant>,
     backed_up: bool,
-    error: bool,
     /// What followed the user's files but could not be saved yet.
     owed: Vec<Change>,
 }
@@ -31,17 +30,17 @@ static STORE: Mutex<Option<Store>> = Mutex::new(None);
 struct Seen {
     /// None until the file was read.
     map: Option<Map>,
-    /// On their way to the file and in `map` already; true: the user's own, taken back if it cannot be saved.
-    todo: VecDeque<(Arc<dyn Fn(&mut Map) -> bool + Send + Sync>, bool)>,
+    /// On their way to the file and in `map` already. The user's own are taken back if they cannot be saved,
+    /// and whoever made them is told.
+    todo: VecDeque<(Arc<dyn Fn(&mut Map) -> bool + Send + Sync>, Option<mpsc::Sender<bool>>)>,
     /// The file still lacks something that could not be written.
     owed: bool,
     tried: Option<Instant>,
-    error: bool,
-    /// The UI thread went on without the answer.
+    /// The UI thread went on without the file.
     late: bool,
 }
 
-static SEEN: Mutex<Seen> = Mutex::new(Seen { map: None, todo: VecDeque::new(), owed: false, tried: None, error: false, late: false });
+static SEEN: Mutex<Seen> = Mutex::new(Seen { map: None, todo: VecDeque::new(), owed: false, tried: None, late: false });
 
 fn seen() -> MutexGuard<'static, Seen> {
     SEEN.lock().unwrap_or_else(|e| e.into_inner())
@@ -71,29 +70,36 @@ fn with<R: Default>(f: impl FnOnce(&Map) -> R) -> R {
 }
 
 /// Makes a change: seen at once, in the file when the disk gets to it.
-fn change(c: impl Fn(&mut Map) -> bool + Send + Sync + 'static, by_user: bool) {
+fn change(c: impl Fn(&mut Map) -> bool + Send + Sync + 'static, told: Option<mpsc::Sender<bool>>) {
     let c = Arc::new(c);
     let mut s = seen();
     if let Some(m) = &mut s.map {
         c(m);
     }
-    s.todo.push_back((c, by_user));
+    s.todo.push_back((c, told));
     drop(s);
     bg::save(|| sync(true));
+}
+
+/// [`change`] for what the user asked for: whether it was saved comes back.
+fn asked(c: impl Fn(&mut Map) -> bool + Send + Sync + 'static) -> mpsc::Receiver<bool> {
+    let (told, saved) = mpsc::channel();
+    change(c, Some(told));
+    saved
 }
 
 /// Takes the next change to the file (`next`), or reads it and writes what is owed. For `bg::save`.
 fn sync(next: bool) {
     let next = if next { seen().todo.front().cloned() } else { None };
-    let done = next.is_some();
+    let (done, mut told) = (next.is_some(), None);
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     let store = store.get_or_insert_with(|| Store::new(dir().join("tags.tsv")));
     match next {
-        Some((c, true)) => store.change(move |m| c(m)),
-        Some((c, false)) => store.follow(move |m| c(m)),
+        Some((c, Some(tell))) => told = Some((tell, store.change(move |m| c(m)))),
+        Some((c, None)) => store.follow(move |m| c(m)),
         None => store.read(|_| ()),
     }
-    let (mut map, error) = (store.map.clone(), std::mem::take(&mut store.error));
+    let mut map = store.map.clone();
     let mut s = seen();
     if done {
         s.todo.pop_front();
@@ -102,8 +108,13 @@ fn sync(next: bool) {
         s.todo.iter().for_each(|c| _ = c.0(m));
     }
     (s.map, s.owed) = (map, !store.owed.is_empty());
-    s.error |= error;
-    if std::mem::take(&mut s.late) {
+    let late = std::mem::take(&mut s.late);
+    drop(s);
+    let back = told.is_some_and(|(tell, saved)| {
+        _ = tell.send(saved);
+        !saved
+    });
+    if late || back {
         crate::fsys::post_hub(crate::win::WM_APP_KNOWN, crate::fsys::KNOWN_TAGS);
     }
 }
@@ -119,7 +130,7 @@ fn key(p: &Path) -> String {
 
 impl Store {
     fn new(file: PathBuf) -> Store {
-        Store { file, map: None, tried: None, backed_up: false, error: false, owed: Vec::new() }
+        Store { file, map: None, tried: None, backed_up: false, owed: Vec::new() }
     }
 
     /// Asks the tags as they are in the file, with what is owed to it. An unreadable one looks empty.
@@ -147,6 +158,10 @@ impl Store {
         for c in self.owed.iter().chain(new) {
             changed |= c(&mut m);
         }
+        #[cfg(test)]
+        if m.values().any(|v| v.1.ends_with(UNSAVEABLE)) {
+            return Err(std::io::Error::other("a test's"));
+        }
         if changed {
             save(&self.file, &m, !self.backed_up)?;
             self.backed_up = true;
@@ -156,13 +171,13 @@ impl Store {
         Ok(())
     }
 
-    /// What the user asked for: done in the file, or said to have failed (`failed`).
-    fn change(&mut self, c: impl Fn(&mut Map) -> bool + Send + 'static) {
+    /// What the user asked for: done in the file, or not at all. Says which.
+    fn change(&mut self, c: impl Fn(&mut Map) -> bool + Send + 'static) -> bool {
         let r = self.write(Some(&(Box::new(c) as Change)), Duration::from_secs(1));
-        self.error = r.is_err();
-        if let Err(e) = r {
+        if let Err(e) = &r {
             crate::prefs::log(&format!("tags not saved: {e}"));
         }
+        r.is_ok()
     }
 
     /// What follows the user's files. When it cannot be saved now it is not lost: it holds in
@@ -180,6 +195,10 @@ impl Store {
     }
 }
 
+/// A tag of a file of this name cannot be saved, for tests.
+#[cfg(test)]
+pub const UNSAVEABLE: &str = "fm-neulozi-se.txt";
+
 /// Keeps other processes from writing the tags while it is held. A file and not a mutex: one made
 /// by a process run as administrator would be closed to the others.
 fn turn(file: &Path, wait: Duration) -> std::io::Result<std::fs::File> {
@@ -191,14 +210,6 @@ fn turn(file: &Path, wait: Duration) -> std::io::Result<std::fs::File> {
             r => return r,
         }
     }
-}
-
-/// Whether the last change could not be kept. When that takes long to tell, KNOWN_TAGS comes later.
-pub fn failed() -> bool {
-    let in_time = bg::saved(if crate::win::hub().is_invalid() { bg::LONG } else { bg::MOMENT });
-    let mut s = seen();
-    s.late |= !in_time && !s.todo.is_empty();
-    std::mem::take(&mut s.error)
 }
 
 fn load(file: &Path) -> std::io::Result<Map> {
@@ -259,39 +270,49 @@ fn all(m: &Map, paths: &[PathBuf]) -> u8 {
     paths.iter().map(|p| m.get(&key(p)).map_or(0, |e| e.0)).fold(if paths.is_empty() { 0 } else { 0x7F }, |a, b| a & b)
 }
 
-/// Adds tag `i` to all paths, or removes it when all of them have it.
-pub fn toggle(paths: &[PathBuf], i: usize) {
+/// Adds tag `i` to all paths, or removes it when all of them have it. Whether it was saved comes back, as
+/// from all that the user does here (for `shell::tagged`).
+pub fn toggle(paths: &[PathBuf], i: usize) -> mpsc::Receiver<bool> {
     let (bit, on, paths) = (1u8 << i, mask_of_all(paths) & 1 << i == 0, paths.to_vec());
-    change(
-        move |m| {
-            for p in &paths {
-                let e = m.entry(key(p)).or_insert((0, p.clone()));
-                if on { e.0 |= bit } else { e.0 &= !bit }
-            }
-            m.retain(|_, v| v.0 != 0);
-            true
-        },
-        true,
-    );
+    asked(move |m| {
+        for p in &paths {
+            let e = m.entry(key(p)).or_insert((0, p.clone()));
+            if on { e.0 |= bit } else { e.0 &= !bit }
+        }
+        m.retain(|_, v| v.0 != 0);
+        true
+    })
 }
 
 /// Adds tag `i` to all paths (dropping items onto a tag in the sidebar).
-pub fn add(paths: &[PathBuf], i: usize) {
+pub fn add(paths: &[PathBuf], i: usize) -> mpsc::Receiver<bool> {
     let paths = paths.to_vec();
-    change(
-        move |m| {
-            for p in &paths {
-                m.entry(key(p)).or_insert((0, p.clone())).0 |= 1 << i;
-            }
-            true
-        },
-        true,
-    );
+    asked(move |m| {
+        for p in &paths {
+            m.entry(key(p)).or_insert((0, p.clone())).0 |= 1 << i;
+        }
+        true
+    })
 }
 
-pub fn clear(paths: &[PathBuf]) {
+pub fn clear(paths: &[PathBuf]) -> mpsc::Receiver<bool> {
     let paths = paths.to_vec();
-    change(move |m| paths.iter().fold(false, |c, p| m.remove(&key(p)).is_some() | c), true);
+    asked(move |m| paths.iter().fold(false, |c, p| m.remove(&key(p)).is_some() | c))
+}
+
+/// Files took the place of others (where, the tags of the old one) and keep their tags.
+pub fn kept(items: Vec<(PathBuf, u8)>) {
+    if !items.is_empty() {
+        change(
+            move |m| {
+                for (p, mask) in &items {
+                    m.entry(key(p)).or_insert((0, p.clone())).0 |= mask;
+                }
+                true
+            },
+            None,
+        );
+    }
 }
 
 /// Tags follow items fm moved or renamed (from, to), with everything under a moved folder. In
@@ -299,7 +320,7 @@ pub fn clear(paths: &[PathBuf]) {
 pub fn moved(pairs: &[(PathBuf, PathBuf)]) {
     if !pairs.is_empty() {
         let pairs = pairs.to_vec();
-        change(move |m| follow(m, &pairs), false);
+        change(move |m| follow(m, &pairs), None);
     }
 }
 
@@ -314,7 +335,7 @@ pub fn gone(paths: &[PathBuf]) {
                 m.retain(|_, (_, p)| !p.ancestors().any(|d| gone.contains(&key(d))));
                 m.len() != n
             },
-            false,
+            None,
         );
     }
 }
@@ -345,7 +366,7 @@ pub fn came_back(items: Vec<(PathBuf, PathBuf, u8)>) {
                 }
                 changed
             },
-            false,
+            None,
         );
     }
 }
@@ -531,9 +552,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         d
     }
-    fn set(s: &mut Store, p: &str, mask: u8) {
+    fn set(s: &mut Store, p: &str, mask: u8) -> bool {
         let p = PathBuf::from(p);
-        s.change(move |m| m.insert(key(&p), (mask, p.clone())).is_none_or(|o| o.0 != mask));
+        s.change(move |m| m.insert(key(&p), (mask, p.clone())).is_none_or(|o| o.0 != mask))
     }
 
     /// A window run as administrator is a process of its own with its own copy of the tags.
@@ -573,8 +594,7 @@ mod tests {
         set(&mut s, r"C:\x\a.txt", 1);
         let held = turn(&s.file, Duration::ZERO).unwrap();
         // The user is told, and nothing pretends to be tagged.
-        set(&mut s, r"C:\x\b.txt", 1);
-        assert!(s.error && s.map.as_ref().unwrap().len() == 1);
+        assert!(!set(&mut s, r"C:\x\b.txt", 1) && s.map.as_ref().unwrap().len() == 1);
         // A move that took its tag along is kept until it can be written.
         s.follow(|m| follow(m, &pairs(&[(r"C:\x\a.txt", r"C:\y\a.txt")])));
         let want = map(&[(r"C:\y\a.txt", 1)]);

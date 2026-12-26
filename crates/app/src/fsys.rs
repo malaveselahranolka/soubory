@@ -864,13 +864,17 @@ fn fallback_display_name(p: &Path) -> String {
 
 /// A folder on a disk so busy that its name is not told before the sender is dropped.
 #[cfg(test)]
-static SLOW: Mutex<Option<(PathBuf, std::sync::mpsc::Receiver<()>)>> = Mutex::new(None);
+static SLOW: Mutex<Vec<(PathBuf, std::sync::mpsc::Receiver<()>)>> = Mutex::new(Vec::new());
+/// How often the windows were told of names.
+#[cfg(test)]
+static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Explorer's name for a folder or a drive, and whether it is there at all. Reads the disk.
 fn read_name(p: &Path) -> Name {
     #[cfg(test)]
-    if let Some((_, told)) = SLOW.lock().unwrap().take_if(|s| s.0 == p) {
-        _ = told.recv_timeout(Duration::from_secs(20));
+    {
+        let slow = SLOW.lock().unwrap().extract_if(.., |s| s.0 == p).next();
+        slow.map(|s| s.1.recv_timeout(crate::bg::LONG));
     }
     let w = wide_path(p);
     let mut missing = false;
@@ -927,18 +931,23 @@ static NAME_JOBS: LazyLock<Mutex<HashMap<String, Vec<NameJob>>>> = LazyLock::new
 static NAMED: Condvar = Condvar::new();
 /// The system drive let the UI thread wait for a name: nothing waits for it before it has told all.
 static NAMES_LATE: AtomicBool = AtomicBool::new(false);
+/// KNOWN_NAMES is on its way: more names need no other.
+static NAMES_TOLD: AtomicBool = AtomicBool::new(false);
+/// How long one folder on the system drive may keep the names of the others waiting.
+const NAME_LIMIT: Duration = Duration::from_secs(5);
 
 struct NameJob {
     dir: PathBuf,
     /// The links on the way were looked for.
     looked: bool,
-    /// The UI thread waits for a moment, and hears of it only when that was not enough.
-    waits: bool,
+    /// The UI thread waits for a moment since then, and hears of it only when that was not enough.
+    waits: Option<Instant>,
 }
 
 /// Names (and whether the folder is there) are read again when next asked for.
 pub fn recheck_names() {
     NAMES.lock().unwrap().values_mut().for_each(|n| n.fresh = false);
+    crate::shellns::recheck_names();
 }
 
 fn is_system(key: &str) -> bool {
@@ -980,7 +989,7 @@ fn name_on_way(p: &Path, looked: &mut bool) -> Option<Name> {
         return Some(n);
     }
     let waits = known.is_none() && is_system(&key) && !NAMES_LATE.load(AtomicOrdering::SeqCst);
-    let job = NameJob { dir: p.to_path_buf(), looked: *looked, waits };
+    let job = NameJob { dir: p.to_path_buf(), looked: *looked, waits: waits.then(Instant::now) };
     let mut jobs = NAME_JOBS.lock().unwrap();
     if let Some(q) = jobs.get_mut(&key) {
         if !q.iter().any(|x| x.dir == p) {
@@ -1011,8 +1020,7 @@ fn name_on_way(p: &Path, looked: &mut bool) -> Option<Name> {
 /// Reads the names asked for on the drive `key`, on a thread that ends with the last one.
 fn read_names(key: String) {
     std::thread::spawn(move || {
-        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-        let mut changed = false;
+        let limit = if is_system(&key) { NAME_LIMIT } else { crate::bg::LONG };
         loop {
             let next = {
                 let mut jobs = NAME_JOBS.lock().unwrap();
@@ -1026,24 +1034,33 @@ fn read_names(key: String) {
                 next
             };
             let Some(job) = next else { break };
-            if is_system(&key) && !job.looked {
-                links::place(&job.dir);
-                if links::key(&job.dir).as_ref() != Some(&key) {
-                    // Behind a link to another drive: that one's thread asks there.
-                    name_of(&job.dir);
-                    NAMED.notify_all();
-                    continue;
-                }
+            let (dir, its) = (job.dir.clone(), key.clone());
+            if crate::bg::within(limit, move || read_job(job, &its)).is_none() {
+                // Left alone: it keeps the name it has until its own comes after all.
+                NAMES.lock().unwrap().entry(dir).or_insert_with_key(|d| Name { name: fallback_display_name(d), missing: false, fresh: true }).fresh = true;
             }
-            changed |= learn(&job.dir) && (!job.waits || NAMES_LATE.load(AtomicOrdering::SeqCst));
-        }
-        if com {
-            unsafe { CoUninitialize() };
-        }
-        if changed {
-            post_hub(crate::win::WM_APP_KNOWN, KNOWN_NAMES);
         }
     });
+}
+
+fn read_job(job: NameJob, key: &str) {
+    if is_system(key) && !job.looked {
+        links::place(&job.dir);
+        if links::key(&job.dir).as_deref() != Some(key) {
+            // Behind a link to another drive: that one's thread asks there.
+            name_of(&job.dir);
+            NAMED.notify_all();
+            return;
+        }
+    }
+    if learn(&job.dir) && job.waits.is_none_or(|t| t.elapsed() >= crate::bg::MOMENT) && !NAMES_TOLD.swap(true, AtomicOrdering::SeqCst) {
+        post_hub(crate::win::WM_APP_KNOWN, KNOWN_NAMES);
+    }
+}
+
+/// The windows are about to show the names there are.
+pub fn names_heard() {
+    NAMES_TOLD.store(false, AtomicOrdering::SeqCst);
 }
 
 /// Reads a folder's name into the cache (on a worker). True when it says something new.
@@ -1488,6 +1505,8 @@ pub fn set_drive_hub(hwnd: isize) {
 }
 
 pub(crate) fn post_hub(msg: u32, w: usize) {
+    #[cfg(test)]
+    TOLD.fetch_add((msg, w).eq(&(crate::win::WM_APP_KNOWN, KNOWN_NAMES)) as usize, AtomicOrdering::SeqCst);
     let h = DRIVE_HUB.load(AtomicOrdering::SeqCst);
     if h != 0 {
         unsafe {
@@ -2157,11 +2176,11 @@ mod tests {
     fn a_busy_system_drive_holds_nobody_who_wants_a_name() {
         crate::win::stand_in_hub();
         let d = std::env::temp_dir().join(format!("fm-busy-{}", std::process::id()));
-        let known = |p: &Path| NAMES.lock().unwrap().get(p).is_some_and(|n| n.fresh);
+        let known = |p: &Path| NAMES.lock().unwrap().contains_key(p);
         links::ASKED.set(0);
         std::fs::create_dir_all(&d).unwrap();
         let (tx, told) = std::sync::mpsc::channel();
-        *SLOW.lock().unwrap() = Some((d.clone(), told));
+        SLOW.lock().unwrap().push((d.clone(), told));
         assert_eq!(display_name(&d), d.file_name().unwrap().to_string_lossy());
         assert!(!known(&d) && !missing(&d));
         drop(tx);
@@ -2170,6 +2189,67 @@ mod tests {
         }
         std::fs::remove_dir(&d).unwrap();
         assert_eq!(links::ASKED.get(), 0);
+    }
+
+    /// What is read stands in the sidebar at once, whatever a folder after it does. One that does not answer
+    /// (its name has to come from OneDrive, or from a server that is gone) is left alone.
+    #[test]
+    fn a_folder_that_does_not_answer_keeps_no_name_from_the_others() {
+        crate::win::stand_in_hub();
+        let root = std::env::temp_dir().join(format!("fm-stuck-{}", std::process::id()));
+        let [first, stuck, quick, last] = ["first", "stuck", "quick", "last"].map(|n| root.join(n));
+        for d in [&first, &stuck, &quick, &last] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let hold = |d: &Path| {
+            let (tx, told) = std::sync::mpsc::channel();
+            SLOW.lock().unwrap().push((d.to_path_buf(), told));
+            tx
+        };
+        let known = |p: &Path| NAMES.lock().unwrap().contains_key(p);
+        let until = |what: &str, f: &dyn Fn() -> bool| {
+            let since = Instant::now();
+            while !f() {
+                assert!(since.elapsed() < Duration::from_secs(60), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let told_of = |d: &Path, tx: std::sync::mpsc::Sender<()>| {
+            std::fs::remove_dir(d).unwrap();
+            let told = TOLD.load(AtomicOrdering::SeqCst);
+            crate::win::known(KNOWN_NAMES);
+            assert!(tx.send(()).is_ok(), "it answered before");
+            until("its own answer is not told", &|| missing(d) && TOLD.load(AtomicOrdering::SeqCst) > told);
+        };
+        let alone = hold(&last);
+        display_name(&last);
+        until("not given up", &|| known(&last));
+        until("not over", &|| !NAMES_LATE.load(AtomicOrdering::SeqCst));
+        told_of(&last, alone);
+        std::fs::create_dir(&last).unwrap();
+        NAMES.lock().unwrap().remove(&last);
+        let (a, b) = (hold(&first), hold(&stuck));
+        // (The newest is read first.)
+        for d in [&first, &stuck, &quick] {
+            display_name(d);
+        }
+        assert!(!known(&quick));
+        let told = std::cell::Cell::new(TOLD.load(AtomicOrdering::SeqCst));
+        crate::win::known(KNOWN_NAMES);
+        drop(a);
+        // As the windows do: they look when they are told.
+        until("told late", &|| {
+            let news = told.replace(TOLD.load(AtomicOrdering::SeqCst)) < told.get();
+            if news {
+                crate::win::known(KNOWN_NAMES);
+            }
+            news && known(&quick)
+        });
+        display_name(&last);
+        until("not read", &|| known(&last));
+        assert!(known(&stuck) && !missing(&stuck));
+        told_of(&stuck, b);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The names with a number are longer than the others. (By itself every Windows takes it for the port.)

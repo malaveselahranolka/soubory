@@ -509,12 +509,10 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_USAGE => crate::usage::open(app, paths[0].clone()),
             C_DUPS => crate::dups::open(app, paths[0].clone()),
             C_TAG_CLEAR => {
-                crate::tags::clear(&paths);
-                tags_changed(app);
+                tagged(app, crate::tags::clear(&paths), None);
             }
             c if (C_TAG0..C_TAG0 + 7).contains(&c) => {
-                crate::tags::toggle(&paths, (c - C_TAG0) as usize);
-                tags_changed(app);
+                tagged(app, crate::tags::toggle(&paths, (c - C_TAG0) as usize), None);
             }
             c if (SHELL_FIRST..=SHELL_LAST).contains(&c) => {
                 let Some(s) = shown else { return };

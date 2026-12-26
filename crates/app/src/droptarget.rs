@@ -408,12 +408,8 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
     }
     match (&cur.want, cur.inner) {
         (Want::Tag(i), _) => {
-            crate::tags::add(&files, *i);
-            crate::shell::tags_changed(app);
             let name = crate::theme::TAGS[*i].1;
-            if !crate::tags::failed() {
-                app.note(&format!("Štítek {name}: {}", ops::items(files.len())));
-            }
+            crate::shell::tagged(app, crate::tags::add(&files, *i), Some(format!("Štítek {name}: {}", ops::items(files.len()))));
             LINK & allowed
         }
         (Want::Pin(at), _) => {
@@ -1532,6 +1528,58 @@ mod tests {
         let mut app = App::new(Loc::Computer);
         app.offscreen = true;
         app
+    }
+
+    /// Files dropped on a tag in the second of two windows while the disk is busy: what is said there before
+    /// they are saved, then in the first window and in the second, and whether as a failure.
+    fn tagged_on_a_busy_disk(name: &str) -> (Option<String>, Option<String>, Option<(bool, String)>) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        crate::win::stand_in_hub();
+        let o = Own::new(name);
+        let (mut first, mut second) = (App::new(Loc::Computer), App::new(Loc::Computer));
+        crate::win::stand_in(&mut first);
+        crate::win::stand_in(&mut second);
+        let f = o.file(name);
+        let d = crate::shell::data_object(HWND::default(), &[f.clone()]).unwrap();
+        let cur = Cur { pane: 0, hit: Hit::Empty, want: Want::Tag(2), inner: None, since: Instant::now(), sprung: false };
+        let slow = crate::bg::slow_disk();
+        drop_here(&mut second, cur, &d, &What::of(&d), 0, &POINTL::default(), LINK, LINK);
+        let early = second.status_note.take().map(|n| n.text.clone());
+        drop(slow);
+        crate::bg::saved(crate::bg::LONG);
+        crate::win::known(crate::fsys::KNOWN_TAGS);
+        let since = Instant::now();
+        while second.status_note.is_none() && since.elapsed() < Duration::from_secs(if early.is_some() { 0 } else { 60 }) {
+            let mut m = MSG::default();
+            if unsafe { PeekMessageW(&mut m, None, crate::bg::WM_APP_BG, crate::bg::WM_APP_BG, PM_REMOVE) }.as_bool() {
+                crate::bg::arrived(m.wParam, m.lParam);
+            } else {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        crate::tags::clear(&[f]);
+        crate::bg::saved(crate::bg::LONG);
+        (early, first.status_note.take().map(|n| n.text.clone()), second.status_note.take().map(|n| (n.bad, n.text.clone())))
+    }
+
+    #[test]
+    fn a_tag_that_is_not_saved_is_told_where_it_was_given() {
+        let (early, first, second) = tagged_on_a_busy_disk(crate::tags::UNSAVEABLE);
+        assert_eq!((early, first, second.map(|n| n.0)), (None, None, Some(true)));
+    }
+
+    #[test]
+    fn a_tag_is_told_once_it_is_saved() {
+        assert_eq!(tagged_on_a_busy_disk("ulozi-se.txt"), (None, None, Some((false, "Štítek Žlutá: 1 položka".into()))));
+    }
+
+    /// An earlier one could not be, and nobody asked.
+    #[test]
+    fn a_tag_that_is_saved_is_not_told_to_have_failed() {
+        crate::tags::add(&[crate::tags::UNSAVEABLE.into()], 1);
+        let mut app = offscreen();
+        crate::shell::toggle_tag(&mut app, 2);
+        assert_eq!(app.status_note.take().map(|n| n.text.clone()), None);
     }
 
     #[test]

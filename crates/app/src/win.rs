@@ -1184,15 +1184,15 @@ fn answered() {
 }
 
 /// WM_APP_KNOWN: names, free space or a drive that kept everyone waiting.
-fn known(what: usize) {
+pub(crate) fn known(what: usize) {
     if what == crate::fsys::KNOWN_ANSWER {
         return answered();
     }
     if what == crate::fsys::KNOWN_TAGS {
-        if let Some(a) = windows().first().and_then(|&h| app_at(h)) {
-            crate::shell::tags_changed(a);
-        }
-        return;
+        return for_each_app(|a| crate::shell::show_tags(a, a.busy()));
+    }
+    if what == crate::fsys::KNOWN_NAMES {
+        crate::fsys::names_heard();
     }
     for_each_app(|a| match what {
         crate::fsys::KNOWN_SPACE => {
