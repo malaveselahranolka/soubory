@@ -311,6 +311,8 @@ struct Sink {
     /// Source as the engine writes it -> its real path, target, what the target was, folder.
     open: RefCell<HashMap<PathBuf, (PathBuf, Option<PathBuf>, Option<u32>, bool)>>,
     events: RefCell<Vec<Event>>,
+    /// What it already took, and where to: `events` would be walked anew for every file of a big copy.
+    taken: RefCell<HashSet<(PathBuf, Option<PathBuf>)>>,
     /// Files in the way of a copy or a move that is not finished: what they were like (None: it did not
     /// touch them), the source, and whether it surely wrote to them. By the place, one source may go to two.
     replacing: RefCell<HashMap<PathBuf, (Option<Stamp>, PathBuf, bool)>>,
@@ -377,8 +379,7 @@ impl Sink {
         let Some(raw) = fs_path(i) else { return Ok(()) };
         let open = self.open.borrow();
         let Some((src, want, ..)) = open.get(&raw) else { return Ok(()) };
-        let twice = || self.events.borrow().iter().any(|e| e.hr >= 0 && e.hr != PENDING && e.src == *src && e.want == *want);
-        let odd = if fsys::odd(src) || twice() { odd_one(src) } else { None };
+        let odd = if fsys::odd(src) || self.taken.borrow().contains(&(src.clone(), want.clone())) { odd_one(src) } else { None };
         let r = if odd.is_some() { Err(Error::from_hresult(LEAVE_IT)) } else { Ok(()) };
         *self.stray.borrow_mut() = odd;
         r
@@ -419,6 +420,9 @@ impl Sink {
             _ if hr == LEAVE_IT && !may_go(want.as_deref().unwrap_or(&src)) => IGNORED,
             _ => hr.0,
         };
+        if hr >= 0 && hr != PENDING {
+            self.taken.borrow_mut().insert((src.clone(), want.clone()));
+        }
         self.events.borrow_mut().push(Event { src, want, before, to, dir, hr });
     }
 }
@@ -804,7 +808,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             if queued.is_empty() {
                 return Ok((Vec::new(), false));
             }
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), stray: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), taken: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), stray: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);
