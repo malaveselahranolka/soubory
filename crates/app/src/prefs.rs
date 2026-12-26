@@ -1,7 +1,9 @@
 //! Persistent preferences in `%LOCALAPPDATA%\fm\prefs.txt` (simple key=value lines).
 use crate::app::{App, Prefs};
 use crate::theme::{Clarity, Look, Shade};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Fixed at first use: a refreshed environment (win::refresh_env) never moves it mid-run.
 pub fn data_dir() -> PathBuf {
@@ -26,6 +28,33 @@ pub fn log(line: &str) {
     }
 }
 
+/// Files of fm's own on their way to the disk, with their newest text.
+static WAITS: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+/// Saves a small file of fm's own, aside and then swapped in, off the UI thread (`bg::save`). What cannot
+/// be written now is tried again with the next one.
+pub fn write(file: &Path, text: String) {
+    WAITS.lock().unwrap().insert(file.to_path_buf(), text);
+    crate::bg::save(|| {
+        let all = WAITS.lock().unwrap().clone();
+        for (file, text) in all {
+            let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new("")));
+            let tmp = file.with_extension("tmp");
+            if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &file).is_ok() {
+                let mut waits = WAITS.lock().unwrap();
+                if waits.get(&file) == Some(&text) {
+                    waits.remove(&file);
+                }
+            }
+        }
+    });
+}
+
+/// The text of a file that [`write`] has not saved yet: whoever reads the file takes this instead.
+pub fn waiting(file: &Path) -> Option<String> {
+    WAITS.lock().unwrap().get(file).cloned()
+}
+
 fn file() -> PathBuf {
     data_dir().join("prefs.txt")
 }
@@ -36,6 +65,9 @@ static UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 
 /// The preferences file's text; "" when there is none. Edited in ANSI, it still reads.
 fn read() -> String {
+    if let Some(t) = waiting(&file()) {
+        return t;
+    }
     for _ in 0..5 {
         match std::fs::read(file()) {
             Ok(b) if b.is_empty() => return String::new(),
@@ -63,6 +95,7 @@ pub fn first_run(app: &App) -> bool {
         return false;
     }
     save(app);
+    crate::bg::saved(crate::bg::LONG);
     file().exists()
 }
 
@@ -284,13 +317,7 @@ pub fn save(app: &App) {
     if app.pick.is_some() || app.offscreen || crate::win::dev_run() || UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let s = text(app);
-    let path = file();
-    let _ = std::fs::create_dir_all(data_dir());
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, s).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    write(&file(), text(app));
 }
 
 fn text(app: &App) -> String {

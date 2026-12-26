@@ -224,7 +224,7 @@ pub fn closing(app: &App) {
 /// there as if they were open.
 pub fn follow(ways: &crate::follow::Ways) {
     let Some(file) = file().filter(|_| !LIVE.with(|l| l.get())) else { return };
-    let Ok(was) = std::fs::read_to_string(&file) else { return };
+    let Some(was) = read(&file) else { return };
     let mut s = read_text(&was);
     let mut any = false;
     for k in s.windows.iter_mut().flat_map(|w| &mut w.tabs) {
@@ -268,16 +268,14 @@ fn save(open: bool) {
 }
 
 fn write(file: &Path, text: String) {
-    if WRITTEN.with(|w| w.replace(text.clone())) == text {
-        return;
+    // (One that could not be written is tried again.)
+    if WRITTEN.with(|w| w.replace(text.clone())) != text || crate::prefs::waiting(file).is_some() {
+        crate::prefs::write(file, text);
     }
-    if let Some(d) = file.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let tmp = file.with_extension("tmp");
-    if std::fs::write(&tmp, text).is_err() || std::fs::rename(&tmp, file).is_err() {
-        WRITTEN.with(|w| w.borrow_mut().clear());
-    }
+}
+
+fn read(file: &Path) -> Option<String> {
+    crate::prefs::waiting(file).or_else(|| std::fs::read_to_string(file).ok())
 }
 
 /// A window without a given place is asked for: the last tabs, when that is the user's choice
@@ -305,7 +303,7 @@ fn restore(only_open: bool) -> Option<HWND> {
     if LIVE.with(|l| l.get()) {
         return None;
     }
-    let s = read_text(&std::fs::read_to_string(file()?).ok()?);
+    let s = read_text(&read(&file()?)?);
     if only_open && !s.open {
         return None;
     }
@@ -379,6 +377,23 @@ mod tests {
     use super::*;
     use crate::fsys::SortKey;
     use crate::groups::GroupKey;
+
+    /// The tabs are saved a second after each change, so often in the middle of a copy that keeps the disk busy.
+    #[test]
+    fn a_slow_disk_holds_nobody_while_the_tabs_are_saved() {
+        crate::win::stand_in_hub();
+        let f = std::env::temp_dir().join(format!("fm-session-slow-{}.txt", std::process::id()));
+        let slow = crate::bg::slow_disk();
+        write(&f, "one".into());
+        write(&f, "two".into());
+        assert!(!f.exists());
+        // Whoever reads it meanwhile gets what it will be.
+        assert_eq!(crate::prefs::waiting(&f).as_deref(), Some("two"));
+        drop(slow);
+        assert!(crate::bg::saved(crate::bg::LONG));
+        assert_eq!((std::fs::read_to_string(&f).unwrap().as_str(), crate::prefs::waiting(&f)), ("two", None));
+        std::fs::remove_file(&f).unwrap();
+    }
 
     /// A line of a place to come is left out like any other unknown one, whoever wrote it.
     #[test]

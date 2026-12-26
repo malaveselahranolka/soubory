@@ -4,7 +4,7 @@
 //! Explorer. Listing runs on a worker thread because network and device folders can be slow.
 use crate::app::{App, Loc};
 use crate::fsys::Entry;
-use std::{ffi::c_void, path::{Path, PathBuf}, sync::Arc};
+use std::{ffi::c_void, path::{Path, PathBuf}, sync::{Arc, OnceLock}};
 use windows::{
     Win32::{
         Foundation::*,
@@ -247,14 +247,24 @@ pub fn parsing_name(id: &ShellId) -> Option<String> {
     }
 }
 
+/// A place of Windows' own by its name there. The shell is asked once: the sidebar is built again with
+/// every change of a drive.
+fn own(kept: &OnceLock<Loc>, place: &windows::core::GUID) -> Option<Loc> {
+    if kept.get().is_none() {
+        let id = ShellId::known(place)?;
+        _ = kept.set(Loc::Shell { name: id.name(), id });
+    }
+    kept.get().cloned()
+}
+
 pub fn recycle_bin() -> Option<Loc> {
-    let id = ShellId::known(&FOLDERID_RecycleBinFolder)?;
-    Some(Loc::Shell { name: id.name(), id })
+    static BIN: OnceLock<Loc> = OnceLock::new();
+    own(&BIN, &FOLDERID_RecycleBinFolder)
 }
 
 pub fn network() -> Option<Loc> {
-    let id = ShellId::known(&FOLDERID_NetworkFolder)?;
-    Some(Loc::Shell { name: id.name(), id })
+    static NETWORK: OnceLock<Loc> = OnceLock::new();
+    own(&NETWORK, &FOLDERID_NetworkFolder)
 }
 
 pub fn is_network(id: &ShellId) -> bool {
@@ -906,6 +916,14 @@ pub fn icon_index(id: &ShellId) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sidebar_asks_the_shell_for_its_places_once() {
+        for place in [recycle_bin, network] {
+            let [a, b] = [place(), place()].map(|l| if let Some(Loc::Shell { id, .. }) = l { id } else { panic!() });
+            assert!(std::ptr::eq(a.as_ptr(), b.as_ptr()));
+        }
+    }
 
     /// Both panes show the same shell place, each with a listing of its own under way.
     #[test]

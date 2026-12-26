@@ -3,6 +3,8 @@
 use crate::app::App;
 use std::any::Any;
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -57,8 +59,9 @@ pub fn run_quick<T: Send + 'static>(app: &mut App, work: impl FnOnce() -> T + Se
     }
 }
 
-const MOMENT: std::time::Duration = std::time::Duration::from_millis(150);
-const LONG: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long the UI thread waits for what is mostly instant.
+pub const MOMENT: std::time::Duration = std::time::Duration::from_millis(150);
+pub const LONG: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// `work` on a thread of its own for a caller that cannot go on without the result (a drag):
 /// None when it does not come within `limit`.
@@ -66,6 +69,52 @@ pub fn within<T: Send + 'static>(limit: std::time::Duration, work: impl FnOnce()
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || in_com(work).map(|r| tx.send(r)));
     rx.recv_timeout(limit).ok()
+}
+
+/// Files of fm's own that are still to be written, and whether a thread is at it.
+static SAVES: (Mutex<(VecDeque<Box<dyn FnOnce() + Send>>, bool)>, Condvar) = (Mutex::new((VecDeque::new(), false)), Condvar::new());
+
+/// Writes a small file of fm's own (settings, tags, the open tabs) off the UI thread: while the disk is
+/// busy even a few bytes take seconds. One after another in the order given, and the process stays until
+/// all are written. Only the UI thread goes on at once; anywhere else, and in tests, it is written by now.
+pub fn save(job: impl FnOnce() + Send + 'static) {
+    let mut s = SAVES.0.lock().unwrap();
+    s.0.push_back(Box::new(job));
+    if !std::mem::replace(&mut s.1, true) {
+        let guard = crate::win::OpGuard::new();
+        std::thread::spawn(move || {
+            let _guard = guard;
+            loop {
+                let mut s = SAVES.0.lock().unwrap();
+                let Some(job) = s.0.pop_front() else {
+                    s.1 = false;
+                    SAVES.1.notify_all();
+                    return;
+                };
+                drop(s);
+                in_com(job);
+            }
+        });
+    }
+    drop(s);
+    if crate::win::hub().is_invalid() {
+        saved(LONG);
+    }
+}
+
+/// Waits for what [`save`] still has to write, `limit` at most. True: all of it is done.
+pub fn saved(limit: std::time::Duration) -> bool {
+    !SAVES.1.wait_timeout_while(SAVES.0.lock().unwrap(), limit, |s| s.1).unwrap().1.timed_out()
+}
+
+/// The disk is busy: nothing is saved before what this returns is dropped.
+#[cfg(test)]
+pub fn slow_disk() -> std::sync::mpsc::Sender<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let hub = crate::win::hub();
+    assert!(!hub.is_invalid(), "it would wait for itself");
+    save(move || _ = rx.recv_timeout(LONG));
+    tx
 }
 
 /// None when `work` panicked.
