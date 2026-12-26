@@ -89,7 +89,7 @@ The alphas are those of "Vyvážená"; "Klidná" is denser and "Čirá" thinner 
 - **No colour of its own under small parts:** a surface has no single colour here, so nothing may paint "the background" to hide something. Tag dots part with a real gap, names under a pinned group header are clipped.
 - **No live screen capture.** Lens effects as in Apple's glass need the picture behind the window, that is a capture session running all the time: it costs the processor and tens of megabytes of video memory whenever something moves behind, and hides the window from screenshots and shared screens. fm never reads the screen.
 
-High contrast: system colours (`COLOR_WINDOW`, `COLOR_WINDOWTEXT`, `COLOR_HIGHLIGHT`, `COLOR_HIGHLIGHTTEXT`, `COLOR_BTNFACE`, `COLOR_GRAYTEXT`), no Mica, 2 px focus rings.
+High contrast: system colours (`COLOR_WINDOW`, `COLOR_WINDOWTEXT`, `COLOR_HIGHLIGHT`, `COLOR_HIGHLIGHTTEXT`, `COLOR_BTNFACE`, `COLOR_GRAYTEXT`), no Mica, 2 px focus rings. A faint fill does not show there, so what has only that elsewhere (the track of a slider) gets a 1 px outline.
 
 **Type:** Segoe UI Variable (Text ≤ 14 px, Display above), fallback Segoe UI; Phosphor Icons 2.1.1 (MIT, bold; fill for the selected place) for every glyph except the caption buttons, which stay Segoe Fluent; Cascadia Mono for text previews. Scale (≈1.2): 11 caption · 12 small · 13 body · 14 sidebar · 15 title · 20 heading · 28 display; page labels 12/96 of the icon, semibold. Weights 400 / 600 only. Grayscale antialiasing everywhere (Finder-like, works on Mica).
 

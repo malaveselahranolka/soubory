@@ -1825,6 +1825,10 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     if sr.w > 0.0 {
         let f = (app.icon_size() - 32.0) / (256.0 - 32.0);
         c.round(Rect::new(sr.x, sr.cy() - 2.0, sr.w, 4.0), 2.0, t.field);
+        // The field has the colour of the card there: only a line shows how far the slider goes.
+        if t.mode == Mode::HighContrast {
+            c.round_stroke(Rect::new(sr.x, sr.cy() - 3.0, sr.w, 6.0), 3.0, t.ink, 1.0);
+        }
         c.round(
             Rect::new(sr.x, sr.cy() - 2.0, sr.w * f, 4.0),
             2.0,
