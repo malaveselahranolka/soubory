@@ -437,6 +437,10 @@ pub fn toggle(app: &mut App, col: Col) {
         None => set.push((col, w)),
     }
     let shown = set.iter().any(|c| c.0 == col);
+    if !shown {
+        // Its filter has no header left to say so.
+        crate::sieve::set(app, col, Vec::new());
+    }
     done(app);
     // Creation dates are not in the index; the search fetches them when they are shown.
     if shown && col == Col::Created && matches!(app.tab().loc, Loc::Search { .. }) {

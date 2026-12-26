@@ -536,3 +536,239 @@ pub fn dev(app: &mut App, what: &str) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::groups::GroupKey;
+    use crate::swap::tests::Dir;
+
+    fn names(app: &App) -> Vec<&str> {
+        app.tab().entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// A folder with these files (their sizes) and one folder, in a list.
+    fn real(tag: &str) -> (App, Dir) {
+        let d = Dir::new(&format!("sieve-{tag}"));
+        for (n, size) in [("alfa.txt", 0), ("beta.log", 10), ("kapr.txt", 20), ("ryba.log", 2 << 20), ("šneček.txt", 30)] {
+            d.file(n, &vec![b'x'; size]);
+        }
+        std::fs::create_dir(d.0.join("mapy")).unwrap();
+        let mut app = App::new(Loc::Folder(d.0.clone()));
+        app.offscreen = true;
+        (app.w, app.h) = (1100.0, 700.0);
+        app.tab_mut().view = View::List;
+        app.reload(None);
+        app.relayout();
+        assert_eq!(names(&app), ["mapy", "alfa.txt", "beta.log", "kapr.txt", "ryba.log", "šneček.txt"]);
+        (app, d)
+    }
+
+    fn tick(app: &mut App, col: Col, v: &[&str]) {
+        set(app, col, v.iter().map(|s| s.to_string()).collect());
+    }
+
+    fn list(app: &App, col: Col) -> Vec<(String, usize, bool)> {
+        values(app.tab(), col).into_iter().map(|r| (r.label, r.n, r.on)).collect()
+    }
+
+    #[test]
+    fn columns_narrow_each_other_and_values_add_up() {
+        let (mut app, _d) = real("facets");
+        let row = |l: &str, n, on| (l.to_string(), n, on);
+        assert_eq!(list(&app, Col::Name), [row("A–H", 2, false), row("I–P", 2, false), row("Q–Z", 2, false)]);
+        assert_eq!(list(&app, Col::Size), [row("Složky", 1, false), row("Prázdné", 1, false), row("Do 1 MB", 4, false), row("1 až 100 MB", 1, false)]);
+        assert_eq!(list(&app, Col::Ext), [row("log", 2, false), row("txt", 3, false), row("Bez přípony", 1, false)]);
+        assert_eq!(list(&app, Col::Modified)[0], row("Dnes", 6, false));
+        assert_eq!(list(&app, Col::Tags), [row("Bez štítku", 6, false)]);
+        tick(&mut app, Col::Ext, &["log", "txt"]);
+        assert_eq!(names(&app), ["alfa.txt", "beta.log", "kapr.txt", "ryba.log", "šneček.txt"]);
+        tick(&mut app, Col::Name, &["Q–Z"]);
+        assert_eq!(names(&app), ["ryba.log", "šneček.txt"]);
+        // What the other columns let through is counted; its own ticks take nothing away.
+        assert_eq!(list(&app, Col::Name), [row("A–H", 2, false), row("I–P", 1, false), row("Q–Z", 2, true)]);
+        assert_eq!(list(&app, Col::Ext), [row("log", 1, true), row("txt", 1, true)]);
+        assert_eq!((count(app.tab()).as_str(), words(app.tab()).as_str()), ("2 z 6 položek", "Přípona: log, txt\nNázev: Q–Z"));
+        assert!(crate::paint::status_text(&app, app.cur).starts_with("2 z 6"));
+        tick(&mut app, Col::Ext, &[]);
+        tick(&mut app, Col::Size, &["Prázdné"]);
+        assert!(names(&app).is_empty(), "nothing fits both");
+        assert_eq!(list(&app, Col::Size).last(), Some(&row("1 až 100 MB", 1, false)));
+        clear(&mut app);
+        assert_eq!(app.tab().entries.len(), 6);
+        assert!(!on(app.tab()) && app.tab().sieve.all.is_empty());
+    }
+
+    /// Whatever happens to the list under a filter, all of it is there afterwards.
+    #[test]
+    fn nothing_is_lost_under_a_filter() {
+        let (mut app, d) = real("whole");
+        app.tab_mut().sel.set_many([1, 3], &[]);
+        tick(&mut app, Col::Ext, &["txt"]);
+        assert_eq!(app.tab().sel.count(), 2);
+        app.sort_by(Col::Name, false);
+        assert_eq!(names(&app), ["šneček.txt", "kapr.txt", "alfa.txt"]);
+        app.tab_mut().resort(true);
+        app.set_group(GroupKey::Size);
+        assert_eq!(app.tab().groups.iter().map(|g| (g.label.as_str(), g.len)).collect::<Vec<_>>(), [("Drobné (do 16 kB)", 2), ("Prázdné", 1)]);
+        app.reload(None);
+        assert_eq!((app.tab().entries.len(), app.tab().sel.count()), (3, 2));
+        app.tab_mut().sel.select_all();
+        assert_eq!(app.tab().selected_paths().len(), 3, "a command gets what is seen");
+        // Found by its watch: it fits, or it does not.
+        d.file("nový.txt", b"");
+        d.file("nový.log", b"");
+        app.reload(None);
+        assert_eq!((app.tab().entries.len(), whole(app.tab()).len()), (4, 8));
+        app.set_view(View::Icons);
+        assert_eq!(app.tab().entries.len(), 4, "the other views show the same items");
+        app.set_view(View::Columns);
+        assert_eq!(app.tab().entries.len(), 8);
+        app.set_view(View::List);
+        app.set_group(GroupKey::None);
+        app.sort_by(Col::Name, true);
+        assert!(!on(app.tab()) && names(&app) == ["mapy", "alfa.txt", "beta.log", "kapr.txt", "nový.log", "nový.txt", "ryba.log", "šneček.txt"]);
+    }
+
+    #[test]
+    fn what_was_just_made_is_seen_under_a_filter() {
+        let (mut app, d) = real("made");
+        tick(&mut app, Col::Ext, &["txt"]);
+        std::fs::create_dir(d.0.join("Nová složka")).unwrap();
+        app.reload(None);
+        assert_eq!(app.tab().entries.len(), 3);
+        show(&mut app, &["nová složka".to_string()].into());
+        assert_eq!(names(&app), ["Nová složka", "alfa.txt", "kapr.txt", "šneček.txt"]);
+        // Renamed: it stays under its new name.
+        std::fs::rename(d.0.join("kapr.txt"), d.0.join("kapr.log")).unwrap();
+        app.reload(Some("kapr.log"));
+        assert_eq!(names(&app), ["Nová složka", "alfa.txt", "kapr.log", "šneček.txt"]);
+        assert_eq!(app.tab().focused_name().as_deref(), Some("kapr.log"));
+        // Until the filter is another one.
+        tick(&mut app, Col::Ext, &["log"]);
+        assert_eq!(names(&app), ["beta.log", "kapr.log", "ryba.log"]);
+    }
+
+    #[test]
+    fn it_goes_with_the_place_and_comes_back_with_the_history() {
+        let (mut app, d) = real("history");
+        tick(&mut app, Col::Ext, &["log"]);
+        app.go(Loc::Folder(d.0.join("mapy")));
+        assert!(!on(app.tab()));
+        app.back();
+        assert_eq!(names(&app), ["beta.log", "ryba.log"]);
+        app.up();
+        app.forward();
+        app.go(Loc::Folder(d.0.join("mapy")));
+        app.go(Loc::Folder(d.0.clone()));
+        assert_eq!(app.tab().entries.len(), 6, "come to anew it is whole");
+    }
+
+    /// The arrow at a header's end, the list under it and the button in the bottom bar.
+    #[test]
+    fn with_the_mouse() {
+        let (mut app, _d) = real("mouse");
+        let click = |app: &mut App, r: Rect| {
+            app.mouse_down(r.cx(), r.cy(), false, false);
+            app.mouse_up(r.cx(), r.cy(), false, false);
+        };
+        let r = crate::columns::header_rect(&app, Col::Kind).unwrap();
+        let arrow = r.right(ARROW);
+        assert_eq!((app.hit(arrow.cx(), r.cy()), app.hit(r.cx(), r.cy()), app.hit(r.r() - 1.0, r.cy())), (Hit::HeaderMenu(Col::Kind), Hit::Header(Col::Kind), Hit::HeaderEdge(Col::Kind)));
+        let sort = app.tab().sort;
+        click(&mut app, arrow);
+        assert_eq!((menu(&app).unwrap().col, app.tab().sort), (Col::Kind, sort));
+        let n = rows(&app).len();
+        let first = rect(&app, 0).unwrap();
+        assert_eq!(app.hit(first.cx(), first.cy()), Hit::Sieve(0));
+        let kind = rows(&app)[0].label.clone();
+        click(&mut app, first);
+        assert!(app.tab().entries.iter().all(|e| fsys::kind_name(e) == kind) && rows(&app).len() == n, "the list stays open for more");
+        // The arrow again closes it, and so does a click beside it.
+        click(&mut app, arrow);
+        assert!(menu(&app).is_none() && on(app.tab()));
+        click(&mut app, arrow);
+        let b = app.lay.body;
+        app.mouse_down(b.x + 20.0, b.b() - 20.0, false, false);
+        app.mouse_up(b.x + 20.0, b.b() - 20.0, false, false);
+        assert!(menu(&app).is_none() && on(app.tab()));
+        // In a window without text sizes the button has no width.
+        if let Some(p) = pill(&app) {
+            assert_eq!(app.hit(p.cx(), p.cy()), Hit::SieveOff);
+        }
+        app.activate(Hit::SieveOff);
+        assert_eq!((on(app.tab()), app.tab().entries.len()), (false, 6));
+    }
+
+    #[test]
+    fn with_the_keyboard() {
+        let (mut app, _d) = real("keys");
+        let press = |app: &mut App, vk| app.key(vk, false, false, false);
+        (app.focus, app.kb) = (Focus::Bar(Hit::Header(Col::Ext)), true);
+        crate::columns::toggle(&mut app, Col::Ext);
+        press(&mut app, VK_DOWN);
+        assert_eq!((menu(&app).map(|m| m.col), app.focus), (Some(Col::Ext), Focus::Bar(Hit::Sieve(0))));
+        press(&mut app, VK_DOWN);
+        press(&mut app, VK_SPACE);
+        assert_eq!((names(&app).len(), app.focus), (3, Focus::Bar(Hit::Sieve(1))));
+        letter(&mut app, 'L');
+        press(&mut app, VK_RETURN);
+        assert_eq!((names(&app).len(), app.focus), (5, Focus::Bar(Hit::Sieve(0))));
+        press(&mut app, VK_ESCAPE);
+        assert_eq!((menu(&app).is_none(), app.focus, on(app.tab())), (true, Focus::Bar(Hit::Header(Col::Ext)), true), "first only the list closes");
+        press(&mut app, VK_ESCAPE);
+        assert_eq!((app.focus, on(app.tab())), (Focus::Content, true), "then the keyboard is back in the files");
+        press(&mut app, VK_ESCAPE);
+        assert_eq!((on(app.tab()), app.tab().entries.len()), (false, 6));
+        // The last row takes the ticks of its column off.
+        tick(&mut app, Col::Ext, &["log"]);
+        open(&mut app, Col::Ext);
+        press(&mut app, VK_END);
+        press(&mut app, VK_RETURN);
+        assert!(!on(app.tab()) && menu(&app).is_none());
+        // A place that has nothing to filter has no arrows.
+        app.go(Loc::Computer);
+        assert!(!offered(app.tab(), Col::Kind));
+    }
+
+    /// Many values in a low window: the row with the keyboard is always among those on show.
+    #[test]
+    fn a_long_list_scrolls() {
+        let (mut app, d) = real("long");
+        (0..60).for_each(|i| _ = d.file(&format!("x.e{i:02}"), b""));
+        (app.w, app.h) = (600.0, 330.0);
+        app.reload(None);
+        crate::columns::toggle(&mut app, Col::Ext);
+        app.relayout();
+        open(&mut app, Col::Ext);
+        let n = rows(&app).len();
+        assert!(n == 63 && !seen(&app, n - 1) && seen(&app, n));
+        for (vk, k) in [(VK_END, n), (VK_UP, n - 1), (VK_HOME, 0)] {
+            app.key(vk, false, false, false);
+            assert!(app.focus == Focus::Bar(Hit::Sieve(k)) && seen(&app, k), "{k}");
+        }
+        (0..100).for_each(|_| wheel(&mut app, -120.0));
+        assert!(seen(&app, n - 1) && !seen(&app, 0));
+        let c = card(&app).unwrap().whole;
+        assert!(c.b() <= app.lay.body.b() && c.x >= app.lay.body.x && c.r() <= app.lay.body.r());
+    }
+
+    /// Results keep their own order, and more of them come under the filter.
+    #[test]
+    fn a_search_is_filtered_too() {
+        let (mut app, d) = real("search");
+        let dir = app.tab().entries.clone();
+        app.tab_mut().loc = Loc::Search { text: "a".into(), scope: None };
+        let hit = |i: usize| Entry { full: Some(d.0.join(&dir[i].name)), ..dir[i].clone() };
+        let t = app.tab_mut();
+        (t.by_rank, t.entries) = (true, [5, 2, 1].map(hit).to_vec());
+        t.sel = crate::sel::Selection::new(3);
+        tick(&mut app, Col::Name, &["A–H"]);
+        assert_eq!(names(&app), ["beta.log", "alfa.txt"]);
+        app.tab_mut().by_rank = false;
+        app.sort_by(Col::Name, true);
+        assert_eq!(names(&app), ["alfa.txt", "beta.log"]);
+        clear(&mut app);
+        assert_eq!(names(&app), ["alfa.txt", "beta.log", "šneček.txt"]);
+    }
+}

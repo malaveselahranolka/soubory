@@ -911,7 +911,7 @@ fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
         let near = app.hover == Hit::Header(col) || app.hover == arrow || app.kb && app.focus == crate::app::Focus::Bar(Hit::Header(col));
         let shows = holds || open || near && crate::sieve::offered(tab, col);
         if shows {
-            let a = r.right(crate::sieve::ARROW).inset(0.0, 3.0).cut_right(2.0);
+            let a = r.right(crate::sieve::ARROW - 2.0).inset(0.0, 3.0).cut_right(2.0);
             if app.hover == arrow {
                 c.round(a, 5.0, t.hover);
             }
