@@ -123,6 +123,8 @@ pub struct Report {
     pub other: HashMap<String, PathBuf>,
     /// When the operation began, before it looked at anything. None: a moment ago.
     pub began: Option<Instant>,
+    /// The folders among what was moved, where they are now (`follow::folders`).
+    pub folders: HashSet<PathBuf>,
 }
 
 /// The size of a file and when it was written.
@@ -134,6 +136,12 @@ fn stamp(p: &Path) -> Option<Stamp> {
 }
 
 impl Report {
+    /// What an operation says that did just this, a moment ago.
+    #[cfg(test)]
+    pub fn of(facts: &[Fact]) -> Report {
+        Report { facts: facts.to_vec(), folders: crate::follow::folders(facts), ..Default::default() }
+    }
+
     fn add(&mut self, r: Report) {
         let covered: Vec<PathBuf> = self.facts.iter().filter_map(|f| if let Fact::Created(p) = f { Some(p.clone()) } else { None }).collect();
         self.facts.extend(r.facts.into_iter().filter(|f| !matches!(f, Fact::Created(p) if covered.iter().any(|c| p != c && p.starts_with(c)))));

@@ -6,7 +6,7 @@ use crate::{
     app::{App, At, Loc, Tab, list_key},
     fsys::Entry,
     sel::Selection,
-    shell::ops::{Fact, key},
+    shell::ops::{Fact, Report, key},
     shellns::{self, ShellId},
     tags,
     usage::under,
@@ -14,7 +14,7 @@ use crate::{
 };
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -28,6 +28,8 @@ pub struct Ways {
     from: HashMap<String, Vec<usize>>,
     /// When the operation began.
     began: Option<Instant>,
+    /// Which of what moved are folders (`Report::folders`).
+    folders: HashSet<PathBuf>,
     /// Archives where they are now, as places.
     archives: RefCell<HashMap<PathBuf, Option<Loc>>>,
 }
@@ -91,9 +93,9 @@ impl Ways {
             return false;
         }
         let near = |p: &Path| under(p, dir) || under(dir, p);
-        let to: Vec<PathBuf> = self.ways.iter().filter(|w| near(&w.0) || near(&w.1)).map(|w| w.1.clone()).collect();
-        // (A file that moved is missing in the work or there twice, one file: no reason to begin anew.)
-        !to.is_empty() && crate::bg::within(crate::shell::DRAG_WAIT, move || to.iter().any(|p| p.is_dir())).unwrap_or(true)
+        // (A file that moved is missing in the work or there twice, one file: no reason to begin anew. What is one
+        // is not asked here, on the UI thread: thousands may have moved.)
+        self.ways.iter().any(|w| (w.2 || self.folders.contains(&w.1)) && (near(&w.0) || near(&w.1)))
     }
 
     fn put(&self, p: &mut PathBuf) -> bool {
@@ -171,10 +173,19 @@ pub fn lead(chain: &mut Vec<PathBuf>, loc: &Loc) {
     }
 }
 
+/// The folders among what an operation has moved, with what may be one because nobody can tell now. Asks the
+/// disk, so on the operation's own thread.
+pub fn folders(facts: &[Fact]) -> HashSet<PathBuf> {
+    let mut drives = crate::fsys::Ways::default();
+    let mut folder = |p: &Path| drives.blocked(p).is_some() || p.metadata().map_or_else(|e| e.kind() != std::io::ErrorKind::NotFound, |m| m.is_dir());
+    let to = facts.iter().filter_map(|f| if let Fact::Moved(_, b) = f { Some(b) } else { None });
+    to.filter(|b| !tags::binned(b) && folder(b)).cloned().collect()
+}
+
 /// An operation of fm's ended. Before what waits for it: that lists the open folder again. `app`: the
-/// window that asked, the others are looked up. `began`: when it did; None: a moment ago.
-pub fn done(mut app: Option<&mut App>, facts: &[Fact], began: Option<Instant>) {
-    let ways = Ways { began, ..Ways::of(facts) };
+/// window that asked, the others are looked up.
+pub fn done(mut app: Option<&mut App>, r: &Report) {
+    let ways = Ways { began: r.began, folders: r.folders.clone(), ..Ways::of(&r.facts) };
     if ways.ways.is_empty() {
         return;
     }
@@ -285,6 +296,25 @@ mod tests {
         assert_eq!(to(&[Fact::DirGone(r"X:\a".into())], r"X:\a"), None);
     }
 
+    /// What moved is a folder when the operation says so. The window never asks the disk: these are not there.
+    #[test]
+    fn whether_a_folder_moved_is_known_without_the_disk() {
+        let facts = [moved(r"X:\d\1", r"X:\d\2"), moved(r"X:\e\in", r"X:\e\sem")];
+        let ways = |folder: &str| Ways { folders: [folder.into()].into(), ..Ways::of(&facts) };
+        let spoils = |w: &Ways| [r"X:\d", r"X:\e", r"X:\e\sem\deep", r"X:\f"].map(|p| w.spoils(Path::new(p), None));
+        assert_eq!(spoils(&ways(r"X:\e\sem")), [false, true, true, false]);
+        assert_eq!(spoils(&ways(r"X:\d\2")), [true, false, false, false]);
+        // A merged one is a folder anyway.
+        let merged = Ways::of(&[moved(r"X:\d\in\1", r"X:\d\out\1"), Fact::DirGone(r"X:\d\in".into())]);
+        assert_eq!(spoils(&merged), [true, false, false, false]);
+        // The other way round, what is there says nothing.
+        let here = std::env::temp_dir();
+        assert!(!Ways::of(&[Fact::Moved(here.join("x"), here.clone())]).spoils(&here, None));
+        // The operation finds out on its own thread.
+        let (gone, out) = (here.join("fm-neni"), crate::fsys::free_drive(0).join("d"));
+        assert_eq!(folders(&[&here, &gone, &out].map(|p| Fact::Moved("x".into(), p.clone()))), [here, out].into(), "a drive that is out cannot tell");
+    }
+
     fn at(app: &App) -> Vec<Loc> {
         app.tabs.iter().map(|t| t.loc.clone()).collect()
     }
@@ -377,7 +407,7 @@ mod tests {
         undo::undo(&mut app);
         assert_eq!(marks(&app), [(d.clone(), "p".into()), (d.join("p"), "x".into())]);
         // Moved elsewhere: the columns are those that lead there.
-        done(Some(&mut app), &[Fact::Moved(d.join("p"), d.join(r"a\p"))], None);
+        done(Some(&mut app), &Report::of(&[Fact::Moved(d.join("p"), d.join(r"a\p"))]));
         std::fs::rename(d.join("p"), d.join(r"a\p")).unwrap();
         app.reload(None);
         assert_eq!((app.tab().loc.clone(), marks(&app).last().unwrap().0.clone()), (Loc::Folder(d.join(r"a\p\x")), d.join(r"a\p")));
@@ -425,7 +455,7 @@ mod tests {
             Fact::Moved(from.join(a), to.join(b))
         });
         std::fs::remove_dir_all(&from).unwrap();
-        done(Some(&mut app), &[&facts[..], &[Fact::DirGone(from.join("in")), Fact::DirGone(from.clone())]].concat(), None);
+        done(Some(&mut app), &Report::of(&[&facts[..], &[Fact::DirGone(from.join("in")), Fact::DirGone(from.clone())]].concat()));
         assert_eq!((&app.tab().loc, &app.tabs[columns].loc), (&Loc::Folder(to.clone()), &Loc::Folder(to.join("in"))));
         let rows = |dir: &Path, rows: &[Entry]| rows.iter().map(|e| e.path_in(dir)).collect::<Vec<_>>();
         let column = &app.tabs[columns].cols_left[0];
@@ -442,7 +472,7 @@ mod tests {
 
         assert_eq!((look(&to), look(&d.join("a"))), (View::Gallery, View::Icons));
         // „Nová složka s výběrem“ taken back.
-        done(Some(&mut app), &[Fact::Moved(to.join("1.txt"), d.join(r"a\1.txt")), Fact::DirGone(to.clone())], None);
+        done(Some(&mut app), &Report::of(&[Fact::Moved(to.join("1.txt"), d.join(r"a\1.txt")), Fact::DirGone(to.clone())]));
         assert_eq!(look(&d.join("a")), View::Icons);
         std::fs::remove_dir_all(&d).unwrap();
     }

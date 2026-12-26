@@ -729,6 +729,8 @@ pub struct State {
     found: Option<Found>,
     /// Its drive is being removed: another one may come under the same letter.
     leaves: bool,
+    /// An operation broke off its search, or spoiled the result: only a new one will do.
+    anew: bool,
     /// Files ticked or unticked a moment ago, for screen readers.
     turned: Vec<PathBuf>,
 }
@@ -898,7 +900,8 @@ pub fn list(app: &mut App, select: Option<&str>) -> bool {
     rehook(app);
     if app.tab().dups.job.is_none() {
         app.tab_mut().dups.found.take_if(|f| f.root != root);
-        if app.tab().dups.found.is_none() {
+        // (What another tab has is older than a search that was broken off.)
+        if app.tab().dups.found.is_none() && !app.tab().dups.anew {
             let f = remembered(app, &root);
             app.tab_mut().dups.found = f;
         }
@@ -965,7 +968,7 @@ fn start(app: &mut App) {
         s.now().way = Some(way(app, id, &s));
     }
     let d = &mut app.tab_mut().dups;
-    (d.job, d.leaves) = (Some(Job { s: s.clone(), hwnd }), false);
+    (d.job, d.leaves, d.anew) = (Some(Job { s: s.clone(), hwnd }), false, false);
     // The bar with "Zastavit" is there from now on.
     app.relayout();
     let worker = s.clone();
@@ -1093,7 +1096,9 @@ pub fn follow(t: &mut Tab, ways: &Ways, moved: bool) -> bool {
     // (What the worker has says the old paths.)
     let anew = t.dups.job.is_some() && (moved || root_of(t).is_some_and(|r| ways.spoils(r, None)));
     t.dups.job.take_if(|_| anew);
-    anew | t.dups.found.take_if(|f| !f.follow(ways)).is_some()
+    let anew = anew | t.dups.found.take_if(|f| !f.follow(ways)).is_some();
+    t.dups.anew |= anew;
+    anew
 }
 
 /// The same for what is kept for the way back.
@@ -2549,7 +2554,7 @@ mod tests {
             arrived(&mut app, id, &s);
             if word_first {
                 assert_eq!(rows_of(&app).len(), 0, "it found nothing at the old paths");
-                crate::follow::done(Some(&mut app), &[Fact::Moved(from, to)], Some(began));
+                crate::follow::done(Some(&mut app), &ops::Report { began: Some(began), ..ops::Report::of(&[Fact::Moved(from, to)]) });
             }
             let rows = rows_of(&app);
             assert!(rows.len() == 3 && rows[1..].iter().all(|r| r.contains(r"jinde\")), "word first: {word_first}, {rows:?}");
@@ -2568,6 +2573,24 @@ mod tests {
         crate::shell::rename(&mut app, &d.0.join("p"), "q", |_, _, _, r| assert_eq!(r, Ok(())));
         assert!(s.stopped());
         assert_eq!((&app.tab().loc, app.tab().entries.len()), (&Loc::Duplicates(d.0.join("q")), 2));
+    }
+
+    /// F5 in one tab while another one has an older result of the same folder: a rename that breaks the search
+    /// off does not bring the older one in its place.
+    #[test]
+    fn a_search_broken_off_is_not_replaced_by_the_result_of_another_tab() {
+        let d = Dir::new("f5");
+        ["1", "2", r"in\x"].iter().for_each(|n| drop(d.file(n, n.replace(['1', '2'], "same").as_bytes())));
+        let mut app = opened(&d);
+        app.new_tab(Loc::Duplicates(d.0.clone()));
+        assert_eq!(app.tab().entries.len(), 2);
+        d.file("3", b"same");
+        let s = Arc::<Shared>::default();
+        (app.tab_mut().dups.found, app.tab_mut().dups.job) = (None, Some(Job { s: s.clone(), hwnd: 0 }));
+        crate::shell::rename(&mut app, &d.0.join("in"), "jinde", |_, _, _, r| assert_eq!(r, Ok(())));
+        assert!(s.stopped());
+        assert_eq!(app.tab().entries.len(), 3, "{:?}", rows_of(&app));
+        assert_eq!(app.tabs[0].dups.found.as_ref().unwrap().shown().next().unwrap().files.len(), 2, "the other one keeps its own");
     }
 
     #[test]

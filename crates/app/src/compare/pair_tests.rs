@@ -635,10 +635,10 @@ fn a_comparison_goes_with_a_renamed_folder() {
     let p = app.compare.as_ref().unwrap();
     assert!(p.roots[LEFT] == t.root(LEFT) && p.walk.roots[LEFT] == t.root(LEFT) && p.next.is_none());
     // Merged into another folder it is that one, and the comparison is over.
-    crate::follow::done(Some(&mut app), &[
+    crate::follow::done(Some(&mut app), &crate::shell::ops::Report::of(&[
         crate::shell::ops::Fact::Moved(t.root(LEFT).join("novy.txt"), t.0.join("cil").join("novy.txt")),
         crate::shell::ops::Fact::DirGone(t.root(LEFT)),
-    ], None);
+    ]));
     note(&mut app);
     paint(&mut app);
     assert_eq!(note(&mut app).as_deref(), Some("Porovnávání skončilo."));

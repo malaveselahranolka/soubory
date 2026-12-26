@@ -682,10 +682,10 @@ mod tests {
         assert!(app.prefs == was);
         // Merged into the other one: there is one row for both.
         std::fs::write(d.join(r"zakázky\1"), "x").unwrap();
-        crate::follow::done(Some(&mut app), &[
+        crate::follow::done(Some(&mut app), &crate::shell::ops::Report::of(&[
             crate::shell::ops::Fact::Moved(d.join(r"zakázky\1"), d.join(r"jiná\1")),
             crate::shell::ops::Fact::DirGone(d.join("zakázky")),
-        ], None);
+        ]));
         assert_eq!(app.prefs.favorites, [d.join("jiná")]);
         std::fs::remove_dir_all(&d).unwrap();
     }

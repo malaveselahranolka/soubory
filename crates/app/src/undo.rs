@@ -151,7 +151,8 @@ fn spawn(op: Arc<Op>, owner: HWND, goal: Goal, work: impl FnOnce(HWND) -> Outcom
         CoUninitialize();
         let facts = to_reverse(&report.facts);
         let disks = if matches!(goal, Goal::New) { disks(&facts) } else { HashMap::new() };
-        let done = Box::new(Done { owner, op, goal, report: Report { began, ..report }, facts, disks, kept, why, after });
+        let folders = crate::follow::folders(&report.facts);
+        let done = Box::new(Done { owner, op, goal, report: Report { began, folders, ..report }, facts, disks, kept, why, after });
         let mut s = theirs.0.lock().unwrap();
         if s.late {
             let b = Box::into_raw(done);
@@ -216,7 +217,7 @@ fn finish(d: Done, asking: Option<&mut App>) {
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
     }
-    crate::follow::done(app.as_deref_mut(), &d.report.facts, d.report.began);
+    crate::follow::done(app.as_deref_mut(), &d.report);
     match d.goal {
         Goal::New => {
             let (lost, facts) = (lost(&d.report), d.facts);

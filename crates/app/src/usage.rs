@@ -379,8 +379,11 @@ fn take(t: &mut Tab, n: News) {
     let u = &mut t.usage;
     if n.done {
         u.job = None;
-        // Counted from here too: a question that takes longer than the pause would be asked for ever.
-        u.asked = Some(Instant::now());
+        // Counted from here too: a question that takes longer than the pause would be asked for ever. What was
+        // walked is as of when that began: what fm changed since then is asked about once more (`list`).
+        if n.live {
+            u.asked = Some(Instant::now());
+        }
         u.at = (!n.live && n.error.is_none()).then(fsys::clock);
     }
     u.marks = n.lines.iter().filter_map(|l| Some((l.e.full.clone()?, (l.is, l.sum)))).collect();
@@ -411,6 +414,8 @@ fn halt(t: &mut Tab) {
         n.left += usize::from(!n.live);
     }
     take(t, n);
+    // Nothing goes on by itself.
+    t.usage.asked = Some(Instant::now());
 }
 
 /// The drive is about to be removed: nothing here holds it or knows it any more.
@@ -892,7 +897,7 @@ fn walk(ask: &Ask, s: &Shared) {
 struct Tree {
     root: PathBuf,
     index: Index,
-    /// Folders that could not be read, by their numbers in the index.
+    /// Folders that could not be read, by their numbers in the index; `root` may be one of them.
     denied: Vec<u32>,
     /// File ids are unique there.
     links: bool,
@@ -1017,7 +1022,7 @@ impl Tree {
                 None => break,
             }
         }
-        let denied = report.denied.into_iter().chain(report.failed).filter(|f| !f.rel_path.is_empty()).filter_map(|f| index.lookup(&root.join(f.rel_path).to_string_lossy())).collect();
+        let denied = report.denied.into_iter().chain(report.failed).filter_map(|f| index.lookup(&root.join(f.rel_path).to_string_lossy())).collect();
         Some(Tree { root: root.to_path_buf(), index, denied, links, own, elsewhere, asof, read: Instant::now() })
     }
 
@@ -1026,11 +1031,16 @@ impl Tree {
     fn follow(&mut self, s: &Shared) {
         let now = Instant::now();
         let (changed, brought) = changed_since(self.asof, &self.root);
+        let key = crate::shell::ops::key;
+        // Where something changed is known by the path it had then: a folder that moved after that, or with it, is
+        // read again as a whole.
+        let touched: HashSet<String> = changed.iter().flat_map(|d| d.ancestors()).map(key).collect();
         for b in brought {
             let at = |p: &Path| self.index.lookup(&p.to_string_lossy());
             let (node, had, dir) = (b.from.as_deref().and_then(at), at(&b.to), b.to.parent().and_then(at));
             // What was read while the operation ran may be of before or after it, or of half of it: once more.
-            match node.filter(|&n| b.began > self.read && self.index.parent(n).is_some()).zip(dir) {
+            let whole = b.began > self.read && !b.from.as_deref().is_some_and(|p| touched.contains(&key(p)));
+            match node.filter(|&n| whole && self.index.parent(n).is_some()).zip(dir) {
                 Some((n, dir)) => self.index.move_to(n, dir, &crate::shell::ops::name(&b.to)),
                 None => node.into_iter().chain(had).for_each(|n| self.index.remove(n)),
             }
@@ -1050,7 +1060,7 @@ impl Tree {
                 let p = d.join(&e.name);
                 match self.index.lookup(&p.to_string_lossy()) {
                     None => {
-                        graft(&mut self.index, at, &p, e, ids.as_ref().and_then(|m| m.get(&e.name)).copied(), s);
+                        graft(&mut self.index, &mut self.denied, at, &p, e, ids.as_ref().and_then(|m| m.get(&e.name)).copied(), s);
                         // Half of a folder is nothing to keep, and all of this is done again the next time.
                         if s.stopped() {
                             self.index.lookup(&p.to_string_lossy()).into_iter().for_each(|n| self.index.remove(n));
@@ -1130,16 +1140,19 @@ fn ids_in(dir: &Path) -> HashMap<String, u64> {
 }
 
 /// A new item with everything below it, or half of that after a stop. `file_id`: where they are unique, its
-/// own.
-fn graft(to: &mut Index, at: u32, p: &Path, e: &Entry, file_id: Option<u64>, s: &Shared) {
+/// own. What cannot be read goes to `denied`.
+fn graft(to: &mut Index, denied: &mut Vec<u32>, at: u32, p: &Path, e: &Entry, file_id: Option<u64>, s: &Shared) {
     let id = to.insert(at, &e.name, fm_index::Meta { attrs: e.attrs & !LINK, size: if e.is_dir { 0 } else { e.size }, mtime: e.modified as i64, file_id: file_id.unwrap_or(0) });
     if e.is_dir && e.attrs & LINK == 0 && !s.stopped() {
         let hold = crate::preview::reading([p]);
         let ids = file_id.map(|_| ids_in(p));
-        let there = fsys::list_all(p).unwrap_or_default();
+        let there = fsys::list_all(p).unwrap_or_else(|_| {
+            denied.push(id);
+            Vec::new()
+        });
         drop(hold);
         for c in there {
-            graft(to, id, &p.join(&c.name), &c, ids.as_ref().and_then(|m| m.get(&c.name)).copied(), s);
+            graft(to, denied, id, &p.join(&c.name), &c, ids.as_ref().and_then(|m| m.get(&c.name)).copied(), s);
         }
     }
 }
@@ -2602,6 +2615,125 @@ mod tests {
             t.follow(&s);
             assert_eq!(t.usage(&root, &HashSet::new(), &s).unwrap().total().bytes, 5700);
         });
+    }
+
+    /// What fm changed inside a folder counts also when the folder, or the one above it, got another name before
+    /// the tree was asked again.
+    #[test]
+    fn what_changed_in_a_folder_before_its_rename_is_counted() {
+        use crate::shell::ops::{Fact, Report};
+        for (ids, from, to) in [(false, "a", "c"), (false, r"a\in", r"a\sem"), (true, "a", "c"), (true, r"a\in", r"b\sem")] {
+            let d = Dir::new("inside");
+            d.file(r"a\in\film.bin", 5000).file(r"a\in\x.bin", 700).file(r"b\y.bin", 30);
+            let (ask, s) = (Ask { dir: d.0.clone(), svc: None, covered: false, skipped: true }, shared());
+            let id = d.0.to_string_lossy().into_owned();
+            let mut t = if ids { Tree::walk(&Win32DirSource, &d.0, Some(&id), &ask, &s, false, None, &mut |_, _| ()) } else { Tree::walk(&FindSource, &d.0, None, &ask, &s, false, None, &mut |_, _| ()) }.unwrap();
+            std::fs::remove_file(d.0.join(r"a\in\film.bin")).unwrap();
+            d.file(r"a\in\nove.bin", 9);
+            changed(&Report { nuked: vec![d.0.join(r"a\in\film.bin")], made: vec![d.0.join(r"a\in\nove.bin")], ..Default::default() });
+            std::fs::rename(d.0.join(from), d.0.join(to)).unwrap();
+            changed(&Report { facts: vec![Fact::Moved(d.0.join(from), d.0.join(to))], ..Default::default() });
+            t.follow(&s);
+            let u = t.usage(&d.0, &HashSet::new(), &s).unwrap();
+            assert_eq!((u.total().bytes, u.total().files), recount(&d.0), "{from} to {to}, ids: {ids}");
+            assert!(u.big.iter().all(|b| Path::new(&b.path).exists()), "{:?}", u.big.iter().map(|b| &b.path).collect::<Vec<_>>());
+        }
+    }
+
+    /// A folder renamed while the tree reads it: what was read of it is wrong, and the window hears of the
+    /// operation before the worker's last word. It has the tree asked once more.
+    #[test]
+    fn a_folder_renamed_while_it_is_read_is_asked_about_again() {
+        use crate::shell::ops::{Fact, Report};
+        let (d, far) = (Dir::new("midway"), Dir::new("midway-far"));
+        d.file("b.txt", 30);
+        let mut app = Box::new(window(over(&d.0)));
+        crate::win::stand_in(&mut app);
+        far.file(r"Filmy\a\x.bin", 5000).file(r"Filmy\z\y.bin", 700);
+        let shift = |from: PathBuf, to: PathBuf| {
+            let began = Some(Instant::now());
+            std::fs::rename(&from, &to).unwrap();
+            changed(&Report { facts: vec![Fact::Moved(from, to)], began, ..Default::default() });
+        };
+        shift(far.0.join("Filmy"), d.0.join("Filmy"));
+        let (s, id, hwnd) = (Arc::new(shared()), app.tab().id, app.hwnd.0 as isize);
+        let u = &mut app.tab_mut().usage;
+        (u.job, u.asked) = (Some(Job { s: s.clone(), hwnd }), Some(Instant::now()));
+        // It gets as far as `z`.
+        let away = crate::preview::let_go([&*d.0.join(r"Filmy\z")]);
+        let (ask, its) = (Ask { dir: d.0.clone(), svc: None, covered: false, skipped: true }, s.clone());
+        let t = std::thread::spawn(move || measure(&ask, &its));
+        std::thread::sleep(Duration::from_millis(500));
+        shift(d.0.join("Filmy"), d.0.join("Filmy 2"));
+        after_operation(&mut app);
+        drop(away);
+        t.join().unwrap();
+        app.offscreen = false;
+        arrived(&mut app, id, &s);
+        app.offscreen = true;
+        // (Without a message loop the second answer came while the first one was being shown.)
+        app.reload(None);
+        assert_eq!(app.tab().entries.iter().map(|e| (&*e.name, e.size)).collect::<Vec<_>>(), [("Filmy 2", 5700), ("b.txt", 30)]);
+        // „Zastavit“ ends it, whatever fm has changed meanwhile.
+        let (s, u) = (Arc::new(shared()), &mut app.tab_mut().usage);
+        (u.job, u.asked) = (Some(Job { s: s.clone(), hwnd }), Some(Instant::now()));
+        shift(d.0.join("Filmy 2"), d.0.join("Filmy 3"));
+        app.offscreen = false;
+        stop(&mut app);
+        app.offscreen = true;
+        app.reload(None);
+        assert!(s.stopped() && app.tab().entries[0].name == "Filmy 2", "nothing is measured");
+    }
+
+    /// A left-out folder that opens but cannot be read, from the start or further on, counts as one that could
+    /// not be read (`indexed`).
+    #[test]
+    fn a_folder_that_opens_and_cannot_be_read_is_not_a_known_one() {
+        for from_the_start in [true, false] {
+            let src = Broken { from_the_start };
+            let ask = Ask { dir: PathBuf::new(), svc: None, covered: false, skipped: true };
+            let root = Path::new(r"Q:\web\node_modules");
+            let t = Tree::walk(&src, root, None, &ask, &shared(), true, None, &mut |_, _| ()).unwrap();
+            assert_eq!(t.denied.len(), 1, "from the start: {from_the_start}");
+            let u = t.usage(root, &HashSet::new(), &shared()).unwrap();
+            assert_eq!((u.total().files, u.denied.len()), (u64::from(!from_the_start), 0));
+        }
+    }
+
+    /// The same for one that came into a walked folder, or is read again there.
+    #[test]
+    fn a_folder_that_came_and_cannot_be_read_is_not_a_known_one() {
+        let d = Dir::new("shut");
+        let ask = Ask { dir: d.0.clone(), svc: None, covered: false, skipped: true };
+        let mut t = Tree::walk(&FindSource, &d.0, None, &ask, &shared(), false, None, &mut |_, _| ()).unwrap();
+        let (root, p) = (t.index.lookup(&d.0.to_string_lossy()).unwrap(), d.0.join("neni"));
+        graft(&mut t.index, &mut t.denied, root, &p, &entry(&p, true, 0x10, 0), None, &shared());
+        assert_eq!(t.usage(&d.0, &HashSet::new(), &shared()).unwrap().denied, [(0, p.to_string_lossy().into_owned())]);
+    }
+
+    struct Broken {
+        from_the_start: bool,
+    }
+
+    impl DirSource for Broken {
+        type Handle = ();
+        type Scratch = ();
+
+        fn open_dir(&self, _: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn root_info(&self, _: &()) -> std::io::Result<RootInfo> {
+            Ok(RootInfo::default())
+        }
+
+        fn read_batch(&self, _: &(), restart: bool, _: &mut (), emit: &mut dyn FnMut(DirEntryRef<'_>)) -> std::io::Result<bool> {
+            if self.from_the_start || !restart {
+                return Err(std::io::Error::from_raw_os_error(1392));
+            }
+            emit(DirEntryRef { name: "f", attrs: 0x20, size: 1, mtime: 0, file_id: 0, reparse_tag: 0 });
+            Ok(true)
+        }
     }
 
     /// The index hears of a rename a moment after fm has made it. Until then it is asked again, and nothing

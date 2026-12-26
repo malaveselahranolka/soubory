@@ -400,11 +400,11 @@ mod tests {
             write_text(&Session { open: false, windows: vec![Window { place: None, cur: 1, tabs }] })
         };
         std::fs::write(&f, at(r"X:\projekt")).unwrap();
-        crate::follow::done(None, &[Fact::Moved(r"X:\projekt".into(), r"Y:\projekt".into())], None);
+        crate::follow::done(None, &crate::shell::ops::Report::of(&[Fact::Moved(r"X:\projekt".into(), r"Y:\projekt".into())]));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), at(r"Y:\projekt"));
         // As long as there are windows it is written from them.
         LIVE.with(|l| l.set(true));
-        crate::follow::done(None, &[Fact::Moved(r"Y:\projekt".into(), r"Z:\projekt".into())], None);
+        crate::follow::done(None, &crate::shell::ops::Report::of(&[Fact::Moved(r"Y:\projekt".into(), r"Z:\projekt".into())]));
         assert_eq!(std::fs::read_to_string(&f).unwrap(), at(r"Y:\projekt"));
         std::fs::remove_file(&f).unwrap();
     }

@@ -1285,6 +1285,7 @@ fn run_listing(app: &mut App, text: &str, scope: Option<&Path>) {
 mod tests {
     use super::*;
     use crate::app::View;
+    use crate::shell::ops::{Fact, Report};
 
     /// The walk has folders open on the drive the link leads to.
     #[test]
@@ -1333,7 +1334,7 @@ mod tests {
         assert_eq!(rows(&app), [r"p\2024\f1.txt", r"p\2024\f2.txt", r"p\x.txt"]);
         // Out of the searched folder.
         std::fs::rename(d.join(r"p\2024\f1.txt"), d.join(r"a\f1.txt")).unwrap();
-        crate::follow::done(Some(&mut app), &[crate::shell::ops::Fact::Moved(d.join(r"p\2024\f1.txt"), d.join(r"a\f1.txt"))], None);
+        crate::follow::done(Some(&mut app), &Report::of(&[Fact::Moved(d.join(r"p\2024\f1.txt"), d.join(r"a\f1.txt"))]));
         crate::undo::refresh(&mut app);
         assert_eq!(rows(&app), [r"p\2024\f2.txt", r"p\x.txt"]);
         // In a column, and the searched folder itself: it is searched again where it is now.
@@ -1341,7 +1342,7 @@ mod tests {
         (t.loc, t.view, t.find.running) = (Loc::Folder(d.join(r"p\2024")), View::Columns, found());
         t.cols_left = vec![crate::views::Pane::new("".into())];
         t.cols_left[0].place = Some(search);
-        crate::follow::done(Some(&mut app), &[crate::shell::ops::Fact::Moved(d.join("p"), d.join("q"))], None);
+        crate::follow::done(Some(&mut app), &Report::of(&[Fact::Moved(d.join("p"), d.join("q"))]));
         assert!(app.tab().find.running.is_none());
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -1379,7 +1380,7 @@ mod tests {
             (w.progress.done, w.ended) = (true, Some(std::time::Instant::now()));
             std::thread::sleep(std::time::Duration::from_millis(5));
             let began = if over_before { std::time::Instant::now() } else { earlier };
-            crate::follow::done(Some(&mut app), &[crate::shell::ops::Fact::Moved(d.join(r"p\2024"), d.join(r"p\archiv"))], Some(began));
+            crate::follow::done(Some(&mut app), &Report { began: Some(began), folders: [d.join(r"p\archiv")].into(), ..Report::of(&[Fact::Moved(d.join(r"p\2024"), d.join(r"p\archiv"))]) });
             assert_eq!(token.is_cancelled(), !stays);
         }
         std::fs::remove_dir_all(&d).unwrap();
