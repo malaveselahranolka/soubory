@@ -509,6 +509,8 @@ fn what_is_missing_stays_until_the_user_has_seen_it() {
     assert_eq!(shown(&b), one);
     b.app.pass_note();
     assert_eq!(shown(&b), one, "nothing passes by");
+    b.app.note("");
+    assert_eq!(shown(&b), one, "nothing to say");
     // The end of an archive takes only its own note away.
     b.app.tab_mut().sel.select_only(0);
     crate::archive::pack(&mut b.app);

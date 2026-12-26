@@ -1715,7 +1715,7 @@ impl App {
 
     fn show_note(&mut self, s: &str, bad: bool, ms: u32) {
         self.under_note = self.kept().filter(|_| ms != KEPT).cloned();
-        self.status_note = (!s.is_empty()).then(|| Note { text: s.to_string(), bad, at: Instant::now(), kept: ms == KEPT });
+        self.status_note = (!s.is_empty()).then(|| Note { text: s.to_string(), bad, at: Instant::now(), kept: ms == KEPT }).or_else(|| self.under_note.take());
         crate::win::arm_note_timer(self, ms);
         self.invalidate();
     }

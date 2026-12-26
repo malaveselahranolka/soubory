@@ -576,8 +576,18 @@ fn an_undo_that_waits_has_its_place_among_the_presses() {
     let new = seen(&l.dir.0.join("a – výřez.jpg"));
     assert_eq!((new.0, new.1), (50, 40));
     assert!(seen(&a) == was);
-    // Of what gets a copy the next press is for the original again.
+    // Of what gets a copy the original is on show again, and the next press is for that one.
     let was = seen(&c);
+    l.reopen("c.bmp");
+    l.keys("r");
+    turn::begin();
+    run(l.keys("ctrl+z").pop().unwrap());
+    l.written(&c, 1);
+    l.done();
+    l.app.reload(None);
+    l.follow();
+    assert_eq!((l.names().iter().filter(|n| n.starts_with('c')).count(), l.shown()), (1, "c.bmp".to_string()));
+    assert!(on_show() == was);
     l.reopen("c.bmp");
     l.keys("r");
     turn::begin();

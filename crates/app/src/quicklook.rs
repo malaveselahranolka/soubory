@@ -536,7 +536,11 @@ pub fn after(app: Option<&mut App>, owner: HWND, path: PathBuf, left: Option<Sta
             let there = with_ql(|ql| (ql.path == path).then_some(ql.owner)).flatten();
             let other = there.filter(|h| app.as_ref().is_some_and(|a| a.hwnd != *h)).and_then(crate::win::app_at);
             match other.or(app) {
-                Some(app) => undo(app, true),
+                Some(app) => {
+                    // A copy may have its row by now: without it the original is on show again.
+                    follow(app);
+                    undo(app, true);
+                }
                 None => crate::undo::undo_alone(),
             }
             // What was pressed since; it waits for the undo.
