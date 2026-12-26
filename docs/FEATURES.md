@@ -66,7 +66,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Open/Save dialogs: New file / New folder button | fm-dialogkit | ✅ |
 | Replace the system Open dialog (Option 2) | `fm_dialog_shim.dll` and fm's own picker (`pick.rs`), only for Claude and Chrome unless `shim-allow.txt` names more | ✅ (end-to-end tests with a host window, tried in both apps) |
 | Explorer's List as „Názvy“ (Ctrl+6, Ctrl+Shift+5): names with small icons in columns side by side, scrolling sideways; arrows go both ways, Page Up and Down by a window; groups stand beside each other under their headers | `names.rs` | ✅ (unit tests, captures), 🔶 by hand |
-| Item check boxes (Nastavení › Soubory or Zobrazení, off by default) in every view: on the item under the pointer or with the keyboard and on every selected one; a click takes or leaves that item only; the one in the list's header takes all | `boxes.rs` | ✅ (unit tests, captures, a UI Automation client) |
+| Item check boxes (Nastavení › Soubory or Zobrazení, off by default) in every view: on the item under the pointer or with the keyboard and on every selected one; a click takes or leaves that item only, with Shift too, as in Explorer; the one in the list's header takes all | `boxes.rs` | ✅ (unit tests, captures, a UI Automation client) |
 | From Explorer's folder options, all off by default: the whole path as the window's title (Nastavení › Vzhled), always icons, never thumbnails (the preview pane, Quick Look and the gallery's large picture still show the file), names of compressed files in blue and encrypted ones in green (Nastavení › Soubory) | `win.rs`, `paint.rs`, `theme.rs` | ✅ (unit tests, captures; encrypted only with a made-up attribute) |
 
 ## From Finder
@@ -148,7 +148,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | In Quick Look on a video or a sound | K plays and pauses, as a click on the picture; Shift+← and → jump 5 s; Shift+↑ and ↓ change the volume by 5 %, and so does the wheel over the speaker or the volume; M mutes. Tab goes to the controls, there Space presses and the arrows move a slider |
 | Ctrl+K; Ctrl+, | Command palette; settings |
 | Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Ctrl+C, X, V, A; Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
-| Ctrl+Shift+E | The folder tree in the sidebar opens the way to the open folder; a tree or a sidebar that is off is switched on |
+| Ctrl+Shift+E | The folder tree in the sidebar opens the way to the open folder; a tree or a sidebar that is off is switched on, and a place that is not in it is said. A hidden folder on the way ends it at the folder above |
 | ← →; number pad + − * in the folder tree | Open and close, step in and out; open, close, open everything inside (300 folders at most, then it says so) |
 
 From the search and address fields every shortcut works that does not edit text.
