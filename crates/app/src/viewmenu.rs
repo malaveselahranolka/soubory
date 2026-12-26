@@ -30,8 +30,10 @@ const C_SEL_NONE: u32 = OWN + 92;
 const C_SEL_KIND: u32 = OWN + 93;
 const C_FOLD_ALL: u32 = OWN + 94;
 const C_UNFOLD_ALL: u32 = OWN + 95;
-/// Sorting by a shown media column, by its place in the menu.
-const C_SORT_MEDIA: u32 = OWN + 96;
+/// Sorting and grouping by a shown column that has no place above, by its place in the menu.
+const C_SORT_SHOWN: u32 = OWN + 240;
+const C_GROUP_SHOWN: u32 = C_SORT_SHOWN + SHOWN;
+const SHOWN: u32 = 32;
 pub const C_UP: u32 = OWN + 102;
 pub const C_NEW_ITEM: u32 = OWN + 103;
 
@@ -77,8 +79,8 @@ fn sort_items(app: &App, s: HMENU) {
         let on = t.sort == *key || (*key == SortKey::Size && t.sort == SortKey::Share);
         append(s, C_SORT0 + k as u32, columns::menu_title(&t.loc, *key), !ranked && on, true);
     }
-    for (k, key) in media_shown(app).iter().enumerate() {
-        append(s, C_SORT_MEDIA + k as u32, columns::menu_title(&t.loc, *key), !ranked && t.sort == *key, true);
+    for (k, key) in sorts_shown(app).iter().enumerate() {
+        append(s, C_SORT_SHOWN + k as u32, columns::menu_title(&t.loc, *key), !ranked && t.sort == *key, true);
     }
     sep(s);
     append(s, C_SORT_ASC, "Vzestupně", !ranked && t.asc, !ranked);
@@ -87,9 +89,19 @@ fn sort_items(app: &App, s: HMENU) {
     append(s, C_FOLDERS_FIRST, "Složky nahoře", app.prefs.folders_first, true);
 }
 
-/// Six at most.
-fn media_shown(app: &App) -> Vec<SortKey> {
-    columns::shown(app).into_iter().map(|c| c.0).filter(|c| matches!(c, SortKey::Media(_))).collect()
+fn sorts_shown(app: &App) -> Vec<SortKey> {
+    columns::shown(app).into_iter().map(|c| c.0).filter(|c| matches!(c, SortKey::Media(_))).take(SHOWN as usize).collect()
+}
+
+/// The one it is grouped by stays when its column goes.
+fn groups_shown(app: &App) -> Vec<SortKey> {
+    let mut v: Vec<SortKey> = columns::shown(app).into_iter().map(|c| c.0).filter(|c| crate::groups::can(*c)).take(SHOWN as usize - 1).collect();
+    if let crate::groups::GroupKey::By(c) = app.tab().group
+        && !v.contains(&c)
+    {
+        v.push(c);
+    }
+    v
 }
 
 fn group_items(app: &App, g: HMENU) {
@@ -101,6 +113,9 @@ fn group_items(app: &App, g: HMENU) {
         // The date in the Recycle Bin is that of the deletion.
         let name = if *key == crate::groups::GroupKey::Modified { columns::menu_title(&t.loc, SortKey::Modified) } else { name };
         append(g, C_GROUP0 + k as u32, name, t.group == *key, !t.loc.gives_groups());
+    }
+    for (k, key) in groups_shown(app).iter().enumerate() {
+        append(g, C_GROUP_SHOWN + k as u32, columns::menu_title(&t.loc, *key), t.group == crate::groups::GroupKey::By(*key), !t.loc.gives_groups());
     }
     let on = t.group != crate::groups::GroupKey::None && !t.loc.gives_groups();
     let asc = crate::groups::groups_ascend(&crate::groups::ctx(t, app.prefs.folders_first));
@@ -147,7 +162,8 @@ pub fn command(app: &mut App, cmd: u32) {
         C_SEL_INVERT => app.invert_selection(),
         C_SEL_NONE => app.select_none(),
         C_SEL_KIND => app.select_same_kind(),
-        c if (C_SORT_MEDIA..C_SORT_MEDIA + 6).contains(&c) => media_shown(app).get((c - C_SORT_MEDIA) as usize).into_iter().for_each(|k| app.set_sort(*k)),
+        c if (C_SORT_SHOWN..C_SORT_SHOWN + SHOWN).contains(&c) => sorts_shown(app).get((c - C_SORT_SHOWN) as usize).into_iter().for_each(|k| app.set_sort(*k)),
+        c if (C_GROUP_SHOWN..C_GROUP_SHOWN + SHOWN).contains(&c) => groups_shown(app).get((c - C_GROUP_SHOWN) as usize).into_iter().for_each(|k| app.set_group(crate::groups::GroupKey::By(*k))),
         C_FOLD_ALL | C_UNFOLD_ALL => app.fold_all(cmd == C_FOLD_ALL),
         C_GROUP_ASC | C_GROUP_DESC => app.set_group_asc(cmd == C_GROUP_ASC),
         C_VIEW_ALL => {

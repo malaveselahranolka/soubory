@@ -66,7 +66,8 @@ impl By {
     fn new(t: &Tab, col: Col) -> By {
         let of = |v: &[(&'static str, &str)]| v.iter().map(|(l, q)| (*l, fm_index::parse_query(q))).collect();
         let classes = match col {
-            Col::Modified | Col::Created | Col::Opened | Col::Media(Prop::Taken) => of(crate::filters::DATES),
+            Col::Modified | Col::Created | Col::Opened => of(crate::filters::DATES),
+            Col::Media(p) if crate::media::is_date(p) => of(crate::filters::DATES),
             Col::Size => of(crate::filters::SIZES),
             _ => Vec::new(),
         };
@@ -98,11 +99,17 @@ impl By {
             Col::Modified => self.date(e.modified),
             Col::Created => self.date(e.created),
             Col::Opened => self.date(crate::facts::opened(&path())),
-            Col::Media(Prop::Taken) => self.date(crate::media::number(&path(), e, Prop::Taken)),
+            Col::Media(p) if crate::media::is_date(p) => self.date(crate::media::number(&path(), e, p)),
             Col::Media(Prop::Length) => vec![crate::media::length_class(crate::media::number(&path(), e, Prop::Length))],
             Col::Media(p) => {
-                let v = text(crate::media::label(&path(), e, p), NONE);
-                if p == Prop::Dimensions { v.into_iter().map(|(r, l)| (if r == LAST { r } else { crate::media::number(&path(), e, p) as i64 }, l)).collect() } else { v }
+                let label = crate::media::label(&path(), e, p);
+                match p {
+                    _ if label.is_empty() => vec![(LAST, NONE.into())],
+                    // Several authors: each is a value.
+                    Prop::Win(_) if !crate::media::is_number(p) => label.split("; ").map(|l| (0, l.trim().to_string())).collect(),
+                    _ if crate::media::is_number(p) => vec![((crate::media::number(&path(), e, p) >> 1) as i64, label)],
+                    _ => vec![(0, label)],
+                }
             }
             Col::Size if e.is_dir => vec![(-1, "Složky".into())],
             Col::Size => self.fitting(|q| q.matches("", String::new, 0, e.size, 0)),

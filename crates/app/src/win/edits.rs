@@ -146,6 +146,7 @@ pub(super) fn create_edit(
             EditKind::Path => "Cesta",
             EditKind::BatchA => batch.0.trim_end_matches(':'),
             EditKind::BatchB => batch.1.trim_end_matches(':'),
+            EditKind::Palette if crate::palette::of_columns(app) => "Hledat sloupec",
             EditKind::Palette => "Příkaz nebo místo",
             EditKind::Side => "Delší strana nejvýš v pixelech",
         });

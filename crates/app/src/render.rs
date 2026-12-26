@@ -279,6 +279,22 @@ pub fn cli(args: &[String]) -> i32 {
         app.relayout();
         (0..n).for_each(|_| crate::focus::next(&mut app, false));
     }
+    // `--cols taken,System.Author`: these columns too; `--sort [-]System.Author`: what `--group` goes by is read as well.
+    if let Some(s) = arg(args, "--cols") {
+        s.split(',').filter_map(crate::columns::from_id).filter(|c| *c != crate::fsys::SortKey::Name).for_each(|c| crate::columns::toggle(&mut app, c));
+    }
+    if let Some(s) = arg(args, "--sort") {
+        if let Some(c) = crate::columns::from_id(s.trim_start_matches('-')) {
+            app.sort_by(c, !s.starts_with('-'));
+        }
+    }
+    crate::media::read_here(&mut app);
+    // `--more TEXT`: the list Další… of the header's menu.
+    if let Some(s) = arg(args, "--more") {
+        app.relayout();
+        crate::palette::columns(&mut app);
+        crate::palette::filter(&mut app, s);
+    }
     // `--sieve "kind=Složka|Dokument PDF;size"`: the filter in the column headers (sieve::dev).
     if let Some(s) = arg(args, "--sieve") {
         app.relayout();

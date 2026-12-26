@@ -13,7 +13,7 @@ use crate::theme::{Color, Theme};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, StructuredStorage::*};
@@ -46,9 +46,14 @@ const NONE: Cloud = Cloud { state: None, shared: false };
 /// The folders of sync clients, in lower case.
 static ROOTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// What Windows said of a path, and the round it was asked in. A big folder is sorted by it on a thread.
+static KNOWN: LazyLock<Mutex<HashMap<PathBuf, (u32, Cloud)>>> = LazyLock::new(Default::default);
+
+fn map() -> MutexGuard<'static, HashMap<PathBuf, (u32, Cloud)>> {
+    KNOWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 thread_local! {
-    /// What Windows said of a path, and the round it was asked in.
-    static KNOWN: RefCell<HashMap<PathBuf, (u32, Cloud)>> = RefCell::default();
     static WANTED: RefCell<Vec<PathBuf>> = RefCell::default();
     static ROUND: Cell<u32> = const { Cell::new(1) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
@@ -122,7 +127,7 @@ fn plain(attrs: u32) -> Cloud {
 
 /// What is known of `e` at `p` now; Windows is asked with what else is on screen.
 pub fn of(p: &Path, e: &Entry) -> Cloud {
-    if KNOWN.with_borrow(|k| k.get(p).is_none_or(|k| k.0 != ROUND.get())) && e.shell.is_none() && in_cloud(p) {
+    if map().get(p).is_none_or(|k| k.0 != ROUND.get()) && e.shell.is_none() && in_cloud(p) {
         WANTED.with_borrow_mut(|w| w.push(p.to_path_buf()));
     }
     known(p, e)
@@ -134,7 +139,7 @@ pub fn known(p: &Path, e: &Entry) -> Cloud {
     if let Some(c) = fake(&e.name) {
         return c;
     }
-    match KNOWN.with_borrow(|k| k.get(p).copied()) {
+    match map().get(p).copied() {
         // Pinned or freed since it was asked about: the listing is newer.
         Some((_, c)) if !matches!(c.state, None | Some(Online | Local | Always)) => c,
         Some((_, c)) => Cloud { state: plain(e.attrs).state.or(c.state.filter(|s| *s == Local)), ..c },
@@ -163,7 +168,7 @@ fn on_its_way(c: Cloud) -> bool {
 
 /// What is on its way is asked about again when it is next painted, and nothing else.
 fn again() {
-    KNOWN.with_borrow_mut(|k| k.values_mut().filter(|v| on_its_way(v.1)).for_each(|v| v.0 = 0));
+    map().values_mut().filter(|v| on_its_way(v.1)).for_each(|v| v.0 = 0);
 }
 
 /// Asks about what was just painted.
@@ -186,12 +191,15 @@ pub fn ask(app: &mut App) {
         let moves = got.iter().any(|g| on_its_way(g.1));
         // Waiting may take days: a client that is paused or full.
         let wait = Duration::from_secs(if got.iter().any(|g| g.1.state == Some(Syncs)) { 2 } else { 10 });
-        KNOWN.with_borrow_mut(|k| {
-            if k.len() > 20_000 {
+        {
+            let mut k = map();
+            // (A folder sorted by it needs all of its own.)
+            if k.len() > 200_000 {
                 k.clear();
             }
             k.extend(got.into_iter().map(|(p, c)| (p, (round, c))));
-        });
+        }
+        crate::media::came();
         if moves && !AGAIN.replace(true) {
             // No client tells when it is done.
             let free = Free(&AGAIN);
@@ -290,7 +298,20 @@ fn state(n: u32) -> Option<State> {
 
 /// "Stav dostupnosti" in Explorer's words; empty where nothing is known.
 pub fn text(p: &Path, e: &Entry) -> String {
-    let c = of(p, e);
+    words(of(p, e))
+}
+
+/// Nothing was asked about it yet: a list sorted by it is not complete.
+pub fn missing(p: &Path, e: &Entry) -> bool {
+    e.shell.is_none() && in_cloud(p) && !map().contains_key(p)
+}
+
+/// These too, though not on screen.
+pub fn want(list: Vec<PathBuf>) {
+    WANTED.with_borrow_mut(|w| w.extend(list));
+}
+
+pub fn words(c: Cloud) -> String {
     let s = c.state.map(|s| match s {
         Online => "K dispozici online",
         Local => "K dispozici na tomto zařízení",
@@ -397,7 +418,7 @@ mod tests {
         let e = |attrs| Entry { attrs, ..crate::app::tests::test_entry("a.txt") };
         let p = Path::new(r"C:\Mrak\a.txt");
         assert_eq!([PINNED | ARCHIVE, OFFLINE, ARCHIVE].map(|a| of(p, &e(a)).state), [Some(Always), Some(Online), None]);
-        let says = |state| KNOWN.with_borrow_mut(|k| _ = k.insert(p.into(), (ROUND.get(), Cloud { state, shared: true })));
+        let says = |state| _ = map().insert(p.into(), (ROUND.get(), Cloud { state, shared: true }));
         says(Some(Local));
         assert_eq!(text(p, &e(ARCHIVE)), "K dispozici na tomto zařízení, Sdíleno");
         // Freed since: the listing knows.
@@ -412,9 +433,9 @@ mod tests {
     #[test]
     fn only_what_is_on_its_way_is_asked_about_again() {
         let all = [Local, Waits, Error, Syncs, Online].map(|s| (PathBuf::from(format!("{s:?}")), s));
-        KNOWN.with_borrow_mut(|k| k.extend(all.iter().map(|(p, s)| (p.clone(), (ROUND.get(), Cloud { state: Some(*s), shared: false })))));
+        map().extend(all.iter().map(|(p, s)| (p.clone(), (ROUND.get(), Cloud { state: Some(*s), shared: false }))));
         again();
-        assert_eq!(all.map(|(p, _)| KNOWN.with_borrow(|k| k[&p].0 == ROUND.get())), [true, false, true, false, true]);
+        assert_eq!(all.map(|(p, _)| map()[&p].0 == ROUND.get()), [true, false, true, false, true]);
     }
 
     #[test]

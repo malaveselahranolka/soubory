@@ -1033,7 +1033,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Path, UIA_ControlTypePropertyId) => control(UIA_ToolBarControlTypeId),
             (Kind::Path, UIA_NamePropertyId) => VARIANT::from("Cesta"),
             (Kind::Palette, UIA_ControlTypePropertyId) => control(UIA_ListControlTypeId),
-            (Kind::Palette, UIA_NamePropertyId) => VARIANT::from("Příkazy"),
+            (Kind::Palette, UIA_NamePropertyId) => VARIANT::from(if crate::palette::of_columns(app) { "Sloupce" } else { "Příkazy" }),
             (Kind::Batch, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Batch, UIA_NamePropertyId) => VARIANT::from("Hromadné přejmenování"),
             (Kind::Resize, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
