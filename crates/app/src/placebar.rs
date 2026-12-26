@@ -97,7 +97,12 @@ pub fn above(app: &App) -> Option<Above> {
 }
 
 fn enabled(app: &App, a: Act) -> bool {
-    !matches!(a, Act::Restore | Act::EmptyBin) || !app.tab().entries.is_empty()
+    let t = app.tab();
+    match a {
+        Act::Restore => !t.entries.is_empty(),
+        Act::EmptyBin => !crate::sieve::whole(t).is_empty(),
+        _ => true,
+    }
 }
 
 /// The buttons for screen readers: name and whether it can be used.
@@ -190,10 +195,18 @@ pub fn restore(app: &mut App) {
     crate::shellns::invoke(app, ids, "undelete");
 }
 
+/// Emptying takes what a filter of the shown Bin hides as well, of which Windows says nothing.
+fn hidden(t: &crate::app::Tab) -> Option<String> {
+    // (On the way back to it the filter is there before the list.)
+    let n = crate::sieve::whole(t).len().saturating_sub(t.entries.len());
+    let bin = matches!(&t.loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id));
+    (bin && n > 0).then(|| format!("Filtrem skryto: {}. Opravdu vysypat celý koš?", crate::shell::items_text(n)))
+}
+
 /// Windows asks before it deletes for good.
 pub fn empty_bin(app: &mut App) {
     // A picker chooses files, it does not tidy up.
-    if app.pick.is_some() {
+    if app.pick.is_some() || hidden(app.tab()).is_some_and(|q| !crate::win::confirm(app, &q)) {
         return;
     }
     let owner = app.hwnd.0 as isize;
@@ -360,6 +373,28 @@ mod tests {
         app.tab_mut().find.filter.clear();
         app.tab_mut().loc = Loc::Search { text: "a".into(), scope: None };
         assert_eq!(laid(&mut app), (Some(Above::Search), true));
+    }
+
+    /// (Nothing is listed or emptied here: the rows are made up.)
+    #[test]
+    fn the_bin_is_emptied_whole_whatever_a_filter_shows() {
+        let id = crate::shellns::ShellId::known(&FOLDERID_RecycleBinFolder).unwrap();
+        let mut app = App::new(Loc::Folder(r"Q:\a".into()));
+        app.offscreen = true;
+        let can = |app: &App| [Act::Restore, Act::EmptyBin].map(|a| enabled(app, a));
+        let t = app.tab_mut();
+        (t.loc, t.entries) = (Loc::Shell { id, name: "Koš".into() }, Vec::new());
+        assert_eq!((can(&app), hidden(app.tab())), ([false, false], None));
+        app.tab_mut().entries = ["a.txt", "b.txt", "c.log"].map(crate::app::tests::test_entry).to_vec();
+        app.tab_mut().sel = crate::sel::Selection::new(3);
+        assert_eq!((can(&app), hidden(app.tab())), ([true, true], None));
+        let tick = |app: &mut App, v: &str| crate::sieve::set(app, crate::fsys::SortKey::Ext, vec![v.into()]);
+        tick(&mut app, "log");
+        assert_eq!((can(&app), hidden(app.tab()).as_deref()), ([true, true], Some("Filtrem skryto: 2 položky. Opravdu vysypat celý koš?")));
+        tick(&mut app, "nic");
+        assert_eq!(can(&app), [false, true]);
+        app.tab_mut().loc = Loc::Folder(r"Q:\a".into());
+        assert_eq!(hidden(app.tab()), None, "of another place it says nothing");
     }
 
     #[test]

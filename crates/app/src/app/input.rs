@@ -715,6 +715,17 @@ impl App {
             }
             return true;
         }
+        // Esc ends a rubber band and nothing else: it goes by row numbers, so the filter has to stay.
+        if vk == VK_ESCAPE
+            && let Drag::Band { keep, .. } = &mut self.drag
+        {
+            let keep = std::mem::take(keep);
+            self.tab_mut().sel.set_many([], &keep);
+            (self.drag, self.pressed) = (Drag::None, Hit::None);
+            self.flush_deferred();
+            self.invalidate();
+            return true;
+        }
         // Alt+F4 and Alt+Space are the window's, also under a sheet.
         if alt && !ctrl && self.sheet_open() {
             return false;
@@ -920,7 +931,10 @@ impl App {
                 self.wheel(0.0, 0.0, 120.0 * keys::zoom(vk).unwrap_or(0.0), true)
             }
             (VK_ESCAPE, ..) => {
-                if crate::search::on(self.tab()) {
+                // The filter first: its button, menu and empty list say so.
+                if crate::sieve::on(self.tab()) {
+                    crate::sieve::clear(self);
+                } else if crate::search::on(self.tab()) {
                     crate::win::clear_search(self);
                 } else if self.pick.is_some() {
                     crate::pick::cancel(self);
@@ -928,8 +942,6 @@ impl App {
                     // Only that.
                 } else if self.full.is_some() {
                     crate::win::toggle_full(self);
-                } else if crate::sieve::on(self.tab()) {
-                    crate::sieve::clear(self);
                 } else {
                     self.tab_mut().sel.clear();
                     self.invalidate();

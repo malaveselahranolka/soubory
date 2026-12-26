@@ -170,7 +170,8 @@ fn by_column(e: &Entry, p: &std::path::Path, c: SortKey, ctx: &Ctx, when: &dyn F
                 let (rank, label) = crate::media::length_class(n);
                 bucket(0, rank, label)
             }
-            (l, n) => bucket(0, (n >> 1) as i64, l),
+            (l, n) if crate::media::is_number(m) => bucket(0, (n >> 1) as i64, l),
+            (l, _) => bucket(0, 0, l),
         },
         _ => text(crate::columns::location(e), crate::sieve::NONE),
     }

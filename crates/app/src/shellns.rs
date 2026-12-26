@@ -795,6 +795,9 @@ fn take(app: &mut App, listed: Listed) {
             crate::listsort::Order::of(t, folders_first).sort(&mut v, std::path::Path::new(""));
             t.entries = v;
             crate::search::narrow(t);
+            if let Some(name) = &select {
+                crate::sieve::also(t, name);
+            }
             crate::sieve::narrow(t);
             t.error = None;
         }
@@ -929,6 +932,26 @@ mod tests {
         finish(&mut app, Listed { id, req: 900_000, result: Ok(Vec::new()) });
         assert_eq!(rows(&app), [1, 2]);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Renamed on a phone while a filter is on.
+    #[test]
+    fn a_renamed_item_stays_in_sight_under_a_filter() {
+        let id = ShellId::parse(r"C:\Windows").unwrap();
+        let mut app = App::new(Loc::Folder(r"Q:\a".into()));
+        app.offscreen = true;
+        let t = app.tab_mut();
+        (t.loc, t.view) = (Loc::Shell { id: id.clone(), name: "Telefon".into() }, crate::app::View::List);
+        let comes = |app: &mut App, names: [&str; 2]| {
+            app.tab_mut().shell_req = 910_001;
+            finish(app, Listed { id: id.clone(), req: 910_001, result: Ok(names.map(crate::app::tests::test_entry).to_vec()) });
+        };
+        comes(&mut app, ["auto.jpg", "vlak.jpg"]);
+        crate::sieve::set(&mut app, crate::fsys::SortKey::Name, vec!["A–H".into()]);
+        assert_eq!(app.tab().entries.len(), 1);
+        app.tab_mut().pending_select = Some("vylet.jpg".into());
+        comes(&mut app, ["vylet.jpg", "vlak.jpg"]);
+        assert_eq!((app.tab().entries.len(), app.tab().focused_name().as_deref()), (1, Some("vylet.jpg")));
     }
 
     /// Out of an archive and into it, the way Ctrl+C and Ctrl+V go (without the clipboard).

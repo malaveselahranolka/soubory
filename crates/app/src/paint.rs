@@ -1641,7 +1641,8 @@ pub fn bar_slots(app: &App) -> BarSlots {
 /// The same in the bar of pane `k`, which need not be the one in use.
 pub fn slots_of(app: &App, k: usize) -> BarSlots {
     let s = crate::panes::lay(app, k).status;
-    slots(s, has_slider(app, k), bar_text(app, k).1, crate::progress::view::strip_w(app, s), close_w(app))
+    let least = if crate::sieve::on(&app.tabs[k]) { crate::sieve::PILL } else { 0.0 };
+    slots(s, has_slider(app, k), bar_text(app, k).1, least, crate::progress::view::strip_w(app, s), close_w(app))
 }
 
 /// Half a card has no room for it.
@@ -1684,7 +1685,8 @@ pub fn close_rect(app: &App) -> Rect {
     if r.w > 0.0 { Rect::new(r.x + 2.0, r.cy() - 11.0, 24.0, 22.0) } else { r }
 }
 
-fn slots(s: Rect, slider: bool, text_w: f32, strip_w: f32, close_w: f32) -> BarSlots {
+/// `least`: what of the count always stays, the button of a filter.
+fn slots(s: Rect, slider: bool, text_w: f32, least: f32, strip_w: f32, close_w: f32) -> BarSlots {
     let close = s.right(close_w);
     let s = s.cut_right(close_w);
     let slider = if slider { s.right(150.0).inset(16.0, 0.0) } else { Rect::default() };
@@ -1696,7 +1698,7 @@ fn slots(s: Rect, slider: bool, text_w: f32, strip_w: f32, close_w: f32) -> BarS
     }
     // Beside a strip the count is whole or not there: half a number says nothing.
     if 12.0 + PATH_MIN + 20.0 + strip_w + 16.0 + text_w > right.w {
-        count = right.right(0.0);
+        count = right.right(least);
     }
     let end = if count.w > 0.0 { count.x - 16.0 } else { right.r() };
     let strip = Rect::new(s.x, s.y, end - s.x, s.h).cut_left(12.0).right(strip_w);
@@ -2017,7 +2019,9 @@ mod tests {
             on.flat_map(move |i| [0.0, 48.5, 171.3, 400.0].into_iter().flat_map(move |t| [0.0, 84.0, 230.0].into_iter().flat_map(move |p| [0.0, 28.0].into_iter().map(move |x| (w as f32, i, t, p, x)))))
         }) {
             let s = Rect::new(208.0, 670.0, bar, 30.0);
-            let b = slots(s, slider, text, strip, close);
+            // (A filter's button is there with any text: without one it is not on.)
+            let least = if text == 171.3 { crate::sieve::PILL } else { 0.0 };
+            let b = slots(s, slider, text, least, strip, close);
             let at = format!("bar {bar}, slider {slider}, text {text}, strip {strip}, close {close}: {b:?}");
             let path = Rect::new(s.x + 12.0, s.y, (b.path_end - s.x - 12.0).max(0.0), s.h);
             let there: Vec<Rect> = [path, b.strip, b.count, b.slider, b.close].into_iter().filter(|r| r.w > 0.0).collect();
@@ -2030,7 +2034,7 @@ mod tests {
                 assert_eq!(b.strip.w, 0.0, "{at}");
             } else {
                 // The count goes before the path does, and it goes whole.
-                assert!(b.count.w == 0.0 || (b.count.w - text).abs() < 0.01 && path.w >= PATH_MIN - 0.01, "{at}");
+                assert!(b.count.w == least || (b.count.w - text).abs() < 0.01 && path.w >= PATH_MIN - 0.01, "{at}");
                 assert!(b.strip.w == strip || path.w == 0.0, "{at}");
             }
         }
@@ -2042,7 +2046,7 @@ mod tests {
             for (x, text) in [(0.0, 0.0), (208.0, 171.3), (216.8, 400.0)] {
                 let s = Rect::new(x, 670.0, w as f32, 30.0);
                 for icons in [false, true] {
-                    let b = slots(s, icons, text, 0.0, 0.0);
+                    let b = slots(s, icons, text, 0.0, 0.0, 0.0);
                     let old = s.right(150.0).inset(16.0, 0.0);
                     let slider_w = if icons { old.w + 24.0 } else { 0.0 };
                     assert_eq!(b.path_end, s.r() - 12.0 - slider_w - text - 20.0);

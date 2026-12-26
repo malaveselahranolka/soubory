@@ -351,6 +351,7 @@ pub fn enter(t: &mut Tab, columns: bool) {
     }
     t.by_rank = own;
     t.sieve = Default::default();
+    crate::cloudstate::anew();
     t.closed.clear();
     t.chain.clear();
     // Folders opened from Stažené do not take its order over.

@@ -48,8 +48,10 @@ struct Info {
 type Known = HashMap<PathBuf, (u64, Arc<Info>)>;
 static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
 
-/// The other columns: what Windows said of a file, by the number of the property (props.rs).
-type Said = HashMap<PathBuf, (u64, Vec<(u16, String, u64)>)>;
+/// The other columns: what Windows said of a file, by the number of the property (props.rs). Last:
+/// None when the file was opened for it, else whether its entry was `shut` then. (OneDrive downloads
+/// and frees a file without changing its time.)
+type Said = HashMap<PathBuf, (u64, Vec<(u16, String, u64, Option<bool>)>)>;
 static SAID: LazyLock<Mutex<Said>> = LazyLock::new(Default::default);
 
 /// Something to be read of a file.
@@ -141,19 +143,31 @@ fn known(p: &Path, e: &Entry) -> Option<Arc<Info>> {
 
 fn said(p: &Path, e: &Entry, i: u16) -> Option<(String, u64)> {
     let k = SAID.lock().unwrap();
-    k.get(p).filter(|x| x.0 == e.modified)?.1.iter().find(|v| v.0 == i).map(|v| (v.1.clone(), v.2))
+    k.get(p).filter(|x| x.0 == e.modified)?.1.iter().find(|v| v.0 == i && v.3.is_none_or(|s| s == shut(e))).map(|v| (v.1.clone(), v.2))
 }
 
 fn shut(e: &Entry) -> bool {
     e.is_dir || e.is_placeholder()
 }
 
+/// Only online now. When it was so already as it was to be read (`read_one`), it was taken for one
+/// without values: that is forgotten, and it is read once it is here.
+fn away(p: &Path, e: &Entry) -> bool {
+    if e.is_placeholder() {
+        let mut k = KNOWN.lock().unwrap();
+        if k.get(p).is_some_and(|x| *x.1 == Info::default()) {
+            k.remove(p);
+        }
+    }
+    e.is_placeholder()
+}
+
 /// Everything about it that was asked for is known, or never will be.
 fn settled(p: &Path, e: &Entry, prop: Prop) -> bool {
     match prop {
         Prop::Cloud => !crate::cloudstate::missing(p, e),
-        Prop::Win(i) => e.shell.is_some() || SAID.lock().unwrap().get(p).is_some_and(|x| x.0 == e.modified && x.1.iter().any(|v| v.0 == i)),
-        _ => !has(e) || KNOWN.lock().unwrap().get(p).is_some_and(|x| x.0 == e.modified),
+        Prop::Win(i) => e.shell.is_some() || said(p, e, i).is_some(),
+        _ => away(p, e) || !has(e) || KNOWN.lock().unwrap().get(p).is_some_and(|x| x.0 == e.modified),
     }
 }
 
@@ -181,7 +195,7 @@ pub fn text(app: &App, p: &Path, e: &Entry, prop: Prop) -> String {
             WANTED.with(|w| w.borrow_mut().push(Want { p: p.to_path_buf(), modified: e.modified, prop: Some(i), shut: shut(e) }));
             return String::new();
         }
-        _ if !has(e) => return String::new(),
+        _ if away(p, e) || !has(e) => return String::new(),
         _ => {}
     }
     match known(p, e) {
@@ -282,6 +296,11 @@ pub fn forget(paths: &HashSet<&Path>) {
         SAID.lock().unwrap().retain(|p, _| !paths.contains(&**p));
         WHOLE.take();
     }
+}
+
+/// Something may have to be asked again of a list that had all it needs.
+pub fn recheck() {
+    WHOLE.take();
 }
 
 /// Reads what was just painted without its values; the whole folder when it is sorted, grouped or
@@ -412,7 +431,8 @@ fn read_one(w: &[Want]) {
         return;
     }
     let ids: Vec<u16> = w.iter().filter_map(|w| w.prop).collect();
-    let new = if closed { ids.iter().map(|&i| (i, String::new(), 0)).collect() } else { props(p, &ids, w[0].shut || online(p)) };
+    let part = (closed || w[0].shut || online(p)).then_some(w[0].shut);
+    let new = if closed { ids.iter().map(|&i| (i, String::new(), 0)).collect() } else { props(p, &ids, part.is_some()) };
     let mut k = SAID.lock().unwrap();
     if k.len() > 200_000 {
         k.clear();
@@ -422,7 +442,7 @@ fn read_one(w: &[Want]) {
         *of = (modified, Vec::new());
     }
     of.1.retain(|v| !ids.contains(&v.0));
-    of.1.extend(new);
+    of.1.extend(new.into_iter().map(|(i, text, n)| (i, text, n, part)));
 }
 
 fn online(p: &Path) -> bool {
@@ -506,6 +526,54 @@ mod tests {
         let of = |shut| props(p, &ids, shut).into_iter().map(|v| !v.1.is_empty()).collect::<Vec<_>>();
         assert_eq!(of(false), [true, true]);
         assert_eq!(of(true), [false, true]);
+    }
+
+    /// OneDrive downloads a file without changing its time: what was read of it before was not all.
+    #[test]
+    fn a_file_that_has_come_down_is_asked_again() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let app = App::new(Loc::Computer);
+        let p = Path::new(r"C:\Windows\System32\where.exe");
+        let version = Prop::Win(props::by_id("System.FileVersion").unwrap());
+        let here = Entry { modified: 7, ..crate::app::tests::test_entry("where.exe") };
+        let online = Entry { attrs: fm_fs::attrs::OFFLINE, ..here.clone() };
+        let ask = |e: &Entry| {
+            assert_eq!(text(&app, p, e, version), "");
+            read_all(WANTED.take());
+        };
+        ask(&online);
+        assert_eq!((settled(p, &online, version), settled(p, &here, version)), (true, false));
+        ask(&here);
+        let read = text(&app, p, &here, version);
+        assert!(!read.is_empty() && settled(p, &here, version));
+        assert_eq!(label(p, &online, version), read, "freed again: it stays known");
+    }
+
+    /// Freed between the listing and the reading, it was taken for one without values.
+    #[test]
+    fn a_picture_that_was_online_when_it_was_to_be_read_is_read_once_it_is_here() {
+        let (p, here) = (Path::new(r"Q:\mrak\a.jpg"), Entry { modified: 7, ..crate::app::tests::test_entry("a.jpg") });
+        KNOWN.lock().unwrap().insert(p.into(), (7, Default::default()));
+        assert!(settled(p, &here, Prop::Dimensions), "not over and over");
+        assert!(settled(p, &Entry { attrs: fm_fs::attrs::OFFLINE, ..here.clone() }, Prop::Dimensions));
+        assert!(!settled(p, &here, Prop::Dimensions));
+    }
+
+    /// By their names, not by how long the songs are.
+    #[test]
+    fn groups_of_a_text_go_by_the_text() {
+        let dir = Path::new(r"Q:\hudba-skupiny");
+        let songs = [("a.mp3", "Queen", 80), ("b.mp3", "ABBA", 190), ("c.mp3", "Beatles", 125), ("d.mp3", "ABBA", 200)];
+        let mut v: Vec<Entry> = songs.iter().map(|s| Entry { modified: 7, ..crate::app::tests::test_entry(s.0) }).collect();
+        for (n, artist, s) in songs {
+            KNOWN.lock().unwrap().insert(dir.join(n), (7, Arc::new(Info { artist: artist.into(), length: s * 10_000_000, ..Default::default() })));
+        }
+        let mut groups = |p| {
+            let ctx = crate::groups::Ctx { key: crate::groups::GroupKey::By(SortKey::Media(p)), sort: SortKey::Name, asc: true, group_asc: Some(true), ranked: false, folders_first: true, today: (0, 2026, 1) };
+            crate::groups::make(&mut v, &ctx, dir).into_iter().map(|g| g.label).collect::<Vec<_>>()
+        };
+        assert_eq!(groups(Prop::Artist), ["ABBA", "Beatles", "Queen"]);
+        assert_eq!(groups(Prop::Length), ["1 až 5 minut"]);
     }
 
     /// Sorted by a column of Windows, as `ask` reads it.

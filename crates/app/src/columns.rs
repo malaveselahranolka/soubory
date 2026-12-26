@@ -485,15 +485,19 @@ pub fn toggle(app: &mut App, col: Col) {
         None => set.push((col, w)),
     }
     let shown = set.iter().any(|c| c.0 == col);
-    if !shown {
-        // Its filter has no header left to say so.
-        crate::sieve::set(app, col, Vec::new());
-    }
+    crate::sieve::headless(app);
     done(app);
     // Creation dates are not in the index; the search fetches them when they are shown.
     if shown && col == Col::Created && matches!(app.tab().loc, Loc::Search { .. }) {
         crate::search::run(app);
     }
+}
+
+/// The place's own columns again.
+fn reset(app: &mut App) {
+    app.tab_mut().cols.clear();
+    crate::sieve::headless(app);
+    done(app);
 }
 
 /// Right-click on the header.
@@ -548,10 +552,7 @@ pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
             app.tab_mut().cols = set;
             done(app);
         }
-        RESET => {
-            app.tab_mut().cols.clear();
-            done(app);
-        }
+        RESET => reset(app),
         c if c >= COL0 => cols.get((c - COL0) as usize).into_iter().for_each(|&c| toggle(app, c)),
         _ => {}
     }
@@ -609,6 +610,27 @@ mod tests {
         app.mouse_move(x - 900.0, y);
         app.mouse_up(x - 900.0, y, false, false);
         assert_eq!(app.tab().cols.iter().find(|c| c.0 == Col::Size).unwrap().1, MIN_W);
+    }
+
+    /// What hides rows has a header to say so, and a column without a filter goes quietly.
+    #[test]
+    fn a_column_that_goes_takes_its_filter_along_and_nothing_else() {
+        let names: Vec<String> = (0..200).map(|i| format!("{i:03}.{}", if i % 2 == 0 { "txt" } else { "log" })).collect();
+        let mut app = app_with(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        app.tab_mut().sel.select_only(0);
+        app.tab_mut().scroll = 2000.0;
+        toggle(&mut app, Col::Size);
+        assert_eq!(app.tab().scroll, 2000.0, "the list stays where it is");
+        let tick = |app: &mut App, c, v: &str| crate::sieve::set(app, c, vec![v.into()]);
+        toggle(&mut app, Col::Ext);
+        tick(&mut app, Col::Ext, "log");
+        toggle(&mut app, Col::Ext);
+        assert!(!crate::sieve::on(app.tab()) && app.tab().entries.len() == 200);
+        toggle(&mut app, Col::Ext);
+        tick(&mut app, Col::Ext, "log");
+        tick(&mut app, Col::Name, "0–9");
+        reset(&mut app);
+        assert_eq!((crate::sieve::holds(app.tab(), Col::Ext), crate::sieve::holds(app.tab(), Col::Name), app.tab().entries.len()), (false, true, 200));
     }
 
     #[test]

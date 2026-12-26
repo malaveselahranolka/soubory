@@ -56,6 +56,8 @@ fn map() -> MutexGuard<'static, HashMap<PathBuf, (u32, Cloud)>> {
 thread_local! {
     static WANTED: RefCell<Vec<PathBuf>> = RefCell::default();
     static ROUND: Cell<u32> = const { Cell::new(1) };
+    /// What was asked before this round is asked anew also where it is not on screen.
+    static SINCE: Cell<u32> = const { Cell::new(1) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
     /// Something on screen is on its way: it is asked about again in a while.
     static AGAIN: Cell<bool> = const { Cell::new(false) };
@@ -162,13 +164,21 @@ pub fn stale() {
     ROUND.set(ROUND.get() + 1);
 }
 
+/// A place is opened, or F5. (Not with every change in the folder: a big one would be asked about
+/// all the time while it synchronises.)
+pub fn anew() {
+    stale();
+    SINCE.set(ROUND.get());
+}
+
 fn on_its_way(c: Cloud) -> bool {
     matches!(c.state, Some(Waits | Syncs))
 }
 
-/// What is on its way is asked about again when it is next painted, and nothing else.
+/// What is on its way is asked about again when it is next painted or a list needs it, and nothing else.
 fn again() {
     map().values_mut().filter(|v| on_its_way(v.1)).for_each(|v| v.0 = 0);
+    crate::media::recheck();
 }
 
 /// Asks about what was just painted.
@@ -301,10 +311,10 @@ pub fn text(p: &Path, e: &Entry) -> String {
     words(of(p, e))
 }
 
-/// Nothing was asked about it yet: a list sorted by it is not complete.
+/// Not asked about yet, or too long ago: a list sorted by it is not complete.
 pub fn missing(p: &Path, e: &Entry) -> bool {
     // (`ask` leaves those on a server out.)
-    e.shell.is_none() && in_cloud(p) && !map().contains_key(p) && !crate::links::remote(p)
+    e.shell.is_none() && in_cloud(p) && map().get(p).is_none_or(|k| k.0 < SINCE.get()) && !crate::links::remote(p)
 }
 
 /// These too, though not on screen.
@@ -437,6 +447,35 @@ mod tests {
         map().extend(all.iter().map(|(p, s)| (p.clone(), (ROUND.get(), Cloud { state: Some(*s), shared: false }))));
         again();
         assert_eq!(all.map(|(p, _)| map()[&p].0 == ROUND.get()), [true, false, true, false, true]);
+    }
+
+    /// A list sorted or filtered by the state needs it of what is not on screen, too.
+    #[test]
+    fn states_off_the_screen_are_asked_about_anew() {
+        let dir = Path::new(r"C:\fm-mrak-stavy");
+        let (p, e) = (dir.join("a.txt"), crate::app::tests::test_entry("a.txt"));
+        let mut app = App::new(crate::app::Loc::Folder(dir.into()));
+        let t = app.tab_mut();
+        (t.view, t.sort, t.entries, t.loading) = (crate::app::View::List, fsys::SortKey::Media(crate::media::Prop::Cloud), vec![e.clone()], false);
+        let says = |app: &mut App, state| {
+            // (Another test may have the real ones looked up.)
+            ROOTS.lock().unwrap().push(lower(dir));
+            map().insert(p.clone(), (ROUND.get(), Cloud { state: Some(state), shared: false }));
+            crate::media::ask(app);
+            assert!(!missing(&p, &e) && !crate::media::reading(app), "all is known");
+        };
+        says(&mut app, Local);
+        again();
+        assert!(!missing(&p, &e));
+        map().insert(p.clone(), (ROUND.get(), Cloud { state: Some(Syncs), shared: false }));
+        again();
+        assert!(missing(&p, &e) && crate::media::reading(&app), "it may be done by now");
+        says(&mut app, Local);
+        app.ask_again();
+        assert!(missing(&p, &e), "F5");
+        says(&mut app, Local);
+        crate::viewstore::enter(app.tab_mut(), false);
+        assert!(missing(&p, &e), "opened anew");
     }
 
     #[test]

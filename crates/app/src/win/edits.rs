@@ -1116,6 +1116,7 @@ fn field_key(app: &mut App, h: HWND, id: usize, vk: VIRTUAL_KEY) -> bool {
     match (vk, ctrl, shift, alt) {
         (VK_ESCAPE, false, false, false) if crate::progress::view::close(app) => {}
         (VK_ESCAPE, false, false, false) if address => close_address(app),
+        (VK_ESCAPE, false, false, false) if crate::sieve::on(app.tab()) => crate::sieve::clear(app),
         (VK_ESCAPE, false, false, false) => clear_search(app),
         (VK_RETURN, ..) if address => {
             let how = match (ctrl, shift, alt) {

@@ -1011,6 +1011,7 @@ impl App {
         crate::compare::again(self);
         crate::dups::ask_again(self);
         fsys::recheck_names();
+        crate::cloudstate::anew();
         crate::views::refresh_columns(self);
     }
 

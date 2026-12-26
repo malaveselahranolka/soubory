@@ -240,6 +240,15 @@ pub fn set(app: &mut App, col: Col, values: Vec<String>) {
     again(app);
 }
 
+/// Columns have gone: a filter without a header to say so goes with its column.
+pub fn headless(app: &mut App) {
+    let gone = app.tab().sieve.picks.iter().map(|p| p.0).find(|c| crate::columns::shown(app).iter().all(|s| s.0 != *c));
+    if let Some(c) = gone {
+        set(app, c, Vec::new());
+        headless(app);
+    }
+}
+
 /// The whole filter off.
 pub fn clear(app: &mut App) {
     let t = app.tab_mut();
@@ -258,9 +267,12 @@ pub fn words(t: &Tab) -> String {
     t.sieve.picks.iter().map(|(c, v)| format!("{}: {}", crate::columns::title(&t.loc, *c), v.join(", "))).collect::<Vec<_>>().join("\n")
 }
 
-/// "12 z 340 položek".
+/// "12 z 340 položek"; of a search that found more than the list holds "5 z prvních 2 000, nalezeno 48 312".
 pub fn count(t: &Tab) -> String {
     let n = t.sieve.all.len();
+    if crate::search::cut(t).is_some() {
+        return format!("{} z prvních {}, nalezeno {}", t.entries.len(), crate::search::thousands(n), crate::search::thousands(t.find.total));
+    }
     // After "z" the second case: of 1, 21 or 101 no less than of 2.
     format!("{} z {n} {}", t.entries.len(), if n == 1 { "položky" } else { "položek" })
 }
@@ -524,7 +536,10 @@ pub fn paint_pill(app: &App, c: &mut Canvas, t: &Theme, r: Rect, text: &str) {
         c.round_stroke(r, radius, t.edge, 0.0);
     }
     mark(c, Rect::new(r.x + 7.0, r.y, 14.0, r.h), t.accent_glyph);
-    c.text(text, r.cut_left(26.0).cut_right(23.0), Font::Caption, t.ink, Align::Start);
+    // Beside the strip of a running operation there may be room for the mark and the ✕ only.
+    if r.w > PILL + 1.0 {
+        c.text(text, r.cut_left(26.0).cut_right(23.0), Font::Caption, t.ink, Align::Start);
+    }
     c.icon(crate::phosphor::Ico::X, crate::phosphor::Weight::Bold, Rect::new(r.r() - 20.0, r.y, 14.0, r.h), 9.0, if hot { t.ink } else { t.ink2 });
 }
 
@@ -736,6 +751,58 @@ mod tests {
         // A place that has nothing to filter has no arrows.
         app.go(Loc::Computer);
         assert!(!offered(app.tab(), Col::Kind));
+    }
+
+    /// The band keeps row numbers: Esc ends it and the rows stay.
+    #[test]
+    fn esc_during_a_rubber_band_leaves_the_filter_and_the_selection() {
+        let (mut app, _d) = real("band");
+        tick(&mut app, Col::Ext, &["log"]);
+        app.tab_mut().sel.select_all();
+        let b = app.lay.body;
+        let (x, y) = (b.x + 20.0, b.b() - 20.0);
+        app.mouse_down(x, y, true, false);
+        app.mouse_move(x + 30.0, y - 10.0);
+        app.key(VK_ESCAPE, false, false, false);
+        app.mouse_move(x + 40.0, y - 15.0);
+        let picked = |app: &App| app.tab().selected_paths().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!((picked(&app), on(app.tab()), app.busy()), (vec!["beta.log".to_string(), "ryba.log".into()], true, false));
+        app.mouse_up(x + 40.0, y - 15.0, false, false);
+        assert_eq!((picked(&app).len(), on(app.tab())), (2, true));
+    }
+
+    /// The bar, the header's menu and the empty list promise it.
+    #[test]
+    fn the_first_esc_ends_the_filter_wherever_it_is() {
+        let (mut app, _d) = real("esc");
+        app.pick = Some(crate::pick::Picker::offline(Default::default()));
+        tick(&mut app, Col::Ext, &["log"]);
+        app.key(VK_ESCAPE, false, false, false);
+        assert!(!on(app.tab()), "not the dialog");
+        app.pick = None;
+        app.tab_mut().loc = Loc::Search { text: "a".into(), scope: None };
+        tick(&mut app, Col::Ext, &["log"]);
+        app.key(VK_ESCAPE, false, false, false);
+        assert_eq!((on(app.tab()), crate::search::on(app.tab()), app.tab().entries.len()), (false, true, 6), "not the search");
+    }
+
+    /// Only the results the list holds are narrowed, and the bar says so.
+    #[test]
+    fn the_count_of_a_cut_search_says_that_it_was_cut() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let (mut app, _d) = real("cut");
+        let e = app.tab().entries[1].clone();
+        let t = app.tab_mut();
+        t.loc = Loc::Search { text: "a".into(), scope: None };
+        t.entries = (0..crate::search::LIMIT).map(|i| Entry { name: format!("{}{i}", if i < 5 { "q" } else { "a" }), ..e.clone() }).collect();
+        t.sel = crate::sel::Selection::new(crate::search::LIMIT);
+        t.find.total = 48_312;
+        tick(&mut app, Col::Name, &["Q–Z"]);
+        let text = crate::paint::status_text(&app, app.cur);
+        assert_eq!(text, "5 z prvních 2\u{a0}000, nalezeno 48\u{a0}312");
+        assert!(app.gfx().unwrap().measure(&text, Font::Caption) <= 260.0, "it has room in the bar");
+        app.tab_mut().find.total = crate::search::LIMIT;
+        assert_eq!(crate::paint::status_text(&app, app.cur), "5 z 2000 položek");
     }
 
     /// Many values in a low window: the row with the keyboard is always among those on show.
