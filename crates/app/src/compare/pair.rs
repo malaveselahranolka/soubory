@@ -497,7 +497,7 @@ fn step(app: &mut App, loc: Loc) {
     } else if is(t.hist.entries_fwd().next()) {
         app.forward();
     } else {
-        let here = t.loc.folder().filter(|p| p.parent() == loc.folder()).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+        let here = t.loc.folder().filter(|p| crate::fsys::parent(p).as_deref() == loc.folder()).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
         app.go_select(loc, here);
     }
 }

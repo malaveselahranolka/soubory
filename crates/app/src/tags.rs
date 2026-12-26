@@ -36,7 +36,7 @@ pub fn dir() -> PathBuf {
 }
 
 fn key(p: &Path) -> String {
-    p.to_string_lossy().to_lowercase()
+    crate::shell::plain(p).to_string_lossy().to_lowercase()
 }
 
 impl Store {

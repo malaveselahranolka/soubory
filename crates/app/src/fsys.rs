@@ -931,12 +931,18 @@ fn read_here(key: &str) -> bool {
 /// What is known about a folder's name; asks for it when it is not known yet. Never waits for a
 /// disk or a server: the answer comes as WM_APP_KNOWN.
 fn name_of(p: &Path) -> Option<Name> {
+    name_on_way(p, &mut false)
+}
+
+/// `looked`: the links on the way to `p` were looked for already, with a folder below it. (Each folder of a
+/// deep path would look for all of them above it once more.)
+fn name_on_way(p: &Path, looked: &mut bool) -> Option<Name> {
     let known = NAMES.lock().unwrap().get(p).cloned();
     if known.as_ref().is_some_and(|n| n.fresh) {
         return known;
     }
     let Some(mut key) = links::key(p) else { return known };
-    if read_here(&key) {
+    if read_here(&key) && !std::mem::replace(looked, true) {
         links::place(p);
         key = links::key(p).unwrap_or(key);
     }
@@ -999,6 +1005,10 @@ pub fn missing(p: &Path) -> bool {
 /// Explorer's display name for a folder ("Dokumenty" for ...\Documents); its own name until a
 /// slow disk or server has told.
 pub fn display_name(p: &Path) -> String {
+    label_on_way(p, &mut false)
+}
+
+fn label_on_way(p: &Path, looked: &mut bool) -> String {
     if p.parent().is_none()
         && let Some(key) = root_key(p)
     {
@@ -1009,7 +1019,7 @@ pub fn display_name(p: &Path) -> String {
             return fallback_display_name(p);
         }
     }
-    name_of(p).map_or_else(|| fallback_display_name(p), |n| n.name)
+    name_on_way(p, looked).map_or_else(|| fallback_display_name(p), |n| n.name)
 }
 
 /// "820 položek", "45 tis. položek", "4,2 mil. položek".
@@ -2046,9 +2056,11 @@ pub fn parent(p: &Path) -> Option<PathBuf> {
 
 /// Breadcrumb components from the root: (path, label).
 pub fn crumbs(p: &Path) -> Vec<(PathBuf, String)> {
+    let mut looked = false;
     let mut v: Vec<(PathBuf, String)> = p
         .ancestors()
-        .map(|a| (named(a), display_name(a)))
+        .map(named)
+        .map(|a| (a.clone(), label_on_way(&a, &mut looked)))
         .collect();
     v.reverse();
     v
@@ -2057,6 +2069,25 @@ pub fn crumbs(p: &Path) -> Vec<(PathBuf, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every folder of a path is on the way to the ones below it: it is asked once whether it is a link.
+    #[test]
+    fn the_names_on_a_deep_path_cost_no_more_than_its_folders() {
+        let d = std::env::temp_dir().join(format!("fm-deep-{}", std::process::id()));
+        let p = d.join(vec!["a"; 60].join(r"\"));
+        std::fs::create_dir_all(exact(&p)).unwrap();
+        let deep = p.ancestors().count();
+        let asks = |f: &dyn Fn()| {
+            links::ASKED.set(0);
+            f();
+            links::ASKED.get()
+        };
+        let first = asks(&|| assert_eq!(crumbs(&p).len(), deep));
+        let again = asks(&|| drop(crumbs(&p)));
+        // (Other tests may forget the names meanwhile.)
+        std::fs::remove_dir_all(exact(&d)).unwrap();
+        assert!(first < 2 * deep && again < 2 * deep, "{deep} folders: {first}, then {again}");
+    }
 
     fn e(name: &str, dir: bool, size: u64, m: u64) -> Entry {
         Entry {

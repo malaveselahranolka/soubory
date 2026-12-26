@@ -410,7 +410,7 @@ fn drop_here(app: &mut App, mut cur: Cur, d: &IDataObject, what: &What, keys: u3
         (Want::Tag(i), _) => {
             crate::tags::add(&files, *i);
             crate::shell::tags_changed(app);
-            let name = crate::theme::TAGS[*i].0;
+            let name = crate::theme::TAGS[*i].1;
             if !crate::tags::failed() {
                 app.note(&format!("Štítek {name}: {}", ops::items(files.len())));
             }
@@ -632,7 +632,7 @@ fn tip(app: Option<&App>, data: Option<&IDataObject>, e: u32, want: &Want) {
     };
     let (kind, text, arg) = match (want, e) {
         (_, 0) => (DROPIMAGE_INVALID, "", String::new()),
-        (Want::Tag(i), _) => (DROPIMAGE_LABEL, "Přidat štítek %1", crate::theme::TAGS[*i].0.to_string()),
+        (Want::Tag(i), _) => (DROPIMAGE_LABEL, "Přidat štítek %1", crate::theme::TAGS[*i].1.to_string()),
         (Want::Pin(_), _) => (DROPIMAGE_LINK, "Přidat do oblíbených", String::new()),
         (Want::Shelf, _) => (DROPIMAGE_LINK, crate::shelf::PUT, String::new()),
         (Want::Bin, _) => (DROPIMAGE_MOVE, "Přesunout do koše", String::new()),
@@ -1531,6 +1531,18 @@ mod tests {
         let mut app = App::new(Loc::Computer);
         app.offscreen = true;
         app
+    }
+
+    #[test]
+    fn a_drop_on_a_tag_is_told_by_its_name() {
+        let o = Own::new("tag");
+        let f = o.0.join("a.txt");
+        std::fs::write(&f, "x").unwrap();
+        let mut app = offscreen();
+        let d = crate::shell::data_object(HWND::default(), &[f]).unwrap();
+        let cur = Cur { pane: 0, hit: Hit::Empty, want: Want::Tag(2), inner: None, since: Instant::now(), sprung: false };
+        drop_here(&mut app, cur, &d, &What::of(&d), 0, &POINTL::default(), LINK, COPY | MOVE | LINK);
+        assert_eq!(app.status_note.take().unwrap().text, "Štítek Žlutá: 1 položka");
     }
 
     /// Deleted from two folders under one name: both arrive, and undo puts both back into the bin.

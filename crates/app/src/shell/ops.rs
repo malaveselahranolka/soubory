@@ -509,6 +509,11 @@ pub fn same(a: &Path, b: &Path) -> bool {
     key(a) == key(b)
 }
 
+/// Whether `a` became `b` by a new name alone.
+pub fn in_place(a: &Path, b: &Path) -> bool {
+    fsys::parent(a) == fsys::parent(b)
+}
+
 pub fn key(p: &Path) -> String {
     // It is one item, however its path is written.
     let bare = p.as_os_str().as_encoded_bytes().starts_with(br"\\?\").then(|| plain(p));

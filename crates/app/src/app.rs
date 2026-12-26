@@ -1272,6 +1272,7 @@ impl App {
     }
 
     pub fn go_select(&mut self, loc: Loc, select: Option<String>) {
+        self.past_error();
         let t = self.tab_mut();
         if t.loc == loc {
             // Already here: an item asked for by name is still brought up.
@@ -1312,6 +1313,7 @@ impl App {
         crate::win::end_rename(self);
         let t = self.tab_mut();
         if let Some(step) = t.hist.travel(back, n, Step::of(t)) {
+            self.past_error();
             if step.look().view == View::Columns && crate::views::step_to(self, &step.loc) {
                 // A column that was only passed on the way has nothing selected of its own.
                 if self.tab().sel.focus.is_none() {
@@ -1693,6 +1695,13 @@ impl App {
     /// The time of the note is over, or what it told of. One that is kept stays, or is seen again.
     pub fn pass_note(&mut self) {
         self.status_note = self.status_note.take().filter(|n| n.kept).or_else(|| self.under_note.take());
+    }
+
+    /// What did not work is put right, or the user went elsewhere: told on, it would seem to be about that.
+    pub fn past_error(&mut self) {
+        if self.status_note.as_ref().is_some_and(|n| n.bad && !n.kept) {
+            self.close_note();
+        }
     }
 
     /// The user has seen the note.

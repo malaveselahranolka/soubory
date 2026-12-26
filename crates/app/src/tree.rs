@@ -319,7 +319,7 @@ pub fn follow(app: &mut App, ways: &crate::follow::Ways) {
                 kid.label = name.to_string_lossy().into_owned();
             }
             kid.path = n;
-            kid.path.parent() == Some(&**dir)
+            crate::fsys::parent(&kid.path).as_ref() == Some(dir)
         });
     }
     if any {

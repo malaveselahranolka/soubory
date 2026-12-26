@@ -282,7 +282,7 @@ pub fn entry(p: &Path, is_dir: bool, attrs: u32, mtime: i64) -> Entry {
         modified: mtime.max(0) as u64,
         created: 0,
         attrs,
-        full: Some(p.to_path_buf()),
+        full: Some(fsys::named(p)),
         shell: None,
         origin: None,
         sized: false,
@@ -292,7 +292,7 @@ pub fn entry(p: &Path, is_dir: bool, attrs: u32, mtime: i64) -> Entry {
 
 /// `p` is `dir` or lies in it.
 pub fn under(p: &Path, dir: &Path) -> bool {
-    let low = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let low = |p: &Path| PathBuf::from(crate::shell::ops::key(p));
     low(p).starts_with(low(dir))
 }
 
@@ -302,7 +302,8 @@ fn start(app: &mut App) {
         svc: crate::search::service().map(|s| Arc::downgrade(&s)),
         covered: crate::search::covered(&dir) || crate::search::starting(),
         skipped: !app.tab().usage.stopped,
-        dir,
+        // (As the index and a tree write it.)
+        dir: crate::shell::plain(&dir),
     };
     let s = Arc::new(Shared { slot: Default::default(), stop: AtomicBool::new(false), token: CancelToken::new(), again: AtomicBool::new(false), due: AtomicBool::new(false) });
     let id = app.tab().id;
@@ -759,7 +760,7 @@ fn news_of(ask: &Ask, u: &Usage, got: &Skipped, left: usize, going_on: bool) -> 
     let mut big = u.big.clone();
     let mut denied = u.denied.len();
     for (k, p) in &u.denied {
-        lines[*k].2 = if lines[*k].0.full.as_deref() == Some(Path::new(p)) { Is::Denied } else { Is::AtLeast };
+        lines[*k].2 = if lines[*k].0.full.as_deref().is_some_and(|f| crate::shell::ops::same(f, Path::new(p))) { Is::Denied } else { Is::AtLeast };
     }
     for (k, p) in &u.skipped {
         let l = &mut lines[*k];
@@ -819,7 +820,7 @@ fn listed(v: Vec<Entry>, dir: &Path) -> Vec<Line> {
     let row = |e: Entry| {
         let sum = if e.is_dir { Sum::default() } else { Sum::of(e.attrs, e.size) };
         let is = if !e.is_dir { Is::Known } else if e.attrs & LINK != 0 { Is::Link } else { Is::Measuring };
-        let full = Some(e.path_in(dir));
+        let full = Some(fsys::named(&e.path_in(dir)));
         Line { e: as_bin(Entry { size: sum.bytes, full, ..e }, dir), sum, is }
     };
     v.into_iter().map(row).collect()
@@ -827,7 +828,7 @@ fn listed(v: Vec<Entry>, dir: &Path) -> Vec<Line> {
 
 /// The path that opens the folder `dir`: a walk enters no link, so of one it is where that leads.
 fn opened(dir: &Path) -> String {
-    let link = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink());
+    let link = std::fs::symlink_metadata(fsys::named(dir)).is_ok_and(|m| m.is_symlink());
     let there = if link { std::fs::canonicalize(dir).ok() } else { None };
     there.as_deref().unwrap_or(dir).to_string_lossy().into_owned()
 }

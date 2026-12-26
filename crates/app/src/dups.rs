@@ -2037,7 +2037,7 @@ mod tests {
             Twin { facts: content::open(&p).unwrap().facts, e: crate::usage::entry(&p, false, 0x20, 0), gone: false }
         };
         let r = to_bin(HWND::default(), &[Part { go: vec![twin(r"foo.\a.txt")], keep: vec![twin(r"bar\a.txt")] }]);
-        assert_eq!((r.facts.len(), r.skipped), (0, 1), "{r:?}");
+        assert_eq!((r.facts.len(), r.failed.len()), (0, 1), "{r:?}");
         assert!(["bar", "foo", "foo."].iter().all(|n| exact(&format!(r"{n}\a.txt")).exists()));
         std::fs::remove_dir_all(exact("foo.")).unwrap();
     }

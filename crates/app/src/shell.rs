@@ -561,6 +561,9 @@ pub fn open_terminal(app: &mut App) {
     let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else {
         return;
     };
+    if refused(app.hwnd, std::slice::from_ref(&dir)) {
+        return;
+    }
     if !["wt.exe", "powershell.exe"].iter().any(|exe| terminal(exe, &dir).spawn().is_ok()) {
         app.fail("Terminál se nepodařilo spustit.");
     }

@@ -74,8 +74,14 @@ pub fn is(e: &Entry) -> bool {
     e.attrs & LINK != 0 || e.attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && e.full.is_some() && e.shell.is_none() && !e.is_placeholder()
 }
 
+/// How often this thread asked a disk about a folder on the way.
+#[cfg(test)]
+thread_local!(pub static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// Where a link leads; None for anything else. Reads the link itself alone.
 fn target(p: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    ASKED.set(ASKED.get() + 1);
     let a = unsafe { GetFileAttributesW(PCWSTR(fsys::wide_path(p).as_ptr())) };
     if a == INVALID_FILE_ATTRIBUTES || a & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
         return None;

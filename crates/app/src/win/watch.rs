@@ -176,7 +176,8 @@ const OPERATION: Duration = Duration::from_millis(250);
 /// is tried again, less and less often, and listed when it is back. While fm itself renames, moves
 /// or deletes a folder above it, it is not watched: Windows would refuse that. If it is not there
 /// afterwards, nobody has said so yet, and it is listed too: a moment later, for a window that hears where
-/// the folder is now ends this watch.
+/// the folder is now ends this watch. A new name another program gives it is heard of only in the folder it
+/// is in.
 fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn Fn()) {
     let w = crate::fsys::wide_path(dir);
     let filter = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -230,10 +231,22 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
             changed();
         }
         gone = false;
+        let up = dir.parent().and_then(|p| unsafe { FindFirstChangeNotificationW(PCWSTR(crate::fsys::wide_path(p).as_ptr()), false, FILE_NOTIFY_CHANGE_DIR_NAME) }.ok());
+        let on: Vec<HANDLE> = [stop.0, ch, taken.0].into_iter().chain(up).collect();
         let armed_at = Instant::now();
         let over;
         (over, lent) = loop {
-            let r = unsafe { WaitForMultipleObjects(&[stop.0, ch, taken.0], false, INFINITE) };
+            let r = unsafe { WaitForMultipleObjects(&on, false, INFINITE) };
+            if let (WAIT_EVENT(3), Some(up)) = (r, up) {
+                if !crate::shell::ops::there(dir) {
+                    changed();
+                    break (false, false);
+                }
+                if unsafe { FindNextChangeNotification(up) }.is_ok() {
+                    continue;
+                }
+                break (false, false);
+            }
             if r != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
                 let lent = r == WAIT_EVENT(WAIT_OBJECT_0.0 + 2);
                 break (!lent, lent);
@@ -245,6 +258,7 @@ fn watch(stop: &StopEvent, dir: &Path, armed: &Armed, again: bool, changed: &dyn
         };
         unsafe {
             let _ = FindCloseChangeNotification(ch);
+            up.into_iter().for_each(|h| _ = FindCloseChangeNotification(h));
         }
         drop(held);
         if over {
@@ -461,6 +475,29 @@ mod tests {
         stop_watch(app.hwnd);
         let _ = unsafe { DestroyWindow(app.hwnd) };
         app.hwnd = HWND::default();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Its own handle hears nothing of that, and stays valid.
+    #[test]
+    fn a_folder_that_another_program_renames_is_listed_at_once() {
+        let d = std::env::temp_dir().join(format!("fm-watch-away-{}", std::process::id()));
+        let dir = d.join("Faktury");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stop = StopEvent(unsafe { CreateEventW(None, true, false, None) }.unwrap());
+        let (armed, told) = (Armed::default(), std::sync::mpsc::channel());
+        std::thread::scope(|s| {
+            s.spawn(|| watch(&stop, &dir, &armed, false, &move || _ = told.0.send(())));
+            armed.wait();
+            // (A moment later it has the folder above, too.)
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::create_dir(d.join("jina")).unwrap();
+            let other = told.1.recv_timeout(Duration::from_millis(500));
+            std::fs::rename(&dir, d.join("Faktury 2026")).unwrap();
+            let heard = told.1.recv_timeout(Duration::from_secs(20));
+            let _ = unsafe { SetEvent(stop.0) };
+            assert_eq!((other.is_ok(), heard), (false, Ok(())));
+        });
         std::fs::remove_dir_all(&d).unwrap();
     }
 

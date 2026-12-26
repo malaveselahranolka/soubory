@@ -2,7 +2,6 @@
 //!
 //! Cloud placeholders only get what is already in the thumbnail cache, or an icon; their content
 //! is never read. Results come back as WM_APP_THUMB and are kept within a memory budget.
-use crate::fsys::wide;
 use crate::pool::Pool;
 use std::{
     cell::RefCell,

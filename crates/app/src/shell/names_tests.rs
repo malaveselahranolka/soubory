@@ -228,3 +228,68 @@ fn lists_of_other_kinds_mean_the_same_item() {
         assert!(ops::same(&p, &d.0.join(n)));
     }
 }
+
+/// Several at once and back again; the undo of a rename never asks Windows' engine for the old name.
+#[test]
+fn many_such_items_are_renamed_and_the_undo_gives_the_names_back() {
+    let d = Dir::new("batch");
+    let before = d.fill(&["x.txt", "x.txt.", "y", "y ", r"D\a", r"D.\b"]).all();
+    let mut app = Box::new(App::new(Loc::Folder(d.0.clone())));
+    app.offscreen = true;
+    app.reload(None);
+    let steps: Vec<_> = [("x.txt.", "1"), ("y ", "2"), ("D.", "3"), ("y", "4")].map(|(n, to)| (d.row("", n), d.0.join(to))).to_vec();
+    crate::undo::run_quick(&mut app, "test".into(), move |h| crate::batch::rename_all(h, &steps), nothing_after());
+    let has = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    assert_eq!(d.all(), has(&[("1", "x.txt."), ("2", "y "), (r"3\b", r"D.\b"), ("4", "y"), (r"D\a", r"D\a"), ("x.txt", "x.txt")]));
+    crate::undo::undo(&mut app);
+    assert_eq!(d.all(), before);
+}
+
+#[test]
+fn what_takes_up_space_counts_each_folder_by_itself() {
+    let d = Dir::new("sizes");
+    d.fill(&["x.txt", "x.txt.", r"D\a", r"D.\much longer", r"D.\in\c"]);
+    let mut app = Box::new(App::new(Loc::Usage { dir: d.0.clone(), files: false }));
+    app.offscreen = true;
+    app.reload(None);
+    let size = |a: &App, n: &str| a.tab().entries.iter().find(|e| e.name == n).map(|e| (e.size, e.path_in(Path::new("?")))).unwrap();
+    assert_eq!((size(&app, "D").0, size(&app, "D.")), (3, (r"D.\much longerD.\in\c".len() as u64, d.row("", "D."))));
+    assert_eq!(size(&app, "x.txt.").1, d.row("", "x.txt."));
+    let i = app.tab().entries.iter().position(|e| e.name == "D.").unwrap();
+    app.open(i, false);
+    assert_eq!((app.tab().loc.clone(), size(&app, "in")), (Loc::Usage { dir: d.row("", "D."), files: false }, (r"D.\in\c".len() as u64, d.row("D.", "in"))));
+}
+
+/// What is shown of a file is its own: a picture (decoded by its path) and a text.
+#[test]
+fn a_preview_shows_the_file_itself() {
+    let d = Dir::new("preview");
+    d.fill(&["a.bmp", "a.bmp."]);
+    let bmp = |w: i32| {
+        let mut b = b"BM".to_vec();
+        for n in [54 + 4 * w, 0, 54, 40, w, 1, 1 | 32 << 16, 0, 4 * w, 0, 0, 0, 0] {
+            b.extend(n.to_le_bytes());
+        }
+        b.extend(vec![255; 4 * w as usize]);
+        b
+    };
+    for (n, w) in [("a.bmp", 3), ("a.bmp.", 5)] {
+        std::fs::write(real(&d.0).join(n), bmp(w)).unwrap();
+        assert_eq!(crate::preview::decode_image(&d.row("", n), 100).map(|p| p.0), Some(w as u32), "{n}");
+    }
+}
+
+/// An archive would have the twin in it, or nothing.
+#[test]
+fn packing_says_which_name_is_in_the_way() {
+    let d = Dir::new("pack");
+    let before = d.fill(&["x.txt", "x.txt."]).all();
+    let mut app = Box::new(App::new(Loc::Folder(d.0.clone())));
+    app.offscreen = true;
+    app.reload(None);
+    let i = app.tab().entries.iter().position(|e| e.name == "x.txt.").unwrap();
+    app.tab_mut().sel.select_only(i);
+    crate::archive::pack(&mut app);
+    assert!(app.status_note.as_ref().unwrap().text.contains(WHY));
+    assert_eq!(d.all(), before);
+}

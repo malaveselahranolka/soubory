@@ -253,7 +253,7 @@ fn own(app: &mut App) -> &mut Set {
 
 /// The folder an item of a list from many places is in.
 pub fn location(e: &Entry) -> String {
-    e.origin.clone().unwrap_or_else(|| e.full.as_ref().and_then(|p| p.parent()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
+    e.origin.clone().unwrap_or_else(|| e.full.as_ref().and_then(|p| p.parent()).map(|p| crate::shell::plain(p).to_string_lossy().into_owned()).unwrap_or_default())
 }
 
 /// A cell's text; the name, the tags and what comes from inside the file are the list's own.
