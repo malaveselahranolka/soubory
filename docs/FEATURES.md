@@ -66,6 +66,7 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Open/Save dialogs: New file / New folder button | fm-dialogkit | ✅ |
 | Replace the system Open dialog (Option 2) | `fm_dialog_shim.dll` and fm's own picker (`pick.rs`), only for Claude and Chrome unless `shim-allow.txt` names more | ✅ (end-to-end tests with a host window, tried in both apps) |
 | Explorer's List as „Názvy“ (Ctrl+6, Ctrl+Shift+5): names with small icons in columns side by side, scrolling sideways; arrows go both ways, Page Up and Down by a window; groups stand beside each other under their headers | `names.rs` | ✅ (unit tests, captures), 🔶 by hand |
+| Item check boxes (Nastavení › Soubory or Zobrazení, off by default) in every view: on the item under the pointer or with the keyboard and on every selected one; a click takes or leaves that item only; the one in the list's header takes all | `boxes.rs` | ✅ (unit tests, captures, a UI Automation client) |
 
 ## From Finder
 | Feature | Status |
@@ -139,7 +140,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | Ctrl+Shift+1–8 | Explorer's views: icons of 256, 96, 64 and 32 px, names (Explorer's list), list (its details), tiles, tiles |
 | Alt+P, Ctrl+Shift+P; Ctrl+Shift+S (Ctrl+/ where the keyboard has it) | Preview pane; sidebar |
 | Ctrl with + and −, also on the number pad | Icon size. On a Czech keyboard + is the 1 key, which stays Ctrl+1: use the number pad |
-| Space; Ctrl+Space | Quick Look; adds or takes the focused item |
+| Space; Ctrl+Space | Quick Look; adds or takes the focused item. With check boxes Space ticks an item that is not selected yet, of a selected one it is Quick Look |
 | Insert | In the list of duplicates: marks the selected files for the Bin or takes the mark back, and goes to the next one |
 | In Quick Look | Arrows, Home, End: other files. Page Up, Page Down, Ctrl+Home, Ctrl+End: scroll a text. Tab goes round the content, „Prostý text“ and „Otevřít“; on the content the arrows scroll. In Markdown Tab goes round the links too, Enter follows one, P is „Prostý text“. Ctrl with +, − and 0 enlarges pages, makes them smaller and fits them to the width. Esc leaves that, then closes, Space closes, Enter opens the item as in the list: a folder or an archive in fm's window. In a picker it picks the file |
 | In Quick Look on a picture | R turns it right, Shift+R left, C crops it, Ctrl+Z undoes, Ctrl+Y and Ctrl+Shift+Z redo. In the crop the arrows move the frame by 1 px, Shift with an arrow moves its right or bottom edge, Ctrl adds ten times; Ctrl+A takes the whole picture, Shift while a corner is dragged keeps the ratio, Enter saves, Esc leaves only the crop |

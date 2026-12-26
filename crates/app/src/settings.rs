@@ -39,6 +39,7 @@ enum Opt {
     Ext,
     FoldersFirst,
     AskDelete,
+    Boxes,
     Tree,
     Side(usize),
     Info,
@@ -106,6 +107,7 @@ fn rows(app: &App, s: &Settings) -> Vec<Row> {
             row(Opt::Protected, "Zobrazovat i chráněné soubory systému", "Jen spolu se skrytými. Windows je potřebuje ke své práci.", Ctl::Toggle(p.show_protected)),
             row(Opt::FoldersFirst, "Složky vždy před soubory", "", Ctl::Toggle(p.folders_first)),
             row(Opt::AskDelete, "Ptát se před přesunem do koše", "Před trvalým odstraněním se program zeptá vždy.", Ctl::Toggle(p.ask_delete)),
+            row(Opt::Boxes, "Zaškrtávací políčka položek", "Políčko u položky pod ukazatelem a u každé vybrané.", Ctl::Toggle(p.boxes)),
         ],
         3 => std::iter::once(row(Opt::Tree, "Rozbalovací složky v postranním panelu", "Šipka u složky nebo disku ukáže složky uvnitř.", Ctl::Toggle(p.side_tree)))
             .chain(crate::sidebar::OPTIONAL.iter().enumerate().map(|(k, (key, name))| row(Opt::Side(k), name, "", Ctl::Toggle(!p.side_hidden.iter().any(|h| h == key)))))
@@ -206,6 +208,7 @@ fn set(app: &mut App, i: usize, part: Option<usize>) {
         Opt::Ext => change(app, |p| p.show_ext = !p.show_ext),
         Opt::FoldersFirst => change(app, |p| p.folders_first = !p.folders_first),
         Opt::AskDelete => change(app, |p| p.ask_delete = !p.ask_delete),
+        Opt::Boxes => change(app, |p| p.boxes = !p.boxes),
         Opt::Tree => change(app, |p| p.side_tree = !p.side_tree),
         Opt::Side(n) => {
             let key = crate::sidebar::OPTIONAL[n].0;

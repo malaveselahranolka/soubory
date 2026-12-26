@@ -124,6 +124,10 @@ pub fn cli(args: &[String]) -> i32 {
         "names" => View::Names,
         _ => View::List,
     };
+    // Lines of prefs.txt: "boxes=1;rows=2".
+    if let Some(v) = arg(args, "--prefs") {
+        crate::prefs::parse(&mut app, &v.replace(';', "\n"));
+    }
     if let Some(v) = arg(args, "--view") {
         app.tab_mut().view = view(v);
     }

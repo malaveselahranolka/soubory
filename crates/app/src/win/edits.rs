@@ -53,13 +53,13 @@ pub(super) fn edit_rect(app: &App, kind: EditKind, index: usize) -> crate::geom:
                 let (_, name) = paint::tiles_parts(app, index);
                 Rect::new(name.x - 3.0, name.y, name.w + 3.0, 18.0)
             }
-            crate::app::View::Columns => crate::views::column_name(app.row_rect(index)),
+            crate::app::View::Columns => crate::views::column_name(app, app.row_rect(index)),
             crate::app::View::Gallery => crate::views::gallery_name(app),
             crate::app::View::Names => crate::names::edit_rect(app, index),
             _ => {
                 let r = app.row_rect(index);
-                let name_x = r.x + crate::layout::INSET + 28.0;
-                let w = paint::name_col_width(app) - 36.0;
+                let name_x = r.x + crate::layout::INSET + 28.0 + crate::boxes::indent(app);
+                let w = paint::name_col_width(app) - 36.0 - crate::boxes::indent(app);
                 Rect::new(name_x - 3.0, r.cy() - 9.0, w.max(80.0), 18.0)
             }
         },

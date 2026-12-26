@@ -35,7 +35,7 @@ fn parts(app: &App) -> Vec<Vec<Hit>> {
     v.push(vec![Hit::Search]);
     v.push(if l.tabs.is_some() { panes::starts(&app.tabs).map(Hit::Tab).collect() } else { Vec::new() });
     v.push(if l.scope.is_some() { (0..app.scope_rects.borrow().len()).map(Hit::Scope).collect() } else { Vec::new() });
-    v.push(if l.header.is_some() { crate::columns::shown(app).into_iter().map(|c| Hit::Header(c.0)).collect() } else { Vec::new() });
+    v.push(if l.header.is_some() { crate::boxes::head(app).map(|_| Hit::CheckAll).into_iter().chain(crate::columns::shown(app).into_iter().map(|c| Hit::Header(c.0))).collect() } else { Vec::new() });
     v.push(if l.pick.is_some() { crate::pick::buttons(app).into_iter().filter(|&k| crate::pick::button_enabled(app, k)).map(Hit::Pick).collect() } else { Vec::new() });
     v.push(l.divider.map(|_| Hit::PaneResize).into_iter().collect());
     // Last, so that Shift+Tab from the list comes to them at once. Each is a stop of its own.
@@ -63,6 +63,7 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
         Hit::Tab(k) => crate::paint::tab_rect(app, k),
         Hit::Scope(k) => app.scope_rects.borrow().get(k).copied(),
         Hit::Header(c) => crate::columns::header_rect(app, c),
+        Hit::CheckAll => crate::boxes::head(app).map(|r| r.inset(-4.0, -4.0)),
         Hit::Pick(k) => crate::pick::button_rect(app, k),
         Hit::Progress => crate::progress::view::strip_rect(app),
         Hit::ProgressBtn(id, what) => crate::progress::view::button_rect(app, id, what),

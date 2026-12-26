@@ -388,7 +388,7 @@ fn fitting(app: &App, col: Col) -> f32 {
             Col::Name => {
                 let tags = crate::tags::mask(&e.path_in(&dir)).count_ones() as f32;
                 let mark = if crate::paint::cloud_glyph(e).is_some() { 22.0 } else { 0.0 };
-                g.measure(e.shown(app.prefs.show_ext), Font::Body) + 40.0 + mark + if tags > 0.0 { 16.0 + 6.0 * tags } else { 0.0 }
+                g.measure(e.shown(app.prefs.show_ext), Font::Body) + 40.0 + crate::boxes::indent(app) + mark + if tags > 0.0 { 16.0 + 6.0 * tags } else { 0.0 }
             }
             Col::Tags => 24.0 + 6.0 * crate::tags::mask(&e.path_in(&dir)).count_ones() as f32,
             Col::Media(p) => g.measure(&crate::media::label(&e.path_in(&dir), e, p), Font::Body) + if right_aligned(col) { 30.0 } else { 20.0 },

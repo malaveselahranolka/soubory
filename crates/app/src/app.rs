@@ -458,6 +458,8 @@ pub enum Hit {
     /// The list of all tabs, when they do not fit.
     TabList,
     Header(Col),
+    /// The box in the header that selects all (boxes.rs).
+    CheckAll,
     /// The right edge of a column's header: drags its width.
     HeaderEdge(Col),
     Row(usize),
@@ -632,6 +634,8 @@ pub struct Prefs {
     /// How loud videos and sounds play, in percent, and whether they are silent (player.rs).
     pub volume: f32,
     pub muted: bool,
+    /// Check boxes at the items (boxes.rs).
+    pub boxes: bool,
 }
 
 impl Default for Prefs {
@@ -657,6 +661,7 @@ impl Default for Prefs {
             window: None,
             volume: 100.0,
             muted: false,
+            boxes: false,
         }
     }
 }

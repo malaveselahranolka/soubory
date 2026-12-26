@@ -60,6 +60,8 @@ pub fn view_items(app: &App, m: HMENU) {
 /// How the whole of Zobrazení is kept: one look for every folder, or fm's own.
 fn view_defaults(app: &App, m: HMENU) {
     sep(m);
+    append(m, C_BOXES, "Zaškrtávací políčka položek", app.prefs.boxes, true);
+    sep(m);
     // How an overview looks is not for folders, nor how a place with groups of its own does.
     append(m, C_VIEW_ALL, "Použít pro všechny složky", false, !matches!(app.tab().loc, Loc::Usage { .. }) && !app.tab().loc.gives_groups());
     append(m, C_VIEW_RESET, "Obnovit výchozí zobrazení", false, true);
@@ -133,6 +135,7 @@ pub fn view_menu(app: &mut App) {
 /// Runs a command of these menus; other ids do nothing.
 pub fn command(app: &mut App, cmd: u32) {
     match cmd {
+        C_BOXES => crate::prefs::change(app, |p| p.boxes = !p.boxes),
         C_FOLDERS_FIRST => crate::prefs::change(app, |p| p.folders_first = !p.folders_first),
         c if VIEWS.iter().any(|v| v.2 == c) => VIEWS.iter().filter(|v| v.2 == c).for_each(|v| app.set_view(v.1)),
         c if (C_GROUP0..C_GROUP0 + crate::groups::KEYS.len() as u32).contains(&c) => app.set_group(crate::groups::KEYS[(c - C_GROUP0) as usize].0),

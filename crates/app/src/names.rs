@@ -126,6 +126,7 @@ fn col_w(app: &App) -> f32 {
         },
         |m| m.1,
     );
+    let w = w + crate::boxes::indent(app);
     let least = if app.shown_groups().is_empty() { WIDTH.0 } else { GROUPED };
     (w + BESIDE).ceil().clamp(least, WIDTH.1).min((app.lay.body.w - 2.0 * INSET).max(WIDTH.0))
 }
@@ -196,14 +197,15 @@ pub fn beside(app: &App, f: usize, right: bool, page: bool) -> usize {
 }
 
 /// Where the name stands.
-pub fn name_rect(r: Rect) -> Rect {
-    Rect::new(r.x + NAME_X, r.y, r.w - NAME_X - INSET / 2.0 - 6.0, r.h)
+pub fn name_rect(app: &App, r: Rect) -> Rect {
+    let x = NAME_X + crate::boxes::indent(app);
+    Rect::new(r.x + x, r.y, r.w - x - INSET / 2.0 - 6.0, r.h)
 }
 
 /// Where it is renamed: a narrow column gives the field some of the next one.
 pub fn edit_rect(app: &App, i: usize) -> Rect {
     let r = item_rect(app, i);
-    let n = name_rect(r);
+    let n = name_rect(app, r);
     Rect::new(n.x - 3.0, r.cy() - 9.0, n.w.max(180.0).min(app.lay.body.r() - n.x), 18.0)
 }
 
@@ -227,11 +229,12 @@ pub fn paint(app: &mut App, c: &mut Canvas, t: &Theme) {
         let path = app.tab().path_of(i);
         let (dim, faint) = crate::shell::dim(&e, || path.clone());
         let (ink, ground) = if selected { (look.ink, look.ground(t)) } else { (t.ink, t.card) };
-        let icon = Rect::new(cap.x + 6.0, r.cy() - 8.0, 16.0, 16.0);
+        crate::boxes::draw(app, c, t, i, selected.then_some(look));
+        let icon = Rect::new(cap.x + 6.0 + crate::boxes::indent(app), r.cy() - 8.0, 16.0, 16.0);
         let own = crate::paint::own_icon(app, &e);
         crate::paint::item_icon(app, c, t, i, &e, own, icon, look.glyph.filter(|_| selected), dim);
         crate::overlay::draw(app, c, &path, &e, icon, dim);
-        let mut name = name_rect(r);
+        let mut name = name_rect(app, r);
         let shown = e.shown(app.prefs.show_ext);
         let mask = crate::tags::mask(&path);
         if mask != 0 {

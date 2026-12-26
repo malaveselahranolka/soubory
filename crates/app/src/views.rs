@@ -630,7 +630,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             let mask = crate::tags::mask(&path);
             let dim = crate::shell::dim(&e, || path.clone());
             column_row(app, c, t, r, &e, idx, mask, dim, selected.then(|| crate::paint::quiet(app, t)));
-            crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
+            crate::overlay::draw(app, c, &path, &e, row_icon(app, r), dim.0);
         }
         c.vline(x + COL_W, b.y, b.b(), t.edge);
     }
@@ -662,7 +662,8 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
         let mask = crate::tags::mask(&path);
         let dim = crate::shell::dim(&e2, || path.clone());
         column_row(app, c, t, r, &e2, idx, mask, dim, selected.then_some(look));
-        crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
+        crate::boxes::draw(app, c, t, i, selected.then_some(look));
+        crate::overlay::draw(app, c, &path, &e, row_icon(app, r), dim.0);
     }
     c.vline(x + COL_W, b.y, b.b(), t.edge);
     // Right: the selected folder's contents, or a preview of the selected file.
@@ -682,7 +683,7 @@ pub fn paint_columns(app: &mut App, c: &mut Canvas, t: &Theme) {
             let mask = crate::tags::mask(&path);
             let dim = crate::shell::dim(&e, || path.clone());
             column_row(app, c, t, r, &e, idx, mask, dim, None);
-            crate::overlay::draw(app, c, &path, &e, row_icon(r), dim.0);
+            crate::overlay::draw(app, c, &path, &e, row_icon(app, r), dim.0);
         }
         c.vline(rx + COL_W, b.y, b.b(), t.edge);
     } else if let Some(f) = app.tab().sel.focus.filter(|&f| app.tab().sel.count() == 1 && app.tab().sel.is(f) && preview_min(app) > 0.0) {
@@ -742,8 +743,8 @@ fn visible(scroll: f32, n: usize, h: f32) -> std::ops::Range<usize> {
 }
 
 /// Where a column's row has its icon.
-fn row_icon(r: Rect) -> Rect {
-    Rect::new(r.x + INSET / 2.0 + 6.0, r.cy() - 8.0, 16.0, 16.0)
+fn row_icon(app: &App, r: Rect) -> Rect {
+    Rect::new(r.x + INSET / 2.0 + 6.0 + crate::boxes::indent(app), r.cy() - 8.0, 16.0, 16.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -756,12 +757,13 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
         }
         None => (t.ink, t.card),
     };
-    let ir = row_icon(r);
+    let ir = row_icon(app, r);
     match icon {
         Ok(o) => crate::fileicons::draw(c, t, o, e, ir, sel.and_then(|s| s.glyph), dim),
         Err(idx) => app.icons.draw(c, idx, ir, dim),
     }
-    let mut name_r = Rect::new(cap.x + 28.0, r.y, cap.w - 28.0 - if e.is_dir { 20.0 } else { 6.0 }, r.h);
+    let pad = 28.0 + crate::boxes::indent(app);
+    let mut name_r = Rect::new(cap.x + pad, r.y, cap.w - pad - if e.is_dir { 20.0 } else { 6.0 }, r.h);
     if tags != 0 {
         let w = crate::paint::tag_dots(c, tags, name_r.r() - 2.0, r.cy(), t.ring(bg));
         name_r = name_r.cut_right(w + 6.0);
@@ -773,8 +775,9 @@ fn column_row(app: &mut App, c: &mut Canvas, t: &Theme, r: Rect, e: &Entry, icon
 }
 
 /// A column row's name, where it is renamed.
-pub fn column_name(r: Rect) -> Rect {
-    Rect::new(r.x + INSET / 2.0 + 25.0, r.cy() - 9.0, r.w - INSET - 31.0, 18.0)
+pub fn column_name(app: &App, r: Rect) -> Rect {
+    let pad = crate::boxes::indent(app);
+    Rect::new(r.x + INSET / 2.0 + 25.0 + pad, r.cy() - 9.0, r.w - INSET - 31.0 - pad, 18.0)
 }
 
 // ---- gallery --------------------------------------------------------------------------------------------------
@@ -847,6 +850,7 @@ pub fn paint_gallery(app: &mut App, c: &mut Canvas, t: &Theme) {
             let ring = if t.glass.is_some() && fill == t.accent { t.focus } else { fill };
             c.round_stroke(r.inset(-4.0, -4.0), 8.0, ring, 2.5);
         }
+        crate::boxes::draw(app, c, t, i, None);
     }
     c.pop_clip();
 }

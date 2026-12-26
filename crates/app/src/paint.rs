@@ -900,11 +900,13 @@ fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
         if app.hover == Hit::Header(col) {
             c.round(r.inset(2.0, 3.0), 5.0, t.hover);
         }
-        header_cell(c, t, r, columns::title(&tab.loc, col), col, sorted_by(app, col), moving.is_some_and(|m| m.0 == col));
+        let room = if col == Col::Name { crate::boxes::indent(app) } else { 0.0 };
+        header_cell(c, t, r.cut_left(room), columns::title(&tab.loc, col), col, sorted_by(app, col), moving.is_some_and(|m| m.0 == col));
         if k > 0 {
             c.vline(r.x, r.y + 8.0, r.b() - 8.0, t.edge);
         }
     }
+    crate::boxes::draw_head(app, c, t);
     if let Some((col, x, line)) = moving {
         let w = columns::rects(app).iter().find(|c| c.0 == col).map_or(0.0, |c| c.2);
         let r = Rect::new(x, h.y, w, h.h);
@@ -1103,6 +1105,8 @@ fn list_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             let cell = Rect::new(*cx, r.y, *cw, r.h);
             match col {
                 Col::Name => {
+                    crate::boxes::draw(app, c, t, i, selected.then_some(look));
+                    let cell = cell.cut_left(crate::boxes::indent(app));
                     let ir = Rect::new(cell.x + 6.0, r.cy() - 8.0, 16.0, 16.0);
                     match own {
                         Some(o) => crate::fileicons::draw(c, t, o, &e, ir, on, dim),
@@ -1406,6 +1410,7 @@ fn tiles_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             None => item_icon(app, c, t, i, &e, own, icon, look.glyph.filter(|_| selected), dim),
         }
         crate::overlay::draw(app, c, &path, &e, icon, dim);
+        crate::boxes::draw(app, c, t, i, selected.then_some(look));
         let (ink, ink2) = if selected { (look.ink, look.ink) } else { (t.ink, t.ink2) };
         let mut name_r = name;
         let mask = crate::tags::mask(&path);
@@ -1453,7 +1458,7 @@ pub fn tile_parts(app: &App, i: usize) -> (Rect, Rect) {
 
 pub fn tile_hit(app: &App, i: usize, x: f32, y: f32) -> bool {
     let (icon, name) = tile_parts(app, i);
-    icon.inset(-4.0, -4.0).contains(x, y) || name.contains(x, y)
+    icon.inset(-4.0, -4.0).contains(x, y) || name.contains(x, y) || crate::boxes::at(app, i, x, y)
 }
 
 fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
@@ -1515,6 +1520,7 @@ fn icon_view(app: &mut App, c: &mut Canvas, t: &Theme) {
             None => item_icon(app, c, t, i, &e, own, icon, None, dim),
         }
         crate::overlay::draw(app, c, &path, &e, icon, dim);
+        crate::boxes::draw(app, c, t, i, None);
         if renaming == Some(i) {
             continue;
         }

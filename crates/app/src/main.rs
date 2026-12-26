@@ -11,6 +11,7 @@ mod actions;
 mod app;
 mod archive;
 mod batch;
+mod boxes;
 mod bg;
 mod brand;
 mod cloud;

@@ -77,7 +77,7 @@ pub fn load(app: &mut App) {
     crate::player::set_loudness(app.prefs.volume, app.prefs.muted);
 }
 
-fn parse(app: &mut App, text: &str) {
+pub fn parse(app: &mut App, text: &str) {
     // Notepad and PowerShell write a BOM, which would hide the first key.
     for line in text.trim_start_matches('\u{feff}').lines() {
         let Some((k, v)) = line.split_once('=') else {
@@ -97,6 +97,7 @@ fn parse(app: &mut App, text: &str) {
             "search_here" => app.prefs.search_here = v == "1",
             "volume" => app.prefs.volume = v.parse().ok().filter(|v: &f32| (0.0..=100.0).contains(v)).unwrap_or(100.0),
             "muted" => app.prefs.muted = v == "1",
+            "boxes" => app.prefs.boxes = v == "1",
             "start" => app.prefs.start = v.to_string(),
             "side_hidden" => app.prefs.side_hidden = v.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
             "side_tree" => app.prefs.side_tree = v == "1",
@@ -327,6 +328,11 @@ fn text(app: &App) -> String {
     if p.volume != 100.0 || p.muted {
         s.push_str(&format!("volume={}\nmuted={}\n", p.volume, p.muted as u8));
     }
+    for (key, on) in [("boxes", p.boxes)] {
+        if on {
+            s.push_str(&format!("{key}=1\n"));
+        }
+    }
     if !p.side_hidden.is_empty() {
         s.push_str(&format!("side_hidden={}\n", p.side_hidden.join(",")));
     }
@@ -374,6 +380,7 @@ mod tests {
             window: Some(([-5, 6, 700, 800], true)),
             volume: 35.0,
             muted: true,
+            boxes: true,
         };
         let mut a = App::new(Loc::Computer);
         a.prefs = prefs.clone();
@@ -383,10 +390,10 @@ mod tests {
         assert!(b.prefs == prefs);
         assert_eq!((b.sidebar_w, b.side_pref, b.preview_on), (222.0, false, true));
         // One switch at a time: two that swapped their places in the file would pass above.
-        let switches: [fn(&mut Prefs) -> &mut bool; 11] = [
+        let switches: [fn(&mut Prefs) -> &mut bool; 12] = [
             |p| &mut p.show_hidden, |p| &mut p.show_protected, |p| &mut p.folders_first, |p| &mut p.show_ext,
             |p| &mut p.ask_delete, |p| &mut p.single_click, |p| &mut p.open_in_tab, |p| &mut p.search_here,
-            |p| &mut p.up_btn, |p| &mut p.side_tree, |p| &mut p.muted,
+            |p| &mut p.up_btn, |p| &mut p.side_tree, |p| &mut p.muted, |p| &mut p.boxes,
         ];
         for f in switches {
             a.prefs = Prefs::default();

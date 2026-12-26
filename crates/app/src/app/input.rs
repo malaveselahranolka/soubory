@@ -95,6 +95,9 @@ impl App {
         }
         if let Some(h) = l.header {
             if h.contains(x, y) {
+                if crate::boxes::head(self).is_some_and(|r| r.inset(-4.0, -4.0).contains(x, y)) {
+                    return Hit::CheckAll;
+                }
                 return crate::columns::hit(self, x);
             }
         }
@@ -249,10 +252,11 @@ impl App {
         }
         let w = self.gfx().map_or(f32::MAX, |g| g.measure(self.tab().entries[i].shown(self.prefs.show_ext), crate::gfx::Font::Body));
         if view == View::Names {
-            let n = crate::names::name_rect(self.item_rect(i));
+            let n = crate::names::name_rect(self, self.item_rect(i));
             return x < n.x + w.min(n.w) + 6.0;
         }
-        x < self.row_rect(i).x + layout::INSET + 28.0 + w.min(crate::paint::name_col_width(self) - 36.0) + 6.0
+        let pad = crate::boxes::indent(self);
+        x < self.row_rect(i).x + layout::INSET + 28.0 + pad + w.min(crate::paint::name_col_width(self) - 36.0 - pad) + 6.0
     }
 
     pub fn mouse_down(&mut self, x: f32, y: f32, ctrl: bool, shift: bool) {
@@ -286,7 +290,7 @@ impl App {
                 self.drag = Drag::Preview;
             }
             Hit::SideRow(_) if crate::tree::press(self, h, x) => self.pressed = Hit::None,
-            Hit::Row(i) if crate::dups::press(self, i, x) => self.pressed = Hit::None,
+            Hit::Row(i) if crate::dups::press(self, i, x) || crate::boxes::press(self, i, x, y) => self.pressed = Hit::None,
             Hit::Row(i) => {
                 if !ctrl && !shift {
                     crate::win::slow_press(self, i, x, y);
@@ -493,6 +497,7 @@ impl App {
             }
             Hit::TabList => crate::tabs::list_menu(self),
             Hit::Header(c) => self.set_sort(c),
+            Hit::CheckAll => crate::boxes::toggle_all(self),
             Hit::Batch(code) => {
                 self.eat_dblclk = true;
                 crate::batch::click(self, code)
@@ -539,12 +544,13 @@ impl App {
 
     pub fn double_click(&mut self, x: f32, y: f32) {
         match self.hit(x, y) {
+            // Quick clicks tick and untick.
+            Hit::Row(i) if crate::dups::press(self, i, x) || crate::boxes::press(self, i, x, y) => {}
+            Hit::CheckAll => crate::boxes::toggle_all(self),
             Hit::Row(i) if self.tab().view == View::Columns && self.tab().entries[i].is_dir => {
                 crate::views::column_right(self, true);
                 self.invalidate();
             }
-            // Quick clicks tick and untick.
-            Hit::Row(i) if crate::dups::press(self, i, x) => {}
             // With Ctrl in a new tab, as Explorer.
             Hit::Row(i) => self.open(i, !self.offscreen && crate::win::mods().0),
             Hit::HeaderEdge(c) => crate::columns::fit(self, c),
@@ -806,6 +812,12 @@ impl App {
                     self.tab_mut().sel.toggle(f);
                     self.invalidate();
                 }
+            }
+            // With check boxes Space ticks what is not selected yet, as in Explorer; of a ticked item
+            // it stays fm's quick look.
+            (VK_SPACE, false, false, false) if crate::boxes::on(self) && self.tab().sel.focus.is_some_and(|f| f < n && !self.tab().sel.is(f)) => {
+                let f = self.tab().sel.focus.unwrap_or_default();
+                crate::boxes::toggle(self, f)
             }
             (VK_SPACE, false, false, false) => crate::quicklook::toggle(self),
             (VK_A, true, false, false) => {
