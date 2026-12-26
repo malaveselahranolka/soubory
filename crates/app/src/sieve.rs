@@ -304,7 +304,7 @@ pub fn open(app: &mut App, col: Col) {
 pub fn close(app: &mut App) -> bool {
     let Some(m) = app.sieve.take() else { return false };
     if matches!(app.focus, Focus::Bar(Hit::Sieve(_))) {
-        app.focus = if m.kb && crate::columns::header_rect(app, m.col).is_some() { Focus::Bar(Hit::Header(m.col)) } else { Focus::Content };
+        app.focus = if m.kb && app.kb && crate::columns::header_rect(app, m.col).is_some() { Focus::Bar(Hit::Header(m.col)) } else { Focus::Content };
     }
     app.invalidate();
     true
@@ -766,6 +766,14 @@ mod tests {
         press(&mut app, VK_END);
         press(&mut app, VK_RETURN);
         assert!(!on(app.tab()) && menu(&app).is_none());
+        // Opened with the keys, closed with the mouse: the keys are the files'.
+        tick(&mut app, Col::Ext, &["log"]);
+        (app.focus, app.kb) = (Focus::Bar(Hit::Header(Col::Ext)), true);
+        press(&mut app, VK_DOWN);
+        let last = rect(&app, rows(&app).len()).unwrap();
+        app.mouse_down(last.cx(), last.cy(), false, false);
+        app.mouse_up(last.cx(), last.cy(), false, false);
+        assert_eq!((on(app.tab()), menu(&app).is_none(), app.focus), (false, true, Focus::Content));
         // A place that has nothing to filter has no arrows.
         app.go(Loc::Computer);
         assert!(!offered(app.tab(), Col::Kind));

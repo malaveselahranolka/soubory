@@ -2318,8 +2318,10 @@ fn paint_now(app: &mut App) {
         Ok(Ok(true)) => {
             if let Some(g) = app.gfx.as_mut() {
                 g.trouble.over();
+                if g.nudge() {
+                    keep_awake(app.hwnd);
+                }
             }
-            keep_awake(app.hwnd);
             startup_probe();
         }
         Ok(Err(e)) => draw_failed(app, &e),

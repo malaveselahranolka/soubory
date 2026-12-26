@@ -124,6 +124,11 @@ impl What {
     fn possible(&self, dir: &Path, allowed: u32) -> u32 {
         possible(&self.files, dir, if self.renamed { allowed & !LINK } else { allowed })
     }
+
+    /// Whether this is one of them.
+    fn itself(&self, p: &Path) -> bool {
+        self.files.iter().any(|f| ops::same(f, p))
+    }
 }
 
 const COPY: u32 = DROPEFFECT_COPY.0;
@@ -195,7 +200,7 @@ fn effect_for(what: &What, dir: &Path, keys: u32, alt: bool, allowed: u32) -> u3
     if want == MOVE && what.files.iter().all(|f| f.parent().is_some_and(|p| ops::same(p, dir))) {
         return 0; // Dropped where it already is.
     }
-    if into_itself(&what.files, dir) && what.files.iter().all(|f| f.parent().is_some()) {
+    if what.itself(dir) || into_itself(&what.files, dir) && what.files.iter().all(|f| f.parent().is_some()) {
         return 0; // Let go on its own row. A shortcut in there is made only for its keys.
     }
     [want, COPY, MOVE, LINK].into_iter().find(|w| can & w != 0).unwrap_or(0)
@@ -725,6 +730,8 @@ fn over(app: &mut App, keys: u32, pt: &POINTL, allowed: u32) -> u32 {
         Want::Bin => allowed & MOVE,
         Want::Path(p) if crate::fsys::busy(p) => 0,
         Want::Path(p) => effect_for(&what, p, keys, alt_down(), allowed),
+        // A shortcut would go where it leads to, a program would start with itself.
+        Want::Item(p) if what.itself(p) => 0,
         Want::Item(_) | Want::Shell(_) => {
             if ST.with(|s| s.borrow().cur.as_ref().is_some_and(|c| c.inner.is_some())) {
                 effect.0
@@ -1221,6 +1228,7 @@ mod tests {
         // A whole drive is never moved, nor copied into itself.
         assert_eq!(e(&what(&[r"Q:\"]), r"R:\b", shift, all), 0);
         assert_eq!(e(&what(&[r"Q:\"]), r"Q:\b", 0, all), LINK);
+        assert_eq!(e(&what(&[r"Q:\"]), r"Q:\", 0, all), 0);
         let mail = What { other: true, ..Default::default() };
         assert_eq!(e(&mail, r"Q:\b", 0, all), COPY);
         assert_eq!(e(&What::default(), r"Q:\b", 0, all), 0);
@@ -1636,6 +1644,40 @@ mod tests {
         let inner = crate::shell::drop_target(HWND::default(), p).filter(|t| unsafe { t.DragEnter(d, MODIFIERKEYS_FLAGS(keys), POINTL::default(), &mut e) }.is_ok());
         let cur = Cur { pane: 0, hit: Hit::Empty, want: Want::Item(p.to_path_buf()), inner, since: Instant::now(), sprung: false };
         drop_here(app, cur, d, &What::of(d), keys, &POINTL::default(), e.0, all)
+    }
+
+    /// A press that slips a little lets go on the row it began on.
+    #[test]
+    fn nothing_takes_itself() {
+        let o = Own::new("self");
+        std::fs::create_dir(o.0.join("kam")).unwrap();
+        o.link(&o.0.join("kam"));
+        std::fs::write(o.0.join("c.zip"), [b"PK\x05\x06".as_slice(), &[0; 18]].concat()).unwrap();
+        let (txt, _) = (o.file("a.txt"), o.file("b.bat"));
+        let mut app = App::new(Loc::Folder(o.0.clone()));
+        app.offscreen = true;
+        (app.w, app.h) = (1100.0, 700.0);
+        app.reload(None);
+        app.relayout();
+        let mut seen = 0;
+        for i in 0..app.tab().entries.len() {
+            let p = app.tab().path_of(i);
+            let r = app.item_rect(i);
+            let mut at = |files: &[PathBuf]| {
+                let d = crate::shell::data_object(HWND::default(), files).unwrap();
+                ST.with(|s| *s.borrow_mut() = State { what: What::of(&d), data: Some(d), ..Default::default() });
+                let e = over(&mut app, MK_LBUTTON.0, &POINTL { x: r.x as i32 + 12, y: r.cy() as i32 }, COPY | MOVE | LINK);
+                (e, matches!(ST.with(|s| s.borrow().cur.as_ref().unwrap().want.clone()), Want::Item(_)))
+            };
+            if !takes_drops(&p) {
+                continue;
+            }
+            seen += 1;
+            assert_eq!([at(&[p.clone()]), at(&[txt.clone(), p.clone()])], [(0, true); 2], "{p:?}");
+            assert!(matches!(at(&[txt.clone()]), (1.., true)), "{p:?}");
+        }
+        assert_eq!(seen, 3);
+        ST.with(|s| *s.borrow_mut() = State::default());
     }
 
     /// A shortcut to a folder takes files as the folder itself does.

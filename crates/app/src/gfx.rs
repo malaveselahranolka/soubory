@@ -679,12 +679,16 @@ impl Gfx {
         }
     }
 
-    /// Keeps the graphics card awake between frames, so that the next one does not wait. False: long enough.
+    /// Keeps the graphics card awake between frames, so that the next one does not wait. False: long enough,
+    /// or this device cannot.
     pub fn nudge(&self) -> bool {
         let Some((c, q)) = self.dev.as_ref().and_then(|d| d.awake.as_ref()) else { return false };
         unsafe {
             c.End(q);
             c.Flush();
+            if !c.GetDevice().is_ok_and(|d| d.GetDeviceRemovedReason().is_ok()) {
+                return false;
+            }
         }
         LAST.get().is_some_and(|t| t.elapsed() < AWAKE)
     }
