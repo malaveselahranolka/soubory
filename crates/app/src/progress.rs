@@ -201,6 +201,12 @@ impl Op {
         self.s.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// As if the engine were at work.
+    #[cfg(test)]
+    pub fn runs(&self) {
+        self.lock().phase = Phase::Running;
+    }
+
     /// The files it was asked to work on.
     pub fn sources(&self) -> Vec<PathBuf> {
         self.lock().plan.sources.clone()
@@ -568,11 +574,16 @@ pub fn uses(root: &Path) -> Option<String> {
 }
 
 /// What fm does with the file right now, as „kopíruje“, when it is what a copy or a move is putting there: it
-/// is not whole yet, and nobody else has it open. By its name alone (a copy that got another one is not known).
+/// is not whole yet, and nobody else has it open. By its name alone (a copy that got another one is not known,
+/// and what only the target has in a folder that is merged is taken for a part of it).
 pub fn writes(p: &Path) -> Option<&'static str> {
     let key = PathBuf::from(crate::shell::ops::key(p));
     all().iter().find_map(|o| {
         let s = o.lock();
+        // Before its turn it has written nothing, and while it asks it stands between two files.
+        if s.phase != Phase::Running || s.waits.is_some() || s.asking || s.plan.sources.iter().any(|p| key.starts_with(crate::shell::ops::key(p))) {
+            return None;
+        }
         let does = match s.plan.kind? {
             Kind::Copy => "kopíruje",
             Kind::Move => "přesouvá",

@@ -441,7 +441,7 @@ pub fn follow(app: &mut App) {
     if !is_open() || OWNER.get() != app.hwnd {
         return;
     }
-    let Some((path, entry, index)) = current_item(app) else { return rowless(app) };
+    let Some((path, entry, index)) = current_item(app).or_else(|| again(app)) else { return rowless(app) };
     let (hidden, edits) = (app.prefs.show_hidden, actions::in_look(app, index.0 - 1));
     let same = with_ql(|ql| {
         ql.view.hidden = hidden;
@@ -475,13 +475,25 @@ pub fn follow(app: &mut App) {
     }
 }
 
+/// The row of its file, wherever the selection is. None for what has no path to be asked about (a phone,
+/// a file in a ZIP): neither is it ever called gone.
+fn row(t: &crate::app::Tab, ql: &Ql) -> Option<usize> {
+    (0..t.entries.len()).find(|&i| t.entries[i].name == ql.entry.name && !ql.entry.id_only() && t.path_of(i) == ql.path)
+}
+
+/// Its file had lost its row, and here it is again: with nothing selected the preview goes on with it.
+fn again(app: &App) -> Option<(PathBuf, Entry, (usize, usize))> {
+    let t = app.tab();
+    let i = with_ql(|ql| row(t, ql).filter(|_| ql.index.0 == 0 && !t.loading)).flatten()?;
+    Some((t.path_of(i), t.entries[i].clone(), (i + 1, t.entries.len())))
+}
+
 /// Nothing is selected. The file stays on show, unless it has lost its row for being gone.
 fn rowless(app: &mut App) {
     let t = app.tab();
     let lost = with_ql(|ql| {
-        let row = |(i, e): (usize, &Entry)| e.name == ql.entry.name && t.path_of(i) == ql.path;
         let ours = turn::writing(&ql.path) || ql.from.is_some() || ql.view.returns();
-        if t.loading || ql.index.0 == 0 || ours || t.entries.iter().enumerate().any(row) {
+        if t.loading || ql.index.0 == 0 || ours || ql.entry.id_only() || row(t, ql).is_some() {
             return None;
         }
         ql.index.0 = 0;
@@ -490,10 +502,12 @@ fn rowless(app: &mut App) {
     });
     // (A filter may hide it, or the list is of another folder by now.)
     let Some(path) = lost.flatten() else { return };
-    let there = path.clone();
-    crate::bg::run(app, move || fsys::hung(&there) || crate::shell::ops::there(&there), move |_, there| {
+    let p = path.clone();
+    // Windows says "not found" also when there is no way to its drive or server; then nothing is known.
+    let gone = move || fsys::Ways::default().blocked(&p).is_none() && std::fs::symlink_metadata(&p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    crate::bg::run(app, gone, move |_, gone| {
         with_ql(|ql| {
-            if !there && ql.path == path && ql.index.0 == 0 {
+            if gone && ql.path == path && ql.index.0 == 0 {
                 ql.view.lost();
                 ql.invalidate();
             }

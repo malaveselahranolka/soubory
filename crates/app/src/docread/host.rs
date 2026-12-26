@@ -451,6 +451,7 @@ mod tests {
     #[test]
     fn an_svg_is_drawn_or_its_source_is_shown() {
         let d = Dir::new("svg");
+        crate::preview::tests::svg_thumbnails(false);
         let svg = |name: &str, inner: &str| {
             let f = d.0.join(name);
             std::fs::write(&f, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10">{inner}</svg>"#)).unwrap();

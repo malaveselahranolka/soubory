@@ -157,6 +157,47 @@ fn a_file_that_is_gone_is_not_shown_any_longer() {
     assert_eq!(state(), ("text".into(), 1));
 }
 
+/// Another program deletes a file and writes it anew: nobody has to select it for the preview to follow.
+#[test]
+fn a_file_that_is_there_again_is_shown_again() {
+    let mut l = Look::new("ql-again");
+    let a = l.put("a.txt", b"obsah");
+    l.put("b.txt", b"jiny");
+    l.on("a.txt");
+    let listed = |l: &mut Look| {
+        l.app.reload(None);
+        l.follow();
+        ql(|q| (q.view.state().to_string(), q.index.0, q.entry.size))
+    };
+    let aside = l.dir.0.with_extension("aside");
+    // The very same file first, then another one.
+    std::fs::rename(&a, &aside).unwrap();
+    let gone = (crate::preview::GONE.to_string(), 0, 5);
+    assert_eq!(listed(&mut l), gone);
+    std::fs::rename(&aside, &a).unwrap();
+    assert_eq!(listed(&mut l), ("text".into(), 1, 5));
+    std::fs::remove_file(&a).unwrap();
+    assert_eq!(listed(&mut l), gone);
+    l.put("a.txt", b"obsah znovu");
+    assert_eq!(listed(&mut l), ("text".into(), 1, 11));
+    assert_eq!(l.app.tab().sel.count(), 0);
+}
+
+/// Without a path on a disk nobody can say that it is gone, nor while there is no way to its drive.
+#[test]
+fn what_cannot_be_asked_about_is_not_called_gone() {
+    let mut l = Look::new("ql-silent");
+    l.put("b.txt", b"jiny");
+    l.app.reload(None);
+    let away = fsys::free_drive(0).join("a.txt");
+    for (path, shell) in [(PathBuf::from("ahoj.txt"), Some(crate::shellns::ShellId([1, 2].into()))), (away, None)] {
+        let entry = Entry { shell, ..test_entry(&path.file_name().unwrap().to_string_lossy()) };
+        ql(|q| (q.path, q.entry, q.index, q.view.content) = (path.clone(), entry, (1, 3), Content::Icon));
+        l.follow();
+        assert_eq!(ql(|q| q.view.state().to_string()), "icon", "{path:?}");
+    }
+}
+
 /// Its row was listed as it is at the end while the copy still had it open: nothing else would read it again.
 #[test]
 fn a_file_that_was_being_copied_is_shown_when_the_copy_is_over() {
@@ -166,6 +207,7 @@ fn a_file_that_was_being_copied_is_shown_when_the_copy_is_over() {
     let a = l.put("a.txt", b"obsah");
     let plan = Plan { kind: Some(crate::shell::ops::Kind::Copy), sources: vec![r"C:\z\a.txt".into()], target: Some(l.dir.0.clone()), ..Default::default() };
     let op = progress::begin(HWND::default(), "kopírování 1 položky".into(), None, plan);
+    op.runs();
     let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&a).unwrap();
     l.on("a.txt");
     assert_eq!(ql(|q| q.view.state().to_string()), "Soubor se právě kopíruje, náhled bude k dispozici potom.");

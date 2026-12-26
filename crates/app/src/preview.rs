@@ -56,6 +56,7 @@ const COLOURED: usize = 1 << 20;
 /// A larger one is not taken for Markdown.
 const MARKDOWN: usize = 512 << 10;
 const HANDLER_KEY: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
+const THUMBNAIL_KEY: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
 /// How long a handler may take to show a file, and then to answer when it is asked.
 const HANDLER_LIMIT: Duration = Duration::from_secs(5);
 const PING_EVERY: u32 = 2000;
@@ -292,16 +293,18 @@ pub fn is_image(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "jfif" | "png" | "gif" | "bmp" | "dib" | "tif" | "tiff" | "ico" | "webp" | "heic" | "heif" | "avif" | "jxr" | "wdp" | "dds")
 }
 
-/// The type's preview handler, from the registry once per type.
-fn handler_for(ext: &str) -> Option<GUID> {
-    thread_local! {
-        static KNOWN: RefCell<HashMap<String, Option<GUID>>> = RefCell::default();
-    }
+thread_local! {
+    static KNOWN: RefCell<HashMap<(String, &'static str), Option<GUID>>> = RefCell::default();
+}
+
+/// What the type has under `key`: its preview handler, or who makes its thumbnails. From the registry
+/// once per type.
+fn handler_for(ext: &str, key: &'static str) -> Option<GUID> {
     KNOWN.with(|k| {
-        *k.borrow_mut().entry(ext.to_string()).or_insert_with(|| unsafe {
+        *k.borrow_mut().entry((ext.to_string(), key)).or_insert_with(|| unsafe {
             let mut buf = [0u16; 64];
             let mut len = buf.len() as u32;
-            let (e, key) = (wide(&format!(".{ext}")), wide(HANDLER_KEY));
+            let (e, key) = (wide(&format!(".{ext}")), wide(key));
             AssocQueryStringW(ASSOCF_INIT_DEFAULTTOSTAR, ASSOCSTR_SHELLEXTENSION, PCWSTR(e.as_ptr()), PCWSTR(key.as_ptr()), Some(PWSTR(buf.as_mut_ptr())), &mut len).ok().ok()?;
             CLSIDFromString(PCWSTR(buf.as_ptr())).ok()
         })
@@ -584,8 +587,9 @@ impl Preview {
         if m.content.failed().is_some() && fsys::hung(&self.path) {
             m = cannot(NO_DRIVE);
         }
-        // Half a file is neither damaged nor in the hands of another program.
-        let written = if let Content::Cannot(_) = m.content { crate::progress::writes(&self.path) } else { None };
+        // Half a file is neither damaged nor in the hands of another program. (Nor does it ask for a password.)
+        let half = matches!(&m.content, Content::Cannot(why) if ![crate::docread::LOCKED, crate::listing::NAMES].contains(&why.as_str()));
+        let written = if half { crate::progress::writes(&self.path) } else { None };
         if let Some(does) = written {
             m = cannot(format!("{COPIED}{does}, náhled bude k dispozici potom."));
         }
@@ -640,6 +644,8 @@ impl Preview {
                 first.and_then(Step::made).unwrap_or(Content::Loading.into())
             }
             Way::Handler => self.ask_handler(&job, offscreen).into(),
+            // Its thumbnail says more than its source.
+            Way::Text if job.entry.ext().eq_ignore_ascii_case("svg") && handler_for("svg", THUMBNAIL_KEY).is_some() => Content::Icon.into(),
             // Offscreen renders show the final state.
             _ if offscreen => read(&job),
             _ => {
@@ -655,7 +661,7 @@ impl Preview {
             return Content::Stuck;
         }
         // A foreign window cannot be part of a PNG.
-        let Some(clsid) = handler_for(&ext).filter(|_| !offscreen) else { return Content::Icon };
+        let Some(clsid) = handler_for(&ext, HANDLER_KEY).filter(|_| !offscreen) else { return Content::Icon };
         let composed = self.composed;
         let h = self.host.get_or_insert_with(|| Host::new(composed));
         let stop = Arc::new(AtomicBool::new(false));
@@ -2071,8 +2077,26 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// Neither a folder nor a file behind a link to a server is read for being selected. And the
-    /// size of a link says nothing of the file.
+    /// `makes`: whether this computer has a program for thumbnails of SVG files.
+    pub(crate) fn svg_thumbnails(makes: bool) {
+        KNOWN.with(|k| k.borrow_mut().insert(("svg".into(), THUMBNAIL_KEY), makes.then_some(GUID::zeroed())));
+    }
+
+    /// Where the shell has a picture of it, the source is not shown in its place.
+    #[test]
+    fn an_svg_with_a_thumbnail_does_not_show_its_source() {
+        assert!(handler_for("jpg", THUMBNAIL_KEY).is_some() && handler_for("qqz", THUMBNAIL_KEY).is_none());
+        let d = crate::swap::tests::Dir::new("svg-thumb");
+        let f = d.file("a.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"><text>a</text></svg>");
+        let shown = |makes| {
+            svg_thumbnails(makes);
+            let mut p = quick("", 0);
+            p.show(&f, &entry("a.svg", 60));
+            p.state().to_string()
+        };
+        assert_eq!([shown(false), shown(true)], ["text", "icon"]);
+    }
+
     /// Half of a file that fm copies is locked by fm, or looks damaged: neither is said of it.
     #[test]
     fn a_file_that_is_being_copied_says_so() {
@@ -2088,15 +2112,20 @@ pub(crate) mod tests {
         let used = Some("Soubor nelze přečíst: používá ho jiný program.".to_string());
         assert_eq!(says(r"C:\do\film.mp4", locked()), used);
         let op = progress::begin(HWND::default(), "kopírování 2 položek".into(), None, plan);
+        op.runs();
         let copied = Some("Soubor se právě kopíruje, náhled bude k dispozici potom.".to_string());
         for (path, want) in [(r"c:\DO\Film.mp4", &copied), (r"C:\do\složka\uvnitř\a.pdf", &copied), (r"C:\do\jiný.mp4", &used), (r"C:\z\film.mp4", &used), (r"C:\dole\film.mp4", &used)] {
             assert_eq!(&says(path, locked()), want, "{path}");
         }
         assert_eq!(says(r"C:\do\film.mp4", cannot(BAD_PICTURE)), copied);
+        // Half a file does not ask for a password: this one is another program's or whole.
+        assert_eq!(says(r"C:\do\film.mp4", cannot(crate::docread::LOCKED)).unwrap(), crate::docread::LOCKED);
         progress::end(&op);
         assert_eq!(says(r"C:\do\film.mp4", locked()), used);
     }
 
+    /// Neither a folder nor a file behind a link to a server is read for being selected. And the
+    /// size of a link says nothing of the file.
     #[test]
     fn a_link_is_not_the_file_it_leads_to() {
         use crate::links::{SERVER, tests::{Dir, NOWHERE, junction}};
