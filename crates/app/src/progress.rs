@@ -566,6 +566,24 @@ pub fn uses(root: &Path) -> Option<String> {
     })
 }
 
+/// What fm does with the file right now, as „kopíruje“, when it is what a copy or a move is putting there: it
+/// is not whole yet, and nobody else has it open. By its name alone (a copy that got another one is not known).
+pub fn writes(p: &Path) -> Option<&'static str> {
+    let key = PathBuf::from(crate::shell::ops::key(p));
+    all().iter().find_map(|o| {
+        let s = o.lock();
+        let does = match s.plan.kind? {
+            Kind::Copy => "kopíruje",
+            Kind::Move => "přesouvá",
+            _ => return None,
+        };
+        let rest = key.strip_prefix(crate::shell::ops::key(s.plan.target.as_ref()?)).ok()?;
+        // (Below a folder that is copied as well, and in one of two that were compared.)
+        let mut names = s.plan.sources.iter().filter_map(|p| Some(crate::shell::ops::key(Path::new(p.file_name()?))));
+        names.any(|n| rest.iter().any(|c| c == &*n)).then_some(does)
+    })
+}
+
 /// The computer shuts down all the same: whatever runs is cancelled, which takes the halves of files
 /// away with it.
 pub fn cancel_all() -> Instant {

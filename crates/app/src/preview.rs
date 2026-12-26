@@ -576,13 +576,18 @@ impl Preview {
         if m.content.failed().is_some() && fsys::hung(&self.path) {
             m = cannot(NO_DRIVE);
         }
+        // Half a file is neither damaged nor in the hands of another program.
+        let written = if let Content::Cannot(_) = m.content { crate::progress::writes(&self.path) } else { None };
+        if let Some(does) = written {
+            m = cannot(format!("Soubor se právě {does}, náhled bude k dispozici potom."));
+        }
         if !m.note.is_empty() {
             self.note = m.note;
         }
         (self.bmp, self.rereads) = (None, false);
         let failed = m.content.failed();
         if let Some(n) = failed {
-            let last = matches!(&m.content, Content::Cannot(why) if [BUSY, GONE, NO_DRIVE, crate::links::SERVER].contains(&why.as_str()));
+            let last = written.is_some() || matches!(&m.content, Content::Cannot(why) if [BUSY, GONE, NO_DRIVE, crate::links::SERVER].contains(&why.as_str()));
             if last {
                 self.left.clear();
             }
@@ -2041,6 +2046,30 @@ pub(crate) mod tests {
 
     /// Neither a folder nor a file behind a link to a server is read for being selected. And the
     /// size of a link says nothing of the file.
+    /// Half of a file that fm copies is locked by fm, or looks damaged: neither is said of it.
+    #[test]
+    fn a_file_that_is_being_copied_says_so() {
+        use crate::progress::{self, Plan};
+        let plan = Plan { kind: Some(crate::shell::ops::Kind::Copy), sources: vec![r"C:\z\film.mp4".into(), r"C:\z\Složka".into()], target: Some(r"C:\do".into()), ..Default::default() };
+        let locked = || unread(&std::io::Error::from_raw_os_error(32));
+        let says = |path: &str, m: Made| {
+            let mut p = quick(path, 9);
+            p.left = vec![Way::Handler];
+            p.made(m);
+            p.why().map(str::to_string)
+        };
+        let used = Some("Soubor nelze přečíst: používá ho jiný program.".to_string());
+        assert_eq!(says(r"C:\do\film.mp4", locked()), used);
+        let op = progress::begin(HWND::default(), "kopírování 2 položek".into(), None, plan);
+        let copied = Some("Soubor se právě kopíruje, náhled bude k dispozici potom.".to_string());
+        for (path, want) in [(r"c:\DO\Film.mp4", &copied), (r"C:\do\složka\uvnitř\a.pdf", &copied), (r"C:\do\jiný.mp4", &used), (r"C:\z\film.mp4", &used), (r"C:\dole\film.mp4", &used)] {
+            assert_eq!(&says(path, locked()), want, "{path}");
+        }
+        assert_eq!(says(r"C:\do\film.mp4", cannot(BAD_PICTURE)), copied);
+        progress::end(&op);
+        assert_eq!(says(r"C:\do\film.mp4", locked()), used);
+    }
+
     #[test]
     fn a_link_is_not_the_file_it_leads_to() {
         use crate::links::{SERVER, tests::{Dir, NOWHERE, junction}};
