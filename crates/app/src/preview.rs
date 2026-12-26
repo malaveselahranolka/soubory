@@ -131,6 +131,8 @@ pub enum What {
     Back(HashMap<String, bool>),
     /// It has turned these pictures.
     Changed(HashSet<PathBuf>),
+    /// A copy or a move is over.
+    Over,
     /// „Prostý text“ was switched.
     Plain,
     /// The user has set how loud it plays.
@@ -678,7 +680,7 @@ impl Preview {
             What::Made(m) => return self.made(m),
             What::Page(a) => self.pages.as_mut().map(|p| p.accept(a)),
             What::Player(e) => self.player.as_mut().map(|p| p.accept(e)),
-            What::Gone(_) | What::Back(_) | What::Changed(_) | What::Plain | What::Loudness => None,
+            What::Gone(_) | What::Back(_) | What::Changed(_) | What::Over | What::Plain | What::Loudness => None,
         };
         if matches!(step, Some(Step::Last(_))) {
             self.left.clear();
@@ -1372,7 +1374,7 @@ pub fn changed(paths: &HashSet<&Path>) {
 
 /// A copy or a move is over: what waited for it is whole now.
 pub fn written() {
-    each(|p| p.why().is_some_and(|w| w.starts_with(COPIED)) && p.anew());
+    send(Arrived { id: 0, generation: 0, what: What::Over });
 }
 
 fn read(j: &Job) -> Made {
@@ -1459,6 +1461,7 @@ pub fn arrived(l: LPARAM) {
     let a = *unsafe { Box::from_raw(l.0 as *mut Arrived) };
     match &a.what {
         What::Gone(_) | What::Back(_) | What::Changed(_) => return each(|p| p.hears(&a.what)),
+        What::Over => return each(|p| p.why().is_some_and(|w| w.starts_with(COPIED)) && p.anew()),
         What::Plain => return each(Preview::reread),
         What::Loudness => return crate::player::save_loudness(),
         _ => {}

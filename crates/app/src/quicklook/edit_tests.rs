@@ -171,6 +171,7 @@ fn a_file_that_was_being_copied_is_shown_when_the_copy_is_over() {
     assert_eq!(ql(|q| q.view.state().to_string()), "Soubor se právě kopíruje, náhled bude k dispozici potom.");
     drop(held);
     progress::end(&op);
+    crate::preview::tests::deliver();
     assert_eq!(ql(|q| q.view.state().to_string()), "text");
 }
 
