@@ -272,7 +272,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             let e = app.tab().entries.get(i)?;
             let whole = match app.tab().view {
                 View::List => {
-                    let marks = crate::cloudstate::width(&app.tab().path_of(i), e);
+                    let marks = crate::cloudstate::width(crate::cloudstate::of(&app.tab().path_of(i), e));
                     cut(app, e.shown(app.prefs.show_ext), Font::Body, crate::paint::name_col_width(app) - 36.0 - marks)
                 }
                 // Two lines; a word may leave some of the first one empty.

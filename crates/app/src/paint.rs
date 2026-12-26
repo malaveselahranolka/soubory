@@ -1219,17 +1219,6 @@ fn group_header(app: &App, c: &mut Canvas, t: &Theme, r: Rect, g: usize, gr: &cr
     c.hline(text.x, text.r(), r.b() - 1.0, t.edge);
 }
 
-pub fn cloud_glyph(e: &fsys::Entry) -> Option<crate::phosphor::Ico> {
-    use fm_fs::attrs::*;
-    if e.attrs & PINNED != 0 {
-        Some(g::PINNED)
-    } else if is_cloud_placeholder(e.attrs) {
-        Some(g::CLOUD)
-    } else {
-        None
-    }
-}
-
 pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
     let tab = app.tab();
     let (glyph, title, hint) = match (&tab.error, &tab.loc) {

@@ -122,15 +122,19 @@ fn plain(attrs: u32) -> Cloud {
 
 /// What is known of `e` at `p` now; Windows is asked with what else is on screen.
 pub fn of(p: &Path, e: &Entry) -> Cloud {
+    if KNOWN.with_borrow(|k| k.get(p).is_none_or(|k| k.0 != ROUND.get())) && e.shell.is_none() && in_cloud(p) {
+        WANTED.with_borrow_mut(|w| w.push(p.to_path_buf()));
+    }
+    known(p, e)
+}
+
+/// The same without asking.
+pub fn known(p: &Path, e: &Entry) -> Cloud {
     #[cfg(debug_assertions)]
     if let Some(c) = fake(&e.name) {
         return c;
     }
-    let known = KNOWN.with_borrow(|k| k.get(p).copied());
-    if known.is_none_or(|k| k.0 != ROUND.get()) && e.shell.is_none() && in_cloud(p) {
-        WANTED.with_borrow_mut(|w| w.push(p.to_path_buf()));
-    }
-    match known {
+    match KNOWN.with_borrow(|k| k.get(p).copied()) {
         // Pinned or freed since it was asked about: the listing is newer.
         Some((_, c)) if !matches!(c.state, None | Some(Online | Local | Always)) => c,
         Some((_, c)) => Cloud { state: plain(e.attrs).state.or(c.state.filter(|s| *s == Local)), ..c },
@@ -153,6 +157,15 @@ pub fn stale() {
     ROUND.set(ROUND.get() + 1);
 }
 
+fn on_its_way(c: Cloud) -> bool {
+    matches!(c.state, Some(Waits | Syncs))
+}
+
+/// What is on its way is asked about again when it is next painted, and nothing else.
+fn again() {
+    KNOWN.with_borrow_mut(|k| k.values_mut().filter(|v| on_its_way(v.1)).for_each(|v| v.0 = 0));
+}
+
 /// Asks about what was just painted.
 pub fn ask(app: &mut App) {
     let mut list = WANTED.take();
@@ -170,7 +183,9 @@ pub fn ask(app: &mut App) {
     let free = Free(&BUSY);
     crate::bg::run(app, move || read_all(list), move |app, got| {
         drop(free);
-        let moves = got.iter().any(|(_, c)| matches!(c.state, Some(Waits | Syncs)));
+        let moves = got.iter().any(|g| on_its_way(g.1));
+        // Waiting may take days: a client that is paused or full.
+        let wait = Duration::from_secs(if got.iter().any(|g| g.1.state == Some(Syncs)) { 2 } else { 10 });
         KNOWN.with_borrow_mut(|k| {
             if k.len() > 20_000 {
                 k.clear();
@@ -180,9 +195,9 @@ pub fn ask(app: &mut App) {
         if moves && !AGAIN.replace(true) {
             // No client tells when it is done.
             let free = Free(&AGAIN);
-            crate::bg::run(app, || std::thread::sleep(Duration::from_secs(2)), move |app, ()| {
+            crate::bg::run(app, move || std::thread::sleep(wait), move |app, ()| {
                 drop(free);
-                stale();
+                again();
                 app.invalidate();
             });
         }
@@ -331,8 +346,7 @@ fn glyph(c: &mut Canvas, t: &Theme, r: Rect, s: State, px: f32, ink: Color, on: 
 }
 
 /// The room `marks` take beside a name.
-pub fn width(p: &Path, e: &Entry) -> f32 {
-    let c = of(p, e);
+pub fn width(c: Cloud) -> f32 {
     match c.state.is_some() as u8 + c.shared as u8 {
         0 => 0.0,
         n => n as f32 * 18.0 + 4.0,
@@ -386,6 +400,15 @@ mod tests {
         assert_eq!(of(p, &e(ARCHIVE)).state, None, "downloaded since");
         says(Some(Error));
         assert_eq!(of(p, &e(OFFLINE)).state, Some(Error));
+    }
+
+    /// A client that is paused has files waiting for days: only those are asked about again and again.
+    #[test]
+    fn only_what_is_on_its_way_is_asked_about_again() {
+        let all = [Local, Waits, Error, Syncs, Online].map(|s| (PathBuf::from(format!("{s:?}")), s));
+        KNOWN.with_borrow_mut(|k| k.extend(all.iter().map(|(p, s)| (p.clone(), (ROUND.get(), Cloud { state: Some(*s), shared: false })))));
+        again();
+        assert_eq!(all.map(|(p, _)| KNOWN.with_borrow(|k| k[&p].0 == ROUND.get())), [true, false, true, false, true]);
     }
 
     #[test]
