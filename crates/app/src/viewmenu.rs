@@ -187,3 +187,28 @@ pub fn command(app: &mut App, cmd: u32) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::groups::GroupKey;
+
+    #[test]
+    fn a_shown_column_sorts_and_groups_from_the_menus() {
+        let mut app = App::new(Loc::Folder(r"Q:\sloupce".into()));
+        app.offscreen = true;
+        app.tab_mut().view = View::List;
+        assert!(groups_shown(&app).is_empty() && sorts_shown(&app).is_empty(), "the usual columns have their places");
+        let author = columns::from_id("System.Author").unwrap();
+        for c in [SortKey::Ext, author] {
+            columns::toggle(&mut app, c);
+        }
+        assert!(groups_shown(&app) == [SortKey::Ext, author] && sorts_shown(&app) == [author]);
+        command(&mut app, C_GROUP_SHOWN + 1);
+        command(&mut app, C_SORT_SHOWN);
+        assert_eq!((app.tab().group, app.tab().sort), (GroupKey::By(author), author));
+        // The menu still says what the list is grouped by when the column is gone.
+        columns::toggle(&mut app, author);
+        assert_eq!(groups_shown(&app), [SortKey::Ext, author]);
+    }
+}

@@ -303,7 +303,8 @@ pub fn text(p: &Path, e: &Entry) -> String {
 
 /// Nothing was asked about it yet: a list sorted by it is not complete.
 pub fn missing(p: &Path, e: &Entry) -> bool {
-    e.shell.is_none() && in_cloud(p) && !map().contains_key(p)
+    // (`ask` leaves those on a server out.)
+    e.shell.is_none() && in_cloud(p) && !map().contains_key(p) && !crate::links::remote(p)
 }
 
 /// These too, though not on screen.

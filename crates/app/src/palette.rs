@@ -221,6 +221,10 @@ pub fn open(app: &mut App) {
         return;
     }
     let all = items(app);
+    show(app, all);
+}
+
+fn show(app: &mut App, all: Vec<Item>) {
     let shown = (0..all.len()).collect();
     app.palette = Some(Palette { all, shown, sel: 0, top: 0 });
     crate::win::palette_field(app, true);
@@ -229,12 +233,11 @@ pub fn open(app: &mut App) {
 
 /// Další… in the header's menu: every column there is, with a tick at those shown.
 pub fn columns(app: &mut App) {
-    open(app);
-    let all = crate::columns::every(app).into_iter().map(|(label, keys, c)| Item { label, keys, act: Act::Column(c) }).collect();
-    if let Some(p) = app.palette.as_mut() {
-        p.all = all;
-        filter(app, "");
+    if app.sheet_open() {
+        return;
     }
+    let all: Vec<Item> = crate::columns::every(app).into_iter().map(|(label, keys, c)| Item { label, keys, act: Act::Column(c) }).collect();
+    show(app, all);
 }
 
 /// It lists the columns.
