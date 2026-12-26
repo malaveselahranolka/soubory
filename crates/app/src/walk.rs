@@ -5,7 +5,7 @@ use crate::contents::{Look, Reader};
 use crate::fsys::{self, Entry};
 use fm_index::{CancelToken, Query};
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Hits kept; past this nobody scrolls, and the search says that it stopped.
@@ -34,18 +34,21 @@ pub fn is_link(dir: &Path, e: &Entry) -> bool {
     e.attrs & fm_fs::attrs::REPARSE_POINT != 0 && std::fs::symlink_metadata(dir.join(&e.name)).map_or(true, |m| m.file_type().is_symlink())
 }
 
-/// Walks `root`. `send` gets the new hits with the progress and returns false when nobody waits
+/// Walks `roots`. `send` gets the new hits with the progress and returns false when nobody waits
 /// for them any more.
-pub fn run(root: &Path, q: &Query, hidden: bool, token: &CancelToken, mut send: impl FnMut(Vec<Entry>, &Progress) -> bool) {
+pub fn run(roots: &[PathBuf], q: &Query, hidden: bool, token: &CancelToken, mut send: impl FnMut(Vec<Entry>, &Progress) -> bool) {
     let mut reader = Reader::new(q.content(), token);
     let mut p = Progress::default();
     let (mut found, mut kept) = (Vec::new(), 0);
     let start = Instant::now();
     let mut sent = start;
-    let mut queue = VecDeque::from([root.to_path_buf()]);
+    let mut queue = VecDeque::from(roots.to_vec());
     'walk: while let Some(dir) = queue.pop_front() {
-        let part = dir.strip_prefix(root).ok().and_then(|r| r.components().next());
-        p.at = part.map_or_else(|| fsys::display_name(root), |c| c.as_os_str().to_string_lossy().into_owned());
+        // (Of more than one nobody says where it is.)
+        if let [root] = roots {
+            let part = dir.strip_prefix(root).ok().and_then(|r| r.components().next());
+            p.at = part.map_or_else(|| fsys::display_name(root), |c| c.as_os_str().to_string_lossy().into_owned());
+        }
         let hold = crate::preview::reading([&*dir]);
         let entries = fsys::list_dir(&dir, hidden);
         drop(hold);
@@ -129,7 +132,7 @@ mod tests {
 
     fn walk(root: &Path, q: &str) -> (Vec<String>, Progress) {
         let (mut names, mut last) = (Vec::new(), Progress::default());
-        run(root, &parse_query(q), false, &CancelToken::new(), |v, p| {
+        run(&[root.to_path_buf()], &parse_query(q), false, &CancelToken::new(), |v, p| {
             names.extend(v.iter().map(|e| e.full.as_ref().unwrap().strip_prefix(root).unwrap().to_string_lossy().into_owned()));
             last = p.clone();
             true
@@ -176,7 +179,7 @@ mod tests {
         t.file("x1", b"");
         let token = CancelToken::new();
         token.cancel();
-        run(&t.0, &parse_query("x"), false, &token, |_, _| panic!("reported"));
+        run(std::slice::from_ref(&t.0), &parse_query("x"), false, &token, |_, _| panic!("reported"));
     }
 
     #[test]

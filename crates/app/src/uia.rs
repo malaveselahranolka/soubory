@@ -319,8 +319,9 @@ fn group_end(app: &App, g: usize) -> Option<Kind> {
 fn pill(app: &App, k: usize) -> Option<(String, Option<bool>, bool)> {
     use crate::search::Pill;
     match crate::placebar::above(app)? {
-        Above::Search => crate::search::pills(app).into_iter().nth(k).map(|(p, name, on)| match p {
+        Above::Search => crate::search::pills(app).into_iter().nth(k).filter(|p| p.0 != Pill::Rest || k < app.scope_rects.borrow().len()).map(|(p, name, on)| match p {
             Pill::Filter => (name, None, true),
+            Pill::Rest => (crate::search::elsewhere::left_out(app.tab()).filter(|_| name == crate::search::elsewhere::READ).map_or(name.clone(), |s| format!("{name}. {s}")), None, true),
             _ => (format!("Hledat: {name}"), Some(on), true),
         }),
         Above::Place => crate::placebar::labels(app).get(k).map(|b| (b.0.to_string(), None, b.1)),

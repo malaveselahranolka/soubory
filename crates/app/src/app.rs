@@ -956,6 +956,7 @@ impl App {
             self.tab().entries.iter().filter_map(|e| e.full.as_ref()).for_each(|p| fsys::retry(p));
         }
         crate::usage::ask_again(self);
+        crate::search::elsewhere::ask_again(self.tab_mut());
         crate::compare::again(self);
         crate::dups::ask_again(self);
         fsys::recheck_names();

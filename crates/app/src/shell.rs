@@ -110,6 +110,8 @@ const C_USAGE_BUTTON: u32 = OWN + 169;
 pub(crate) const C_DUPS: u32 = OWN + 190;
 const C_DUPS_MARK: u32 = OWN + 191;
 const C_DUPS_UNMARK: u32 = OWN + 192;
+/// The search's button for what the index does not have, where its bar has no room for it.
+const C_ELSEWHERE: u32 = OWN + 193;
 pub(crate) const C_FULL: u32 = OWN + 105;
 pub(crate) const C_UNDO: u32 = OWN + 106;
 pub(crate) const C_REDO: u32 = OWN + 107;

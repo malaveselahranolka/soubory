@@ -23,7 +23,7 @@ use crate::query::{CancelToken, Order, SearchOptions, SortEntry, parse_query, ra
 use crate::usage::{Asking, Counting, Usage};
 use crate::win::walker::{
     DirSource, WalkBatch, WalkFolderRef, WalkFoldersReport, WalkOptions, Win32DirSource,
-    drop_skipped_contents, merge_index_with_report, walk_with_source_streaming,
+    drop_skipped_contents, merge_index_with_report, skipped_folders, walk_with_source_streaming,
 };
 use crate::win::watcher::{
     DeniedFilter, NotifyRecord, PrefetchedBatch, VolumeWatcher, WatcherConfig, Win32WatcherFs,
@@ -689,6 +689,28 @@ impl Service {
     pub fn covers(&self, path: &str) -> bool {
         self.volume_of(path)
             .is_some_and(|(vol, rel)| !read_or_recover(&vol.denied).matches_rel_dir(rel))
+    }
+
+    /// What a search of everything does not see: the volumes without a whole index (the first walk is not
+    /// over or failed, or the volume was let go, [`Service::release`]), and the folders of the others whose
+    /// contents stay out (`node_modules`), hidden ones only with `hidden`.
+    #[must_use]
+    pub fn lacks(&self, hidden: bool) -> (Vec<String>, Vec<String>) {
+        let (mut roots, mut folders) = (Vec::new(), Vec::new());
+        for vol in &self.volumes {
+            let (paused, failed) = {
+                let st = lock_or_recover(&vol.rewalk_coord.0);
+                (st.paused, st.failed_streak > 0)
+            };
+            let guard = read_or_recover(&vol.index);
+            // Of a root that could not be listed the index has the root alone.
+            if paused || vol.partial.load(Ordering::Acquire) || guard.len() < 1 + usize::from(failed) {
+                roots.push(vol.root.clone());
+            } else {
+                folders.extend(skipped_folders(&guard, &vol.root, hidden));
+            }
+        }
+        (roots, folders)
     }
 
     /// The volume `path` lies on, and the path below its root.

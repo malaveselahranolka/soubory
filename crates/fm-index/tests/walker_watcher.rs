@@ -2566,3 +2566,37 @@ fn walk_lists_skipped_folders_but_never_enters_them_and_a_merge_drops_old_conten
     assert!(!has(&live, r"M:\proj\node_modules\react.js"));
     assert!(has(&live, r"M:\Users\a\Temp\mine.txt"));
 }
+
+/// Whoever searches everything is told where the index has nothing.
+#[test]
+fn a_service_says_what_it_lacks() {
+    // (The folder for tests lies in AppData itself: only what is below the root counts.)
+    let t = TempTree::new("lacks");
+    for d in ["disk/web/node_modules/m", "disk/Temp", "disk/tajne/node_modules", "disk/AppData/Local/Temp/x", "snap"] {
+        fs::create_dir_all(t.path.join(d)).unwrap();
+    }
+    set_hidden(&t.path.join("disk/tajne"));
+    let disk = t.path.join("disk");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Mutex::new(tx);
+    let missing = t.path.join("neni").to_string_lossy().into_owned();
+    let roots = vec![disk.to_string_lossy().into_owned(), missing.clone()];
+    let svc = Service::start(roots.clone(), t.path.join("snap"), Box::new(move |e| if let Event::Ready { root, .. } = e { _ = tx.lock().unwrap().send(root) }));
+    let mut ready = HashSet::new();
+    while ready.len() < 2 {
+        ready.insert(rx.recv_timeout(LONG).expect("both walks end"));
+    }
+    let lacks = |hidden| {
+        let (r, mut f) = svc.lacks(hidden);
+        f.sort();
+        (r, f.iter().map(|p| Path::new(p).strip_prefix(&disk).unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>())
+    };
+    let open = [r"AppData\Local\Temp".to_string(), r"web\node_modules".into()];
+    assert_eq!(lacks(false), (vec![missing.clone()], open.to_vec()));
+    assert_eq!(lacks(true).1, [&open[0], r"tajne\node_modules", &open[1]]);
+    // Let go of: nothing there is kept up to date.
+    let letter = disk.to_string_lossy().chars().next().unwrap();
+    assert!(svc.release(letter, LONG));
+    assert_eq!(lacks(false), (roots, Vec::new()));
+    svc.stop();
+}

@@ -855,6 +855,9 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
             let saved = app.prefs.saved.iter().any(|(t, s)| t == text.trim() && s == scope);
             append(m, C_SAVE_SEARCH, "Uložit hledání", saved, app.pick.is_none() && !text.trim().is_empty() && !saved);
         }
+        if let Some(b) = crate::search::elsewhere::folded(app) {
+            append(m, C_ELSEWHERE, b, false, true);
+        }
         if let Some(b) = crate::usage::folded(app) {
             append(m, C_USAGE_BUTTON, b, false, true);
         }
@@ -926,6 +929,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_TERMINAL => open_terminal(app),
         C_EXPLORER => crate::win::open_in_explorer(app),
         C_USAGE => crate::usage::toggle(app),
+        C_ELSEWHERE => crate::search::elsewhere::press(app),
         C_USAGE_BUTTON => crate::usage::press_button(app),
         C_DUPS => crate::dups::toggle(app),
         C_DUPS_MARK => crate::dups::mark(app, true),

@@ -485,6 +485,7 @@ fn scope_pills(app: &App, c: &Canvas) -> Vec<(Rect, String, bool)> {
     let mut x = bar.x + 16.0 + 52.0;
     crate::search::pills(app)
         .into_iter()
+        .filter(|p| p.0 != crate::search::Pill::Rest)
         .map(|(pill, label, on)| {
             let menu = if pill == crate::search::Pill::Filter { 14.0 } else { 0.0 };
             x += menu;
@@ -531,7 +532,14 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     }
     c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
     let pills = scope_pills(app, c);
-    *app.scope_rects.borrow_mut() = pills.iter().map(|p| p.0).collect();
+    let left = pills.last().map_or(bar.x, |p| p.0.r()) + 12.0;
+    // The button for what the index does not have, where there is room for it; else the ⋯ menu has it.
+    let button = crate::search::elsewhere::button(app.tab()).map(|b| (bar.right(c.measure(b, Font::Small) + 40.0).cut_right(16.0), b)).filter(|b| b.0.x >= left);
+    let end = button.map_or(bar.r() - 16.0, |b| b.0.x - 12.0);
+    *app.scope_rects.borrow_mut() = pills.iter().map(|p| p.0).chain(button.map(|b| Rect::new(b.0.x, bar.cy() - 12.0, b.0.w, 24.0))).collect();
+    if let Some((r, b)) = button {
+        crate::placebar::draw_button(app, c, t, Hit::Scope(pills.len()), Rect::new(r.x, bar.cy() - 12.0, r.w, 24.0), b, true);
+    }
     for (k, (r, label, on)) in pills.iter().enumerate() {
         let ink = pill(app, c, t, k, *r, *on);
         if k + 1 == pills.len() {
@@ -541,9 +549,8 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
             c.text(label, r.inset(10.0, 0.0), Font::Small, ink, Align::Center);
         }
     }
-    let left = pills.last().map_or(bar.x, |p| p.0.r()) + 12.0;
-    if let Some(s) = crate::search::status(app).filter(|_| bar.r() - 16.0 - left > 60.0) {
-        c.text(&s, Rect::new(left, bar.y, bar.r() - 16.0 - left, bar.h), Font::Caption, t.ink3, Align::End);
+    if let Some(s) = crate::search::status(app).filter(|_| end - left > 60.0) {
+        c.text(&s, Rect::new(left, bar.y, end - left, bar.h), Font::Caption, t.ink3, Align::End);
     }
     c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
 }
@@ -1244,7 +1251,7 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
         (None, Loc::Search { text, .. }) if text.is_empty() => (
             g::SEARCH,
             "Začněte psát".into(),
-            "Hledá se v názvech všech souborů na discích.".into(),
+            "Hledá se v názvech souborů na discích. Co chybí, řekne lišta nad seznamem.".into(),
         ),
         (None, _) if !tab.loading && crate::search::on(tab) && crate::search::problem(tab).is_some() => {
             let (title, hint) = crate::search::problem(tab).unwrap_or_default();
@@ -1259,6 +1266,11 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             g::SEARCH,
             "Prohledávám…".into(),
             "Co se najde, ukáže se hned.".into(),
+        ),
+        (None, Loc::Search { .. }) if crate::search::elsewhere::hint(app).is_some() => (
+            g::SEARCH,
+            "Zatím nic nenalezeno".into(),
+            crate::search::elsewhere::hint(app).unwrap_or_default(),
         ),
         (None, Loc::Search { scope: None, .. }) if crate::search::indexing().is_some() => (
             g::SEARCH,
@@ -1339,6 +1351,10 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
         t.ink2,
         Align::Center,
     );
+    // What was not searched may take a few lines.
+    if hint.contains('\n') {
+        return c.text_wrapped(&hint, Rect::new(mid.x, mid.y + 73.0, mid.w, 80.0), Font::Small, t.ink3, Align::Center);
+    }
     c.text(
         &hint,
         Rect::new(mid.x, mid.y + 72.0, mid.w, 20.0),
@@ -1908,7 +1924,7 @@ pub fn status_text(app: &App, k: usize) -> String {
     } else {
         match tab.loc {
             Loc::Usage { .. } if tab.find.filter.is_empty() => crate::usage::status_line(tab),
-            _ => crate::search::cut(tab).map_or_else(|| items(n), |s| format!("{s} položek")),
+            _ => crate::search::cut(tab).map_or_else(|| items(n), |s| format!("{s} položek")) + if k == app.cur && crate::search::elsewhere::folded(app) == Some(crate::search::elsewhere::READ) { ", ne odevšad" } else { "" },
         }
     };
     match tab.loc.folder().and_then(crate::facts::free_in) {

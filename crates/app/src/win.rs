@@ -1088,6 +1088,8 @@ pub fn check_drives() {
 
 fn drives_changed() {
     crate::fsys::drives_changed();
+    // What a search leaves out is another list now.
+    crate::search::rerun_soon();
     follow_drives(crate::fsys::gone);
     crate::removal::sync();
 }

@@ -17,7 +17,7 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
 
-use crate::arena::{EntryId, Index, Meta, NONE};
+use crate::arena::{EntryId, FLAG_EFFECTIVE_HIDDEN, Index, Meta, NONE};
 use crate::win::{
     DirOpen, decode_utf16_le_into, is_cloud_reparse_tag, join_child_path, lock_or_recover,
     normalize_display_path, open_dir_checked, query_dir_info_by_handle, wait_or_recover,
@@ -102,6 +102,23 @@ pub(crate) fn drop_skipped_contents(idx: &mut Index) -> bool {
         idx.compact();
     }
     any
+}
+
+/// The folders below `root` that `idx` holds without their contents because of [`SKIPPED_DIRS`], as full
+/// paths. Hidden ones and those in a hidden folder only with `hidden`; never a link.
+pub(crate) fn skipped_folders(idx: &Index, root: &str, hidden: bool) -> Vec<String> {
+    let folder = |id: EntryId| {
+        let attrs = idx.attrs[id as usize];
+        attrs & DIRECTORY != 0
+            && attrs & REPARSE_POINT == 0
+            && (hidden || idx.flags[id as usize] & FLAG_EFFECTIVE_HIDDEN == 0)
+    };
+    idx.iter_ids()
+        .filter(|&id| folder(id) && is_skipped_name(idx.display_str_unchecked(id), true))
+        .map(|id| idx.path(id))
+        // "Temp" counts only inside AppData.
+        .filter(|p| p.get(root.len()..).is_some_and(|rel| under_skipped_dir(rel.trim_start_matches('\\'))))
+        .collect()
 }
 
 /// Default 64 KiB enumeration buffer size for `GetFileInformationByHandleEx`.

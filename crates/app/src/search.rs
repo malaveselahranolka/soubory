@@ -7,6 +7,7 @@ use crate::fsys::{self, Entry};
 use crate::walk::{self, Progress};
 use fm_index::win::service::{Event, Found, Service};
 use fm_index::{CancelToken, SortEntry, parse_query};
+pub mod elsewhere;
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
@@ -30,8 +31,8 @@ pub struct Find {
     /// The place it started in: Esc goes back there and the scope bar offers it.
     pub from: Option<Loc>,
     running: Option<Running>,
-    /// Everything that matches; the list holds the first LIMIT.
-    pub total: usize,
+    /// Matches beyond the first LIMIT the list holds.
+    pub rest: usize,
     /// How long the index took to answer last.
     took: std::time::Duration,
     /// The list shows this very query's results.
@@ -39,9 +40,20 @@ pub struct Find {
     /// Text narrowing the shown place itself (see [`narrows`]), and all of that place's items.
     pub filter: String,
     pub all: Vec<Entry>,
+    elsewhere: elsewhere::Elsewhere,
 }
 
-/// The query a tab is showing. Dropped (typed on, left, tab or window closed), it is cancelled.
+impl Find {
+    fn runs(&self) -> impl Iterator<Item = &Running> {
+        self.running.iter().chain(self.elsewhere.runs())
+    }
+
+    fn runs_mut(&mut self) -> impl Iterator<Item = &mut Running> {
+        self.running.iter_mut().chain(self.elsewhere.runs_mut())
+    }
+}
+
+/// A query a tab is showing. Dropped (typed on, left, tab or window closed), it is cancelled.
 struct Running {
     token: CancelToken,
     generation: u64,
@@ -107,10 +119,22 @@ struct Reply {
     kind: Results,
 }
 
+/// Sends it; false when nobody waits for it any more.
+fn reply(hub: isize, generation: u64, kind: Results) -> bool {
+    let r = Box::into_raw(Box::new(Reply { generation, kind }));
+    unsafe {
+        let sent = PostMessageW(Some(HWND(hub as *mut std::ffi::c_void)), crate::win::WM_APP_RESULTS, WPARAM(0), LPARAM(r as isize)).is_ok();
+        if !sent {
+            drop(Box::from_raw(r));
+        }
+        sent
+    }
+}
+
 enum Results {
     /// The index's answer, and creation times by hit (the index has none), fetched when the tab
-    /// sorts or groups by them. And how long the index took.
-    Index(Found, Vec<u64>, std::time::Duration),
+    /// sorts or groups by them. How long the index took, and what it does not have.
+    Index(Found, Vec<u64>, std::time::Duration, Vec<elsewhere::Place>),
     /// More from a walk.
     Walk(Vec<Entry>, Progress),
 }
@@ -184,7 +208,7 @@ pub fn stop() {
         (s.svc.take(), std::mem::take(&mut s.size_tokens))
     });
     // Windows still open (logging off) have searches running.
-    crate::win::for_each_app(|a| a.tabs.iter_mut().for_each(|t| (t.find.running, t.usage) = (None, Default::default())));
+    crate::win::for_each_app(|a| a.tabs.iter_mut().for_each(|t| (t.find.running, t.find.elsewhere, t.usage) = Default::default()));
     size_tokens.values().for_each(CancelToken::cancel);
     let Some(mut svc) = svc else { return };
     for _ in 0..100 {
@@ -377,14 +401,16 @@ pub fn forget(hwnd: HWND) {
 /// would still have the old name (the index sees the rename 50-100 ms later): drop it and query
 /// again later. A walk goes on; what it has already found follows here.
 pub fn after_rename(app: &mut App, from: &Path, name: &str) {
-    let Some(r) = app.tab_mut().find.running.as_mut() else { return };
-    if let Some(w) = &mut r.walk {
-        for e in w.found.iter_mut().filter(|e| e.full.as_deref() == Some(from)) {
+    let find = &mut app.tab_mut().find;
+    let renamed = |v: &mut Vec<Entry>| {
+        for e in v.iter_mut().filter(|e| e.full.as_deref() == Some(from)) {
             e.name = name.to_string();
             e.full = Some(from.with_file_name(name));
         }
-        return;
-    }
+    };
+    renamed(&mut find.elsewhere.indexed);
+    find.runs_mut().filter_map(|r| r.walk.as_mut()).for_each(|w| renamed(&mut w.found));
+    let Some(r) = find.running.as_mut().filter(|r| r.walk.is_none()) else { return };
     r.token = r.token.next();
     r.generation = next_gen();
     rerun_soon();
@@ -548,6 +574,9 @@ pub fn after_operation(a: &mut App) {
 /// itself went, or one in it before the walk was over, it is searched again (in a column once that is the
 /// active one). True: the tab shows it.
 pub fn follow(t: &mut Tab, ways: &crate::follow::Ways) -> bool {
+    if elsewhere::follow(&mut t.find.elsewhere, ways) {
+        return matches!(t.loc, Loc::Search { .. });
+    }
     let mut places = std::iter::once(&t.loc).chain(t.cols_left.iter().filter_map(|p| p.place.as_ref()));
     let Some(scope) = places.find_map(|l| if let Loc::Search { scope, .. } = l { scope.clone() } else { None }) else { return false };
     let walk = t.find.running.as_mut().and_then(|r| r.walk.as_mut());
@@ -557,14 +586,20 @@ pub fn follow(t: &mut Tab, ways: &crate::follow::Ways) -> bool {
     }
     let Some(w) = walk else { return false };
     w.found.retain_mut(|e| {
-        let Some(to) = e.full.as_ref().and_then(|p| ways.path(p)) else { return true };
-        if to.file_name() != e.full.as_ref().and_then(|p| p.file_name()) {
-            (e.name, e.label) = (crate::shell::ops::name(&to), None);
-        }
-        w.fresh = true;
-        crate::usage::under(&to, &scope) && e.full.replace(to).is_some()
+        let moved = led(e, ways);
+        w.fresh |= moved;
+        !moved || e.full.as_ref().is_some_and(|p| crate::usage::under(p, &scope))
     });
     false
+}
+
+/// `e` where fm has put it. True: that is somewhere else.
+fn led(e: &mut Entry, ways: &crate::follow::Ways) -> bool {
+    let Some(to) = e.full.as_ref().and_then(|p| ways.path(p)) else { return false };
+    if to.file_name() != e.full.as_ref().and_then(|p| p.file_name()) {
+        (e.name, e.label) = (crate::shell::ops::name(&to), None);
+    }
+    e.full.replace(to).is_some()
 }
 
 fn clean_up(a: &mut App) {
@@ -576,16 +611,20 @@ fn clean_up(a: &mut App) {
     if a.tab().find.running.as_ref().is_some_and(|r| r.walk.is_none()) {
         rerun_soon();
     }
-    let Some(r) = a.tab().find.running.as_ref().filter(|r| r.walk.as_ref().is_some_and(|w| w.progress.done)) else { return };
-    let found = r.walk.iter().flat_map(|w| &w.found);
-    let (generation, paths) = (r.generation, found.filter_map(|e| e.full.clone()).collect::<Vec<_>>());
+    let over: Vec<&Running> = a.tab().find.runs().filter(|r| r.walk.as_ref().is_some_and(|w| w.progress.done)).collect();
+    if over.is_empty() {
+        return;
+    }
+    let found = over.iter().filter_map(|r| r.walk.as_ref()).flat_map(|w| &w.found);
+    let (generations, paths) = (over.iter().map(|r| r.generation).collect::<Vec<_>>(), found.filter_map(|e| e.full.clone()).collect::<Vec<_>>());
     let gone = move || paths.into_iter().filter(|p| std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)).collect::<HashSet<_>>();
     crate::bg::run(a, gone, move |a, gone| {
         crate::panes::each_shown(a, |a| {
-            let Some(w) = a.tab_mut().find.running.as_mut().filter(|r| r.generation == generation).and_then(|r| r.walk.as_mut()) else { return };
             if !gone.is_empty() {
-                w.found.retain(|e| e.full.as_ref().is_none_or(|p| !gone.contains(p)));
-                w.fresh = true;
+                for w in a.tab_mut().find.runs_mut().filter(|r| generations.contains(&r.generation)).filter_map(|r| r.walk.as_mut()) {
+                    w.found.retain(|e| e.full.as_ref().is_none_or(|p| !gone.contains(p)));
+                    w.fresh = true;
+                }
                 show_walk(a);
             }
         });
@@ -784,6 +823,8 @@ pub enum Pill {
     Here,
     Contents,
     Filter,
+    /// The button that reads what the index does not have, or stops that.
+    Rest,
 }
 
 /// The scope bar's pills with their labels; the bool marks the scope in force.
@@ -802,6 +843,7 @@ pub fn pills(app: &App) -> Vec<(Pill, String, bool)> {
         v.push((Pill::Here, format!("„{}“", l.title()), narrowed));
     }
     v.push((Pill::Filter, "Filtr".into(), crate::filters::has_filters(text_of(t))));
+    v.extend(elsewhere::button(t).map(|b| (Pill::Rest, b.to_string(), false)));
     v
 }
 
@@ -810,6 +852,7 @@ pub fn pick_pill(app: &mut App, k: usize) {
     let Some((pill, ..)) = pills(app).into_iter().nth(k) else { return };
     let text = text_of(app.tab()).to_string();
     match pill {
+        Pill::Rest => elsewhere::press(app),
         Pill::Filter => {
             let Some(r) = app.scope_rects.borrow().get(k).copied() else { return };
             let at = crate::win::to_screen(app, r.x, r.b() + 4.0);
@@ -876,9 +919,8 @@ pub fn retype(app: &mut App, text: String) {
 
 /// What the scope bar says on its right: the index being built, or how far a walk is.
 pub fn status(app: &App) -> Option<String> {
-    let Some(p) = app.tab().find.running.as_ref().and_then(|r| r.walk.as_ref()).map(|w| &w.progress) else { return indexing() };
-    let count = |n: usize, forms: [&str; 3]| format!("{} {}", thousands(n), forms[match n { 1 => 0, 2..=4 => 1, _ => 2 }]);
-    let done = if p.files > 0 { count(p.files, ["soubor", "soubory", "souborů"]) } else { count(p.dirs, ["složka", "složky", "složek"]) };
+    let Some(p) = app.tab().find.running.as_ref().and_then(|r| r.walk.as_ref()).map(|w| &w.progress) else { return elsewhere::status(app.tab()).or_else(indexing) };
+    let done = read_count(p);
     if !p.done {
         return Some(format!("Prohledávám „{}“… {done}", p.at));
     }
@@ -892,9 +934,14 @@ pub fn status(app: &App) -> Option<String> {
     Some(s)
 }
 
+fn read_count(p: &Progress) -> String {
+    let count = |n: usize, forms: [&str; 3]| format!("{} {}", thousands(n), forms[match n { 1 => 0, 2..=4 => 1, _ => 2 }]);
+    if p.files > 0 { count(p.files, ["soubor", "soubory", "souborů"]) } else { count(p.dirs, ["složka", "složky", "složek"]) }
+}
+
 /// A walk is still reading folders.
 pub fn walking(t: &Tab) -> bool {
-    t.find.running.as_ref().and_then(|r| r.walk.as_ref()).is_some_and(|w| !w.progress.done)
+    t.find.runs().filter_map(|r| r.walk.as_ref()).any(|w| !w.progress.done)
 }
 
 /// The drive is about to be removed: walks on it end with what they have found, so that no open
@@ -914,18 +961,24 @@ pub fn stop_walks_on(root: &str) {
 }
 
 fn stop_walk(t: &mut Tab, root: &str) {
+    elsewhere::leave_drive(t, root);
     let Some(s) = crate::views::places(t).find_map(|l| if let Loc::Search { scope, .. } = l { scope.clone() } else { None }) else { return };
     if !crate::links::on(&s, root) {
         return;
     }
-    if let Some(r) = &mut t.find.running
-        && let Some(w) = &mut r.walk
-    {
-        r.token.cancel();
-        // A report already on its way must not say that it goes on.
-        r.generation = next_gen();
-        (w.progress.done, w.ended) = (true, Some(std::time::Instant::now()));
+    if let Some(r) = &mut t.find.running {
+        halt(r);
     }
+}
+
+/// Ends a walk with what it has found. False: it was over.
+fn halt(r: &mut Running) -> bool {
+    let Some(w) = r.walk.as_mut().filter(|w| !w.progress.done) else { return false };
+    r.token.cancel();
+    // A report already on its way must not say that it goes on.
+    r.generation = next_gen();
+    (w.progress.done, w.ended) = (true, Some(std::time::Instant::now()));
+    true
 }
 
 /// "48 312", with the space Czech uses.
@@ -1000,13 +1053,16 @@ fn rerun_after(took: std::time::Duration) -> u32 {
 
 /// Runs the tab's search. The answer comes to [`arrived`].
 pub fn run(app: &mut App) {
-    let Loc::Search { text, scope } = app.tab().loc.clone() else {
+    let loc = app.tab().loc.clone();
+    let Loc::Search { text, scope } = loc.clone() else {
         return;
     };
     // The folder shown before is watched no longer: each change in it would run this again.
     crate::win::watch_current(app);
     // The old one is cancelled, whatever comes next.
+    let (hidden, folders_first) = (app.prefs.show_hidden, app.prefs.folders_first);
     app.tab_mut().find.running = None;
+    app.tab_mut().find.elsewhere.keep_for(&loc, hidden);
     if app.offscreen {
         run_listing(app, &text, scope.as_deref());
         return;
@@ -1015,7 +1071,7 @@ pub fn run(app: &mut App) {
     let contents = !q.content().is_empty();
     // Contents without a folder: the empty state says to pick one.
     if text.trim().is_empty() || contents && scope.is_none() {
-        app.tab_mut().find.total = 0;
+        (app.tab_mut().find.rest, app.tab_mut().find.elsewhere) = Default::default();
         set_entries(app, Vec::new());
         return;
     }
@@ -1023,32 +1079,24 @@ pub fn run(app: &mut App) {
     if app.hwnd.is_invalid() {
         return;
     }
-    let svc = ST.with(|s| s.borrow().svc.clone());
+    let (svc, coming) = ST.with(|s| (s.borrow().svc.clone(), s.borrow().scanning));
     let (token, generation) = (CancelToken::new(), next_gen());
     // Known not to be in the index: the bar says so at once.
     let walk = scope.as_deref().is_some_and(|p| contents || svc.is_none() || !covered(p)).then(|| Walk {
         progress: Progress { at: fsys::display_name(scope.as_deref().unwrap_or(Path::new(""))), ..Default::default() },
         ..Default::default()
     });
-    let (hidden, folders_first) = (app.prefs.show_hidden, app.prefs.folders_first);
     let t = app.tab_mut();
-    t.find.total = t.entries.len();
     t.find.running = Some(Running { token: token.clone(), generation, walk });
     let want_created = t.cols.iter().any(|c| c.0 == fsys::SortKey::Created) || t.sort == fsys::SortKey::Created || t.group == crate::groups::GroupKey::Created;
     let by_kind = t.sort == fsys::SortKey::Kind;
     let order = order(t, folders_first);
     let hub = crate::win::hub().0 as isize;
+    elsewhere::start(app);
     std::thread::spawn(move || {
-        let send = |kind: Results| {
-            let r = Box::into_raw(Box::new(Reply { generation, kind }));
-            unsafe {
-                let sent = PostMessageW(Some(HWND(hub as *mut std::ffi::c_void)), crate::win::WM_APP_RESULTS, WPARAM(0), LPARAM(r as isize)).is_ok();
-                if !sent {
-                    drop(Box::from_raw(r));
-                }
-                sent
-            }
-        };
+        let send = |kind: Results| reply(hub, generation, kind);
+        // Asked before the search: what the index gets to know meanwhile is missing at most here.
+        let missing = if scope.is_none() { elsewhere::missing(svc.as_deref(), hidden) } else { Vec::new() };
         if let Some(svc) = svc.filter(|_| !contents) {
             let dir = scope.as_ref().map(|p| p.to_string_lossy().into_owned());
             let start = std::time::Instant::now();
@@ -1068,13 +1116,15 @@ pub fn run(app: &mut App) {
                     }
                 }
                 if !token.is_cancelled() {
-                    send(Results::Index(found, created, took));
+                    send(Results::Index(found, created, took, missing));
                 }
                 return;
             }
         }
         if let Some(dir) = scope {
-            walk::run(&dir, &q, hidden, &token, |v, p| send(Results::Walk(v, p.clone())));
+            walk::run(&[dir], &q, hidden, &token, |v, p| send(Results::Walk(v, p.clone())));
+        } else if !coming {
+            send(Results::Index(Found { hits: Vec::new(), total: 0, covered: false }, Vec::new(), Default::default(), missing));
         }
     });
 }
@@ -1108,13 +1158,14 @@ pub fn arrived(l: LPARAM) {
 }
 
 fn take(app: &mut App, reply: &mut Option<Reply>) {
-    let mine = |t: &Tab| reply.as_ref().is_some_and(|r| t.find.running.as_ref().is_some_and(|x| x.generation == r.generation));
+    let mine = |t: &Tab| reply.as_ref().is_some_and(|r| t.find.runs().any(|x| x.generation == r.generation));
     let Some(k) = app.tabs.iter().position(mine) else { return };
     let Some(r) = reply.take() else { return };
     let shown = crate::panes::shown(app).any(|s| s == k);
     match r.kind {
         Results::Walk(v, p) => {
-            let w = app.tabs[k].find.running.as_mut().unwrap().walk.get_or_insert_default();
+            let Some(x) = app.tabs[k].find.runs_mut().find(|x| x.generation == r.generation) else { return };
+            let w = x.walk.get_or_insert_default();
             // The first report clears what the last query found.
             w.fresh |= !v.is_empty() || p.done || w.progress == Progress { at: w.progress.at.clone(), ..Default::default() };
             w.found.extend(v);
@@ -1132,9 +1183,9 @@ fn take(app: &mut App, reply: &mut Option<Reply>) {
         Results::Index(..) if app.busy() => ST.with(|s| {
             s.borrow_mut().deferred.insert(app.hwnd.0 as isize);
         }),
-        Results::Index(found, created, took) => {
-            (app.tabs[k].find.total, app.tabs[k].find.took) = (found.total, took);
-            let entries = found
+        Results::Index(found, created, took, missing) => {
+            let rest = found.total - found.hits.len();
+            let mut entries: Vec<Entry> = found
                 .hits
                 .into_iter()
                 .enumerate()
@@ -1152,6 +1203,13 @@ fn take(app: &mut App, reply: &mut Option<Reply>) {
                     label: None,
                 })
                 .collect();
+            let find = &mut app.tabs[k].find;
+            find.elsewhere.set_missing(missing);
+            if find.elsewhere.read() {
+                find.elsewhere.indexed = entries;
+                entries = elsewhere::listed(&find.elsewhere);
+            }
+            (find.rest, find.took) = (rest, took);
             crate::panes::with_pane(app, k, |app| set_entries(app, entries));
             app.invalidate();
         }
@@ -1164,10 +1222,17 @@ pub fn show_walk(app: &mut App) {
     if app.busy() || !matches!(app.tab().loc, Loc::Search { .. }) {
         return;
     }
-    let Some(w) = app.tab_mut().find.running.as_mut().and_then(|r| r.walk.as_mut()).filter(|w| w.fresh) else { return };
-    w.fresh = false;
-    let v = w.found.clone();
-    app.tab_mut().find.total = v.len();
+    let find = &mut app.tab_mut().find;
+    if find.runs_mut().filter_map(|r| r.walk.as_mut()).filter_map(|w| std::mem::take(&mut w.fresh).then_some(())).count() == 0 {
+        return;
+    }
+    let v = match find.running.as_ref().and_then(|r| r.walk.as_ref()) {
+        Some(w) => {
+            find.rest = 0;
+            w.found.clone()
+        }
+        None => elsewhere::listed(&find.elsewhere),
+    };
     set_entries(app, v);
     app.invalidate();
 }
@@ -1196,7 +1261,7 @@ pub fn returned(app: &mut App, due: bool) {
 /// "2 000 z 48 312" when more matches than the list holds.
 pub fn cut(t: &Tab) -> Option<String> {
     let n = t.entries.len();
-    (matches!(t.loc, Loc::Search { .. }) && n >= LIMIT && t.find.total > n && !keeps(t)).then(|| format!("{} z {}", thousands(n), thousands(t.find.total)))
+    (matches!(t.loc, Loc::Search { .. }) && t.find.rest > 0 && !keeps(t)).then(|| format!("{} z {}", thousands(n), thousands(n + t.find.rest)))
 }
 
 /// A column header was clicked: sort the results in place, or pick the first ones anew when
@@ -1277,7 +1342,6 @@ fn run_listing(app: &mut App, text: &str, scope: Option<&Path>) {
         let q = parse_query(text);
         hits.retain(|e| !q.is_empty() && q.matches(&e.name, String::new, e.attrs, e.size, e.modified as i64));
     }
-    app.tab_mut().find.total = hits.len();
     set_entries(app, hits);
 }
 
@@ -1449,19 +1513,19 @@ mod tests {
             t.find.running = Some(Running { token: CancelToken::new(), generation, walk: None });
         }
         app.relayout();
-        let rows = |app: &App| [0, 1].map(|k| (app.tabs[k].entries.len(), app.tabs[k].find.total));
+        let rows = |app: &App| [0, 1].map(|k| (app.tabs[k].entries.len(), app.tabs[k].find.rest));
         let hit = |p: &str| fm_index::win::service::Hit { path: p.into(), name: p[3..].into(), is_dir: false, size: 1, mtime: 1, attrs: 0x20 };
         let found = Found { hits: vec![hit(r"X:\1"), hit(r"X:\2")], total: 7, covered: true };
-        take(&mut app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default()) }));
-        assert_eq!((rows(&app), app.cur), ([(0, 0), (2, 7)], 0));
+        take(&mut app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default(), Vec::new()) }));
+        assert_eq!((rows(&app), app.cur), ([(0, 0), (2, 5)], 0));
         // From a walk, under a press: the other pane waits as well, and has it once it is over.
         let e = fsys::list_dir(&d.join("a"), false).unwrap();
         app.pressed = crate::app::Hit::Row(0);
         take(&mut app, &mut Some(Reply { generation: u64::MAX, kind: Results::Walk(e, Progress { done: true, ..Default::default() }) }));
-        assert_eq!(rows(&app), [(0, 0), (2, 7)]);
+        assert_eq!(rows(&app), [(0, 0), (2, 5)]);
         app.pressed = crate::app::Hit::None;
         app.flush_deferred();
-        assert_eq!(rows(&app), [(0, 0), (3, 3)]);
+        assert_eq!(rows(&app), [(0, 0), (3, 0)]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1658,7 +1722,7 @@ mod tests {
         into_a(&mut app);
         app.tab_mut().find.running = Some(Running { token: CancelToken::new(), generation: u64::MAX, walk: None });
         let found = Found { hits: vec![fm_index::win::service::Hit { path: r"X:\1".into(), name: "1".into(), is_dir: false, size: 1, mtime: 1, attrs: 0x20 }], total: 1, covered: true };
-        take(&mut app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default()) }));
+        take(&mut app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default(), Vec::new()) }));
         assert_eq!(rows(&app), ["a1.txt", "a2.txt"]);
         // It is asked again on the way back.
         assert!(crate::views::column_left(&mut app));
@@ -1712,9 +1776,8 @@ mod tests {
         assert_eq!(thousands(999), "999");
         let mut t = Tab::new(Loc::Search { text: "a".into(), scope: None }, View::List);
         t.entries = vec![Entry { name: "a".into(), is_dir: false, size: 0, modified: 0, created: 0, attrs: 0, full: None, shell: None, origin: None, sized: false, label: None }; LIMIT];
-        t.find.total = LIMIT;
         assert_eq!(cut(&t), None);
-        t.find.total = 48_312;
+        t.find.rest = 46_312;
         assert_eq!(cut(&t).unwrap(), "2\u{a0}000 z 48\u{a0}312");
     }
 }
