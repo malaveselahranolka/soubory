@@ -287,6 +287,9 @@ const PAD: f32 = 20.0;
 const NAV_ROW: f32 = 32.0;
 const CTL_H: f32 = 28.0;
 const LOOK_H: f32 = 148.0;
+/// Under a picture: down to the end of the look's name, and the texts' indent past the dot.
+const LOOK_NAME: f32 = 26.0;
+const LOOK_TEXT: f32 = 24.0;
 
 struct RowParts {
     row: Rect,
@@ -295,6 +298,7 @@ struct RowParts {
     /// Segments or pictures.
     parts: Vec<Rect>,
     title: Rect,
+    /// Of the pictures: the first one's description, all are as high.
     note: Rect,
 }
 
@@ -331,10 +335,14 @@ fn parts(app: &App) -> Parts {
             let side = w >= 320.0;
             let pw = if side { (w - gap) / 2.0 } else { w };
             let ph = LOOK_H.min(pw * 0.62);
-            let (dx, dy) = if side { (pw + gap, 0.0) } else { (0.0, ph + 44.0 + gap) };
-            let pics = (0..2).map(|k| Rect::new(x + dx * k as f32, at + 6.0 + dy * k as f32, pw, ph + 44.0)).collect();
-            let row = Rect::new(x, at, w, ph + 62.0 + dy);
-            out.rows.push(RowParts { row, ctl: row, parts: pics, title: Rect::default(), note: Rect::default() });
+            // A description breaks when it has to; both keep the same room, so that the pictures stay in line.
+            let nw = pw - LOOK_TEXT;
+            let nh = LOOKS.iter().map(|l| g.measure_wrapped(l.1, Font::Small, nw).ceil() + 2.0).fold(18.0, f32::max);
+            let h = ph + LOOK_NAME + nh;
+            let (dx, dy) = if side { (pw + gap, 0.0) } else { (0.0, h + gap) };
+            let pics = (0..2).map(|k| Rect::new(x + dx * k as f32, at + 6.0 + dy * k as f32, pw, h)).collect();
+            let row = Rect::new(x, at, w, h + 18.0 + dy);
+            out.rows.push(RowParts { row, ctl: row, parts: pics, title: Rect::default(), note: Rect::new(x + LOOK_TEXT, at + 6.0 + ph + LOOK_NAME, nw, nh) });
             y += row.h;
             continue;
         }
@@ -603,7 +611,7 @@ pub fn paint(app: &App, c: &mut Canvas, t: &Theme) {
         let focus = app.kb && s.focus == Some(i);
         if let Ctl::Looks(cur) = r.ctl {
             for (k, b) in q.parts.iter().enumerate() {
-                look_card(app, c, t, *b, k, k == cur, focus && k == cur);
+                look_card(app, c, t, *b, q.note.h, k, k == cur, focus && k == cur);
             }
             continue;
         }
@@ -708,9 +716,9 @@ fn well(c: &mut Canvas, t: &Theme, r: Rect, rad: f32) {
     }
 }
 
-/// One look: a small window in it, its name, and a ring around the one in use.
-fn look_card(app: &App, c: &mut Canvas, t: &Theme, r: Rect, k: usize, on: bool, focus: bool) {
-    let pic = r.cut_bottom(44.0);
+/// One look: a small window in it, its name and description (`note_h` high), and a ring around the one in use.
+fn look_card(app: &App, c: &mut Canvas, t: &Theme, r: Rect, note_h: f32, k: usize, on: bool, focus: bool) {
+    let pic = r.cut_bottom(LOOK_NAME + note_h);
     let hot = matches!(app.hover, Hit::Settings(_)) && app.hover == Hit::Settings(code(0, k));
     let look = [Look::Classic, Look::Glass][k];
     let th = Theme::of(Style { look, ..app.prefs.style });
@@ -729,9 +737,14 @@ fn look_card(app: &App, c: &mut Canvas, t: &Theme, r: Rect, k: usize, on: bool, 
     } else {
         c.circle_stroke(dot.0, dot.1, 6.5, t.ink3, 1.0);
     }
-    let text = Rect::new(r.x + 24.0, pic.b() + 9.0, r.w - 24.0, 18.0);
+    let text = Rect::new(r.x + LOOK_TEXT, pic.b() + 9.0, r.w - LOOK_TEXT, 18.0);
     c.text(LOOKS[k].0, text, Font::BodyStrong, t.ink, Align::Start);
-    c.text(LOOKS[k].1, text.offset(0.0, 18.0), Font::Small, t.ink3, Align::Start);
+    let note = text.offset(0.0, 18.0);
+    if c.g.measure_wrapped(LOOKS[k].1, Font::Small, note.w) > note.h {
+        c.text_wrapped(LOOKS[k].1, Rect::new(note.x, note.y + 1.0, note.w, note_h), Font::Small, t.ink3, Align::Start);
+    } else {
+        c.text(LOOKS[k].1, note, Font::Small, t.ink3, Align::Start);
+    }
 }
 
 /// A miniature of the window in theme `t`, on a made-up desktop.
@@ -831,6 +844,35 @@ mod tests {
                 assert!(over == 0.0 || over > 24.0, "{look:?}, {}: {over}", PAGES[page]);
             }
         }
+    }
+
+    /// The descriptions of both looks are whole in every window, and at the usual size the page is as it was.
+    #[test]
+    fn the_looks_are_described_in_full() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        let mut app = App::new(Loc::Computer);
+        app.offscreen = true;
+        app.settings = Some(Settings { page: 1, focus: None, scroll: 0.0, default: false, autostart: false });
+        let mut broken = 0;
+        for w in (420..=1400).step_by(10) {
+            app.w = w as f32;
+            app.relayout();
+            let p = parts(&app);
+            let (q, next) = (&p.rows[0], &p.rows[1]);
+            for (k, l) in LOOKS.iter().enumerate() {
+                let need = app.gfx().unwrap().measure_wrapped(l.1, Font::Small, q.note.w);
+                assert!(need <= q.note.h, "{w}: {need} of {}", q.note.h);
+                broken += (need > 18.0) as usize;
+                assert!(q.parts[k].b() <= next.row.y, "{w}");
+            }
+            assert!(q.parts[0].y == q.parts[1].y || q.parts[0].b() < q.parts[1].y, "{w}");
+            if w >= 1000 {
+                assert_eq!((q.parts[0].h, q.row.h), (LOOK_H + 44.0, LOOK_H + 62.0), "{w}");
+            }
+        }
+        assert!(broken > 0);
     }
 
     #[test]
