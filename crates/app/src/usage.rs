@@ -873,9 +873,12 @@ fn walk(ask: &Ask, s: &Shared) {
     let ids = if crate::links::remote(&ask.dir) { None } else { Some(opened(&ask.dir)).filter(|p| unique_ids(p)) };
     let tree = if ids.is_some() { Tree::walk(&Win32DirSource, &ask.dir, ids.as_deref(), ask, s, false, Some(&sink), &mut on) } else { Tree::walk(&FindSource, &ask.dir, None, ask, s, false, Some(&sink), &mut on) };
     let read = tree.and_then(|mut t| {
-        t.follow(s);
+        if !t.follow(s) {
+            return None;
+        }
         let u = t.usage(&ask.dir, &t.others(), s)?;
-        Some((t, u))
+        // (Deleted or moved while it was walked, it is not to come back with what was read by then.)
+        ask.dir.exists().then_some((t, u))
     });
     let Some((tree, u)) = read else {
         // It went while it was walked. Without a last word it would be measured for ever.
@@ -925,7 +928,9 @@ fn trees_with(p: &Path) -> Vec<Held> {
 fn from_tree(dir: &Path, s: &Shared) -> Option<Usage> {
     trees_with(dir).iter().find_map(|t| {
         let mut t = t.lock().unwrap_or_else(|e| e.into_inner());
-        t.follow(s);
+        if !t.follow(s) {
+            return None;
+        }
         t.usage(dir, &t.others(), s)
     })
 }
@@ -960,7 +965,7 @@ pub fn changed(r: &crate::shell::ops::Report) {
         Created(p) | NewDir(p) | DirGone(p) | Turned { path: p, .. } => [Some(p), None],
     });
     let (mut all, now) = (CHANGED.lock().unwrap(), Instant::now());
-    let new: std::collections::HashSet<&Path> = facts.clone().flatten().chain(&r.nuked).chain(&r.made).filter_map(|p| p.parent()).collect();
+    let new: std::collections::HashSet<&Path> = facts.clone().flatten().chain(&r.nuked).chain(&r.made).chain(&r.replaced).chain(&r.torn).chain(r.half.iter().map(|h| &h.0)).filter_map(|p| p.parent()).collect();
     TOTALS.lock().unwrap().retain(|p, _| !new.iter().any(|d| under(d, Path::new(p))));
     all.dirs.extend(new.into_iter().map(|d| (d.to_path_buf(), now)));
     // Known by their paths, and something else may lie there now.
@@ -974,8 +979,9 @@ pub fn changed(r: &crate::shell::ops::Report) {
         _ => None,
     });
     all.brought.extend(brought.map(|(from, to)| Brought { from, to, began: r.began.unwrap_or(now), over: now }));
-    // Which files inside a merged folder were replaced nobody says: measured anew.
-    if !r.replaced.is_empty() || r.unsure {
+    // Something happened inside of what came that nobody reported: measured anew.
+    if r.unsure {
+        all.brought.extend(r.made.iter().map(|p| Brought { from: None, to: p.clone(), began: r.began.unwrap_or(now), over: now }));
         TREES.lock().unwrap().retain(|t| !r.made.iter().any(|p| under(p, &t.0)));
     }
 }
@@ -1027,8 +1033,9 @@ impl Tree {
     }
 
     /// Goes along with what fm did since: what it moved has its new place, and the folders it changed
-    /// something in are listed again.
-    fn follow(&mut self, s: &Shared) {
+    /// something in are listed again. False when it was stopped or could not read one: then all of this is done
+    /// again the next time, and what it has now is not to be shown.
+    fn follow(&mut self, s: &Shared) -> bool {
         let now = Instant::now();
         let (changed, brought) = changed_since(self.asof, &self.root);
         let key = crate::shell::ops::key;
@@ -1048,7 +1055,14 @@ impl Tree {
         for d in &changed {
             let Some(at) = self.index.lookup(&d.to_string_lossy()) else { continue };
             let hold = crate::preview::reading([&**d]);
-            let Ok(there) = fsys::list_all(d) else { continue };
+            let there = match fsys::list_all(d) {
+                Ok(v) => v,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    self.read = Instant::now();
+                    return false;
+                }
+            };
             let ids = self.links.then(|| ids_in(d));
             drop(hold);
             let names: HashMap<&str, bool> = there.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
@@ -1061,11 +1075,11 @@ impl Tree {
                 match self.index.lookup(&p.to_string_lossy()) {
                     None => {
                         graft(&mut self.index, &mut self.denied, at, &p, e, ids.as_ref().and_then(|m| m.get(&e.name)).copied(), s);
-                        // Half of a folder is nothing to keep, and all of this is done again the next time.
+                        // Half of a folder is nothing to keep.
                         if s.stopped() {
                             self.index.lookup(&p.to_string_lossy()).into_iter().for_each(|n| self.index.remove(n));
                             self.read = Instant::now();
-                            return;
+                            return false;
                         }
                     }
                     Some(id) if !e.is_dir => {
@@ -1080,6 +1094,7 @@ impl Tree {
         if !changed.is_empty() {
             self.read = Instant::now();
         }
+        true
     }
 
     /// Its files for [`Total::files`]: what [`Index::usage`] counts here, each once.
@@ -2638,6 +2653,66 @@ mod tests {
             assert_eq!((u.total().bytes, u.total().files), recount(&d.0), "{from} to {to}, ids: {ids}");
             assert!(u.big.iter().all(|b| Path::new(&b.path).exists()), "{:?}", u.big.iter().map(|b| &b.path).collect::<Vec<_>>());
         }
+    }
+
+    /// A folder with changes that cannot be listed at the moment: the tree says nothing, rather than leave out what
+    /// it should have brought, and has it right the next time.
+    #[test]
+    fn a_change_that_cannot_be_read_yet_is_not_forgotten() {
+        use crate::shell::ops::{Fact, Report};
+        let d = Dir::new("notyet");
+        d.file(r"a\film.bin", 5000).file(r"a\x.bin", 700).file("y.bin", 30);
+        let (ask, s) = (Ask { dir: d.0.clone(), svc: None, covered: false, skipped: true }, shared());
+        let mut t = Tree::walk(&FindSource, &d.0, None, &ask, &s, false, None, &mut |_, _| ()).unwrap();
+        std::fs::remove_file(d.0.join(r"a\film.bin")).unwrap();
+        changed(&Report { nuked: vec![d.0.join(r"a\film.bin")], ..Default::default() });
+        std::fs::rename(d.0.join("a"), d.0.join("c")).unwrap();
+        changed(&Report { facts: vec![Fact::Moved(d.0.join("a"), d.0.join("c"))], ..Default::default() });
+        fsys::HANGS.set(1);
+        assert!(!t.follow(&s));
+        assert_eq!(fsys::HANGS.get(), 0);
+        assert!(t.follow(&s));
+        let u = t.usage(&d.0, &HashSet::new(), &s).unwrap();
+        assert_eq!((u.total().bytes, u.total().files), recount(&d.0));
+    }
+
+    /// A file replaced inside a folder that was merged, while the tree with both is still being walked, or was
+    /// walked before.
+    #[test]
+    fn a_file_replaced_in_a_merged_folder_is_counted() {
+        use crate::shell::ops::Report;
+        for unsure in [false, true] {
+            let d = Dir::new("mergedin");
+            d.file(r"Fotky\2023\1.jpg", 2000).file(r"Fotky\2023\2.jpg", 700);
+            let (ask, s) = (Ask { dir: d.0.clone(), svc: None, covered: false, skipped: true }, shared());
+            let mut t = Tree::walk(&FindSource, &d.0, None, &ask, &s, false, None, &mut |_, _| ()).unwrap();
+            d.file(r"Fotky\2023\1.jpg", 20000);
+            let replaced = if unsure { Vec::new() } else { vec![d.0.join(r"Fotky\2023\1.jpg")] };
+            changed(&Report { made: vec![d.0.join("Fotky")], replaced, unsure, ..Default::default() });
+            assert!(t.follow(&s));
+            let u = t.usage(&d.0, &HashSet::new(), &s).unwrap();
+            assert_eq!((u.total().bytes, u.total().files), recount(&d.0), "unsure: {unsure}");
+        }
+    }
+
+    /// The measured folder goes into the bin while it is walked: it does not come back as a finished result.
+    #[test]
+    fn a_folder_deleted_while_it_is_walked_does_not_come_back() {
+        let d = Dir::new("goneaway");
+        d.file(r"Archiv\a\x.bin", 5000).file(r"Archiv\z\y.bin", 700);
+        let dir = d.0.join("Archiv");
+        // It gets as far as `z`.
+        let away = crate::preview::let_go([&*dir.join("z")]);
+        let (ask, s) = (Ask { dir: dir.clone(), svc: None, covered: false, skipped: true }, Arc::new(shared()));
+        let its = s.clone();
+        let t = std::thread::spawn(move || walk(&ask, &its));
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::rename(&dir, d.0.join("pryc")).unwrap();
+        drop(away);
+        t.join().unwrap();
+        let n = s.slot().news.take().unwrap();
+        assert!(n.lines.is_empty() && n.error.is_some(), "{} lines", n.lines.len());
+        assert!(trees_with(&dir).is_empty());
     }
 
     /// A folder renamed while the tree reads it: what was read of it is wrong, and the window hears of the
