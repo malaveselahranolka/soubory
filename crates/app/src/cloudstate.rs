@@ -102,7 +102,10 @@ fn texts(key: &str) -> Vec<String> {
 }
 
 fn in_cloud(p: &Path) -> bool {
-    let roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+    inside(&ROOTS.lock().unwrap_or_else(|e| e.into_inner()), p)
+}
+
+fn inside(roots: &[String], p: &Path) -> bool {
     if roots.is_empty() {
         return false;
     }
@@ -387,9 +390,7 @@ mod tests {
 
     #[test]
     fn only_the_folders_of_sync_clients_are_asked_about() {
-        *ROOTS.lock().unwrap() = vec![r"c:\mrak".into()];
-        let asked = [r"C:\MRAK\a\b.txt", r"C:\Mrak 2\a.txt", r"C:\jinde\a.txt", r"C:\Mrak"].map(|p| in_cloud(Path::new(p)));
-        ROOTS.lock().unwrap().clear();
+        let asked = [r"C:\MRAK\a\b.txt", r"C:\Mrak 2\a.txt", r"C:\jinde\a.txt", r"C:\Mrak"].map(|p| inside(&[r"c:\mrak".into()], Path::new(p)));
         assert_eq!(asked, [true, false, false, false]);
     }
 
