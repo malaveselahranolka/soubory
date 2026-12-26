@@ -253,6 +253,8 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             _ => return None,
         },
         Hit::CheckAll => "Vybrat vše (Ctrl+A)".into(),
+        Hit::HeaderMenu(c) => format!("Filtrovat: {}", columns::title(&app.tab().loc, c)),
+        Hit::SieveOff => format!("{}\nZrušit filtr (Esc)", crate::sieve::words(app.tab())),
         Hit::Header(c) => {
             let w = columns::rects(app).iter().find(|x| x.0 == c)?.2;
             cut(app, columns::title(&app.tab().loc, c), Font::Small, w - 30.0)?

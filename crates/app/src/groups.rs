@@ -190,13 +190,19 @@ fn size_bucket(e: &Entry, folders_first: bool) -> Bucket {
 
 /// Explorer's name ranges; Č and Ž go with C and Z.
 fn name_bucket(name: &str) -> Bucket {
+    let (rank, label) = initial(name);
+    if rank == i64::MAX { bucket(1, 0, label) } else { bucket(0, rank, label) }
+}
+
+/// The range a name begins in and its place among them; what begins otherwise is the last.
+pub fn initial(name: &str) -> (i64, &'static str) {
     let first = name.chars().next().map(|c| fm_fs::fold(&c.to_string()).chars().next().unwrap_or(c));
     match first {
-        Some('0'..='9') => bucket(0, 0, "0–9"),
-        Some('a'..='h') => bucket(0, 1, "A–H"),
-        Some('i'..='p') => bucket(0, 2, "I–P"),
-        Some('q'..='z') => bucket(0, 3, "Q–Z"),
-        _ => bucket(1, 0, "Ostatní"),
+        Some('0'..='9') => (0, "0–9"),
+        Some('a'..='h') => (1, "A–H"),
+        Some('i'..='p') => (2, "I–P"),
+        Some('q'..='z') => (3, "Q–Z"),
+        _ => (i64::MAX, "Ostatní"),
     }
 }
 

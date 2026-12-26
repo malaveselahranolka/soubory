@@ -952,7 +952,7 @@ fn resolve(app: &App, x: f32, y: f32) -> (Hit, Want, Option<(Rect, bool)>) {
         },
         Hit::Progress | Hit::ProgressBtn(..) | Hit::ProgressCard => (Hit::None, Want::None, None),
         Hit::Shelf(_) => (Hit::Shelf(crate::shelfbar::Part::Body), Want::Shelf, app.lay.shelf.map(|r| (r.inset(4.0, 4.0), false))),
-        Hit::Empty | Hit::Header(_) => here(),
+        Hit::Empty | Hit::Header(_) | Hit::HeaderMenu(_) => here(),
         _ if app.lay.body.contains(x, y) => here(),
         _ => (Hit::None, Want::None, None),
     }

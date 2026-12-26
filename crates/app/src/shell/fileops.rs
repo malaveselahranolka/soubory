@@ -553,6 +553,7 @@ pub fn listed(app: &mut App) {
     if set.is_empty() {
         return;
     }
+    crate::sieve::show(app, &set);
     let hits: Vec<usize> = (0..app.tab().entries.len()).filter(|&i| set.contains(&app.tab().entries[i].name.to_lowercase())).collect();
     if hits.is_empty() {
         // A listing from just before it was made: the next one has it.

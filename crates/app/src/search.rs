@@ -730,7 +730,7 @@ pub fn leave(app: &mut App) {
 fn narrow_to(app: &mut App, text: String) {
     let t = app.tab_mut();
     if t.find.filter.is_empty() {
-        t.find.all = t.entries.clone();
+        t.find.all = crate::sieve::whole(t).clone();
     }
     t.find.filter = text;
     t.scroll = 0.0;
@@ -762,6 +762,7 @@ fn put(app: &mut App, v: Vec<Entry>) {
     let focus = t.sel.focus.and_then(|i| t.entries.get(i)).map(id);
     t.entries = v;
     crate::listsort::Order::of(t, folders_first).sort(&mut t.entries, Path::new(""));
+    crate::sieve::narrow(t);
     crate::groups::apply(t, folders_first);
     t.icon_idx = vec![i32::MIN; t.entries.len()];
     t.sel = crate::sel::Selection::new(t.entries.len());
@@ -1195,7 +1196,7 @@ pub fn returned(app: &mut App, due: bool) {
 
 /// "2 000 z 48 312" when more matches than the list holds.
 pub fn cut(t: &Tab) -> Option<String> {
-    let n = t.entries.len();
+    let n = crate::sieve::whole(t).len();
     (matches!(t.loc, Loc::Search { .. }) && n >= LIMIT && t.find.total > n && !keeps(t)).then(|| format!("{} z {}", thousands(n), thousands(t.find.total)))
 }
 
@@ -1207,7 +1208,7 @@ pub fn resort(app: &mut App) {
         return;
     }
     // A copy: set_entries maps the old selection through the old list.
-    let entries = app.tab().entries.clone();
+    let entries = crate::sieve::whole(app.tab()).clone();
     set_entries(app, entries);
 }
 
@@ -1234,6 +1235,7 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     let was = t.sel.focus.filter(|_| listed);
     let focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.full.clone());
     t.entries = entries;
+    crate::sieve::narrow(t);
     crate::groups::apply(t, folders_first);
     t.icon_idx = vec![i32::MIN; t.entries.len()];
     t.sel = crate::sel::Selection::new(t.entries.len());

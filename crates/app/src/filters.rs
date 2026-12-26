@@ -16,7 +16,7 @@ const KINDS: &[(&str, &str)] = &[
     ("Programy", "druh:program"),
     ("Složky", "druh:složka"),
 ];
-const DATES: &[(&str, &str)] = &[
+pub const DATES: &[(&str, &str)] = &[
     ("Dnes", "datum:dnes"),
     ("Včera", "datum:včera"),
     ("Tento týden", "datum:\"tento týden\""),
@@ -25,7 +25,7 @@ const DATES: &[(&str, &str)] = &[
     ("Letos", "datum:letos"),
     ("Loni", "datum:loni"),
 ];
-const SIZES: &[(&str, &str)] = &[
+pub const SIZES: &[(&str, &str)] = &[
     ("Prázdné", "velikost:prázdné"),
     ("Do 1 MB", "velikost:<1MB"),
     ("1 až 100 MB", "velikost:1MB..100MB"),

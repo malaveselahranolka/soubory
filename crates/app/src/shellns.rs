@@ -795,10 +795,12 @@ fn take(app: &mut App, listed: Listed) {
             crate::listsort::Order::of(t, folders_first).sort(&mut v, std::path::Path::new(""));
             t.entries = v;
             crate::search::narrow(t);
+            crate::sieve::narrow(t);
             t.error = None;
         }
         Err(e) => {
             t.entries.clear();
+            crate::sieve::narrow(t);
             t.error = Some(e);
         }
     }

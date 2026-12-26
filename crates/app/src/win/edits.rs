@@ -783,11 +783,14 @@ fn renamed(app: &mut App, old: &Path, name: &str, r: std::result::Result<(), Str
     let Some(i) = row else { return };
     let folders_first = app.prefs.folders_first;
     let t = app.tab_mut();
+    let was = t.entries[i].clone();
     t.entries[i].name = name.to_string();
     t.names_w.take();
     if let Some(f) = &mut t.entries[i].full {
         f.set_file_name(name);
     }
+    let now = t.entries[i].clone();
+    crate::sieve::renamed(t, &was, &now);
     // Search and Recents patch the item in place: its sort place and group follow.
     t.resort(folders_first);
     if here {

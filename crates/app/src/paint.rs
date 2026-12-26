@@ -82,6 +82,7 @@ pub fn over(top: Color, bottom: Color) -> Color {
 }
 
 pub fn paint(app: &mut App, c: &mut Canvas) {
+    crate::sieve::tidy(app);
     let t = app.theme.clone();
     let l = app.lay.clone();
     // Chrome: Mica shows through when it is on, otherwise the opaque token.
@@ -126,6 +127,7 @@ pub fn paint(app: &mut App, c: &mut Canvas) {
     crate::progress::view::paint_strip(app, c, &t);
     crate::pick::paint(app, c, &t);
     crate::progress::view::paint_panel(app, c, &t);
+    crate::sieve::paint(app, c, &t);
     crate::focus::draw(app, c, &t);
     crate::suggest::paint(app, c, &t);
     crate::batch::paint(app, c, &t);
@@ -899,11 +901,24 @@ fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
     let moving = columns::moving(app);
     for (k, (col, cx, cw)) in columns::rects(app).into_iter().enumerate() {
         let r = Rect::new(cx, h.y, cw, h.h);
-        if app.hover == Hit::Header(col) {
+        let arrow = Hit::HeaderMenu(col);
+        let open = crate::sieve::menu(app).is_some_and(|m| m.col == col);
+        if app.hover == Hit::Header(col) || app.hover == arrow || open {
             c.round(r.inset(2.0, 3.0), 5.0, t.hover);
         }
+        // The arrow of the filter shows under the pointer, for the keyboard, and as a mark while it holds.
+        let holds = crate::sieve::holds(tab, col);
+        let near = app.hover == Hit::Header(col) || app.hover == arrow || app.kb && app.focus == crate::app::Focus::Bar(Hit::Header(col));
+        let shows = holds || open || near && crate::sieve::offered(tab, col);
+        if shows {
+            let a = r.right(crate::sieve::ARROW).inset(0.0, 3.0).cut_right(2.0);
+            if app.hover == arrow {
+                c.round(a, 5.0, t.hover);
+            }
+            if holds { crate::sieve::mark(c, a, t.accent_glyph) } else { c.icon(g::DOWN, crate::phosphor::Weight::Bold, a, 10.0, t.ink2) }
+        }
         let room = if col == Col::Name { crate::boxes::indent(app) } else { 0.0 };
-        header_cell(c, t, r.cut_left(room), columns::title(&tab.loc, col), col, sorted_by(app, col), moving.is_some_and(|m| m.0 == col));
+        header_cell(c, t, r.cut_left(room), columns::title(&tab.loc, col), col, sorted_by(app, col), moving.is_some_and(|m| m.0 == col), shows);
         if k > 0 {
             c.vline(r.x, r.y + 8.0, r.b() - 8.0, t.edge);
         }
@@ -913,21 +928,28 @@ fn header(app: &App, c: &mut Canvas, t: &Theme, h: Rect) {
         let w = columns::rects(app).iter().find(|c| c.0 == col).map_or(0.0, |c| c.2);
         let r = Rect::new(x, h.y, w, h.h);
         c.round(r.inset(2.0, 3.0), 5.0, over(t.hover, t.card));
-        header_cell(c, t, r, columns::title(&tab.loc, col), col, None, false);
+        header_cell(c, t, r, columns::title(&tab.loc, col), col, None, false, false);
         c.round(Rect::new(line - 1.0, h.y + 4.0, 2.0, h.h - 8.0), 1.0, t.accent_glyph);
     }
     c.pop_clip();
 }
 
-/// A column's title with the arrow of the sorting. One being dragged away is faint.
-fn header_cell(c: &mut Canvas, t: &Theme, r: Rect, title: &str, col: Col, sorted: Option<bool>, faint: bool) {
+/// A column's title with the arrow of the sorting. One being dragged away is faint. `taken`: the
+/// right end is the filter's.
+#[allow(clippy::too_many_arguments)]
+fn header_cell(c: &mut Canvas, t: &Theme, r: Rect, title: &str, col: Col, sorted: Option<bool>, faint: bool, taken: bool) {
     let right = columns::right_aligned(col);
     let pad = if col == Col::Name { 28.0 } else { 8.0 };
     let tr = Rect::new(r.x + pad, r.y, (r.w - pad - 22.0).max(0.0), r.h);
     let ink = if faint { t.ink3 } else if sorted.is_some() { t.ink } else { t.ink2 };
     c.text(title, tr, Font::Small, ink, if right { Align::End } else { Align::Start });
     if let Some(asc) = sorted {
-        let gx = if right { tr.r() + 2.0 } else { tr.x + c.measure(title, Font::Small).min(tr.w) + 4.0 };
+        let w = c.measure(title, Font::Small).min(tr.w);
+        let gx = match (right, taken) {
+            (true, false) => tr.r() + 2.0,
+            (true, true) => (tr.r() - w - 18.0).max(r.x),
+            _ => tr.x + w + 4.0,
+        };
         c.icon(if asc { g::UP } else { g::DOWN }, crate::phosphor::Weight::Bold, Rect::new(gx, r.y, 14.0, r.h), 10.0, t.ink2);
     }
 }
@@ -1250,6 +1272,11 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             g::WARN,
             err.clone(),
             crate::placebar::hint(app).unwrap_or_else(|| "Zkuste to znovu (F5), nebo se vraťte zpět.".into()),
+        ),
+        (None, _) if crate::sieve::on(tab) && !crate::sieve::whole(tab).is_empty() => (
+            g::SEARCH,
+            "Filtru nic neodpovídá".into(),
+            "Zrušíte ho klávesou Esc nebo dole v okně.".into(),
         ),
         (None, Loc::Search { text, .. }) if text.is_empty() => (
             g::SEARCH,
@@ -1631,12 +1658,17 @@ pub fn bar_text(app: &App, k: usize) -> (String, f32) {
     let strip = crate::progress::view::strip_w(app, bar);
     let room = bar.w - close_w(app) - 44.0 - PATH_MIN - if strip > 0.0 { strip + 16.0 } else { 0.0 } - if has_slider(app, k) { SLIDER_W } else { 0.0 };
     let overview = matches!(app.tabs[k].loc, Loc::Usage { .. } | Loc::Duplicates(_));
+    // With a filter on it is a button (sieve.rs).
+    let room = if crate::sieve::on(&app.tabs[k]) { room - crate::sieve::PILL } else { room };
     let mut w = g.measure(&s, Font::Caption);
     while w > room && (overview || crate::panes::other(app).is_some()) {
         // A comma in a name is not where a part ends.
         let Some(end) = s.rfind(", ").filter(|_| !s.contains('„')) else { break };
         s.truncate(end);
         w = g.measure(&s, Font::Caption);
+    }
+    if crate::sieve::on(&app.tabs[k]) {
+        return (s, w.min(260.0) + crate::sieve::PILL);
     }
     (s, w.min(if overview { room.max(260.0) } else { 260.0 }))
 }
@@ -1764,6 +1796,9 @@ pub fn status_hit(app: &App, x: f32, y: f32) -> Hit {
     if slider.w > 0.0 && slider.inset(-4.0, 0.0).contains(x, y) {
         return Hit::IconSlider;
     }
+    if crate::sieve::pill(app).is_some_and(|r| r.contains(x, y)) {
+        return Hit::SieveOff;
+    }
     let crumbs = crumb_layout(app);
     if let Some(k) = crumbs.iter().position(|(r, ..)| r.contains(x, y)) {
         return Hit::Crumb(k);
@@ -1846,6 +1881,8 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     }
     if let Some(r) = crate::shelfbar::chip(app) {
         crate::shelfbar::paint_chip(app, c, t, r);
+    } else if let Some(r) = crate::sieve::pill(app) {
+        crate::sieve::paint_pill(app, c, t, r, &bar_text(app, app.cur).0);
     } else if count.w > 0.0 {
         // The box is wider than the text, so that rounding never cuts its end.
         let w = if count.w > 260.0 { count.w + 2.0 } else { 260.0 }.min(count.r() - s.x - 8.0);
@@ -1920,11 +1957,12 @@ pub fn status_text(app: &App, k: usize) -> String {
     } else {
         match tab.loc {
             Loc::Usage { .. } if tab.find.filter.is_empty() => crate::usage::status_line(tab),
+            _ if crate::sieve::on(tab) => crate::sieve::count(tab),
             _ => crate::search::cut(tab).map_or_else(|| items(n), |s| format!("{s} položek")),
         }
     };
     match tab.loc.folder().and_then(crate::facts::free_in) {
-        Some(free) if sel == 0 => format!("{base}, {} volných", fsys::format_size(free)),
+        Some(free) if sel == 0 && !crate::sieve::on(tab) => format!("{base}, {} volných", fsys::format_size(free)),
         _ => base,
     }
 }

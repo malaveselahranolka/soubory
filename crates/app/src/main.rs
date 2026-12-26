@@ -84,6 +84,7 @@ mod search;
 mod sel;
 mod shelf;
 mod shelfbar;
+mod sieve;
 mod session;
 mod settings;
 mod share;

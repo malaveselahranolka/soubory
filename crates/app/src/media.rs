@@ -8,6 +8,7 @@ use crate::fsys::{self, Entry, SortKey};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::StructuredStorage::*;
@@ -54,6 +55,44 @@ thread_local! {
 /// Files that have any of this. The rest is never opened.
 fn has(e: &Entry) -> bool {
     !e.is_dir && !e.is_placeholder() && e.shell.is_none() && matches!(crate::fileicons::category(&crate::fileicons::ext_of(e), &e.name), Cat::Image | Cat::Audio | Cat::Video)
+}
+
+/// Grows as values come (the open filter of a column counts them anew).
+static NEWS: AtomicU64 = AtomicU64::new(0);
+
+pub fn news() -> u64 {
+    NEWS.load(Ordering::Relaxed)
+}
+
+/// The value the whole folder has to be read for: it is sorted or filtered by it.
+fn demand(app: &App) -> Option<Prop> {
+    let t = app.tab();
+    let col = |c: SortKey| if let SortKey::Media(p) = c { Some(p) } else { None };
+    col(t.sort).or_else(|| t.sieve.picks.iter().find_map(|p| col(p.0))).or_else(|| crate::sieve::menu(app).and_then(|m| col(m.col)))
+}
+
+/// All of the place, also what a filter hides, for `WHOLE`.
+fn list_of(app: &App) -> (usize, usize, Option<Prop>) {
+    let v = crate::sieve::whole(app.tab());
+    (v.as_ptr() as usize, v.len(), demand(app))
+}
+
+/// Not all of the folder is read yet.
+pub fn reading(app: &App) -> bool {
+    !app.offscreen && demand(app).is_some() && WHOLE.with(|w| w[app.tab().right as usize].get()) != list_of(app)
+}
+
+/// How long something plays, as a class of a filter or a group: its place and label.
+pub fn length_class(length: u64) -> (i64, String) {
+    let (k, l) = match length / 10_000_000 {
+        _ if length == 0 => (i64::MAX, crate::sieve::NONE),
+        0..60 => (0, "Do 1 minuty"),
+        60..300 => (1, "1 až 5 minut"),
+        300..1800 => (2, "5 až 30 minut"),
+        1800..3600 => (3, "30 až 60 minut"),
+        _ => (4, "Nad 1 hodinu"),
+    };
+    (k, l.into())
 }
 
 fn known(p: &Path, e: &Entry) -> Option<Arc<Info>> {
@@ -163,14 +202,14 @@ pub fn ask(app: &mut App) {
     }
     let mut list = WANTED.with(|w| std::mem::take(&mut *w.borrow_mut()));
     let t = app.tab();
-    let by = if let SortKey::Media(p) = t.sort { Some(p) } else { None };
-    let (side, whole) = (t.right as usize, (t.entries.as_ptr() as usize, t.entries.len(), by));
+    let (side, whole) = (t.right as usize, list_of(app));
+    let by = whole.2;
     let sorting = by.is_some() && !t.loading && WHOLE.with(|w| w[side].get()) != whole;
     if sorting {
         let dir = t.dir();
         let k = KNOWN.lock().unwrap();
         let shown: std::collections::HashSet<PathBuf> = list.iter().map(|x| x.0.clone()).collect();
-        let missing = t.entries.iter().filter(|e| has(e)).map(|e| (e.path_in(&dir), e.modified)).filter(|(p, m)| k.get(p).is_none_or(|x| x.0 != *m) && !shown.contains(p));
+        let missing = crate::sieve::whole(t).iter().filter(|e| has(e)).map(|e| (e.path_in(&dir), e.modified)).filter(|(p, m)| k.get(p).is_none_or(|x| x.0 != *m) && !shown.contains(p));
         // Enough for this round and to know whether there is more.
         list.extend(missing.take(200));
         if list.is_empty() {
@@ -190,15 +229,16 @@ pub fn ask(app: &mut App) {
     let (free, loc) = (Free, t.loc.clone());
     crate::bg::run(app, move || read_all(list), move |app, _| {
         drop(free);
-        // The last part of a sorted folder: now it can be put in order.
+        NEWS.fetch_add(1, Ordering::Relaxed);
+        // The last part of a sorted or filtered folder: now it can be put in order.
         crate::panes::showing(app, &loc, |app| {
-            if !sorting || by.is_none_or(|p| app.tab().sort != SortKey::Media(p)) || !complete(app) {
+            if !sorting || demand(app) != by || !complete(app) {
                 return;
             }
             app.tab_mut().resort_pending = true;
             app.flush_deferred();
-            let t = app.tab();
-            WHOLE.with(|w| w[t.right as usize].set((t.entries.as_ptr() as usize, t.entries.len(), by)));
+            let now = list_of(app);
+            WHOLE.with(|w| w[app.tab().right as usize].set(now));
         });
         app.invalidate();
         crate::quicklook::repaint();
@@ -208,7 +248,7 @@ pub fn ask(app: &mut App) {
 fn complete(app: &App) -> bool {
     let (t, k) = (app.tab(), KNOWN.lock().unwrap());
     let dir = t.dir();
-    t.entries.iter().filter(|e| has(e)).all(|e| k.get(&e.path_in(&dir)).is_some_and(|x| x.0 == e.modified))
+    crate::sieve::whole(t).iter().filter(|e| has(e)).all(|e| k.get(&e.path_in(&dir)).is_some_and(|x| x.0 == e.modified))
 }
 
 /// The next question may be asked: this one came back, or its window has closed.

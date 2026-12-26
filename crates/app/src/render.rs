@@ -279,6 +279,16 @@ pub fn cli(args: &[String]) -> i32 {
         app.relayout();
         (0..n).for_each(|_| crate::focus::next(&mut app, false));
     }
+    // `--sieve "kind=Složka|Dokument PDF;size"`: the filter in the column headers (sieve::dev).
+    if let Some(s) = arg(args, "--sieve") {
+        app.relayout();
+        crate::sieve::dev(&mut app, s);
+    }
+    // `--hover-head kind[:arrow]`
+    if let Some(s) = arg(args, "--hover-head") {
+        let (id, arrow) = s.split_once(':').map_or((s, false), |x| (x.0, true));
+        app.hover = crate::columns::from_id(id).map_or(Hit::None, |c| if arrow { Hit::HeaderMenu(c) } else { Hit::Header(c) });
+    }
     if let Some(hv) = arg(args, "--hover").and_then(|v| v.parse::<usize>().ok()) {
         app.hover = Hit::Row(hv);
     }

@@ -289,7 +289,9 @@ pub fn hit(app: &App, x: f32) -> Hit {
     if let Some((c, ..)) = cols.iter().rev().find(|(_, cx, cw)| (x - cx - cw).abs() <= EDGE) {
         return Hit::HeaderEdge(*c);
     }
-    cols.iter().find(|(_, cx, cw)| x >= *cx && x < cx + cw).map_or(Hit::Empty, |c| Hit::Header(c.0))
+    cols.iter().find(|(_, cx, cw)| x >= *cx && x < cx + cw).map_or(Hit::Empty, |&(c, cx, cw)| {
+        if x >= cx + cw - crate::sieve::ARROW && crate::sieve::offered(app.tab(), c) { Hit::HeaderMenu(c) } else { Hit::Header(c) }
+    })
 }
 
 pub fn press(app: &mut App, h: Hit, x: f32) {
@@ -447,11 +449,22 @@ pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
     const FIT: u32 = 1;
     const FIT_ALL: u32 = 2;
     const RESET: u32 = 3;
+    const FILTER: u32 = 4;
+    const UNFILTER: u32 = 5;
     const COL0: u32 = 10;
     let cols = choices(app);
     let set = shown(app);
     let cmd = unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
+        if let Some(c) = over.filter(|c| crate::sieve::offered(app.tab(), *c)) {
+            append(m, FILTER, "Filtrovat…\tŠipka dolů", crate::sieve::holds(app.tab(), c), true);
+        }
+        if crate::sieve::on(app.tab()) {
+            append(m, UNFILTER, "Zrušit filtr\tEsc", false, true);
+        }
+        if GetMenuItemCount(Some(m)) > 0 {
+            sep(m);
+        }
         if over.is_some() {
             append(m, FIT, "Přizpůsobit šířku sloupce", false, true);
         }
@@ -470,6 +483,8 @@ pub fn menu(app: &mut App, over: Option<Col>, pt: POINT) {
         cmd
     };
     match cmd {
+        FILTER => over.into_iter().for_each(|c| crate::sieve::open(app, c)),
+        UNFILTER => crate::sieve::clear(app),
         FIT => over.into_iter().for_each(|c| fit(app, c)),
         FIT_ALL => {
             let set = shown(app).iter().map(|c| (c.0, fitting(app, c.0))).collect();
