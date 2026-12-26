@@ -74,7 +74,7 @@ pub fn is(e: &Entry) -> bool {
     e.attrs & LINK != 0 || e.attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 && e.full.is_some() && e.shell.is_none() && !e.is_placeholder()
 }
 
-/// How often this thread asked a disk about a folder on the way.
+// How often this thread asked a disk about a folder on the way.
 #[cfg(test)]
 thread_local!(pub static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 

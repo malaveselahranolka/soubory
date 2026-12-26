@@ -98,6 +98,28 @@ fn mixed(tag: &str) -> Own {
     t
 }
 
+/// Names that Windows reads as others ([`fsys::odd`]): the pairs are the right ones, and copying one says
+/// that it cannot be done and leaves both twins as they are.
+#[test]
+fn a_name_that_windows_reads_as_another_one_is_not_copied() {
+    let t = Own::new("odd");
+    for (side, rel, text) in [(LEFT, "x.txt", "stejný"), (RIGHT, "x.txt", "stejný"), (LEFT, "x.txt.", "s tečkou"), (LEFT, r"D\a", "v D"), (RIGHT, r"D\a", "v D"), (LEFT, r"D.\b", "v D s tečkou")] {
+        let p = fsys::exact(&t.p(side, rel));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+    }
+    let files = |side: usize| ["x.txt", "x.txt.", r"D\a", r"D.\b"].map(|n| std::fs::read_to_string(fsys::exact(&t.p(side, n))).ok());
+    let was = [files(LEFT), files(RIGHT)];
+    let plan = t.plan(LEFT);
+    let mut rels: Vec<_> = plan.iter().map(|d| d.rel.to_string_lossy().into_owned()).collect();
+    rels.sort();
+    assert_eq!(rels, ["D.", "x.txt."]);
+    let (r, o) = go(&t, plan, never);
+    assert_eq!((o.copied, r.failed.len(), [files(LEFT), files(RIGHT)]), (0, 2, was), "{r:?}");
+    assert!(r.failed.iter().all(|f| ops::reason(HRESULT(f.hr)).contains("Windows")), "{r:?}");
+}
+
 /// `run` on this thread as an operation the user cancels when `cancel` says so.
 fn go(t: &Own, plan: Vec<Diff>, cancel: impl Fn(u64, u64) -> bool + Send + 'static) -> (Report, Outcome) {
     let (roots, out) = (t.roots(), Arc::new(Mutex::new(Outcome::default())));
