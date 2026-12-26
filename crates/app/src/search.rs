@@ -456,6 +456,7 @@ pub fn check_disks(a: &mut App) {
 fn drop_read(a: &mut App, out: impl Fn(&Disks, &Path) -> bool) {
     let cur = a.cur;
     let on_screen: Vec<usize> = crate::panes::shown(a).collect();
+    let mut any = false;
     for k in 0..a.tabs.len() {
         let t = &mut a.tabs[k];
         let mut gone = elsewhere::leave(&mut t.find.elsewhere, &out);
@@ -471,6 +472,7 @@ fn drop_read(a: &mut App, out: impl Fn(&Disks, &Path) -> bool) {
         if gone.is_empty() {
             continue;
         }
+        any = true;
         if on_screen.contains(&k) {
             // A name that is being typed there would go to the other disk's file.
             if k == cur && t.selected_paths().iter().any(|p| p.ancestors().any(|d| gone.contains(d))) {
@@ -482,8 +484,10 @@ fn drop_read(a: &mut App, out: impl Fn(&Disks, &Path) -> bool) {
         show(a);
         a.cur = cur;
     }
-    a.flush_deferred();
-    a.invalidate();
+    if any {
+        a.flush_deferred();
+        a.invalidate();
+    }
 }
 
 /// The folder a tab's search is limited to, also when one that was found is open beside it.
