@@ -16,7 +16,9 @@ pub static ONE: Mutex<()> = Mutex::new(());
 impl Own {
     fn new(tag: &str) -> Own {
         let _ = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
-        Own(Trees::new(&format!("copy-{tag}")), ONE.lock().unwrap_or_else(|e| e.into_inner()))
+        // First the turn: a test with the same tag would empty the folder of the one that runs.
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        Own(Trees::new(&format!("copy-{tag}")), one)
     }
 
     fn p(&self, side: usize, rel: &str) -> PathBuf {

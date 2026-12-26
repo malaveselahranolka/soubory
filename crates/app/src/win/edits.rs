@@ -413,6 +413,15 @@ pub fn renaming(app: &App) -> bool {
     edit_of(app.hwnd, EditKind::Rename).is_some()
 }
 
+/// fm renamed or moved a folder above the item whose name is being typed (follow.rs): the item is there now.
+pub fn follow_rename(owner: HWND, ways: &crate::follow::Ways) {
+    EDITS.with(|e| {
+        for x in e.borrow_mut().iter_mut().filter(|x| x.owner == owner && x.kind == EditKind::Rename) {
+            x.path = ways.path(&x.path).unwrap_or(std::mem::take(&mut x.path));
+        }
+    });
+}
+
 /// The open rename field, the row of the item it was opened on and that item's path. The row
 /// follows the item when the list changed under the field; None when the item is gone.
 pub(super) fn rename_edit(app: &App) -> Option<(HWND, Option<usize>, PathBuf)> {
@@ -1238,6 +1247,28 @@ mod tests {
         for n in ["A.txt", "", "a.txt", "b.txt"] {
             assert_eq!(name_problem(&app, 0, n), None);
         }
+    }
+
+    /// The folder is renamed in another window while a name is being typed: it is still that item's.
+    #[test]
+    fn a_name_being_typed_goes_with_the_folder() {
+        let dir = std::env::temp_dir().join(format!("fm-rename-follow-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        ["1.txt", "2.txt"].iter().for_each(|n| std::fs::write(dir.join("a").join(n), "x").unwrap());
+        let mut app = Box::new(App::new(Loc::Folder(dir.join("a"))));
+        app.offscreen = true;
+        app.reload(None);
+        super::super::stand_in(&mut app);
+        let path = app.tab().path_of(1);
+        EDITS.with(|e| e.borrow_mut().push(Edit { owner: app.hwnd, hwnd: HWND::default(), kind: EditKind::Rename, index: 1, path, font: Default::default(), brush: Default::default(), bg: Default::default(), fg: Default::default(), scale: 1.0 }));
+        let mut other = App::new(Loc::Folder(dir.clone()));
+        other.offscreen = true;
+        crate::shell::rename(&mut other, &dir.join("a"), "b", |_, _, _, r| assert_eq!(r, Ok(())));
+        let field = rename_edit(&app);
+        EDITS.with(|e| e.borrow_mut().clear());
+        assert_eq!(app.tab().loc, Loc::Folder(dir.join("b")));
+        assert_eq!(field.map(|e| (e.1, e.2)), Some((Some(1), dir.join(r"b\2.txt"))));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

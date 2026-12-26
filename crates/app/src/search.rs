@@ -60,6 +60,7 @@ struct Walk {
     progress: Progress,
     /// Hits the list does not have yet: the tab was hidden or the rows were held.
     fresh: bool,
+    ended: Option<std::time::Instant>,
 }
 const SERVICE_READY: usize = 1;
 /// No disk to index: folders are walked.
@@ -543,7 +544,32 @@ pub fn after_operation(a: &mut App) {
     crate::dups::after_operation(a);
 }
 
+/// fm renamed or moved something: what a walk has found leads to where it is now. When the searched folder
+/// itself went, or one in it before the walk was over, it is searched again (in a column once that is the
+/// active one). True: the tab shows it.
+pub fn follow(t: &mut Tab, ways: &crate::follow::Ways) -> bool {
+    let mut places = std::iter::once(&t.loc).chain(t.cols_left.iter().filter_map(|p| p.place.as_ref()));
+    let Some(scope) = places.find_map(|l| if let Loc::Search { scope, .. } = l { scope.clone() } else { None }) else { return false };
+    let walk = t.find.running.as_mut().and_then(|r| r.walk.as_mut());
+    if ways.path(&scope).is_some() || walk.as_ref().is_some_and(|w| ways.spoils(&scope, w.ended)) {
+        t.find.running = None;
+        return matches!(t.loc, Loc::Search { .. });
+    }
+    let Some(w) = walk else { return false };
+    w.found.retain_mut(|e| {
+        let Some(to) = e.full.as_ref().and_then(|p| ways.path(p)) else { return true };
+        if to.file_name() != e.full.as_ref().and_then(|p| p.file_name()) {
+            (e.name, e.label) = (crate::shell::ops::name(&to), None);
+        }
+        w.fresh = true;
+        crate::usage::under(&to, &scope) && e.full.replace(to).is_some()
+    });
+    false
+}
+
 fn clean_up(a: &mut App) {
+    // (`follow`.)
+    show_walk(a);
     if crate::usage::after_operation(a) {
         rerun_soon();
     }
@@ -898,7 +924,7 @@ fn stop_walk(t: &mut Tab, root: &str) {
         r.token.cancel();
         // A report already on its way must not say that it goes on.
         r.generation = next_gen();
-        w.progress.done = true;
+        (w.progress.done, w.ended) = (true, Some(std::time::Instant::now()));
     }
 }
 
@@ -1027,11 +1053,8 @@ pub fn run(app: &mut App) {
             let dir = scope.as_ref().map(|p| p.to_string_lossy().into_owned());
             let start = std::time::Instant::now();
             let order = order.as_ref().map(|cmp| fm_index::Order { cmp, kind: by_kind.then_some(&kind_key) });
-            let found = svc.find(&text, dir.as_deref(), hidden, LIMIT, order.as_ref(), &token);
+            let found = index_of(svc, scope.as_deref(), &token, |s| s.find(&text, dir.as_deref(), hidden, LIMIT, order.as_ref(), &token));
             let took = start.elapsed();
-            // Not held through the stats and the walk below: closing the app waits for every
-            // query's reference.
-            drop(svc);
             let Some(found) = found else { return };
             if found.covered || scope.is_none() {
                 // Attributes only (no file is opened, placeholders stay online), at most LIMIT.
@@ -1056,6 +1079,26 @@ pub fn run(app: &mut App) {
     });
 }
 
+/// What the index finds in `scope`; None when the search was cancelled. The service is not held through what
+/// comes after it (the stats, the walk): closing the app waits for every query's reference.
+fn index_of(svc: Arc<Service>, scope: Option<&Path>, token: &CancelToken, ask: impl Fn(&Service) -> Option<Found>) -> Option<Found> {
+    let mut found = ask(&svc)?;
+    let svc = Arc::downgrade(&{ svc });
+    // It has yet to hear that the folder has this name now.
+    while let Some(dir) = scope.filter(|p| !found.covered && crate::usage::just_moved(p)) {
+        if token.is_cancelled() {
+            return None;
+        }
+        let svc = svc.upgrade()?;
+        if !svc.covers(&dir.to_string_lossy()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        found = ask(&svc)?;
+    }
+    Some(found)
+}
+
 /// Hub message: results for the tab whose search asked, in whichever window it is now. Stale
 /// ones (typed on, left the search) have no such tab.
 pub fn arrived(l: LPARAM) {
@@ -1075,6 +1118,7 @@ fn take(app: &mut App, reply: &mut Option<Reply>) {
             // The first report clears what the last query found.
             w.fresh |= !v.is_empty() || p.done || w.progress == Progress { at: w.progress.at.clone(), ..Default::default() };
             w.found.extend(v);
+            w.ended = p.done.then(std::time::Instant::now);
             w.progress = p;
             if shown {
                 crate::panes::with_pane(app, k, show_walk);
@@ -1255,6 +1299,143 @@ mod tests {
         assert!(!token.is_cancelled());
         stop_walk(t, r"N:\");
         assert!(token.is_cancelled());
+    }
+
+    /// Nobody walks a second time for what fm itself renamed: the hits lead where their files are now.
+    #[test]
+    fn what_a_walk_has_found_goes_with_the_folder() {
+        let (mut app, d) = crate::panes::tests::real("find-follow");
+        std::fs::create_dir_all(d.join(r"p\2024")).unwrap();
+        ["x.txt", r"2024\f1.txt", r"2024\f2.txt"].iter().for_each(|n| std::fs::write(d.join("p").join(n), "faktura").unwrap());
+        let search = Loc::Search { text: "obsah:faktura".into(), scope: Some(d.join("p")) };
+        let found = || {
+            let mut v = fsys::list_dir(&d.join("p"), false).unwrap();
+            v.retain(|e| !e.is_dir);
+            v.iter_mut().for_each(|e| e.full = Some(d.join("p").join(&e.name)));
+            let sub = fsys::list_dir(&d.join(r"p\2024"), false).unwrap();
+            v.extend(sub.into_iter().map(|e| Entry { full: Some(d.join(r"p\2024").join(&e.name)), ..e }));
+            Some(Running { token: CancelToken::new(), generation: 7, walk: Some(Walk { found: v, progress: Progress { done: true, ..Default::default() }, fresh: true, ended: Some(std::time::Instant::now()) }) })
+        };
+        let t = app.tab_mut();
+        (t.loc, t.find.running) = (search.clone(), found());
+        show_walk(&mut app);
+        let rows = |app: &App| {
+            let mut v: Vec<String> = app.tab().entries.iter().map(|e| e.full.as_ref().unwrap().strip_prefix(&d).unwrap().display().to_string()).collect();
+            v.sort();
+            v
+        };
+        let rename = |app: &mut App, from: &str, to: &str| crate::shell::rename(app, &d.join(from), to, |_, _, _, r| assert_eq!(r, Ok(())));
+        assert_eq!(rows(&app), [r"p\2024\f1.txt", r"p\2024\f2.txt", r"p\x.txt"]);
+        rename(&mut app, r"p\2024", "archiv");
+        assert_eq!(rows(&app), [r"p\archiv\f1.txt", r"p\archiv\f2.txt", r"p\x.txt"]);
+        // (Undo in this window searches again by itself, `select_back`.)
+        rename(&mut app, r"p\archiv", "2024");
+        assert_eq!(rows(&app), [r"p\2024\f1.txt", r"p\2024\f2.txt", r"p\x.txt"]);
+        // Out of the searched folder.
+        std::fs::rename(d.join(r"p\2024\f1.txt"), d.join(r"a\f1.txt")).unwrap();
+        crate::follow::done(Some(&mut app), &[crate::shell::ops::Fact::Moved(d.join(r"p\2024\f1.txt"), d.join(r"a\f1.txt"))], None);
+        crate::undo::refresh(&mut app);
+        assert_eq!(rows(&app), [r"p\2024\f2.txt", r"p\x.txt"]);
+        // In a column, and the searched folder itself: it is searched again where it is now.
+        let t = app.tab_mut();
+        (t.loc, t.view, t.find.running) = (Loc::Folder(d.join(r"p\2024")), View::Columns, found());
+        t.cols_left = vec![crate::views::Pane::new("".into())];
+        t.cols_left[0].place = Some(search);
+        crate::follow::done(Some(&mut app), &[crate::shell::ops::Fact::Moved(d.join("p"), d.join("q"))], None);
+        assert!(app.tab().find.running.is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A walk that is under way has the old paths of what it is still to read: it begins anew.
+    #[test]
+    fn a_walk_begins_anew_when_a_folder_in_it_is_renamed() {
+        let (mut app, d) = crate::panes::tests::real("find-anew");
+        std::fs::create_dir_all(d.join(r"p\2024")).unwrap();
+        ["x.txt", r"2024\f.txt"].iter().for_each(|n| std::fs::write(d.join("p").join(n), "faktura").unwrap());
+        let start = |app: &mut App| {
+            let token = CancelToken::new();
+            let x = Entry { full: Some(d.join(r"p\x.txt")), ..fsys::entry_of(&d.join(r"p\x.txt")).unwrap() };
+            let t = app.tab_mut();
+            t.loc = Loc::Search { text: "obsah:faktura".into(), scope: Some(d.join("p")) };
+            t.find.running = Some(Running { token: token.clone(), generation: 7, walk: Some(Walk { found: vec![x], ..Default::default() }) });
+            token
+        };
+        let rename = |app: &mut App, from: &str, to: &str| crate::shell::rename(app, &d.join(from), to, |_, _, _, r| assert_eq!(r, Ok(())));
+        let token = start(&mut app);
+        rename(&mut app, r"p\2024", "archiv");
+        assert!(token.is_cancelled(), "the renamed folder is never searched");
+        // One file: what was found goes along, and the walk goes on.
+        let token = start(&mut app);
+        rename(&mut app, r"p\x.txt", "y.txt");
+        assert!(!token.is_cancelled());
+        assert_eq!(app.tab().find.running.as_ref().unwrap().walk.as_ref().unwrap().found[0].name, "y.txt");
+        rename(&mut app, r"p\y.txt", "x.txt");
+        // Its last word may come before that of the operation: only what was over before that one began counts.
+        for (over_before, stays) in [(true, true), (false, false)] {
+            let token = start(&mut app);
+            let earlier = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let w = app.tab_mut().find.running.as_mut().unwrap().walk.as_mut().unwrap();
+            (w.progress.done, w.ended) = (true, Some(std::time::Instant::now()));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let began = if over_before { std::time::Instant::now() } else { earlier };
+            crate::follow::done(Some(&mut app), &[crate::shell::ops::Fact::Moved(d.join(r"p\2024"), d.join(r"p\archiv"))], Some(began));
+            assert_eq!(token.is_cancelled(), !stays);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The index hears of a rename a moment after fm has made it, and until then a search there waits. What
+    /// it never hears of is walked.
+    #[test]
+    fn a_search_in_a_renamed_folder_waits_for_the_index() {
+        let d = std::env::temp_dir().join(format!("fm-find-heard-{}", std::process::id()));
+        std::fs::create_dir_all(d.join(r"disk\data")).unwrap();
+        std::fs::write(d.join(r"disk\data\smlouva.txt"), "x").unwrap();
+        let disk = d.join("disk");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let heard = move |e| if matches!(e, Event::Ready { .. }) { _ = tx.lock().unwrap().send(()) };
+        let svc = Arc::new(Service::start(vec![disk.to_string_lossy().into_owned()], d.join("data"), Box::new(heard)));
+        rx.recv_timeout(std::time::Duration::from_secs(300)).expect("the index is ready");
+        let letter = disk.to_string_lossy().chars().next().unwrap();
+        // It is deaf from here on.
+        assert!(svc.release(letter, std::time::Duration::from_secs(300)));
+        let token = CancelToken::new();
+        let find = |svc: &Arc<Service>, dir: &Path, token: &CancelToken| {
+            let at = dir.to_string_lossy().into_owned();
+            index_of(svc.clone(), Some(dir), token, |s| s.find("smlouva", Some(&at), false, 10, None, token)).map(|f| (f.covered, f.total))
+        };
+        std::fs::rename(disk.join("data"), disk.join("data1")).unwrap();
+        assert_eq!(find(&svc, &disk.join("data1"), &token), Some((false, 0)));
+        std::fs::rename(disk.join("data1"), disk.join("data2")).unwrap();
+        crate::usage::changed(&crate::shell::ops::Report { facts: vec![crate::shell::ops::Fact::Moved(disk.join("data1"), disk.join("data2"))], ..Default::default() });
+        let (s, at) = (svc.clone(), disk.join("data2"));
+        let t = std::thread::spawn(move || find(&s, &at, &CancelToken::new()));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        svc.resume(letter);
+        assert_eq!(t.join().unwrap(), Some((true, 1)));
+        // It will never know what is not on its disk or is left out, nor what is gone.
+        let asked = |dir: PathBuf| {
+            let (at, n) = (dir.to_string_lossy().into_owned(), std::cell::Cell::new(0));
+            crate::usage::changed(&crate::shell::ops::Report { facts: vec![crate::shell::ops::Fact::NewDir(dir.clone())], ..Default::default() });
+            let found = index_of(svc.clone(), Some(&dir), &token, |s| {
+                n.set(n.get() + 1);
+                s.find("smlouva", Some(&at), false, 10, None, &token)
+            });
+            (found.map(|f| f.covered), n.get())
+        };
+        std::fs::create_dir_all(d.join("flash")).unwrap();
+        std::fs::create_dir_all(disk.join(r"node_modules\m")).unwrap();
+        assert_eq!([d.join("flash"), disk.join(r"node_modules\m"), disk.join("pryc")].map(asked), [(Some(false), 1); 3]);
+        // Typed on: nobody waits.
+        assert!(svc.release(letter, std::time::Duration::from_secs(300)));
+        std::fs::create_dir(disk.join("neni")).unwrap();
+        crate::usage::changed(&crate::shell::ops::Report { facts: vec![crate::shell::ops::Fact::NewDir(disk.join("neni"))], ..Default::default() });
+        token.cancel();
+        assert_eq!(find(&svc, &disk.join("neni"), &token), None);
+        Arc::into_inner(svc).unwrap().stop();
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

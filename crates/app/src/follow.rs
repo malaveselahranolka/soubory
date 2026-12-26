@@ -8,12 +8,15 @@ use crate::{
     sel::Selection,
     shell::ops::{Fact, key},
     shellns::{self, ShellId},
-    tags, views,
+    tags,
+    usage::under,
+    views,
 };
 use std::{
     cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 /// From where to where, one after another as it happened: a swap goes a → x, b → a, x → b.
@@ -23,12 +26,14 @@ pub struct Ways {
     ways: Vec<(PathBuf, PathBuf, bool)>,
     /// The ways that begin at a path.
     from: HashMap<String, Vec<usize>>,
+    /// When the operation began.
+    began: Option<Instant>,
     /// Archives where they are now, as places.
     archives: RefCell<HashMap<PathBuf, Option<Loc>>>,
 }
 
 impl Ways {
-    fn of(facts: &[Fact]) -> Ways {
+    pub fn of(facts: &[Fact]) -> Ways {
         let mut w = Ways::default();
         let merged = facts.iter().any(|f| matches!(f, Fact::DirGone(_)));
         // Where the items of a folder went that stay beside each other.
@@ -71,6 +76,24 @@ impl Ways {
             (now, next, merged) = (to, i + 1, merged | self.ways[i].2);
         }
         (now.as_os_str() != p.as_os_str()).then_some((now, merged))
+    }
+
+    /// Something else came to `p`, or to a folder above it. (Out of the bin comes what was there.)
+    pub fn came(&self, p: &Path) -> bool {
+        self.ways.iter().any(|w| !tags::binned(&w.0) && p.ancestors().any(|d| key(d) == key(&w.1)))
+    }
+
+    /// Whether work that goes through `dir` by its paths has to begin anew: a folder in it, or above it,
+    /// moved before the work `ended`. It may have been read before and after, or not at all, and no
+    /// following of paths makes up for that. What had ended before the operation began is only led.
+    pub fn spoils(&self, dir: &Path, ended: Option<Instant>) -> bool {
+        if ended.is_some_and(|e| self.began.is_none_or(|b| e < b)) {
+            return false;
+        }
+        let near = |p: &Path| under(p, dir) || under(dir, p);
+        let to: Vec<PathBuf> = self.ways.iter().filter(|w| near(&w.0) || near(&w.1)).map(|w| w.1.clone()).collect();
+        // (A file that moved is missing in the work or there twice, one file: no reason to begin anew.)
+        !to.is_empty() && crate::bg::within(crate::shell::DRAG_WAIT, move || to.iter().any(|p| p.is_dir())).unwrap_or(true)
     }
 
     fn put(&self, p: &mut PathBuf) -> bool {
@@ -149,19 +172,22 @@ pub fn lead(chain: &mut Vec<PathBuf>, loc: &Loc) {
 }
 
 /// An operation of fm's ended. Before what waits for it: that lists the open folder again. `app`: the
-/// window that asked, the others are looked up.
-pub fn done(mut app: Option<&mut App>, facts: &[Fact]) {
-    let ways = Ways::of(facts);
+/// window that asked, the others are looked up. `began`: when it did; None: a moment ago.
+pub fn done(mut app: Option<&mut App>, facts: &[Fact], began: Option<Instant>) {
+    let ways = Ways { began, ..Ways::of(facts) };
     if ways.ways.is_empty() {
         return;
     }
     crate::viewstore::moved(&ways, app.as_deref().is_none_or(|a| a.pick.is_none()));
+    crate::dups::follow_last(&ways);
     let mut any = crate::tabs::each_closed(|t| tab(t, &ways, false));
     let hwnd = app.as_deref().map_or_else(Default::default, |a| a.hwnd);
     if let Some(app) = &mut app {
         any |= window(app, &ways, true);
     }
     crate::win::for_each_other_app(hwnd, |a| any |= window(a, &ways, false));
+    crate::prefs::follow(app, &ways);
+    crate::session::follow(&ways);
     if any {
         crate::session::touch();
     }
@@ -170,6 +196,8 @@ pub fn done(mut app: Option<&mut App>, facts: &[Fact]) {
 fn window(app: &mut App, ways: &Ways, asked: bool) -> bool {
     crate::tree::follow(app, ways);
     crate::actions::merge::follow(app, ways);
+    crate::win::follow_rename(app.hwnd, ways);
+    crate::compare::moved(app, ways);
     let cur = app.cur;
     let moved: Vec<bool> = app.tabs.iter_mut().enumerate().map(|(k, t)| tab(t, ways, asked && k == cur)).collect();
     if !moved.contains(&true) {
@@ -209,6 +237,7 @@ fn tab(t: &mut Tab, ways: &Ways, asked: bool) -> bool {
     if !asked {
         ways.rows(&dir, &t.sel, &mut t.entries);
     }
+    let again = crate::search::follow(t, ways);
     let moved = ways.loc(&mut t.loc);
     if moved {
         // The same rows, until they are listed where they are now.
@@ -220,7 +249,9 @@ fn tab(t: &mut Tab, ways: &Ways, asked: bool) -> bool {
         (t.usage, t.stale) = (Default::default(), true);
         lead(&mut t.chain, &t.loc);
     }
-    views::follow(t, ways, moved)
+    let anew = crate::dups::follow(t, ways, moved) | again;
+    t.stale |= anew;
+    views::follow(t, ways, moved) | anew
 }
 
 #[cfg(test)]
@@ -347,7 +378,7 @@ mod tests {
         undo::undo(&mut app);
         assert_eq!(marks(&app), [(d.clone(), "p".into()), (d.join("p"), "x".into())]);
         // Moved elsewhere: the columns are those that lead there.
-        done(Some(&mut app), &[Fact::Moved(d.join("p"), d.join(r"a\p"))]);
+        done(Some(&mut app), &[Fact::Moved(d.join("p"), d.join(r"a\p"))], None);
         std::fs::rename(d.join("p"), d.join(r"a\p")).unwrap();
         app.reload(None);
         assert_eq!((app.tab().loc.clone(), marks(&app).last().unwrap().0.clone()), (Loc::Folder(d.join(r"a\p\x")), d.join(r"a\p")));
@@ -395,7 +426,7 @@ mod tests {
             Fact::Moved(from.join(a), to.join(b))
         });
         std::fs::remove_dir_all(&from).unwrap();
-        done(Some(&mut app), &[&facts[..], &[Fact::DirGone(from.join("in")), Fact::DirGone(from.clone())]].concat());
+        done(Some(&mut app), &[&facts[..], &[Fact::DirGone(from.join("in")), Fact::DirGone(from.clone())]].concat(), None);
         assert_eq!((&app.tab().loc, &app.tabs[columns].loc), (&Loc::Folder(to.clone()), &Loc::Folder(to.join("in"))));
         let rows = |dir: &Path, rows: &[Entry]| rows.iter().map(|e| e.path_in(dir)).collect::<Vec<_>>();
         let column = &app.tabs[columns].cols_left[0];
@@ -412,7 +443,7 @@ mod tests {
 
         assert_eq!((look(&to), look(&d.join("a"))), (View::Gallery, View::Icons));
         // „Nová složka s výběrem“ taken back.
-        done(Some(&mut app), &[Fact::Moved(to.join("1.txt"), d.join(r"a\1.txt")), Fact::DirGone(to.clone())]);
+        done(Some(&mut app), &[Fact::Moved(to.join("1.txt"), d.join(r"a\1.txt")), Fact::DirGone(to.clone())], None);
         assert_eq!(look(&d.join("a")), View::Icons);
         std::fs::remove_dir_all(&d).unwrap();
     }

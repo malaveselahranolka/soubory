@@ -1109,6 +1109,8 @@ pub(crate) fn follow_drives_in(a: &mut App, left: impl Fn(&Path) -> bool) {
     crate::sidebar::rebuild(a);
     crate::placebar::drives_changed(a);
     crate::dups::forget(&left);
+    crate::usage::forget(&left);
+    crate::compare::leave(a, &left);
     // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
     // cancelled first so its edit does not outlive the item.
     let (cur, focus) = (a.cur, a.focus);

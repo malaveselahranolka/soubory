@@ -19,10 +19,11 @@ use std::{
 use windows::Win32::{
     Foundation::{HLOCAL, HWND, LPARAM, LocalFree, WPARAM},
     Security::{ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION},
+    Storage::FileSystem::GetVolumeInformationW,
     System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize},
     UI::WindowsAndMessaging::{IsWindow, PostMessageW},
 };
-use windows::core::HRESULT;
+use windows::core::{HRESULT, PCWSTR};
 
 pub const DEPTH: usize = 100;
 
@@ -44,6 +45,8 @@ struct Step {
     once: bool,
     /// See [`Report::other`].
     other: HashMap<String, PathBuf>,
+    /// See [`disks`].
+    disks: HashMap<String, u32>,
 }
 
 #[derive(Default)]
@@ -79,6 +82,7 @@ pub struct Done {
     report: Report,
     /// What of it Ctrl+Z will take back.
     facts: Vec<Fact>,
+    disks: HashMap<String, u32>,
     /// Undo: what could not be taken back, and why.
     kept: Vec<Fact>,
     why: Vec<String>,
@@ -136,6 +140,7 @@ fn spawn(op: Arc<Op>, owner: HWND, goal: Goal, work: impl FnOnce(HWND) -> Outcom
     std::thread::spawn(move || unsafe {
         let _guard = guard;
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let began = Some(Instant::now());
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| progress::work(&op, work)));
         let (report, kept, why) = r.unwrap_or_else(|e| {
             crate::prefs::log(&format!("panic in a file operation: {}", crate::win::panic_text(&e)));
@@ -145,7 +150,8 @@ fn spawn(op: Arc<Op>, owner: HWND, goal: Goal, work: impl FnOnce(HWND) -> Outcom
         });
         CoUninitialize();
         let facts = to_reverse(&report.facts);
-        let done = Box::new(Done { owner, op, goal, report, facts, kept, why, after });
+        let disks = if matches!(goal, Goal::New) { disks(&facts) } else { HashMap::new() };
+        let done = Box::new(Done { owner, op, goal, report: Report { began, ..report }, facts, disks, kept, why, after });
         let mut s = theirs.0.lock().unwrap();
         if s.late {
             let b = Box::into_raw(done);
@@ -210,13 +216,13 @@ fn finish(d: Done, asking: Option<&mut App>) {
     if d.report.facts.iter().any(|f| matches!(f, Fact::Recycled(..))) {
         crate::trace::deleted();
     }
-    crate::follow::done(app.as_deref_mut(), &d.report.facts);
+    crate::follow::done(app.as_deref_mut(), &d.report.facts, d.report.began);
     match d.goal {
         Goal::New => {
             let (lost, facts) = (lost(&d.report), d.facts);
             if !facts.is_empty() || lost.is_some() {
                 let of = d.op.sources().into_iter().filter(|p| crate::tags::binned(p)).collect();
-                push(Step { id, what: d.op.what.clone(), facts, lost, of, tried: false, once: d.report.once, other: d.report.other.clone() });
+                push(Step { id, what: d.op.what.clone(), facts, lost, of, tried: false, once: d.report.once, other: d.report.other.clone(), disks: d.disks });
             }
             if let Some(text) = progress::last_word(&d.op, &d.report) {
                 // A file that is missing now is no quiet news.
@@ -345,7 +351,9 @@ pub fn record(what: String, report: Report) {
     let (id, lost) = (number(), lost(&report));
     // (New files and folders change no row, so no window has to know.)
     crate::shelf::follow(None, id, None, &report);
-    push(Step { id, what, facts: report.facts, lost, ..Default::default() });
+    let facts = report.facts.clone();
+    let disks = crate::bg::within(MOMENT, move || disks(&facts)).unwrap_or_default();
+    push(Step { id, what, facts: report.facts, lost, disks, ..Default::default() });
 }
 
 /// The shell did something by itself (virtual files, an archive, a program's drop): Ctrl+Z must
@@ -394,14 +402,14 @@ fn step(mut app: Option<&mut App>, back: bool) {
         app.iter_mut().for_each(|a| a.fail(&format!("Nejde vrátit {} ({}).{next}", step.what, step.lost.as_deref().unwrap_or_default())));
         return;
     }
-    let (facts, of, other) = (step.facts.clone(), step.of.clone(), step.other.clone());
+    let (facts, of, other, disks) = (step.facts.clone(), step.of.clone(), step.other.clone(), step.disks.clone());
     let owner = app.as_ref().map_or(HWND::default(), |a| a.hwnd);
     let op = progress::begin(owner, step.what.clone(), Some(back), Plan::default());
     let since = Instant::now();
     // The engine says itself what it reads.
     op.reads(step.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(path.clone()) } else { None }).collect());
     let after: After = Box::new(move |app, r| select_back(app, r, since));
-    if let Some(d) = spawn(op, owner, Goal::Back(back, step), move |h| reverse(h, &facts, &of, other), after, MOMENT) {
+    if let Some(d) = spawn(op, owner, Goal::Back(back, step), move |h| reverse_there(h, &facts, &of, other, &disks), after, MOMENT) {
         finish(*d, app);
     }
 }
@@ -434,10 +442,10 @@ fn settle_back(back: bool, step: Step, r: &Report, kept: Vec<Fact>, why: &[Strin
         undo.iter_mut().chain(&mut *redo).filter(|s| s.id == step.id).for_each(|s| follow(&mut s.other, &r.facts));
         let (from, to) = if back { (undo, redo) } else { (redo, undo) };
         if !kept.is_empty() && !dropped {
-            from.push(Step { id: step.id, what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: in_vain || step.tried && !some, once: step.once, other: r.other.clone() });
+            from.push(Step { id: step.id, what: step.what.clone(), facts: kept.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: in_vain || step.tried && !some, once: step.once, other: r.other.clone(), disks: step.disks.clone() });
         }
         if some && !step.once {
-            to.push(Step { id: step.id, what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: false, once: false, other: r.other.clone() });
+            to.push(Step { id: step.id, what: step.what.clone(), facts: r.facts.clone(), lost: step.lost.clone(), of: step.of.clone(), tried: false, once: false, other: r.other.clone(), disks: step.disks.clone() });
         }
         from.last().map(|s| s.what.clone())
     });
@@ -652,6 +660,65 @@ fn make_dirs(p: &Path, facts: &mut Vec<Fact>) {
         }
         facts.push(Fact::NewDir(d.to_path_buf()));
     }
+}
+
+/// Tests: these folders stand for drives, with this serial number.
+#[cfg(test)]
+pub static DISKS: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
+
+/// The drive of `p`, for [`disks`].
+fn drive(p: &Path) -> Option<String> {
+    #[cfg(test)]
+    if let Some(d) = DISKS.lock().unwrap().iter().find(|d| p.starts_with(&d.0)) {
+        return Some(d.0.to_string_lossy().into_owned());
+    }
+    crate::links::key(p).filter(|k| !crate::fsys::is_remote(Path::new(k)))
+}
+
+/// What Windows calls the volume on the drive `key`, from when it was formatted.
+fn serial(key: &str) -> Option<u32> {
+    #[cfg(test)]
+    if let Some(d) = DISKS.lock().unwrap().iter().find(|d| d.0 == Path::new(key)) {
+        return Some(d.1);
+    }
+    let (root, mut n) = (crate::fsys::wide(&format!("{}\\", key.trim_end_matches('\\'))), 0);
+    unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), None, Some(&mut n), None, None, None) }.is_ok().then_some(n)
+}
+
+/// Which disks the facts are about, for sticks take turns under one letter. Servers have none, nor has what
+/// is out or silent. On a worker.
+fn disks(facts: &[Fact]) -> HashMap<String, u32> {
+    let mut ways = Ways::default();
+    let mut all = HashMap::new();
+    for p in facts.iter().flat_map(both) {
+        let Some(k) = drive(p).filter(|k| !all.contains_key(k)) else { continue };
+        let n = if ways.blocked(p).is_none() { serial(&k) } else { None };
+        all.insert(k, n);
+    }
+    all.into_iter().filter_map(|(k, n)| Some((k, n?))).collect()
+}
+
+/// The paths a fact names.
+fn both(f: &Fact) -> impl Iterator<Item = &Path> {
+    let from = if let Fact::Moved(p, _) | Fact::Recycled(p, _) = f { Some(&**p) } else { None };
+    from.into_iter().chain([at(f)])
+}
+
+/// [`reverse`] of what is on the same `disks` as then. On another one the files are others, whatever their
+/// names: like what is on a drive that is out, its part stays.
+fn reverse_there(owner: HWND, facts: &[Fact], of: &[PathBuf], other: HashMap<String, PathBuf>, then: &HashMap<String, u32>) -> Outcome {
+    // (As in `batch::rename_all`.)
+    let _away = crate::preview::let_go(facts.iter().filter_map(|f| if let Fact::Moved(a, b) = f { Some(&**b).filter(|_| a.parent() == b.parent()) } else { None }));
+    let now = disks(facts);
+    let strange = |p: &Path| drive(p).filter(|k| then.get(k).zip(now.get(k)).is_some_and(|(a, b)| a != b));
+    let Some(k) = facts.iter().flat_map(both).find_map(strange) else { return reverse(owner, facts, of, other) };
+    // (Folders alone are not made or removed for the rest.)
+    let stays = |f: &Fact| matches!(f, Fact::NewDir(_) | Fact::DirGone(_)) || both(f).any(|p| strange(p).is_some());
+    let (mut kept, here): (Vec<Fact>, Vec<Fact>) = facts.iter().cloned().partition(stays);
+    let (r, left, mut why) = reverse(owner, &here, of, other);
+    kept.extend(left);
+    why.insert(0, format!("v jednotce {} je teď jiný disk", k.trim_end_matches('\\').to_uppercase()));
+    (r, kept, why)
 }
 
 /// Why `p` cannot be reached now. What is on a drive that is out is not gone: the step stays for one more
@@ -1147,7 +1214,7 @@ mod tests {
             let op = progress::begin(app.hwnd, step.what.clone(), Some(true), Plan::default());
             let why = kept.iter().map(|_| "„a.txt“: soubor se používá".to_string()).collect();
             let report = Report { facts: vec![Fact::Moved("D:\\b.txt".into(), "E:\\b.txt".into())], ..Default::default() };
-            finish(Done { owner, op, goal: Goal::Back(true, step.clone()), report, facts: Vec::new(), kept, why, after: Box::new(|_, _| {}) }, None);
+            finish(Done { owner, op, goal: Goal::Back(true, step.clone()), report, facts: Vec::new(), disks: HashMap::new(), kept, why, after: Box::new(|_, _| {}) }, None);
             app_note(app.hwnd)
         };
         let closed = 1;

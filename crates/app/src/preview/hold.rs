@@ -7,8 +7,11 @@ use crate::{fsys, shell::ops};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Condvar, Mutex, MutexGuard},
-    time::Duration,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
 };
 
 /// How long an operation waits for the previews. Somebody else's handler may take longer; then the
@@ -37,11 +40,13 @@ struct Book {
     missing: Vec<(u64, PathBuf)>,
     /// Folders that are watched for changes: their key, and what ends the watch.
     watched: Vec<(u64, String, Box<dyn Fn() + Send>)>,
-    /// What operations rename, move or delete, by the number of their `Away`.
-    moving: Vec<(u64, HashSet<String>)>,
+    /// What fm goes through for itself ([`reading`]), and whether an operation asks for it.
+    reads: Vec<(u64, Vec<String>, Arc<AtomicBool>)>,
+    /// What operations rename, move or delete, by the number of their `Away`, and since when.
+    moving: Vec<(u64, HashSet<String>, Instant)>,
 }
 
-static BOOK: Mutex<Book> = Mutex::new(Book { next: 0, held: Vec::new(), away: Vec::new(), missing: Vec::new(), watched: Vec::new(), moving: Vec::new() });
+static BOOK: Mutex<Book> = Mutex::new(Book { next: 0, held: Vec::new(), away: Vec::new(), missing: Vec::new(), watched: Vec::new(), reads: Vec::new(), moving: Vec::new() });
 static FREED: Condvar = Condvar::new();
 
 fn book() -> MutexGuard<'static, Book> {
@@ -62,11 +67,17 @@ fn above(key: &str, has: impl Fn(&str) -> bool) -> Option<&str> {
     std::iter::successors(Some(key), |k| k.rfind('\\').map(|i| &k[..i])).find(|k| has(k))
 }
 
+/// A folder above it is among `of`.
+fn inside(of: &HashSet<String>, key: &str) -> bool {
+    key.rfind('\\').is_some_and(|i| above(&key[..i], |k| of.contains(k)).is_some())
+}
+
+/// One of them, or a folder above it, is among `of`.
+fn has(of: &HashSet<String>, keys: &[String]) -> bool {
+    keys.iter().any(|k| above(k, |k| of.contains(k)).is_some())
+}
+
 impl Book {
-    /// An operation moves a folder above it.
-    fn taken(&self, key: &str) -> bool {
-        key.rfind('\\').is_some_and(|i| self.moving.iter().any(|m| above(&key[..i], |k| m.1.contains(k)).is_some()))
-    }
 
     fn refuses(&mut self, key: &str) -> bool {
         let mut any = false;
@@ -139,17 +150,57 @@ pub fn away(path: &Path) -> bool {
 #[must_use]
 pub struct Away(u64);
 
-/// For what is renamed, moved or deleted: [`let_go_files`], and no folder inside it is watched, for
-/// Windows would refuse. Its watch comes back afterwards.
+/// For what is renamed, moved or deleted: [`let_go_files`], and no folder inside it is watched and nothing
+/// in it read, for Windows would refuse. Both come back afterwards.
 pub fn let_go<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Away {
     let paths: Vec<&Path> = paths.into_iter().collect();
     let away = let_go_files(paths.iter().copied());
+    // (Only its own: what another operation has may be read again by now, see `PATIENCE`.)
+    let mine: HashSet<String> = paths.into_iter().map(key).collect();
     let mut b = book();
-    b.moving.push((away.0, paths.into_iter().map(key).collect()));
-    if b.watched.iter().filter(|w| b.taken(&w.1)).map(|w| w.2()).count() > 0 {
-        drop(FREED.wait_timeout_while(b, LIMIT, |b| b.watched.iter().any(|w| b.taken(&w.1))));
+    b.moving.push((away.0, mine.clone(), Instant::now()));
+    let watched = b.watched.iter().filter(|w| inside(&mine, &w.1)).map(|w| w.2()).count();
+    let read = b.reads.iter().filter(|r| has(&mine, &r.1)).map(|r| r.2.store(true, SeqCst)).count();
+    if watched + read > 0 {
+        drop(FREED.wait_timeout_while(b, LIMIT, |b| b.watched.iter().any(|w| inside(&mine, &w.1)) || b.reads.iter().any(|r| has(&mine, &r.1))));
     }
     away
+}
+
+/// How long what fm reads for itself keeps away from a folder that an operation has. A rename is over by
+/// then, and one that copies to another drive has nobody in its way.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// fm has something of these open until this is dropped.
+#[must_use]
+pub struct Reading(u64, Arc<AtomicBool>);
+
+/// Before a search, the overview or a comparison opens `paths`. Waits while an operation of fm's renames,
+/// moves or deletes one of them or a folder above it. Not on the UI thread.
+pub fn reading<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Reading {
+    let keys: Vec<String> = paths.into_iter().map(key).collect();
+    let mut b = book();
+    while let Some(left) = b.moving.iter().filter(|m| has(&m.1, &keys)).map(|m| m.2).max().map(|since| PATIENCE.saturating_sub(since.elapsed())).filter(|d| !d.is_zero()) {
+        b = FREED.wait_timeout(b, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    b.next += 1;
+    let r = Reading(b.next, Arc::default());
+    b.reads.push((r.0, keys, r.1.clone()));
+    r
+}
+
+impl Reading {
+    /// An operation waits for what is open: whoever reads for long closes it and begins again.
+    pub fn wanted(&self) -> bool {
+        self.1.load(SeqCst)
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        book().reads.retain(|r| r.0 != self.0);
+        FREED.notify_all();
+    }
 }
 
 /// Has every preview let go of the paths and of what is in them, and waits for it. Not on the UI
@@ -187,7 +238,7 @@ pub struct Watched(u64);
 pub fn watch_folder(dir: &Path, end: impl Fn() + Send + 'static) -> Option<Watched> {
     let key = key(dir);
     let mut b = book();
-    if b.taken(&key) {
+    if b.moving.iter().any(|m| inside(&m.1, &key)) {
         return None;
     }
     b.next += 1;
@@ -213,6 +264,7 @@ impl Drop for Away {
     fn drop(&mut self) {
         let mut b = book();
         b.moving.retain(|m| m.0 != self.0);
+        FREED.notify_all();
         let Some(i) = b.away.iter().position(|a| a.id == self.0) else { return };
         let set = b.away.swap_remove(i);
         let missing: Vec<PathBuf> = b.missing.iter().map(|m| m.1.clone()).collect();
@@ -263,12 +315,7 @@ pub(crate) mod tests {
     use crate::shell::ops::{Item, Kind};
     use std::{
         os::windows::fs::OpenOptionsExt,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-            mpsc::channel,
-        },
-        time::Instant,
+        sync::{atomic::AtomicUsize, mpsc::channel},
     };
 
     /// Seconds for what must come: this machine may be busy with other work for minutes.
@@ -294,6 +341,84 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// `work` reads what is in `dir`: it waits while an operation has it, and goes on after that.
+    pub(crate) fn waits(dir: &Path, work: impl FnOnce() + Send + 'static) {
+        let away = let_go([dir]);
+        let (tx, rx) = channel();
+        let t = std::thread::spawn(move || {
+            work();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "something in {dir:?} was read");
+        drop(away);
+        rx.recv_timeout(Duration::from_secs(LONG)).unwrap();
+        t.join().unwrap();
+    }
+
+    /// In the middle of `work`, which calls what it gets there: an operation renames `dir`, and back. How often
+    /// that was called.
+    pub(crate) fn renamed_meanwhile(dir: &Path, work: impl FnOnce(&mut dyn FnMut())) -> usize {
+        let aside = dir.with_extension("jinde");
+        let (whole, mut n, mut t) = (dir, 0, None);
+        work(&mut || {
+            n += 1;
+            if n > 1 {
+                return;
+            }
+            let (dir, aside) = (dir.to_path_buf(), aside.clone());
+            t = Some(std::thread::spawn(move || {
+                let _away = let_go([&*dir]);
+                for (a, b) in [(&dir, &aside), (&aside, &dir)] {
+                    let start = Instant::now();
+                    while let Err(e) = std::fs::rename(a, b) {
+                        assert!(start.elapsed() < Duration::from_secs(LONG), "{e}");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }));
+            asked_for(whole);
+        });
+        t.unwrap().join().unwrap();
+        n
+    }
+
+    /// Until an operation asks for something in `dir` that is being read.
+    pub(crate) fn asked_for(dir: &Path) {
+        let (k, start) = (key(dir), Instant::now());
+        while !book().reads.iter().any(|r| r.2.load(SeqCst) && r.1.iter().any(|p| above(p, |a| a == k).is_some())) {
+            assert!(start.elapsed() < Duration::from_secs(LONG), "nobody says that it reads");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A long move lets reads in again after a while. Another operation has nothing to do with them.
+    #[test]
+    fn an_operation_asks_only_for_its_own_paths() {
+        let long = let_go([Path::new(r"Q:\long")]);
+        // (As if it went on for that long.)
+        book().moving.iter_mut().filter(|m| m.0 == long.0).for_each(|m| m.2 = m.2.checked_sub(PATIENCE).unwrap());
+        let r = reading([Path::new(r"Q:\long\a.bin")]);
+        drop(let_go([Path::new(r"Q:\other")]));
+        assert!(!r.wanted());
+        drop((r, long));
+    }
+
+    #[test]
+    fn what_is_read_is_asked_for_and_only_there() {
+        let r = [r"Q:\read\a\1.bin", r"Q:\read\b"].map(|p| reading([Path::new(p)]));
+        let t = std::thread::spawn(|| let_go([Path::new(r"Q:\read\A")]));
+        while !r[0].wanted() {
+            std::thread::yield_now();
+        }
+        assert!(!r[1].wanted());
+        drop(r);
+        let away = t.join().unwrap();
+        // Of the folder itself something may be open as well, not of the one above it.
+        drop(reading([Path::new(r"Q:\read")]));
+        waits(Path::new(r"Q:\wait"), || drop(reading([Path::new(r"Q:\wait")])));
+        drop(away);
     }
 
     /// A handler: a thread with the file open so that nobody can rename or delete it, until it is

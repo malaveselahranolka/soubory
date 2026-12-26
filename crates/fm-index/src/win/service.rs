@@ -376,6 +376,7 @@ impl Service {
                     let ev_applied = Arc::clone(&on_event);
                     let coord_overflow = Arc::clone(&coord);
                     let coord_restarted = Arc::clone(&coord);
+                    let (root_restarted, index_restarted) = (root.clone(), Arc::clone(&index));
                     let ev_err = Arc::clone(&on_event);
                     let root_err = root.clone();
 
@@ -395,8 +396,13 @@ impl Service {
                         }),
                         Box::new(move || note_watcher_gap(&coord_overflow)),
                         // A restart is a gap too; routing it through the cooldown keeps a flapping
-                        // watcher from forcing back-to-back full re-walks.
-                        Box::new(move || note_watcher_restarted(&coord_restarted)),
+                        // watcher from forcing back-to-back full re-walks. Another disk does not wait.
+                        Box::new(move || {
+                            if other_disk(&root_restarted, &index_restarted) {
+                                lock_or_recover(&coord_restarted.0).manual_or_timer_pending = true;
+                            }
+                            note_watcher_restarted(&coord_restarted);
+                        }),
                         Box::new(move |msg| {
                             ev_err(Event::Error {
                                 root: root_err.clone(),
@@ -473,6 +479,7 @@ impl Service {
                 volume_serial: v.volume_serial,
                 index: Arc::clone(&v.index),
                 dirty: Arc::clone(&v.dirty),
+                partial: Arc::clone(&v.partial),
                 rewalk_coord: Arc::clone(&v.rewalk_coord),
             })
             .collect();
@@ -676,6 +683,14 @@ impl Service {
         Some(ids.iter().map(|&id| guard.by_file_id(id).is_some_and(|e| !guard.is_dir(e))).collect())
     }
 
+    /// Whether the index has, or is to have, what is in the folder `path`, going by its name: it is on
+    /// one of its volumes and does not stay out (`node_modules`).
+    #[must_use]
+    pub fn covers(&self, path: &str) -> bool {
+        self.volume_of(path)
+            .is_some_and(|(vol, rel)| !read_or_recover(&vol.denied).matches_rel_dir(rel))
+    }
+
     /// The volume `path` lies on, and the path below its root.
     fn volume_of<'a>(&self, path: &'a str) -> Option<(&VolumeState, &'a str)> {
         self.volumes
@@ -703,17 +718,19 @@ impl Service {
 
     /// Atomically saves snapshots for all volumes into `data_dir` using
     /// temp-file write + `FlushFileBuffers` + `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`.
-    /// A volume whose first walk has not finished is skipped (its index is partial).
+    /// (Not one whose first walk has not finished, see `save_volume_snapshot`.)
     pub fn save(&self) {
         if fs::create_dir_all(&self.data_dir).is_err() {
             return;
         }
-        for vol in self
-            .volumes
-            .iter()
-            .filter(|v| !v.partial.load(Ordering::Acquire))
-        {
-            let _ = save_volume_snapshot(&self.data_dir, vol.volume_serial, &vol.index, &vol.dirty);
+        for vol in &self.volumes {
+            let _ = save_volume_snapshot(
+                &self.data_dir,
+                vol.volume_serial,
+                &vol.index,
+                &vol.dirty,
+                &vol.partial,
+            );
         }
     }
 
@@ -823,18 +840,19 @@ impl Service {
         if fs::create_dir_all(&self.data_dir).is_err() {
             return;
         }
-        // A first walk stopped midway leaves a partial index: the next start walks again.
-        for vol in self
-            .volumes
-            .iter()
-            .filter(|v| !v.partial.load(Ordering::Acquire))
-        {
+        for vol in &self.volumes {
             let path = snapshot_path(&self.data_dir, vol.volume_serial);
             let ext = to_extended_path(&path.to_string_lossy());
             if !vol.dirty.load(Ordering::Acquire) && Path::new(&ext).exists() {
                 continue;
             }
-            let _ = save_volume_snapshot(&self.data_dir, vol.volume_serial, &vol.index, &vol.dirty);
+            let _ = save_volume_snapshot(
+                &self.data_dir,
+                vol.volume_serial,
+                &vol.index,
+                &vol.dirty,
+                &vol.partial,
+            );
         }
     }
 }
@@ -855,6 +873,7 @@ struct HousekeepTarget {
     volume_serial: u32,
     index: Arc<RwLock<Index>>,
     dirty: Arc<AtomicBool>,
+    partial: Arc<AtomicBool>,
     rewalk_coord: Arc<(Mutex<RewalkCoord>, Condvar)>,
 }
 
@@ -884,8 +903,13 @@ fn housekeep_loop(
             if fs::create_dir_all(&data_dir).is_ok() {
                 for t in &targets {
                     if t.dirty.load(Ordering::Acquire) {
-                        let _ =
-                            save_volume_snapshot(&data_dir, t.volume_serial, &t.index, &t.dirty);
+                        let _ = save_volume_snapshot(
+                            &data_dir,
+                            t.volume_serial,
+                            &t.index,
+                            &t.dirty,
+                            &t.partial,
+                        );
                     }
                 }
             }
@@ -984,6 +1008,15 @@ fn rewalk_worker<S: DirSource>(
         }
 
         let walk_started = Instant::now();
+        // The old disk's folders and sizes would be shown as the new one's for as long as a slow
+        // re-walk takes: it is walked like one that is indexed for the first time.
+        if other_disk(root, &index) {
+            partial.store(true, Ordering::Release);
+            let _apply_guard = lock_or_recover(&apply_mu);
+            let old = std::mem::take(&mut *write_or_recover(&index));
+            *write_or_recover(&denied_filter) = DeniedFilter::default();
+            drop(old);
+        }
         // Nothing indexed yet (no snapshot): show results while the walk runs. A re-walk keeps
         // the existing index untouched until its merge.
         let progressive = read_or_recover(&index).is_empty();
@@ -1258,6 +1291,13 @@ fn insert_walk_batches(
     changed
 }
 
+/// Whether the drive has another disk in it than the one `index` was made of.
+fn other_disk(root: &str, index: &RwLock<Index>) -> bool {
+    let was = read_or_recover(index).volume_serial();
+    let now = if was == 0 { 0 } else { resolve_volume_serial(root) };
+    now != 0 && now != was
+}
+
 fn resolve_volume_serial(root: &str) -> u32 {
     let mut wbuf = Vec::new();
     if let Ok(h) = open_dir_handle(root, false, &mut wbuf)
@@ -1315,13 +1355,26 @@ fn load_snapshot_for_root(path: &Path, volume_serial: u32, root: &str) -> Index 
 
 /// Saves `index` atomically. `dirty` is cleared while the read lock is held, before serialising,
 /// so a change applied after the lock is released (during flush/rename) re-marks the volume dirty
-/// instead of being wiped by a late clear; a failed save restores it.
+/// instead of being wiped by a late clear; a failed save restores it. `volume_serial` is that of the
+/// disk at the start of fm; an index made of another one since is saved as that one's. One whose first
+/// walk is not over (`partial`) is never saved: it has no serial yet and would take the place of the
+/// snapshot of the disk before, and the next start would believe half a disk.
 fn save_volume_snapshot(
     data_dir: &Path,
     volume_serial: u32,
     index: &RwLock<Index>,
     dirty: &AtomicBool,
+    partial: &AtomicBool,
 ) -> io::Result<bool> {
+    // Held from here on: whoever puts another disk's index here says `partial` before that.
+    let guard = read_or_recover(index);
+    if guard.is_empty() || partial.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    let volume_serial = match guard.volume_serial() {
+        0 => volume_serial,
+        now => now,
+    };
     let dst_path = snapshot_path(data_dir, volume_serial);
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = data_dir.join(format!(
@@ -1333,10 +1386,6 @@ fn save_volume_snapshot(
 
     let mut was_dirty = false;
     let write_res: io::Result<bool> = (|| {
-        let guard = read_or_recover(index);
-        if guard.is_empty() {
-            return Ok(false);
-        }
         was_dirty = dirty.swap(false, Ordering::AcqRel);
         let file = OpenOptions::new()
             .write(true)
@@ -1774,7 +1823,7 @@ mod tests {
                 dirty.store(true, Ordering::Release);
             })
         };
-        let res = save_volume_snapshot(&data_dir, 0xD1E7, &index, &dirty);
+        let res = save_volume_snapshot(&data_dir, 0xD1E7, &index, &dirty, &AtomicBool::new(false));
         save_done.store(true, Ordering::Release);
         writer.join().unwrap();
         assert!(matches!(res, Ok(true)));
@@ -1786,7 +1835,7 @@ mod tests {
         // A failed save restores the flag.
         let missing = data_dir.join("no_such_dir");
         let clean = AtomicBool::new(true);
-        assert!(save_volume_snapshot(&missing, 0xD1E7, &index, &clean).is_err());
+        assert!(save_volume_snapshot(&missing, 0xD1E7, &index, &clean, &AtomicBool::new(false)).is_err());
         assert!(clean.load(Ordering::Acquire));
         let _ = fs::remove_dir_all(&data_dir);
     }
@@ -2470,6 +2519,50 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Another external disk came under the letter: nothing of the old one is shown, and until all of the
+    /// new one is read no sizes are.
+    #[test]
+    fn another_disk_under_the_letter_starts_from_nothing() {
+        let (dir, root, src) = gated_tree("otherdisk");
+        let mut live = Index::new();
+        let r = live.add_root(&root);
+        live.insert(r, "stale.txt", meta(ARC, 0));
+        live.set_volume_serial(resolve_volume_serial(&root) ^ 1);
+        let w = Walking::start(&src, &root, live);
+        let needle = join_child_path(&root, "sub\\needle_alpha.txt");
+        w.changed_until(|idx| finds(idx, "needle_alpha") == [needle.clone()]);
+        let stale = join_child_path(&root, "stale.txt");
+        assert_eq!(w.index.read().unwrap().lookup(&stale), None);
+        assert!(w.partial.load(Ordering::Acquire));
+        // The hourly save comes now: half of this disk must not take the place of the old one's snapshot.
+        let old = resolve_volume_serial(&root) ^ 1;
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        save_volume_snapshot(&data_dir, old, &w.index, &w.dirty, &w.partial).unwrap();
+        assert!(!snapshot_path(&data_dir, old).exists());
+        src.release();
+        w.wait_ready();
+        assert!(!w.partial.load(Ordering::Acquire));
+        let idx = w.stop();
+        assert_eq!(idx.lookup(&stale), None);
+        let serial = resolve_volume_serial(&root);
+        assert_eq!(idx.volume_serial(), serial);
+        // Its snapshot does not take the place of the old disk's.
+        assert!(matches!(
+            save_volume_snapshot(
+                &data_dir,
+                serial ^ 1,
+                &RwLock::new(idx),
+                &AtomicBool::new(true),
+                &AtomicBool::new(false)
+            ),
+            Ok(true)
+        ));
+        assert!(!snapshot_path(&data_dir, serial ^ 1).exists());
+        assert!(!load_snapshot_for_root(&snapshot_path(&data_dir, serial), serial, &root).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn walk_batches_show_denied_folders_filtered_and_never_failed_ones() {
         let batch =
@@ -2524,7 +2617,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_first_walk_stops_cleanly_and_its_snapshot_does_not_load() {
+    fn cancelled_first_walk_stops_cleanly_and_is_not_saved() {
         let (dir, root, src) = gated_tree("cancel");
         let w = Walking::start(&src, &root, Index::new());
         w.changed_until(|idx| !finds(idx, "needle_alpha").is_empty());
@@ -2537,18 +2630,15 @@ mod tests {
         assert!(!live.is_empty());
         assert_eq!(live.volume_serial(), 0);
 
-        // Saved at exit, the partial index carries serial 0 and is rejected on the next start.
+        // At exit it is not saved: the next start walks again.
         let serial = resolve_volume_serial(&root);
         assert_ne!(serial, 0, "needs a volume with a serial");
         let data_dir = dir.join("data");
         fs::create_dir_all(&data_dir).unwrap();
         let saved = RwLock::new(live);
-        assert!(matches!(
-            save_volume_snapshot(&data_dir, serial, &saved, &AtomicBool::new(true)),
-            Ok(true)
-        ));
-        let path = snapshot_path(&data_dir, serial);
-        assert!(load_snapshot_for_root(&path, serial, &root).is_empty());
+        let res = save_volume_snapshot(&data_dir, serial, &saved, &AtomicBool::new(true), &partial);
+        assert!(matches!(res, Ok(false)));
+        assert!(!snapshot_path(&data_dir, serial).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

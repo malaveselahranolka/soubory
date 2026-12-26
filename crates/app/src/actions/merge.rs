@@ -889,7 +889,7 @@ pub(crate) mod tests {
         app.offscreen = true;
         let rows = ["2.pdf", "1.pdf"].map(|n| Row { path: Path::new(r"X:\a").join(n), is: Is::Pages(1), size: 1 }).into();
         app.merging.push(Merge { rows, picked: 0, scroll: 0.0, focus: Control::Ok, fetch: false, stop: Arc::default(), loc: app.tab().loc.clone(), silent: HashSet::new() });
-        crate::follow::done(Some(&mut app), &[Fact::Moved(r"X:\a".into(), r"X:\b".into())]);
+        crate::follow::done(Some(&mut app), &[Fact::Moved(r"X:\a".into(), r"X:\b".into())], None);
         let m = app.merging.pop();
         let told = Told { failed: Some("Ne.".into()), bad: Some((r"X:\a\2.pdf".into(), "nejde přečíst")), ..Default::default() };
         over(Some(&mut app), &Report::default(), &told, Instant::now(), m);

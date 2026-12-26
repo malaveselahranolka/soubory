@@ -288,8 +288,9 @@ pub fn refresh(app: &mut App) {
     }
 }
 
-/// Folders are somewhere else now (follow.rs): they stay open there, with what is open in them. Under a
-/// place of the sidebar that went away itself nothing changes, for its row keeps the old path.
+/// Folders are somewhere else now (follow.rs): they stay open there, with what is open in them. A place of
+/// the user's own that went itself is led there next (`prefs::follow`); under any other nothing changes, for
+/// its row keeps the old path.
 pub fn follow(app: &mut App, ways: &crate::follow::Ways) {
     if !app.prefs.side_tree {
         return;
@@ -302,10 +303,11 @@ pub fn follow(app: &mut App, ways: &crate::follow::Ways) {
         }
         None => p,
     };
-    for (root, open) in &mut app.tree.open {
-        if ways.path(root).is_none() {
-            *open = std::mem::take(open).into_iter().map(&mut to).collect();
-        }
+    let favorites = &app.prefs.favorites;
+    let stays = |root: &Path| ways.path(root).is_some() && !favorites.iter().any(|f| f == root);
+    for (root, open) in std::mem::take(&mut app.tree.open) {
+        let (root, open) = if stays(&root) { (root, open) } else { (to(root), open.into_iter().map(&mut to).collect()) };
+        app.tree.open.insert(root, open);
     }
     app.tree.kids = std::mem::take(&mut app.tree.kids).into_iter().map(|(p, k)| (to(p), k)).collect();
     for (dir, k) in &mut app.tree.kids {
@@ -323,9 +325,10 @@ pub fn follow(app: &mut App, ways: &crate::follow::Ways) {
     if any {
         // The row in focus is found again by its new path.
         for r in &mut app.side_rows {
-            if let Row::Item { loc, twig: Twig { root: Some(root), .. }, .. } = r
-                && ways.path(root).is_none()
-            {
+            let Row::Item { loc, twig, .. } = r else { continue };
+            let Loc::Folder(p) = &*loc else { continue };
+            if !stays(twig.root.as_deref().unwrap_or(p)) {
+                twig.root = twig.root.take().map(|r| ways.path(&r).map_or(r, Into::into));
                 ways.loc(loc);
             }
         }
@@ -650,6 +653,40 @@ mod tests {
         crate::prefs::change(&mut app, |p| p.side_tree = false);
         assert!(app.side_rows.iter().all(|r| !grown(r) && !matches!(r, Row::Item { twig, .. } if twig.open.is_some())));
         assert!(app.tree.kids.is_empty() && app.tree.open.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The same for a place of the user's own: the row is called what the folder is called now, and stays
+    /// open. A saved search looks there, too.
+    #[test]
+    fn a_favourite_goes_with_its_folder() {
+        let d = scratch("favourite", &[r"zakázky\in\deep", "jiná"]);
+        let mut app = window(&d.join("zakázky"));
+        app.prefs.favorites.push(d.join("jiná"));
+        app.prefs.saved = vec![("smlouva".into(), Some(d.join(r"zakázky\in"))), ("x".into(), None)];
+        crate::sidebar::rebuild(&mut app);
+        for p in [d.join("zakázky"), d.join(r"zakázky\in")] {
+            let k = row(&app, &p);
+            fold(&mut app, k, true);
+        }
+        app.focus = Focus::Bar(Hit::SideRow(row(&app, &d.join(r"zakázky\in"))));
+        let was = app.prefs.clone();
+        crate::shell::rename(&mut app, &d.join("zakázky"), "zakázky 2025", |_, _, _, r| assert_eq!(r, Ok(())));
+        let now = d.join("zakázky 2025");
+        assert_eq!(app.prefs.favorites, [now.clone(), d.join("jiná")]);
+        assert_eq!(app.prefs.saved, [("smlouva".to_string(), Some(now.join("in"))), ("x".to_string(), None)]);
+        assert_eq!(under(&app), ["v in", "  > deep"]);
+        assert!(app.side_rows.iter().any(|r| matches!(r, Row::Item { label, .. } if label == "zakázky 2025")));
+        assert_eq!(app.focus, Focus::Bar(Hit::SideRow(row(&app, &now.join("in")))));
+        crate::undo::undo(&mut app);
+        assert!(app.prefs == was);
+        // Merged into the other one: there is one row for both.
+        std::fs::write(d.join(r"zakázky\1"), "x").unwrap();
+        crate::follow::done(Some(&mut app), &[
+            crate::shell::ops::Fact::Moved(d.join(r"zakázky\1"), d.join(r"jiná\1")),
+            crate::shell::ops::Fact::DirGone(d.join("zakázky")),
+        ], None);
+        assert_eq!(app.prefs.favorites, [d.join("jiná")]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
