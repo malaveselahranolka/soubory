@@ -530,6 +530,7 @@ impl App {
                 }
             }
             Hit::CrumbMenu(k) => crate::shell::crumb_menu(self, k),
+            Hit::PathMore => crate::shell::hidden_crumbs_menu(self),
             Hit::PathBar => crate::win::go_to_folder(self),
             Hit::Suggest(k) => crate::suggest::pick(self, k),
             Hit::Pick(k) => crate::pick::click(self, k),
@@ -651,7 +652,7 @@ impl App {
             Hit::NewTab | Hit::TabList => crate::tabs::menu(self, None, screen),
             h @ (Hit::Back | Hit::Fwd) => crate::tabs::history_menu(self, h == Hit::Back),
             Hit::Crumb(k) => crate::shell::path_menu(self, Some(k), screen),
-            Hit::CrumbMenu(_) | Hit::PathBar => crate::shell::path_menu(self, None, screen),
+            Hit::CrumbMenu(_) | Hit::PathMore | Hit::PathBar => crate::shell::path_menu(self, None, screen),
             _ => {}
         }
     }

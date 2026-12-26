@@ -18,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 fn parts(app: &App) -> Vec<Vec<Hit>> {
     let l = &app.lay;
     let hist = &app.tab().hist;
-    let mut v = vec![(0..).map(Hit::Crumb).take_while(|h| rect(app, *h).is_some()).collect::<Vec<_>>()];
+    let mut v = vec![std::iter::once(Hit::PathMore).filter(|h| rect(app, *h).is_some()).chain((0..).map(Hit::Crumb).take_while(|h| rect(app, *h).is_some())).collect::<Vec<_>>()];
     v.push(crate::progress::view::strip_rect(app).map(|_| Hit::Progress).into_iter().collect());
     v.push(crate::progress::view::controls(app));
     v.push(crate::shelfbar::stops(app));
@@ -51,6 +51,7 @@ pub fn rect(app: &App, h: Hit) -> Option<Rect> {
     let l = &app.lay;
     match h {
         Hit::Crumb(k) => crate::paint::crumb_rect(app, k),
+        Hit::PathMore => crate::paint::path_more(app),
         Hit::SideRow(k) if app.sidebar_on && k < app.side_rows.len() => Some(crate::paint::side_row_rect(app, k)),
         Hit::SidebarBtn => Some(l.sidebar_btn),
         Hit::Back => Some(l.back),
@@ -98,7 +99,7 @@ pub fn next_area(app: &mut App, back: bool) {
 /// The lists come first, then the parts.
 fn go_round(app: &mut App, back: bool, lists: Vec<usize>, parts: Vec<Vec<Hit>>) {
     let n = lists.len() + parts.len();
-    let path = |h: &Hit| matches!(h, Hit::PathBar | Hit::Crumb(_));
+    let path = |h: &Hit| matches!(h, Hit::PathBar | Hit::PathMore | Hit::Crumb(_));
     let part = match app.focus {
         _ if crate::win::path_editing(app) => parts.iter().position(|p| path(&p[0])),
         Focus::Content => None,
@@ -119,7 +120,7 @@ fn go_round(app: &mut App, back: bool, lists: Vec<usize>, parts: Vec<Vec<Hit>>) 
     let h = match p[0] {
         Hit::Search => return crate::win::focus_search(app),
         Hit::PathBar => return crate::win::go_to_folder(app),
-        Hit::Crumb(_) => p[p.len() - 1],
+        Hit::PathMore | Hit::Crumb(_) => p[p.len() - 1],
         Hit::Tab(_) => Hit::Tab(crate::panes::start(&app.tabs, app.cur)),
         Hit::SideRow(_) => p
             .iter()
@@ -287,12 +288,12 @@ pub fn draw(app: &App, c: &mut Canvas, t: &Theme) {
         c.push_clip(app.lay.sidebar);
     }
     let r = match h {
-        Hit::Crumb(_) | Hit::Tab(_) | Hit::Header(_) => r.inset(1.0, 2.0),
+        Hit::PathMore | Hit::Crumb(_) | Hit::Tab(_) | Hit::Header(_) => r.inset(1.0, 2.0),
         _ => r.inset(1.0, 1.0),
     };
     let (r, rad) = match h {
         Hit::Tab(k) if t.glass.is_some() => (crate::paint::tab_capsule(rect(app, h).unwrap_or(r), k), 12.5),
-        Hit::Crumb(_) | Hit::Header(_) | Hit::SideRow(_) => (r, 6.0),
+        Hit::PathMore | Hit::Crumb(_) | Hit::Header(_) | Hit::SideRow(_) => (r, 6.0),
         _ => (r, t.round(6.0, r.h)),
     };
     c.round_stroke(r, rad, t.focus, if matches!(h, Hit::Shelf(_)) && t.mode == crate::theme::Mode::HighContrast { 2.0 } else { 1.5 });

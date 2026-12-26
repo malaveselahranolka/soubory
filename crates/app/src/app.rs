@@ -393,7 +393,7 @@ impl Tab {
     /// Sorts and groups the current entries again (folder sizes arrived, an item was renamed in
     /// place), keeping the selection, focus and anchor on the same items.
     pub fn resort(&mut self, folders_first: bool) {
-        let dir = self.dir();
+        let (dir, own) = (self.dir(), crate::search::chosen(self));
         // Names repeat in the Recycle Bin, shell IDs do not.
         let id = |e: &Entry| (e.shell.clone(), e.id().to_os_string());
         let at = |t: &Tab, i: Option<usize>| i.and_then(|i| t.entries.get(i)).map(id);
@@ -412,6 +412,7 @@ impl Tab {
         sel.anchor = anchor.and_then(|p| pos.get(&p).copied());
         self.sel = sel;
         self.deselect_folded();
+        crate::search::still_chosen(self, own);
     }
 
     /// What a folded group hides is not selected either: a command must not reach what cannot be seen.
@@ -475,6 +476,8 @@ pub enum Hit {
     Crumb(usize),
     /// The chevron after crumb k: a menu of that folder's subfolders (Explorer's address bar).
     CrumbMenu(usize),
+    /// Before the first folder of the path when there is no room for those above it: a menu of them.
+    PathMore,
     IconSlider,
     /// The empty part of the path bar: a click edits the path as text.
     PathBar,
@@ -990,6 +993,7 @@ impl App {
             self.tab().entries.iter().filter_map(|e| e.full.as_ref()).for_each(|p| fsys::retry(p));
         }
         crate::usage::ask_again(self);
+        crate::search::elsewhere::ask_again(self.tab_mut());
         crate::compare::again(self);
         crate::dups::ask_again(self);
         fsys::recheck_names();
@@ -1749,7 +1753,7 @@ impl App {
     pub fn refuses(&mut self) -> bool {
         let why = self.tab().loc.refusal();
         why.into_iter().for_each(|s| self.fail(s));
-        why.is_some()
+        why.is_some() || crate::search::declines_part(self)
     }
 
     /// What the user still has to read.

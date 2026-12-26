@@ -270,7 +270,7 @@ fn lists_of_other_kinds_mean_the_same_item() {
     let d = Dir::new("lists");
     d.fill(&["x.txt", "x.txt.", r"D\a.txt", r"D.\b.txt"]);
     let mut hits = Vec::new();
-    crate::walk::run(&d.0, &fm_index::parse_query("txt"), true, &fm_index::CancelToken::new(), |v, _| {
+    crate::walk::run(std::slice::from_ref(&d.0), &fm_index::parse_query("txt"), true, &fm_index::CancelToken::new(), |v, _| {
         hits.extend(v.into_iter().map(|e| std::fs::read_to_string(e.full.unwrap()).unwrap()));
         true
     });

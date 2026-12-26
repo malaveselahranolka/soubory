@@ -224,6 +224,7 @@ pub fn send(app: &mut App, moving: bool) {
         return;
     }
     match across(app, moving) {
+        Ok(_) if crate::search::declines_part(app) => {}
         Ok((files, dir)) => {
             let after = crate::shell::select_made(dir.clone(), Instant::now());
             crate::shell::transfer(app.hwnd, files, dir, moving, Box::new(after));

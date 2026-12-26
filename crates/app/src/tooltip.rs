@@ -18,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
 
 pub const TIMER_TIP: usize = 0xC3;
+/// „…“ on the path bar.
+pub const PATH_MORE: &str = "Nadřazené složky, které se sem nevešly";
 /// A tip goes away on its own after this long.
 const STAYS: u32 = 12_000;
 
@@ -232,6 +234,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
         Hit::Progress => crate::progress::view::tip()?,
         Hit::Shelf(p) => crate::shelfbar::tip(app, p)?,
         Hit::Scope(k) if app.tab().compare.is_some() => crate::compare::tip(app, k)?,
+        Hit::Scope(k) if matches!(app.tab().loc, Loc::Search { .. }) && crate::search::pills(app).get(k)?.0 == crate::search::Pill::Rest => crate::search::status(app)?,
         Hit::Preview(p) => app.pane.tip(p)?,
         Hit::TabClose(_) => "Zavřít kartu (Ctrl+W)".into(),
         Hit::PaneClose(_) => "Zavřít panel".into(),
@@ -252,6 +255,7 @@ pub fn text(app: &App, on: Hit, on_name: bool) -> Option<String> {
             Loc::Folder(p) | Loc::Usage { dir: p, .. } => cut(app, &fsys::display_name(&p), Font::Small, crate::paint::crumb_rect(app, k)?.w - 10.0).map(|_| p.to_string_lossy().into_owned())?,
             _ => return None,
         },
+        Hit::PathMore => PATH_MORE.into(),
         Hit::CheckAll => "Vybrat vše (Ctrl+A)".into(),
         Hit::Header(c) => {
             let w = columns::rects(app).iter().find(|x| x.0 == c)?.2;

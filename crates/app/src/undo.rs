@@ -273,12 +273,22 @@ fn finish(d: Done, asking: Option<&mut App>) {
     }
     // After it: it says what was moved from the shelf.
     crate::shelf::follow(app.as_deref_mut(), id, back, &d.report);
+    let came = |f: &Fact| match f {
+        Fact::Moved(_, p) if !crate::tags::binned(p) => Some(p.clone()),
+        Fact::Created(p) | Fact::NewDir(p) => Some(p.clone()),
+        _ => None,
+    };
+    let came: Vec<PathBuf> = d.report.facts.iter().chain(&beside.facts).filter_map(came).collect();
     // Recents, tag places and searches outside the index have no folder watcher: they follow every
     // operation, in every window (hidden tabs when they are shown).
+    let tell = |a: &mut App| {
+        refresh(a);
+        crate::search::came(a, &came);
+    };
     if let Some(app) = app {
-        refresh(app);
+        tell(app);
     }
-    crate::win::for_each_other_app(owner, refresh);
+    crate::win::for_each_other_app(owner, tell);
 }
 
 const ENDSESSION_CRITICAL: u32 = 0x4000_0000;
@@ -443,25 +453,27 @@ fn step(mut app: Option<&mut App>, back: bool) {
     let its = step.clone();
     let owner = app.as_ref().map_or(HWND::default(), |a| a.hwnd);
     let op = progress::begin(owner, step.what.clone(), Some(back), Plan::default());
-    let since = Instant::now();
+    let (since, was) = (Instant::now(), app.as_ref().map_or(0, |a| crate::search::chosen(a.tab())));
     // The engine says itself what it reads.
     op.reads(step.facts.iter().filter_map(|f| if let Fact::Turned { path, .. } = f { Some(path.clone()) } else { None }).collect());
-    let after: After = Box::new(move |app, r| select_back(app, r, since));
+    let after: After = Box::new(move |app, r| select_back(app, r, since, was));
     if let Some(d) = spawn(op, owner, Goal::Back(back, step), move |h| reverse_there(h, its), after, MOMENT) {
         finish(*d, app);
     }
 }
 
 /// What an undo or a redo that began at `since` put back is selected, so that its preview is back
-/// too. Not when it took long: the user is at something else, and Delete would go to these files.
-pub fn select_back(app: Option<&mut App>, r: &Report, since: Instant) {
+/// too. Not when it took long: the user is at something else, and Delete would go to these files. `was`: what
+/// was selected in the results when it began (`search::chosen`).
+pub fn select_back(app: Option<&mut App>, r: &Report, since: Instant, was: u64) {
     let Some(app) = app.filter(|a| !a.busy()) else { return };
     let back: Vec<PathBuf> = r.facts.iter().filter_map(|f| if let Fact::Moved(_, b) | Fact::Turned { path: b, .. } = f { Some(b.clone()) } else { None }).collect();
     let pane = crate::panes::with_folder(app, back.first().and_then(|p| p.parent())).filter(|_| since.elapsed() < crate::shell::SOON);
     if pane.is_some() {
-        crate::shell::show(app, back, false);
+        crate::shell::show(app, back.clone(), false);
     }
     if pane != Some(app.cur) {
+        crate::search::expect(app, back, since, was);
         app.reload(None);
     }
 }
@@ -801,7 +813,7 @@ fn make_dirs(p: &Path, facts: &mut Vec<Fact>) {
 pub static DISKS: Mutex<Vec<(PathBuf, u32)>> = Mutex::new(Vec::new());
 
 /// The drive of `p`, for [`disks`].
-fn drive(p: &Path) -> Option<String> {
+pub(crate) fn drive(p: &Path) -> Option<String> {
     #[cfg(test)]
     if let Some(d) = DISKS.lock().unwrap().iter().find(|d| p.starts_with(&d.0)) {
         return Some(d.0.to_string_lossy().into_owned());
@@ -822,14 +834,31 @@ fn serial(key: &str) -> Option<u32> {
 /// Which disks the facts are about, for sticks take turns under one letter. Servers have none, nor has what
 /// is out or silent. On a worker.
 fn disks(facts: &[Fact]) -> HashMap<String, u32> {
+    disks_of(facts.iter().flat_map(both)).into_iter().filter_map(|(k, n)| Some((k, n?))).collect()
+}
+
+/// The disks of `paths` by their drives ([`drive`]), None for what is out or silent. On a worker.
+pub(crate) fn disks_of<'a>(paths: impl Iterator<Item = &'a Path>) -> HashMap<String, Option<u32>> {
     let mut ways = Ways::default();
     let mut all = HashMap::new();
-    for p in facts.iter().flat_map(both) {
+    for p in paths {
         let Some(k) = drive(p).filter(|k| !all.contains_key(k)) else { continue };
         let n = if ways.blocked(p).is_none() { serial(&k) } else { None };
         all.insert(k, n);
     }
-    all.into_iter().filter_map(|(k, n)| Some((k, n?))).collect()
+    all
+}
+
+/// Those of `then` ([`disks_of`]) that are not in their drives any more, whether another one is or not. One that
+/// is only silent may still be there. On a worker.
+pub(crate) fn swapped(mut then: HashSet<(String, Option<u32>)>) -> HashSet<(String, Option<u32>)> {
+    let mut ways = Ways::default();
+    then.retain(|(k, was)| match ways.blocked(Path::new(k)) {
+        Some(1460) => false,
+        Some(_) => was.is_some(),
+        None => serial(k) != *was,
+    });
+    then
 }
 
 /// The paths a fact names.

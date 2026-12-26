@@ -236,7 +236,7 @@ pub(crate) fn copy_ends(me: u32) -> Option<u32> {
 
 /// Copy ("copy") or cut ("cut") the selection, wherever its items live.
 pub fn verb_on_selection(app: &mut App, verb: &'static str) {
-    if verb == "cut" && app.refuses() {
+    if verb == "cut" && app.refuses() || verb == "copy" && crate::search::declines_part(app) {
         return;
     }
     // A drive among the files of „Domů“ is not one to copy with them: all that is on it would go.
@@ -469,6 +469,9 @@ pub fn cancel_cut(app: &mut App) -> bool {
 
 /// Explorer's "Copy as path": quoted full paths, one per line.
 pub fn copy_path(app: &mut App) {
+    if crate::search::declines_part(app) {
+        return;
+    }
     let paths = app.tab().selected_paths();
     let text = if let Some(t) = crate::shellns::paths_text(app) {
         t

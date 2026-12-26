@@ -112,6 +112,8 @@ const C_USAGE_BUTTON: u32 = OWN + 169;
 pub(crate) const C_DUPS: u32 = OWN + 190;
 const C_DUPS_MARK: u32 = OWN + 191;
 const C_DUPS_UNMARK: u32 = OWN + 192;
+/// The search's button for what the index does not have, where its bar has no room for it.
+const C_ELSEWHERE: u32 = OWN + 193;
 pub(crate) const C_FULL: u32 = OWN + 105;
 pub(crate) const C_UNDO: u32 = OWN + 106;
 pub(crate) const C_REDO: u32 = OWN + 107;
@@ -432,6 +434,9 @@ pub fn properties(app: &mut App) {
         app.fail(HUNG);
         return;
     }
+    if crate::search::declines_part(app) {
+        return;
+    }
     note_left_out(app);
     match paths.len() {
         0 if app.tab().sel.count() > 0 => {
@@ -485,10 +490,20 @@ fn show_properties(hwnd: HWND, p: &Path) {
     });
 }
 
+/// „Vytvořit zástupce“ of the selection, beside it.
+pub fn make_shortcut(app: &mut App) {
+    let paths = app.tab().selected_paths();
+    if !paths.is_empty() && !own_verb(app, "link", &paths) {
+        app.fail("Tady nelze vytvořit zástupce.");
+    }
+}
+
 /// The menu's own commands that fm does itself, so that they are undoable and take items from
 /// any folder. False: the shell's.
-fn own_verb(app: &mut App, verb: &str, paths: &[PathBuf]) -> bool {
+pub(crate) fn own_verb(app: &mut App, verb: &str, paths: &[PathBuf]) -> bool {
     match verb.to_ascii_lowercase().as_str() {
+        // The next one asks.
+        "link" if app.tab().loc.folder().is_none() && app.tab().loc.refusal().is_none() => return false,
         "link" | "rotate90" | "rotate270" if app.refuses() => {}
         "link" => {
             let Some(dir) = app.tab().loc.folder().map(Path::to_path_buf) else { return false };
@@ -596,6 +611,9 @@ pub fn can_tag(app: &App) -> bool {
 
 /// The palette's tag commands, as the item menu's.
 pub fn toggle_tag(app: &mut App, i: usize) {
+    if crate::search::declines_part(app) {
+        return;
+    }
     let t = app.tab();
     let paths: Vec<PathBuf> = t.sel.indices().into_iter().map(|k| t.path_of(k)).collect();
     crate::tags::toggle(&paths, i);

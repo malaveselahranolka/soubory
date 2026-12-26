@@ -375,7 +375,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
         if !paths.is_empty() {
             append(m, C_COPY_PATH, "Kopírovat cestu\tCtrl+Shift+C", false, true);
         }
-        if files && folder.is_some() {
+        if files && (folder.is_some() || matches!(t.loc, Loc::Search { .. })) {
             append(m, C_DUPLICATE, "Duplikovat\tCtrl+D", false, true);
         }
         if !acts.is_empty() {
@@ -508,6 +508,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
             C_FAVORITE => toggle_favorite(app, &paths[0]),
             C_USAGE => crate::usage::open(app, paths[0].clone()),
             C_DUPS => crate::dups::open(app, paths[0].clone()),
+            c if (c == C_TAG_CLEAR || (C_TAG0..C_TAG0 + 7).contains(&c)) && crate::search::declines_part(app) => {}
             C_TAG_CLEAR => {
                 crate::tags::clear(&paths);
                 tags_changed(app);
@@ -526,6 +527,7 @@ pub fn item_menu(app: &mut App, pt: POINT) {
                     // The shell's own would hold the drive.
                     "eject" if !paths.is_empty() => crate::removal::eject(app, &paths[0]),
                     v if !paths.is_empty() && own_verb(app, v, &paths) => {}
+                    _ if crate::search::declines_part(app) => {}
                     _ => {
                         // A single folder is its own working folder: a verb may take it from there.
                         let dir = if paths.len() == 1 && dirs { Some(paths[0].clone()) } else { paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) };
@@ -770,9 +772,21 @@ pub fn crumb_menu(app: &mut App, k: usize) {
     );
 }
 
+/// The folders at the beginning of the path that have no room on the bar, the nearest one lowest.
+pub fn hidden_crumbs_menu(app: &mut App) {
+    let items = crate::paint::hidden_crumbs(app).into_iter().map(|(l, n)| (n, l)).collect();
+    if let Some(r) = crate::paint::path_more(app) {
+        show_places(app, (r.x, r.y), None, items);
+    }
+}
+
 fn show_crumb_menu(app: &mut App, k: usize, items: Vec<(String, Loc)>) {
-    let here = crate::paint::crumb_path(app, k + 1);
-    let Some((x, y)) = crate::paint::chevron_anchor(app, k) else { return };
+    if let Some(at) = crate::paint::chevron_anchor(app, k) {
+        show_places(app, at, crate::paint::crumb_path(app, k + 1), items);
+    }
+}
+
+fn show_places(app: &mut App, (x, y): (f32, f32), here: Option<Loc>, items: Vec<(String, Loc)>) {
     let pt = crate::win::to_screen(app, x, y);
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
@@ -896,6 +910,9 @@ pub(super) fn more_menu_at(app: &mut App, pt: POINT) {
             let saved = app.prefs.saved.iter().any(|(t, s)| t == text.trim() && s == scope);
             append(m, C_SAVE_SEARCH, "Uložit hledání", saved, app.pick.is_none() && !text.trim().is_empty() && !saved);
         }
+        if let Some(b) = crate::search::elsewhere::folded(app) {
+            append(m, C_ELSEWHERE, b, false, true);
+        }
         if let Some(b) = crate::usage::folded(app) {
             append(m, C_USAGE_BUTTON, b, false, true);
         }
@@ -952,7 +969,7 @@ pub fn run_command(app: &mut App, cmd: u32) {
 
 /// Explorer's „Přidat síťové umístění“: Windows' wizard in a process of its own. The place it makes
 /// is a shortcut in a folder that devices.rs watches, so it shows up in Tento počítač by itself.
-fn add_network_place(app: &App) {
+pub fn add_network_place(app: &App) {
     // As in `open_path`: a test run starts no program on the user's desktop.
     if cfg!(test) || cfg!(debug_assertions) && std::env::var_os("FM_FAKE_OPEN").is_some() {
         return crate::prefs::log("wizard: network place");
@@ -986,6 +1003,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
         C_TERMINAL => open_terminal(app),
         C_EXPLORER => crate::win::open_in_explorer(app),
         C_USAGE => crate::usage::toggle(app),
+        C_ELSEWHERE => crate::search::elsewhere::press(app),
         C_USAGE_BUTTON => crate::usage::press_button(app),
         C_DUPS => crate::dups::toggle(app),
         C_DUPS_MARK => crate::dups::mark(app, true),
@@ -1036,7 +1054,7 @@ pub(super) fn own_command(app: &mut App, cmd: u32) {
     }
 }
 
-pub(super) fn toggle_favorite(app: &mut App, p: &Path) {
+pub fn toggle_favorite(app: &mut App, p: &Path) {
     if app.pick.is_some() {
         return;
     }

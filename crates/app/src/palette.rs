@@ -45,8 +45,13 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Nová složka s výběrem", "", Act::F(crate::shell::new_folder_with_selection)),
     ("Nová karta", "Ctrl+T", Act::Own(cmd::NEW_TAB)),
     ("Zavřít kartu", "Ctrl+W", Act::F(|a| a.close_tab(a.cur))),
+    ("Duplikovat kartu", "", Act::F(|a| crate::tabs::duplicate(a, a.cur))),
     ("Znovu otevřít zavřenou kartu", "Ctrl+Shift+T", Act::F(crate::tabs::reopen)),
     ("Nové okno", "Ctrl+N", Act::Own(cmd::NEW_WINDOW)),
+    (IN_TAB, "", Act::F(|a| if let Some(i) = one(a) { a.open(i, true) })),
+    (IN_WINDOW, "", Act::F(|a| if let Some(i) = one(a) { crate::shell::open_in_window(a, i) })),
+    (BESIDE, "", Act::F(|a| if let Some(l) = one(a).and_then(|i| crate::shellns::loc_of(a, i)) { crate::panes::open(a, l) })),
+    (ADMIN, "", Act::F(|a| if let Some(p) = file(a) { crate::shell::drive_verb(a, &p, "runas") })),
     ("Kopírovat", "Ctrl+C", Act::F(|a| crate::shell::verb_on_selection(a, "copy"))),
     ("Vyjmout", "Ctrl+X", Act::F(|a| crate::shell::verb_on_selection(a, "cut"))),
     ("Vložit", "Ctrl+V", Act::F(crate::shell::paste)),
@@ -55,6 +60,7 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Přesunout do druhého panelu", "Ctrl+Shift+M", Act::Own(cmd::PANE_MOVE)),
     ("Přejmenovat", "F2", Act::F(crate::win::begin_rename)),
     (TO_BIN, "Delete", Act::F(|a| if a.tab().loc == Loc::Shelf { crate::shelf::recycle_selection(a) } else { crate::shell::delete(a, false) })),
+    ("Trvale odstranit", "Shift+Delete", Act::F(|a| crate::shell::delete(a, true))),
     (crate::shelf::PUT, "Ctrl+Shift+O", Act::F(crate::shelf::add_selection)),
     (UNSHELVE, "Delete", Act::F(crate::shelf::remove_selection)),
     ("Zobrazit poličku", "", Act::F(crate::shelf::show)),
@@ -62,6 +68,9 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Rychlý náhled", "Mezerník", Act::F(crate::quicklook::toggle)),
     ("Vlastnosti", "Alt+Enter", Act::F(crate::shell::properties)),
     ("Kopírovat cestu", "Ctrl+Shift+C", Act::F(crate::shell::copy_path)),
+    ("Vytvořit zástupce", "", Act::F(crate::shell::make_shortcut)),
+    (FAVORITE, "", Act::F(favorite)),
+    (NO_FAVORITE, "", Act::F(favorite)),
     ("Vrátit zpět", "Ctrl+Z", Act::F(crate::undo::undo)),
     ("Znovu", "Ctrl+Y", Act::F(crate::undo::redo)),
     ("Vybrat vše", "Ctrl+A", Act::Own(cmd::SELECT_ALL)),
@@ -105,12 +114,16 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     (END_COMPARING, "Shift+F2", Act::Own(cmd::COMPARE)),
     ("Celá obrazovka", "F11", Act::F(crate::win::toggle_full)),
     ("Hledat", "Ctrl+F", Act::F(crate::win::focus_search)),
+    (REST, "", Act::F(crate::search::elsewhere::press)),
     ("Uložit hledání", "", Act::Own(cmd::SAVE_SEARCH)),
     ("Přejít na složku…", "Ctrl+L", Act::Own(cmd::GOTO)),
     ("Zpět", "Alt+←", Act::F(App::back)),
     ("Vpřed", "Alt+→", Act::F(App::forward)),
     ("Nahoru o úroveň", "Alt+↑", Act::F(App::up)),
+    (RESTORE, "", Act::F(crate::placebar::restore)),
     ("Aktualizovat", "F5", Act::Own(cmd::REFRESH)),
+    (VIEW_ALL, "", Act::Own(crate::viewmenu::C_VIEW_ALL)),
+    ("Obnovit výchozí zobrazení", "", Act::Own(crate::viewmenu::C_VIEW_RESET)),
     ("Otevřít v Terminálu", "", Act::Own(cmd::TERMINAL)),
     ("Otevřít v Průzkumníkovi", "", Act::F(crate::win::open_in_explorer)),
     ("Nastavení", "Ctrl+,", Act::F(crate::settings::open)),
@@ -122,6 +135,10 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Který program tuto položku používá…", "", Act::F(crate::shell::ask_selected)),
     ("Sdílet…", "", Act::F(crate::share::share)),
     ("Zabalit do ZIP", "", Act::Own(cmd::PACK)),
+    (UNPACK, "", Act::F(|a| if let Some(p) = archive(a) && !a.refuses() { crate::archive::unpack(a, p) })),
+    (UNPACK_TO, "", Act::F(|a| if let Some(p) = archive(a) && !a.refuses() { crate::archive::unpack_to(a, p) })),
+    ("Zabalit do 7Z", "", Act::F(|a| crate::archive::pack_as(a, Some(crate::pack::Format::SevenZip)))),
+    ("Zabalit do TAR", "", Act::F(|a| crate::archive::pack_as(a, Some(crate::pack::Format::Tar)))),
     ("Otočit doprava", "", Act::Own(crate::shell::C_TURN_RIGHT)),
     ("Otočit doleva", "", Act::Own(crate::shell::C_TURN_LEFT)),
     ("Oříznout obrázek…", "", Act::Own(crate::shell::C_CROP)),
@@ -131,6 +148,8 @@ const COMMANDS: &[(&str, &str, Act)] = &[
     ("Vytvořit PDF", "", Act::Own(crate::shell::C_TO_PDF)),
     ("Sloučit do PDF…", "", Act::Own(crate::shell::C_MERGE)),
     ("Vysypat koš…", "", Act::Own(cmd::EMPTY_BIN)),
+    ("Vymazat historii nedávných souborů…", "", Act::F(crate::shell::clear_recent)),
+    ("Přidat síťové umístění…", "", Act::F(|a| crate::shell::add_network_place(a))),
     ("Připojit síťovou jednotku…", "", Act::Own(cmd::MAP_DRIVE)),
     ("Odpojit síťovou jednotku…", "", Act::Own(cmd::UNMAP_DRIVE)),
 ];
@@ -141,6 +160,49 @@ const END_COMPARING: &str = "Ukončit porovnání";
 const DUPS: &str = "Najít duplicity";
 const TO_BIN: &str = "Přesunout do koše";
 const UNSHELVE: &str = "Odebrat z poličky";
+const REST: &str = crate::search::elsewhere::READ;
+const IN_TAB: &str = "Otevřít v nové kartě";
+const IN_WINDOW: &str = "Otevřít v novém okně";
+const BESIDE: &str = "Otevřít v druhém panelu";
+const ADMIN: &str = "Otevřít jako správce";
+const RESTORE: &str = "Obnovit z koše";
+const UNPACK: &str = "Rozbalit vše";
+const UNPACK_TO: &str = "Rozbalit do…";
+const FAVORITE: &str = "Přidat do oblíbených";
+const NO_FAVORITE: &str = "Odebrat z oblíbených";
+const VIEW_ALL: &str = "Použít zobrazení pro všechny složky";
+
+/// The one selected row.
+fn one(app: &App) -> Option<usize> {
+    app.tab().sel.first().filter(|_| app.tab().sel.count() == 1)
+}
+
+/// The one selected file.
+fn file(app: &App) -> Option<std::path::PathBuf> {
+    one(app).filter(|&i| !app.tab().entries[i].is_dir).and_then(|_| crate::shellns::selected_files(app))?.pop()
+}
+
+/// The archive that is selected or on show.
+fn archive(app: &App) -> Option<std::path::PathBuf> {
+    match &app.tab().loc {
+        Loc::Shell { id, .. } => crate::shellns::archive_of(id),
+        _ => file(app).filter(|p| crate::open::archive_type(p)),
+    }
+}
+
+/// The folder a favourite is made of: the selected one, else the one on show.
+fn folder(app: &App) -> Option<std::path::PathBuf> {
+    match one(app) {
+        Some(i) => app.tab().entries[i].is_dir.then(|| app.tab().selected_paths().pop())?,
+        None => app.tab().loc.folder().filter(|_| app.tab().sel.count() == 0).map(Into::into),
+    }
+}
+
+fn favorite(app: &mut App) {
+    if let Some(p) = folder(app) {
+        crate::shell::toggle_favorite(app, &p);
+    }
+}
 
 /// The commands that do something here: a picker has one pane, measures nothing and searches for none.
 fn offered(app: &App, name: &str, act: &Act) -> bool {
@@ -148,6 +210,15 @@ fn offered(app: &App, name: &str, act: &Act) -> bool {
         Act::Own(cmd::SPLIT) => app.pick.is_none(),
         Act::Own(cmd::PANE_COPY | cmd::PANE_MOVE) => app.pick.is_none() && crate::panes::other(app).is_some(),
         Act::Own(crate::shell::C_TURN_RIGHT..=crate::shell::C_TO_PNG | crate::shell::C_CROP | crate::shell::C_MERGE | crate::shell::C_TO_PDF) => app.pick.is_none(),
+        _ if [IN_TAB, IN_WINDOW, BESIDE].contains(&name) => app.pick.is_none() && one(app).is_some_and(|i| app.tab().entries[i].is_dir && !app.tab().bin_row(i)),
+        _ if name == ADMIN => app.pick.is_none() && file(app).is_some_and(|p| crate::commands::is_program(&p.to_string_lossy())),
+        _ if name == RESTORE => matches!(&app.tab().loc, Loc::Shell { id, .. } if crate::shellns::is_recycle_bin(id)),
+        _ if name == UNPACK || name == UNPACK_TO => app.pick.is_none() && archive(app).is_some(),
+        _ if ["Zabalit do 7Z", "Zabalit do TAR"].contains(&name) => app.pick.is_none() && crate::pack::can(),
+        _ if name == "Přidat síťové umístění…" => app.pick.is_none(),
+        _ if name == FAVORITE || name == NO_FAVORITE => app.pick.is_none() && folder(app).is_some_and(|p| app.prefs.favorites.contains(&p) == (name == NO_FAVORITE)),
+        _ if name == VIEW_ALL => !matches!(app.tab().loc, Loc::Usage { .. }) && !app.tab().loc.gives_groups(),
+        _ if name == REST => crate::search::elsewhere::button(app.tab()) == Some(REST),
         _ if name == UNSHELVE => app.tab().loc == Loc::Shelf,
         _ if name == COMPARE => app.pick.is_none() && app.tab().compare.is_none(),
         Act::Own(cmd::COMPARE | cmd::COMPARE_PICK | cmd::COMPARE_CONTENT) => app.tab().compare.is_some(),
@@ -186,8 +257,20 @@ fn items(app: &App) -> Vec<Item> {
     v
 }
 
+/// A folded Czech word without its ending, and without the e that comes and goes (název, názvu): enough to tell
+/// "datum" and "data" for one word. Never shorter than three letters.
+fn stem(w: &str) -> String {
+    const ENDINGS: [&str; 20] = ["ami", "emi", "ach", "ich", "ech", "ovi", "um", "em", "am", "ou", "ho", "mu", "ym", "im", "a", "e", "i", "o", "u", "y"];
+    let cut = ENDINGS.iter().find_map(|e| w.strip_suffix(e).filter(|s| s.len() >= 3)).unwrap_or(w);
+    let b = cut.as_bytes();
+    match b {
+        [head @ .., b'e', last] if head.len() >= 2 && !b"aeiouy".contains(last) && cut.is_ascii() => format!("{}{}", &cut[..head.len()], *last as char),
+        _ => cut.into(),
+    }
+}
+
 /// Best first: the label starts with the query, then a word starts with each query word, then
-/// each query word appears somewhere. Ties keep the list order.
+/// each query word appears somewhere, then as another form of a word. Ties keep the list order.
 pub fn rank(labels: &[&str], query: &str) -> Vec<usize> {
     let q = fm_fs::fold(query.trim());
     let words: Vec<&str> = q.split_whitespace().collect();
@@ -196,11 +279,12 @@ pub fn rank(labels: &[&str], query: &str) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, l)| {
             let f = fm_fs::fold(l);
+            let parts = || f.split(|c: char| !c.is_alphanumeric());
             if !words.iter().all(|w| f.contains(w)) {
-                return None;
+                return words.iter().all(|w| f.contains(w) || w.len() > 3 && parts().any(|part| stem(part) == stem(w))).then_some((3, i));
             }
-            let starts = |w: &str| f.split(|c: char| !c.is_alphanumeric()).any(|part| part.starts_with(w));
-            let score = if f.starts_with(&q) {
+            let starts = |w: &str| parts().any(|part| part.starts_with(w));
+            let score = if f.lines().any(|name| name.starts_with(&q)) {
                 0
             } else if words.iter().all(|w| starts(w)) {
                 1
@@ -238,7 +322,7 @@ const ALSO: &[(&str, &str)] = &[("Aktualizovat", "Obnovit"), ("Zobrazit ve sloup
 /// The field changed.
 pub fn filter(app: &mut App, query: &str) {
     if let Some(p) = app.palette.as_mut() {
-        let also = |l: &str| ALSO.iter().find(|a| a.0 == l).map_or(String::new(), |a| format!(" {}", a.1));
+        let also = |l: &str| ALSO.iter().find(|a| a.0 == l).map_or(String::new(), |a| format!("\n{}", a.1));
         let labels: Vec<String> = p.all.iter().map(|i| format!("{}{}", i.label, also(&i.label))).collect();
         p.shown = rank(&labels.iter().map(String::as_str).collect::<Vec<_>>(), query);
         p.sel = 0;
@@ -392,6 +476,53 @@ mod tests {
         app.palette = Some(super::Palette { shown: Vec::new(), sel: 0, top: 0, all });
         super::filter(&mut app, "obnovit");
         assert_eq!(super::rows(&app)[0], ("Aktualizovat".into(), true));
+        super::filter(&mut app, "aktualizovat");
+        assert_eq!(super::rows(&app)[0], ("Aktualizovat".into(), true));
+        // In the Bin that word means what the Bin does.
+        let at = |n: &str| super::COMMANDS.iter().position(|c| c.0 == n);
+        assert!(at(super::RESTORE) < at("Aktualizovat") && at("Aktualizovat") < at("Obnovit výchozí zobrazení"));
+    }
+
+    #[test]
+    fn a_word_is_found_in_its_other_forms() {
+        let labels: Vec<&str> = super::COMMANDS.iter().map(|c| c.0).collect();
+        let found = |q: &str| rank(&labels, q).into_iter().map(|i| labels[i]).collect::<Vec<_>>();
+        assert_eq!(found("datum změny"), ["Řadit podle data změny", "Seskupit podle data změny"]);
+        assert_eq!(found("název"), ["Zobrazit názvy ve sloupcích", "Řadit podle názvu", "Seskupit podle názvu"]);
+        assert_eq!(found("řadit štítek"), ["Řadit podle štítků"]);
+        assert!(found("karty").contains(&"Nová karta") && found("obrázky").contains(&"Oříznout obrázek…"));
+        // What has the word itself comes first, and half a word is no other word.
+        assert_eq!(found("složky")[0], "Složky nahoře");
+        assert!(found("dat").iter().all(|l| l.contains("dat")) && found("daruje").is_empty());
+    }
+
+    /// What the menus offer for what is selected, the palette offers too.
+    #[test]
+    fn commands_for_what_is_selected() {
+        let (mut app, d) = crate::panes::tests::real("palette-have");
+        let has = |app: &crate::app::App, n: &str| super::items(app).iter().any(|i| i.label == n);
+        let folder = ["Otevřít v nové kartě", "Otevřít v novém okně", "Otevřít v druhém panelu"];
+        app.go(crate::app::Loc::Folder(d.clone()));
+        assert!(folder.iter().all(|n| !has(&app, n)) && has(&app, "Přidat do oblíbených"));
+        app.tab_mut().sel.select_only(0);
+        assert!(folder.iter().all(|n| has(&app, n)) && !has(&app, "Rozbalit vše") && !has(&app, "Obnovit z koše"));
+        for n in ["Trvale odstranit", "Vytvořit zástupce", "Duplikovat kartu", "Vymazat historii nedávných souborů…", "Použít zobrazení pro všechny složky", "Obnovit výchozí zobrazení"] {
+            assert!(has(&app, n), "{n}");
+        }
+        std::fs::write(d.join("x.zip"), "").unwrap();
+        std::fs::write(d.join("x.exe"), "").unwrap();
+        app.reload(Some("x.zip"));
+        assert!(has(&app, "Rozbalit vše") && has(&app, "Rozbalit do…") && !has(&app, "Otevřít jako správce"));
+        assert!(!crate::pack::can() || has(&app, "Zabalit do 7Z") && has(&app, "Zabalit do TAR"));
+        app.reload(Some("x.exe"));
+        assert!(!has(&app, "Rozbalit vše") && has(&app, "Otevřít jako správce"));
+        // Of several nobody can say which: never the folder they lie in.
+        app.tab_mut().sel.select_all();
+        assert!(app.tab().sel.count() > 1 && !has(&app, "Přidat do oblíbených") && !has(&app, "Odebrat z oblíbených"));
+        app.select_none();
+        app.prefs.favorites = vec![d.clone()];
+        assert!(has(&app, "Odebrat z oblíbených") && !has(&app, "Přidat do oblíbených"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

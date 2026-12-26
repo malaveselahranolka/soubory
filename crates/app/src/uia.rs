@@ -254,7 +254,8 @@ fn controls(app: &App, k: &Kind) -> Vec<Hit> {
         Kind::Path => {
             let n = crate::paint::crumb_layout(app).len();
             // Each folder, then the button with its subfolders; the last one's are the list itself.
-            (0..n).flat_map(|k| [Hit::Crumb(k), Hit::CrumbMenu(k)]).take((n * 2).saturating_sub(1)).chain([Hit::PathBar]).collect()
+            let more = crate::paint::path_more(app).map(|_| Hit::PathMore);
+            more.into_iter().chain((0..n).flat_map(|k| [Hit::Crumb(k), Hit::CrumbMenu(k)]).take((n * 2).saturating_sub(1))).chain([Hit::PathBar]).collect()
         }
         Kind::Suggest => (0..crate::suggest::labels(app).len()).map(Hit::Suggest).collect(),
         Kind::Status => {
@@ -291,7 +292,7 @@ fn bar_of(h: Hit) -> Kind {
         Hit::Suggest(_) => Kind::Suggest,
         Hit::Scope(_) => Kind::Scope,
         Hit::Header(_) | Hit::CheckAll => Kind::Headers,
-        Hit::Crumb(_) | Hit::CrumbMenu(_) | Hit::PathBar => Kind::Path,
+        Hit::Crumb(_) | Hit::CrumbMenu(_) | Hit::PathMore | Hit::PathBar => Kind::Path,
         Hit::IconSlider | Hit::Progress | Hit::PaneClose(_) => Kind::Status,
         Hit::ProgressBtn(..) => Kind::Progress,
         Hit::Pick(_) => Kind::PickBar,
@@ -319,8 +320,9 @@ fn group_end(app: &App, g: usize) -> Option<Kind> {
 fn pill(app: &App, k: usize) -> Option<(String, Option<bool>, bool)> {
     use crate::search::Pill;
     match crate::placebar::above(app)? {
-        Above::Search => crate::search::pills(app).into_iter().nth(k).map(|(p, name, on)| match p {
+        Above::Search => crate::search::pills(app).into_iter().nth(k).filter(|p| p.0 != Pill::Rest || k < app.scope_rects.borrow().len()).map(|(p, name, on)| match p {
             Pill::Filter => (name, None, true),
+            Pill::Rest => (crate::search::elsewhere::left_out(app.tab()).filter(|_| name == crate::search::elsewhere::READ).map_or(name.clone(), |s| format!("{name}. {s}")), None, true),
             _ => (format!("Hledat: {name}"), Some(on), true),
         }),
         Above::Place => crate::placebar::labels(app).get(k).map(|b| (b.0.to_string(), None, b.1)),
@@ -500,6 +502,7 @@ pub fn button_name(app: &App, h: Hit) -> String {
         }
         Hit::Crumb(k) => return crate::paint::crumb_layout(app).into_iter().nth(k).map(|c| c.2).unwrap_or_default(),
         Hit::CrumbMenu(k) => return crate::paint::crumb_layout(app).get(k).map(|c| format!("Podsložky: {}", c.2)).unwrap_or_default(),
+        Hit::PathMore => crate::tooltip::PATH_MORE,
         Hit::Palette(k) => return crate::palette::rows(app).into_iter().nth(k).map(|r| r.0).unwrap_or_default(),
         Hit::Batch(_) | Hit::Resize(_) => return sheet_control(app, h).map(|c| c.1.to_string()).unwrap_or_default(),
         Hit::Merge(c) => return crate::actions::merge::control(app, c).map(|c| c.name).unwrap_or_default(),
@@ -1014,11 +1017,12 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             (Kind::Scope, UIA_ControlTypePropertyId) => control(UIA_GroupControlTypeId),
             (Kind::Scope, UIA_NamePropertyId) if app.tab().compare.is_some() => VARIANT::from(format!("Porovnání: {}", crate::compare::text(app)).as_str()),
             (Kind::Scope, UIA_NamePropertyId) => VARIANT::from(match crate::placebar::above(app) {
-                Some(Above::Search) => "Kde hledat",
-                Some(Above::Usage) => "Co zabírá místo",
-                Some(Above::Duplicates) => "Duplicity",
-                Some(Above::Place | Above::Compare) | None => "Místo",
-            }),
+                // What was not searched, how far that is and what could not be read.
+                Some(Above::Search) => crate::search::elsewhere::status(app.tab()).map_or("Kde hledat".into(), |s| format!("Kde hledat. {s}")),
+                Some(Above::Usage) => "Co zabírá místo".into(),
+                Some(Above::Duplicates) => "Duplicity".into(),
+                Some(Above::Place | Above::Compare) | None => "Místo".to_string(),
+            }.as_str()),
             (Kind::Headers, UIA_ControlTypePropertyId) => control(UIA_HeaderControlTypeId),
             (Kind::Headers, UIA_NamePropertyId) => VARIANT::from("Záhlaví sloupců"),
             (Kind::Path, UIA_ControlTypePropertyId) => control(UIA_ToolBarControlTypeId),

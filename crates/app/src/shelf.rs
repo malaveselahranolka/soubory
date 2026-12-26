@@ -521,7 +521,7 @@ pub fn takes_selection(app: &App) -> bool {
 /// „Odložit na poličku“.
 pub fn add_selection(app: &mut App) {
     let (n, paths) = (app.tab().sel.count(), app.tab().selected_paths());
-    if app.pick.is_none() && n > 0 {
+    if app.pick.is_none() && n > 0 && !crate::search::declines_part(app) {
         add(app, paths, n);
     }
 }

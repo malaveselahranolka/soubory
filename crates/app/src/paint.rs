@@ -491,6 +491,7 @@ fn scope_pills(app: &App, c: &Canvas) -> Vec<(Rect, String, bool)> {
     let mut x = bar.x + 16.0 + 52.0;
     crate::search::pills(app)
         .into_iter()
+        .filter(|p| p.0 != crate::search::Pill::Rest)
         .map(|(pill, label, on)| {
             let menu = if pill == crate::search::Pill::Filter { 14.0 } else { 0.0 };
             x += menu;
@@ -537,7 +538,14 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
     }
     c.text("Hledat:", Rect::new(bar.x + 16.0, bar.y, 52.0, bar.h), Font::Small, t.ink3, Align::Start);
     let pills = scope_pills(app, c);
-    *app.scope_rects.borrow_mut() = pills.iter().map(|p| p.0).collect();
+    let left = pills.last().map_or(bar.x, |p| p.0.r()) + 12.0;
+    // The button for what the index does not have, where there is room for it; else the ⋯ menu has it.
+    let button = crate::search::elsewhere::button(app.tab()).map(|b| (bar.right(c.measure(b, Font::Small) + 40.0).cut_right(16.0), b)).filter(|b| b.0.x >= left);
+    let end = button.map_or(bar.r() - 16.0, |b| b.0.x - 12.0);
+    *app.scope_rects.borrow_mut() = pills.iter().map(|p| p.0).chain(button.map(|b| Rect::new(b.0.x, bar.cy() - 12.0, b.0.w, 24.0))).collect();
+    if let Some((r, b)) = button {
+        crate::placebar::draw_button(app, c, t, Hit::Scope(pills.len()), Rect::new(r.x, bar.cy() - 12.0, r.w, 24.0), b, true);
+    }
     for (k, (r, label, on)) in pills.iter().enumerate() {
         let ink = pill(app, c, t, k, *r, *on);
         if k + 1 == pills.len() {
@@ -547,9 +555,8 @@ fn scope_bar(app: &App, c: &mut Canvas, t: &Theme, bar: Rect) {
             c.text(label, r.inset(10.0, 0.0), Font::Small, ink, Align::Center);
         }
     }
-    let left = pills.last().map_or(bar.x, |p| p.0.r()) + 12.0;
-    if let Some(s) = crate::search::status(app).filter(|_| bar.r() - 16.0 - left > 60.0) {
-        c.text(&s, Rect::new(left, bar.y, bar.r() - 16.0 - left, bar.h), Font::Caption, t.ink3, Align::End);
+    if let Some(s) = crate::search::status(app).filter(|_| end - left > 60.0) {
+        c.text(&s, Rect::new(left, bar.y, end - left, bar.h), Font::Caption, t.ink3, Align::End);
     }
     c.hline(bar.x, bar.r(), bar.b() - 0.5, t.edge);
 }
@@ -1254,7 +1261,7 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
         (None, Loc::Search { text, .. }) if text.is_empty() => (
             g::SEARCH,
             "Začněte psát".into(),
-            "Hledá se v názvech všech souborů na discích.".into(),
+            "Hledá se v názvech souborů na discích. Co chybí, řekne lišta nad seznamem.".into(),
         ),
         (None, _) if !tab.loading && crate::search::on(tab) && crate::search::problem(tab).is_some() => {
             let (title, hint) = crate::search::problem(tab).unwrap_or_default();
@@ -1269,6 +1276,11 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
             g::SEARCH,
             "Prohledávám…".into(),
             "Co se najde, ukáže se hned.".into(),
+        ),
+        (None, Loc::Search { .. }) if crate::search::elsewhere::hint(tab).is_some() => (
+            g::SEARCH,
+            "Zatím nic nenalezeno".into(),
+            crate::search::elsewhere::hint(tab).unwrap_or_default(),
         ),
         (None, Loc::Search { scope: None, .. }) if crate::search::indexing().is_some() => (
             g::SEARCH,
@@ -1349,6 +1361,10 @@ pub fn empty_state(app: &App, c: &mut Canvas, t: &Theme, b: Rect) {
         t.ink2,
         Align::Center,
     );
+    // What was not searched may take a few lines.
+    if hint.contains('\n') {
+        return c.text_wrapped(&hint, Rect::new(mid.x, mid.y + 73.0, mid.w, 80.0), Font::Small, t.ink3, Align::Center);
+    }
     c.text(
         &hint,
         Rect::new(mid.x, mid.y + 72.0, mid.w, 20.0),
@@ -1603,6 +1619,9 @@ pub struct BarSlots {
 /// The path keeps this much beside a progress strip and an overview's numbers; the count goes first.
 pub const PATH_MIN: f32 = 160.0;
 
+/// „…“ with its chevron.
+const PATH_MORE: f32 = 34.0;
+
 /// The icon-size slider with the space around it.
 const SLIDER_W: f32 = 142.0;
 
@@ -1679,11 +1698,9 @@ pub fn path_rest(app: &App) -> Rect {
     Rect::new(x, s.y, end - x, s.h)
 }
 
-/// Crumb rectangles and their locations, left to right.
-pub fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
-    let s = app.lay.status;
-    let mut out = Vec::new();
-    let crumbs: Vec<(Loc, String)> = match &app.tab().loc {
+/// Every folder on the way to the place on show, and the place itself.
+fn crumbs(app: &App) -> Vec<(Loc, String)> {
+    match &app.tab().loc {
         Loc::Folder(p) => {
             let mut v = vec![(Loc::Computer, "Tento počítač".to_string())];
             v.extend(
@@ -1704,7 +1721,26 @@ pub fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
         }
         Loc::Shell { id, name } => crate::shellns::crumbs(id, name),
         other => vec![(other.clone(), other.title())],
-    };
+    }
+}
+
+/// The folders at the beginning of the path that have no room on the bar.
+pub fn hidden_crumbs(app: &App) -> Vec<(Loc, String)> {
+    let Some(first) = crumb_path(app, 0) else { return Vec::new() };
+    crumbs(app).into_iter().take_while(|c| c.0 != first).collect()
+}
+
+/// „…“ before the first crumb, when some are left out.
+pub fn path_more(app: &App) -> Option<Rect> {
+    let (first, x) = (crumb_layout(app).first()?.0, app.lay.status.x + 12.0);
+    (first.x > x).then(|| Rect::new(x, first.y, first.x - x, first.h))
+}
+
+/// Crumb rectangles and their locations, left to right.
+pub fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
+    let s = app.lay.status;
+    let mut out = Vec::new();
+    let crumbs = crumbs(app);
     let Some(gfx) = app.gfx() else { return out };
     let mut x = s.x + 12.0;
     let max_x = bar_slots(app).path_end;
@@ -1717,6 +1753,10 @@ pub fn crumb_layout(app: &App) -> Vec<(Rect, Loc, String)> {
     let mut skip = 0;
     let mut t = total;
     while t > max_x - x && skip + 1 < crumbs.len() {
+        // (As long as a folder still has room beside it.)
+        if skip == 0 && max_x - x >= PATH_MORE + 24.0 {
+            x += PATH_MORE;
+        }
         t -= widths[skip] + 14.0;
         skip += 1;
     }
@@ -1764,6 +1804,9 @@ pub fn status_hit(app: &App, x: f32, y: f32) -> Hit {
     if slider.w > 0.0 && slider.inset(-4.0, 0.0).contains(x, y) {
         return Hit::IconSlider;
     }
+    if path_more(app).is_some_and(|r| r.contains(x, y)) {
+        return Hit::PathMore;
+    }
     let crumbs = crumb_layout(app);
     if let Some(k) = crumbs.iter().position(|(r, ..)| r.contains(x, y)) {
         return Hit::Crumb(k);
@@ -1799,6 +1842,13 @@ fn status(app: &App, c: &mut Canvas, t: &Theme) {
     }
     if crate::address::paint(app, c, t) {
         return;
+    }
+    if let Some(r) = path_more(app) {
+        if app.hover == Hit::PathMore {
+            c.round(r, 5.0, t.hover);
+        }
+        c.icon(g::MORE, crate::phosphor::Weight::Bold, r.cut_right(14.0), 13.0, t.ink2);
+        c.icon(g::RIGHT, crate::phosphor::Weight::Bold, chevron_rect(r.cut_right(14.0)), 10.0, t.ink3);
     }
     let crumbs = crumb_layout(app);
     let last = crumbs.len().saturating_sub(1);
@@ -1914,17 +1964,15 @@ pub fn status_text(app: &App, k: usize) -> String {
         2..=4 => format!("{n} položky"),
         _ => format!("{n} položek"),
     };
+    let of = crate::search::cut(tab);
     let base = if sel > 0 {
         let bytes = picked_size(app, k);
-        if bytes > 0 {
-            format!("Vybráno {sel} z {n}, {}", fsys::format_size(bytes))
-        } else {
-            format!("Vybráno {sel} z {n}")
-        }
+        let picked = of.map_or_else(|| format!("Vybráno {sel} z {n}"), |of| format!("Vybráno {} z {of}", crate::search::thousands(sel)));
+        if bytes > 0 { format!("{picked}, {}", fsys::format_size(bytes)) } else { picked }
     } else {
         match tab.loc {
             Loc::Usage { .. } if tab.find.filter.is_empty() => crate::usage::status_line(tab),
-            _ => crate::search::cut(tab).map_or_else(|| items(n), |s| format!("{s} položek")),
+            _ => of.map_or_else(|| items(n), |of| format!("{} z {of} položek", crate::search::thousands(n))) + if k == app.cur && crate::search::elsewhere::folded(app) == Some(crate::search::elsewhere::READ) { ", ne odevšad" } else { "" },
         }
     };
     match tab.loc.folder().and_then(crate::facts::free_in) {
@@ -1975,6 +2023,41 @@ pub fn menu_point_for_focus(app: &App) -> POINT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is left out of a long path stands behind „…“: all of it, at every width with room for a folder.
+    #[test]
+    fn a_path_without_its_beginning_says_so() {
+        let (mut app, d) = crate::panes::tests::real("path-more");
+        let deep = d.join(r"Zakázky\Faktury za rok 2026\Prosinec");
+        std::fs::create_dir_all(&deep).unwrap();
+        app.go(Loc::Folder(deep.clone()));
+        let (mut cut, mut whole) = (0, 0);
+        for w in (420..3000).step_by(20) {
+            app.w = w as f32;
+            app.relayout();
+            let (shown, hidden, end) = (crumb_layout(&app), hidden_crumbs(&app), bar_slots(&app).path_end);
+            let all: Vec<Loc> = hidden.iter().map(|c| c.0.clone()).chain(shown.iter().map(|c| c.1.clone())).collect();
+            if shown.is_empty() {
+                continue;
+            }
+            assert_eq!((all.first(), all.last(), all.len()), (Some(&Loc::Computer), Some(&Loc::Folder(deep.clone())), fsys::crumbs(&deep).len() + 1), "{w}");
+            assert!(shown.last().unwrap().0.r() <= end + 0.01, "{w}");
+            let focus = crate::focus::reaches(&app, Hit::PathMore);
+            match path_more(&app) {
+                Some(r) => {
+                    assert!(!hidden.is_empty() && focus && r.r() <= shown[0].0.x && status_hit(&app, r.cx(), r.cy()) == Hit::PathMore, "{w}");
+                    cut += 1;
+                }
+                // (Without room for it the folder itself comes first.)
+                None => {
+                    assert!(!focus && (hidden.is_empty() || end - app.lay.status.x < 12.0 + PATH_MORE + 24.0), "{w}");
+                    whole += hidden.is_empty() as usize;
+                }
+            }
+        }
+        assert!(cut > 5 && whole > 5, "{cut} {whole}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn the_parts_of_the_bottom_bar_never_overlap() {

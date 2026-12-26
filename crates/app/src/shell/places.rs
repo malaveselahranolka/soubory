@@ -131,11 +131,11 @@ pub(super) fn place_menu(app: &mut App, to: Loc, eject: bool, side: Option<usize
             append(m, C_PROPS, "Vlastnosti", false, true);
         }
         // Parents with no room on a narrow path bar, the nearest ones.
-        let mut hidden = if side.is_none() { crate::address::hidden_parents(app) } else { Vec::new() };
+        let mut hidden = if side.is_none() { crate::paint::hidden_crumbs(app) } else { Vec::new() };
         hidden.drain(..hidden.len().saturating_sub(HIDDEN_MAX));
         sep(m);
-        for (i, l) in hidden.iter().enumerate() {
-            append(m, C_HIDDEN0 + i as u32, &l.title().replace('&', "&&"), false, true);
+        for (i, (_, name)) in hidden.iter().enumerate() {
+            append(m, C_HIDDEN0 + i as u32, &name.replace('&', "&&"), false, true);
         }
         menus::tidy_separators(m);
         let (cmd, shown) = track_shell(app, m, pt, TPM_TOPALIGN, slot.into_iter().collect());
@@ -173,7 +173,7 @@ pub(super) fn place_menu(app: &mut App, to: Loc, eject: bool, side: Option<usize
                 }
             }
             C_GOTO => crate::win::go_to_folder(app),
-            c if (C_HIDDEN0..C_HIDDEN0 + hidden.len() as u32).contains(&c) => app.go(hidden.swap_remove((c - C_HIDDEN0) as usize)),
+            c if (C_HIDDEN0..C_HIDDEN0 + hidden.len() as u32).contains(&c) => app.go(hidden.swap_remove((c - C_HIDDEN0) as usize).0),
             C_FAVORITE => {
                 if let Some(p) = loc.folder() {
                     toggle_favorite(app, p);
@@ -285,7 +285,7 @@ fn forget_in(dir: &Path, paths: &[PathBuf]) -> usize {
 }
 
 /// "Vymazat historii": Windows' own list of recent files, for every program.
-fn clear_recent(app: &mut App) {
+pub fn clear_recent(app: &mut App) {
     if !crate::win::confirm(app, "Vymazat historii nedávných souborů? Zmizí i z nabídky Start a z Průzkumníka. Samotné soubory zůstanou.") {
         return;
     }

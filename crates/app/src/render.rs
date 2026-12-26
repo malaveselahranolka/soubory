@@ -146,7 +146,10 @@ pub fn cli(args: &[String]) -> i32 {
     }
     if let Some(s) = arg(args, "--search") {
         app.search_text = s.to_string();
-        let scope = app.tab().loc.folder().map(|p| p.to_path_buf());
+        let from = app.tab().loc.clone();
+        // The whole computer; what the index lacks then is FM_FAKE_UNINDEXED.
+        let scope = from.folder().filter(|_| !args.iter().any(|a| a == "--everywhere")).map(|p| p.to_path_buf());
+        app.tab_mut().find.from = Some(from);
         app.tab_mut().loc = Loc::Search {
             text: s.to_string(),
             scope,

@@ -1092,7 +1092,10 @@ pub fn check_drives() {
 
 fn drives_changed() {
     crate::fsys::drives_changed();
+    // What a search leaves out is another list now.
+    crate::search::rerun_soon();
     follow_drives(crate::fsys::gone);
+    for_each_app(crate::search::check_disks);
     crate::removal::sync();
 }
 
@@ -1115,6 +1118,7 @@ pub(crate) fn follow_drives_in(a: &mut App, left: impl Fn(&Path) -> bool) {
     crate::dups::forget(&left);
     crate::usage::forget(&left);
     crate::compare::leave(a, &left);
+    crate::search::leave_drives(a, &left);
     // Tabs on a drive that went away go to "Tento počítač", like Explorer; a rename there is
     // cancelled first so its edit does not outlive the item.
     let (cur, focus) = (a.cur, a.focus);

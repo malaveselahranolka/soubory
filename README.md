@@ -51,7 +51,7 @@ reg delete "HKCU\Software\fm" /v Redirect /f
 
 - Zobrazení ikony, seznam, sloupce, galerie a dlaždice; karty; postranní panel s disky a štítky.
 - Stažené soubory a snímky obrazovky od nejnovějších; každá složka si pamatuje své zobrazení.
-- Vyhledávání v názvech souborů na všech discích (vlastní index) i v obsahu souborů, uložená hledání.
+- Vyhledávání v názvech souborů na všech discích (vlastní index; co v něm není, prohledá na vyžádání) i v obsahu souborů, uložená hledání.
 - Rychlý náhled (mezerník) obrázků, textu, PDF a dokumentů Office.
 - Archivy ZIP jako složky, telefony a síťová místa, bezpečné vysunutí disků.
 - Barevné štítky, kopírování a přesun s průběhem, Koš, zpět/znovu (Ctrl+Z / Ctrl+Y).
