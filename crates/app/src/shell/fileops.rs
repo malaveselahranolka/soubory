@@ -324,7 +324,7 @@ pub fn rename(app: &mut App, old: &Path, new_name: &str, then: impl FnOnce(&mut 
 // ---- new items -----------------------------------------------------------------------------------
 
 /// A new folder called `stem` (or "stem (2)"…), by an administrator where that is needed.
-fn make_named_dir(owner: HWND, dir: &Path, stem: &str) -> Report {
+pub(super) fn make_named_dir(owner: HWND, dir: &Path, stem: &str) -> Report {
     match fm_fs::create_new_dir(dir, stem) {
         Ok(p) => {
             notify_created(&p, true);

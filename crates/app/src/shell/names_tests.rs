@@ -168,7 +168,9 @@ fn a_folder_goes_whole_or_says_what_is_in_the_way() {
             let (left, told) = (d.all(), r.failed.iter().map(|f| (ops::name(&f.src), ops::reason(HRESULT(f.hr)))).collect::<Vec<_>>());
             // (With a twin beside it the bin takes the folder.)
             if odd == "x.txt." && kind != Kind::Delete {
-                assert_eq!((left.len(), told.len(), r.facts.len()), (0, 0, 1), "{kind:?} {r:?}");
+                let [Fact::Recycled(_, bin)] = &r.facts[..] else { panic!("{kind:?} {r:?}") };
+                let there = files.map(|f| std::fs::read_to_string(real(bin).join(&f[2..])).ok());
+                assert_eq!((left.len(), told.len(), there), (0, 0, files.map(|f| Some(f.to_string()))), "{kind:?} {r:?}");
                 continue;
             }
             assert!(told.contains(&(odd.into(), WHY.into())) && told.iter().all(|t| t.0 != "F"), "{kind:?} {told:?}");
@@ -235,6 +237,31 @@ fn no_program_opens_the_twin() {
         assert!(ops::said().contains(WHY));
     }
     assert!(!refused(HWND::default(), &[d.0.join("x.txt")]));
+    let mut app = App::new(Loc::Folder(d.0.clone()));
+    app.offscreen = true;
+    app.reload(None);
+    let i = app.tab().entries.iter().position(|e| e.name == "x.txt.").unwrap();
+    app.tab_mut().sel.select_only(i);
+    ops::said();
+    crate::share::share(&mut app);
+    assert!(ops::said().contains(WHY));
+}
+
+/// What fm makes by itself in such a folder is made in it.
+#[test]
+fn new_things_come_into_the_folder_on_show() {
+    let _com = crate::picture::tests::com();
+    let d = Dir::new("new");
+    d.fill(&[r"D\a.txt", r"D.\b.txt"]);
+    let dir = d.row("", "D.");
+    let r = crate::shell::fileops::make_named_dir(HWND::default(), &dir, "Nová složka");
+    assert!(r.failed.is_empty() && r.made[0].is_dir(), "{r:?}");
+    std::fs::write(r.made[0].join("c.txt"), "c").unwrap();
+    std::fs::write(dir.join("o.jpg"), crate::picture::tests::jpeg(None, 40, 24)).unwrap();
+    crate::pdfmerge::write(&[dir.join("o.jpg")], &dir.join("o.pdf"), &|_, _, _| (), &|| false).unwrap();
+    let names = |n: &str| fsys::list_dir(&d.row("", n), true).unwrap().into_iter().map(|e| e.name).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+    assert_eq!((names("D"), names("D.")), (vec!["a.txt".to_string()], ["Nová složka", "b.txt", "o.jpg", "o.pdf"].map(String::from).to_vec()));
+    assert_eq!(std::fs::read_to_string(real(&d.0).join(r"D.\Nová složka\c.txt")).unwrap(), "c");
 }
 
 /// Search, what is behind a path in the index, the compared folders: all read the item itself.

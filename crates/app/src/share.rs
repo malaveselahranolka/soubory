@@ -21,6 +21,9 @@ pub fn share(app: &mut App) {
         return app.fail("Sdílet lze jen soubory.");
     }
     let paths = app.tab().selected_paths();
+    if crate::shell::refused(app.hwnd, &paths) {
+        return;
+    }
     crate::bg::run(
         app,
         move || {

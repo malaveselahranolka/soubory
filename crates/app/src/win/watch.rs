@@ -497,6 +497,8 @@ mod tests {
             let heard = told.1.recv_timeout(Duration::from_secs(20));
             let _ = unsafe { SetEvent(stop.0) };
             assert_eq!((other.is_ok(), heard), (false, Ok(())));
+            let said = crate::fsys::list_dir(&dir, true).map(|v| v.len()).map_err(|e| crate::app::describe_io(&e));
+            assert_eq!(said, Err("Složka neexistuje nebo byla přesunuta.".into()));
         });
         std::fs::remove_dir_all(&d).unwrap();
     }
