@@ -6,7 +6,7 @@ use crate::theme::Color;
 use std::{
     cell::RefCell,
     collections::HashMap,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -174,7 +174,16 @@ struct Device {
     comp: Option<Comp>,
     size: (u32, u32),
     _gone: Option<Gone>,
+    /// For [`Gfx::nudge`]; none in software. And when the last frame was drawn.
+    awake: Option<(ID3D11DeviceContext, ID3D11Query)>,
+    last: std::cell::Cell<Instant>,
 }
+
+/// How often the graphics card gets something to do after a frame, and for how long. Some fall asleep 0.2 s
+/// after the last work and take half a second for it, in which every program that draws waits (measured with
+/// Intel UHD and a program of nothing else: none waited while there was work every 0.15 s).
+pub const NUDGE: u32 = 120;
+const AWAKE: Duration = Duration::from_secs(3);
 
 /// Asks the window for a frame when the graphics device is gone (a new driver, a card that hung
 /// or came back changed from sleep). An idle window would learn it from its next frame only.
@@ -513,6 +522,8 @@ impl Gfx {
                 comp: None,
                 size: (w.max(1), h.max(1)),
                 _gone: Gone::watch(&d3d, hwnd).ok(),
+                awake: if software { None } else { awake(&d3d).ok() },
+                last: Instant::now().into(),
             });
             Ok(())
         }
@@ -659,8 +670,19 @@ impl Gfx {
             d.dc.SetTarget(None);
             drawn?;
             crate::thumbs::drawn(d.dc.as_raw() as usize);
+            d.last.set(Instant::now());
             d.swap.Present(1, DXGI_PRESENT(0)).ok()
         }
+    }
+
+    /// Keeps the graphics card awake between frames, so that the next one does not wait. False: long enough.
+    pub fn nudge(&self) -> bool {
+        let Some((d, (c, q))) = self.dev.as_ref().and_then(|d| Some((d, d.awake.as_ref()?))) else { return false };
+        unsafe {
+            c.End(q);
+            c.Flush();
+        }
+        d.last.get().elapsed() < AWAKE
     }
 
     /// The next frame needs a new device. What this one drew stays on the window until then.
@@ -740,6 +762,14 @@ static PREWARM: std::sync::Mutex<Option<std::thread::JoinHandle<Option<SendDevic
 pub fn prewarm() {
     let h = std::thread::spawn(|| create_d3d(false).map(SendDevice));
     *PREWARM.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+}
+
+fn awake(d: &ID3D11Device) -> Result<(ID3D11DeviceContext, ID3D11Query)> {
+    let mut q = None;
+    unsafe {
+        d.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q))?;
+        Ok((d.GetImmediateContext()?, q.ok_or(E_FAIL)?))
+    }
 }
 
 fn take_prewarmed() -> Option<ID3D11Device> {

@@ -178,6 +178,8 @@ static POOLS_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 const TIMER_DRAW: usize = 0xF2;
 /// The next try to have the blurred desktop behind the window (`Gfx::again`).
 const TIMER_GLASS: usize = 0xF3;
+/// Gfx::nudge.
+const TIMER_AWAKE: usize = 0xF4;
 const TIMER_FS: usize = 1;
 const TIMER_NOTE: usize = 2;
 /// A close that came during a menu, drag or shell dialog, tried again (nested()).
@@ -2305,6 +2307,9 @@ fn paint_now(app: &mut App) {
             if let Some(g) = app.gfx.as_mut() {
                 g.trouble.over();
             }
+            unsafe {
+                SetTimer(Some(app.hwnd), TIMER_AWAKE, crate::gfx::NUDGE, None);
+            }
             startup_probe();
         }
         Ok(Err(e)) => draw_failed(app, &e),
@@ -2896,6 +2901,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                         let _ = KillTimer(Some(hwnd), TIMER_NOTE);
                         app.pass_note();
                         app.invalidate();
+                    }
+                    TIMER_AWAKE => {
+                        if !app.gfx.as_ref().is_some_and(|g| g.nudge()) {
+                            let _ = KillTimer(Some(hwnd), TIMER_AWAKE);
+                        }
                     }
                     TIMER_DRAW => {
                         let _ = KillTimer(Some(hwnd), TIMER_DRAW);
