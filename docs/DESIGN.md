@@ -113,4 +113,8 @@ High contrast: system colours (`COLOR_WINDOW`, `COLOR_WINDOWTEXT`, `COLOR_HIGHLI
 
 **Coloured names** (off by default): the blue and green of code in the preview, checked against the card, its stripe and hover. On a selected item and in high contrast a name has the colour of any other.
 
+**Filter in a header** (`sieve.rs`): nothing until the pointer is on a header; then a caret at its right end, and the arrow of the sorting in a right-aligned column makes room. While a filter holds, three short lines in the accent colour stand there and in the bottom bar, where the count becomes a pill with ✕. The list under the header is the app's popover with the square of the check boxes and quiet counts at the right edge.
+
+**The list of columns** is the command palette with squares: those shown first, then what people look for, then the rest by name; a tick changes the list behind it at once and the palette stays.
+
 **Words:** Czech, sentence case, verbs on actions ("Nová složka", "Přesunout do koše"), Windows names for Windows things ("Koš", "Vlastnosti").

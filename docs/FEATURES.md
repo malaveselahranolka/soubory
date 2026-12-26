@@ -68,6 +68,10 @@ Nothing here has been tried by hand in daily use yet; see "Not verified" at the 
 | Explorer's List as „Názvy“ (Ctrl+6, Ctrl+Shift+5): names with small icons in columns side by side, scrolling sideways; arrows go both ways, Page Up and Down by a window; groups stand beside each other under their headers | `names.rs` | ✅ (unit tests, captures), 🔶 by hand |
 | Item check boxes (Nastavení › Soubory or Zobrazení, off by default) in every view: on the item under the pointer or with the keyboard and on every selected one; a click takes or leaves that item only, with Shift too, as in Explorer; the one in the list's header takes all | `boxes.rs` | ✅ (unit tests, captures, a UI Automation client) |
 | From Explorer's folder options, all off by default: the whole path as the window's title (Nastavení › Vzhled), always icons, never thumbnails (the preview pane, Quick Look and the gallery's large picture still show the file), names of compressed files in blue and encrypted ones in green (Nastavení › Soubory) | `win.rs`, `paint.rs`, `theme.rs` | ✅ (unit tests, captures; encrypted only with a made-up attribute) |
+| Filter in the column headers of the list, as in Podrobnosti: an arrow at the right end of a header under the pointer (always there while its filter holds) opens what the place really holds in that column, with counts and check boxes: names by first letters, dates and sizes in the classes of the search, everything else by its values. Several values and columns together. The list, Ctrl+A, groups and counts are what is shown; „7 z 20 položek ✕“ in the bottom bar, Esc or the menu ends it. Leaving the folder drops it, Back brings it again | `sieve.rs` | ✅ (unit tests, captures, a hidden window), 🔶 by hand |
+| Any property Windows knows as a column: „Další…“ in the header's menu, a list with a search field and Windows' own names (Autoři, Hodnocení, Verze souboru, Vlastník, Počet stránek …) and „Stav dostupnosti“. Sorted, grouped and filtered as any other, kept with the folder. What a file says depends on the readers installed: without Office Windows gives no authors of its documents. Files that are only online are never downloaded for it | `props.rs`, `media.rs`, `palette.rs` | ✅ (unit tests, captures, a hidden window), 🔶 documents of Office, photos |
+| „Seskupit podle“ and „Řadit podle“ offer every shown column besides the usual ones: photos by the day they were taken, music by artist, search results by folder | `groups.rs`, `viewmenu.rs` | ✅ (unit tests, captures) |
+| In a narrow window search results, the shelf and the other lists from many places keep „Umístění“ and give up the rest first | `columns.rs` | ✅ (unit test, captures) |
 
 ## From Finder
 | Feature | Status |
@@ -153,6 +157,7 @@ Policy (2026-12): keys that already work in fm stay as they are, except Backspac
 | Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z; Ctrl+C, X, V, A; Ctrl+Insert, Shift+Insert (copy, paste); Ctrl+Shift+C; Ctrl+Shift+N; Ctrl+Shift+.; F2; Delete; Menu key, Shift+F10 | As in Explorer |
 | Ctrl+Shift+E | The folder tree in the sidebar opens the way to the open folder; a tree or a sidebar that is off is switched on, and a place that is not in it is said. A hidden folder on the way ends it at the folder above |
 | ← →; number pad + − * in the folder tree | Open and close, step in and out; open, close, open everything inside (300 folders at most, then it says so) |
+| ↓ on a column header; in its filter ↑ ↓, Space or Enter, a letter, Esc | Opens the filter of the column; go through the values, tick one, jump to one, close. Esc in the list ends the filter before it clears the selection |
 
 From the search and address fields every shortcut works that does not edit text.
 
