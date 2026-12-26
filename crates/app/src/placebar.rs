@@ -251,7 +251,7 @@ pub fn failed(app: &mut App, e: &std::io::Error) {
 }
 
 /// `\\server\share` of a path, or the drive a share is connected as.
-fn share(p: &Path) -> Option<String> {
+pub fn share(p: &Path) -> Option<String> {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\") {
         let mut it = rest.split('\\').filter(|x| !x.is_empty());

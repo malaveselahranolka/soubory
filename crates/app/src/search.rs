@@ -43,10 +43,14 @@ pub struct Find {
     pub all: Vec<Entry>,
     /// The whole computer was chosen, only the search for contents took it to a folder.
     narrowed: bool,
-    /// What fm has just made or brought back: selected once it is listed, if the selection (its number) is
-    /// still the one of then, and not long after the command began.
+    /// What fm has just made or brought back: selected as it is listed, while the user's selection ([`chosen`])
+    /// is still the one from when the command began, and not long after that.
     pub(crate) expected: Option<(Vec<PathBuf>, u64, std::time::Instant)>,
     elsewhere: elsewhere::Elsewhere,
+    /// The number of the selection, and of the one the user made it from: live results put it on other rows.
+    own: (u64, u64),
+    /// That one took in the whole list.
+    whole: Option<u64>,
 }
 
 impl Find {
@@ -79,7 +83,12 @@ struct Walk {
     /// Hits the list does not have yet: the tab was hidden or the rows were held.
     fresh: bool,
     ended: Option<std::time::Instant>,
+    disks: Disks,
 }
+
+/// Which disk was in each drive that is read, None where nobody could tell (`undo::disks_of`).
+type Disks = HashMap<String, Option<u32>>;
+
 const SERVICE_READY: usize = 1;
 /// No disk to index: folders are walked.
 const NO_SERVICE: usize = 2;
@@ -143,6 +152,8 @@ enum Results {
     Index(Found, Vec<u64>, std::time::Duration, Vec<elsewhere::Place>),
     /// More from a walk.
     Walk(Vec<Entry>, Progress),
+    /// Which disks a walk is about to read (`undo::disks_of`).
+    Disks(Disks),
 }
 
 /// The running index (a drive to be removed is let go of and taken back, removal.rs).
@@ -403,13 +414,118 @@ pub fn forget(hwnd: HWND) {
     });
 }
 
-/// `paths` are there since a moment, by a command that began at `since`: the shown search selects them when it
-/// lists them. The index hears of them only later. Not when that took long, as in a folder.
-pub fn expect(app: &mut App, paths: Vec<PathBuf>, since: std::time::Instant) {
+/// `paths` are there since a moment, by a command that began at `since`, with `was` selected ([`chosen`]): the
+/// shown search selects them when it lists them. The index hears of them only later. Not when that took long, as
+/// in a folder, nor over what the user has selected meanwhile.
+pub fn expect(app: &mut App, paths: Vec<PathBuf>, since: std::time::Instant, was: u64) {
     let t = app.tab_mut();
-    if matches!(t.loc, Loc::Search { .. }) && since.elapsed() < crate::shell::SOON {
-        t.find.expected = Some((paths, t.sel.rev(), since));
+    if matches!(t.loc, Loc::Search { .. }) && since.elapsed() < crate::shell::SOON && chosen(t) == was {
+        t.find.expected = Some((paths, was, since));
     }
+}
+
+/// The number of the selection the user has made. It stays when the list changes under it.
+pub fn chosen(t: &Tab) -> u64 {
+    if t.find.own.0 == t.sel.rev() { t.find.own.1 } else { t.sel.rev() }
+}
+
+/// The selection was put on the rows of a new list: it is still `own`.
+pub fn still_chosen(t: &mut Tab, own: u64) {
+    t.find.own = (t.sel.rev(), own);
+}
+
+/// Drives went away. What was read on them goes too: its rows would be those of the next disk under that
+/// letter, and that one would count as searched.
+pub fn leave_drives(a: &mut App, left: &dyn Fn(&Path) -> bool) {
+    drop_read(a, |_, p| left(p));
+}
+
+/// The same where the letter stayed and another disk may have come (a card reader).
+pub fn check_disks(a: &mut App) {
+    let read: HashSet<_> = a.tabs.iter().flat_map(|t| t.find.runs()).filter_map(|r| r.walk.as_ref()).flat_map(|w| w.disks.clone()).collect();
+    if read.is_empty() {
+        return;
+    }
+    crate::bg::run(a, move || crate::undo::swapped(read), |a, out| {
+        if !out.is_empty() {
+            drop_read(a, |disks, p| crate::undo::drive(p).and_then(|k| disks.get_key_value(&k)).is_some_and(|(k, n)| out.contains(&(k.clone(), *n))));
+        }
+    });
+}
+
+fn drop_read(a: &mut App, out: impl Fn(&Disks, &Path) -> bool) {
+    let cur = a.cur;
+    let on_screen: Vec<usize> = crate::panes::shown(a).collect();
+    for k in 0..a.tabs.len() {
+        let t = &mut a.tabs[k];
+        let mut gone = elsewhere::leave(&mut t.find.elsewhere, &out);
+        // A search of that drive alone asks again: another one may be there.
+        if let Some(s) = scope_of(t)
+            && let Some(r) = t.find.running.as_mut().filter(|r| r.walk.as_ref().is_some_and(|w| out(&w.disks, &s)))
+        {
+            halt(r);
+            r.walk = Some(Walk { fresh: true, progress: Progress { done: true, ..Default::default() }, ..Default::default() });
+            if matches!(t.loc, Loc::Search { .. }) { t.stale = true } else { t.find.running = None }
+            gone.insert(s);
+        }
+        if gone.is_empty() {
+            continue;
+        }
+        if on_screen.contains(&k) {
+            // A name that is being typed there would go to the other disk's file.
+            if k == cur && t.selected_paths().iter().any(|p| p.ancestors().any(|d| gone.contains(d))) {
+                crate::win::commit_rename(a, true);
+            }
+            continue;
+        }
+        a.cur = k;
+        show(a);
+        a.cur = cur;
+    }
+    a.flush_deferred();
+    a.invalidate();
+}
+
+/// The folder a tab's search is limited to, also when one that was found is open beside it.
+fn scope_of(t: &Tab) -> Option<PathBuf> {
+    crate::views::places(t).find_map(|l| if let Loc::Search { scope, .. } = l { scope.clone() } else { None })
+}
+
+/// `paths` are there since a moment, put there by fm. What was read before has no index to tell of them: they are
+/// looked at like the rest.
+pub fn came(a: &mut App, paths: &[PathBuf]) {
+    let mut read: Vec<(u64, CancelToken, String, Vec<PathBuf>)> = Vec::new();
+    for t in &a.tabs {
+        let text = crate::views::places(t).find_map(|l| if let Loc::Search { text, .. } = l { Some(text.clone()) } else { None });
+        if let (Some(text), Some(dir), Some(r)) = (text, scope_of(t), t.find.running.as_ref().filter(|r| r.walk.is_some())) {
+            read.push((r.generation, r.token.clone(), text, vec![dir]));
+        }
+        read.extend(t.find.elsewhere.asks());
+    }
+    if read.is_empty() || paths.is_empty() {
+        return;
+    }
+    let (hidden, paths) = (a.prefs.show_hidden, paths.to_vec());
+    let look = move || {
+        use crate::shell::ops::key;
+        let all: HashSet<String> = paths.iter().map(|p| key(p)).collect();
+        let tops: Vec<&PathBuf> = paths.iter().filter(|p| !p.ancestors().skip(1).any(|d| all.contains(&key(d)))).collect();
+        let of = |(generation, token, text, dirs): (u64, CancelToken, String, Vec<PathBuf>)| {
+            let dirs: HashSet<String> = dirs.iter().map(|d| key(d)).collect();
+            let here: Vec<PathBuf> = tops.iter().filter(|p| p.ancestors().any(|d| dirs.contains(&key(d)))).map(|p| p.to_path_buf()).collect();
+            (generation, walk::among(&here, &parse_query(&text), hidden, &token))
+        };
+        read.into_iter().map(of).filter(|f| !f.1.is_empty()).collect::<Vec<_>>()
+    };
+    crate::bg::run(a, look, |a, found| {
+        for (generation, v) in found {
+            let Some(w) = a.tabs.iter_mut().flat_map(|t| t.find.runs_mut()).find(|r| r.generation == generation).and_then(|r| r.walk.as_mut()) else { continue };
+            let have: HashSet<PathBuf> = w.found.iter().filter_map(|e| e.full.clone()).collect();
+            w.found.extend(v.into_iter().filter(|e| e.full.as_ref().is_none_or(|p| !have.contains(p))));
+            w.fresh = true;
+        }
+        crate::panes::each_shown(a, show_walk);
+    });
 }
 
 /// `from` was renamed in place in a search tab. A reply already on its way, or a rerun due now,
@@ -626,6 +742,14 @@ fn clean_up(a: &mut App) {
     if a.tab().find.running.as_ref().is_some_and(|r| r.walk.is_none()) {
         rerun_soon();
     }
+    // (A search that waits behind an open folder is looked at on the way back.)
+    if crate::views::places(a.tab()).any(|l| matches!(l, Loc::Search { .. })) {
+        drop_gone(a);
+    }
+}
+
+/// What the walks of the shown tab have found and is there no more.
+fn drop_gone(a: &mut App) {
     let over: Vec<&Running> = a.tab().find.runs().filter(|r| r.walk.as_ref().is_some_and(|w| w.progress.done)).collect();
     if over.is_empty() {
         return;
@@ -701,7 +825,8 @@ pub fn landed(t: &mut Tab) {
         Loc::Search { .. } => t.hist.entries_back().map(|h| &h.loc).find(|l| !matches!(l, Loc::Search { .. })).cloned(),
         _ => None,
     };
-    t.find = Find { from, ..Default::default() };
+    let elsewhere = std::mem::take(&mut t.find.elsewhere).kept(t);
+    t.find = Find { from, elsewhere, ..Default::default() };
     t.usage = Default::default();
     t.dups = Default::default();
 }
@@ -983,7 +1108,7 @@ pub fn stop_walks_on(root: &str) {
 
 fn stop_walk(t: &mut Tab, root: &str) {
     elsewhere::leave_drive(t, root);
-    let Some(s) = crate::views::places(t).find_map(|l| if let Loc::Search { scope, .. } = l { scope.clone() } else { None }) else { return };
+    let Some(s) = scope_of(t) else { return };
     if !crate::links::on(&s, root) {
         return;
     }
@@ -1084,6 +1209,10 @@ pub fn run(app: &mut App) {
     let (hidden, folders_first) = (app.prefs.show_hidden, app.prefs.folders_first);
     app.tab_mut().find.running = None;
     app.tab_mut().find.elsewhere.keep_for(&loc, hidden);
+    // Back from another place, where something may have been deleted.
+    if !app.tab().find.listed && app.tab().find.elsewhere.read() {
+        drop_gone(app);
+    }
     if app.offscreen {
         if cfg!(debug_assertions) && scope.is_none() && std::env::var_os("FM_FAKE_UNINDEXED").is_some() {
             app.tab_mut().find.elsewhere.set_missing(elsewhere::missing(None, hidden));
@@ -1146,6 +1275,7 @@ pub fn run(app: &mut App) {
             }
         }
         if let Some(dir) = scope {
+            send(Results::Disks(crate::undo::disks_of(std::iter::once(&*dir))));
             walk::run(&[dir], &q, hidden, &token, |v, p| send(Results::Walk(v, p.clone())));
         } else if !coming {
             send(Results::Index(Found { hits: Vec::new(), total: 0, covered: false }, Vec::new(), Default::default(), missing));
@@ -1200,6 +1330,11 @@ fn take(app: &mut App, reply: &mut Option<Reply>) {
                 app.invalidate();
             }
         }
+        Results::Disks(d) => {
+            if let Some(x) = app.tabs[k].find.runs_mut().find(|x| x.generation == r.generation) {
+                x.walk.get_or_insert_default().disks = d;
+            }
+        }
         // A hidden tab asks again when it is shown, a column when it is the active one again.
         Results::Index(..) if !shown || !matches!(app.tabs[k].loc, Loc::Search { .. }) => {}
         // Never replace the list under a press, drag or open rename field: the drag, click
@@ -1243,17 +1378,26 @@ fn take(app: &mut App, reply: &mut Option<Reply>) {
 /// Brings the list up to what the shown tab's walk has found. In Columns the rows may be those of a
 /// folder that was opened from it: they are never touched.
 pub fn show_walk(app: &mut App) {
-    if app.busy() || !matches!(app.tab().loc, Loc::Search { .. }) {
+    if !app.busy() {
+        show(app);
+    }
+}
+
+fn show(app: &mut App) {
+    if !matches!(app.tab().loc, Loc::Search { .. }) {
         return;
     }
     let find = &mut app.tab_mut().find;
-    if find.runs_mut().filter_map(|r| r.walk.as_mut()).filter_map(|w| std::mem::take(&mut w.fresh).then_some(())).count() == 0 {
+    let fresh = find.runs_mut().filter_map(|r| r.walk.as_mut()).filter_map(|w| std::mem::take(&mut w.fresh).then_some(())).count();
+    if !std::mem::take(&mut find.elsewhere.fresh) && fresh == 0 {
         return;
     }
     let v = match find.running.as_ref().and_then(|r| r.walk.as_ref()) {
         Some(w) => {
             find.rest = 0;
-            w.found.clone()
+            // (What came to a place that is still being read is found there once more.)
+            let mut have = HashSet::new();
+            w.found.iter().filter(|e| e.full.as_ref().is_none_or(|p| have.insert(p))).cloned().collect()
         }
         None => elsewhere::listed(&find.elsewhere),
     };
@@ -1293,12 +1437,25 @@ pub fn cut(t: &Tab) -> Option<String> {
     if beyond(t) { Some(thousands(t.entries.len() + t.find.rest)) } else { stopped().then(|| "více".into()) }
 }
 
-/// Asked by what is done with the selected files. All of a list that is only a part is selected: the rest stays out of
-/// it, and the user knows. True: he does not go on.
+#[cfg(test)]
+thread_local! {
+    /// The user says yes, so many times by now.
+    static ASKED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Asked by what is done with the selected files. All of a list that is only a part was selected, whatever came to it
+/// since: the rest stays out of it, and the user knows. True: he does not go on.
 pub fn declines_part(app: &mut App) -> bool {
-    let (n, t) = (app.tab().entries.len(), app.tab());
-    let Some(of) = cut(t).filter(|_| t.sel.count() == n) else { return false };
+    let t = app.tab();
+    let n = t.sel.count();
+    let all = n == t.entries.len() || n > 0 && t.find.whole == Some(chosen(t));
+    let Some(of) = cut(t).filter(|_| all) else { return false };
     let ask = format!("Vybráno je {} z {of} nalezených položek. Ostatní v seznamu nejsou a nic se s nimi nestane.\n\nPokračovat s vybranými?", thousands(n));
+    #[cfg(test)]
+    if let Some(n) = ASKED.get() {
+        ASKED.set(Some(n + 1));
+        return false;
+    }
     if app.offscreen {
         app.fail(&ask);
         return true;
@@ -1328,6 +1485,9 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     }
     known_sizes(&mut entries, Path::new(""));
     let t = app.tab_mut();
+    let (own, n) = (chosen(t), t.sel.count());
+    // (One row alone was clicked, not taken for the whole list.)
+    let mut whole = t.find.listed && (t.find.whole == Some(own) || n > 1 && n == t.entries.len());
     if !t.by_rank {
         fsys::sort(&mut entries, t.sort, t.asc, folders_first);
     }
@@ -1340,14 +1500,20 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     let listed = std::mem::replace(&mut t.find.listed, true);
     let was = t.sel.focus.filter(|_| listed);
     let mut focus = t.sel.focus.and_then(|i| t.entries.get(i)).and_then(|e| e.full.clone());
-    let waits = t.find.expected.take().filter(|x| x.1 == t.sel.rev() && x.2.elapsed() < crate::shell::SOON);
-    let (there, waits) = match waits {
-        Some((v, ..)) if entries.iter().any(|e| e.full.as_ref().is_some_and(|p| v.contains(p))) => (v, None),
-        w => (Vec::new(), w),
-    };
-    if let Some(p) = there.iter().find(|p| entries.iter().any(|e| e.full.as_ref() == Some(p))) {
-        (focus, t.reveal_on_load) = (Some(p.clone()), true);
-        keep = there.into_iter().collect();
+    t.find.expected.take_if(|x| x.1 != own || x.2.elapsed() >= crate::shell::SOON);
+    if let Some((v, ..)) = &t.find.expected {
+        let listed: HashSet<&PathBuf> = entries.iter().filter_map(|e| e.full.as_ref()).collect();
+        let there: Vec<&PathBuf> = v.iter().filter(|p| listed.contains(p)).collect();
+        if let Some(&first) = there.first() {
+            if focus.as_ref().is_none_or(|f| !there.contains(&f)) {
+                (focus, t.reveal_on_load) = (Some(first.clone()), true);
+            }
+            (keep, whole) = (there.iter().map(|&p| p.clone()).collect(), false);
+        }
+        // (A walk brings them one after another.)
+        if there.len() == v.len() {
+            t.find.expected = None;
+        }
     }
     t.entries = entries;
     crate::groups::apply(t, folders_first);
@@ -1370,7 +1536,6 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
     app.clamp_scroll();
     app.stay_near(was);
     let t = app.tab_mut();
-    t.find.expected = waits.map(|w| (w.0, t.sel.rev(), w.2));
     if t.sel.focus.is_some() || t.scroll != 0.0 {
         // The user is somewhere in these results already.
         t.back = None;
@@ -1381,6 +1546,8 @@ fn set_entries(app: &mut App, mut entries: Vec<Entry>) {
         app.reveal_focus();
     }
     app.deselect_folded();
+    still_chosen(app.tab_mut(), own);
+    app.tab_mut().find.whole = whole.then_some(own);
     request_sizes(app);
     crate::trace::look(app);
 }
@@ -1431,7 +1598,7 @@ mod tests {
             v.iter_mut().for_each(|e| e.full = Some(d.join("p").join(&e.name)));
             let sub = fsys::list_dir(&d.join(r"p\2024"), false).unwrap();
             v.extend(sub.into_iter().map(|e| Entry { full: Some(d.join(r"p\2024").join(&e.name)), ..e }));
-            Some(Running { token: CancelToken::new(), generation: 7, walk: Some(Walk { found: v, progress: Progress { done: true, ..Default::default() }, fresh: true, ended: Some(std::time::Instant::now()) }) })
+            Some(Running { token: CancelToken::new(), generation: 7, walk: Some(Walk { found: v, progress: Progress { done: true, ..Default::default() }, fresh: true, ended: Some(std::time::Instant::now()), ..Default::default() }) })
         };
         let t = app.tab_mut();
         (t.loc, t.find.running) = (search.clone(), found());
@@ -1879,6 +2046,120 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Something changes on the disk between Ctrl+A and Delete: the user still means everything.
+    #[test]
+    fn everything_stays_everything_when_the_list_changes() {
+        let (mut app, d) = crate::panes::tests::real("find-part-live");
+        let answer = |app: &mut App, names: &[&str]| {
+            app.tab_mut().loc = Loc::Search { text: "txt".into(), scope: None };
+            index_answers(app, &d.join("a"), names, 600);
+        };
+        answer(&mut app, &["a0.txt", "a1.txt", "a2.txt"]);
+        app.tab_mut().sel.select_all();
+        // One more takes a place among the first ones, twice, and the folders' sizes come.
+        answer(&mut app, &["a.txt", "a0.txt", "a1.txt"]);
+        app.tab_mut().resort(true);
+        answer(&mut app, &["a.txt", "a.0.txt", "a0.txt"]);
+        assert_eq!(app.tab().sel.count(), 1);
+        assert!(declines_part(&mut app), "a part of them is all that is left");
+        assert!(app.status_note.as_ref().unwrap().text.starts_with("Vybráno je 1 z 603 nalezených"));
+        // The user picks some himself.
+        app.tab_mut().sel.select_only(1);
+        answer(&mut app, &["a.0.txt", "a0.txt", "a1.txt"]);
+        assert!(!declines_part(&mut app));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_cut_list_asks_once() {
+        let (mut app, d) = crate::panes::tests::real("find-part-once");
+        app.tab_mut().loc = Loc::Search { text: "txt".into(), scope: None };
+        index_answers(&mut app, &d.join("a"), &["a1.txt", "a2.txt"], 600);
+        app.tab_mut().sel.select_all();
+        for (name, door) in [("rename", crate::win::begin_rename as fn(&mut App)), ("shortcut", |a| {
+            // As the item menu does it.
+            let paths = a.tab().selected_paths();
+            if !crate::shell::own_verb(a, "link", &paths) {
+                declines_part(a);
+            }
+        })] {
+            ASKED.set(Some(0));
+            door(&mut app);
+            assert_eq!(ASKED.take(), Some(1), "{name}");
+            app.batch = None;
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn index_answers(app: &mut App, dir: &Path, names: &[&str], rest: usize) {
+        app.tab_mut().find.running = Some(Running { token: CancelToken::new(), generation: u64::MAX, walk: None });
+        let hits: Vec<_> = names.iter().map(|n| fm_index::win::service::Hit { path: dir.join(n).to_string_lossy().into_owned(), name: n.to_string(), is_dir: false, size: 1, mtime: 1, attrs: 0x20 }).collect();
+        let found = Found { total: hits.len() + rest, hits, covered: true };
+        take(app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default(), Vec::new()) }));
+    }
+
+    /// The command takes its time. What the user selects meanwhile is his, the live results are not.
+    #[test]
+    fn what_a_command_brings_does_not_take_the_selection_made_meanwhile() {
+        let (mut app, d) = crate::panes::tests::real("find-meanwhile");
+        let a = d.join("a");
+        let picked = |app: &App| app.tab().selected_paths().iter().map(|p| crate::shell::ops::name(p)).collect::<Vec<_>>();
+        for (moves, then) in [(true, ["b.txt"]), (false, ["a - kopie.txt"])] {
+            app.tab_mut().loc = Loc::Search { text: "txt".into(), scope: None };
+            index_answers(&mut app, &a, &["a.txt", "b.txt"], 0);
+            app.tab_mut().sel.select_only(0);
+            let (since, was) = (std::time::Instant::now(), chosen(app.tab()));
+            index_answers(&mut app, &a, &["a.txt", "b.txt", "c.txt"], 0);
+            if moves {
+                app.tab_mut().sel.select_only(1);
+            }
+            expect(&mut app, vec![a.join("a - kopie.txt")], since, was);
+            index_answers(&mut app, &a, &["a - kopie.txt", "a.txt", "b.txt", "c.txt"], 0);
+            assert_eq!(picked(&app), then);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The next Delete is about all that came back, not about those that were listed first.
+    #[test]
+    fn what_comes_back_in_parts_is_selected_whole() {
+        let (mut app, d) = crate::panes::tests::real("find-parts");
+        let a = d.join("a");
+        let count = |app: &App| (app.tab().sel.count(), app.tab().focused_name().unwrap());
+        app.tab_mut().loc = Loc::Search { text: "txt".into(), scope: None };
+        index_answers(&mut app, &a, &["x.txt"], 0);
+        let was = chosen(app.tab());
+        expect(&mut app, ["a0.txt", "a1.txt", "a2.txt"].map(|n| a.join(n)).to_vec(), std::time::Instant::now(), was);
+        index_answers(&mut app, &a, &["a1.txt", "x.txt"], 0);
+        assert_eq!(count(&app), (1, "a1.txt".into()));
+        index_answers(&mut app, &a, &["a0.txt", "a1.txt", "x.txt"], 0);
+        assert_eq!(count(&app), (2, "a1.txt".into()));
+        // Once the user has picked something, that is it.
+        app.tab_mut().sel.select_only(2);
+        index_answers(&mut app, &a, &["a0.txt", "a1.txt", "a2.txt", "x.txt"], 0);
+        assert_eq!(count(&app), (1, "x.txt".into()));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Inside files nothing but the walk finds a copy.
+    #[test]
+    fn a_copy_beside_a_walked_file_is_listed() {
+        let (mut app, d) = crate::panes::tests::real("find-walked-copy");
+        let p = |n: &str| d.join("a").join(n);
+        ["a0.txt", "a1.txt"].iter().for_each(|n| std::fs::write(p(n), if *n == "a0.txt" { "faktura" } else { "nic" }).unwrap());
+        app.tab_mut().loc = Loc::Search { text: "obsah:faktura".into(), scope: Some(d.join("a")) };
+        app.tab_mut().find.running = Some(Running { token: CancelToken::new(), generation: 7, walk: Some(Walk::default()) });
+        let hit = Entry { full: Some(p("a0.txt")), ..fsys::entry_of(&p("a0.txt")).unwrap() };
+        take(&mut app, &mut Some(Reply { generation: 7, kind: Results::Walk(vec![hit], Progress { done: true, ..Default::default() }) }));
+        app.tab_mut().sel.select_all();
+        crate::shell::duplicate(&mut app);
+        assert!(p("a0 - kopie.txt").exists());
+        assert_eq!(app.tab().selected_paths(), [p("a0 - kopie.txt")]);
+        app.tab_mut().sel.select_all();
+        assert_eq!(app.tab().sel.count(), 2);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// Contents are looked for in a folder only; that does not take the whole computer from the next name.
     #[test]
     fn the_whole_computer_comes_back_after_contents() {
@@ -1915,7 +2196,10 @@ mod tests {
             take(app, &mut Some(Reply { generation: u64::MAX, kind: Results::Index(found, Vec::new(), Default::default(), Vec::new()) }));
         };
         let picked = |app: &App| app.tab().selected_paths().iter().map(|p| crate::shell::ops::name(p)).collect::<Vec<_>>();
-        let undone = |app: &mut App| crate::undo::select_back(Some(app), &Report::of(&[Fact::Moved(d.join(r"a\x.txt"), d.join(r"a\a1.txt"))]), std::time::Instant::now());
+        let undone = |app: &mut App| {
+            let was = chosen(app.tab());
+            crate::undo::select_back(Some(app), &Report::of(&[Fact::Moved(d.join(r"a\x.txt"), d.join(r"a\a1.txt"))]), std::time::Instant::now(), was);
+        };
         for elsewhere in [false, true] {
             app.tab_mut().loc = Loc::Search { text: "a".into(), scope: None };
             answer(&mut app, &["a2.txt", "x.txt"]);

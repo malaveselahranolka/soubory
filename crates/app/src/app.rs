@@ -376,7 +376,7 @@ impl Tab {
     /// Sorts and groups the current entries again (folder sizes arrived, an item was renamed in
     /// place), keeping the selection, focus and anchor on the same items.
     pub fn resort(&mut self, folders_first: bool) {
-        let dir = self.dir();
+        let (dir, own) = (self.dir(), crate::search::chosen(self));
         // Names repeat in the Recycle Bin, shell IDs do not.
         let id = |e: &Entry| (e.shell.clone(), e.id().to_os_string());
         let at = |t: &Tab, i: Option<usize>| i.and_then(|i| t.entries.get(i)).map(id);
@@ -395,6 +395,7 @@ impl Tab {
         sel.anchor = anchor.and_then(|p| pos.get(&p).copied());
         self.sel = sel;
         self.deselect_folded();
+        crate::search::still_chosen(self, own);
     }
 
     /// What a folded group hides is not selected either: a command must not reach what cannot be seen.

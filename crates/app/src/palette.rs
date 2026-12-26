@@ -186,7 +186,7 @@ fn archive(app: &App) -> Option<std::path::PathBuf> {
 fn folder(app: &App) -> Option<std::path::PathBuf> {
     match one(app) {
         Some(i) => app.tab().entries[i].is_dir.then(|| app.tab().selected_paths().pop())?,
-        None => app.tab().loc.folder().map(Into::into),
+        None => app.tab().loc.folder().filter(|_| app.tab().sel.count() == 0).map(Into::into),
     }
 }
 
@@ -505,6 +505,9 @@ mod tests {
         assert!(has(&app, "Rozbalit vše") && !has(&app, "Otevřít jako správce"));
         app.reload(Some("x.exe"));
         assert!(!has(&app, "Rozbalit vše") && has(&app, "Otevřít jako správce"));
+        // Of several nobody can say which: never the folder they lie in.
+        app.tab_mut().sel.select_all();
+        assert!(app.tab().sel.count() > 1 && !has(&app, "Přidat do oblíbených") && !has(&app, "Odebrat z oblíbených"));
         app.select_none();
         app.prefs.favorites = vec![d.clone()];
         assert!(has(&app, "Odebrat z oblíbených") && !has(&app, "Přidat do oblíbených"));

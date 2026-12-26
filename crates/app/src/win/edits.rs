@@ -620,11 +620,12 @@ pub fn expand_env(s: &str) -> String {
 }
 
 pub fn begin_rename(app: &mut App) {
-    if app.refuses() {
-        return;
-    }
+    // (It asks by itself.)
     if app.tab().sel.count() > 1 {
         crate::batch::open(app);
+        return;
+    }
+    if app.refuses() {
         return;
     }
     let t = app.tab();

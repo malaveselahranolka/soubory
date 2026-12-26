@@ -600,9 +600,9 @@ fn what_an_undo_brings_back_is_selected() {
     b.select(&["b.txt"]);
     let late = b.w("late.txt", "l");
     let r = Report { facts: vec![Fact::Moved(b.p("cil/late.txt"), late)], ..Default::default() };
-    crate::undo::select_back(Some(&mut b.app), &r, Instant::now().checked_sub(SOON).unwrap());
+    crate::undo::select_back(Some(&mut b.app), &r, Instant::now().checked_sub(SOON).unwrap(), 0);
     assert_eq!((picked(&b), b.app.tab().entries.iter().any(|e| e.name == "late.txt")), (vec!["b.txt".to_string()], true));
-    crate::undo::select_back(Some(&mut b.app), &r, Instant::now());
+    crate::undo::select_back(Some(&mut b.app), &r, Instant::now(), 0);
     assert_eq!(picked(&b), ["late.txt"]);
 }
 

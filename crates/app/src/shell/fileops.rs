@@ -457,7 +457,7 @@ pub fn duplicate(app: &mut App) {
 }
 
 fn duplicate_each(app: &mut App, paths: Vec<PathBuf>) {
-    let (plan, since) = (Plan { kind: Some(Kind::Copy), sources: paths.clone(), ..Default::default() }, Instant::now());
+    let (plan, since, was) = (Plan { kind: Some(Kind::Copy), sources: paths.clone(), ..Default::default() }, Instant::now(), crate::search::chosen(app.tab()));
     crate::undo::run_here(app, what("kopírování", &paths), plan, move |h| {
         let mut by: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
         for p in paths {
@@ -471,7 +471,7 @@ fn duplicate_each(app: &mut App, paths: Vec<PathBuf>) {
     }, Box::new(move |app, r| {
         let Some(app) = app.filter(|_| !r.made.is_empty()) else { return };
         app.note(if r.made.len() == 1 { "Duplikát leží vedle originálu." } else { "Duplikáty leží vedle originálů." });
-        crate::search::expect(app, r.made.clone(), since);
+        crate::search::expect(app, r.made.clone(), since, was);
     }));
 }
 

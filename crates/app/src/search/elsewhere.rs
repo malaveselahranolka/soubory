@@ -34,6 +34,8 @@ pub struct Elsewhere {
     of: Option<(Loc, bool)>,
     /// What the index has found, without what they find.
     pub(super) indexed: Vec<Entry>,
+    /// The list still has what is here no more.
+    pub(super) fresh: bool,
 }
 
 impl Elsewhere {
@@ -53,7 +55,22 @@ impl Elsewhere {
         self.parts.iter().filter(|p| p.run.as_ref().and_then(|r| r.walk.as_ref()).is_none_or(|w| !w.progress.done))
     }
 
+    /// Beside each walk that was not stopped: its token, the search and what it reads.
+    pub(super) fn asks(&self) -> impl Iterator<Item = (u64, CancelToken, String, Vec<PathBuf>)> {
+        let text = if let Some((Loc::Search { text, .. }, _)) = &self.of { text.clone() } else { String::new() };
+        self.parts.iter().filter(|p| !p.stopped).filter_map(move |p| p.run.as_ref().map(|r| (r.generation, r.token.clone(), text.clone(), dirs(&p.place).to_vec())))
+    }
+
+    /// The tab goes elsewhere. What was read, and is being read, waits as long as Back or Forward lead to its search.
+    pub(super) fn kept(self, t: &Tab) -> Elsewhere {
+        let wanted = self.of.as_ref().is_some_and(|o| t.loc == o.0 || t.hist.entries().any(|h| h.loc == o.0));
+        if wanted { self } else { Default::default() }
+    }
+
     pub(super) fn set_missing(&mut self, v: Vec<Place>) {
+        // A drive the index has by now is the index's, what was read there grows old; one that is not there any
+        // more has nothing.
+        self.parts.retain(|p| !matches!(&p.place, Place::Drive(d, _) if !v.iter().any(|m| matches!(m, Place::Drive(x, _) if x == d))));
         self.missing = v;
         self.settle();
     }
@@ -117,8 +134,17 @@ fn drives() -> Vec<PathBuf> {
     let letters = (0..26u8).filter(|i| up & (1 << i) != 0).map(|i| PathBuf::from(format!("{}:\\", (b'A' + i) as char)));
     // 0 and 1: nothing is known of it, or nothing is there.
     let letters = letters.filter(|p| unsafe { GetDriveTypeW(windows::core::PCWSTR(fsys::wide(&p.to_string_lossy()).as_ptr())) } > 1);
+    let mut v: Vec<PathBuf> = letters.collect();
+    let shares: Vec<String> = v.iter().filter(|p| fsys::is_remote(p)).filter_map(|p| crate::placebar::share(p)).collect();
     let places = crate::devices::found().into_iter().filter(|f| f.kind == crate::devices::Kind::Place).filter_map(|f| f.loc.folder().map(Path::to_path_buf));
-    letters.chain(places).filter(|p| !fsys::gone(p)).collect()
+    v.extend(places.filter(|p| !connected(p, &shares)));
+    v.retain(|p| !fsys::gone(p));
+    v
+}
+
+/// The network location `p` lies on one of these `shares`, which are drives as well: each file once.
+fn connected(p: &Path, shares: &[String]) -> bool {
+    shares.iter().any(|s| crate::usage::under(p, Path::new(s)))
 }
 
 fn names(places: &[Place]) -> String {
@@ -219,6 +245,30 @@ pub(super) fn leave_drive(t: &mut Tab, root: &str) {
     e.settle();
 }
 
+/// What was read where `out` says so is dropped with its rows, and offered again. Gives those places.
+pub(super) fn leave(e: &mut Elsewhere, out: &impl Fn(&Disks, &Path) -> bool) -> HashSet<PathBuf> {
+    let mut gone = HashSet::new();
+    e.parts.retain_mut(|p| {
+        let mut walk = p.run.as_mut().and_then(|r| r.walk.as_mut());
+        let disks = walk.as_ref().map(|w| w.disks.clone()).unwrap_or_default();
+        let (left, stay): (Vec<PathBuf>, Vec<PathBuf>) = dirs(&p.place).iter().cloned().partition(|d| out(&disks, d));
+        if left.is_empty() {
+            return true;
+        }
+        gone.extend(left);
+        if let Some(w) = &mut walk {
+            w.found.retain(|x| x.full.as_ref().is_none_or(|f| !f.ancestors().any(|d| gone.contains(d))));
+        }
+        let some = folders(stay);
+        some.map(|s| p.place = s).is_some()
+    });
+    if !gone.is_empty() {
+        e.fresh = true;
+        e.settle();
+    }
+    gone
+}
+
 fn read(app: &mut App) {
     let hidden = app.prefs.show_hidden;
     let t = app.tab_mut();
@@ -238,6 +288,9 @@ fn read(app: &mut App) {
 
 /// F5: everything is read once more.
 pub fn ask_again(t: &mut Tab) {
+    if of(t).is_none() {
+        return;
+    }
     t.find.elsewhere.parts.iter_mut().filter(|p| !p.stopped).for_each(|p| p.run = None);
 }
 
@@ -254,17 +307,20 @@ pub(super) fn start(app: &mut App) {
         let (token, generation, q) = (CancelToken::new(), next_gen(), q.clone());
         p.run = Some(Running { token: token.clone(), generation, walk: Some(Walk::default()) });
         let hub = crate::win::hub().0 as isize;
-        std::thread::spawn(move || walk::run(&dirs, &q, hidden, &token, |v, p| reply(hub, generation, Results::Walk(v, p.clone()))));
+        std::thread::spawn(move || {
+            reply(hub, generation, Results::Disks(crate::undo::disks_of(dirs.iter().map(|d| &**d))));
+            walk::run(&dirs, &q, hidden, &token, |v, p| reply(hub, generation, Results::Walk(v, p.clone())));
+        });
     }
 }
 
 /// What the index has found and what was found elsewhere, everything once: a drive may have been indexed
-/// while it was read.
+/// while it was read, and two places may lead to one.
 pub(super) fn listed(e: &Elsewhere) -> Vec<Entry> {
     let mut v = e.indexed.clone();
-    let have: HashSet<&PathBuf> = e.indexed.iter().filter_map(|x| x.full.as_ref()).collect();
+    let mut have: HashSet<&PathBuf> = e.indexed.iter().filter_map(|x| x.full.as_ref()).collect();
     let found = e.runs().filter_map(|r| r.walk.as_ref()).flat_map(|w| &w.found);
-    v.extend(found.filter(|x| x.full.as_ref().is_none_or(|p| !have.contains(p))).cloned());
+    v.extend(found.filter(|x| x.full.as_ref().is_none_or(|p| have.insert(p))).cloned());
     v
 }
 
@@ -273,16 +329,33 @@ pub(super) fn listed(e: &Elsewhere) -> Vec<Entry> {
 pub(super) fn follow(e: &mut Elsewhere, ways: &crate::follow::Ways) -> bool {
     let mut again = false;
     e.indexed.iter_mut().for_each(|x| _ = led(x, ways));
-    for p in e.parts.iter_mut().filter(|p| !p.stopped) {
+    for p in &mut e.parts {
         let Some(w) = p.run.as_mut().and_then(|r| r.walk.as_mut()) else { continue };
-        if dirs(&p.place).iter().any(|d| ways.spoils(d, w.ended)) {
+        if !p.stopped && dirs(&p.place).iter().any(|d| ways.spoils(d, w.ended)) {
             p.run = None;
             again = true;
         } else {
             w.fresh |= w.found.iter_mut().fold(false, |any, x| led(x, ways) | any);
         }
     }
+    // Under its new name a folder that was read is no other one (and one that is read again is found there).
+    let places = e.parts.iter_mut().map(|p| &mut p.place).chain(&mut e.missing);
+    if places.fold(false, |any, p| lead(p, ways) | any) {
+        e.settle();
+    }
     again
+}
+
+fn lead(p: &mut Place, ways: &crate::follow::Ways) -> bool {
+    let to: Vec<PathBuf> = dirs(p).iter().map(|d| ways.path(d).unwrap_or_else(|| d.clone())).collect();
+    if to == dirs(p) {
+        return false;
+    }
+    match p {
+        Place::Drive(d, _) => to.into_iter().for_each(|n| *d = n),
+        Place::Folders(..) => folders(to).into_iter().for_each(|n| *p = n),
+    }
+    true
 }
 
 #[cfg(test)]
@@ -314,6 +387,7 @@ mod tests {
     }
 
     fn walk_all(app: &mut App, (generation, dirs, token): &(u64, Vec<PathBuf>, CancelToken)) {
+        take(app, &mut Some(Reply { generation: *generation, kind: Results::Disks(crate::undo::disks_of(dirs.iter().map(|d| &**d))) }));
         let (q, mut told) = (parse_query(text_of(app.tab())), Vec::new());
         walk::run(dirs, &q, false, token, |v, p| { told.push((v, p.clone())); true });
         for (v, p) in told {
@@ -395,6 +469,183 @@ mod tests {
         // F5 reads once more, and an ejected drive is read no more.
         ask_again(app.tab_mut());
         assert!(walking(app.tab()) || app.tab().find.elsewhere.going().count() == 2);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn read_all(app: &mut App) {
+        let runs = press_and_begin(app);
+        runs.iter().for_each(|r| walk_all(app, r));
+    }
+
+    /// `drive` stands for a drive with this disk in it.
+    fn stick(drive: &Path, serial: u32) {
+        let mut v = crate::undo::DISKS.lock().unwrap();
+        v.retain(|d| d.0 != drive);
+        v.push((drive.to_path_buf(), serial));
+    }
+
+    /// Its rows would be those of the next disk under that letter, and that one would count as searched.
+    #[test]
+    fn what_was_read_on_a_drive_goes_with_it() {
+        let (mut app, d) = disk("find-rest-pulled");
+        let (usb, web) = (d.join("usb"), d.join(r"c\web\node_modules"));
+        let missing = [Place::Drive(usb.clone(), false), Place::Drive(d.join("card"), false), folders(vec![web]).unwrap()];
+        index_says(&mut app, &[d.join(r"c\faktura.txt")], &missing);
+        read_all(&mut app);
+        assert_eq!((names_of(&app).len(), button(app.tab())), (4, None));
+        // In a tab nobody sees as well.
+        app.new_tab(Loc::Folder(d.join("a")));
+        let k = app.tabs.iter().position(|t| matches!(t.loc, Loc::Search { .. })).unwrap();
+        let cur = app.cur;
+        crate::win::follow_drives_in(&mut app, |p| p.starts_with(&usb));
+        let rows = |app: &App| app.tabs[k].entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        assert_eq!((rows(&app), app.cur), (["faktura.txt", "faktura-karta.txt", "faktura-modul.txt"].map(String::from).to_vec(), cur));
+        assert_eq!(left_out(&app.tabs[k]).unwrap(), "Neprohledáno: usb");
+        // A folder left out on that drive goes with it, those on the others stay.
+        crate::win::follow_drives_in(&mut app, |p| p.starts_with(d.join("c")));
+        assert_eq!(rows(&app), ["faktura.txt", "faktura-karta.txt"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A card reader keeps its letter whatever is in it.
+    #[test]
+    fn another_disk_under_the_same_letter_is_not_the_one_that_was_read() {
+        let (mut app, d) = disk("find-rest-swap");
+        let usb = d.join("usb");
+        stick(&usb, 1);
+        index_says(&mut app, &[], &[Place::Drive(usb.clone(), false), Place::Drive(d.join("card"), false)]);
+        read_all(&mut app);
+        app.tab_mut().sel.select_all();
+        check_disks(&mut app);
+        assert_eq!((names_of(&app).len(), button(app.tab())), (2, None), "the same disks");
+        stick(&usb, 2);
+        check_disks(&mut app);
+        assert_eq!((names_of(&app), app.tab().sel.count(), left_out(app.tab()).as_deref()), (vec!["faktura-karta.txt"], 1, Some("Neprohledáno: usb")));
+        // A search of that drive alone.
+        let find = |app: &mut App| {
+            app.tab_mut().loc = Loc::Search { text: "faktura".into(), scope: Some(d.join("usb")) };
+            app.tab_mut().find.running = Some(Running { token: CancelToken::new(), generation: 7, walk: Some(Walk::default()) });
+            walk_all(app, &(7, vec![d.join("usb")], CancelToken::new()));
+        };
+        find(&mut app);
+        app.offscreen = false;
+        check_disks(&mut app);
+        assert_eq!(names_of(&app), ["faktura-usb.txt"]);
+        stick(&usb, 3);
+        check_disks(&mut app);
+        assert!(names_of(&app).is_empty());
+        app.offscreen = true;
+        find(&mut app);
+        app.offscreen = false;
+        crate::win::follow_drives_in(&mut app, |p| p.starts_with(&usb));
+        assert!(names_of(&app).is_empty());
+        crate::undo::DISKS.lock().unwrap().retain(|x| x.0 != usb);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What was read is a copy nobody keeps up to date: not beside the index, once that has the drive.
+    #[test]
+    fn a_drive_the_index_has_by_now_is_the_index_s() {
+        let (mut app, d) = disk("find-rest-ready");
+        index_says(&mut app, &[], &[Place::Drive(d.join("c"), true)]);
+        read_all(&mut app);
+        assert_eq!(names_of(&app).len(), 2);
+        index_says(&mut app, &[d.join(r"c\faktura 1.txt")], &[]);
+        assert_eq!((names_of(&app), status(app.tab())), (vec!["faktura 1.txt"], None));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_share_that_is_a_drive_too_is_read_once() {
+        let shares = [r"\\nas\Data".to_string()];
+        assert_eq!([r"\\NAS\data", r"\\nas\data\faktury", r"\\nas\data2", r"\\nas"].map(|p| connected(Path::new(p), &shares)), [true, true, false, false]);
+    }
+
+    #[test]
+    fn a_folder_that_was_read_is_not_read_again_under_its_new_name() {
+        let (mut app, d) = disk("find-rest-renamed");
+        let at = |web: &str| [folders(vec![d.join("c").join(web).join("node_modules")]).unwrap()];
+        index_says(&mut app, &[], &at("web"));
+        read_all(&mut app);
+        std::fs::rename(d.join(r"c\web"), d.join(r"c\web2")).unwrap();
+        crate::follow::done(Some(&mut app), &Report::of(&[Fact::Moved(d.join(r"c\web"), d.join(r"c\web2"))]));
+        index_says(&mut app, &[], &at("web2"));
+        assert_eq!((names_of(&app), button(app.tab())), (vec!["faktura-modul.txt"], None));
+        // Two places that lead to one: each file once all the same.
+        let twice = [Place::Drive(d.join("usb"), false), Place::Drive(d.join("usb"), false)];
+        index_says(&mut app, &[], &[at("web2").to_vec(), twice.to_vec()].concat());
+        read_all(&mut app);
+        assert_eq!(names_of(&app), ["faktura-modul.txt", "faktura-usb.txt"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Minutes of reading, and the folder that was found: both are there after a look into it.
+    #[test]
+    fn what_was_read_waits_while_a_found_folder_is_open() {
+        let (mut app, d) = disk("find-rest-back");
+        std::fs::create_dir(d.join(r"usb\faktura 2")).unwrap();
+        let missing = [Place::Drive(d.join("usb"), false), Place::Drive(d.join("card"), false)];
+        let hits = [d.join(r"c\faktura.txt")];
+        index_says(&mut app, &hits, &missing);
+        let runs = press_and_begin(&mut app);
+        walk_all(&mut app, &runs[0]);
+        // (A window: what is not in it is listed later.)
+        app.offscreen = false;
+        let look = |app: &mut App| {
+            let k = app.tab().entries.iter().position(|e| e.name == "faktura 2").unwrap();
+            app.tab_mut().sel.select_only(k);
+            app.go(Loc::Folder(d.join(r"usb\faktura 2")));
+        };
+        look(&mut app);
+        assert!(!runs[1].2.is_cancelled(), "it is read on");
+        let (rows, q) = (app.tab().entries.len(), parse_query("faktura"));
+        walk::run(&runs[1].1, &q, false, &runs[1].2, |v, p| {
+            take(&mut app, &mut Some(Reply { generation: runs[1].0, kind: Results::Walk(v, p.clone()) }));
+            true
+        });
+        assert_eq!(app.tab().entries.len(), rows, "the open folder keeps its rows");
+        // Deleted meanwhile, and F5 is about the folder that is open.
+        std::fs::remove_file(d.join(r"card\sub\faktura-karta.txt")).unwrap();
+        ask_again(app.tab_mut());
+        app.back();
+        index_says(&mut app, &hits, &missing);
+        let mut names = names_of(&app);
+        names.sort();
+        assert_eq!((names, app.tab().focused_name().as_deref(), button(app.tab())), (vec!["faktura 2", "faktura-usb.txt", "faktura.txt"], Some("faktura 2"), None));
+        // Another search is about something else.
+        look(&mut app);
+        typed(&mut app, "x");
+        assert!(!app.tab().find.elsewhere.read());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// No index tells of what comes to a place that was read.
+    #[test]
+    fn what_comes_to_a_place_that_was_read_is_listed_too() {
+        let (mut app, d) = disk("find-rest-came");
+        index_says(&mut app, &[], &[Place::Drive(d.join("usb"), false), folders(vec![d.join(r"c\web\node_modules")]).unwrap()]);
+        read_all(&mut app);
+        let all = names_of(&app).into_iter().map(String::from).collect::<Vec<_>>();
+        let hit = d.join(r"c\web\node_modules\faktura-modul.txt");
+        let k = app.tab().entries.iter().position(|e| e.full.as_ref() == Some(&hit)).unwrap();
+        app.tab_mut().sel.select_only(k);
+        // Into the Bin and out of it.
+        std::fs::remove_file(&hit).unwrap();
+        after_operation(&mut app);
+        assert_eq!(names_of(&app), ["faktura-usb.txt"]);
+        std::fs::write(&hit, "x").unwrap();
+        let was = chosen(app.tab());
+        crate::undo::select_back(Some(&mut app), &Report::of(&[Fact::Moved(d.join("bin"), hit.clone())]), std::time::Instant::now(), was);
+        came(&mut app, std::slice::from_ref(&hit));
+        assert_eq!((names_of(&app), app.tab().selected_paths()), (all.iter().map(|s| &**s).collect(), vec![hit]));
+        // A folder with what is in it. Not what does not match, is hidden or lies elsewhere.
+        std::fs::create_dir(d.join(r"usb\nova")).unwrap();
+        for f in [r"usb\nova\faktura-2.txt", r"usb\jine.txt", r"b\faktura-b.txt"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        came(&mut app, &[d.join(r"usb\nova"), d.join(r"usb\nova\faktura-2.txt"), d.join(r"usb\jine.txt"), d.join(r"b\faktura-b.txt")]);
+        assert_eq!(names_of(&app).len(), 3);
+        assert!(names_of(&app).contains(&"faktura-2.txt"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

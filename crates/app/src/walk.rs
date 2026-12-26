@@ -106,6 +106,30 @@ pub fn run(roots: &[PathBuf], q: &Query, hidden: bool, token: &CancelToken, mut 
     send(found, &p);
 }
 
+/// What a walk with `q` would have found of `items`, which came since: they, and what is in the folders among them.
+pub fn among(items: &[PathBuf], q: &Query, hidden: bool, token: &CancelToken) -> Vec<Entry> {
+    let mut reader = Reader::new(q.content(), token);
+    let (mut found, mut dirs) = (Vec::new(), Vec::new());
+    for p in items {
+        let Some(mut e) = fsys::entry_of(p).filter(|e| !fsys::left_out(e.attrs, hidden)) else { continue };
+        if e.is_dir && !e.is_placeholder() && !is_link(p.parent().unwrap_or(p), &e) {
+            dirs.push(p.clone());
+        }
+        let _hold = (!q.content().is_empty() && !e.is_dir).then(|| crate::preview::reading([&**p]));
+        if q.matches(&e.name, || p.to_string_lossy().into_owned(), e.attrs, e.size, e.modified as i64) && reader.look(p, &e) == Look::Yes {
+            e.full = Some(p.clone());
+            found.push(e);
+        }
+    }
+    if !dirs.is_empty() {
+        run(&dirs, q, hidden, token, |v, _| {
+            found.extend(v);
+            true
+        });
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
