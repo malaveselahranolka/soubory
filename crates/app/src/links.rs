@@ -22,7 +22,7 @@ const LEARN_FOR: Duration = Duration::from_millis(100);
 static ELSEWHERE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
 
 fn low(p: &Path) -> String {
-    p.to_string_lossy().trim_end_matches('\\').to_lowercase()
+    crate::shell::plain(p).to_string_lossy().trim_end_matches('\\').to_lowercase()
 }
 
 /// The drive or share at the beginning of a path; also a volume without a letter.

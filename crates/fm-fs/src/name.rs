@@ -62,8 +62,7 @@ pub fn validate_name(name: &str) -> Result<(), NameError> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err(NameError::TrailingDotOrSpace);
     }
-    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
-    if is_reserved_device_name(stem) {
+    if is_reserved(name) {
         return Err(NameError::ReservedDevice);
     }
     if name.encode_utf16().count() > MAX_NAME_UTF16_LEN {
@@ -72,7 +71,9 @@ pub fn validate_name(name: &str) -> Result<(), NameError> {
     Ok(())
 }
 
-fn is_reserved_device_name(stem: &str) -> bool {
+/// Whether Windows keeps `name` for a device, whatever its extension (`nul.txt`).
+pub fn is_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     if stem.eq_ignore_ascii_case("CON")
         || stem.eq_ignore_ascii_case("PRN")
         || stem.eq_ignore_ascii_case("AUX")

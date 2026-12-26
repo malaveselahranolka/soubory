@@ -674,7 +674,7 @@ fn close_rename(app: &mut App, cancel: bool, keep: bool) -> bool {
     let text = edit_text(h);
     // A drive's label and a phone's item are the shell's to judge.
     let own = !matches!(app.tab().loc, Loc::Shell { .. } | Loc::Computer);
-    let bad = row.filter(|_| !cancel && own).and_then(|i| name_problem(app, i, text.trim_end()));
+    let bad = row.filter(|_| !cancel && own).and_then(|i| name_problem(app, i, &text));
     if let Some(msg) = &bad {
         app.fail(msg);
         if keep {
@@ -707,9 +707,11 @@ fn close_rename(app: &mut App, cancel: bool, keep: bool) -> bool {
 /// Why item `i` cannot be called `name`, as far as the window knows without asking the disk.
 fn name_problem(app: &App, i: usize, name: &str) -> Option<String> {
     let t = app.tab();
-    if name.is_empty() || name == t.entries[i].name {
+    // (Its own name may end in a space.)
+    if [name, name.trim_end()].iter().any(|n| n.is_empty() || *n == t.entries[i].name) {
         return None;
     }
+    let name = name.trim_end();
     if let Err(e) = fm_fs::validate_name(name) {
         return Some(e.to_string());
     }
@@ -731,7 +733,7 @@ pub(super) fn apply_rename(app: &mut App, i: usize, text: String) {
     let old = app.tab().path_of(i);
     let (old_name, is_dir) = (app.tab().entries[i].name.clone(), app.tab().entries[i].is_dir);
     let new_name = text.trim_end().to_string();
-    if new_name == old_name || new_name.is_empty() {
+    if text == old_name || new_name == old_name || new_name.is_empty() {
         return;
     }
     if !is_dir && loses_type(&old_name, &new_name) && !confirm(app, "Pokud změníte příponu názvu souboru, nemusí jít soubor otevřít.\n\nChcete ji opravdu změnit?") {
@@ -771,7 +773,7 @@ fn renamed(app: &mut App, old: &Path, name: &str, r: std::result::Result<(), Str
     let sel = &app.tab().sel;
     let here = if row.is_some() { row == sel.focus } else { sel.count() == 0 };
     if matches!(app.tab().loc, Loc::Folder(_)) {
-        if app.tab().loc.folder() == old.parent() {
+        if app.tab().loc.folder() == crate::fsys::parent(old).as_deref() {
             app.reload(here.then_some(name));
         }
         return;
@@ -781,7 +783,7 @@ fn renamed(app: &mut App, old: &Path, name: &str, r: std::result::Result<(), Str
     let t = app.tab_mut();
     t.entries[i].name = name.to_string();
     if let Some(f) = &mut t.entries[i].full {
-        f.set_file_name(name);
+        *f = crate::fsys::named(&f.with_file_name(name));
     }
     // Search and Recents patch the item in place: its sort place and group follow.
     t.resort(folders_first);

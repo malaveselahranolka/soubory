@@ -381,7 +381,7 @@ pub fn after_rename(app: &mut App, from: &Path, name: &str) {
     if let Some(w) = &mut r.walk {
         for e in w.found.iter_mut().filter(|e| e.full.as_deref() == Some(from)) {
             e.name = name.to_string();
-            e.full = Some(from.with_file_name(name));
+            e.full = Some(fsys::named(&from.with_file_name(name)));
         }
         return;
     }
@@ -1145,7 +1145,7 @@ fn take(app: &mut App, reply: &mut Option<Reply>) {
                     modified: h.mtime.max(0) as u64,
                     created: created.get(k).copied().unwrap_or(0),
                     attrs: h.attrs,
-                    full: Some(PathBuf::from(h.path)),
+                    full: Some(fsys::named(Path::new(&h.path))),
                     shell: None,
                     origin: None,
                     sized: false,

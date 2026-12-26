@@ -149,7 +149,7 @@ impl Ways {
     pub fn merged(&self, dir: &Path, rows: &mut [Entry]) -> bool {
         let merged = self.to(dir).is_some_and(|t| t.1);
         for e in rows.iter_mut().filter(|e| merged && e.full.is_none() && e.shell.is_none()) {
-            e.full = Some(dir.join(&e.name));
+            e.full = Some(e.path_in(dir));
         }
         merged
     }

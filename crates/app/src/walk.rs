@@ -31,7 +31,7 @@ pub struct Progress {
 /// A link or a junction: it leads elsewhere, perhaps back up. OneDrive's folders carry the same
 /// attribute and are none.
 pub fn is_link(dir: &Path, e: &Entry) -> bool {
-    e.attrs & fm_fs::attrs::REPARSE_POINT != 0 && std::fs::symlink_metadata(dir.join(&e.name)).map_or(true, |m| m.file_type().is_symlink())
+    e.attrs & fm_fs::attrs::REPARSE_POINT != 0 && std::fs::symlink_metadata(e.path_in(dir)).map_or(true, |m| m.file_type().is_symlink())
 }
 
 /// Walks `root`. `send` gets the new hits with the progress and returns false when nobody waits
@@ -56,7 +56,7 @@ pub fn run(root: &Path, q: &Query, hidden: bool, token: &CancelToken, mut send: 
         p.dirs += 1;
         // A folder that is only in the cloud would be fetched by listing it.
         let deeper = |e: &Entry| e.is_dir && !e.is_placeholder() && !is_link(&dir, e);
-        queue.extend(entries.iter().filter(|e| deeper(e)).map(|e| dir.join(&e.name)));
+        queue.extend(entries.iter().filter(|e| deeper(e)).map(|e| e.path_in(&dir)));
         for mut e in entries {
             // Rarer as the search goes on: every report sorts and paints all hits again.
             let due = if found.is_empty() { Duration::from_millis(250) } else { Duration::from_millis(150).max(start.elapsed() / 10).min(Duration::from_secs(2)) };
@@ -69,7 +69,7 @@ pub fn run(root: &Path, q: &Query, hidden: bool, token: &CancelToken, mut send: 
             if token.is_cancelled() {
                 return;
             }
-            let path = dir.join(&e.name);
+            let path = e.path_in(&dir);
             if !q.matches(&e.name, || path.to_string_lossy().into_owned(), e.attrs, e.size, e.modified as i64) {
                 continue;
             }

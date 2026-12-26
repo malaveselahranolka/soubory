@@ -1206,7 +1206,7 @@ fn from_internet(path: &Path) -> bool {
         return false;
     }
     use windows::Win32::System::Com::Urlmon::*;
-    let (w, mut zone) = (wide(&path.to_string_lossy()), 0);
+    let (w, mut zone) = (fsys::wide_os(path), 0);
     let mut zones = None;
     unsafe {
         let _ = CoInternetCreateSecurityManager(None, &mut zones, 0);
@@ -1245,7 +1245,7 @@ fn make_handler(j: &Show, host: HWND) -> Option<IPreviewHandler> {
 
 fn initialise(h: &IPreviewHandler, path: &Path) -> bool {
     unsafe {
-        let w = wide(&path.to_string_lossy());
+        let w = fsys::wide_os(path);
         if let Ok(init) = h.cast::<IInitializeWithItem>() {
             if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None) {
                 if init.Initialize(&item, STGM_READ.0).is_ok() {
@@ -1617,7 +1617,7 @@ pub fn decode_image(path: &Path, max: u32) -> Option<(u32, u32, Vec<u8>)> {
 fn decode(path: &Path, max: u32) -> Option<Picture> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let w = wide(&path.to_string_lossy());
+        let w = fsys::wide_os(path);
         let dec = wic.CreateDecoderFromFilename(PCWSTR(w.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = dec.GetFrame(0).ok()?;
         let (mut fw, mut fh) = (0, 0);

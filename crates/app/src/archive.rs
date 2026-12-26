@@ -92,7 +92,7 @@ pub fn pack(app: &mut App) {
     if paths.iter().any(|p| crate::fsys::hung(p)) {
         return app.fail(crate::shell::HUNG);
     }
-    if let Some(why) = twins(&paths) {
+    if let Some(why) = twins(&paths).or_else(|| crate::shell::ops::no_use(&paths)) {
         return app.fail(&why);
     }
     let Some(dir) = pack_dir(&app.tab().loc, &paths) else { return };

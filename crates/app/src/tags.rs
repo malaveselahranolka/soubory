@@ -238,7 +238,7 @@ pub fn gone(paths: &[PathBuf]) {
 
 /// `tail` below `p`, or `p` itself.
 pub fn at(p: &Path, tail: &Path) -> PathBuf {
-    if tail.as_os_str().is_empty() { p.to_path_buf() } else { p.join(tail) }
+    if tail.as_os_str().is_empty() { p.to_path_buf() } else { crate::fsys::named(&p.join(tail)) }
 }
 
 /// The tagged ones of these items and of what is in them: which of `paths`, the way below it, tags.

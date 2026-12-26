@@ -417,7 +417,7 @@ fn a_file_its_program_writes_to_while_the_question_stands_is_not_called_half_wri
     let (work, old) = (Cell::new(5), Cell::new("old one"));
     let ended = |answer: i32, writes: &str, cancelled: bool| {
         d.w("dst/a.log", old.get());
-        let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: false });
+        let sink = windows_core::ComObject::new(Sink { kind: Kind::Copy, open: Default::default(), events: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), stray: Default::default(), warns: false });
         let says = sink.to_interface::<IFileOperationProgressSink>();
         let (i, dir) = (shell(&from), shell(&d.p("dst")));
         let pre = || unsafe { says.PreCopyItem(0, &i, &dir, PCWSTR::null()) }.unwrap();
@@ -532,7 +532,7 @@ thread_local! {
     pub(crate) static PATIENCE: Cell<Duration> = const { Cell::new(Duration::from_secs(600)) };
     /// The next question is "Zkusit znovu" and hears yes, once this is done; what it said.
     pub(super) static AGAIN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    static SAID: RefCell<String> = const { RefCell::new(String::new()) };
+    pub(super) static SAID: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 pub(super) fn fresh() -> Duration {

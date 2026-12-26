@@ -168,7 +168,7 @@ fn through_thread(list: Vec<PathBuf>) -> Vec<(PathBuf, i32)> {
 
 /// Overlay index of a file, 0 for none. Windows gives it only together with an icon.
 fn overlay_of(p: &Path) -> i32 {
-    let w = fsys::wide(&p.to_string_lossy());
+    let w = fsys::wide_os(p);
     let mut info = SHFILEINFOW::default();
     unsafe {
         let r = SHGetFileInfoW(PCWSTR(w.as_ptr()), Default::default(), Some(&mut info), size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON | SHGFI_OVERLAYINDEX);

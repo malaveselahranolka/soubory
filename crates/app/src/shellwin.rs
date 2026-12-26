@@ -181,7 +181,7 @@ fn location(loc: &Loc) -> Option<ShellId> {
         // Parsing the path reads the drive: not on one that does not answer.
         Loc::Folder(p) if crate::fsys::busy(p) => None,
         Loc::Folder(p) => unsafe {
-            let w = crate::fsys::wide(&p.to_string_lossy());
+            let w = crate::fsys::wide_os(p);
             let id = ILCreateFromPathW(PCWSTR(w.as_ptr()));
             (!id.is_null()).then(|| {
                 let s = ShellId::from_raw(id);

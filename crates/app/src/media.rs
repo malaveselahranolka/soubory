@@ -258,7 +258,7 @@ const TITLE: PROPERTYKEY = key(0xF29F85E0, 0x4FF9, 0x1068, [0xAB, 0x91, 0x08, 0x
 const TAKEN: PROPERTYKEY = key(0x14B81DA1, 0x0135, 0x4D31, [0x96, 0xD9, 0x6C, 0xBF, 0xC9, 0x67, 0x1A, 0x99], 36867);
 
 fn read(p: &Path) -> Info {
-    let w = fsys::wide(&p.to_string_lossy());
+    let w = fsys::wide_os(p);
     unsafe {
         let store: Option<IPropertyStore> = SHCreateItemFromParsingName::<_, _, IShellItem2>(PCWSTR(w.as_ptr()), None).and_then(|i| i.GetPropertyStore(GPS_DEFAULT)).ok();
         let Some(s) = store else { return Info::default() };

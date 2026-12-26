@@ -1,89 +1,230 @@
-//! EXPERIMENT
+//! Names that Windows reads as others: a dot or a space at the end (from Linux, a Mac, an archive), what it
+//! keeps for devices, and half of an emoji. Each item here has something else in it, so the disk tells
+//! which one an operation took.
 use super::*;
-use std::os::windows::ffi::OsStringExt;
-fn full(p: &Path) -> String {
-    let w = fsys::wide_os(p);
-    let mut b = [0u16; 1024];
-    let n = unsafe { windows::Win32::Storage::FileSystem::GetFullPathNameW(PCWSTR(w.as_ptr()), Some(&mut b), None) } as usize;
-    String::from_utf16_lossy(&b[..n])
+use crate::app::{App, Loc};
+use ops::{Fact, Item, Kind, Report};
+
+const FLAGS: u32 = FOF_NOCONFIRMATION.0 as u32;
+const WHY: &str = "Windows s tímto názvem neumí pracovat, nejdřív ho změňte";
+const INSIDE: &str = "je ve složce s názvem, se kterým Windows neumí pracovat, nejdřív ho změňte";
+const TARGET: &str = "cílová složka má název, se kterým Windows neumí pracovat, nejdřív ho změňte";
+
+/// A folder of the test's own, by the path fm knows it by.
+struct Dir(PathBuf);
+
+/// The path that Windows takes word for word (not `fsys::exact`: that is what is tested).
+fn real(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if s.starts_with(r"\\?\") { p.into() } else { [OsStr::new(r"\\?\"), p.as_os_str()].into_iter().collect::<OsString>().into() }
 }
-fn disp(i: &IShellItem) -> String {
-    unsafe { i.GetDisplayName(SIGDN_FILESYSPATH).map(|p| { let s = p.to_string().unwrap_or("?".into()); s }).unwrap_or_else(|e| format!("ERR {e}")) }
-}
-fn tree(d: &Path) -> String {
-    fn go(d: &Path, pre: &str, out: &mut Vec<String>) {
-        let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap()).collect();
-        v.sort_by_key(|e| e.file_name());
-        for e in v {
-            let p = d.join(e.file_name());
-            if p.is_dir() { out.push(format!("{pre}{:?}/", e.file_name())); go(&p, &format!("{pre}{}/", e.file_name().to_string_lossy()), out) }
-            else { out.push(format!("{pre}{:?}={}", e.file_name(), std::fs::read_to_string(&p).unwrap_or("?".into()))) }
-        }
+
+impl Dir {
+    fn new(n: &str) -> Dir {
+        let _ = unsafe { OleInitialize(None) };
+        let d = std::env::temp_dir().join(format!("fm-names-{n}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        Dir(long_form(&d))
     }
-    let mut o = Vec::new();
-    go(d, "", &mut o);
-    o.join("  ")
-}
-#[test]
-#[ignore]
-fn experiment2() {
-    let _ = unsafe { OleInitialize(None) };
-    let root = std::env::temp_dir().join(format!("fm-names-exp-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let root = long_form(&root);
-    let v = PathBuf::from(format!(r"\\?\{}", root.display()));
-    let dirs = ["D", "D.", "E", "E ", "S.", "T "];
-    let make = || {
-        let _ = std::fs::remove_dir_all(&v);
-        std::fs::create_dir_all(v.join("cil")).unwrap();
-        for n in dirs { std::fs::create_dir(v.join(n)).unwrap(); std::fs::write(v.join(n).join("a.txt"), format!("in <{n}>")).unwrap(); }
-    };
-    make();
-    println!("START {}", tree(&v));
-    let diff = |before: &str, after: &str| {
-        let (b, a): (Vec<&str>, Vec<&str>) = (before.split("  ").collect(), after.split("  ").collect());
-        format!("gone {:?} new {:?}", b.iter().filter(|x| !a.contains(x)).collect::<Vec<_>>(), a.iter().filter(|x| !b.contains(x)).collect::<Vec<_>>())
-    };
-    for n in ["D.", "E ", "S.", "T "] {
-        for item in [root.join(n), root.join(n).join("a.txt")] {
-            println!("--- {item:?} full={:?} plain reads {:?} attrs {:?}", full(&item), std::fs::read_to_string(&item), ops::attrs(&item));
-            let list = fsys::list_dir(&item, true).map(|v| v.iter().map(|e| std::fs::read_to_string(item.join(&e.name)).unwrap_or("-".into())).collect::<Vec<_>>());
-            println!("   list {list:?}");
-            println!("   Items: {:?}", Items::default().get(&item).map(|i| disp(&i)));
-            for kind in [ops::Kind::Move, ops::Kind::Copy, ops::Kind::Rename, ops::Kind::Delete, ops::Kind::Recycle] {
-                make();
-                let before = tree(&v);
-                let it = match kind {
-                    ops::Kind::Move | ops::Kind::Copy => ops::Item::into(&item, &root.join("cil")),
-                    ops::Kind::Rename => ops::Item { src: item.clone(), name: Some("novy".into()), dir: None },
-                    _ => ops::Item::new(&item),
-                };
-                let r = ops::silent(kind, &[it], FOF_NOCONFIRMATION.0 as u32);
-                println!("   {kind:?}: {} | facts {} failed {:?} nuked {} unsure {}", diff(&before, &tree(&v)), r.facts.len(), r.failed.iter().map(|f| format!("{:x}", f.hr)).collect::<Vec<_>>(), r.nuked.len(), r.unsure);
+
+    /// These files, each with its own path in it, and nothing else.
+    fn fill(&self, files: &[&str]) -> &Dir {
+        for e in std::fs::read_dir(real(&self.0)).unwrap() {
+            let p = real(&self.0).join(e.unwrap().file_name());
+            if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }.unwrap();
+        }
+        std::fs::create_dir(self.0.join("cil")).unwrap();
+        for f in files {
+            let p = real(&self.0).join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, f).unwrap();
+        }
+        self
+    }
+
+    /// Every file, and what is in it.
+    fn all(&self) -> Vec<(String, String)> {
+        let (top, mut todo, mut v) = (real(&self.0), vec![real(&self.0)], Vec::new());
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = d.join(e.unwrap().file_name());
+                if p.is_dir() { todo.push(p) } else { v.push((p.strip_prefix(&top).unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap())) }
             }
         }
-        make();
-        let before = tree(&v);
-        let r = ops::silent(ops::Kind::Copy, &[ops::Item::into(root.join("cil"), &root.join(n))], FOF_NOCONFIRMATION.0 as u32);
-        println!("   copy INTO {n:?}: {} | {:?}", diff(&before, &tree(&v)), r.failed);
+        v.sort();
+        v
     }
-    println!("=== nested without a twin");
-    for n in ["sam.", "sp ", "D."] {
-        for kind in [ops::Kind::Copy, ops::Kind::Delete] {
-            make();
-            let f = v.join("F");
-            std::fs::create_dir_all(&f).unwrap();
-            if n == "D." { std::fs::create_dir(f.join(n)).unwrap(); std::fs::write(f.join(n).join("b"), "INNER").unwrap() } else { std::fs::write(f.join(n), "INNER").unwrap(); }
-            std::fs::write(f.join("z"), "Z").unwrap();
-            let it = if kind == ops::Kind::Copy { ops::Item::into(root.join("F"), &root.join("cil")) } else { ops::Item::new(root.join("F")) };
-            let r = ops::silent(kind, &[it], FOF_NOCONFIRMATION.0 as u32);
-            println!("   {kind:?} {n:?}: {:?} | facts {} failed {:?} nuked {}", tree(&v).split("  ").filter(|x| x.contains("F/")).collect::<Vec<_>>(), r.facts.len(), r.failed, r.nuked.len());
+
+    /// The item of the list of `dir` that is called `name`, by the path everything gets.
+    fn row(&self, dir: &str, name: &str) -> PathBuf {
+        let d = if dir.is_empty() { self.0.clone() } else { self.row("", dir) };
+        fsys::list_dir(&d, true).unwrap().iter().find(|e| e.name == name).unwrap_or_else(|| panic!("{name:?} in {d:?}")).path_in(&d)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        crate::undo::empty_bin_of(&self.0);
+        let _ = std::fs::remove_dir_all(real(&self.0));
+    }
+}
+
+fn why(r: &Report) -> Vec<String> {
+    r.failed.iter().map(|f| ops::reason(HRESULT(f.hr))).collect()
+}
+
+const KINDS: [Kind; 6] = [Kind::Move, Kind::Copy, Kind::Rename, Kind::Delete, Kind::Recycle, Kind::NewDir];
+
+/// `kind` of `p` as fm does it (`NewDir`: into the bin or not at all, as an undo does it).
+fn act(d: &Dir, kind: Kind, p: &Path) -> Report {
+    let to = d.0.join("cil");
+    match kind {
+        Kind::Move | Kind::Copy => ops::silent(kind, &[Item::into(p, &to)], FLAGS),
+        Kind::Rename => ops::silent(kind, &[Item { src: p.into(), name: Some("novy".into()), dir: None }], FLAGS),
+        Kind::NewDir => ops::run_binned(HWND::default(), vec![Item::new(p)]),
+        _ => ops::silent(kind, &[Item::new(p)], FLAGS),
+    }
+}
+
+#[test]
+fn nothing_happens_to_the_twin_of_a_name_that_windows_cannot_write() {
+    let d = Dir::new("twins");
+    let files = ["x.txt", "x.txt.", "y", "y ", r"D\a.txt", r"D.\b.txt", r"E\a.txt", r"E \a.txt", "sam.", r"T \a.txt"];
+    let own = ["x.txt.", "y ", "D.", "E ", "sam.", "T "].map(|n| ("", n, WHY));
+    let inside = [("D.", "b.txt"), ("E ", "a.txt"), ("T ", "a.txt")].map(|(in_, n)| (in_, n, INSIDE));
+    for (in_, n, said) in own.into_iter().chain(inside) {
+        for kind in KINDS {
+            let before = d.fill(&files).all();
+            let r = act(&d, kind, &d.row(in_, n));
+            assert_eq!(d.all(), before, "{kind:?} {in_:?} {n:?}");
+            assert_eq!((why(&r), r.facts.len(), r.nuked.len(), r.unsure), (vec![said.to_string()], 0, 0, false), "{kind:?} {in_:?} {n:?}");
+        }
+        // What a drag, the clipboard and Windows' menu get.
+        let i = ids(&[d.0.join("x.txt"), d.row(in_, n)]);
+        assert_eq!((i.count(), i.away().map(|c| ops::reason(HRESULT::from_win32(c)))), (1, Some(said.to_string())), "{n:?}");
+        assert!(data_object(HWND::default(), &[d.row(in_, n)]).is_none() && drop_target(HWND::default(), &d.row(in_, n)).is_none());
+    }
+    // And into such a folder.
+    for n in ["D.", "E "] {
+        for kind in [Kind::Move, Kind::Copy] {
+            let before = d.fill(&files).all();
+            let r = ops::silent(kind, &[Item::into(d.0.join("x.txt"), &d.row("", n))], FLAGS);
+            assert_eq!((d.all(), why(&r)), (before, vec![TARGET.to_string()]), "{kind:?} {n:?}");
         }
     }
-    make();
-    let info = |s: &str| unsafe { let mut i = SHFILEINFOW::default(); let w = wide(s); SHGetFileInfoW(PCWSTR(w.as_ptr()), Default::default(), Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_DISPLAYNAME | SHGFI_SYSICONINDEX) };
-    println!("info verbatim odd {} verbatim plain {} plain {}", info(&v.join("D.").to_string_lossy()), info(&v.join("D").to_string_lossy()), info(&root.join("D").to_string_lossy()));
-    println!("ILCreateFromPath verbatim null {}", unsafe { ILCreateFromPathW(PCWSTR(wide(&v.join("D").to_string_lossy()).as_ptr())).is_null() });
-    crate::undo::empty_bin_of(&root);
-    std::fs::remove_dir_all(&v).unwrap();
+}
+
+#[test]
+fn the_twin_itself_and_names_of_devices_work() {
+    use std::os::windows::ffi::OsStringExt;
+    let d = Dir::new("normal");
+    let half = OsString::from_wide(&[0x73, 0xD800, 0x2E, 0x74, 0x78, 0x74]);
+    for n in ["x.txt", "con", "aux", "nul.txt", "com1.txt", ".dot"].map(OsString::from).into_iter().chain([half]) {
+        for kind in KINDS {
+            d.fill(&["x.txt.", "stay"]);
+            std::fs::write(real(&d.0).join(&n), "mine").unwrap();
+            let row = fsys::list_dir(&d.0, true).unwrap().into_iter().find(|e| e.id() == n || e.path_in(&d.0).file_name() == Some(&n)).unwrap();
+            let r = act(&d, kind, &row.path_in(&d.0));
+            assert!(r.failed.is_empty(), "{kind:?} {n:?} {r:?}");
+            let left = d.all();
+            assert_eq!(std::fs::symlink_metadata(real(&d.0).join(&n)).is_ok(), kind == Kind::Copy, "{kind:?} {n:?}");
+            assert!([("x.txt.", "x.txt."), ("stay", "stay")].iter().all(|(n, t)| left.contains(&(n.to_string(), t.to_string()))), "{kind:?} {n:?} {left:?}");
+        }
+    }
+}
+
+#[test]
+fn a_copied_folder_says_which_of_its_files_are_missing() {
+    let d = Dir::new("nested");
+    for (files, missing) in [(&["F/x.txt", "F/x.txt.", "F/z"][..], "x.txt."), (&["F/sam.", "F/z"], "sam."), (&["F/D/a", "F/D./b", "F/z"], "D.")] {
+        d.fill(&files.iter().map(|f| f.replace('/', r"\")).collect::<Vec<_>>().iter().map(|s| s.as_str()).collect::<Vec<_>>());
+        let before = d.all();
+        let r = act(&d, Kind::Copy, &d.0.join("F"));
+        assert_eq!(why(&r), [WHY], "{missing} {r:?}");
+        assert_eq!(r.failed[0].src.file_name().unwrap(), missing);
+        let after = d.all();
+        assert!(before.iter().all(|f| after.contains(f)));
+        // Nothing got what belongs to another file.
+        for (n, t) in after.iter().filter(|(n, _)| n.starts_with("cil")) {
+            assert_eq!(n, &format!(r"cil\{t}"));
+        }
+        assert_eq!(after.len(), before.len() * 2 - 1, "{after:?}");
+    }
+}
+
+/// The way out: under another name everything works. And back.
+#[test]
+fn such_an_item_gets_a_name_that_works() {
+    let d = Dir::new("rename");
+    for n in ["x.txt.", "y ", "sam.", "D."] {
+        d.fill(&["x.txt", "x.txt.", "y", "y ", "sam.", r"D\a", r"D.\b"]);
+        let (before, old) = (d.all(), d.row("", n));
+        let r = rename_now(HWND::default(), &old, "novy");
+        assert!(r.failed.is_empty(), "{r:?}");
+        let after = d.all();
+        let moved = if n == "D." { (r"novy\b".into(), r"D.\b".into()) } else { ("novy".into(), n.to_string()) };
+        assert!(after.contains(&moved) && after.len() == before.len(), "{after:?}");
+        assert_eq!(after.iter().filter(|f| before.contains(f)).count(), before.len() - 1);
+        let [Fact::Moved(a, b)] = &r.facts[..] else { panic!("{r:?}") };
+        assert_eq!((a, b), (&old, &d.0.join("novy")));
+        // (As undo does it.)
+        assert!(rename_raw(b, a).is_ok() && d.all() == before, "{n}");
+    }
+}
+
+#[test]
+fn a_folder_lists_what_is_in_it_and_not_in_its_twin() {
+    let d = Dir::new("list");
+    d.fill(&[r"D\a.txt", r"D.\b.txt", r"D.\in\c.txt", r"T \a.txt"]);
+    let mut app = Box::new(App::new(Loc::Folder(d.0.clone())));
+    app.offscreen = true;
+    app.reload(None);
+    let names = |a: &App| a.tab().entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+    for (n, has) in [("D.", &["in", "b.txt"][..]), ("D", &["a.txt"]), ("T ", &["a.txt"])] {
+        app.go(Loc::Folder(d.0.clone()));
+        let i = app.tab().entries.iter().position(|e| e.name == n).unwrap();
+        app.open(i, false);
+        assert_eq!(names(&app), has, "{n:?}");
+        assert_eq!(fsys::crumbs(app.tab().loc.folder().unwrap()).last().unwrap().1, n);
+        app.up();
+        assert_eq!(app.tab().loc, Loc::Folder(d.0.clone()));
+        assert_eq!(app.tab().sel.focus, Some(i), "{n:?}");
+    }
+    // A new name in there is given in there.
+    app.go(Loc::Folder(d.row("", "D.")));
+    let old = app.tab().path_of(1);
+    rename(&mut app, &old, "novy.txt", |_, _, _, r| assert_eq!(r, Ok(())));
+    assert!(d.all().contains(&(r"D.\novy.txt".into(), r"D.\b.txt".into())), "{:?}", d.all());
+}
+
+/// Nothing of Windows' gets a path that it takes for another one.
+#[test]
+fn no_program_opens_the_twin() {
+    let d = Dir::new("open");
+    d.fill(&["x.txt", "x.txt."]);
+    for f in [|p: &Path| open_path(HWND::default(), p), |p: &Path| open_together(HWND::default(), vec![p.into(), p.into()]), |p: &Path| show_properties(HWND::default(), p)] {
+        ops::said();
+        f(&d.row("", "x.txt."));
+        assert!(ops::said().contains(WHY));
+    }
+    assert!(!refused(HWND::default(), &[d.0.join("x.txt")]));
+}
+
+/// Search, what is behind a path in the index, the compared folders: all read the item itself.
+#[test]
+fn lists_of_other_kinds_mean_the_same_item() {
+    let d = Dir::new("lists");
+    d.fill(&["x.txt", "x.txt.", r"D\a.txt", r"D.\b.txt"]);
+    let mut hits = Vec::new();
+    crate::walk::run(&d.0, &fm_index::parse_query("txt"), true, &fm_index::CancelToken::new(), |v, _| {
+        hits.extend(v.into_iter().map(|e| std::fs::read_to_string(e.full.unwrap()).unwrap()));
+        true
+    });
+    hits.sort();
+    assert_eq!(hits, [r"D.\b.txt", r"D\a.txt", "x.txt", "x.txt."]);
+    for n in ["x.txt.", r"D.\b.txt"] {
+        let p = crate::compare::at(&d.0, Path::new(n));
+        assert_eq!((std::fs::read_to_string(&p).unwrap(), std::fs::read_to_string(crate::tags::at(&d.0, Path::new(n))).unwrap()), (n.into(), n.into()));
+        assert!(ops::same(&p, &d.0.join(n)));
+    }
 }

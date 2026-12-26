@@ -185,6 +185,36 @@ impl Report {
     }
 }
 
+/// Why nothing of Windows' may touch `p`: it would take another item, the twin without the dot at the end
+/// ([`fsys::odd`]). Codes of our own, as [`NO_BIN`]. Everything that hands a path to the shell or to a
+/// program asks here first.
+pub fn mistaken(p: &Path) -> Option<HRESULT> {
+    fsys::odd(p).then(|| HRESULT(if p.parent().is_some_and(fsys::odd) { ODD_DIR } else { ODD_NAME }))
+}
+
+/// `mistaken` as a sentence, about the first of these.
+pub fn no_use(paths: &[PathBuf]) -> Option<String> {
+    paths.iter().find_map(|p| Some(format!("S položkou „{}“ to nejde: {}.", name(p), reason(mistaken(p)?))))
+}
+
+const ODD_NAME: i32 = 0xA027_0002_u32 as i32;
+const ODD_DIR: i32 = 0xA027_0003_u32 as i32;
+const ODD_TARGET: i32 = 0xA027_0004_u32 as i32;
+
+fn is_mistaken(hr: i32) -> bool {
+    matches!(hr, ODD_NAME | ODD_DIR | ODD_TARGET)
+}
+
+/// The item that Windows' engine means by `p`, a path it wrote itself, when it is an [`fsys::odd`] one.
+/// It leaves out the dot at the end.
+fn odd_one(p: &Path) -> Option<PathBuf> {
+    if fsys::odd(p) {
+        return Some(p.to_path_buf());
+    }
+    let (dir, bare) = (p.parent()?, |p: &Path| name(p).trim_end_matches(['.', ' ']).to_lowercase());
+    fsys::list_all(dir).ok()?.iter().map(|e| e.path_in(dir)).find(|o| fsys::odd(o) && bare(o) == bare(p))
+}
+
 pub fn attrs(p: &Path) -> Option<u32> {
     let w = fsys::wide_path(p);
     let a = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
@@ -281,6 +311,8 @@ struct Sink {
     to_bin: RefCell<HashSet<String>>,
     /// Items it was not let to delete for good.
     refused: RefCell<HashSet<String>>,
+    /// The item it was just not let to take another one for.
+    stray: RefCell<Option<PathBuf>>,
     /// Windows asks before anything goes for good.
     warns: bool,
 }
@@ -330,6 +362,19 @@ impl Sink {
         self.open.borrow_mut().insert(raw, (src, want, before, dir));
     }
 
+    /// In a folder that is copied, the engine takes "x.txt" once more for "x.txt." and would ask whether
+    /// to replace the first copy by the second, and the other file would be missing without a word.
+    fn astray(&self, i: &Ref<IShellItem>) -> Result<()> {
+        let Some(raw) = fs_path(i) else { return Ok(()) };
+        let open = self.open.borrow();
+        let Some((src, want, ..)) = open.get(&raw) else { return Ok(()) };
+        let twice = || self.events.borrow().iter().any(|e| e.hr >= 0 && e.hr != PENDING && e.src == *src && e.want == *want);
+        let odd = if fsys::odd(src) || twice() { odd_one(src) } else { None };
+        let r = if odd.is_some() { Err(Error::from_hresult(LEAVE_IT)) } else { Ok(()) };
+        *self.stray.borrow_mut() = odd;
+        r
+    }
+
     fn post(&self, i: &Ref<IShellItem>, hr: HRESULT, made: &Ref<IShellItem>) {
         let Some(raw) = fs_path(i) else { return };
         let (src, want, before, dir) = self.open.borrow().get(&raw).cloned().unwrap_or((raw, None, None, false));
@@ -353,6 +398,12 @@ impl Sink {
         crate::undo::BINNED.lock().unwrap().extend(to.clone().filter(|p| crate::undo::deleted(p)));
         if self.kind == Kind::Recycle && to.is_some() {
             DELETED.fetch_add(1, SeqCst);
+        }
+        // (One without a twin is not found by the engine at all.)
+        let odd = self.stray.take().or_else(|| if is_gone(hr.0) { odd_one(&src) } else { None });
+        if let Some(odd) = odd {
+            let want = want.map(|w| w.with_file_name(odd.file_name().unwrap_or_default()));
+            return self.events.borrow_mut().push(Event { src: odd, want, before, to: None, dir, hr: ODD_NAME });
         }
         let hr = match () {
             _ if self.refused.borrow_mut().remove(&key(&src)) => NO_BIN,
@@ -382,7 +433,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
     fn PreMoveItem(&self, _f: u32, i: Ref<IShellItem>, d: Ref<IShellItem>, name: &PCWSTR) -> Result<()> {
         self.pre(&i, fs_path(&d), name);
-        Ok(())
+        self.astray(&i)
     }
     fn PostMoveItem(&self, _f: u32, i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, made: Ref<IShellItem>) -> Result<()> {
         self.post(&i, hr, &made);
@@ -390,6 +441,7 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
     fn PreCopyItem(&self, _f: u32, i: Ref<IShellItem>, d: Ref<IShellItem>, name: &PCWSTR) -> Result<()> {
         self.pre(&i, fs_path(&d), name);
+        self.astray(&i)?;
         let to = fs_path(&i).and_then(|raw| self.open.borrow().get(&raw)?.1.clone());
         if to.is_none_or(|to| may_go(&to)) { Ok(()) } else { Err(Error::from_hresult(LEAVE_IT)) }
     }
@@ -458,6 +510,9 @@ pub fn same(a: &Path, b: &Path) -> bool {
 }
 
 pub fn key(p: &Path) -> String {
+    // It is one item, however its path is written.
+    let bare = p.as_os_str().as_encoded_bytes().starts_with(br"\\?\").then(|| plain(p));
+    let p = bare.as_deref().unwrap_or(p);
     match p.to_str() {
         Some(s) => s.trim_end_matches('\\').to_lowercase(),
         // Names that only look alike are not the same (`fsys::odd_path`).
@@ -698,6 +753,9 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
                     _ => None,
                 };
                 let mut one = || -> Result<()> {
+                    if let (None, Some(_)) = (mistaken(&it.src), it.target(kind).and_then(|t| mistaken(&t))) {
+                        return Err(Error::from_hresult(HRESULT(ODD_TARGET)));
+                    }
                     let dest = match &dir {
                         Some(d) => Some(match dirs.get(d) {
                             Some(i) => i.clone(),
@@ -730,7 +788,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             if queued.is_empty() {
                 return Ok((Vec::new(), false));
             }
-            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
+            let sink = windows_core::ComObject::new(Sink { kind, open: Default::default(), events: Default::default(), replacing: Default::default(), work: Default::default(), to_bin: Default::default(), refused: Default::default(), stray: Default::default(), warns: flags & FOF_WANTNUKEWARNING.0 as u32 != 0 });
             let cookie = fo.Advise(&sink.to_interface::<IFileOperationProgressSink>())?;
             let res = fo.PerformOperations();
             let _ = fo.Unadvise(cookie);
@@ -874,6 +932,9 @@ fn into_bin(items: &[Item]) -> Report {
         // None: it is left where it is. Again, when it had to wait: others go on meanwhile, and what was
         // counted may have grown.
         let mut one = || -> Result<Option<PathBuf>> {
+            if let Some(hr) = mistaken(&it.src) {
+                return Err(Error::from_hresult(hr));
+            }
             loop {
                 if !answers(&it.src, &mut disk.1) {
                     return if progress::cancelled() { Ok(None) } else { Err(ERROR_TIMEOUT.into()) };
@@ -1011,7 +1072,7 @@ pub fn is_silent(e: &std::io::Error) -> bool {
 /// None: not known. A server has no such name, not even one with a folder of the user's that has a bin of
 /// its own, nor has a drive that is only a folder (subst; Windows has no bin for that).
 fn disks_of(p: &Path) -> Option<Vec<String>> {
-    let dir = plain(p.parent()?);
+    let dir = fsys::parent(p)?;
     let name = |root: &Path| {
         let mut id = [0u16; 64];
         unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(fsys::wide_os(plain(root)).as_ptr()), &mut id).ok()? };
@@ -1178,6 +1239,12 @@ pub fn bin_holds(used: u64, max: u64) {
     tests::BIN.set(Some((used, max)));
 }
 
+/// What the last question or message on this thread said.
+#[cfg(test)]
+pub fn said() -> String {
+    tests::SAID.take()
+}
+
 /// The next question on this thread hears yes, once `f` is done.
 #[cfg(test)]
 pub fn next_answer(f: impl FnOnce() + 'static) {
@@ -1212,6 +1279,8 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
     let mut all = Report::default();
     let mut todo = items;
     let mut how = ask;
+    // What no other try helps, once it was told.
+    let mut hopeless = Vec::new();
     progress::ready(kind, &todo);
     // fm's own previews do not stand in the way, and open nothing of it until all is settled.
     let targets: Vec<PathBuf> = todo.iter().filter_map(|i| i.target(kind)).filter(|p| there(p)).collect();
@@ -1237,6 +1306,7 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
             break;
         }
         if tell(owner, kind, &failed, total, &all) {
+            hopeless.extend(failed.extract_if(.., |f| is_mistaken(f.hr)));
             todo = again(kind, &failed);
             how = ask;
             continue;
@@ -1244,6 +1314,7 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
         all.failed = failed;
         break;
     }
+    all.failed.append(&mut hopeless);
     // Its question was closed by the cancel.
     all.cancelled |= progress::cancelled();
     // What a move had to leave behind may have followed on a later try.
@@ -1440,6 +1511,9 @@ pub fn name(p: &Path) -> String {
 pub fn reason(hr: HRESULT) -> String {
     let code = hr.0 as u32;
     let win32 = match code {
+        0xA027_0002 => return "Windows s tímto názvem neumí pracovat, nejdřív ho změňte".into(),
+        0xA027_0003 => return "je ve složce s názvem, se kterým Windows neumí pracovat, nejdřív ho změňte".into(),
+        0xA027_0004 => return "cílová složka má název, se kterým Windows neumí pracovat, nejdřív ho změňte".into(),
         0x8027_0021 | 0x8027_0022 | 0x8027_0002 => 5,
         0x8027_0023 | 0x8027_0035 => 2,
         0x8027_0024 => return "cílová složka tu už není".into(),
@@ -1559,7 +1633,7 @@ fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize, so_far: &Repor
     let gone = failed.iter().all(|f| !there(&f.src) && fsys::Ways::default().blocked(&f.src).is_none()) && kind != Kind::NewDir;
     let closable = users.iter().any(|u| u.closable);
     let mut buttons: Vec<(i32, &str)> = Vec::new();
-    if !gone {
+    if !gone && !failed.iter().all(|f| is_mistaken(f.hr)) {
         buttons.push((100, "Zkusit znovu"));
     }
     if closable {

@@ -300,7 +300,7 @@ pub fn forget_dc(dc: usize) {
 fn load(path: &std::path::Path, px: u32, placeholder: bool, icon: bool) -> Option<Img> {
     crate::pool::maybe_fake_stuck(path);
     unsafe {
-        let w = wide(&path.to_string_lossy());
+        let w = crate::fsys::wide_os(path);
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         let size = SIZE { cx: px as i32, cy: px as i32 };
         let thumb_flags = if placeholder { SIIGBF_THUMBNAILONLY | SIIGBF_INCACHEONLY } else { SIIGBF_THUMBNAILONLY };

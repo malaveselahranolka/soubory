@@ -494,7 +494,7 @@ pub fn after_operation(app: &mut App) -> bool {
 
 /// `from` was renamed in place; the index sees it a moment later, a walked tree goes along by itself.
 pub fn after_rename(app: &mut App, from: &Path, name: &str) {
-    let to = from.with_file_name(name);
+    let to = crate::fsys::named(&from.with_file_name(name));
     let u = &mut app.tab_mut().usage;
     if let Some(m) = u.marks.remove(from) {
         u.marks.insert(to.clone(), m);
