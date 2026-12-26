@@ -177,6 +177,9 @@ pub fn serve() -> i32 {
         if what == "doc" {
             return Some(docread::answer(&file, n as u64, ext));
         }
+        if what == "draw" {
+            return Some(docread::draw(&file, n as u32).map_or((NONE, Vec::new()), |b| (READ, b)));
+        }
         // A search is work for the background, a preview is waited for.
         unsafe {
             let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);

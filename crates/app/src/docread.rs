@@ -14,10 +14,12 @@ mod host;
 mod odf;
 mod sheet;
 mod slides;
+mod svg;
 pub mod wire;
 mod word;
 
-pub use host::{BROKEN, Desk, NONE, PASSWORD, READ, answer, child, old_type, read};
+pub use host::{BROKEN, Desk, NONE, PASSWORD, READ, answer, child, drawing, old_type, read};
+pub use svg::draw;
 #[cfg(test)]
 pub use host::paragraphs;
 

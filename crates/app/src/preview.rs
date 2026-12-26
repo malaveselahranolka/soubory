@@ -218,7 +218,7 @@ pub const FAILED: &str = "Náhled nelze zobrazit. Soubor můžete otevřít v je
 
 /// A way to show what is in a file.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Way {
+pub enum Way {
     /// Not one yet: the file is a link, and it is asked first where that leads.
     Link,
     Folder,
@@ -233,6 +233,8 @@ enum Way {
     Office,
     /// Windows' text filter, for the old Office formats.
     Filter,
+    /// An SVG file, when all that is in it can be drawn.
+    Drawing,
 }
 
 /// How a file can be shown, by its type and size alone; the best way comes first.
@@ -255,6 +257,7 @@ fn ways(e: &Entry) -> Vec<Way> {
         // An installed handler shows the real layout, fm's own reading is simplified.
         "docx" | "docm" | "dotx" | "xlsx" | "xlsm" | "pptx" | "pptm" | "ppsx" | "odt" | "ods" | "odp" => vec![Way::Handler, Way::Office],
         "doc" | "dot" | "xls" | "ppt" | "pps" | "rtf" => vec![Way::Handler, Way::Filter],
+        "svg" => vec![Way::Handler, Way::Drawing, Way::Text],
         _ => vec![Way::Handler],
     }
 }
@@ -1289,13 +1292,13 @@ pub struct Job {
     pub path: PathBuf,
     pub entry: Entry,
     /// Largest side of a decoded picture; 0 in the pane.
-    max_px: u32,
+    pub max_px: u32,
     /// The user has hidden items shown.
     pub hidden: bool,
     /// The preview's newest generation.
     newest: Arc<AtomicU64>,
     pub docs: Arc<crate::docread::Desk>,
-    way: Way,
+    pub way: Way,
 }
 
 impl Job {
@@ -1395,6 +1398,7 @@ fn read_one(j: &Job) -> Made {
         Way::Folder => crate::listing::folder(j),
         Way::Archive => crate::listing::archive(j),
         Way::Office | Way::Filter => crate::docread::read(j),
+        Way::Drawing => crate::docread::drawing(j),
         Way::Text => read_text(j),
         Way::Picture => match std::fs::File::open(&j.path) {
             Err(e) => unread(&e),
@@ -1748,7 +1752,8 @@ pub(crate) mod tests {
             (&[Pdf, Handler], "a.pdf"),
             (&[Handler, Office], "a.docx a.docm a.dotx a.xlsx a.xlsm a.pptx a.pptm a.ppsx a.odt a.ods a.odp"),
             (&[Handler, Filter], "a.doc a.dot a.xls a.ppt a.pps a.rtf"),
-            (&[Handler], "a.exe a.msg a.svg a.m3u a.m3u8 a.pls a.mid a.midi a.iso"),
+            (&[Handler, Drawing, Text], "a.svg A.SVG"),
+            (&[Handler], "a.exe a.msg a.m3u a.m3u8 a.pls a.mid a.midi a.iso"),
             (&[], "Makefile .gitignore"),
         ];
         for (want, names) in table {

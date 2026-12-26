@@ -5,7 +5,7 @@
 use super::*;
 use crate::contents;
 use crate::helper::{self, Borrowed, Child, Frame, Refused};
-use crate::preview::{Content, FAILED, Job, Made, away, cannot, unread};
+use crate::preview::{Content, FAILED, Job, Made, Picture, Way, away, cannot, unread};
 use std::io::SeekFrom;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
@@ -62,8 +62,23 @@ pub fn read(j: &Job) -> Made {
     }
 }
 
+/// The picture of an SVG file, or that there is none.
+pub fn drawing(j: &Job) -> Made {
+    let (status, mut b) = match j.docs.ask(j, Instant::now() + WAIT) {
+        Ok(f) => f,
+        Err(why) => return why,
+    };
+    let side = |b: &[u8], i: usize| b.get(i..i + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (w, h) = (side(&b, 0), side(&b, 4));
+    if status != READ || b.len() as u64 != 8 + w as u64 * h as u64 * 4 {
+        return Content::Icon.into();
+    }
+    b.drain(..8);
+    Content::Image(Picture { w, h, data: b, full: (w, h), ..Default::default() }).into()
+}
+
 /// A process that reads documents: `ready` tells that it can, `doc <lent handle> <ms> <extension>`
-/// asks for a document to be shown, `text <lent handle> <most characters> <extension>` for its words.
+/// asks for a document to be shown, `draw <lent handle> <longest side> svg` for a drawing, `text <lent handle> <most characters> <extension>` for its words.
 pub fn child() -> std::io::Result<Child> {
     #[cfg(not(test))]
     return Child::start("--read-text", Some(MEMORY), wire::MOST as u32);
@@ -103,7 +118,10 @@ impl Desk {
         let child = k.child.as_mut().ok_or(Content::Stuck)?;
         let lent = child.lend_open(file).ok_or(Content::Stuck)?;
         let ext = j.path.extension().unwrap_or_default().to_string_lossy();
-        let line = format!("doc {} {} {ext}", lent.handle(), TIME.as_millis());
+        let line = match j.way {
+            Way::Drawing => format!("draw {} {} {ext}", lent.handle(), if j.in_pane() { 1024 } else { j.max_px }),
+            _ => format!("doc {} {} {ext}", lent.handle(), TIME.as_millis()),
+        };
         // Stopped at once when the preview is gone, or an operation needs the file: that ends the job
         // only as long as the preview has not gone on to another one.
         let left = Cell::new(None);
@@ -427,6 +445,42 @@ mod tests {
             std::fs::rename(&moved, &d.0).unwrap();
             assert_eq!(at_work.join().unwrap(), "stuck");
         });
+    }
+
+    /// In the process, with the rights and the limits of the others there.
+    #[test]
+    fn an_svg_is_drawn_or_its_source_is_shown() {
+        let d = Dir::new("svg");
+        let svg = |name: &str, inner: &str| {
+            let f = d.0.join(name);
+            std::fs::write(&f, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10">{inner}</svg>"#)).unwrap();
+            f
+        };
+        let red = svg("a.svg", r##"<rect width="10" height="10" fill="#f00"/>"##);
+        let mut j = job(red.clone());
+        j.way = Way::Drawing;
+        let Content::Image(p) = drawing(&j).content else { panic!("not drawn") };
+        assert_eq!((p.w, p.h), (2560, 1280));
+        let at = |x: u32| p.data[((640 * p.w + x) * 4) as usize..][..4].to_vec();
+        assert_eq!((at(100), at(2000)), (vec![0, 0, 255, 255], vec![255; 4]));
+        // One that has what Direct2D leaves out, or nothing to be seen; and what is no drawing at all.
+        let first = process(&j);
+        let shown = |f: &PathBuf| {
+            let mut p = crate::preview::Preview::new(Default::default(), false, 2560);
+            p.show(f, &crate::fsys::Entry { size: 9, ..crate::app::tests::test_entry(&f.file_name().unwrap().to_string_lossy()) });
+            p.state().to_string()
+        };
+        assert_eq!([shown(&red), shown(&svg("b.svg", "<text>a</text>")), shown(&svg("c.svg", "<defs/>")), shown(&svg("d.svg", "<g"))], ["image", "text", "text", "text"]);
+        // A name of its own for a colour, from a file beside it: it is not read.
+        std::fs::write(d.0.join("a.dtd"), "<!ENTITY c 'blue'>").unwrap();
+        let f = d.0.join("e.svg");
+        let dtd = d.0.join("a.dtd").to_string_lossy().replace('\\', "/");
+        std::fs::write(&f, format!(r#"<!DOCTYPE svg SYSTEM "file:///{dtd}"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><rect width="9" height="9" fill="&c;"/></svg>"#)).unwrap();
+        match drawing(&next_job(&j, Some(f))).content {
+            Content::Image(p) => assert_ne!(p.data[..4], [255, 0, 0, 255], "read"),
+            c => assert!(matches!(c, Content::Icon)),
+        }
+        assert_eq!(process(&j), first);
     }
 
     /// By what is in the file, whatever it is called.
