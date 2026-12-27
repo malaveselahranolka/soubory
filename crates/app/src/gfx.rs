@@ -130,7 +130,7 @@ impl Trouble {
     }
 
     /// The graphics card failed over and over: draw without it.
-    fn software(&self) -> bool {
+    pub fn software(&self) -> bool {
         self.fails >= 3
     }
 
@@ -187,6 +187,9 @@ const AWAKE: Duration = Duration::from_secs(3);
 thread_local! {
     /// When the last frame was drawn, in whichever window.
     static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// The graphics card takes no swap chain for a window: the shared one of a virtual machine or of
+    /// Windows Sandbox. No later window asks it again, for that alone takes it a second or two.
+    static NO_CARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Asks the window for a frame when the graphics device is gone (a new driver, a card that hung
@@ -491,13 +494,7 @@ impl Gfx {
     pub fn attach(&mut self, hwnd: HWND, w: u32, h: u32, glass: bool) -> Result<()> {
         unsafe {
             fake_failure("attach", E_FAIL)?;
-            let software = self.trouble.software();
-            let d3d = take_prewarmed().filter(|_| !software).or_else(|| create_d3d(software)).ok_or(Error::from(E_FAIL))?;
-            crate::win::trace("d3d11_device");
-            let dxgi: IDXGIDevice = d3d.cast()?;
-            let d2d_dev = self.d2d.CreateDevice(&dxgi)?;
-            let dc = d2d_dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let mut software = self.trouble.software() || NO_CARD.get();
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w.max(1),
                 Height: h.max(1),
@@ -514,9 +511,31 @@ impl Gfx {
                 Flags: 0,
                 Stereo: FALSE,
             };
-            crate::win::trace("d2d_dc_factory");
-            let swap = factory.CreateSwapChainForComposition(&dxgi, &desc, None)?;
-            crate::win::trace("swapchain");
+            let make = |software: bool| -> Result<_> {
+                let d3d = take_prewarmed().filter(|_| !software).or_else(|| create_d3d(software)).ok_or(Error::from(E_FAIL))?;
+                crate::win::trace("d3d11_device");
+                let dxgi: IDXGIDevice = d3d.cast()?;
+                let d2d_dev = self.d2d.CreateDevice(&dxgi)?;
+                let dc = d2d_dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+                let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+                crate::win::trace("d2d_dc_factory");
+                if !software {
+                    fake_failure("swap", E_INVALIDARG)?;
+                }
+                let swap = factory.CreateSwapChainForComposition(&dxgi, &desc, None)?;
+                crate::win::trace("swapchain");
+                Ok((d3d, dc, swap))
+            };
+            let made = match make(software) {
+                Err(e) if !software && e.code() == E_INVALIDARG => {
+                    crate::prefs::log(&format!("no picture from the graphics card, drawing without it: {e}"));
+                    NO_CARD.set(true);
+                    software = true;
+                    make(true)
+                }
+                m => m,
+            };
+            let (d3d, dc, swap) = made?;
             let glass = glass && crate::glass::ready(hwnd).inspect_err(|e| self.no_glass(e)).is_ok();
             self.drop_device();
             self.dev = Some(Device {
@@ -1514,6 +1533,37 @@ pub mod tests {
             let _ = unsafe { DestroyWindow(h) };
             assert_eq!(seen, Ok(()), "glass {glass}");
         }
+    }
+
+    impl Gfx {
+        /// Microsoft's renderer draws, not a graphics card.
+        pub fn without_card(&self) -> bool {
+            unsafe {
+                let d: IDXGIDevice = self.dev.as_ref().unwrap().swap.GetDevice().unwrap();
+                d.GetAdapter().unwrap().GetDesc().unwrap().VendorId == 0x1414
+            }
+        }
+    }
+
+    /// Windows Sandbox: its share of the card draws, but no window takes what it has drawn.
+    #[test]
+    fn a_card_that_gives_no_window_a_picture_is_asked_once() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let (h, mut g) = (window(), Gfx::new().unwrap());
+        FAKE.set(Some("swap"));
+        g.attach(h, DIM.0, DIM.1, false).unwrap();
+        assert!(FAKE.take().is_none() && g.without_card());
+        draw(&mut g, h, 0x20A040);
+        let _ = unsafe { ShowWindow(h, SW_SHOWNOACTIVATE) };
+        let seen = is_seen(h, 0x20A040);
+        // The next window goes without it from the start.
+        let mut next = Gfx::new().unwrap();
+        FAKE.set(Some("swap"));
+        next.attach(h, DIM.0, DIM.1, false).unwrap();
+        let asked = FAKE.take().is_none();
+        drop((g, next));
+        let _ = unsafe { DestroyWindow(h) };
+        assert_eq!((seen, asked), (Ok(()), false));
     }
 
     #[test]

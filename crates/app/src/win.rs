@@ -2238,7 +2238,8 @@ pub fn paint_for_dev(app: &mut App) {
 }
 
 /// A frame that could not be drawn: tried again after a pause that grows. Only a lost device is
-/// made anew; after any other error the bitmaps are, in case one of them was the cause.
+/// made anew; after any other error the bitmaps are, in case one of them was the cause, and the
+/// device when that did not help: the next one does without the graphics card.
 fn draw_failed(app: &mut App, e: &Error) {
     if crate::gfx::device_lost(e) {
         drop_device(app);
@@ -2249,6 +2250,9 @@ fn draw_failed(app: &mut App, e: &Error) {
     let wait = g.trouble.failed();
     if g.trouble.first() {
         crate::prefs::log(&format!("drawing failed: {e}"));
+    }
+    if g.trouble.software() {
+        drop_device(app);
     }
     unsafe {
         SetTimer(Some(app.hwnd), TIMER_DRAW, wait.as_millis() as u32, None);
@@ -3250,6 +3254,26 @@ mod tests {
         was.push(state(&app));
         end(app);
         assert_eq!((was, due), (vec![(false, false, true), (false, false, true), (true, false, false)], true));
+    }
+
+    /// An error that is no lost device and stays: at last the window is drawn without the card.
+    #[test]
+    fn a_card_that_fails_over_and_over_is_left() {
+        let mut app = glass_app();
+        app.prefs.style.look = crate::theme::Look::Classic;
+        restyle(&mut app);
+        let mut without = Vec::new();
+        for _ in 0..3 {
+            crate::gfx::tests::FAKE.set(Some("error"));
+            paint_now(&mut app);
+            let g = app.gfx.as_mut().unwrap();
+            without.push(g.has_device().then(|| g.without_card()));
+            g.trouble.try_now();
+        }
+        paint_now(&mut app);
+        let end_state = (state(&app), app.gfx.as_ref().unwrap().without_card());
+        end(app);
+        assert_eq!(end_state, ((true, false, false), true), "{without:?}");
     }
 
     /// Windows says a change of its theme with several messages, and the next paint comes after them.
