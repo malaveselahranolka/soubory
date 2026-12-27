@@ -219,14 +219,15 @@ pub fn browse(app: &mut App, p: PathBuf) {
     );
 }
 
+const ISO: VIRTUAL_STORAGE_TYPE = VIRTUAL_STORAGE_TYPE { DeviceId: VIRTUAL_STORAGE_TYPE_DEVICE_ISO, VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT };
+
 /// Connects a disk image as a drive (or finds the one it already is); its root. Not through the
 /// shell's `mount` verb, which opens a window of its own.
-fn mount(p: &Path) -> Option<PathBuf> {
+pub fn mount(p: &Path) -> Option<PathBuf> {
     let w = wide(&p.to_string_lossy());
-    let kind = VIRTUAL_STORAGE_TYPE { DeviceId: VIRTUAL_STORAGE_TYPE_DEVICE_ISO, VendorId: VIRTUAL_STORAGE_TYPE_VENDOR_MICROSOFT };
     unsafe {
         let mut h = HANDLE::default();
-        if OpenVirtualDisk(&kind, PCWSTR(w.as_ptr()), VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO, OPEN_VIRTUAL_DISK_FLAG_NONE, None, &mut h).is_err() {
+        if OpenVirtualDisk(&ISO, PCWSTR(w.as_ptr()), VIRTUAL_DISK_ACCESS_ATTACH_RO | VIRTUAL_DISK_ACCESS_GET_INFO, OPEN_VIRTUAL_DISK_FLAG_NONE, None, &mut h).is_err() {
             return None;
         }
         let path = || {
@@ -253,6 +254,20 @@ fn mount(p: &Path) -> Option<PathBuf> {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         None
+    }
+}
+
+/// Takes a disk image out of its drive; its file is free again.
+pub fn unmount(p: &Path) -> bool {
+    let w = wide(&p.to_string_lossy());
+    unsafe {
+        let mut h = HANDLE::default();
+        if OpenVirtualDisk(&ISO, PCWSTR(w.as_ptr()), VIRTUAL_DISK_ACCESS_DETACH, OPEN_VIRTUAL_DISK_FLAG_NONE, None, &mut h).is_err() {
+            return false;
+        }
+        let ok = DetachVirtualDisk(h, DETACH_VIRTUAL_DISK_FLAG_NONE, 0).is_ok();
+        let _ = CloseHandle(h);
+        ok
     }
 }
 

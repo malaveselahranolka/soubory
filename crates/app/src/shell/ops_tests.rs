@@ -213,7 +213,7 @@ fn the_bin_gives_back_exactly_that_file() {
 
 #[test]
 fn reasons_read_like_a_sentence_part() {
-    for (code, text) in [(5u32, "chybí oprávnění"), (112, "na disku není dost místa"), (19, "disk je chráněný proti zápisu")] {
+    for (code, text) in [(5u32, "chybí oprávnění"), (112, "na disku není dost místa"), (19, "disk je chráněný proti zápisu"), (17, "zařízení už není připojené")] {
         assert_eq!(reason(HRESULT::from_win32(code)), text);
     }
     let other = reason(HRESULT::from_win32(1392));

@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::Storage::Vhd::*;
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
 /// Posted to the hub: wparam REGISTERED (Box<Reg>), EJECT (Box<(root, window)>) or
 /// EJECTED (Box<Ejected>).
@@ -434,6 +435,10 @@ fn eject_media(letter: char, disc: bool) -> Result<(), Refusal> {
     // Everything is written once it is dismounted; whether the reader can push the card out
     // does not matter then.
     let safe = v.ask(FSCTL_DISMOUNT_VOLUME, &[], &mut []).is_some();
+    // Or the drive stays, empty, and the image file cannot be moved or deleted.
+    if disc && v.image().is_some_and(|p| crate::open::unmount(&p)) {
+        return Ok(());
+    }
     v.ask(IOCTL_STORAGE_MEDIA_REMOVAL, &[0], &mut []);
     let out = v.ask(IOCTL_STORAGE_EJECT_MEDIA, &[], &mut []).is_some();
     if out || (safe && !disc) { Ok(()) } else { Err(Refusal::Failed) }
@@ -502,6 +507,22 @@ impl Volume {
         let i = (!input.is_empty()).then_some(input.as_ptr().cast());
         let o = (!out.is_empty()).then_some(out.as_mut_ptr().cast());
         unsafe { DeviceIoControl(self.0, code, i, input.len() as u32, o, size_of_val(out) as u32, Some(&mut n), None) }.ok()
+    }
+
+    /// The image file (`.iso`) this drive is.
+    fn image(&self) -> Option<PathBuf> {
+        let mut b = [0u64; 1024];
+        let info = b.as_mut_ptr().cast::<STORAGE_DEPENDENCY_INFO>();
+        unsafe {
+            (*info).Version = STORAGE_DEPENDENCY_INFO_VERSION_2;
+            GetStorageDependencyInformation(self.0, GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, size_of_val(&b) as u32, info, None).ok().ok()?;
+            if (*info).NumberEntries == 0 {
+                return None;
+            }
+            let e = (*info).Anonymous.Version2Entries[0];
+            let text = |s: PWSTR| if s.is_null() { None } else { s.to_string().ok() };
+            Some(PathBuf::from(text(e.HostVolumeName)? + &text(e.DependentVolumeRelativePath)?))
+        }
     }
 
     /// N of PhysicalDriveN.
@@ -647,6 +668,26 @@ mod tests {
         assert_eq!(verdict(0x33, 0, ""), Err(Refusal::NoRights));
         assert_eq!(verdict(0x17, 8, ""), Err(Refusal::Failed));
         assert!(refused("KLÍČENKA (E:)", &Refusal::InUse(Some("hra.exe".into()))).starts_with("Jednotku KLÍČENKA (E:) nelze vysunout, protože ji používá hra.exe."));
+    }
+
+    #[test]
+    #[ignore = "connects a drive"]
+    fn an_ejected_image_is_let_go_of() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = crate::links::tests::Dir::new("eject-image");
+        let iso = d.0.join("obraz.iso");
+        // An empty disc: Windows looks for no more than its two descriptors.
+        let mut b = vec![0; 1 << 20];
+        for (sector, kind) in [(16, 1), (17, 0xFF)] {
+            b[sector * 2048..][..7].copy_from_slice(&[kind, b'C', b'D', b'0', b'0', b'1', 1]);
+        }
+        std::fs::write(&iso, b).unwrap();
+        let free = || std::fs::OpenOptions::new().write(true).share_mode(0).open(&iso).is_ok();
+        let root = crate::open::mount(&iso).unwrap();
+        assert!(!free());
+        eject_media(root.to_string_lossy().chars().next().unwrap(), true).unwrap();
+        // Windows takes a moment to clear it away.
+        assert!((0..50).any(|_| (free() && fsys::gone(&root)) || { std::thread::sleep(Duration::from_millis(100)); false }));
     }
 
     /// Only questions; nothing is asked to go.
