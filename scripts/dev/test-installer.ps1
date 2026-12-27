@@ -99,7 +99,8 @@ function Uninstall([string]$log) {
     $exe = $cmd.Trim('"')
     $p = Run-Wait $exe @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=`"$log`"")
     # The uninstaller hands over to a copy in %TEMP% that deletes the original; let it finish.
-    Wait-For { -not (Test-Path -LiteralPath $exe) } 60 'the uninstaller to delete itself' | Out-Null
+    # A file that is just going (a scanner still has it open) answers with an error, not with "gone".
+    Wait-For { try { -not (Test-Path -LiteralPath $exe) } catch { $false } } 60 'the uninstaller to delete itself' | Out-Null
     $p.ExitCode
 }
 function Set-AppTheme([int]$light) {
