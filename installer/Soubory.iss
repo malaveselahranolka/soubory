@@ -76,15 +76,17 @@ Name: "cs"; MessagesFile: "compiler:Languages\Czech.isl"
 [Messages]
 WelcomeLabel1=Vítejte v instalaci Souborů
 WelcomeLabel2=Soubory jsou správce souborů ve stylu Finderu: vyhledávání v názvech souborů na všech discích, rychlý náhled mezerníkem, karty a barevné štítky.%n%nInstalují se jen pro váš účet a nepotřebují práva správce. Jde o testovací verzi {#AppVersion}.
-SelectTasksLabel2=Vyberte, co má instalátor nastavit, a klikněte na Instalovat. Později to změníte tak, že instalátor spustíte znovu.
+WizardSelectTasks=Co mají Soubory umět
+SelectTasksDesc=Zaškrtněte, co chcete používat. Později to změníte tak, že instalátor spustíte znovu.
 FinishedHeadingLabel=Soubory jsou nainstalované
 
 [CustomMessages]
-GroupDefault=Výchozí správce souborů:
-TaskDefault=Otevírat složky, disky a Win+E v Souborech místo Průzkumníka souborů
-GroupAddon=Doplňky (zkušební):
-TaskShim=Okno Otevřít v Claudovi a Chrome: vybírat soubory v Souborech
-TaskDialogkit=Tlačítko „Nový“ v oknech Otevřít a Uložit ostatních aplikací; složky, které jiné aplikace otevírají v Průzkumníkovi (třeba „Zobrazit ve složce“), otevírat v Souborech
+TaskDefault=Používat Soubory místo Průzkumníka
+TaskDefaultNote=Složky, disky a Win+E se budou otevírat v Souborech.
+TaskShim=Vybírat soubory pro Clauda a Chrome v Souborech
+TaskShimNote=Když v nich přikládáte nebo nahráváte soubor, otevře se okno Souborů místo okna Windows. Zkušební funkce.
+TaskDialogkit=Propojit Soubory s ostatními aplikacemi
+TaskDialogkitNote=„Zobrazit ve složce“ otevře Soubory a v oknech Otevřít a Uložit přibude tlačítko „Nový“. Zkušební funkce.
 OpenNow=Otevřít Soubory
 Elevated=Instalátor běží s právy správce. Soubory se instalují jen pro váš účet a jako správce běžet nesmějí.%n%nZavřete ho a spusťte znovu obyčejně: dvojklikem, bez „Spustit jako správce“.
 Busy=Soubory ještě dokončují kopírování nebo přesun, nebo mají otevřený dialog. Dokončete nebo zrušte operaci, případně Soubory zavřete, a spusťte instalátor znovu.
@@ -101,9 +103,9 @@ UninstBusy=Soubory ještě dokončují kopírování nebo přesun, nebo mají ot
 UninstData=Smazat také nastavení, štítky a vyhledávací index Souborů?%n%nKdyž je ponecháte, budou po nové instalaci zase k dispozici.
 
 [Tasks]
-Name: "defaultfm"; Description: "{cm:TaskDefault}"; GroupDescription: "{cm:GroupDefault}"
-Name: "shim"; Description: "{cm:TaskShim}"; GroupDescription: "{cm:GroupAddon}"
-Name: "dialogkit"; Description: "{cm:TaskDialogkit}"; GroupDescription: "{cm:GroupAddon}"; Flags: unchecked
+Name: "defaultfm"; Description: "{cm:TaskDefault}"
+Name: "shim"; Description: "{cm:TaskShim}"
+Name: "dialogkit"; Description: "{cm:TaskDialogkit}"; Flags: unchecked
 
 [Files]
 Source: "..\dist\app\fm.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -144,6 +146,7 @@ const
 var
   FailedDefault: Boolean;
   KitPreset: Boolean;
+  TaskBoxes: array[0..2] of TNewCheckBox;
 
 function OpenProcessToken(Process: THandle; Access: Cardinal; var Token: THandle): Boolean;
   external 'OpenProcessToken@advapi32.dll stdcall';
@@ -153,6 +156,10 @@ function GetCurrentProcess: THandle;
   external 'GetCurrentProcess@kernel32.dll stdcall';
 function CloseHandle(H: THandle): Boolean;
   external 'CloseHandle@kernel32.dll stdcall';
+function CreateRoundRectRgn(X1, Y1, X2, Y2, W, H: Integer): THandle;
+  external 'CreateRoundRectRgn@gdi32.dll stdcall';
+function SetWindowRgn(Wnd: HWND; Rgn: THandle; Redraw: Boolean): Integer;
+  external 'SetWindowRgn@user32.dll stdcall';
 
 { The elevated half of a split token (TokenElevationTypeFull), which the scripts and fm.exe refuse.
   With UAC off or as the built-in Administrator there is no normal token to run with: allowed. }
@@ -263,7 +270,108 @@ begin
     SuppressibleMsgBox(CustomMessage('Elevated'), mbCriticalError, MB_OK, IDOK);
 end;
 
+{ --- The tasks page: a card per task over Inno's own list, which stays hidden and keeps the state. --- }
+
+function TaskName(I: Integer): String;
+begin
+  case I of
+    0: Result := 'defaultfm';
+    1: Result := 'shim';
+  else
+    Result := 'dialogkit';
+  end;
+end;
+
+procedure TaskBoxClick(Sender: TObject);
+var
+  Box: TNewCheckBox;
+begin
+  Box := TNewCheckBox(Sender);
+  if Box.Checked then
+    WizardSelectTasks(TaskName(Box.Tag))
+  else
+    WizardSelectTasks('!' + TaskName(Box.Tag));
+end;
+
+procedure TaskCardClick(Sender: TObject);
+var
+  Box: TNewCheckBox;
+begin
+  Box := TaskBoxes[TControl(Sender).Tag];
+  Box.Checked := not Box.Checked;
+end;
+
+{ Returns the bottom edge of the card. }
+function AddTaskCard(I, Top: Integer; const Title, Note: String): Integer;
+var
+  Card: TPanel;
+  Text: TNewStaticText;
+begin
+  Card := TPanel.Create(WizardForm);
+  Card.Parent := WizardForm.SelectTasksPage;
+  Card.SetBounds(0, Top, WizardForm.SelectTasksPage.ClientWidth, ScaleY(64));
+  Card.BevelOuter := bvNone;
+  Card.Tag := I;
+  Card.OnClick := @TaskCardClick;
+
+  TaskBoxes[I] := TNewCheckBox.Create(WizardForm);
+  TaskBoxes[I].Parent := Card;
+  TaskBoxes[I].SetBounds(ScaleX(14), ScaleY(10), Card.Width - ScaleX(28), ScaleY(20));
+  TaskBoxes[I].Font.Style := [fsBold];
+  TaskBoxes[I].Caption := Title;
+  TaskBoxes[I].Tag := I;
+  TaskBoxes[I].OnClick := @TaskBoxClick;
+
+  Text := TNewStaticText.Create(WizardForm);
+  Text.Parent := Card;
+  Text.WordWrap := True;
+  Text.SetBounds(ScaleX(31), ScaleY(33), Card.Width - ScaleX(45), ScaleY(16));
+  Text.Caption := Note;
+  WizardForm.AdjustLabelHeight(Text);
+  Text.Tag := I;
+  Text.OnClick := @TaskCardClick;
+
+  Card.Height := Text.Top + Text.Height + ScaleY(12);
+  { A high contrast theme keeps its own colours, without the cards. }
+  if not HighContrastActive then begin
+    Card.StyleElements := [];
+    Card.ParentBackground := False;
+    Text.StyleElements := [];
+    if IsDarkInstallMode then begin
+      Card.Color := $383838;
+      Text.Font.Color := $C8C8C8;
+    end else begin
+      Card.Color := clWindow;
+      Text.Font.Color := $5A5A5A;
+    end;
+    SetWindowRgn(Card.Handle, CreateRoundRectRgn(0, 0, Card.Width + 1, Card.Height + 1, ScaleX(10), ScaleY(10)), True);
+  end;
+  Result := Card.Top + Card.Height;
+end;
+
+procedure InitializeWizard;
+var
+  Y: Integer;
+begin
+  WizardForm.PageNameLabel.Font.Size := 13;
+  WizardForm.AdjustLabelHeight(WizardForm.PageNameLabel);
+  WizardForm.PageDescriptionLabel.Left := WizardForm.PageNameLabel.Left;
+  WizardForm.PageDescriptionLabel.Top := WizardForm.PageNameLabel.Top + WizardForm.PageNameLabel.Height + ScaleY(4);
+
+  { The pages start where the heading does. }
+  WizardForm.InnerNotebook.Left := WizardForm.PageNameLabel.Left;
+  WizardForm.InnerNotebook.Width := WizardForm.InnerPage.ClientWidth - 2 * WizardForm.InnerNotebook.Left;
+
+  WizardForm.SelectTasksLabel.Visible := False;
+  WizardForm.TasksList.Visible := False;
+  Y := AddTaskCard(0, 0, CustomMessage('TaskDefault'), CustomMessage('TaskDefaultNote'));
+  Y := AddTaskCard(1, Y + ScaleY(8), CustomMessage('TaskShim'), CustomMessage('TaskShimNote'));
+  AddTaskCard(2, Y + ScaleY(8), CustomMessage('TaskDialogkit'), CustomMessage('TaskDialogkitNote'));
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
+var
+  I: Integer;
 begin
   { Coming from the old scripts with dialogkit installed: keep it. }
   if (CurPageID = wpSelectTasks) and not KitPreset then begin
@@ -271,6 +379,11 @@ begin
     if HasMarker(OldDir('dialogkit'), 'fm-dialogkit') then
       WizardSelectTasks('dialogkit');
   end;
+  if CurPageID = wpSelectTasks then
+    for I := 0 to 2 do
+      TaskBoxes[I].Checked := WizardIsTaskSelected(TaskName(I));
+  if CurPageID = wpSelectTasks then
+    WizardForm.ActiveControl := WizardForm.NextButton;
   { The Ready page is off, so this page starts the install; Inno still labels it Next. }
   if CurPageID = wpSelectTasks then
     WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
