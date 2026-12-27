@@ -2251,7 +2251,7 @@ fn draw_failed(app: &mut App, e: &Error) {
     if g.trouble.first() {
         crate::prefs::log(&format!("drawing failed: {e}"));
     }
-    if g.trouble.software() {
+    if g.trouble.leaves_card() {
         drop_device(app);
     }
     unsafe {

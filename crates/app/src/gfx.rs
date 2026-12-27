@@ -130,8 +130,13 @@ impl Trouble {
     }
 
     /// The graphics card failed over and over: draw without it.
-    pub fn software(&self) -> bool {
+    fn software(&self) -> bool {
         self.fails >= 3
+    }
+
+    /// From here on ([`Trouble::software`]): what is there goes once.
+    pub fn leaves_card(&self) -> bool {
+        self.fails == 3
     }
 
     /// Each failure is logged at its first try only.
@@ -151,6 +156,7 @@ pub fn device_lost(e: &Error) -> bool {
 pub fn fake_failure(kind: &str, code: HRESULT) -> Result<()> {
     #[cfg(test)]
     if tests::FAKE.with_borrow_mut(|f| f.take_if(|k| *k == kind)).is_some() {
+        tests::FAKE.set(tests::AFTER.take());
         return Err(code.into());
     }
     static LEFT: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
@@ -519,20 +525,18 @@ impl Gfx {
                 let dc = d2d_dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
                 let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
                 crate::win::trace("d2d_dc_factory");
-                if !software {
-                    fake_failure("swap", E_INVALIDARG)?;
-                }
+                fake_failure(if software { "both" } else { "swap" }, E_INVALIDARG)?;
                 let swap = factory.CreateSwapChainForComposition(&dxgi, &desc, None)?;
                 crate::win::trace("swapchain");
                 Ok((d3d, dc, swap))
             };
             let made = match make(software) {
-                Err(e) if !software && e.code() == E_INVALIDARG => {
+                // It is the card's fault only when it goes without it.
+                Err(e) if !software && e.code() == E_INVALIDARG => make(true).inspect(|_| {
                     crate::prefs::log(&format!("no picture from the graphics card, drawing without it: {e}"));
                     NO_CARD.set(true);
                     software = true;
-                    make(true)
-                }
+                }),
                 m => m,
             };
             let (d3d, dc, swap) = made?;
@@ -1437,6 +1441,8 @@ pub mod tests {
     thread_local! {
         /// The next drawing step of this name fails in this thread, once (`fake_failure`).
         pub static FAKE: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+        /// And after it this one.
+        pub static AFTER: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
     }
 
     impl Gfx {
@@ -1564,6 +1570,27 @@ pub mod tests {
         drop((g, next));
         let _ = unsafe { DestroyWindow(h) };
         assert_eq!((seen, asked), (Ok(()), false));
+    }
+
+    /// It fails without the card too: not the card's fault, and the next try has it again.
+    #[test]
+    fn a_failure_with_and_without_the_card_does_not_leave_it() {
+        use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let (h, mut g) = (window(), Gfx::new().unwrap());
+        g.attach(h, DIM.0, DIM.1, false).unwrap();
+        if g.without_card() {
+            return; // this computer has none
+        }
+        g.drop_device();
+        FAKE.set(Some("swap"));
+        AFTER.set(Some("both"));
+        assert!(g.attach(h, DIM.0, DIM.1, false).is_err());
+        assert!(FAKE.take().is_none() && AFTER.take().is_none());
+        g.attach(h, DIM.0, DIM.1, false).unwrap();
+        let without = g.without_card();
+        drop(g);
+        let _ = unsafe { DestroyWindow(h) };
+        assert!(!without);
     }
 
     #[test]
