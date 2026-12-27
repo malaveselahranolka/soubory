@@ -1572,8 +1572,8 @@ pub fn reason(hr: HRESULT) -> String {
         32 | 33 => "používá ji jiný program".into(),
         39 | 112 => "na disku není dost místa".into(),
         53 | 67 | 1231 | 1232 => "síťové umístění není dostupné".into(),
-        // A drive that was pulled out (17: while files were being moved onto it).
-        17 | 55 | 433 | 1006 | 1167 => "zařízení už není připojené".into(),
+        // A drive that was pulled out.
+        55 | 433 | 1006 | 1167 => "zařízení už není připojené".into(),
         59 | 64 => "spojení bylo přerušeno".into(),
         80 | 183 => "položka s tímto názvem už existuje".into(),
         123 | 161 => "název obsahuje nepovolené znaky".into(),
@@ -1602,11 +1602,12 @@ fn did_not(kind: Kind) -> &'static str {
 }
 
 /// "Not found" is said of an item, but also of one on a drive that is out or on a server that is off, and
-/// when it is the target that is not there: puts down which it is. Asks the disk (a worker).
+/// when it is the target that is not there: puts down which it is. "Not to another drive" (17) is said
+/// when a drive is pulled out in a move onto it. Asks the disk (a worker).
 pub fn find_out(failed: &mut [Failed]) {
     let mut ways = fsys::Ways::default();
     for f in failed {
-        if !matches!(f.hr as u32, 0x8007_0002 | 0x8007_0003 | 0x8027_0023 | 0x8027_0024 | 0x8000_4005) {
+        if !matches!(f.hr as u32, 0x8007_0002 | 0x8007_0003 | 0x8007_0011 | 0x8027_0023 | 0x8027_0024 | 0x8000_4005) {
             continue;
         }
         let dir = f.to.as_deref().and_then(Path::parent);

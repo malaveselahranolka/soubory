@@ -213,12 +213,21 @@ fn the_bin_gives_back_exactly_that_file() {
 
 #[test]
 fn reasons_read_like_a_sentence_part() {
-    for (code, text) in [(5u32, "chybí oprávnění"), (112, "na disku není dost místa"), (19, "disk je chráněný proti zápisu"), (17, "zařízení už není připojené")] {
+    for (code, text) in [(5u32, "chybí oprávnění"), (112, "na disku není dost místa"), (19, "disk je chráněný proti zápisu")] {
         assert_eq!(reason(HRESULT::from_win32(code)), text);
     }
     let other = reason(HRESULT::from_win32(1392));
     assert!(!other.contains("os error") && !other.ends_with('.'), "{other}");
     assert_eq!([1, 3, 5].map(items), ["1 položka", "3 položky", "5 položek"]);
+}
+
+#[test]
+fn not_to_another_drive_is_said_also_of_one_that_was_pulled_out() {
+    let d = Dir::new("pulled");
+    let a = d.w("a.txt", "1");
+    let why = |to: PathBuf| reason(HRESULT(failed(a.clone(), Some(to), HRESULT::from_win32(17)).failed[0].hr));
+    assert_eq!(why(fsys::free_drive(0).join("a.txt")), "jednotka není připojená");
+    assert_eq!(why(d.p("b.txt")), reason(HRESULT::from_win32(17)));
 }
 
 /// A file no bin can hold, which takes no room on the disk.

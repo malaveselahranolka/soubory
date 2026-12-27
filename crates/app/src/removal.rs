@@ -436,7 +436,7 @@ fn eject_media(letter: char, disc: bool) -> Result<(), Refusal> {
     // does not matter then.
     let safe = v.ask(FSCTL_DISMOUNT_VOLUME, &[], &mut []).is_some();
     // Or the drive stays, empty, and the image file cannot be moved or deleted.
-    if disc && v.image().is_some_and(|p| crate::open::unmount(&p)) {
+    if disc && v.unmount() {
         return Ok(());
     }
     v.ask(IOCTL_STORAGE_MEDIA_REMOVAL, &[0], &mut []);
@@ -509,19 +509,25 @@ impl Volume {
         unsafe { DeviceIoControl(self.0, code, i, input.len() as u32, o, size_of_val(out) as u32, Some(&mut n), None) }.ok()
     }
 
-    /// The image file (`.iso`) this drive is.
-    fn image(&self) -> Option<PathBuf> {
+    /// Disconnects the image file (`.iso`) this drive is.
+    fn unmount(&self) -> bool {
+        let mut o = [0u32; 3];
+        // 2: a CD drive.
+        self.ask(IOCTL_STORAGE_GET_DEVICE_NUMBER, &[], &mut o).is_some() && o[0] == 2 && self.images().iter().any(|p| crate::open::unmount(p, o[1]))
+    }
+
+    /// The image files this drive is made of. More when its own lies on another image.
+    fn images(&self) -> Vec<PathBuf> {
         let mut b = [0u64; 1024];
         let info = b.as_mut_ptr().cast::<STORAGE_DEPENDENCY_INFO>();
         unsafe {
             (*info).Version = STORAGE_DEPENDENCY_INFO_VERSION_2;
-            GetStorageDependencyInformation(self.0, GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, size_of_val(&b) as u32, info, None).ok().ok()?;
-            if (*info).NumberEntries == 0 {
-                return None;
+            if GetStorageDependencyInformation(self.0, GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, size_of_val(&b) as u32, info, None).is_err() {
+                return Vec::new();
             }
-            let e = (*info).Anonymous.Version2Entries[0];
+            let first = (&raw const (*info).Anonymous).cast::<STORAGE_DEPENDENCY_INFO_TYPE_2>();
             let text = |s: PWSTR| if s.is_null() { None } else { s.to_string().ok() };
-            Some(PathBuf::from(text(e.HostVolumeName)? + &text(e.DependentVolumeRelativePath)?))
+            (0..(*info).NumberEntries as usize).map(|i| *first.add(i)).filter_map(|e| Some(PathBuf::from(text(e.HostVolumeName)? + &text(e.DependentVolumeRelativePath)?))).collect()
         }
     }
 
@@ -684,7 +690,7 @@ mod tests {
         std::fs::write(&iso, b).unwrap();
         let free = || std::fs::OpenOptions::new().write(true).share_mode(0).open(&iso).is_ok();
         let root = crate::open::mount(&iso).unwrap();
-        assert!(!free());
+        assert!(!free() && !crate::open::unmount(&iso, 99), "only from the drive that is asked for");
         eject_media(root.to_string_lossy().chars().next().unwrap(), true).unwrap();
         // Windows takes a moment to clear it away.
         assert!((0..50).any(|_| (free() && fsys::gone(&root)) || { std::thread::sleep(Duration::from_millis(100)); false }));
