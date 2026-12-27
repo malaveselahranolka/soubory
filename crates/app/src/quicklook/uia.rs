@@ -49,6 +49,7 @@ pub fn has(v: &Preview, p: Part, pattern: UIA_PATTERN_ID) -> bool {
 pub fn property(v: &Preview, p: Part, id: UIA_PROPERTY_ID) -> VARIANT {
     match id {
         UIA_ProviderDescriptionPropertyId => VARIANT::from("fm"),
+        UIA_ProcessIdPropertyId => VARIANT::from(std::process::id() as i32),
         UIA_IsEnabledPropertyId => VARIANT::from(true),
         UIA_NamePropertyId => VARIANT::from(v.label(p).0.as_str()),
         UIA_AcceleratorKeyPropertyId => VARIANT::from(v.shortcut(p)),
@@ -140,6 +141,7 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
         // The type and the rest come from the host.
         Ok(match id {
             UIA_ProviderDescriptionPropertyId => VARIANT::from("fm"),
+            UIA_ProcessIdPropertyId => VARIANT::from(std::process::id() as i32),
             UIA_NamePropertyId => VARIANT::from(live(self.hwnd, |ql| Ok(ql.tells()))?.as_str()),
             _ => VARIANT::default(),
         })

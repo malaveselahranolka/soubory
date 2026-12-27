@@ -819,6 +819,7 @@ impl IRawElementProviderSimple_Impl for Root_Impl {
         // The window's own name and type come from the host (its title, "okno").
         Ok(match id {
             UIA_ProviderDescriptionPropertyId => VARIANT::from("fm"),
+            UIA_ProcessIdPropertyId => VARIANT::from(std::process::id() as i32),
             _ => VARIANT::default(),
         })
     }) }
@@ -983,6 +984,8 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
         let control = |c: UIA_CONTROLTYPE_ID| VARIANT::from(c.0);
         let v = match (&k, id) {
             (_, UIA_ProviderDescriptionPropertyId) => VARIANT::from("fm"),
+            // Windows 11 24H2 says 0 for it by itself.
+            (_, UIA_ProcessIdPropertyId) => VARIANT::from(std::process::id() as i32),
             (_, UIA_IsEnabledPropertyId) => VARIANT::from(match k {
                 Kind::Button(h) => button_enabled(app, h),
                 _ => true,

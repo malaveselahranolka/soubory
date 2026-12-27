@@ -352,7 +352,7 @@ try {
   if ($text) { $env:FM_FAKE_DOC = '1'; $env:FM_FAKE_OPEN = '1'; Other @('--dev-keys', "size:1100:700,name:$($text.Name),pane,wait:500,ql,wait:500") {
     param($r)
     $Val = [System.Windows.Automation.ValuePattern]::Pattern
-    $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook')); Start-Sleep -Milliseconds 800
+    $ql = $A::FromHandle([Acc]::Window($q.Id, 'FmQuickLook')); Start-Sleep -Milliseconds 800
     function Say($v) { ($v | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)'" }) -join ', ' }
     $c = @(Kids $ql)
     "  quick look: '$($ql.Current.Name)': $(Say $c)"
@@ -389,7 +389,7 @@ try {
   if ($md) { Other @('--dev-keys', "size:1100:700,name:$($md.Name),ql,wait:500") {
     param($r)
     $Val = [System.Windows.Automation.ValuePattern]::Pattern; $Tog = [System.Windows.Automation.TogglePattern]::Pattern
-    $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook')); Start-Sleep -Milliseconds 800
+    $ql = $A::FromHandle([Acc]::Window($q.Id, 'FmQuickLook')); Start-Sleep -Milliseconds 800
     $links = @(Kids $ql | Where-Object { $_.Current.ControlType -eq $CT::Hyperlink })
     "  markdown links: " + (($links | ForEach-Object { "'$($_.Current.Name)' $($_.GetCurrentPattern($Val).Current.Value)" }) -join ', ')
     Check 'markdown links lead to the web' ($links.Count -gt 0 -and @($links | Where-Object { $_.GetCurrentPattern($Val).Current.Value -notmatch '^(https?://|mailto:)' }).Count -eq 0)
@@ -404,7 +404,7 @@ try {
   $sub = Get-ChildItem $d -Directory | Where-Object { @(Get-ChildItem $_.FullName).Count -gt 0 } | Select-Object -First 1
   if ($sub) { Other @('--dev-keys', "size:1100:700,name:$($sub.Name),ql,wait:500") {
     param($r)
-    $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook')); Start-Sleep -Milliseconds 800
+    $ql = $A::FromHandle([Acc]::Window($q.Id, 'FmQuickLook')); Start-Sleep -Milliseconds 800
     $t = (Named $ql $CT::Document 'Obsah souboru').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
     "  folder in quick look: $(($t -split '\r?\n' | Select-Object -First 3) -join ' / ')"
     Check 'a folder says its items' ($t -like "*$((Get-ChildItem $sub.FullName | Sort-Object PSIsContainer -Descending | Select-Object -First 1).Name)*")
@@ -422,7 +422,7 @@ try {
     # Until it is there: starting the player takes a moment.
     function Wait($r, $name) { for ($i = 0; $i -lt 600; $i++) { $e = Kids $r | Where-Object { $_.Current.Name -like $name } | Select-Object -First 1; if ($e) { return $e }; Start-Sleep -Milliseconds 100 }; throw "no $name" }
     function Sounds($where, $r, $key) {
-      $seek = Wait $r 'Pozice'; $c = @(Kids $r | Where-Object { $_.Current.Name -match '^(Přehrát|Pozastavit|Pozice|Ztlumit|Zapnout zvuk|Hlasitost)' })
+      $seek = Wait $r 'Pozice'; $c = @(Kids $r | Where-Object { $_.Current.Name -match '^(Přehrát|Pozastavit|Pozice|Ztlumit|Zapnout zvuk|Hlasitost)$' })
       "  ${where}: " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)' $($_.Current.AcceleratorKey)" }) -join ', ')
       $play = $c[0]; Check "$where plays" ($play.Current.Name -eq 'Pozastavit' -and $play.Current.AcceleratorKey -eq $key)
       $play.GetCurrentPattern($Inv).Invoke(); $null = Wait $r 'Přehrát'
@@ -435,12 +435,12 @@ try {
     }
     Other @('--dev-keys', 'size:1100:700,sel:0,pane,wait:500,ql') {
       param($r)
-      $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook'))
+      $ql = $A::FromHandle([Acc]::Window($q.Id, 'FmQuickLook'))
       Sounds 'quick look' $ql 'K'
       $v = (Wait $ql 'Hlasitost').GetCurrentPattern($Rng); $v.SetValue(40); for ($i = 0; $i -lt 100 -and $v.Current.Value -ne 40; $i++) { Start-Sleep -Milliseconds 100 }
       Check 'volume' ($v.Current.Maximum -eq 100 -and $v.Current.Value -eq 40)
       $ql.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Close()
-      $pane = Named $r $CT::Pane 'Náhled*'; (Wait $pane 'Přehrát').GetCurrentPattern($Inv).Invoke(); Sounds 'pane' $pane ''
+      $pane = Wait $r 'Náhled*'; (Wait $pane 'Přehrát').GetCurrentPattern($Inv).Invoke(); Sounds 'pane' $pane ''
       [System.Windows.Automation.Automation]::AddAutomationEventHandler([System.Windows.Automation.AutomationElement]::NotificationEvent, $r, [System.Windows.Automation.TreeScope]::Subtree, [Delegate]::CreateDelegate([System.Windows.Automation.AutomationEventHandler], [Ev].GetMethod('OnSaid')))
       (Kids (Named $r $CT::List (Split-Path $d -Leaf)) | Where-Object { $_.Current.Name -eq 'b.mp4' }).GetCurrentPattern($Sel).Select()
       (Wait (Wait $r 'Náhled: b*') 'Přehrát').GetCurrentPattern($Inv).Invoke()
@@ -520,7 +520,7 @@ try {
       "  said: $([Ev]::Said -join ' | ')"
       Check 'the end is announced once' (@([Ev]::Said | Where-Object { $_ -like 'Jen tady*' }).Count -eq 1)
       $copy.GetCurrentPattern($Inv).Invoke()
-      $ask = $A::FromHandle([Acc]::Window($r.Current.ProcessId, '#32770')); Start-Sleep -Milliseconds 500
+      $ask = $A::FromHandle([Acc]::Window($q.Id, '#32770')); Start-Sleep -Milliseconds 500
       $all16 = @($ask.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition))
       "  question: " + (($all16 | ForEach-Object { "'$($_.Current.Name)'" }) -join ', ')
       Check 'it asks first' ([bool]($all16 | Where-Object { $_.Current.Name -like 'Kopírovat doprava 2 chybějící položky (*' }) -and -not (Test-Path "$base\vpravo\a.txt"))
@@ -564,7 +564,7 @@ try {
     $b = New-Object System.Drawing.Bitmap 400, 300; $b.Save("$d\a.png"); $b.Dispose(); $first = (Get-FileHash "$d\a.png").Hash
     Other @('--dev-keys', 'size:1100:700,sel:0,ql,wait:800') {
       param($r)
-      $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook'))
+      $ql = $A::FromHandle([Acc]::Window($q.Id, 'FmQuickLook'))
       $right = Wait $ql 'Otočit doprava'; $c = @(Kids $ql)
       "  picture: " + (($c | ForEach-Object { "$($_.Current.ControlType.ProgrammaticName.Substring(12)) '$($_.Current.Name)' $($_.Current.AcceleratorKey)" }) -join ', ')
       Check 'buttons of a picture' ((($c | ForEach-Object { "$($_.Current.Name) $($_.Current.AcceleratorKey)" }) -join ',') -eq 'Otočit doleva Shift+R,Otočit doprava R,Oříznout C,Otevřít Enter')
@@ -587,7 +587,7 @@ try {
     # The mouse has no way through UI Automation: the frame is moved by the keys of the dev run.
     Other @('--dev-keys', 'size:1100:700,sel:0,ql,wait:1500,ql:c,ql:ctrl+shift+left,wait:60000') {
       param($r)
-      $ql = $A::FromHandle([Acc]::Window($r.Current.ProcessId, 'FmQuickLook')); $save = Wait $ql 'Uložit výřez'
+      $ql = $A::FromHandle([Acc]::Window($q.Id, 'FmQuickLook')); $save = Wait $ql 'Uložit výřez'
       for ($i = 0; $i -lt 300 -and -not $save.Current.IsEnabled; $i++) { Start-Sleep -Milliseconds 100 }
       $value = (Wait $ql 'Výřez').GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
       $save.GetCurrentPattern($Inv).Invoke()
