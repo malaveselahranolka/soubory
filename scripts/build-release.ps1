@@ -16,6 +16,9 @@ $target = Get-TargetDir
 Push-Location $root
 # cargo writes progress to stderr; with 'Stop' Windows PowerShell would treat that as a failure.
 $ErrorActionPreference = 'Continue'
+# The C runtime goes into the binaries: a clean Windows has no VCRUNTIME140.dll and nothing here installs it.
+$flags = $env:RUSTFLAGS
+$env:RUSTFLAGS = "$flags -C target-feature=+crt-static".Trim()
 try {
     cargo build --release -p fm-dialogkit -p fm-dialog-hook -p fm-dialog-shim
     if ($LASTEXITCODE) { throw 'x64 build failed' }
@@ -27,7 +30,7 @@ try {
         cargo build --release -p fm-app
         if ($LASTEXITCODE) { throw 'app build failed' }
     }
-} finally { Pop-Location; $ErrorActionPreference = 'Stop' }
+} finally { Pop-Location; $env:RUSTFLAGS = $flags; $ErrorActionPreference = 'Stop' }
 
 $dk = Join-Path $root 'dist\dialogkit'
 New-Item -ItemType Directory -Force $dk | Out-Null
@@ -44,4 +47,7 @@ if (Test-Path "$target\release\fm.exe") {
     New-Item -ItemType Directory -Force $app | Out-Null
     Copy-Item "$target\release\fm.exe", "$root\THIRD-PARTY-NOTICES.txt" $app -Force
 }
+$needs = Get-ChildItem -Recurse (Join-Path $root 'dist') -Include *.exe, *.dll |
+    Where-Object { [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($_.FullName)) -match 'VCRUNTIME\d+\.dll' }
+if ($needs) { throw "Would not start on a clean Windows (VCRUNTIME): $($needs.Name -join ', ')" }
 Get-ChildItem -Recurse (Join-Path $root 'dist') -File | ForEach-Object { '{0,10:N0}  {1}' -f $_.Length, $_.FullName.Substring($root.Length + 1) }

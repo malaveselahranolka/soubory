@@ -7,6 +7,6 @@ Testovací verze Souborů pro 64bitová Windows 10 a 11.
 - Zkušební doplňky (okno Souborů místo dialogu Otevřít v Claudovi a Chrome, tlačítko „Nový“) instalují skryté skripty Windows PowerShellu, jen ve vašem účtu. Některé antiviry nebo firemní zásady je mohou zablokovat; Soubory se pak nainstalují bez nich. Okno Otevřít vrátíte Windows tak, že instalátor spustíte znovu a volbu zrušíte.
 - Je to testovací verze. Chyby prosím hlaste v [Issues](https://github.com/malaveselahranolka/soubory/issues).
 
-**Zpět na Průzkumník souborů:** odinstalujte Soubory v Nastavení › Aplikace › Nainstalované aplikace, nebo spusťte instalátor znovu a volbu „Otevírat složky … v Souborech“ zrušte.
+**Zpět na Průzkumník souborů:** odinstalujte Soubory v Nastavení › Aplikace › Nainstalované aplikace, nebo spusťte instalátor znovu a volbu „Používat Soubory místo Průzkumníka“ zrušte.
 
 SHA-256 instalátoru: `{SHA256}`

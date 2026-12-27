@@ -78,6 +78,8 @@ WelcomeLabel1=Vítejte v instalaci Souborů
 WelcomeLabel2=Soubory jsou správce souborů ve stylu Finderu: vyhledávání v názvech souborů na všech discích, rychlý náhled mezerníkem, karty a barevné štítky.%n%nInstalují se jen pro váš účet a nepotřebují práva správce. Jde o testovací verzi {#AppVersion}.
 WizardSelectTasks=Co mají Soubory umět
 SelectTasksDesc=Zaškrtněte, co chcete používat. Později to změníte tak, že instalátor spustíte znovu.
+PreparingDesc=Soubory se připravují k instalaci.
+InstallingLabel=Počkejte, než se Soubory nainstalují.
 FinishedHeadingLabel=Soubory jsou nainstalované
 
 [CustomMessages]
@@ -86,7 +88,7 @@ TaskDefaultNote=Složky, disky a Win+E se budou otevírat v Souborech.
 TaskShim=Vybírat soubory pro Clauda a Chrome v Souborech
 TaskShimNote=Když v nich přikládáte nebo nahráváte soubor, otevře se okno Souborů místo okna Windows. Zkušební funkce.
 TaskDialogkit=Propojit Soubory s ostatními aplikacemi
-TaskDialogkitNote=„Zobrazit ve složce“ otevře Soubory a v oknech Otevřít a Uložit přibude tlačítko „Nový“. Zkušební funkce.
+TaskDialogkitNote=V oknech Otevřít a Uložit přibude tlačítko „Nový“. Když používáte Soubory místo Průzkumníka, otevře se v nich i „Zobrazit ve složce“. Zkušební funkce.
 OpenNow=Otevřít Soubory
 Elevated=Instalátor běží s právy správce. Soubory se instalují jen pro váš účet a jako správce běžet nesmějí.%n%nZavřete ho a spusťte znovu obyčejně: dvojklikem, bez „Spustit jako správce“.
 Busy=Soubory ještě dokončují kopírování nebo přesun, nebo mají otevřený dialog. Dokončete nebo zrušte operaci, případně Soubory zavřete, a spusťte instalátor znovu.
@@ -322,16 +324,17 @@ begin
   TaskBoxes[I].Tag := I;
   TaskBoxes[I].OnClick := @TaskBoxClick;
 
+  { On the page, not in the card: there the arrow keys would move the focus from the box to it. }
   Text := TNewStaticText.Create(WizardForm);
-  Text.Parent := Card;
+  Text.Parent := WizardForm.SelectTasksPage;
   Text.WordWrap := True;
-  Text.SetBounds(ScaleX(31), ScaleY(33), Card.Width - ScaleX(45), ScaleY(16));
+  Text.SetBounds(ScaleX(31), Top + ScaleY(33), Card.Width - ScaleX(45), ScaleY(16));
   Text.Caption := Note;
   WizardForm.AdjustLabelHeight(Text);
   Text.Tag := I;
   Text.OnClick := @TaskCardClick;
 
-  Card.Height := Text.Top + Text.Height + ScaleY(12);
+  Card.Height := Text.Top + Text.Height + ScaleY(12) - Top;
   { A high contrast theme keeps its own colours, without the cards. }
   if not HighContrastActive then begin
     Card.StyleElements := [];
@@ -344,6 +347,7 @@ begin
       Card.Color := clWindow;
       Text.Font.Color := $5A5A5A;
     end;
+    Text.Color := Card.Color;
     SetWindowRgn(Card.Handle, CreateRoundRectRgn(0, 0, Card.Width + 1, Card.Height + 1, ScaleX(10), ScaleY(10)), True);
   end;
   Result := Card.Top + Card.Height;
