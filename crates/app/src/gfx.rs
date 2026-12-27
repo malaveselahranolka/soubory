@@ -134,11 +134,6 @@ impl Trouble {
         self.fails >= 3
     }
 
-    /// From here on ([`Trouble::software`]): what is there goes once.
-    pub fn leaves_card(&self) -> bool {
-        self.fails == 3
-    }
-
     /// Each failure is logged at its first try only.
     pub fn first(&self) -> bool {
         self.fails == 1
@@ -151,6 +146,7 @@ pub fn device_lost(e: &Error) -> bool {
 }
 
 /// Debug builds: `FM_FAKE_DRAW=attach:3` (or `lost`, `error`, `glass`) makes the first three tries fail,
+/// `swap` the first three swap chains of the graphics card (`both` those of software drawing),
 /// `card`, `commit`, `thread` and `late` the first three waits: for the graphics card, for DWM, and in
 /// the glass look for the compositor's thread and for DWM.
 pub fn fake_failure(kind: &str, code: HRESULT) -> Result<()> {
@@ -193,8 +189,8 @@ const AWAKE: Duration = Duration::from_secs(3);
 thread_local! {
     /// When the last frame was drawn, in whichever window.
     static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-    /// The graphics card takes no swap chain for a window: the shared one of a virtual machine or of
-    /// Windows Sandbox. No later window asks it again, for that alone takes it a second or two.
+    /// The graphics card takes no swap chain for a window: the shared one of Windows Sandbox. It is not
+    /// asked again ([`Gfx::attach`]), for that alone takes it a second or two. Quick Look draws on it still.
     static NO_CARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -531,12 +527,14 @@ impl Gfx {
                 Ok((d3d, dc, swap))
             };
             let made = match make(software) {
-                // It is the card's fault only when it goes without it.
-                Err(e) if !software && e.code() == E_INVALIDARG => make(true).inspect(|_| {
+                Err(e) if !software && e.code() == E_INVALIDARG => {
                     crate::prefs::log(&format!("no picture from the graphics card, drawing without it: {e}"));
-                    NO_CARD.set(true);
-                    software = true;
-                }),
+                    // Only when software drawing works was it the card's fault.
+                    make(true).inspect(|_| {
+                        NO_CARD.set(true);
+                        software = true;
+                    })
+                }
                 m => m,
             };
             let (d3d, dc, swap) = made?;
@@ -1578,9 +1576,7 @@ pub mod tests {
         use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
         let (h, mut g) = (window(), Gfx::new().unwrap());
         g.attach(h, DIM.0, DIM.1, false).unwrap();
-        if g.without_card() {
-            return; // this computer has none
-        }
+        let none = g.without_card(); // this computer has none
         g.drop_device();
         FAKE.set(Some("swap"));
         AFTER.set(Some("both"));
@@ -1590,7 +1586,7 @@ pub mod tests {
         let without = g.without_card();
         drop(g);
         let _ = unsafe { DestroyWindow(h) };
-        assert!(!without);
+        assert_eq!(without, none);
     }
 
     #[test]
