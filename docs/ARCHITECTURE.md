@@ -313,7 +313,7 @@ Kept in `%LOCALAPPDATA%\fm\`: `prefs.txt`, `views.txt` (view, sort, groups and c
 | `FM_FAKE_TEXT=150` | Windows' text size in per cent |
 | `FM_FAKE_DRAW=attach:3`, `swap`, `lost`, `error`, `glass` | the first tries at drawing fail |
 | `FM_FAKE_CRASH_MENU=<dll>` | a shell menu extension that crashes |
-| `FM_FAKE_CRASH_COMMAND=<dll>` | a shell menu extension whose command crashes, or the opening of several files at once |
+| `FM_FAKE_CRASH_COMMAND=<dll>` | a shell menu extension whose command crashes, or the opening of several files at once; also one of Quick access |
 | `FM_FAKE_SERVER=<ms>` | a `\\server` answers only after this long; none is really asked |
 | `FM_FAKE_SLOW_PLACE=<ms>` | the first listing of a shell place (ZIP, phone) takes this long |
 | `FM_FAKE_SILENT=<part of a name>` | the preview handler of such files never answers |

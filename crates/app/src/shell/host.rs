@@ -434,6 +434,17 @@ pub(crate) fn run(f: impl FnOnce(HWND) + Send + 'static) {
     }));
 }
 
+/// The same for work in the background. It may hang in an extension, and does not keep fm from ending.
+pub(crate) fn behind(f: impl FnOnce() + Send + 'static) {
+    if let Some(host) = current() {
+        host.post(Box::new(|| {
+            #[cfg(debug_assertions)]
+            fake_crash("FM_FAKE_CRASH_COMMAND");
+            f()
+        }));
+    }
+}
+
 impl Filled {
     pub fn verb(&self, id: u32) -> &str {
         self.verbs.iter().find(|v| v.0 == id).map_or("", |v| &v.1)

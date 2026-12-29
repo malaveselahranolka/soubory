@@ -14,7 +14,7 @@ use std::{
 use windows::{
     Win32::{
         Storage::FileSystem::QueryDosDeviceW,
-        System::{Com::CoTaskMemFree, Ole::OleInitialize},
+        System::Com::CoTaskMemFree,
         UI::{
             Shell::{
                 BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IEnumShellItems, IShellItem, IShellItem2, PropertiesSystem::PSGetPropertyKeyFromName,
@@ -279,18 +279,11 @@ fn parse(text: &str) -> Vec<Given> {
 /// What Windows needs longer for is given up.
 const LIMIT: Duration = Duration::from_secs(30);
 
-/// Runs `f` on a thread of its own, None when it does not end: a menu brings in the extensions of other
-/// programs, which may hang or crash (guard.rs).
+/// Runs `f` where the shell's menus are (shell/host.rs), None when it does not end: a menu brings in the
+/// extensions of other programs, which may hang or crash.
 fn apart<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = unsafe { OleInitialize(None) };
-        crate::guard::expendable();
-        let r = f();
-        crate::guard::pin_modules();
-        // Not OleUninitialize: an extension's own thread may still use the apartment.
-        let _ = tx.send(r);
-    });
+    crate::shell::behind(move || drop(tx.send(f())));
     rx.recv_timeout(LIMIT).ok()
 }
 

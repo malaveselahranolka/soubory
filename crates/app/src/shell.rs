@@ -345,6 +345,11 @@ pub(crate) fn on_menu_thread(f: impl FnOnce(HWND) + Send + 'static) {
     host::run(f);
 }
 
+/// The same for work in the background.
+pub(crate) fn behind(f: impl FnOnce() + Send + 'static) {
+    host::behind(f);
+}
+
 // ---- public commands ---------------------------------------------------------------------------------------
 
 /// Says so when a program would get another item for one of these (`ops::mistaken`).
