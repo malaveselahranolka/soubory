@@ -5,13 +5,16 @@
 use crate::shell::ops::key;
 use std::{
     collections::HashSet,
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
 };
 use windows::{
     Win32::{
-        System::Com::CoTaskMemFree,
+        Storage::FileSystem::QueryDosDeviceW,
+        System::{Com::CoTaskMemFree, Ole::OleInitialize},
         UI::{
             Shell::{
                 BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IEnumShellItems, IShellItem, IShellItem2, PropertiesSystem::PSGetPropertyKeyFromName,
@@ -27,38 +30,63 @@ use windows::{
 #[derive(Clone, Debug, PartialEq)]
 struct Given {
     path: PathBuf,
-    /// fm pinned it, and nobody has unpinned it since. In doubt it is the user's: that stays.
-    ours: bool,
+    mark: Mark,
+    /// Names it had until now: Windows may still have what fm pinned under them.
+    was: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mark {
+    /// fm pinned it, and nobody has unpinned it since.
+    Ours,
+    /// The user's to pin and unpin. So is one in doubt: it stays.
+    Theirs,
+    /// It could not be pinned. Tried again when fm starts anew.
+    Tried,
 }
 
 /// Windows' list, or a test's own.
 trait List {
     /// What is pinned or may be; None when Windows does not say.
     fn pinned(&self) -> Option<Vec<PathBuf>>;
-    /// Windows' own "Připnout": it takes the pin away from what is pinned already.
-    fn toggle(&self, p: &Path);
-    fn unpin(&self, p: &Path);
+    /// Windows' own "Připnout": it takes the pin away from what is pinned already. None when it did not end.
+    fn toggle(&self, p: &Path) -> Option<()>;
+    fn unpin(&self, p: &Path) -> Option<()>;
+    /// The folder by its drive or share: `S:` may be a folder of `C:`, `Z:` a share.
+    fn real(&self, p: &Path) -> String;
 }
 
-/// Where favourites were and are now, after one operation: two may have changed names with each other.
-type Moves = Vec<(PathBuf, PathBuf)>;
+/// Where favourites were and are now, after one operation (two may have changed names with each other),
+/// and whether that is a folder they were merged into.
+type Moves = Vec<(PathBuf, PathBuf, bool)>;
 
 /// What the next round is to do.
-#[derive(Default)]
 struct Next {
     favorites: Option<Vec<PathBuf>>,
+    /// The way to these favourites.
     moved: Vec<Moves>,
+    /// The way to the next ones.
+    ahead: Vec<Moves>,
     /// A thread is at it.
     busy: bool,
 }
 
-static NEXT: Mutex<Next> = Mutex::new(Next { favorites: None, moved: Vec::new(), busy: false });
+static NEXT: Mutex<Next> = Mutex::new(Next { favorites: None, moved: Vec::new(), ahead: Vec::new(), busy: false });
 
 /// Favourites are somewhere else now; [`refresh`] follows.
 pub fn moved(moves: Moves) {
     if crate::win::is_resident() && !moves.is_empty() {
-        NEXT.lock().unwrap().moved.push(moves);
+        NEXT.lock().unwrap().ahead.push(moves);
     }
+}
+
+fn file() -> PathBuf {
+    crate::prefs::data_dir().join("quick.txt")
+}
+
+/// For a user who starts anew: what is pinned is theirs.
+pub fn forget() {
+    let _ = std::fs::remove_file(file());
 }
 
 /// Brings Quick access in line with the favourites, off the UI thread.
@@ -68,118 +96,204 @@ pub fn refresh(favorites: Vec<PathBuf>) {
     }
     let mut n = NEXT.lock().unwrap();
     n.favorites = Some(favorites);
+    let mut ahead = std::mem::take(&mut n.ahead);
+    n.moved.append(&mut ahead);
     if std::mem::replace(&mut n.busy, true) {
         return;
     }
     std::thread::spawn(|| {
+        let mut first = !std::mem::replace(&mut *STARTED.lock().unwrap(), true);
         loop {
             let mut n = NEXT.lock().unwrap();
-            let Some(favorites) = n.favorites.take() else {
+            let Some(job) = n.take() else {
                 n.busy = false;
                 return;
             };
-            let moved = std::mem::take(&mut n.moved);
             drop(n);
-            crate::bg::in_com(|| round(&favorites, &moved));
+            let _ = std::panic::catch_unwind(|| round(job, first));
+            first = false;
         }
     });
 }
 
-fn round(favorites: &[PathBuf], moved: &[Moves]) {
-    let file = crate::prefs::data_dir().join("quick.txt");
-    let mut given = parse(&std::fs::read_to_string(&file).unwrap_or_default());
+static STARTED: Mutex<bool> = Mutex::new(false);
+
+impl Next {
+    fn take(&mut self) -> Option<(Vec<PathBuf>, Vec<Moves>)> {
+        Some((self.favorites.take()?, std::mem::take(&mut self.moved)))
+    }
+}
+
+fn round((mut favorites, mut moved): (Vec<PathBuf>, Vec<Moves>), first: bool) {
+    let file = file();
+    // Settings that could not be read say nothing about the favourites.
+    let Some(mut given) = crate::prefs::known().then(|| load(&file)).flatten() else { return };
+    let save = |g: &[Given]| crate::prefs::write(&file, text(g));
+    if first {
+        given.retain(|g| g.mark != Mark::Tried);
+    }
     // Windows follows a moved folder by itself, a moment later, and keeps its place in the list.
-    if !moved.is_empty() {
+    while !moved.is_empty() {
+        moved.iter().for_each(|m| lead(&mut given, m));
+        save(&given);
         std::thread::sleep(Duration::from_secs(3));
+        moved.clear();
+        if let Some(newer) = NEXT.lock().unwrap().take() {
+            (favorites, moved) = newer;
+        }
     }
     let there = |p: &Path| {
         let p = p.to_path_buf();
-        !crate::fsys::hung(&p) && crate::bg::within(Duration::from_secs(10), move || p.is_dir()) == Some(true)
+        !crate::fsys::hung(&p) && crate::bg::within(Duration::from_secs(5), move || p.is_dir()) == Some(true)
     };
-    sync(&Windows, favorites, moved, there, &mut given, |g| crate::prefs::write(&file, text(g)));
+    if sync(&Windows, &favorites, there, &mut given, save).is_none() {
+        crate::prefs::log("quick access: Windows did not answer");
+    }
 }
 
-/// `there`: whether a folder can be reached now; one that cannot waits for a later round.
-fn sync(list: &impl List, favorites: &[PathBuf], moved: &[Moves], there: impl Fn(&Path) -> bool, given: &mut Vec<Given>, save: impl Fn(&[Given])) {
+/// None when the file cannot be read now. Then nothing is known of whose the pins are.
+fn load(file: &Path) -> Option<Vec<Given>> {
+    if let Some(t) = crate::prefs::waiting(file) {
+        return Some(parse(&t));
+    }
+    for _ in 0..5 {
+        match std::fs::read_to_string(file) {
+            Ok(t) => return Some(parse(&t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+            // A backup or an antivirus has it open: gone in a moment.
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    None
+}
+
+/// What was handed over goes along with the favourites.
+fn lead(given: &mut Vec<Given>, moves: &Moves) {
+    let mut led: Vec<Given> = Vec::new();
+    for mut g in given.drain(..) {
+        if let Some((from, to, merged)) = moves.iter().find(|m| key(&m.0) == key(&g.path)) {
+            if g.mark == Mark::Ours {
+                g.was.push(from.clone());
+                // The folder that was there may be pinned by the user.
+                if *merged {
+                    g.mark = Mark::Theirs;
+                }
+            }
+            g.path = to.clone();
+        }
+        match led.iter_mut().find(|l| key(&l.path) == key(&g.path)) {
+            Some(l) => {
+                l.was.append(&mut g.was);
+                if l.mark != g.mark {
+                    l.mark = Mark::Theirs;
+                }
+            }
+            None => led.push(g),
+        }
+    }
+    *given = led;
+}
+
+/// `there`: whether a folder can be reached now; one that cannot waits for a later round. None when
+/// Windows stopped answering.
+fn sync(list: &impl List, favorites: &[PathBuf], there: impl Fn(&Path) -> bool, given: &mut Vec<Given>, save: impl Fn(&[Given])) -> Option<()> {
     let wanted: HashSet<String> = favorites.iter().map(|f| key(f)).collect();
-    // Under these names Windows may still have what fm pinned.
-    let mut old = vec![Vec::new(); given.len()];
-    for moves in moved {
-        for (g, old) in given.iter_mut().zip(&mut old) {
-            if let Some((from, to)) = moves.iter().find(|m| key(&m.0) == key(&g.path)) {
-                old.push(from.clone());
-                g.path = to.clone();
+    let new: Vec<&PathBuf> = favorites.iter().filter(|f| f.to_str().is_some() && !given.iter().any(|g| key(&g.path) == key(f))).collect();
+    if new.is_empty() && given.iter().all(|g| g.mark != Mark::Ours && g.was.is_empty() && wanted.contains(&key(&g.path))) {
+        return Some(());
+    }
+    let before = given.clone();
+    let now = list.pinned()?;
+    for g in given.iter_mut() {
+        for from in std::mem::take(&mut g.was).iter().filter(|p| has(&now, p) && !wanted.contains(&key(p))) {
+            list.unpin(from)?;
+            if g.mark == Mark::Ours && !has(&now, &g.path) && wanted.contains(&key(&g.path)) && there(&g.path) {
+                pin(list, &g.path, &list.pinned()?)?;
             }
         }
     }
-    let new: Vec<&PathBuf> = favorites.iter().filter(|f| f.to_str().is_some() && !given.iter().any(|g| key(&g.path) == key(f)) && there(f)).collect();
-    if new.is_empty() && moved.is_empty() && given.iter().all(|g| wanted.contains(&key(&g.path))) {
-        return;
+    for g in given.iter().filter(|g| g.mark == Mark::Ours && !wanted.contains(&key(&g.path)) && has(&now, &g.path)) {
+        list.unpin(&g.path)?;
     }
-    let Some(mut now) = list.pinned() else { return };
-    for (g, old) in given.iter().zip(old).filter(|(g, _)| g.ours && !has(&now, &g.path)) {
-        for from in old.iter().filter(|p| has(&now, p) && !wanted.contains(&key(p))) {
-            list.unpin(from);
-            if wanted.contains(&key(&g.path)) && there(&g.path) {
-                pin(list, &g.path);
-            }
-        }
-    }
-    for g in given.iter().filter(|g| g.ours && !wanted.contains(&key(&g.path)) && has(&now, &g.path)) {
-        list.unpin(&g.path);
-    }
-    match list.pinned() {
-        Some(n) => now = n,
-        None => return,
-    }
+    let now = list.pinned()?;
     // One that would not go is tried again another time.
-    given.retain(|g| wanted.contains(&key(&g.path)) || g.ours && has(&now, &g.path));
-    given.iter_mut().for_each(|g| g.ours &= has(&now, &g.path));
-    save(given);
-    for f in new {
-        // The same folder may be among the favourites twice.
-        if given.iter().any(|g| key(&g.path) == key(f)) {
-            continue;
+    given.retain(|g| wanted.contains(&key(&g.path)) || g.mark == Mark::Ours && has(&now, &g.path));
+    for g in given.iter_mut().filter(|g| g.mark == Mark::Ours && !has(&now, &g.path)) {
+        // Unpinned by the user; one that is gone from the disk may just be on its way elsewhere.
+        if there(&g.path) {
+            g.mark = Mark::Theirs;
         }
-        let Some(ours) = pin(list, f) else { return };
-        given.push(Given { path: f.clone(), ours });
+    }
+    if *given != before {
         save(given);
     }
+    for f in new {
+        // The same folder may be among the favourites twice.
+        if given.iter().any(|g| key(&g.path) == key(f)) || !there(f) {
+            continue;
+        }
+        let now = list.pinned()?;
+        let pinned = now.iter().any(|p| list.real(p) == list.real(f));
+        // Said before it is done: whatever ends fm meanwhile does not end it again at every start.
+        given.push(Given { path: f.clone(), mark: if pinned { Mark::Theirs } else { Mark::Ours }, was: Vec::new() });
+        save(given);
+        if !pinned {
+            given.last_mut()?.mark = pin(list, f, &now)?;
+            save(given);
+        }
+    }
+    Some(())
 }
 
 fn has(v: &[PathBuf], p: &Path) -> bool {
     v.iter().any(|q| key(q) == key(p))
 }
 
-/// Pins `p` unless it is pinned. Whether that is fm's doing and changed nothing else; None when Windows
-/// does not say what is pinned.
-fn pin(list: &impl List, p: &Path) -> Option<bool> {
-    let before = list.pinned()?;
-    if has(&before, p) {
-        return Some(false);
-    }
+/// Pins `p`, which is not among those pinned `before`, and says whose the pin is. None when Windows
+/// stopped answering.
+fn pin(list: &impl List, p: &Path, before: &[PathBuf]) -> Option<Mark> {
     // What is pinned under a name that fm does not recognize loses its pin at the first call and gets it
     // back at the second.
     for _ in 0..2 {
-        list.toggle(p);
+        list.toggle(p)?;
         for _ in 0..5 {
             let after = list.pinned()?;
             if has(&after, p) {
-                return Some(before.iter().all(|b| has(&after, b)));
+                return Some(if before.iter().all(|b| has(&after, b)) { Mark::Ours } else { Mark::Theirs });
             }
             std::thread::sleep(Duration::from_millis(if cfg!(test) { 0 } else { 200 }));
         }
     }
     crate::prefs::log("quick access: a favourite cannot be pinned");
-    Some(false)
+    Some(Mark::Tried)
 }
 
+const MARKS: [(char, Mark); 3] = [('+', Mark::Ours), ('=', Mark::Theirs), ('?', Mark::Tried)];
+
 fn text(given: &[Given]) -> String {
-    given.iter().map(|g| format!("{}{}\n", if g.ours { '+' } else { '=' }, g.path.display())).collect()
+    given.iter().flat_map(|g| MARKS.iter().filter(|m| m.1 == g.mark).map(|m| format!("{}{}\n", m.0, g.path.display()))).collect()
 }
 
 fn parse(text: &str) -> Vec<Given> {
-    text.lines().filter_map(|l| Some(Given { ours: l.starts_with('+'), path: l.strip_prefix(['+', '='])?.into() })).collect()
+    text.lines().filter_map(|l| MARKS.iter().find_map(|m| Some(Given { path: l.strip_prefix(m.0)?.into(), mark: m.1, was: Vec::new() }))).collect()
+}
+
+/// What Windows needs longer for is given up.
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// Runs `f` on a thread of its own, None when it does not end: a menu brings in the extensions of other
+/// programs, which may hang or crash (guard.rs).
+fn apart<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = unsafe { OleInitialize(None) };
+        crate::guard::expendable();
+        let r = f();
+        crate::guard::pin_modules();
+        // Not OleUninitialize: an extension's own thread may still use the apartment.
+        let _ = tx.send(r);
+    });
+    rx.recv_timeout(LIMIT).ok()
 }
 
 struct Windows;
@@ -202,9 +316,9 @@ impl Windows {
                     continue;
                 }
                 let name = i.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)?;
-                let path = name.to_string();
+                let path = OsString::from_wide(name.as_wide());
                 CoTaskMemFree(Some(name.0 as *const _));
-                v.push((path?.into(), i));
+                v.push((path.into(), i));
             }
         }
     }
@@ -224,20 +338,33 @@ impl Windows {
 
 impl List for Windows {
     fn pinned(&self) -> Option<Vec<PathBuf>> {
-        let v = Windows::items().inspect_err(|e| crate::prefs::log(&format!("quick access: {}", e.message()))).ok()?;
-        Some(v.into_iter().map(|i| i.0).collect())
+        crate::bg::within(LIMIT, || Windows::items().map(|v| v.into_iter().map(|i| i.0).collect::<Vec<_>>()))?.inspect_err(|e| crate::prefs::log(&format!("quick access: {}", e.message()))).ok()
     }
 
     // What came of it the list says, not the answer: an error may have changed it.
-    fn toggle(&self, p: &Path) {
-        let _ = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(p), None) }.and_then(|i| Windows::run(&i, s!("pintohome")));
+    fn toggle(&self, p: &Path) -> Option<()> {
+        let p = HSTRING::from(p);
+        apart(move || drop(unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&p, None) }.and_then(|i| Windows::run(&i, s!("pintohome")))))
     }
 
     /// Through the item in the list: its folder may be gone.
-    fn unpin(&self, p: &Path) {
-        if let Some(i) = Windows::items().unwrap_or_default().into_iter().find(|i| key(&i.0) == key(p)) {
-            let _ = i.1.cast().and_then(|i| Windows::run(&i, s!("unpinfromhome")));
-        }
+    fn unpin(&self, p: &Path) -> Option<()> {
+        let p = key(p);
+        apart(move || {
+            if let Some(i) = Windows::items().unwrap_or_default().into_iter().find(|i| key(&i.0) == p) {
+                let _ = i.1.cast().and_then(|i| Windows::run(&i, s!("unpinfromhome")));
+            }
+        })
+    }
+
+    fn real(&self, p: &Path) -> String {
+        let p = key(p);
+        let Some((drive, rest)) = p.split_at_checked(2).filter(|s| s.0.ends_with(':')) else { return p };
+        let mut buf = [0u16; 1024];
+        let n = unsafe { QueryDosDeviceW(&HSTRING::from(drive), Some(&mut buf)) };
+        let of = String::from_utf16_lossy(&buf[..buf[..n as usize].iter().position(|&c| c == 0).unwrap_or(0)]);
+        let to = of.strip_prefix(r"\??\").map(str::to_string).or_else(|| crate::placebar::share(Path::new(drive)));
+        to.map_or(p.clone(), |t| key(Path::new(&t)) + rest)
     }
 }
 
@@ -250,31 +377,37 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         pins: RefCell<Vec<PathBuf>>,
-        /// One folder under two names.
-        alias: Option<(PathBuf, PathBuf)>,
         /// Shown under no name that fm knows.
         unseen: Option<PathBuf>,
+        /// Nothing comes of pinning it.
+        dead: Option<PathBuf>,
+        gone: Vec<PathBuf>,
         silent: bool,
+        stuck: bool,
     }
 
     impl List for Fake {
         fn pinned(&self) -> Option<Vec<PathBuf>> {
             (!self.silent).then(|| self.pins.borrow().iter().filter(|p| Some(*p) != self.unseen.as_ref()).cloned().collect())
         }
-        fn toggle(&self, p: &Path) {
+        fn toggle(&self, p: &Path) -> Option<()> {
             let mut v = self.pins.borrow_mut();
-            if let Some((_, other)) = self.alias.as_ref().filter(|a| a.0 == p)
-                && let Some(i) = v.iter().position(|q| q == other)
-            {
-                v[i] = p.into();
+            if self.stuck {
+                return None;
+            } else if self.dead.as_deref() == Some(p) {
             } else if has(&v, p) {
                 v.retain(|q| key(q) != key(p));
             } else {
                 v.push(p.into());
             }
+            Some(())
         }
-        fn unpin(&self, p: &Path) {
+        fn unpin(&self, p: &Path) -> Option<()> {
             self.pins.borrow_mut().retain(|q| key(q) != key(p));
+            Some(())
+        }
+        fn real(&self, p: &Path) -> String {
+            key(p).replace("s:", r"c:\d")
         }
     }
 
@@ -289,10 +422,14 @@ mod tests {
         fn new(pins: &[&str]) -> Run {
             Run(Fake { pins: paths(pins).into(), ..Default::default() }, String::new())
         }
-        fn moved(&mut self, favorites: &[&str], moved: &[&[(&str, &str)]]) -> Vec<PathBuf> {
+        fn moved(&mut self, favorites: &[&str], moved: &[&[(&str, &str, bool)]]) -> Vec<PathBuf> {
             let (mut given, saved) = (parse(&self.1), RefCell::new(self.1.clone()));
-            let moved: Vec<Moves> = moved.iter().map(|v| v.iter().map(|m| (m.0.into(), m.1.into())).collect()).collect();
-            sync(&self.0, &paths(favorites), &moved, |p| !p.starts_with("U:"), &mut given, |g| *saved.borrow_mut() = text(g));
+            for m in moved {
+                lead(&mut given, &m.iter().map(|m| (m.0.into(), m.1.into(), m.2)).collect());
+                *saved.borrow_mut() = text(&given);
+            }
+            let away = |p: &Path| p.starts_with("U:") || self.0.gone.iter().any(|g| g == p);
+            sync(&self.0, &paths(favorites), |p| !away(p), &mut given, |g| *saved.borrow_mut() = text(g));
             self.1 = saved.into_inner();
             self.0.pins.borrow().clone()
         }
@@ -320,6 +457,8 @@ mod tests {
         let mut r = Run::new(&[]);
         r.go(&[r"C:\a", r"C:\b"]);
         r.0.unpin(Path::new(r"C:\a"));
+        // Any window that opens finds out.
+        assert_eq!(r.go(&[r"C:\a", r"C:\b"]), paths(&[r"C:\b"]));
         assert_eq!(r.go(&[r"C:\a", r"C:\b", r"C:\c"]), paths(&[r"C:\b", r"C:\c"]));
         // Pinned by them again, it is theirs.
         r.0.toggle(Path::new(r"C:\a"));
@@ -334,28 +473,49 @@ mod tests {
             if followed {
                 *r.0.pins.borrow_mut() = paths(&[r"C:\Moje2", r"C:\c"]);
             }
-            let after = r.moved(&[r"C:\Moje2", r"C:\c"], &[&[(r"C:\Moje", r"C:\Moje2"), (r"C:\a", r"C:\b")], &[(r"C:\b", r"C:\c")]]);
+            let after = r.moved(&[r"C:\Moje2", r"C:\c"], &[&[(r"C:\Moje", r"C:\Moje2", false), (r"C:\a", r"C:\b", false)], &[(r"C:\b", r"C:\c", false)]]);
             // What the user pinned themself Windows follows or not, as it does without fm.
             assert_eq!(after, paths(&[if followed { r"C:\Moje2" } else { r"C:\Moje" }, r"C:\c"]));
             assert_eq!(r.go(&[]).len(), 1, "{followed}");
         }
+        // Renamed and back before Windows was asked.
+        let mut r = Run::new(&[]);
+        r.go(&[r"C:\a"]);
+        assert_eq!(r.moved(&[r"C:\a"], &[&[(r"C:\a", r"C:\b", false)], &[(r"C:\b", r"C:\a", false)]]), paths(&[r"C:\a"]));
+        assert_eq!(r.1, "+C:\\a\n");
+        // Windows was faster than fm's own news of it: nobody has unpinned it.
+        *r.0.pins.borrow_mut() = paths(&[r"C:\b"]);
+        r.0.gone = paths(&[r"C:\a"]);
+        r.go(&[r"C:\a"]);
+        assert_eq!(r.moved(&[r"C:\b"], &[&[(r"C:\a", r"C:\b", false)]]), paths(&[r"C:\b"]));
+        assert_eq!(r.go(&[]), paths(&[]));
     }
 
     #[test]
     fn two_favourites_that_changed_names_keep_their_pins() {
         let mut r = Run::new(&[]);
         r.go(&[r"C:\a", r"C:\b"]);
-        assert_eq!(r.moved(&[r"C:\b", r"C:\a"], &[&[(r"C:\a", r"C:\b"), (r"C:\b", r"C:\a")]]).len(), 2);
+        assert_eq!(r.moved(&[r"C:\b", r"C:\a"], &[&[(r"C:\a", r"C:\b", false), (r"C:\b", r"C:\a", false)]]).len(), 2);
         assert_eq!(r.go(&[]), paths(&[]));
     }
 
     #[test]
+    fn a_favourite_merged_into_a_folder_of_the_users_takes_no_pin_from_them() {
+        // The other folder is a favourite too, or only pinned.
+        for favorites in [&[r"C:\f", r"D:\f"][..], &[r"C:\f"]] {
+            let mut r = Run::new(&[r"D:\f"]);
+            assert_eq!(r.go(favorites), paths(&[r"D:\f", r"C:\f"]));
+            assert_eq!(r.moved(&[r"D:\f"], &[&[(r"C:\f", r"D:\f", true)]]), paths(&[r"D:\f"]));
+            assert_eq!(r.go(&[]), paths(&[r"D:\f"]));
+        }
+    }
+
+    #[test]
     fn in_doubt_a_pin_is_the_users() {
-        // The user's pin of the same folder under another name: Windows writes it over.
+        // The user's pin of the same folder under another name: Windows would write it over.
         let mut r = Run::new(&[r"C:\d\cil"]);
-        r.0.alias = Some((r"S:\cil".into(), r"C:\d\cil".into()));
-        assert_eq!(r.go(&[r"S:\cil"]), paths(&[r"S:\cil"]));
-        assert_eq!(r.go(&[]), paths(&[r"S:\cil"]));
+        assert_eq!(r.go(&[r"S:\cil"]), paths(&[r"C:\d\cil"]));
+        assert_eq!(r.go(&[]), paths(&[r"C:\d\cil"]));
         // Pinned, but not to be recognized: it is not lost.
         let mut r = Run::new(&[r"C:\jinak"]);
         r.0.unseen = Some(r"C:\jinak".into());
@@ -387,9 +547,55 @@ mod tests {
         assert_eq!(r.1, "=C:\\a\n");
     }
 
+    #[test]
+    fn what_cannot_be_pinned_is_left_until_the_next_start() {
+        // A server went away meanwhile.
+        let mut r = Run::new(&[]);
+        r.0.dead = Some(r"C:\a".into());
+        assert_eq!(r.go(&[r"C:\a", r"C:\b"]), paths(&[r"C:\b"]));
+        assert_eq!(r.1, "?C:\\a\n+C:\\b\n");
+        r.0.dead = None;
+        assert_eq!(r.go(&[r"C:\a", r"C:\b"]), paths(&[r"C:\b"]));
+        // An extension hangs or crashes in the menu: not once more at every start.
+        let mut r = Run::new(&[]);
+        r.0.stuck = true;
+        r.go(&[r"C:\a"]);
+        assert_eq!(r.1, "+C:\\a\n");
+        r.0.stuck = false;
+        assert_eq!(r.go(&[r"C:\a"]), paths(&[]));
+        assert_eq!(r.1, "=C:\\a\n");
+        // It ended after all.
+        r.1 = "+C:\\a\n".into();
+        r.0.toggle(Path::new(r"C:\a"));
+        assert_eq!(r.go(&[r"C:\a"]), paths(&[r"C:\a"]));
+        assert_eq!(r.go(&[]), paths(&[]));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_no_empty_one() {
+        let dir = std::env::temp_dir().join(format!("fm-quick-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("quick.txt")).unwrap();
+        assert!(load(&dir.join("quick.txt")).is_none());
+        assert_eq!(load(&dir.join("neni.txt")), Some(Vec::new()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_hangs_or_panics_apart_is_given_up() {
+        assert_eq!(apart(|| 7), Some(7));
+        assert_eq!(apart(|| -> i32 { panic!("a test") }), None);
+    }
+
+    #[test]
+    fn a_drive_that_stands_for_a_folder_is_that_folder() {
+        assert_eq!(Windows.real(Path::new(r"C:\Windows")), r"c:\windows");
+        assert_eq!(Windows.real(Path::new(r"\\Server\Share\x")), r"\\server\share\x");
+        assert_eq!(Windows.real(Path::new(r"\\?\C:\x")), r"c:\x");
+    }
+
     /// Reads the real list, changes nothing.
     #[test]
     fn windows_says_what_is_pinned() {
-        crate::bg::in_com(|| assert!(Windows::items().is_ok())).unwrap();
+        assert!(Windows.pinned().is_some());
     }
 }

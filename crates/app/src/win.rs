@@ -1017,9 +1017,13 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
             let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else if restored { SW_SHOWNORMAL } else { SW_SHOWDEFAULT });
         }
         crate::win::trace("shown");
+        let first = !dev_run() && app.pick.is_none() && crate::prefs::first_run(app);
+        if first {
+            crate::quickaccess::forget();
+        }
         crate::jumplist::refresh(app.prefs.favorites.clone());
         crate::quickaccess::refresh(app.prefs.favorites.clone());
-        if !dev_run() && app.pick.is_none() && crate::prefs::first_run(app) {
+        if first {
             crate::sidebar::first_run(app);
             app.welcome();
         }

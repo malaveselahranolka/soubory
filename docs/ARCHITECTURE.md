@@ -280,7 +280,7 @@ Every file starts with what it is for; this is the map.
 | Underneath | `bg` (work off the UI thread), `pool` (threads that may hang), `helper` (a second fm process for readers that may crash or hang), `guard` (shell extensions), `health` (panics, crashes and freezes in `fm.log`), `prefs` |
 | Tests on a real window | `win/dev`, `devlist`, `shell/menudev` |
 
-Kept in `%LOCALAPPDATA%\fm\`: `prefs.txt`, `views.txt` (view, sort, groups and columns per place), `session.txt` (windows and tabs; `pane=` is the right half of the tab before it, `left=` the folder of its first column), `history.txt` (addresses and searches), `tags.tsv`, `bin.tsv` (tagged items in the Bin), `shelf.txt` (the shelf's paths), `fm.log`, the index snapshots.
+Kept in `%LOCALAPPDATA%\fm\`: `prefs.txt`, `views.txt` (view, sort, groups and columns per place), `session.txt` (windows and tabs; `pane=` is the right half of the tab before it, `left=` the folder of its first column), `history.txt` (addresses and searches), `tags.tsv`, `bin.tsv` (tagged items in the Bin), `shelf.txt` (the shelf's paths), `quick.txt` (favourites handed to Windows' Quick access: `+` pinned by fm, `=` the user's, `?` could not be pinned), `fm.log`, the index snapshots.
 
 ### Checking without hands
 

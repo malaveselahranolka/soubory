@@ -970,6 +970,7 @@ fn into_bin(items: &[Item]) -> Report {
                 return Err(Error::from_hresult(hr));
             }
             loop {
+                progress::alive();
                 if !answers(&it.src, &mut disk.1) {
                     return if progress::cancelled() { Ok(None) } else { Err(ERROR_TIMEOUT.into()) };
                 }
@@ -1394,7 +1395,7 @@ fn batches(items: &[Item], mut time: Duration) -> Vec<Vec<Item>> {
             out.push(its.into_iter().cloned().collect());
             continue;
         }
-        let (counted, not): (Vec<_>, Vec<_>) = its.into_iter().map(|it| (size(&it.src, &mut time, false).ok(), it)).partition(|i| i.0.is_some());
+        let (counted, not): (Vec<_>, Vec<_>) = its.into_iter().inspect(|_| progress::alive()).map(|it| (size(&it.src, &mut time, false).ok(), it)).partition(|i| i.0.is_some());
         let mut counted = counted;
         counted.sort_by_key(|i| std::cmp::Reverse(i.0));
         out.push(counted.into_iter().map(|i| i.1.clone()).collect());

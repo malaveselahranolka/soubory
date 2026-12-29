@@ -88,6 +88,11 @@ fn read() -> String {
     String::new()
 }
 
+/// Whether the user's settings are what a window has.
+pub fn known() -> bool {
+    !UNREADABLE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Whether this is a new user's first window. Settings are saved at once, so it is said only once;
 /// where they cannot be saved, never.
 pub fn first_run(app: &App) -> bool {
@@ -219,7 +224,7 @@ pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
 pub fn follow(app: Option<&mut App>, ways: &crate::follow::Ways) {
     let lead = |p: &mut Prefs| {
         let mut seen = std::collections::HashSet::new();
-        let moves: Vec<_> = p.favorites.iter_mut().filter_map(|f| ways.path(f).map(|to| (std::mem::replace(f, to.clone()), to))).collect();
+        let moves: Vec<_> = p.favorites.iter_mut().filter_map(|f| ways.to(f).map(|(to, merged)| (std::mem::replace(f, to.clone()), to, merged))).collect();
         crate::quickaccess::moved(moves);
         p.favorites.retain(|f| seen.insert(crate::shell::ops::key(f)));
         p.saved.iter_mut().filter_map(|s| s.1.as_mut()).for_each(|f| *f = ways.path(f).unwrap_or(std::mem::take(f)));
@@ -316,7 +321,7 @@ pub fn save(app: &App) {
     crate::viewstore::flush(app.hwnd);
     // A picker's size, place, forced hidden files and file type are not the user's defaults.
     // Nor is what a test (also a unit test, which has no window) or a run without the user's file shows.
-    if app.pick.is_some() || app.offscreen || crate::win::dev_run() || UNREADABLE.load(std::sync::atomic::Ordering::SeqCst) {
+    if app.pick.is_some() || app.offscreen || crate::win::dev_run() || !known() {
         return;
     }
     write(&file(), text(app));

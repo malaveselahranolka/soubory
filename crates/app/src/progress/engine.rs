@@ -142,7 +142,7 @@ impl Dialog {
             let status = self.native().map(|d| unsafe { d.GetOperationStatus() }.unwrap_or(PDOPS_RUNNING));
             {
                 let mut s = op.lock();
-                s.heard = Some(Instant::now());
+                s.hears();
                 s.cancel |= matches!(status, Some(PDOPS_CANCELLED | PDOPS_STOPPED));
                 if s.cancel {
                     break PDOPS_CANCELLED;
@@ -169,7 +169,7 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
         s.seen = true;
         s.phase = Phase::None;
         (s.points, s.bytes, s.items) = Default::default();
-        s.heard = Some(Instant::now());
+        s.hears();
         s.clock.stop();
         s.clock.marks.clear();
         Ok(())
@@ -201,7 +201,7 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
         }
         let has = |m: _PDMODE| mode & m.0 as u32 != 0;
         let mut s = self.op.lock();
-        s.heard = Some(Instant::now());
+        s.hears();
         s.asking = has(PDM_ERRORSBLOCKING);
         if has(PDM_PREFLIGHT) {
             s.phase = Phase::Counting;
@@ -218,7 +218,7 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
     }
     fn UpdateProgress(&self, points: u64, points_all: u64, bytes: u64, bytes_all: u64, items: u64, items_all: u64) -> Result<()> {
         let mut s = self.op.lock();
-        s.heard = Some(Instant::now());
+        s.hears();
         s.asking = false;
         s.points = (points, points_all);
         s.bytes = (bytes, bytes_all);

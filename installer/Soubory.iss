@@ -513,6 +513,13 @@ begin
   DeleteFile(D + '\prefs.tmp');
   DeleteFile(D + '\tags.tsv');
   DeleteFile(D + '\tags.tmp');
+  DeleteFile(D + '\views.txt');
+  DeleteFile(D + '\session.txt');
+  DeleteFile(D + '\history.txt');
+  DeleteFile(D + '\bin.tsv');
+  DeleteFile(D + '\shelf.txt');
+  DeleteFile(D + '\quick.txt');
+  DeleteFile(D + '\jumplist-removed.txt');
   DeleteFile(D + '\fm.log');
   DelTree(D + '\index', True, True, True);
   DelTree(D + '\index-dev', True, True, True);

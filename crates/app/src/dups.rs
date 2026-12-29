@@ -221,7 +221,12 @@ impl Held {
     /// that was looked at. That is asked last, for reading takes long.
     fn may_go(&self, p: &Path) -> bool {
         let token = CancelToken::default();
-        let read = || content::same_bytes(&self.copy, &self.file, &token, |_| if progress::stopped() { token.cancel() }) == Verdict::Same;
+        let read = || content::same_bytes(&self.copy, &self.file, &token, |_| {
+            progress::alive();
+            if progress::stopped() {
+                token.cancel();
+            }
+        }) == Verdict::Same;
         (self.sure || *self.same.get_or_init(read)) && content::lies_at(&self.file.file, p)
     }
 }

@@ -67,6 +67,7 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
     let roots = &roots.each_ref().map(|r| crate::shell::long_form(r));
     let (from, to) = (&roots[side], &roots[1 - side]);
     let mut out = Outcome { to: to.clone(), ..Default::default() };
+    progress::looks_at(roots);
     for root in roots {
         if let Some(code) = fsys::Ways::default().blocked(root) {
             let hr = HRESULT::from_win32(code);
@@ -83,6 +84,7 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
     let theirs: HashSet<String> = plan.iter().map(|d| ops::key(&at(to, &d.rel))).collect();
     let (mut items, mut swaps, mut used) = (Vec::new(), Vec::new(), HashSet::new());
     for d in plan.iter().filter(|d| d.taken(side)) {
+        progress::alive();
         if progress::cancelled() {
             return (Report { cancelled: true, ..Default::default() }, out);
         }
@@ -137,6 +139,7 @@ pub fn run(owner: HWND, roots: &[PathBuf; 2], side: usize, plan: &[Diff]) -> (Re
     out.copied = r.made.len();
     let mut ready = Vec::new();
     for mut s in swaps {
+        progress::alive();
         if !made.contains(&ops::key(&s.tmp)) {
             out.kept += 1;
             out.litter.extend((!came.borrow().contains(&ops::key(&s.tmp)) && ops::there(&s.tmp)).then_some(s.tmp));
@@ -169,7 +172,7 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
     #[cfg(test)]
     BEFORE.take().into_iter().for_each(|f| f());
     let tags: Vec<u8> = ready.iter().map(|s| crate::tags::mask(&s.old)).collect();
-    let (there, gone): (Vec<_>, Vec<_>) = ready.iter().partition(|s| ops::there(&s.old));
+    let (there, gone): (Vec<_>, Vec<_>) = ready.iter().inspect(|_| progress::alive()).partition(|s| ops::there(&s.old));
     let missing: HashSet<String> = gone.iter().map(|s| ops::key(&s.old)).collect();
     // Somebody may go on with an old version since it was compared: while the others were, while a
     // question stands, or before another try.
@@ -194,6 +197,7 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
     let (mut put, mut rest) = (HashMap::new(), Vec::new());
     let mut free = Vec::new();
     for (s, mask) in ready.into_iter().zip(tags) {
+        progress::alive();
         let k = ops::key(&s.old);
         // (An administrator's process says nothing: then only the disk knows.)
         if !binned.contains_key(&k) && !nuked.contains(&k) && !missing.contains(&k) && ops::there(&s.old) {
@@ -216,6 +220,7 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
     }
     if !rest.is_empty() {
         // Also after a cancel, or neither version would have the name.
+        progress::aside();
         let its = progress::regardless(|| ops::run(owner, ops::Kind::Rename, rest));
         for f in &its.facts {
             if let Fact::Moved(from, to) = f
@@ -227,6 +232,7 @@ fn exchange(owner: HWND, ready: Vec<Swap>, r: &mut Report, out: &mut Outcome) {
         r.failed.extend(its.failed);
     }
     for (s, mask) in free {
+        progress::alive();
         let k = ops::key(&s.old);
         // The new one never became free: the old one gets its place back.
         if !put.contains_key(&k)

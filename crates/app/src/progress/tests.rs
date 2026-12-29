@@ -329,13 +329,10 @@ fn speed_and_time_follow_the_last_seconds() {
     c.mark(sec(30.1), 5, 1);
     assert!(c.speed().is_none() && c.left(100).is_none());
 
-    // A server that was away for a while tells nothing of the time the rest will take.
+    // Few and large items: each takes longer than what is looked back at.
     let mut c = Clock::default();
-    (0..=10).for_each(|i| c.mark(sec(i as f64), i * 1_000_000, i * 10));
-    c.mark(sec(55.0), 10_100_000, 101);
-    assert!(c.left(4000).is_none(), "{:?}", c.left(4000));
-    (1..=5).for_each(|i| c.mark(sec(55.0 + i as f64), 10_100_000 + i * 1_000_000, 101 + i * 10));
-    assert_eq!(c.left(4000).unwrap().as_secs(), 384);
+    (0..4).for_each(|i| c.mark(sec(i as f64 * 60.0), 0, i));
+    assert_eq!(c.left(40).unwrap().as_secs(), 37 * 60);
     // Nothing moves: no time to tell.
     let mut c = Clock::default();
     (0..50).for_each(|i| c.mark(sec(i as f64), 7, 7));
@@ -511,9 +508,31 @@ fn only_a_disk_is_blamed_for_a_silence() {
         silent(|s| (s.own, s.heard) = (Some(Default::default()), None));
         alive();
         assert!(op.lock().heard.is_none());
-        let far = |p: &str| Plan { sources: vec![p.into()], ..Default::default() }.far();
+        by_windows(HWND::default(), |_| silent(|s| s.own = Some(Default::default())));
+        assert!(op.lock().heard.is_none(), "the engine had a part in it");
+        let far = |p: &str| far([r"C:\b.txt".into(), p.into()].iter());
         assert!(far(r"\\server\data\a.txt") && far(r"\\?\UNC\server\data\a.txt") && !far(r"\\?\C:\a.txt"));
+        // Copied into two folders of a server.
+        silent(|_| ());
+        ready(Kind::Copy, &[r"C:\d", r"\\server\data", r"\\server\data\d"].map(|d| Item { dir: Some(d.into()), ..Item::new(r"C:\a.txt") }));
+        assert!(op.lock().server);
     });
+    // Another program is waited for, whatever the user does meanwhile.
+    for what in [Do::Resume, Do::Cancel] {
+        silent(|s| s.heard = None);
+        act(op.id, what);
+        assert!(op.lock().heard.is_none());
+    }
+    // What a disk was silent for tells nothing of the time the rest will take. A pause does not count at all.
+    let marks = |s: &mut State| (0..=10).for_each(|i| s.clock.mark(Duration::from_secs(i), i * 1_000_000, i * 10));
+    silent(|_| ());
+    marks(&mut op.lock());
+    op.lock().hears();
+    assert!(op.lock().clock.marks.is_empty());
+    silent(|s| s.paused = true);
+    marks(&mut op.lock());
+    act(op.id, Do::Resume);
+    assert_eq!(op.lock().clock.left(4000).unwrap().as_secs(), 390);
     // Cancelled out of a question, and in the middle of the silence.
     silent(|s| s.asking = true);
     act(op.id, Do::Cancel);

@@ -40,11 +40,6 @@ impl Plan {
         Plan { kind: Some(kind), sources: items.iter().map(|i| i.src.clone()).collect(), target, ..Default::default() }
     }
 
-    /// A server has a part in it. (The sources are mostly from one place, and there may be very many of them.)
-    fn far(&self) -> bool {
-        self.sources.first().into_iter().chain(&self.target).filter_map(|p| fsys::root_key(p)).any(|r| fsys::is_remote(Path::new(&r)))
-    }
-
     /// The drives it reads and writes.
     fn drives(&self) -> Vec<String> {
         let mut v: Vec<String> = self.sources.iter().chain(&self.target).filter_map(|p| fsys::root_key(p)).collect();
@@ -133,11 +128,21 @@ impl State {
         }
     }
 
+    /// The engine says something. What follows a silence counts its time anew: that one says nothing
+    /// about the rest.
+    fn hears(&mut self) {
+        if self.stands().is_some() {
+            self.clock.marks.clear();
+        }
+        self.heard = Some(Instant::now());
+    }
+
     /// It goes on, or there was a reason for the silence till now: no disk that does not answer. (Of its
     /// own work fm does not say that: one item may take long.)
     fn speaks(&mut self) {
-        if self.own.is_none() {
-            self.heard = Some(Instant::now());
+        self.hears();
+        if self.own.is_some() {
+            self.heard = None;
         }
     }
 
@@ -403,8 +408,11 @@ fn act(id: u64, what: Do) {
     match what {
         Do::Pause => op.change(|s| s.paused = true),
         Do::Resume => op.change(|s| {
+            // (Where no disk is waited for, none is now.)
+            if s.heard.is_some() {
+                s.speaks();
+            }
             s.paused = false;
-            s.speaks();
         }),
         Do::Start => op.change(|s| s.go = true),
         Do::Show => {
@@ -420,7 +428,7 @@ fn act(id: u64, what: Do) {
         // The question goes with it: whoever asks it hears "cancel".
         Do::Cancel => {
             op.change(|s| {
-                if s.stands().is_none() {
+                if s.heard.is_some() && s.stands().is_none() {
                     s.speaks();
                 }
                 s.cancel = true;
@@ -797,6 +805,20 @@ pub fn by_windows<R>(owner: HWND, f: impl FnOnce(HWND) -> R) -> R {
     r
 }
 
+/// One of them is on a server.
+fn far<'a>(places: impl Iterator<Item = &'a PathBuf>) -> bool {
+    let roots: HashSet<String> = places.filter_map(|p| fsys::root_key(p)).collect();
+    roots.iter().any(|r| fsys::is_remote(Path::new(r)))
+}
+
+/// What is under `places` is looked at before [`ready`].
+pub fn looks_at(places: &[PathBuf]) {
+    if let Some(op) = mine() {
+        let far = far(places.iter());
+        op.lock().server |= far;
+    }
+}
+
 /// Before the first pass over `items`. A deletion or a move of what an earlier copy still has to
 /// read waits for that copy, or "copy, then delete for good" would lose what was not read yet.
 pub fn ready(kind: Kind, items: &[Item]) {
@@ -804,7 +826,7 @@ pub fn ready(kind: Kind, items: &[Item]) {
     let plan = Plan::of(kind, items);
     let place = plan.target.as_deref().map(place_text);
     // (Here and not by the window that shows it: a drive may take its time to answer that, too.)
-    let far = plan.far();
+    let far = far(items.iter().flat_map(|i| [Some(&i.src), i.dir.as_ref()]).flatten());
     let mut before = op.earlier();
     before.retain(|o| takes_from(&plan, &o.lock().plan));
     op.change(|s| {
@@ -923,9 +945,8 @@ impl Clock {
     }
 
     fn mark(&mut self, at: Duration, bytes: u64, points: u64) {
-        // A new pass counts from the start, and so does what follows a long silence: that says nothing
-        // about the rest.
-        if self.marks.back().is_some_and(|m| m.1 > bytes || m.2 > points || at - m.0 >= Duration::from_secs(30)) {
+        // A new pass counts from the start.
+        if self.marks.back().is_some_and(|m| m.1 > bytes || m.2 > points) {
             self.marks.clear();
         }
         // The latest one is always kept up to date.
