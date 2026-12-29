@@ -8,7 +8,10 @@ use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -89,12 +92,19 @@ pub fn forget() {
     let _ = std::fs::remove_file(file());
 }
 
-/// Held while Windows is asked for a change, together with what is written down of it.
+/// Held while Windows is asked for one change, together with what is written down of it.
 static CHANGE: Mutex<()> = Mutex::new(());
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// None once fm ends.
+fn change() -> Option<MutexGuard<'static, ()>> {
+    CHANGE.lock().ok().filter(|_| !ENDING.load(SeqCst))
+}
 
 /// fm ends: a change under way is waited for, and no other one begins. What is still to do is done at the
 /// next start.
 pub fn end() {
+    ENDING.store(true, SeqCst);
     for _ in 0..20 {
         if let Ok(held) = CHANGE.try_lock() {
             return std::mem::forget(held);
@@ -160,7 +170,7 @@ fn round((mut favorites, mut moved): (Vec<PathBuf>, Vec<Moves>), first: bool) {
         let p = p.to_path_buf();
         !crate::fsys::hung(&p) && crate::bg::within(Duration::from_secs(5), move || p.is_dir()) == Some(true)
     };
-    if sync(&Windows, &favorites, there, &mut given, save).is_none() {
+    if sync(&Windows, &favorites, there, &mut given, save).is_none() && !ENDING.load(SeqCst) {
         crate::prefs::log("quick access: Windows did not answer");
     }
 }
@@ -207,7 +217,7 @@ fn lead(given: &mut Vec<Given>, moves: &Moves) {
 }
 
 /// `there`: whether a folder can be reached now; one that cannot waits for a later round. None when
-/// Windows stopped answering.
+/// Windows stopped answering or fm ends.
 fn sync(list: &impl List, favorites: &[PathBuf], there: impl Fn(&Path) -> bool, given: &mut Vec<Given>, save: impl Fn(&[Given])) -> Option<()> {
     let wanted: HashSet<String> = favorites.iter().map(|f| key(f)).collect();
     let new: Vec<&PathBuf> = favorites.iter().filter(|f| f.to_str().is_some() && !given.iter().any(|g| key(&g.path) == key(f))).collect();
@@ -221,24 +231,26 @@ fn sync(list: &impl List, favorites: &[PathBuf], there: impl Fn(&Path) -> bool, 
         // Windows did not follow. (Where it did, the old name may be another folder's by now.)
         let old: Vec<_> = was.iter().filter(|p| !has(&now, &g.path) && has(&now, p) && !wanted.contains(&key(p))).collect();
         if !old.is_empty() {
-            let _change = CHANGE.lock().ok()?;
+            let _change = change()?;
             old.into_iter().try_for_each(|p| list.unpin(p))?;
             if wanted.contains(&key(&g.path)) && there(&g.path) {
                 g.mark = pin(list, &g.path, &list.pinned()?)?;
             }
         }
     }
+    let gone = |g: &Given| !wanted.contains(&key(&g.path)) && g.mark == Mark::Ours && has(&now, &g.path);
     // Said before it is done, here and below: whatever ends fm in a change does not end it again at
     // every start.
-    let gone: Vec<Given> = given.extract_if(.., |g| !wanted.contains(&key(&g.path)) && g.mark == Mark::Ours && has(&now, &g.path)).collect();
-    if !gone.is_empty() {
-        let _change = CHANGE.lock().ok()?;
+    for i in (0..given.len()).rev().filter(|&i| gone(&given[i])).collect::<Vec<_>>() {
+        let _change = change()?;
+        let g = given.remove(i);
         save(given);
-        gone.iter().try_for_each(|g| list.unpin(&g.path))?;
+        list.unpin(&g.path)?;
         // One that would not go is tried again another time.
-        let now = list.pinned()?;
-        given.extend(gone.into_iter().filter(|g| has(&now, &g.path)));
-        save(given);
+        if has(&list.pinned()?, &g.path) {
+            given.insert(i, g);
+            save(given);
+        }
     }
     let now = list.pinned()?;
     given.retain(|g| wanted.contains(&key(&g.path)) || g.mark == Mark::Ours && has(&now, &g.path));
@@ -256,7 +268,7 @@ fn sync(list: &impl List, favorites: &[PathBuf], there: impl Fn(&Path) -> bool, 
         if given.iter().any(|g| key(&g.path) == key(f)) || !there(f) {
             continue;
         }
-        let _change = CHANGE.lock().ok()?;
+        let _change = change()?;
         let now = list.pinned()?;
         let pinned = now.iter().any(|p| list.real(p) == list.real(f));
         given.push(Given { path: f.clone(), mark: if pinned { Mark::Theirs } else { Mark::Ours }, was: Vec::new() });
@@ -605,11 +617,14 @@ mod tests {
         assert_eq!(r.go(&[r"C:\a"]), paths(&[]));
         assert_eq!(r.1, "=C:\\a\n");
         r.0.stuck = true;
-        r.1 = "+C:\\a\n".into();
-        r.0.pins.borrow_mut().push(r"C:\a".into());
+        r.1 = "+C:\\b\n+C:\\a\n".into();
+        *r.0.pins.borrow_mut() = paths(&[r"C:\b", r"C:\a"]);
         r.go(&[]);
-        assert_eq!(r.1, "");
-        (r.0.stuck, r.1) = (false, "=C:\\a\n".into());
+        // What it did not get to stays fm's.
+        assert_eq!(r.1, "+C:\\b\n");
+        r.0.stuck = false;
+        assert_eq!(r.go(&[]), paths(&[r"C:\a"]));
+        r.1 = "=C:\\a\n".into();
         r.0.unpin(Path::new(r"C:\a"));
         // It ended after all.
         r.1 = "+C:\\a\n".into();
