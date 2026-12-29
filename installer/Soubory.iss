@@ -508,14 +508,30 @@ begin
     Exit;
   if SuppressibleMsgBox(CustomMessage('UninstData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES then
     Exit;
-  { Only what fm.exe writes; dialogkit keeps its own files there. }
+  { What fm.exe writes, and the logs of the other two parts, which go away with it. shim-allow.txt and
+    disable-shim, made by hand, stay, and so does rename-*.journal: after a batch rename that was cut
+    off it is the only record of what the files were called. }
   DeleteFile(D + '\prefs.txt');
   DeleteFile(D + '\prefs.tmp');
+  DeleteFile(D + '\views.txt');
+  DeleteFile(D + '\views.tmp');
+  DeleteFile(D + '\session.txt');
+  DeleteFile(D + '\session.tmp');
+  DeleteFile(D + '\history.txt');
+  DeleteFile(D + '\history.tmp');
   DeleteFile(D + '\tags.tsv');
   DeleteFile(D + '\tags.tmp');
+  DeleteFile(D + '\bin.tsv');
+  DeleteFile(D + '\bin.tmp');
+  DeleteFile(D + '\shelf.txt');
+  DeleteFile(D + '\shelf.tmp');
   DeleteFile(D + '\quick.txt');
   DeleteFile(D + '\quick.tmp');
+  DeleteFile(D + '\jumplist-removed.txt');
+  DeleteFile(D + '\tags.lock');
   DeleteFile(D + '\fm.log');
+  DeleteFile(D + '\dialogkit.log');
+  DeleteFile(D + '\shim.log');
   DelTree(D + '\index', True, True, True);
   DelTree(D + '\index-dev', True, True, True);
   RemoveDir(D);

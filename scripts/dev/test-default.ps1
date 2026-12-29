@@ -448,10 +448,9 @@ try {
     "=== -RemoveData keeps the other components' files"
     $data = Join-Path $Root 'data'
     New-Item -ItemType Directory -Force "$data\index" | Out-Null
-    foreach ($f in 'prefs.txt', 'tags.tsv', 'fm.log', 'index\snapshot', 'disable-shim', 'shim.log', 'dialogkit.log') { Set-Content (Join-Path $data $f) 'x' }
+    foreach ($f in 'prefs.txt', 'views.txt', 'session.txt', 'history.txt', 'tags.tsv', 'tags.lock', 'bin.tsv', 'shelf.txt', 'quick.txt', 'jumplist-removed.txt', 'fm.log', 'index\snapshot', 'disable-shim', 'shim.log', 'dialogkit.log') { Set-Content (Join-Path $data $f) 'x' }
     & "$scripts\uninstall-fm.ps1" @inst @def -DataDir $data -RemoveData | Out-Null
-    Check "fm's data gone; disable-shim and the others' logs kept" (-not (Test-Path "$data\prefs.txt") -and -not (Test-Path "$data\tags.tsv") -and -not (Test-Path "$data\fm.log") -and
-        -not (Test-Path "$data\index") -and (Test-Path "$data\disable-shim") -and (Test-Path "$data\shim.log") -and (Test-Path "$data\dialogkit.log"))
+    Check "fm's data gone; disable-shim and the others' logs kept" ((@(Get-ChildItem $data -Name | Sort-Object) -join ' ') -eq 'dialogkit.log disable-shim shim.log')
     Remove-Item "$data\disable-shim", "$data\shim.log", "$data\dialogkit.log"; Set-Content "$data\prefs.txt" 'x'
     & "$scripts\uninstall-fm.ps1" @inst @def -DataDir $data -RemoveData | Out-Null
     Check 'folder removed when only fm data was in it' (-not (Test-Path $data))
