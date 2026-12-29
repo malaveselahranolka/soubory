@@ -171,13 +171,11 @@ fn load(file: &Path) -> Option<Vec<Given>> {
 fn lead(given: &mut Vec<Given>, moves: &Moves) {
     let mut led: Vec<Given> = Vec::new();
     for mut g in given.drain(..) {
-        if let Some((from, to, merged)) = moves.iter().find(|m| key(&m.0) == key(&g.path)) {
+        // The folder that fm's was merged into may be pinned by the user: it is looked at as a new one.
+        let to = moves.iter().find(|m| key(&m.0) == key(&g.path)).filter(|m| !m.2 || g.mark != Mark::Ours);
+        if let Some((from, to, _)) = to {
             if g.mark == Mark::Ours {
                 g.was.push(from.clone());
-                // The folder that was there may be pinned by the user.
-                if *merged {
-                    g.mark = Mark::Theirs;
-                }
             }
             g.path = to.clone();
         }
@@ -208,7 +206,7 @@ fn sync(list: &impl List, favorites: &[PathBuf], there: impl Fn(&Path) -> bool, 
         for from in std::mem::take(&mut g.was).iter().filter(|p| has(&now, p) && !wanted.contains(&key(p))) {
             list.unpin(from)?;
             if g.mark == Mark::Ours && !has(&now, &g.path) && wanted.contains(&key(&g.path)) && there(&g.path) {
-                pin(list, &g.path, &list.pinned()?)?;
+                g.mark = pin(list, &g.path, &list.pinned()?)?;
             }
         }
     }
@@ -508,6 +506,11 @@ mod tests {
             assert_eq!(r.moved(&[r"D:\f"], &[&[(r"C:\f", r"D:\f", true)]]), paths(&[r"D:\f"]));
             assert_eq!(r.go(&[]), paths(&[r"D:\f"]));
         }
+        // Nobody has pinned that one.
+        let mut r = Run::new(&[]);
+        r.go(&[r"C:\f"]);
+        assert_eq!(r.moved(&[r"D:\f"], &[&[(r"C:\f", r"D:\f", true)]]), paths(&[r"D:\f"]));
+        assert_eq!(r.go(&[]), paths(&[]));
     }
 
     #[test]
