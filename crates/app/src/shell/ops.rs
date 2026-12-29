@@ -664,6 +664,7 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
     // did the work): only the disk can tell, and only where nothing was in the way before.
     let spoken: HashSet<&String> = last.keys().map(|k| &k.0).collect();
     for (it, before) in items.iter().zip(before) {
+        progress::alive();
         let own = key(&it.src);
         // (Or it stays for what was named in it.)
         if spoken.contains(&own) || r.failed.iter().any(|f| f.hr == ODD_NAME && key(&f.src).strip_prefix(&own).is_some_and(|r| r.starts_with('\\'))) {
