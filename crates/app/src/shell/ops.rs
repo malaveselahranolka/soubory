@@ -559,6 +559,7 @@ fn reduce(kind: Kind, items: &[Item], before: &[Option<u32>], events: Vec<Event>
     let mut stands = |p: &Path| *known.entry(p.to_path_buf()).or_insert_with(|| there(p));
     let mut gone: Vec<PathBuf> = Vec::new();
     for (i, e) in events.iter().enumerate() {
+        progress::alive();
         let k = id(e);
         if last.get(&k) != Some(&i) {
             continue;

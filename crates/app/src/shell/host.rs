@@ -434,9 +434,10 @@ pub(crate) fn run(f: impl FnOnce(HWND) + Send + 'static) {
     }));
 }
 
-/// The same for work in the background. It may hang in an extension, and does not keep fm from ending.
+/// The same for work in the background, on a host of its own: should it hang in an extension, no menu
+/// and no command of the user's waits behind it, nor does the end of fm.
 pub(crate) fn behind(f: impl FnOnce() + Send + 'static) {
-    if let Some(host) = current() {
+    if let Some(host) = start() {
         host.post(Box::new(|| {
             #[cfg(debug_assertions)]
             fake_crash("FM_FAKE_CRASH_COMMAND");

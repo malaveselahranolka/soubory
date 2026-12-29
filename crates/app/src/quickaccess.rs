@@ -9,7 +9,7 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -89,9 +89,24 @@ pub fn forget() {
     let _ = std::fs::remove_file(file());
 }
 
+/// Held while Windows is asked for a change, together with what is written down of it.
+static CHANGE: Mutex<()> = Mutex::new(());
+
+/// fm ends: a change under way is waited for, and no other one begins. What is still to do is done at the
+/// next start.
+pub fn end() {
+    for _ in 0..20 {
+        if let Ok(held) = CHANGE.try_lock() {
+            return std::mem::forget(held);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Brings Quick access in line with the favourites, off the UI thread.
 pub fn refresh(favorites: Vec<PathBuf>) {
-    if !crate::win::is_resident() {
+    // Settings that could not be read say nothing about the favourites.
+    if !crate::win::is_resident() || !crate::prefs::known() {
         return;
     }
     let mut n = NEXT.lock().unwrap();
@@ -126,8 +141,7 @@ impl Next {
 
 fn round((mut favorites, mut moved): (Vec<PathBuf>, Vec<Moves>), first: bool) {
     let file = file();
-    // Settings that could not be read say nothing about the favourites.
-    let Some(mut given) = crate::prefs::known().then(|| load(&file)).flatten() else { return };
+    let Some(mut given) = load(&file) else { return };
     let save = |g: &[Given]| crate::prefs::write(&file, text(g));
     if first {
         given.retain(|g| g.mark != Mark::Tried);
@@ -203,18 +217,30 @@ fn sync(list: &impl List, favorites: &[PathBuf], there: impl Fn(&Path) -> bool, 
     let before = given.clone();
     let now = list.pinned()?;
     for g in given.iter_mut() {
-        for from in std::mem::take(&mut g.was).iter().filter(|p| has(&now, p) && !wanted.contains(&key(p))) {
-            list.unpin(from)?;
-            if g.mark == Mark::Ours && !has(&now, &g.path) && wanted.contains(&key(&g.path)) && there(&g.path) {
+        let was = std::mem::take(&mut g.was);
+        // Windows did not follow. (Where it did, the old name may be another folder's by now.)
+        let old: Vec<_> = was.iter().filter(|p| !has(&now, &g.path) && has(&now, p) && !wanted.contains(&key(p))).collect();
+        if !old.is_empty() {
+            let _change = CHANGE.lock().ok()?;
+            old.into_iter().try_for_each(|p| list.unpin(p))?;
+            if wanted.contains(&key(&g.path)) && there(&g.path) {
                 g.mark = pin(list, &g.path, &list.pinned()?)?;
             }
         }
     }
-    for g in given.iter().filter(|g| g.mark == Mark::Ours && !wanted.contains(&key(&g.path)) && has(&now, &g.path)) {
-        list.unpin(&g.path)?;
+    // Said before it is done, here and below: whatever ends fm in a change does not end it again at
+    // every start.
+    let gone: Vec<Given> = given.extract_if(.., |g| !wanted.contains(&key(&g.path)) && g.mark == Mark::Ours && has(&now, &g.path)).collect();
+    if !gone.is_empty() {
+        let _change = CHANGE.lock().ok()?;
+        save(given);
+        gone.iter().try_for_each(|g| list.unpin(&g.path))?;
+        // One that would not go is tried again another time.
+        let now = list.pinned()?;
+        given.extend(gone.into_iter().filter(|g| has(&now, &g.path)));
+        save(given);
     }
     let now = list.pinned()?;
-    // One that would not go is tried again another time.
     given.retain(|g| wanted.contains(&key(&g.path)) || g.mark == Mark::Ours && has(&now, &g.path));
     for g in given.iter_mut().filter(|g| g.mark == Mark::Ours && !has(&now, &g.path)) {
         // Unpinned by the user; one that is gone from the disk may just be on its way elsewhere.
@@ -230,9 +256,9 @@ fn sync(list: &impl List, favorites: &[PathBuf], there: impl Fn(&Path) -> bool, 
         if given.iter().any(|g| key(&g.path) == key(f)) || !there(f) {
             continue;
         }
+        let _change = CHANGE.lock().ok()?;
         let now = list.pinned()?;
         let pinned = now.iter().any(|p| list.real(p) == list.real(f));
-        // Said before it is done: whatever ends fm meanwhile does not end it again at every start.
         given.push(Given { path: f.clone(), mark: if pinned { Mark::Theirs } else { Mark::Ours }, was: Vec::new() });
         save(given);
         if !pinned {
@@ -280,10 +306,11 @@ fn parse(text: &str) -> Vec<Given> {
 const LIMIT: Duration = Duration::from_secs(30);
 
 /// Runs `f` where the shell's menus are (shell/host.rs), None when it does not end: a menu brings in the
-/// extensions of other programs, which may hang or crash.
-fn apart<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+/// extensions of other programs, which may hang or crash. `f` is told till when somebody waits for it.
+fn apart<T: Send + 'static>(f: impl FnOnce(Instant) -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = std::sync::mpsc::channel();
-    crate::shell::behind(move || drop(tx.send(f())));
+    let till = Instant::now() + LIMIT;
+    crate::shell::behind(move || drop(tx.send(f(till))));
     rx.recv_timeout(LIMIT).ok()
 }
 
@@ -314,12 +341,16 @@ impl Windows {
         }
     }
 
-    fn run(item: &IShellItem, verb: PCSTR) -> Result<()> {
+    fn run(item: &IShellItem, verb: PCSTR, till: Instant) -> Result<()> {
         unsafe {
             let cm: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject)?;
             // The menu learns its commands from being asked for them.
             let menu = CreatePopupMenu()?;
             let _ = cm.QueryContextMenu(menu, 0, 1, 0x7fff, CMF_NORMAL);
+            // Too late: the user may have changed the list since.
+            if Instant::now() >= till {
+                return DestroyMenu(menu);
+            }
             let r = cm.InvokeCommand(&CMINVOKECOMMANDINFO { cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32, fMask: SEE_MASK_FLAG_NO_UI, lpVerb: verb, nShow: SW_SHOWNORMAL.0, ..Default::default() });
             let _ = DestroyMenu(menu);
             r
@@ -335,15 +366,15 @@ impl List for Windows {
     // What came of it the list says, not the answer: an error may have changed it.
     fn toggle(&self, p: &Path) -> Option<()> {
         let p = HSTRING::from(p);
-        apart(move || drop(unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&p, None) }.and_then(|i| Windows::run(&i, s!("pintohome")))))
+        apart(move |till| drop(unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&p, None) }.and_then(|i| Windows::run(&i, s!("pintohome"), till))))
     }
 
     /// Through the item in the list: its folder may be gone.
     fn unpin(&self, p: &Path) -> Option<()> {
         let p = key(p);
-        apart(move || {
+        apart(move |till| {
             if let Some(i) = Windows::items().unwrap_or_default().into_iter().find(|i| key(&i.0) == p) {
-                let _ = i.1.cast().and_then(|i| Windows::run(&i, s!("unpinfromhome")));
+                let _ = i.1.cast().and_then(|i| Windows::run(&i, s!("unpinfromhome"), till));
             }
         })
     }
@@ -394,6 +425,9 @@ mod tests {
             Some(())
         }
         fn unpin(&self, p: &Path) -> Option<()> {
+            if self.stuck {
+                return None;
+            }
             self.pins.borrow_mut().retain(|q| key(q) != key(p));
             Some(())
         }
@@ -483,6 +517,16 @@ mod tests {
     }
 
     #[test]
+    fn the_old_name_may_be_another_folders_by_now() {
+        // The user's own takes the name that fm's had.
+        let mut r = Run::new(&[r"C:\novy"]);
+        r.go(&[r"C:\web"]);
+        *r.0.pins.borrow_mut() = paths(&[r"C:\web", r"C:\stary"]);
+        assert_eq!(r.moved(&[r"C:\stary"], &[&[(r"C:\web", r"C:\stary", false)]]), paths(&[r"C:\web", r"C:\stary"]));
+        assert_eq!(r.go(&[]), paths(&[r"C:\web"]));
+    }
+
+    #[test]
     fn two_favourites_that_changed_names_keep_their_pins() {
         let mut r = Run::new(&[]);
         r.go(&[r"C:\a", r"C:\b"]);
@@ -560,6 +604,13 @@ mod tests {
         r.0.stuck = false;
         assert_eq!(r.go(&[r"C:\a"]), paths(&[]));
         assert_eq!(r.1, "=C:\\a\n");
+        r.0.stuck = true;
+        r.1 = "+C:\\a\n".into();
+        r.0.pins.borrow_mut().push(r"C:\a".into());
+        r.go(&[]);
+        assert_eq!(r.1, "");
+        (r.0.stuck, r.1) = (false, "=C:\\a\n".into());
+        r.0.unpin(Path::new(r"C:\a"));
         // It ended after all.
         r.1 = "+C:\\a\n".into();
         r.0.toggle(Path::new(r"C:\a"));
@@ -578,8 +629,8 @@ mod tests {
 
     #[test]
     fn what_hangs_or_panics_apart_is_given_up() {
-        assert_eq!(apart(|| 7), Some(7));
-        assert_eq!(apart(|| -> i32 { panic!("a test") }), None);
+        assert_eq!(apart(|_| 7), Some(7));
+        assert_eq!(apart(|_| -> i32 { panic!("a test") }), None);
     }
 
     #[test]

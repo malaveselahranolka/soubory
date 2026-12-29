@@ -663,6 +663,7 @@ pub fn run(raw: &str, cwd: &Path, background: bool, resident: bool, pick: Option
         }
         crate::search::stop();
         crate::shellwin::finish();
+        crate::quickaccess::end();
         // (What still writes keeps the process anyway, unless Windows ends it.)
         crate::bg::saved(std::time::Duration::from_secs(10));
         msg.wParam.0 as i32

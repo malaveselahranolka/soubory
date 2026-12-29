@@ -853,7 +853,7 @@ pub fn ready(kind: Kind, items: &[Item]) {
     }
     let mut s = op.lock();
     s.waits = None;
-    s.server |= far;
+    s.server = far;
     s.speaks();
 }
 
