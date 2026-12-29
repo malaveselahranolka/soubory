@@ -760,7 +760,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
     if ask == Ask::KeepBoth || ONLY_IF.with_borrow(Option::is_some) {
         flags |= FOF_NO_CONNECTED_ELEMENTS.0 as u32;
     }
-    let before: Vec<Option<u32>> = items.iter().map(|i| i.target(kind).and_then(|t| attrs(&t))).collect();
+    let before: Vec<Option<u32>> = items.iter().inspect(|_| progress::alive()).map(|i| i.target(kind).and_then(|t| attrs(&t))).collect();
     let mut failed = Vec::new();
     let mut queued = Vec::new();
     let mut replacing = HashMap::new();
@@ -775,6 +775,7 @@ fn pass(owner: HWND, kind: Kind, items: &[Item], ask: Ask, sure: bool) -> Report
             let mut dirs: HashMap<PathBuf, IShellItem> = HashMap::new();
             let mut srcs = Items::default();
             for (n, it) in items.iter().enumerate() {
+                progress::alive();
                 let dir = match kind {
                     Kind::Copy | Kind::Move => it.dir.clone(),
                     Kind::NewDir => it.src.parent().map(Path::to_path_buf),
@@ -1317,7 +1318,7 @@ fn settle(owner: HWND, kind: Kind, items: Vec<Item>, ask: Ask) -> Report {
     let mut hopeless = Vec::new();
     progress::ready(kind, &todo);
     // fm's own previews do not stand in the way, and open nothing of it until all is settled.
-    let targets: Vec<PathBuf> = todo.iter().filter_map(|i| i.target(kind)).filter(|p| there(p)).collect();
+    let targets: Vec<PathBuf> = todo.iter().inspect(|_| progress::alive()).filter_map(|i| i.target(kind)).filter(|p| there(p)).collect();
     let _away = crate::preview::let_go(todo.iter().filter(|_| kind != Kind::Copy).map(|i| &*i.src));
     let _over = crate::preview::hold::let_go_files(targets.iter().map(|p| &**p));
     loop {

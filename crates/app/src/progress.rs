@@ -40,6 +40,11 @@ impl Plan {
         Plan { kind: Some(kind), sources: items.iter().map(|i| i.src.clone()).collect(), target, ..Default::default() }
     }
 
+    /// A server has a part in it. (The sources are mostly from one place, and there may be very many of them.)
+    fn far(&self) -> bool {
+        self.sources.first().into_iter().chain(&self.target).filter_map(|p| fsys::root_key(p)).any(|r| fsys::is_remote(Path::new(&r)))
+    }
+
     /// The drives it reads and writes.
     fn drives(&self) -> Vec<String> {
         let mut v: Vec<String> = self.sources.iter().chain(&self.target).filter_map(|p| fsys::root_key(p)).collect();
@@ -105,8 +110,10 @@ struct State {
     points: (u64, u64),
     bytes: (u64, u64),
     items: (u64, u64),
-    /// The last word from the engine.
+    /// The last word from the engine, or of what is done around it (`speaks`).
     heard: Option<Instant>,
+    /// A share is among its places.
+    server: bool,
     /// None: it is old enough to be seen.
     born: Option<Instant>,
     clock: Clock,
@@ -123,6 +130,14 @@ impl State {
             _ if self.paused => Now::Paused,
             _ if self.phase == Phase::Running => Now::Running,
             _ => Now::Preparing,
+        }
+    }
+
+    /// It goes on, or there was a reason for the silence till now: no disk that does not answer. (Of its
+    /// own work fm does not say that: one item may take long.)
+    fn speaks(&mut self) {
+        if self.own.is_none() {
+            self.heard = Some(Instant::now());
         }
     }
 
@@ -402,7 +417,12 @@ fn act(id: u64, what: Do) {
         }
         // The question goes with it: whoever asks it hears "cancel".
         Do::Cancel => {
-            op.change(|s| s.cancel = true);
+            op.change(|s| {
+                if s.stands().is_none() {
+                    s.speaks();
+                }
+                s.cancel = true;
+            });
             if let Some(q) = op.question() {
                 let _ = unsafe { PostMessageW(Some(q), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             }
@@ -745,7 +765,9 @@ pub fn asking() -> impl Drop {
     impl Drop for Asking {
         fn drop(&mut self) {
             if let Some(o) = &self.0 {
-                o.lock().asking = false;
+                let mut s = o.lock();
+                s.asking = false;
+                s.speaks();
             }
         }
     }
@@ -762,7 +784,9 @@ pub fn by_windows<R>(owner: HWND, f: impl FnOnce(HWND) -> R) -> R {
     let op = mine();
     let set = |on: bool| {
         if let Some(o) = &op {
-            o.lock().rights = on;
+            let mut s = o.lock();
+            s.rights = on;
+            s.speaks();
         }
     };
     set(true);
@@ -777,6 +801,8 @@ pub fn ready(kind: Kind, items: &[Item]) {
     let Some(op) = mine() else { return };
     let plan = Plan::of(kind, items);
     let place = plan.target.as_deref().map(place_text);
+    // (Here and not by the window that shows it: a drive may take its time to answer that, too.)
+    let far = plan.far();
     let mut before = op.earlier();
     before.retain(|o| takes_from(&plan, &o.lock().plan));
     op.change(|s| {
@@ -801,7 +827,17 @@ pub fn ready(kind: Kind, items: &[Item]) {
         }
         op.wait();
     }
-    op.lock().waits = None;
+    let mut s = op.lock();
+    s.waits = None;
+    s.server |= far;
+    s.speaks();
+}
+
+/// Around the engine: another item was looked at, its disk answers.
+pub fn alive() {
+    if let Some(op) = mine() {
+        op.lock().speaks();
+    }
 }
 
 // ---- who waits for whom ------------------------------------------------------------------------------

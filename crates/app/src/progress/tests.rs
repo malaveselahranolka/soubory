@@ -435,8 +435,7 @@ fn a_disk_that_says_nothing_is_named() {
     assert_eq!(s.detail(), "Disk zatím neodpovídá");
     s.asking = true;
     assert_ne!(s.detail(), "Disk zatím neodpovídá", "it waits for the user");
-    let mut s = State { heard: Some(long_ago), ..at(Kind::Move, Phase::Running) };
-    s.plan.target = Some(r"\\server\data".into());
+    let mut s = State { heard: Some(long_ago), server: true, ..at(Kind::Move, Phase::Running) };
     assert_eq!(s.detail(), "Server zatím neodpovídá");
     s.cancel = true;
     assert_eq!(s.detail(), "Ruší se, čeká se na server");
@@ -450,9 +449,7 @@ fn the_strip_says_that_nothing_moves() {
             end(o);
         });
         v.iter().for_each(|s| fake(s));
-        if server {
-            all().iter().for_each(|o| o.lock().plan.target = Some(r"\\server\data".into()));
-        }
+        all().iter().for_each(|o| o.lock().server = server);
         SHOWN.with(|s| s.replace(look()));
         strip().map(|s| (plain(&s.text), s.short)).unwrap()
     };
@@ -460,10 +457,55 @@ fn the_strip_says_that_nothing_moves() {
     assert_eq!(of(&["still:30"], true), ("30 %, čeká se na server".into(), "Stojí".into()));
     assert_eq!(words(&["still:30"], false), "30 %, čeká se na disk");
     assert_eq!(words(&["still:0"], false), "0 %, čeká se na disk");
-    // All that run stand; with one that goes on the numbers move.
-    assert_eq!(words(&["still:30", "still:50", "wait"], true), "40 %, čeká se na server");
+    // All that are at work stand; one that goes on is no reason for a word.
+    assert_eq!(words(&["still:20", "still:30", "wait"], true), "30 %, čeká se na server");
+    assert_eq!(words(&["still:20", "still cancel"], true), "31 %, čeká se na server");
     assert_eq!(words(&["still:30", "run:42"], true), "36 %, 2 operace");
+    assert_eq!(words(&["still:30", "prepare"], true), "15 %, 2 operace");
+    assert_eq!(words(&["still:30", "cancel"], true), "36 %, 2 operace");
     assert_eq!(words(&["still:30", "ask"], true), "Čeká na odpověď");
+    assert_eq!(words(&["still cancel"], true), "Ruší se, čeká se na server");
+}
+
+/// The engine is silent also while fm works around it, while a question is open and in Windows' windows.
+#[test]
+fn only_a_disk_is_blamed_for_a_silence() {
+    let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(60)) else { return };
+    let op = earlier(Kind::Copy, "a.txt".into());
+    let silent = |f: fn(&mut State)| {
+        *op.lock() = State { heard: Some(long_ago), ..at(Kind::Copy, Phase::Running) };
+        f(&mut op.lock());
+    };
+    let stands = || op.lock().stands();
+    work(&op, |_| {
+        silent(|_| ());
+        assert_eq!(stands(), Some("disk"));
+        drop(asking());
+        assert_eq!(stands(), None, "a question was answered");
+        silent(|_| ());
+        by_windows(HWND::default(), |_| assert_eq!(stands(), None));
+        assert_eq!(stands(), None, "after the try with an administrator's rights");
+        // Before the engine there is something to wait for, too.
+        silent(|s| s.phase = Phase::None);
+        assert_eq!(op.lock().detail(), "Disk zatím neodpovídá");
+        alive();
+        assert!(op.lock().detail().starts_with("Připravuje se"));
+        silent(|s| s.heard = None);
+        ready(Kind::Copy, &[Item { dir: Some(r"\\server\data".into()), ..Item::new(r"C:\a.txt") }]);
+        assert!(op.lock().server && op.lock().heard.is_some());
+        // Its own work takes as long as it takes.
+        silent(|s| (s.own, s.heard) = (Some(Default::default()), None));
+        alive();
+        assert_eq!(stands(), None);
+    });
+    // Cancelled out of a question, and in the middle of the silence.
+    silent(|s| s.asking = true);
+    act(op.id, Do::Cancel);
+    assert_eq!(op.lock().detail(), "Ruší se…");
+    silent(|_| ());
+    act(op.id, Do::Cancel);
+    assert_eq!(op.lock().detail(), "Ruší se, čeká se na disk");
+    end(&op);
 }
 
 #[test]
@@ -549,7 +591,7 @@ fn the_strip_has_its_place_in_any_bar_and_none_while_nothing_runs() {
                 end(o);
             });
             fake(s);
-            all()[0].lock().plan.target = Some(r"\\server\data".into());
+            all()[0].lock().server = true;
             SHOWN.with(|x| x.replace(look()));
             let s = strip().unwrap();
             let text = if short { s.short } else { s.text };
@@ -1108,7 +1150,8 @@ fn each_change_is_said_once() {
     assert_eq!(said(Some("run:42"), "still:42"), "Kopírování 312 položek: čeká se na disk");
     assert_eq!(said(Some("still:42"), "still:42"), "");
     assert_eq!(said(Some("still:42"), "run:43"), "Kopírování 312 položek: pokračuje");
-    assert_eq!(said(Some("still:42"), "still cancel"), "");
+    assert_eq!(said(Some("still:42"), "still cancel"), "Kopírování 312 položek: ruší se, čeká se na disk");
+    assert_eq!(said(Some("still cancel"), "still cancel"), "");
     // The end: only of what the strip showed, and not of a failure, which has its own message.
     fake("run:99");
     let (shown, hidden) = (all().pop().unwrap(), begin(HWND::default(), "přesun".into(), None, Plan::default()));

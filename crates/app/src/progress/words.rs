@@ -82,10 +82,9 @@ impl State {
     }
 
     /// What has said nothing for so long that the user should know, the disk or the server.
-    fn stands(&self) -> Option<&'static str> {
+    pub(super) fn stands(&self) -> Option<&'static str> {
         let silent = matches!(self.now(), Now::Running | Now::Preparing | Now::Cancelling) && self.heard.is_some_and(|h| h.elapsed() >= Duration::from_secs(10));
-        // (The sources are mostly from one place, and there may be very many of them.)
-        silent.then(|| if self.plan.sources.first().into_iter().chain(&self.plan.target).any(|p| fsys::is_remote(p)) { "server" } else { "disk" })
+        silent.then_some(if self.server { "server" } else { "disk" })
     }
 
     fn left(&self) -> Option<Duration> {
@@ -166,8 +165,9 @@ pub(super) fn strip_of(ops: &[Brief]) -> Option<Strip> {
         Now::Windows => ("V okně systému Windows", "Windows"),
         Now::Running | Now::Preparing => ("Připravuje se", "0\u{a0}%"),
     };
-    // Of those that do it none goes on.
-    let stands = ops.iter().filter(|o| o.now == now).map(|o| o.stands).reduce(Option::and).flatten();
+    // None of those that are at work goes on.
+    let work = ops.iter().filter(|o| matches!(o.now, Now::Running | Now::Preparing | Now::Cancelling));
+    let stands = work.map(|o| o.stands).reduce(Option::and).flatten().filter(|_| now != Now::Asking);
     let (text, short) = match (percent, now) {
         (_, Now::Cancelling) if let Some(it) = stands => (format!("Ruší se, čeká se na {it}"), short.into()),
         (p, _) if let Some(it) = stands => (p.map_or(format!("Čeká se na {it}"), |p| format!("{p}, čeká se na {it}")), "Stojí".into()),
@@ -242,10 +242,11 @@ pub(super) fn said(old: Option<&Row>, new: &Row) -> Option<String> {
     let was = old.map(|r| r.now);
     let stood = old.is_some_and(|r| r.stands.is_some());
     let state = match new.now {
+        now if was == Some(now) && stood == new.stands.is_some() => return None,
+        Now::Cancelling if let Some(it) = new.stands => return Some(format!("{}: ruší se, čeká se na {it}", new.title)),
         // Its note comes in a moment.
         Now::Cancelling => return None,
         _ if let Some(it) = new.stands.filter(|_| !stood) => return Some(format!("{}: čeká se na {it}", new.title)),
-        now if was == Some(now) && stood == new.stands.is_some() => return None,
         Now::Asking => "čeká na odpověď",
         Now::Paused => "pozastaveno",
         Now::Waiting => "čeká ve frontě",

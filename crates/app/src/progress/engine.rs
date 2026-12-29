@@ -182,6 +182,7 @@ impl IOperationsProgressDialog_Impl for Dialog_Impl {
             let mut s = self.op.lock();
             s.clock.stop();
             s.asking = false;
+            s.speaks();
         }
         self.button(true, true);
         Ok(())
