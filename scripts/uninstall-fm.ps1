@@ -52,8 +52,9 @@ if (Test-Path -LiteralPath $InstallDir) {
 }
 if ($RemoveData -and (Test-Path -LiteralPath $DataDir)) {
     # Only what fm.exe writes; dialogkit and the shim keep theirs (disable-shim, shim-allow.txt, logs).
+    # rename-*.journal stays: after a batch rename that was cut off it is the only record of the old names.
     $own = 'prefs.txt', 'prefs.tmp', 'views.txt', 'views.tmp', 'session.txt', 'session.tmp', 'history.txt', 'history.tmp',
-        'tags.tsv', 'tags.tmp', 'bin.tsv', 'bin.tmp', 'shelf.txt', 'shelf.tmp', 'quick.txt', 'quick.tmp',
+        'tags.tsv', 'tags.tmp', 'tags.bak', 'bin.tsv', 'bin.tmp', 'shelf.txt', 'shelf.tmp', 'shelf.bak', 'quick.txt', 'quick.tmp',
         'jumplist-removed.txt', 'tags.lock', 'fm.log', 'index', 'index-dev'
     foreach ($n in $own) {
         $p = Join-Path $DataDir $n

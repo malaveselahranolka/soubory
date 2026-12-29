@@ -102,7 +102,7 @@ DoUnshim=vypnout okno Souborů v dialogu Otevřít
 FinishedDefault=Soubory najdete v nabídce Start. Složky, disky a Win+E se teď otevírají v Souborech.%n%nPrůzkumník souborů vrátíte tak, že Soubory odinstalujete (Nastavení › Aplikace), nebo instalátor spustíte znovu a volbu zrušíte.
 FinishedPlain=Soubory najdete v nabídce Start. Složky se dál otevírají v Průzkumníkovi souborů; změníte to tak, že instalátor spustíte znovu.
 UninstBusy=Soubory ještě dokončují kopírování nebo přesun, nebo mají otevřený dialog. Dokončete nebo zrušte operaci, případně Soubory zavřete, a odinstalaci spusťte znovu.
-UninstData=Smazat také nastavení, štítky a vyhledávací index Souborů?%n%nKdyž je ponecháte, budou po nové instalaci zase k dispozici.
+UninstData=Smazat také nastavení, štítky, historii, poličku a vyhledávací index Souborů?%n%nKdyž je ponecháte, budou po nové instalaci zase k dispozici.
 
 [Tasks]
 Name: "defaultfm"; Description: "{cm:TaskDefault}"
@@ -521,10 +521,12 @@ begin
   DeleteFile(D + '\history.tmp');
   DeleteFile(D + '\tags.tsv');
   DeleteFile(D + '\tags.tmp');
+  DeleteFile(D + '\tags.bak');
   DeleteFile(D + '\bin.tsv');
   DeleteFile(D + '\bin.tmp');
   DeleteFile(D + '\shelf.txt');
   DeleteFile(D + '\shelf.tmp');
+  DeleteFile(D + '\shelf.bak');
   DeleteFile(D + '\quick.txt');
   DeleteFile(D + '\quick.tmp');
   DeleteFile(D + '\jumplist-removed.txt');
@@ -549,6 +551,9 @@ begin
     if not RunFm('--restore-explorer', Err) then
       Log('fm --restore-explorer failed: ' + Err);
     RemoveLeftoverVerbs(ExpandConstant('{app}\fm.exe'));
+    { A folder opened while the uninstaller was asking has started fm again. }
+    if not QuitFm(ExpandConstant('{app}\fm.exe')) then
+      Log('fm still runs');
     Kit := ExpandConstant('{app}\dialogkit');
     if DirExists(Kit) and not RunScript('uninstall-dialogkit.ps1', '-InstallDir ' + PsQuote(Kit), Err) then
       Log('uninstall-dialogkit.ps1 failed: ' + Err);

@@ -448,10 +448,13 @@ try {
     "=== -RemoveData keeps the other components' files"
     $data = Join-Path $Root 'data'
     New-Item -ItemType Directory -Force "$data\index" | Out-Null
-    foreach ($f in 'prefs.txt', 'views.txt', 'session.txt', 'history.txt', 'tags.tsv', 'tags.lock', 'bin.tsv', 'shelf.txt', 'quick.txt', 'jumplist-removed.txt', 'fm.log', 'index\snapshot', 'disable-shim', 'shim.log', 'dialogkit.log') { Set-Content (Join-Path $data $f) 'x' }
+    foreach ($f in 'prefs.txt', 'views.txt', 'session.txt', 'history.txt', 'tags.tsv', 'tags.bak', 'tags.lock', 'bin.tsv', 'shelf.txt', 'shelf.bak', 'quick.txt', 'jumplist-removed.txt', 'fm.log', 'index\snapshot', 'rename-1-0.journal', 'disable-shim', 'shim.log', 'dialogkit.log') { Set-Content (Join-Path $data $f) 'x' }
     & "$scripts\uninstall-fm.ps1" @inst @def -DataDir $data -RemoveData | Out-Null
-    Check "fm's data gone; disable-shim and the others' logs kept" ((@(Get-ChildItem $data -Name | Sort-Object) -join ' ') -eq 'dialogkit.log disable-shim shim.log')
-    Remove-Item "$data\disable-shim", "$data\shim.log", "$data\dialogkit.log"; Set-Content "$data\prefs.txt" 'x'
+    Check "fm's data gone; the journal, disable-shim and the others' logs kept" ((@(Get-ChildItem $data -Name | Sort-Object) -join ' ') -eq 'dialogkit.log disable-shim rename-1-0.journal shim.log')
+    $names = { param($file, $re) @([regex]::Matches([IO.File]::ReadAllText($file), $re) | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ -notin 'dialogkit.log', 'shim.log' } | Sort-Object) -join ' ' }
+    $own = [regex]::Match([IO.File]::ReadAllText("$scripts\uninstall-fm.ps1"), '(?s)\$own = (.*?)\n    foreach').Groups[1].Value
+    Check "the installer's uninstaller deletes the same files" ((& $names "$scripts\..\installer\Soubory.iss" "(?:DeleteFile|DelTree)\(D \+ '\\([^']+)'") -eq (@([regex]::Matches($own, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value } | Sort-Object) -join ' '))
+    Remove-Item "$data\rename-1-0.journal", "$data\disable-shim", "$data\shim.log", "$data\dialogkit.log"; Set-Content "$data\prefs.txt" 'x'
     & "$scripts\uninstall-fm.ps1" @inst @def -DataDir $data -RemoveData | Out-Null
     Check 'folder removed when only fm data was in it' (-not (Test-Path $data))
 
