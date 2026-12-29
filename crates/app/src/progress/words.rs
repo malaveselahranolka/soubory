@@ -166,7 +166,7 @@ pub(super) fn strip_of(ops: &[Brief]) -> Option<Strip> {
         Now::Running | Now::Preparing => ("Připravuje se", "0\u{a0}%"),
     };
     // None of those that are at work goes on.
-    let work = ops.iter().filter(|o| matches!(o.now, Now::Running | Now::Preparing | Now::Cancelling));
+    let work = ops.iter().filter(|o| matches!(o.now, Now::Running | Now::Preparing | Now::Cancelling | Now::Windows));
     let stands = work.map(|o| o.stands).reduce(Option::and).flatten().filter(|_| now != Now::Asking);
     let (text, short) = match (percent, now) {
         (_, Now::Cancelling) if let Some(it) = stands => (format!("Ruší se, čeká se na {it}"), short.into()),

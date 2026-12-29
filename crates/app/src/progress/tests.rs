@@ -328,6 +328,14 @@ fn speed_and_time_follow_the_last_seconds() {
     // A second pass counts from nothing.
     c.mark(sec(30.1), 5, 1);
     assert!(c.speed().is_none() && c.left(100).is_none());
+
+    // A server that was away for a while tells nothing of the time the rest will take.
+    let mut c = Clock::default();
+    (0..=10).for_each(|i| c.mark(sec(i as f64), i * 1_000_000, i * 10));
+    c.mark(sec(55.0), 10_100_000, 101);
+    assert!(c.left(4000).is_none(), "{:?}", c.left(4000));
+    (1..=5).for_each(|i| c.mark(sec(55.0 + i as f64), 10_100_000 + i * 1_000_000, 101 + i * 10));
+    assert_eq!(c.left(4000).unwrap().as_secs(), 384);
     // Nothing moves: no time to tell.
     let mut c = Clock::default();
     (0..50).for_each(|i| c.mark(sec(i as f64), 7, 7));
@@ -463,6 +471,7 @@ fn the_strip_says_that_nothing_moves() {
     assert_eq!(words(&["still:30", "run:42"], true), "36 %, 2 operace");
     assert_eq!(words(&["still:30", "prepare"], true), "15 %, 2 operace");
     assert_eq!(words(&["still:30", "cancel"], true), "36 %, 2 operace");
+    assert_eq!(words(&["still:30", "windows"], true), "36 %, 2 operace");
     assert_eq!(words(&["still:30", "ask"], true), "Čeká na odpověď");
     assert_eq!(words(&["still cancel"], true), "Ruší se, čeká se na server");
 }
@@ -482,9 +491,14 @@ fn only_a_disk_is_blamed_for_a_silence() {
         assert_eq!(stands(), Some("disk"));
         drop(asking());
         assert_eq!(stands(), None, "a question was answered");
-        silent(|_| ());
-        by_windows(HWND::default(), |_| assert_eq!(stands(), None));
+        by_windows(HWND::default(), |_| silent(|_| ()));
         assert_eq!(stands(), None, "after the try with an administrator's rights");
+        silent(|s| s.paused = true);
+        act(op.id, Do::Resume);
+        assert_eq!(stands(), None, "it was paused");
+        silent(|_| ());
+        aside();
+        assert_eq!(stands(), None, "another program is waited for");
         // Before the engine there is something to wait for, too.
         silent(|s| s.phase = Phase::None);
         assert_eq!(op.lock().detail(), "Disk zatím neodpovídá");
@@ -496,7 +510,9 @@ fn only_a_disk_is_blamed_for_a_silence() {
         // Its own work takes as long as it takes.
         silent(|s| (s.own, s.heard) = (Some(Default::default()), None));
         alive();
-        assert_eq!(stands(), None);
+        assert!(op.lock().heard.is_none());
+        let far = |p: &str| Plan { sources: vec![p.into()], ..Default::default() }.far();
+        assert!(far(r"\\server\data\a.txt") && far(r"\\?\UNC\server\data\a.txt") && !far(r"\\?\C:\a.txt"));
     });
     // Cancelled out of a question, and in the middle of the silence.
     silent(|s| s.asking = true);

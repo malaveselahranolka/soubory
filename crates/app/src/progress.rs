@@ -367,8 +367,7 @@ pub fn fake(s: &str) {
     s.bytes = if state == "prepare" { (0, 3 * GB + GB / 10) } else { (at(17 * GB), 17 * GB) };
     s.items = if state == "prepare" { (0, 1240) } else { (at(312), 312) };
     s.points = (at(10_000), 10_000);
-    s.clock.mark(Duration::ZERO, 0, 0);
-    s.clock.mark(Duration::from_secs(2 * percent), at(17 * GB), at(10_000));
+    s.clock.marks = [(Duration::ZERO, 0, 0), (Duration::from_secs(2 * percent), at(17 * GB), at(10_000))].into();
     match state {
         "pause" => s.paused = true,
         "wait" => s.waits = Some(("kopírování „film.mkv“".into(), 12 * GB + GB * 2 / 5)),
@@ -403,7 +402,10 @@ fn act(id: u64, what: Do) {
     let Some(op) = all().into_iter().find(|o| o.id == id) else { return };
     match what {
         Do::Pause => op.change(|s| s.paused = true),
-        Do::Resume => op.change(|s| s.paused = false),
+        Do::Resume => op.change(|s| {
+            s.paused = false;
+            s.speaks();
+        }),
         Do::Start => op.change(|s| s.go = true),
         Do::Show => {
             if let Some(q) = op.question() {
@@ -840,6 +842,13 @@ pub fn alive() {
     }
 }
 
+/// What comes now does not wait for a disk (but for another program, say), till [`alive`].
+pub fn aside() {
+    if let Some(op) = mine() {
+        op.lock().heard = None;
+    }
+}
+
 // ---- who waits for whom ------------------------------------------------------------------------------
 // Both rules look only at operations that started earlier, so nobody ever waits in a circle.
 
@@ -914,8 +923,9 @@ impl Clock {
     }
 
     fn mark(&mut self, at: Duration, bytes: u64, points: u64) {
-        // A new pass counts from the start.
-        if self.marks.back().is_some_and(|m| m.1 > bytes || m.2 > points) {
+        // A new pass counts from the start, and so does what follows a long silence: that says nothing
+        // about the rest.
+        if self.marks.back().is_some_and(|m| m.1 > bytes || m.2 > points || at - m.0 >= Duration::from_secs(30)) {
             self.marks.clear();
         }
         // The latest one is always kept up to date.

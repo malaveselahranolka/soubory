@@ -1434,6 +1434,7 @@ fn size(p: &Path, left: &mut Duration, all: bool) -> std::io::Result<u64> {
             if all && fm_fs::attrs::is_cloud_placeholder(a) || start.elapsed() >= *left || progress::stopped() {
                 return Err(not());
             }
+            progress::alive();
             for e in fsys::list_all(&d)? {
                 if !e.is_dir {
                     sum += e.size;
@@ -1678,6 +1679,7 @@ fn tell(owner: HWND, kind: Kind, failed: &[Failed], total: usize, so_far: &Repor
     match task_dialog(owner, &head, &text, &buttons, TD_WARNING_ICON) {
         100 => true,
         101 => {
+            progress::aside();
             lockers::close(&users);
             true
         }

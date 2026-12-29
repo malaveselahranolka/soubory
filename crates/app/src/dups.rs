@@ -255,6 +255,7 @@ fn hold(parts: &[Part]) -> (HashMap<PathBuf, Held>, Report) {
         let mut why = None;
         let copy = p.keep.iter().find_map(|f| again(f, FILE_SHARE_READ, &mut left).map(|o| (f, Rc::new(o))).map_err(|c| why = why.or(c)).ok());
         for f in &p.go {
+            progress::alive();
             let file = match &copy {
                 Some(_) => again(f, FILE_SHARE_READ | FILE_SHARE_DELETE, &mut left),
                 None => Err(why),
