@@ -552,8 +552,10 @@ begin
       Log('fm --restore-explorer failed: ' + Err);
     RemoveLeftoverVerbs(ExpandConstant('{app}\fm.exe'));
     { A folder opened while the uninstaller was asking has started fm again. }
-    if not QuitFm(ExpandConstant('{app}\fm.exe')) then
-      Log('fm still runs');
+    if not QuitFm(ExpandConstant('{app}\fm.exe')) then begin
+      SuppressibleMsgBox(CustomMessage('UninstBusy'), mbError, MB_OK, IDOK);
+      Abort;
+    end;
     Kit := ExpandConstant('{app}\dialogkit');
     if DirExists(Kit) and not RunScript('uninstall-dialogkit.ps1', '-InstallDir ' + PsQuote(Kit), Err) then
       Log('uninstall-dialogkit.ps1 failed: ' + Err);
