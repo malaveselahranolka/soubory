@@ -337,7 +337,7 @@ fn look() -> Shown {
 }
 
 /// `fm --render --progress`, and tests: an operation in the state `s` ("run:42", "prepare", "pause",
-/// "wait", "ask", "windows", "own"), as of now.
+/// "wait", "ask", "windows", "own", "still"), as of now.
 pub fn fake(s: &str) {
     let (state, percent) = s.split_once(':').map_or((s, 42), |(a, b)| (a, b.parse().unwrap_or(42)));
     const GB: u64 = 1 << 30;
@@ -360,6 +360,7 @@ pub fn fake(s: &str) {
         "ask" => s.asking = true,
         "windows" => s.rights = true,
         "cancel" => s.cancel = true,
+        "still" | "still cancel" => (s.heard, s.cancel) = (Instant::now().checked_sub(Duration::from_secs(11)), state != "still"),
         "pack" => s.own = Some(("Balí se do 7Z".into(), "Dovolená 2026.mp4".into())),
         "own" => (s.bytes, s.own) = ((0, 0), Some(("Převádí se 312 obrázků".into(), "Kroměříž 014.heic".into()))),
         _ => {}

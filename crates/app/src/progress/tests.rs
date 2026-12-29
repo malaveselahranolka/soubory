@@ -435,6 +435,35 @@ fn a_disk_that_says_nothing_is_named() {
     assert_eq!(s.detail(), "Disk zatím neodpovídá");
     s.asking = true;
     assert_ne!(s.detail(), "Disk zatím neodpovídá", "it waits for the user");
+    let mut s = State { heard: Some(long_ago), ..at(Kind::Move, Phase::Running) };
+    s.plan.target = Some(r"\\server\data".into());
+    assert_eq!(s.detail(), "Server zatím neodpovídá");
+    s.cancel = true;
+    assert_eq!(s.detail(), "Ruší se, čeká se na server");
+}
+
+/// Whoever has not opened the panel must know it, too: the strip stood at its per cent without a word.
+#[test]
+fn the_strip_says_that_nothing_moves() {
+    let of = |v: &[&str], server: bool| {
+        all().iter().for_each(|o| {
+            end(o);
+        });
+        v.iter().for_each(|s| fake(s));
+        if server {
+            all().iter().for_each(|o| o.lock().plan.target = Some(r"\\server\data".into()));
+        }
+        SHOWN.with(|s| s.replace(look()));
+        strip().map(|s| (plain(&s.text), s.short)).unwrap()
+    };
+    let words = |v: &[&str], server| of(v, server).0;
+    assert_eq!(of(&["still:30"], true), ("30 %, čeká se na server".into(), "Stojí".into()));
+    assert_eq!(words(&["still:30"], false), "30 %, čeká se na disk");
+    assert_eq!(words(&["still:0"], false), "0 %, čeká se na disk");
+    // All that run stand; with one that goes on the numbers move.
+    assert_eq!(words(&["still:30", "still:50", "wait"], true), "40 %, čeká se na server");
+    assert_eq!(words(&["still:30", "run:42"], true), "36 %, 2 operace");
+    assert_eq!(words(&["still:30", "ask"], true), "Čeká na odpověď");
 }
 
 #[test]
@@ -515,11 +544,13 @@ fn the_strip_has_its_place_in_any_bar_and_none_while_nothing_runs() {
     let g = app.gfx().unwrap();
     for (w, short) in [(400.0, true), (900.0, false)] {
         let (_, room) = view::strip_parts(&app, Rect::new(0.0, 0.0, w, 30.0));
-        for s in ["run:0", "run:100", "prepare", "pause", "wait", "ask", "windows", "cancel"] {
+        for s in ["run:0", "run:100", "prepare", "pause", "wait", "ask", "windows", "cancel", "still:100", "still cancel"] {
             all().iter().for_each(|o| {
                 end(o);
             });
             fake(s);
+            all()[0].lock().plan.target = Some(r"\\server\data".into());
+            SHOWN.with(|x| x.replace(look()));
             let s = strip().unwrap();
             let text = if short { s.short } else { s.text };
             assert!(g.measure(&text, Font::Caption) <= room, "{text}");
@@ -1074,6 +1105,10 @@ fn each_change_is_said_once() {
     assert_eq!(said(Some("run:42"), "ask"), "Kopírování 312 položek: čeká na odpověď");
     assert_eq!(said(None, "wait"), "Kopírování 312 položek: čeká ve frontě");
     assert_eq!(said(Some("run:42"), "cancel"), "", "a note follows");
+    assert_eq!(said(Some("run:42"), "still:42"), "Kopírování 312 položek: čeká se na disk");
+    assert_eq!(said(Some("still:42"), "still:42"), "");
+    assert_eq!(said(Some("still:42"), "run:43"), "Kopírování 312 položek: pokračuje");
+    assert_eq!(said(Some("still:42"), "still cancel"), "");
     // The end: only of what the strip showed, and not of a failure, which has its own message.
     fake("run:99");
     let (shown, hidden) = (all().pop().unwrap(), begin(HWND::default(), "přesun".into(), None, Plan::default()));

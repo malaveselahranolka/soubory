@@ -74,20 +74,22 @@ impl State {
     }
 
     pub(super) fn brief(&self) -> Brief {
-        Brief { now: self.now(), part: self.part(), left: self.left() }
+        Brief { now: self.now(), part: self.part(), left: self.left(), stands: self.stands() }
     }
 
     fn by_items(&self) -> bool {
         matches!(self.plan.kind, Some(Kind::Delete | Kind::Recycle)) || self.bytes.1 == 0
     }
 
-    /// The disk or server has said nothing for so long that the user should know.
-    fn silent(&self) -> bool {
-        matches!(self.now(), Now::Running | Now::Preparing) && self.heard.is_some_and(|h| h.elapsed() >= Duration::from_secs(10))
+    /// What has said nothing for so long that the user should know, the disk or the server.
+    fn stands(&self) -> Option<&'static str> {
+        let silent = matches!(self.now(), Now::Running | Now::Preparing | Now::Cancelling) && self.heard.is_some_and(|h| h.elapsed() >= Duration::from_secs(10));
+        // (The sources are mostly from one place, and there may be very many of them.)
+        silent.then(|| if self.plan.sources.first().into_iter().chain(&self.plan.target).any(|p| fsys::is_remote(p)) { "server" } else { "disk" })
     }
 
     fn left(&self) -> Option<Duration> {
-        (self.now() == Now::Running && !self.silent()).then(|| self.clock.left(self.points.1)).flatten()
+        (self.now() == Now::Running && self.stands().is_none()).then(|| self.clock.left(self.points.1)).flatten()
     }
 
     pub(super) fn detail(&self) -> String {
@@ -96,8 +98,10 @@ impl State {
                 format!("{} z{NB}{}", self.items.0, self.items.1)
             } else if self.by_items() { part_of(self.items.0, self.items.1) } else { format!("{} z{NB}{}", size(self.bytes.0), size(self.bytes.1)) }
         };
+        if let Some(it) = self.stands() {
+            return if self.cancel { format!("Ruší se, čeká se na {it}") } else { format!("{} zatím neodpovídá", capital(it)) };
+        }
         match self.now() {
-            _ if self.silent() => "Disk zatím neodpovídá".into(),
             Now::Asking => "Čeká na vaši odpověď".into(),
             Now::Cancelling => "Ruší se…".into(),
             Now::Windows => "Pokračuje v okně systému Windows".into(),
@@ -129,6 +133,7 @@ pub(super) struct Brief {
     pub now: Now,
     pub part: Option<f32>,
     pub left: Option<Duration>,
+    pub stands: Option<&'static str>,
 }
 
 /// Whole per cent of a `State::part`, never more than is done.
@@ -161,7 +166,11 @@ pub(super) fn strip_of(ops: &[Brief]) -> Option<Strip> {
         Now::Windows => ("V okně systému Windows", "Windows"),
         Now::Running | Now::Preparing => ("Připravuje se", "0\u{a0}%"),
     };
+    // Of those that do it none goes on.
+    let stands = ops.iter().filter(|o| o.now == now).map(|o| o.stands).reduce(Option::and).flatten();
     let (text, short) = match (percent, now) {
+        (_, Now::Cancelling) if let Some(it) = stands => (format!("Ruší se, čeká se na {it}"), short.into()),
+        (p, _) if let Some(it) = stands => (p.map_or(format!("Čeká se na {it}"), |p| format!("{p}, čeká se na {it}")), "Stojí".into()),
         (Some(p), Now::Running) if n > 1 => (format!("{p}, {n}{NB}{}", if n < 5 { "operace" } else { "operací" }), p),
         (Some(p), Now::Running) => (ops[0].left.map_or(p.clone(), |l| format!("{p}, {}", left(l))), p),
         _ => (text.into(), short.into()),
@@ -202,6 +211,8 @@ pub struct Row {
     pub part: Option<f32>,
     pub detail: String,
     pub now: Now,
+    /// What it waits for: a disk or a server that says nothing.
+    pub stands: Option<&'static str>,
     pub buttons: Vec<Do>,
 }
 
@@ -223,24 +234,26 @@ pub(super) fn row(op: &Op, s: &State) -> Row {
         _ if s.held => vec![Do::Cancel],
         _ => vec![Do::Pause, Do::Cancel],
     };
-    Row { id: op.id, title: s.own.as_ref().map_or_else(|| title(&op.what, op.back), |o| o.0.clone()), place: s.place.clone().unwrap_or_default(), part: s.part(), detail: s.detail(), now, buttons }
+    Row { id: op.id, title: s.own.as_ref().map_or_else(|| title(&op.what, op.back), |o| o.0.clone()), place: s.place.clone().unwrap_or_default(), part: s.part(), detail: s.detail(), now, stands: s.stands(), buttons }
 }
 
 /// What a screen reader says of an operation that was `old` a moment ago.
 pub(super) fn said(old: Option<&Row>, new: &Row) -> Option<String> {
     let was = old.map(|r| r.now);
+    let stood = old.is_some_and(|r| r.stands.is_some());
     let state = match new.now {
-        now if was == Some(now) => return None,
+        // Its note comes in a moment.
+        Now::Cancelling => return None,
+        _ if let Some(it) = new.stands.filter(|_| !stood) => return Some(format!("{}: čeká se na {it}", new.title)),
+        now if was == Some(now) && stood == new.stands.is_some() => return None,
         Now::Asking => "čeká na odpověď",
         Now::Paused => "pozastaveno",
         Now::Waiting => "čeká ve frontě",
         Now::Windows => "pokračuje v okně systému Windows",
-        // Its note comes in a moment.
-        Now::Cancelling => return None,
         Now::Preparing | Now::Running => match was {
             None => "spuštěno",
             // From one phase to the other.
-            Some(Now::Preparing | Now::Running) => return None,
+            Some(Now::Preparing | Now::Running) if stood == new.stands.is_some() => return None,
             _ => "pokračuje",
         },
     };
