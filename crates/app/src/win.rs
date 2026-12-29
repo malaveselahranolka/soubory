@@ -1018,6 +1018,7 @@ pub fn open_window(loc: Loc, near: Option<HWND>, pick: Option<crate::pick::Picke
         }
         crate::win::trace("shown");
         crate::jumplist::refresh(app.prefs.favorites.clone());
+        crate::quickaccess::refresh(app.prefs.favorites.clone());
         if !dev_run() && app.pick.is_none() && crate::prefs::first_run(app) {
             crate::sidebar::first_run(app);
             app.welcome();

@@ -204,6 +204,7 @@ pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
     save(app);
     if favorites {
         crate::jumplist::refresh(new.favorites.clone());
+        crate::quickaccess::refresh(new.favorites.clone());
     }
     crate::win::for_each_other_app(app.hwnd, |a| {
         // Its own: the window's place, a picker's forced hidden files.
@@ -218,7 +219,8 @@ pub fn change(app: &mut App, f: impl FnOnce(&mut Prefs)) {
 pub fn follow(app: Option<&mut App>, ways: &crate::follow::Ways) {
     let lead = |p: &mut Prefs| {
         let mut seen = std::collections::HashSet::new();
-        p.favorites.iter_mut().for_each(|f| *f = ways.path(f).unwrap_or(std::mem::take(f)));
+        let moves: Vec<_> = p.favorites.iter_mut().filter_map(|f| ways.path(f).map(|to| (std::mem::replace(f, to.clone()), to))).collect();
+        crate::quickaccess::moved(moves);
         p.favorites.retain(|f| seen.insert(crate::shell::ops::key(f)));
         p.saved.iter_mut().filter_map(|s| s.1.as_mut()).for_each(|f| *f = ways.path(f).unwrap_or(std::mem::take(f)));
     };

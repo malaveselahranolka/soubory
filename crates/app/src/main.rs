@@ -76,6 +76,7 @@ mod prefs;
 mod preview;
 mod progress;
 mod props;
+mod quickaccess;
 mod quicklook;
 mod removal;
 mod render;
